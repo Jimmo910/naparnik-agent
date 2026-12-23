@@ -1,0 +1,169 @@
+//! `/fork`: a second journal that goes on in the same server conversation from the same message.
+//! The conversation is a tree there (a user message under an older answer starts a branch), so
+//! nothing is copied on the server. Two journals then use one conversation: it may be deleted
+//! only with the last of them ([`conversation_in_use`]).
+
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use super::{
+    JournalWriter, SessionMeta, create_private_dir, list_journal_files, read_journal, same_base_url,
+};
+use crate::rewind::BACKUPS_EXT;
+
+/// Writes the journal of a new session that goes on from where the session of `source` is now:
+/// its own id and header, then every complete line of `source`, and the kept contents of files.
+/// Returns the new journal.
+///
+/// To fork from an earlier message, resume the result and go back there (`/rewind`).
+pub fn fork_journal(data_dir: &Path, source: &Path) -> io::Result<PathBuf> {
+    let from = read_journal(source).map_err(io::Error::other)?.meta;
+    let bytes = fs::read(source)?;
+    // After the header, up to the last line that was written whole.
+    let start = bytes.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let meta = SessionMeta::new(from.cwd, from.project_root, from.base_url);
+    let writer = JournalWriter::create(data_dir, &meta)?;
+    let path = writer.path().map(Path::to_path_buf);
+    writer.into_inner().write_all(&bytes[start..end])?;
+    let path = path.ok_or_else(|| io::Error::other("a journal without a path"))?;
+    // Without them `/rewind` there says that a copy is missing.
+    let _ = share_backups(source, &path);
+    Ok(path)
+}
+
+/// Gives the new session the kept contents of files ([`crate::rewind::Backups`]). They never
+/// change, so a link is enough where the file system has them.
+fn share_backups(source: &Path, fork: &Path) -> io::Result<()> {
+    let kept = fs::read_dir(source.with_extension(BACKUPS_EXT))?;
+    let dir = fork.with_extension(BACKUPS_EXT);
+    create_private_dir(&dir)?;
+    for file in kept {
+        let file = file?;
+        let copy = dir.join(file.file_name());
+        if fs::hard_link(file.path(), &copy).is_err() {
+            fs::copy(file.path(), &copy)?;
+        }
+    }
+    Ok(())
+}
+
+/// A journal other than that of the session `except`, recorded against the server `base_url`,
+/// uses the server conversation, so it must not be deleted. A journal that mentions it and cannot
+/// be read counts.
+pub fn conversation_in_use(
+    data_dir: &Path,
+    conversation: &str,
+    except: &str,
+    base_url: &str,
+) -> bool {
+    list_journal_files(data_dir)
+        .iter()
+        .filter(|file| file.session_id != except)
+        .any(|file| uses(&file.path, conversation, base_url))
+}
+
+fn uses(path: &Path, conversation: &str, base_url: &str) -> bool {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    // The cheap test first: most journals never mention it.
+    if !String::from_utf8_lossy(&bytes).contains(conversation) {
+        return false;
+    }
+    match read_journal(path) {
+        Ok(journal) => {
+            same_base_url(&journal.meta.base_url, base_url)
+                && journal.conversations().iter().any(|c| c == conversation)
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PermissionMode;
+    use crate::protocol::Event;
+    use crate::session::{JournalSink, SessionState, journal_path};
+
+    /// A journal with a message, the conversations `left` behind by `/new` and the current one.
+    fn journal(data: &Path, left: &[&str], current: &str, message: &str) -> (String, PathBuf) {
+        let meta = SessionMeta::new("/w".into(), "/p".into(), "http://x".into());
+        let mut writer = JournalWriter::create(data, &meta).unwrap();
+        for conversation in left {
+            writer
+                .event(&Event::ConversationStarted {
+                    conversation_uuid: (*conversation).to_owned(),
+                })
+                .unwrap();
+        }
+        writer
+            .event(&Event::UserMessage {
+                text: message.to_owned(),
+            })
+            .unwrap();
+        writer
+            .state(&SessionState {
+                conversation_uuid: Some(current.to_owned()),
+                leaf_uuid: Some("a1".into()),
+                pending_calls: Vec::new(),
+                preamble_due: false,
+                mode: PermissionMode::Ask,
+                title: Some("Название".into()),
+                extra_dirs: Vec::new(),
+            })
+            .unwrap();
+        (meta.session_id, writer.path().unwrap().to_path_buf())
+    }
+
+    #[test]
+    fn a_fork_has_its_own_id_and_everything_else_of_the_source() {
+        let data = tempfile::tempdir().unwrap();
+        let (id, source) = journal(data.path(), &["c-old"], "c-new", "вопрос");
+        // A line torn by a crash is not copied.
+        let mut torn = fs::OpenOptions::new().append(true).open(&source).unwrap();
+        torn.write_all(b"{\"ts\":").unwrap();
+        drop(torn);
+        let path = fork_journal(data.path(), &source).unwrap();
+        let (old, new) = (read_journal(&source).unwrap(), read_journal(&path).unwrap());
+        assert_ne!(new.meta.session_id, id);
+        assert_eq!(new.meta.cwd, old.meta.cwd);
+        assert_eq!(new.meta.project_root, old.meta.project_root);
+        assert_eq!(new.meta.base_url, old.meta.base_url);
+        assert_eq!(new.records, old.records);
+        assert_eq!(new.last_state, old.last_state);
+        assert!(new.warnings.is_empty(), "{:?}", new.warnings);
+        assert!(fs::read(&path).unwrap().ends_with(b"\n"));
+    }
+
+    #[test]
+    fn a_conversation_is_in_use_while_another_journal_has_it() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path();
+        let (first, _) = journal(data, &["c-old"], "c-shared", "вопрос");
+        let (second, _) = journal(data, &[], "c-shared", "про c-mentioned");
+        // A trailing `/` of the base URL names the same server.
+        let in_use = |conversation: &str, except: &str| {
+            conversation_in_use(data, conversation, except, "http://x/")
+        };
+        // The same id on another server is another conversation.
+        let elsewhere = "http://other";
+        assert!(!conversation_in_use(data, "c-shared", &first, elsewhere));
+        assert!(in_use("c-shared", &first));
+        assert!(in_use("c-shared", &second));
+        // Left behind by `/new`: still the first journal's.
+        assert!(in_use("c-old", &second));
+        assert!(!in_use("c-old", &first));
+        // A mention in a message is not a use.
+        assert!(!in_use("c-mentioned", &first));
+        // A journal that cannot be read may use what it mentions.
+        let broken = journal_path(data, "20260101T000000Z-aaaaaa").unwrap();
+        fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        fs::write(&broken, "не журнал: c-lost\n").unwrap();
+        assert!(in_use("c-lost", &first));
+        assert!(!in_use("c-other", &first));
+    }
+}

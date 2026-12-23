@@ -1,0 +1,202 @@
+//! Keyboard routing for the approval dialog, the trust question and the session picker.
+
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use naparnik_core::protocol::{Event, Op};
+
+use super::trust::Answer;
+use super::{ANSWER_DELAY, App, AppEffect, ApprovalPrompt, BURST_GAP, Outcome, Picked};
+use crate::host::HostRequest;
+
+#[cfg(test)]
+mod timing;
+
+/// An early tick leaves the answer in place. A second press in the gap or a
+/// hidden dialog cancels it before the key can be consumed by e.g. scrolling.
+pub(super) fn take_answer<T>(
+    pending: &mut Option<(T, Instant)>,
+    now: Instant,
+    cancel: bool,
+) -> Option<T> {
+    if cancel {
+        *pending = None;
+        return None;
+    }
+    pending
+        .take_if(|(_, at)| now.saturating_duration_since(*at) >= BURST_GAP)
+        .map(|(answer, _)| answer)
+}
+
+impl App {
+    /// Opens the dialog of an [`Event::ApprovalRequested`] or an [`Event::Question`]; any other
+    /// event does nothing.
+    pub(super) fn open_approval(&mut self, event: Event) {
+        let Event::ApprovalRequested {
+            request_id,
+            call_id,
+            kind,
+            summary,
+            risk,
+            reason,
+            preview,
+            agent,
+            always,
+            ..
+        } = event
+        else {
+            return self.open_question(event);
+        };
+        let tool = self.tools.asker(call_id.as_deref(), &summary);
+        let prompt = ApprovalPrompt::new(request_id, kind, summary, risk, reason, preview, tool);
+        self.approval = Some(prompt.about_agent(agent).always_for(always));
+    }
+
+    /// Some dialog has the keyboard.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.approval.is_some()
+            || self.trust.is_some()
+            || self.resume.is_some()
+            || self.rewind.is_open()
+            || self.diff.is_some()
+            || self.themes.is_some()
+            || self.config.is_some()
+    }
+
+    /// Pasted text: to the approval's comment, else to the input field unless a dialog is open.
+    pub(super) fn paste(&mut self, text: &str) {
+        if let Some(approval) = &mut self.approval {
+            approval.paste(text);
+        } else if self.rewind.is_open() {
+            self.rewind.refuse_text();
+        } else if !self.dialog_open() {
+            self.rewind.disarm();
+            self.input.paste(text);
+        }
+    }
+
+    /// Gives the key to the dialog on the screen; `false`: none is open.
+    pub(super) fn dialog_key(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        burst: bool,
+        fx: &mut Vec<AppEffect>,
+    ) -> bool {
+        if self.approval.is_some() {
+            // Keys meant for the approval must not answer the trust question under it.
+            if let Some(trust) = &mut self.trust {
+                trust.select_leave();
+            }
+            self.approval_key(key, at, burst, fx);
+        } else if self.trust.is_some() {
+            self.trust_key(key, burst, fx);
+        } else if self.resume.is_some() {
+            self.resume_key(key, burst, fx);
+        } else if self.rewind.is_open() {
+            self.rewind_key(key, at, burst, fx);
+        } else if self.diff.is_some() {
+            self.diff_key(key);
+        } else if self.themes.is_some() {
+            self.theme_key(key, burst, fx);
+        } else if self.config.is_some() {
+            self.config_key(key, burst, fx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn trust_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) {
+        // Enter in a burst is a line break of pasted text.
+        if burst && key.code == KeyCode::Enter {
+            return;
+        }
+        let Some(trust) = &mut self.trust else {
+            return;
+        };
+        match trust.key(key) {
+            Answer::Open => return,
+            Answer::Left => {}
+            Answer::Given(yes) => fx.push(AppEffect::Host(HostRequest::TrustAnswer(yes))),
+        }
+        self.trust = None;
+    }
+
+    pub(super) fn send_pending(&mut self, now: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
+        let Some(approval) = &mut self.approval else {
+            return;
+        };
+        let cancel = burst || !approval.on_screen.get();
+        if let Some(decision) = take_answer(&mut approval.pending, now, cancel) {
+            self.answer_dialog(decision, fx);
+        }
+    }
+
+    pub(super) fn approval_key(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        burst: bool,
+        fx: &mut Vec<AppEffect>,
+    ) {
+        let Some(approval) = &mut self.approval else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The dialog has the keyboard: nothing reaches the input field meanwhile.
+        if key.code == KeyCode::Char('c') && ctrl {
+            self.close_dialog(fx);
+            if self.turn.is_some() {
+                self.ctrl_c(fx);
+            } else {
+                fx.push(AppEffect::SendOp(Op::Interrupt));
+            }
+            return;
+        }
+        // Scrolling a long command; not on screen whole: no key may answer it.
+        if approval.blocks_slash(key) || approval.scroll_key(key) || !approval.on_screen.get() {
+            return;
+        }
+        let shown = approval.shown_at.get().unwrap_or(at);
+        approval.shown_at.set(Some(shown));
+        if at.saturating_duration_since(shown) < ANSWER_DELAY {
+            return;
+        }
+        if burst {
+            approval.burst_key(key);
+            return;
+        }
+        if let Outcome::Decided(decision) = approval.key(key) {
+            approval.pending = Some((decision, at));
+        }
+    }
+
+    pub(super) fn resume_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) {
+        let Some(list) = &mut self.resume else {
+            return;
+        };
+        let rules = list.rules;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Pasted text neither chooses nor answers the question about a deletion.
+        if burst && (key.code == KeyCode::Enter || list.deleting) {
+            return;
+        }
+        if list.held_back(key, &self.removing) {
+            return;
+        }
+        let picked = if key.code == KeyCode::Char('c') && ctrl {
+            Picked::Closed
+        } else {
+            list.handle_key(key)
+        };
+        match picked {
+            Picked::Open => {}
+            Picked::Closed => self.resume = None,
+            Picked::Chosen(entry) if rules => self.open_rules(&entry.path, fx),
+            Picked::Chosen(entry) => self.resume_session(entry, fx),
+            Picked::Delete(path) => self.ask_removal(path, fx),
+            Picked::Archive(path) => fx.push(AppEffect::Host(HostRequest::ArchiveSession(path))),
+        }
+    }
+}

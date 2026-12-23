@@ -1,0 +1,184 @@
+//! What every command needs: directories, settings, the key and the client.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::bail;
+use naparnik_api::{Client, ClientBuilder};
+use naparnik_core::config::{
+    self, Dirs, FoundKey, LoadOptions, LoadedConfig, SettingsLayer, SystemEnv, WorkmateLayer,
+};
+use naparnik_core::session::SessionLock;
+
+use crate::cli::Cli;
+use crate::keypipe::{PipedKey, ProgramEnv};
+use crate::text;
+
+pub struct Context {
+    pub dirs: Dirs,
+    pub config: LoadedConfig,
+    /// The working directory of the run (`--cwd` or the current one), absolute.
+    pub cwd: PathBuf,
+    base_url: Option<String>,
+    /// `--workmate-workspace`.
+    workmate_workspace: Option<PathBuf>,
+    trust_project: bool,
+    /// `--add-dir`, absolute: added to the project of every session of this run.
+    pub(crate) add_dirs: Vec<PathBuf>,
+    /// The key from the pipe of the restart (`keypipe.rs`).
+    piped_key: PipedKey,
+    /// For a session in a copy of `--worktree`.
+    _copy: Option<SessionLock>,
+    #[cfg(test)]
+    pub(crate) key_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Context {
+    #[cfg(test)]
+    pub(crate) fn fixture(root: &Path, base: &str, key: &str) -> anyhow::Result<Self> {
+        let dirs = Dirs::from_bases(&root.join("settings"), &root.join("data"));
+        let cwd = root.join("project");
+        std::fs::create_dir_all(cwd.join(".git"))?;
+        let mut config = config::load(LoadOptions {
+            dirs: &dirs,
+            cwd: &cwd,
+            env: &std::collections::HashMap::new(),
+            args: &args_layer(Some(base.to_owned()), None),
+            trust_project: false,
+        })?;
+        config.settings.workmate.home = Some(root.join("user"));
+        Ok(Self {
+            dirs,
+            config,
+            cwd,
+            base_url: Some(base.to_owned()),
+            workmate_workspace: None,
+            trust_project: false,
+            add_dirs: Vec::new(),
+            piped_key: PipedKey::fixture(key),
+            _copy: None,
+            key_reads: Default::default(),
+        })
+    }
+
+    /// Loads directories and settings for the current directory; prints settings warnings to
+    /// stderr.
+    pub fn load(cli: &Cli) -> anyhow::Result<Self> {
+        Self::load_for(cli, None, false)
+    }
+
+    /// Like [`Context::load`], for `cwd` (relative to the current directory) and with the
+    /// project file trusted when `trust_project`.
+    pub fn load_for(cli: &Cli, cwd: Option<&Path>, trust_project: bool) -> anyhow::Result<Self> {
+        let current = std::env::current_dir()?;
+        let add_dirs = cli.add_dirs().iter().map(|dir| current.join(dir)).collect();
+        let cwd = match cwd {
+            Some(dir) => current.join(dir),
+            None => current,
+        };
+        if !cwd.is_dir() {
+            bail!("{}: {}", text::CWD_NOT_A_DIR, cwd.display());
+        }
+        let dirs = Dirs::system(&SystemEnv)?;
+        let args = args_layer(cli.base_url.clone(), cli.workmate_workspace.as_deref());
+        let config = load_config(&dirs, &cwd, &args, trust_project)?;
+        let copy = if cli.has_session() && !cli.copy_is_held {
+            crate::copy::hold(&dirs, &config.project_root)?
+        } else {
+            None
+        };
+        let ctx = Self {
+            config,
+            _copy: copy,
+            dirs,
+            cwd,
+            base_url: cli.base_url.clone(),
+            workmate_workspace: cli.workmate_workspace.clone(),
+            trust_project,
+            add_dirs,
+            piped_key: cli.piped_key.clone(),
+            #[cfg(test)]
+            key_reads: Default::default(),
+        };
+        if !matches!(cli.command, None | Some(crate::cli::Command::Resume { .. })) {
+            ctx.print_warnings();
+        }
+        Ok(ctx)
+    }
+
+    /// Loads the settings again (after the user settings changed).
+    pub fn reload(&mut self) -> anyhow::Result<()> {
+        let args = args_layer(self.base_url.clone(), self.workmate_workspace.as_deref());
+        self.config = load_config(&self.dirs, &self.cwd, &args, self.trust_project)?;
+        Ok(())
+    }
+
+    pub(crate) fn print_warnings(&self) {
+        for warning in &self.config.warnings {
+            eprintln!(
+                "{}: {}",
+                text::WARNING,
+                naparnik_core::display::sanitize(warning)
+            );
+        }
+    }
+
+    /// The environment for the key: `NAPARNIK_API_KEY` is the one the program started with, also
+    /// after the restart without it.
+    pub fn env(&self) -> ProgramEnv<'_> {
+        ProgramEnv {
+            piped: &self.piped_key,
+            #[cfg(test)]
+            key_reads: Some(&self.key_reads),
+        }
+    }
+
+    /// Finds the key (warnings go to stderr).
+    pub fn key(&self) -> Result<FoundKey, config::KeyLookupError> {
+        let found = config::find_key(&self.config.settings, &self.dirs, &self.env())?;
+        for warning in &found.warnings {
+            eprintln!(
+                "{}: {}",
+                text::WARNING,
+                naparnik_core::display::sanitize(warning)
+            );
+        }
+        Ok(found)
+    }
+
+    /// A client for the configured server with the found key.
+    pub fn client(&self) -> anyhow::Result<Client> {
+        let found = self.key()?;
+        self.client_with(found)
+    }
+
+    pub fn client_with(&self, found: FoundKey) -> anyhow::Result<Client> {
+        ClientBuilder::new(found.key)
+            .base_url(self.config.settings.base_url.clone())
+            .build()
+            .map_err(anyhow::Error::from)
+    }
+}
+
+/// The settings layer of the command line.
+fn args_layer(base_url: Option<String>, workmate_workspace: Option<&Path>) -> SettingsLayer {
+    SettingsLayer {
+        base_url,
+        workmate: workmate_workspace.map(WorkmateLayer::workspace),
+        ..SettingsLayer::default()
+    }
+}
+
+fn load_config(
+    dirs: &Dirs,
+    cwd: &Path,
+    args: &SettingsLayer,
+    trust_project: bool,
+) -> anyhow::Result<LoadedConfig> {
+    Ok(config::load(LoadOptions {
+        dirs,
+        cwd,
+        env: &SystemEnv,
+        args,
+        trust_project,
+    })?)
+}

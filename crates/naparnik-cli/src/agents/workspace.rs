@@ -1,0 +1,135 @@
+//! Where a code agent works: a copy of the project with a command sandbox of its own, and what
+//! is left of it at the end: a patch. The copy is removed once the patch is saved.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use naparnik_core::protocol::Event;
+use naparnik_core::sandbox::CommandSandbox;
+use naparnik_core::tool::ToolContext;
+use naparnik_tools::worktree::{self, Change, Worktree};
+
+use super::host::AgentHost;
+use super::runner::Status;
+use super::store::{Record, Store};
+use super::text;
+use crate::session::SandboxEnd;
+
+pub(super) struct Workspace {
+    tree: Worktree,
+    /// The top directory of the original repository.
+    top: PathBuf,
+    pub(super) sandbox: Arc<CommandSandbox>,
+    /// Closes the sandbox with the copy.
+    _sandbox_end: SandboxEnd,
+}
+
+/// What a code agent did, from git.
+#[derive(Debug)]
+pub(super) struct Work {
+    pub(super) files: Vec<Change>,
+    pub(super) patch: Saved,
+    /// Unapplied patches of other agents with files of this one: `(agent, files)`.
+    pub(super) overlaps: Vec<(String, Vec<String>)>,
+    /// How many untracked files the copy did not have, and the first of them.
+    pub(super) untracked: (usize, Vec<String>),
+}
+
+#[derive(Debug)]
+pub(super) enum Saved {
+    /// The agent changed nothing.
+    Empty,
+    Patch(Record),
+    /// The patch could not be saved: why and where the copy is.
+    Failed(String, PathBuf),
+}
+
+/// The top of the repository of `project`, whose copy is `tree`.
+fn top_of(project: &Path, tree: &Worktree) -> std::io::Result<PathBuf> {
+    let project = project.canonicalize()?;
+    let below = tree.project().strip_prefix(tree.root());
+    let depth = below.map_or(0, |path| path.components().count());
+    Ok(project.ancestors().nth(depth).unwrap_or(&project).into())
+}
+
+impl Workspace {
+    pub(super) async fn create(host: &Arc<AgentHost>, project: &Path) -> worktree::Result<Self> {
+        let tree = host.store.copy().await?;
+        let top = top_of(project, &tree)?;
+        let (host, copy, original) = (Arc::clone(host), tree.root().to_owned(), top.clone());
+        // The probe of the sandbox starts a process and waits for it.
+        let sandbox = tokio::task::spawn_blocking(move || (host.sandbox)(&copy, &original))
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            tree,
+            top,
+            _sandbox_end: SandboxEnd::new(Arc::clone(&sandbox)),
+            sandbox,
+        })
+    }
+
+    pub(super) fn project(&self) -> &Path {
+        self.tree.project()
+    }
+
+    /// The top of the copy, which its command sandbox leaves open too.
+    pub(super) fn copy(&self) -> &Path {
+        self.tree.root()
+    }
+
+    /// Saves the patch and removes the copy. The agent's engine has stopped.
+    pub(super) async fn finish(
+        self,
+        store: &Store,
+        title: &str,
+        status: &Status,
+        ctx: &ToolContext,
+    ) -> Work {
+        let mut files = Vec::new();
+        let made = worktree::finish(&self.tree, &Default::default()).await;
+        let saved = made.and_then(|patch| {
+            let partial = *status != Status::Done;
+            let saved = if patch.files.is_empty() {
+                Saved::Empty
+            } else {
+                Saved::Patch(store.save(&patch, partial, &self.top)?)
+            };
+            files = patch.files;
+            Ok(saved)
+        });
+        let patch = match saved {
+            Ok(saved) => {
+                if let Err(e) = worktree::remove(&self.tree, &Default::default()).await {
+                    ctx.emit(Event::Warning {
+                        message: text::copy_left(self.tree.root(), &e.to_string()),
+                    });
+                }
+                saved
+            }
+            Err(e) => Saved::Failed(e.to_string(), self.tree.root().to_owned()),
+        };
+        let mut overlaps = Vec::new();
+        if let Saved::Patch(own) = &patch {
+            // Nobody reads the result of a call that was interrupted.
+            if *status == Status::Stopped {
+                ctx.emit(Event::Notice {
+                    message: text::partial_patch(title, own),
+                });
+            }
+            for other in store.unapplied() {
+                let mut both = other.files;
+                both.retain(|file| own.files.contains(file));
+                if other.agent != own.agent && !both.is_empty() {
+                    overlaps.push((other.agent, both));
+                }
+            }
+        }
+        Work {
+            files,
+            patch,
+            overlaps,
+            untracked: (self.tree.untracked_count, self.tree.untracked_names.clone()),
+        }
+    }
+}

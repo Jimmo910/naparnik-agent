@@ -1,0 +1,502 @@
+//! The dialogue in the terminal UI (`naparnik-tui`): the same session setup as the line REPL
+//! (`repl.rs`), then the TUI's event loop until the user quits; the engine is shut down after.
+//!
+//! The trust dialog runs before starting the session or any servers.
+//!
+//! Slash commands that need more than the engine are served by [`Host`] on a task of its own.
+//! The project's files for the input field's `@` completion are listed on a blocking thread
+//! and sent to the app as [`HostReply::Files`].
+//! `/resume` ends the TUI's loop with the chosen session; it is switched to here as in the line
+//! REPL (retention protection, server check, a new engine on its journal, the old one shut
+//! down, the recap added) and the loop runs again with the same terminal and app. The input field's history
+//! (Up, Ctrl+R) is the project's history file ([`crate::field`]); the messages of a resumed
+//! session are added to it as the newest.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use naparnik_core::config::{EnvSource as _, SystemEnv};
+use naparnik_core::loops::LoopLimits;
+use naparnik_core::permissions::{PathGuard, PermissionPolicy, mode_label, shown_root};
+use naparnik_core::protocol::Op;
+use naparnik_core::session::{Journal, LockError};
+use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry};
+use naparnik_tui::input::{FileIndex, scan_files};
+use naparnik_tui::notify::Notifier;
+use naparnik_tui::stall::STALL_LOG_ENV;
+use naparnik_tui::terminal::{
+    AdaptiveTerminal, HostIo, await_removals, replay_transcript, with_notice,
+};
+use naparnik_tui::{App, Exit, TuiOptions};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::tui_host::Host;
+use crate::retention::Retention;
+
+use crate::cli::{Cli, SessionArgs};
+use crate::commands::repl::{self, Start};
+use crate::context::Context;
+use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, with_advice};
+use crate::history;
+use crate::session::{self, Session, Setup, Source};
+use crate::signals::Interrupts;
+use crate::text;
+
+pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<u8> {
+    let (mut ctx, journal) = repl::load(cli, args, start)?;
+    if !super::onboarding::permit_session(&ctx).await? {
+        return Ok(EXIT_OK);
+    }
+    if !ask_trust(&mut ctx).await? {
+        return Ok(EXIT_OK);
+    }
+    ctx.print_warnings();
+    let setup = Setup {
+        mode: args.mode,
+        max_rounds: args.max_rounds,
+        non_interactive: false,
+        persist_rules: true,
+        ignore_budget: false,
+        prefetch_budget: false,
+        yolo: args.yolo,
+    };
+    let recap = journal.as_ref().map(|l| history::recap_text(&l.journal));
+    let sent = journal.as_ref().map(|l| sent_messages(&l.journal));
+    let source = match journal {
+        Some(locked) => Source::Resume(Box::new(locked)),
+        None => Source::New { journal: true },
+    };
+    // Ctrl+C while the MCP servers start (the TUI is not up yet, so it is a signal): return
+    // normally as `exec` does, so that the runtime's shutdown drops the start and with it the
+    // children, instead of dying by the default action and leaving them behind.
+    let mut interrupts = Interrupts::new()?;
+    let notice = crate::mcp::starting_text(&ctx);
+    let start = session::start(&ctx, setup, source, session::Mcp::Start);
+    let mut session = tokio::select! {
+        session = with_notice(&notice, start) => session?,
+        () = interrupts.next() => {
+            eprintln!("\n{}", text::INTERRUPTED);
+            return Ok(EXIT_INTERRUPTED);
+        }
+    };
+    drop(interrupts);
+    let retention = session::start_retention(&ctx, &session);
+    let mode = session.mode;
+    let mut options = TuiOptions::from_env(mode, ctx.config.project_trusted);
+    options.confirmations = session.confirmations;
+    let mut app = session_app(options);
+    app.set_mouse(ctx.config.settings.tui.mouse);
+    app.set_startup_header(
+        &format!("Naparnik v{}", naparnik_core::VERSION),
+        text::STARTUP_PROVIDER,
+        &mode_label(mode, session.confirmations),
+        &crate::copy::place(&ctx),
+    );
+    super::look::apply(&ctx, &mut app);
+    if let Some(recap) = recap {
+        app.append_transcript_text(&recap);
+    }
+    let loops = LoopLimits::from(&ctx.config.settings.loops);
+    let stop_percent = ctx.config.settings.budget.stop_percent.get();
+    app.set_loops(loops, stop_percent, session.loop_pace.clone());
+    app.set_queue(session.handle.queue.clone());
+    app.set_background(session.background.clone());
+    app.set_workmate(std::sync::Arc::clone(&session.workmate));
+    crate::field::load_history(&ctx, &mut app);
+    if let Some(sent) = sent {
+        app.input.resume_history(sent);
+    }
+    let stall_log = stall_log_path();
+    let log = stall_log.as_deref();
+    let result = run_terminal(&ctx, setup, &retention, &mut session, &mut app, log).await;
+    let _ = session.handle.ops.send(Op::Shutdown);
+    session.close().await;
+    if result.is_err() {
+        // The screen is restored. Let the engine finish its journal and say how to continue.
+        let _ = tokio::time::timeout(SHUTDOWN_WAIT, &mut session.handle.task).await;
+        if session.journal_path.is_some() {
+            eprintln!("{} {}", text::SESSION_SAVED, session.session_id);
+        }
+    }
+    retention.finish().await;
+    app.prepare_transcript();
+    finish_with_replay(result, || replay_transcript(&app))
+}
+
+/// The app of a session: on the adaptive screen, its errors with what to do about them.
+fn session_app(options: TuiOptions) -> App {
+    let mut app = options.app();
+    app.set_adaptive_screen(true);
+    app.set_event_wording(with_advice);
+    app
+}
+
+/// The alternate screen is gone on a returned result. Replay once, without
+/// masking an earlier terminal/engine error or changing an interrupt's status.
+fn finish_with_replay(
+    result: anyhow::Result<u8>,
+    replay: impl FnOnce() -> std::io::Result<()>,
+) -> anyhow::Result<u8> {
+    let replayed = replay();
+    if matches!(result, Ok(EXIT_OK)) {
+        replayed?;
+    }
+    result
+}
+
+/// How long leaving the screen waits for a deletion asked for from `/resume`.
+const REMOVAL_WAIT: Duration = Duration::from_secs(10);
+
+/// A confirmed deletion is not dropped with the host: quitting and switching wait for its end,
+/// and say which one is not confirmed in time.
+async fn finish_removals(
+    terminal: &mut AdaptiveTerminal,
+    app: &mut App,
+    replies: &mut UnboundedReceiver<HostReply>,
+) {
+    if !app.removal_pending() {
+        return;
+    }
+    app.append_transcript_text(text::REMOVAL_WAITING);
+    // Only a notice: a screen that cannot be drawn does not stop the waiting.
+    let _ = terminal.redraw(app);
+    let unconfirmed = await_removals(app, replies, REMOVAL_WAIT).await;
+    for journal in unconfirmed {
+        let id = journal.file_stem().unwrap_or_default().to_string_lossy();
+        app.append_transcript_text(&format!("{} {id}", text::REMOVAL_UNCONFIRMED));
+    }
+}
+
+/// Keep one screen alive while replacing sessions; leaving it restores the shell before replay.
+async fn run_terminal(
+    ctx: &Context,
+    setup: Setup,
+    retention: &Retention,
+    session: &mut Session,
+    app: &mut App,
+    log: Option<&std::path::Path>,
+) -> anyhow::Result<u8> {
+    let mut terminal = AdaptiveTerminal::start(app)?;
+    let notify = ctx.config.settings.tui.notify;
+    terminal.notify(Notifier::new(notify, &SystemEnv, &ctx.config.project_root));
+    loop {
+        let (requests, request_rx) = unbounded_channel();
+        let (reply_tx, mut replies) = unbounded_channel();
+        let policy = session.handle.policy.clone();
+        let files = send_files(ctx.config.project_root.clone(), policy, reply_tx.clone());
+        let host = tokio::spawn(Host::new(ctx, session).serve(request_rx, reply_tx));
+        let exit = run_screen(&mut terminal, session, &requests, &mut replies, app, log).await;
+        files.abort();
+        finish_removals(&mut terminal, app, &mut replies).await;
+        host.abort();
+        match exit {
+            Ok(Exit::Resume(entry)) => {
+                // A `/fork` goes on in the mode it was made in.
+                let mode = app.take_fork_mode().or(setup.mode);
+                let setup = Setup { mode, ..setup };
+                let switched = tokio::select! {
+                    switched = switch(ctx, setup, retention, session, &entry, app) => switched,
+                    () = terminal.wait_for_interrupt() => break Ok(EXIT_INTERRUPTED),
+                };
+                match switched {
+                    Ok(Some(sent)) => app.input.resume_history(sent),
+                    Ok(None) => {}
+                    Err(e) => break Err(e),
+                }
+                app.status.mode = session.mode;
+                app.status.context_percent = None;
+                // The loops of the old session end with it.
+                let loops = LoopLimits::from(&ctx.config.settings.loops);
+                let stop_percent = ctx.config.settings.budget.stop_percent.get();
+                app.set_loops(loops, stop_percent, session.loop_pace.clone());
+                app.set_queue(session.handle.queue.clone());
+                app.set_background(session.background.clone());
+                app.set_workmate(std::sync::Arc::clone(&session.workmate));
+            }
+            Ok(Exit::Quit | Exit::Edit(_) | Exit::EditFile(_)) => break Ok(EXIT_OK),
+            Err(e) => break Err(e.into()),
+        }
+    }
+}
+
+/// The TUI's loop until it ends for good: the external editor is served on the way, while the
+/// host keeps serving what was asked before it.
+async fn run_screen(
+    terminal: &mut AdaptiveTerminal,
+    session: &mut Session,
+    requests: &UnboundedSender<HostRequest>,
+    replies: &mut UnboundedReceiver<HostReply>,
+    app: &mut App,
+    log: Option<&std::path::Path>,
+) -> std::io::Result<Exit> {
+    let ops = session.handle.ops.clone();
+    loop {
+        let io = HostIo {
+            requests,
+            replies: &mut *replies,
+        };
+        let events = &mut session.handle.events;
+        match terminal.run(&ops, events, io, app, log).await? {
+            Exit::Edit(text) => crate::field::edit_field(terminal, app, &text)?,
+            Exit::EditFile(path) => crate::field::edit_file(terminal, app, &path)?,
+            exit => return Ok(exit),
+        }
+    }
+}
+
+/// Lists the project's files on a blocking thread and sends them to the app; again when a
+/// directory is added to the project (`policy` knows them, and what is protected).
+fn send_files(
+    root: PathBuf,
+    mut policy: watch::Receiver<PermissionPolicy>,
+    tx: UnboundedSender<HostReply>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut listed: Option<Vec<PathBuf>> = None;
+        loop {
+            let guard = policy.borrow_and_update().guard().clone();
+            let added = guard.extra_roots().to_vec();
+            if listed.as_ref() != Some(&added) {
+                let root = root.clone();
+                let scan = tokio::task::spawn_blocking(move || project_files(&root, &guard));
+                if let Ok(index) = scan.await {
+                    let _ = tx.send(HostReply::Files(index));
+                }
+                listed = Some(added);
+            }
+            if policy.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// The files of the project by their relative paths and those of the added directories by their
+/// absolute ones, without what `guard` protects.
+fn project_files(root: &Path, guard: &PathGuard) -> FileIndex {
+    let mut index = scan_files(root, guard);
+    for dir in guard.extra_roots() {
+        let found = scan_files(dir, &guard.for_root(dir));
+        let dir = shown_root(dir);
+        for file in &found.paths {
+            index.push(format!("{dir}/{file}"));
+        }
+        index.truncated |= found.truncated;
+    }
+    index
+}
+
+/// The diagnostic log of a TUI that stops ticking (`naparnik_tui::stall`): off unless the
+/// variable names a file.
+fn stall_log_path() -> Option<PathBuf> {
+    SystemEnv
+        .var(STALL_LOG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// How long a switch waits for the old engine to stop.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// The messages the user sent in a journal, oldest first: the input field's history on resume.
+fn sent_messages(journal: &Journal) -> Vec<String> {
+    journal
+        .user_messages()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Switches to `entry` without leaving the screen. Reports recoverable issues in the transcript.
+async fn switch(
+    ctx: &Context,
+    setup: Setup,
+    retention: &Retention,
+    session: &mut Session,
+    entry: &ResumeEntry,
+    app: &mut App,
+) -> anyhow::Result<Option<Vec<String>>> {
+    if !retention.protect(&entry.session_id) {
+        app.append_transcript_text(text::REPL_RESUME_REMOVED);
+        return Ok(None);
+    }
+    let locked = match history::open(&entry.path) {
+        Ok(locked) => locked,
+        // Open in another process: stay in the current session.
+        Err(e) if e.downcast_ref::<LockError>().is_some() => {
+            app.append_transcript_text(&format!("{}: {e}", text::ERROR));
+            return Ok(None);
+        }
+        Err(e) => {
+            app.append_transcript_text(&format!(
+                "{}: {}: {e}",
+                text::ERROR,
+                text::REPL_RESUME_FAILED,
+            ));
+            return Ok(None);
+        }
+    };
+    if let Err(e) = history::check_server(&locked.journal, &ctx.config.settings.base_url) {
+        app.append_transcript_text(&format!("{}: {e}", text::ERROR));
+        return Ok(None);
+    }
+    let recap = history::recap_text(&locked.journal);
+    let sent = sent_messages(&locked.journal);
+    let mcp = session::Mcp::Reuse(std::sync::Arc::clone(&session.mcp));
+    let next = session::start(ctx, setup, Source::Resume(Box::new(locked)), mcp).await?;
+    let old = std::mem::replace(session, next);
+    if let Some(notice) = old.background.stop_notice() {
+        app.append_transcript_text(&notice);
+    }
+    let _ = old.handle.ops.send(Op::Shutdown);
+    old.background.close().await;
+    let _ = tokio::time::timeout(SHUTDOWN_WAIT, old.handle.task).await;
+    // The old session is closed: another process may open it now.
+    drop(old.lock);
+    app.reset_transcript_search_scope();
+    app.append_transcript_text(&recap);
+    app.follow_transcript_tail();
+    Ok(Some(sent))
+}
+
+async fn ask_trust(ctx: &mut Context) -> anyhow::Result<bool> {
+    let Some(question) = super::trust::trust_text(&ctx.config) else {
+        return Ok(true);
+    };
+    let mouse = ctx.config.settings.tui.mouse;
+    let Some(yes) = naparnik_tui::terminal::ask_trust(&question, mouse).await? else {
+        return Ok(false);
+    };
+    super::trust::answer(ctx, yes)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::{describe_error, every_kind};
+    use naparnik_api::ErrorKind;
+    use naparnik_core::config::PermissionMode;
+    use naparnik_core::protocol::{Event, Op};
+    use naparnik_core::session::{JournalRecord, SessionMeta};
+    use naparnik_tui::AppInput;
+
+    #[tokio::test]
+    async fn files_of_an_added_directory_are_offered_by_their_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        for file in ["proj/a.rs", "proj/keys/c.rs", "lib/src/b.rs", "lib/.env"] {
+            let file = base.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        let root = base.join("proj");
+        let rules = naparnik_core::config::PermissionRules::default();
+        let protected = vec![root.join("keys")];
+        let mut policy =
+            PermissionPolicy::new(PermissionMode::Ask, &rules, &root, protected).unwrap();
+        let (changes, watched) = watch::channel(policy.clone());
+        let (tx, mut rx) = unbounded_channel();
+        let task = send_files(root, watched, tx);
+        let first = rx.recv().await;
+        assert!(matches!(first, Some(HostReply::Files(i)) if i.paths == ["a.rs"]));
+        let lib = policy.add_root(&base.join("lib"), None, &[]).unwrap();
+        changes.send_replace(policy);
+        let expected = format!("{}/src/b.rs", shown_root(&lib));
+        let second = rx.recv().await;
+        assert!(
+            matches!(&second, Some(HostReply::Files(i)) if i.paths == ["a.rs", expected.as_str()]),
+            "{second:?}"
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn transcript_replay_does_not_mask_a_terminal_error_or_interrupt() {
+        let calls = std::cell::Cell::new(0);
+        let fail = || {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::other("replay error"))
+        };
+        let failure = finish_with_replay(Err(anyhow::anyhow!("terminal error")), fail);
+        assert_eq!(failure.unwrap_err().to_string(), "terminal error");
+        assert_eq!(
+            finish_with_replay(Ok(EXIT_INTERRUPTED), fail).unwrap(),
+            EXIT_INTERRUPTED
+        );
+        assert_eq!(
+            finish_with_replay(Ok(EXIT_OK), fail)
+                .unwrap_err()
+                .to_string(),
+            "replay error"
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// What the screen shows for an engine error of `kind` with the text "detail".
+    fn shown_error(kind: ErrorKind) -> String {
+        let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, true));
+        app.handle(AppInput::Resize(1000, 40));
+        let message = "detail".to_owned();
+        app.handle(AppInput::Engine(Event::Error { kind, message }));
+        let lines: Vec<String> = app.transcript().map(ToString::to_string).collect();
+        lines.join("\n")
+    }
+
+    /// Every advice `describe_error` gives is on the TUI's screen, for every kind of error.
+    #[test]
+    fn the_screen_says_what_to_do_about_every_kind_of_error() {
+        for kind in every_kind() {
+            let shown = shown_error(kind);
+            let expected = describe_error(kind, "detail");
+            assert!(shown.contains(&expected), "{kind:?}: {shown}");
+        }
+        let unauthorized = shown_error(ErrorKind::Unauthorized);
+        assert!(unauthorized.contains("naparnik login"), "{unauthorized}");
+        let tariff = shown_error(ErrorKind::NoActiveTariff);
+        assert!(tariff.contains("code.1c.ai/tokens"), "{tariff}");
+        let network = shown_error(ErrorKind::Network);
+        assert!(network.contains(text::NETWORK_HINT), "{network}");
+    }
+
+    /// Up in a resumed session brings back what was sent in it.
+    #[test]
+    fn a_resumed_session_brings_its_sent_messages_into_the_input_history() {
+        let event = |event| JournalRecord::Event {
+            ts: String::new(),
+            event,
+        };
+        let journal = Journal {
+            path: PathBuf::from("/x.jsonl"),
+            meta: SessionMeta::new(PathBuf::from("/p"), PathBuf::from("/p"), "u".into()),
+            records: vec![
+                JournalRecord::Op {
+                    ts: String::new(),
+                    op: Op::UserInput {
+                        text: "первый".into(),
+                    },
+                },
+                event(Event::UserMessage {
+                    text: "первый".into(),
+                }),
+                event(Event::AssistantMessage {
+                    uuid: "a".into(),
+                    text: "ответ".into(),
+                    tool_calls: Vec::new(),
+                }),
+                event(Event::UserMessage {
+                    text: "второй\nстрокой".into(),
+                }),
+            ],
+            last_state: None,
+            warnings: Vec::new(),
+        };
+        let sent = sent_messages(&journal);
+        assert_eq!(sent, ["первый", "второй\nстрокой"]);
+        let mut app: App = TuiOptions::from_env(PermissionMode::Ask, true).app();
+        app.input.set_history(sent);
+        assert_eq!(app.input.history(), ["первый", "второй\nстрокой"]);
+    }
+}

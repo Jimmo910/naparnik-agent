@@ -1,0 +1,375 @@
+//! MCP client: the servers of `[mcp_servers.<name>]` (child processes over stdio, or streamable
+//! HTTP endpoints) and their tools as client tools named `mcp__<server>__<tool>`.
+//!
+//! [`McpManager::start`] starts every enabled server in parallel, each bounded by its
+//! `startup_timeout`. A server of the project file starts only in a trusted project. A server that
+//! fails to start gives one warning and no tools. A server offers at most
+//! [`MAX_TOOLS_PER_SERVER`] tools, each with at most [`MAX_SCHEMA_CHARS`] characters of schema;
+//! the rest, and tools whose names collide after sanitizing, are dropped with one warning each.
+//! [`McpManager::tools`] gives the tools to register;
+//! [`McpManager::status`] the lines for `naparnik mcp list`, `/mcp` and `doctor`;
+//! [`McpManager::shutdown`] (and `Drop`) stop the children with their process trees.
+//!
+//! Every MCP tool has [`naparnik_core::protocol::Risk::Network`]: asked in `ask` and `auto-edit`,
+//! denied in `plan`, allowed in `full-auto` (the server's `readOnlyHint` is not trusted).
+//!
+//! Before every start of a stdio server, restarts included (`launch.rs`): a server of the project
+//! file starts only while the project files its command names are the trusted ones, a server with
+//! `sandbox = true` only in the sandbox ([`McpStartOptions::sandbox`]).
+//!
+//! In a trusted project a server on this computer also gets the MCP roots (`roots.rs`): the
+//! project and the directories of `/add-dir` ([`McpManager::set_added_dirs`]).
+
+mod command;
+mod launch;
+mod model_text;
+mod roots;
+mod server;
+mod stderr;
+mod text;
+mod tool;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use naparnik_core::config::{EnvSource, FilePins, McpServerConfig, McpServers, McpSource};
+use naparnik_core::display::sanitize;
+use naparnik_core::sandbox::{BackgroundWatch, CommandSandbox, CommandWatch};
+use naparnik_core::tool::Tool;
+
+use roots::Roots;
+pub use server::{MAX_RESTARTS, McpServerState};
+use server::{Server, StartContext};
+pub use tool::{
+    MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, schema_chars,
+    tool_name,
+};
+
+/// Total size of all MCP tool definitions above which `doctor`, `/mcp` and the session start
+/// warn.
+pub const DEFINITIONS_WARN_CHARS: usize = 20_000;
+/// Tools offered from one server at most; the rest are dropped with a warning.
+pub const MAX_TOOLS_PER_SERVER: usize = 100;
+/// Characters of one tool's schema JSON at most; a bigger tool is dropped with a warning.
+pub const MAX_SCHEMA_CHARS: usize = 20_000;
+/// Longest list of dropped duplicate names in a warning, in characters.
+const MAX_NAMES_CHARS: usize = 300;
+
+/// What starting the servers needs besides their settings.
+pub struct McpStartOptions {
+    /// Relative `cwd` of a server is resolved against it; the default `cwd` of a child.
+    pub project_root: PathBuf,
+    /// Project-file servers start only when this is `true`, and only then any server gets roots.
+    pub project_trusted: bool,
+    /// The project is in `trusted_projects`, but its settings file changed since the trust
+    /// (`LoadedConfig::trust_change`): its servers are [`McpServerState::TrustChanged`].
+    pub trust_changed: bool,
+    /// Where `${VAR}` references are looked up (the process environment in the program).
+    pub env: Arc<dyn EnvSource + Send + Sync>,
+    /// The project files that the project's commands name, as they were trusted
+    /// (`LoadedConfig::trusted_files`).
+    pub trusted_files: FilePins,
+    /// Where servers with `sandbox = true` run. The manager is its only user and closes it: the
+    /// servers outlive a session that `/resume` replaces, and with it the sandbox of its commands.
+    pub sandbox: Arc<CommandSandbox>,
+    /// The variables of this process that [`Self::sandbox`] hides from its processes.
+    pub hidden_env: Vec<String>,
+}
+
+/// One server for `naparnik mcp list`, `/mcp` and `doctor`. No secret in any field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub source: McpSource,
+    /// `stdio` or `http`.
+    pub transport: &'static str,
+    /// Whether it runs in the sandbox, in words (`McpTransport::sandbox_label`).
+    pub sandbox: Option<&'static str>,
+    /// The variables of our environment it gets, by name (`McpTransport::variables_label`).
+    pub variables: Option<String>,
+    pub state: McpServerState,
+    /// Tools offered to the model (after `tools_allow` / `tools_deny`).
+    pub tool_count: usize,
+    /// Characters of those tool definitions ([`definition_chars`]).
+    pub definition_chars: usize,
+    /// Process id of the child (stdio servers that started).
+    pub pid: Option<u32>,
+}
+
+/// The MCP servers of a session.
+pub struct McpManager {
+    servers: Vec<Arc<Server>>,
+    tools: Vec<Arc<McpTool>>,
+    warnings: Vec<String>,
+    sandbox: Arc<CommandSandbox>,
+    /// The roots its local servers are given; `None` in a project that is not trusted.
+    roots: Option<Arc<Roots>>,
+    /// The sandbox knows of its servers as of a command in the background, from before the first
+    /// one starts: what appears meanwhile may be the user's work, so it is only reported
+    /// ([`Server::sandbox_notice`]). In this order: the command ends first.
+    _watch: Option<(CommandWatch, BackgroundWatch)>,
+}
+
+/// What a server that was started gave, with its place in the list.
+type Started = (usize, Result<Vec<rmcp::model::Tool>, String>);
+
+/// Starts those of `servers` that may start, in parallel; the results in the order of the list.
+async fn start_all(
+    servers: &[Arc<Server>],
+    project_trusted: bool,
+    trust_changed: bool,
+) -> Vec<Started> {
+    let mut starts = tokio::task::JoinSet::new();
+    for (index, server) in servers.iter().enumerate() {
+        if !server.config.enabled {
+            server.set_state(McpServerState::Disabled);
+            continue;
+        }
+        if server.config.source == McpSource::Project && !project_trusted {
+            server.set_state(if trust_changed {
+                McpServerState::TrustChanged
+            } else {
+                McpServerState::Untrusted
+            });
+            continue;
+        }
+        let server = Arc::clone(server);
+        starts.spawn(async move { (index, server.start().await) });
+    }
+    let mut listed = Vec::new();
+    while let Some(joined) = starts.join_next().await {
+        listed.extend(joined.ok());
+    }
+    listed.sort_by_key(|(index, _)| *index);
+    listed
+}
+
+/// Adds the tools of `server` that are allowed and within the limits; one warning for those over
+/// the limits and one for names that are taken.
+fn offer(
+    server: &Arc<Server>,
+    remote_tools: &[rmcp::model::Tool],
+    tools: &mut Vec<Arc<McpTool>>,
+    warnings: &mut Vec<String>,
+) {
+    let mut offered = 0;
+    let mut over_limits = 0;
+    let mut duplicates: Vec<&str> = Vec::new();
+    for remote in remote_tools
+        .iter()
+        .filter(|t| server.config.tool_enabled(&t.name))
+    {
+        let tool = McpTool::new(Arc::clone(server), remote);
+        let spec = tool.spec();
+        if schema_chars(&spec) > MAX_SCHEMA_CHARS {
+            over_limits += 1;
+        } else if tools.iter().any(|t| t.spec().name == spec.name) {
+            duplicates.push(&remote.name);
+        } else if offered >= MAX_TOOLS_PER_SERVER {
+            over_limits += 1;
+        } else {
+            offered += 1;
+            tools.push(Arc::new(tool));
+        }
+    }
+    if over_limits > 0 {
+        warnings.push(format!(
+            "{} {}: {} {over_limits} ({} {MAX_TOOLS_PER_SERVER} {} {MAX_SCHEMA_CHARS} {})",
+            text::SERVER,
+            server.name(),
+            text::TOOLS_DROPPED,
+            text::TOOLS_LIMIT,
+            text::TOOLS_LIMIT_AND,
+            text::TOOLS_LIMIT_END
+        ));
+    }
+    if !duplicates.is_empty() {
+        warnings.push(format!(
+            "{} {}: {}: {}",
+            text::SERVER,
+            server.name(),
+            text::DUPLICATES_DROPPED,
+            names_list(&duplicates)
+        ));
+    }
+}
+
+impl McpManager {
+    /// Starts the enabled servers in parallel; returns when each has started or failed (at most
+    /// the longest `startup_timeout`). Never fails: problems become [`McpManager::warnings`].
+    pub async fn start(servers: &McpServers, options: McpStartOptions) -> Self {
+        let (project_trusted, trust_changed) = (options.project_trusted, options.trust_changed);
+        let sandbox = Arc::clone(&options.sandbox);
+        let watch = sandbox
+            .is_active()
+            .then(|| (sandbox.command_starts(), sandbox.background_starts()));
+        let roots = project_trusted.then(|| Arc::new(Roots::new(options.project_root.clone())));
+        let servers = not_started(servers, options, roots.clone());
+
+        let mut tools: Vec<Arc<McpTool>> = Vec::new();
+        let mut warnings = Vec::new();
+        for (index, result) in start_all(&servers, project_trusted, trust_changed).await {
+            let Some(server) = servers.get(index) else {
+                continue;
+            };
+            match result {
+                Ok(remote) => {
+                    // The error of one that failed has these lines already.
+                    for line in launch::hidden_args(server, &sandbox) {
+                        warnings.push(format!("{} {}: {line}", text::SERVER, server.name()));
+                    }
+                    offer(server, &remote, &mut tools, &mut warnings);
+                }
+                Err(error) => warnings.push(format!(
+                    "{} {}: {}: {error}",
+                    text::SERVER,
+                    server.name(),
+                    text::START_FAILED
+                )),
+            }
+        }
+        Self {
+            servers,
+            tools,
+            warnings,
+            sandbox,
+            roots,
+            _watch: watch,
+        }
+    }
+
+    /// The directories added to the project (`/add-dir`), replacing the earlier ones. Running
+    /// servers that have the roots are told when the list changes, all at once: a hanging one
+    /// holds up neither the others nor, for more than a few seconds, the caller.
+    pub async fn set_added_dirs(&self, dirs: &[PathBuf]) {
+        let Some(roots) = &self.roots else {
+            return;
+        };
+        if roots.set_added(dirs) {
+            let mut notices = tokio::task::JoinSet::new();
+            for server in &self.servers {
+                let server = Arc::clone(server);
+                notices.spawn(async move { server.roots_changed().await });
+            }
+            while notices.join_next().await.is_some() {}
+        }
+    }
+
+    /// The tools to register, `mcp__<server>__<tool>`, in server-name order.
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.tools
+            .iter()
+            .map(|t| Arc::clone(t) as Arc<dyn Tool>)
+            .collect()
+    }
+
+    /// One line per server that failed to start and per path in `args` that its sandbox hides (no
+    /// secrets).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// All configured servers, in name order.
+    pub fn status(&self) -> Vec<McpServerStatus> {
+        self.servers
+            .iter()
+            .map(|server| {
+                let own: Vec<&Arc<McpTool>> = self
+                    .tools
+                    .iter()
+                    .filter(|t| t.server_name() == server.name())
+                    .collect();
+                McpServerStatus {
+                    name: server.name().to_owned(),
+                    source: server.config.source,
+                    transport: server.config.transport.kind(),
+                    sandbox: server.config.transport.sandbox_label(),
+                    variables: server.config.transport.variables_label(),
+                    state: server.state(),
+                    tool_count: own.len(),
+                    definition_chars: own.iter().map(|t| definition_chars(&t.spec())).sum(),
+                    pid: server.pid(),
+                }
+            })
+            .collect()
+    }
+
+    /// Characters of all MCP tool definitions; warn above [`DEFINITIONS_WARN_CHARS`].
+    pub fn total_definition_chars(&self) -> usize {
+        self.tools.iter().map(|t| definition_chars(&t.spec())).sum()
+    }
+
+    /// The warning for the session start when [`Self::total_definition_chars`] is above
+    /// [`DEFINITIONS_WARN_CHARS`].
+    pub fn definitions_warning(&self) -> Option<String> {
+        let total = self.total_definition_chars();
+        (total > DEFINITIONS_WARN_CHARS).then(|| {
+            format!(
+                "{} {total} {} {DEFINITIONS_WARN_CHARS}{}",
+                text::DEFINITIONS_TOO_BIG,
+                text::DEFINITIONS_OVER,
+                text::DEFINITIONS_HINT
+            )
+        })
+    }
+
+    /// Closes every connection, stops the children with their process trees and closes the sandbox.
+    pub async fn shutdown(&self) {
+        let mut stops = tokio::task::JoinSet::new();
+        for server in &self.servers {
+            let server = Arc::clone(server);
+            stops.spawn(async move { server.shutdown().await });
+        }
+        while stops.join_next().await.is_some() {}
+        self.sandbox.close();
+    }
+}
+
+/// The servers of the settings, before any of them starts.
+fn not_started(
+    servers: &McpServers,
+    options: McpStartOptions,
+    roots: Option<Arc<Roots>>,
+) -> Vec<Arc<Server>> {
+    let context = Arc::new(StartContext {
+        project_root: options.project_root,
+        env: options.env,
+        trusted_files: options.trusted_files,
+        sandbox: options.sandbox,
+        hidden_env: options.hidden_env,
+        roots,
+    });
+    let server = |config: &McpServerConfig| Server::new(config.clone(), Arc::clone(&context));
+    servers.values().map(server).map(Arc::new).collect()
+}
+
+/// The server's own tool names, comma-separated, control characters escaped, cut to
+/// [`MAX_NAMES_CHARS`].
+fn names_list(names: &[&str]) -> String {
+    let joined = sanitize(&names.join(", ")).into_owned();
+    if joined.chars().count() <= MAX_NAMES_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(MAX_NAMES_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+impl McpManager {
+    /// Kills what is still running without waiting (process group / job object): for an exit
+    /// that runs no destructors (`std::process::exit`), and for `Drop`.
+    pub fn kill_now(&self) {
+        for server in &self.servers {
+            server.kill_now();
+        }
+        self.sandbox.close();
+    }
+}
+
+impl Drop for McpManager {
+    /// Kills what is still running without waiting (process group / job object), e.g. on a
+    /// panic or Ctrl+C that skipped [`McpManager::shutdown`].
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}

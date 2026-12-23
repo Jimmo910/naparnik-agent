@@ -1,0 +1,194 @@
+# CI of every pull request into main, every push to main and manual runs, on GitHub-hosted runners only (never
+# self-hosted: a pull request from a stranger must not run on anybody's own machine). What each job checks:
+# docs/QUALITY-GATES.md, section "CI". The jobs call the project scripts (scripts/check.sh parts, scripts/pty-smoke.sh,
+# scripts/sonar.sh); they do not repeat their commands. No job gets the 1C:Naparnik API key: the tests use mock
+# servers only.
+# Rules of this file: only actions of GitHub itself, every `uses:` pinned to a full commit SHA; every downloaded tool
+# pinned to a version and a SHA-256; values from the event (branch names, titles) reach `run:` only through `env:`; no
+# pull_request_target; minimal permissions; a timeout on every job; no secret for a pull request from a fork.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NAPARNIK_LOCKED: "1"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  quality:
+    name: quality (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Tools (gitleaks, cargo-deny)
+        env:
+          GITLEAKS_URL: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          DENY_URL: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 3 -o gitleaks.tar.gz "$GITLEAKS_URL"
+          curl -fsSL --retry 3 -o cargo-deny.tar.gz "$DENY_URL"
+          printf '%s  %s\n' "$GITLEAKS_SHA256" gitleaks.tar.gz "$DENY_SHA256" cargo-deny.tar.gz | sha256sum --check --strict
+          tar -xzf gitleaks.tar.gz gitleaks
+          tar -xzf cargo-deny.tar.gz --strip-components=1
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustc -vV
+      # selfcheck (architecture: layers, sizes, global state), git-guard and its self-test, the self-tests of sonar.sh
+      # and of the release scripts, cargo fmt --check, clippy -D warnings, cargo deny. The secret scan of git-guard is
+      # required here: without gitleaks the step fails instead of skipping.
+      - name: Quality checks (scripts/check.sh --part quality)
+        env:
+          NAPARNIK_REQUIRE_GITLEAKS: "1"
+          GIT_GUARD_TEST_REQUIRE_GITLEAKS: "1"
+        run: bash scripts/check.sh --part quality
+
+  build-test-linux:
+    name: build and test (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # The real sandbox tests (bwrap) must run: a test that would skip fails instead.
+      NAPARNIK_REQUIRE_SANDBOX_TESTS: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # mingw: the C code of ring in the check for Windows; tmux: one sandbox test runs it.
+      - name: Packages (bubblewrap, mingw, tmux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap gcc-mingw-w64-x86-64 tmux
+      # Ubuntu 24.04 forbids user namespaces to programs without an AppArmor profile, and bwrap has none: without this
+      # setting it cannot start. The last two lines fail when the sandbox tests would have nothing to test: bwrap must
+      # work, and the kernel must have Landlock (its tests skip silently where it is missing).
+      - name: Allow user namespaces (the command sandbox)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-all true
+          grep -w landlock /sys/kernel/security/lsm
+      - name: Toolchain (rust-toolchain.toml)
+        run: |
+          rustc -vV
+          rustup target add x86_64-pc-windows-gnu
+      # cargo check -p naparnik-cli, cargo test --workspace, cargo check for x86_64-pc-windows-gnu.
+      - name: Build and test (scripts/check.sh --part build-test --windows)
+        run: bash scripts/check.sh --part build-test --windows
+      - name: TUI pty smoke test (scripts/pty-smoke.sh)
+        run: bash scripts/pty-smoke.sh
+
+  build-test-macos:
+    name: build and test (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # The real sandbox tests (sandbox-exec) must run: a test that would skip fails instead.
+      NAPARNIK_REQUIRE_SANDBOX_TESTS: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustc -vV
+      - name: Tests (cargo test --workspace)
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: TUI pty smoke test (scripts/pty-smoke.sh)
+        run: bash scripts/pty-smoke.sh
+
+  build-test-windows:
+    name: build and test (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        # One cargo command per step, so the step's exit code is exactly cargo's.
+        shell: cmd
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustc -vV
+      - name: Build (cargo build -p naparnik-cli)
+        run: cargo build -p naparnik-cli --locked
+      - name: Build the tests (cargo test --workspace --no-run)
+        run: cargo test --workspace --locked --no-run
+      # The tests of the command sandbox compare access lists. In the runner's own TEMP the lists of new files are not
+      # marked as inherited, as they are in a usual user's directory; in this one they are.
+      - name: Temporary directory of the tests
+        run: |
+          mkdir "%USERPROFILE%\test-temp" || exit /b 1
+          icacls "%USERPROFILE%\test-temp" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "%USERNAME%:(OI)(CI)M" || exit /b 1
+          echo TEMP=%USERPROFILE%\test-temp>>"%GITHUB_ENV%"
+          echo TMP=%USERPROFILE%\test-temp>>"%GITHUB_ENV%"
+      # login_rejects_empty_input waits for console input forever on Windows. labels_of_the_user_come_back needs a user
+      # who may not set an integrity label; the runner's user is an administrator and always may.
+      - name: Tests (cargo test --workspace)
+        run: cargo test --workspace --locked --no-fail-fast -- --skip login_rejects_empty_input --skip labels_of_the_user_come_back
+
+  sonar:
+    name: sonar
+    # Only the repository's own branches: a pull request from a fork gets no token.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Until the owner has set up SonarQube Cloud (docs/QUALITY-GATES.md, section "CI") the job says so and passes.
+      - name: Is SonarQube Cloud set up
+        id: setup
+        env:
+          HAS_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+          HAS_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION != '' }}
+          HAS_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY != '' }}
+        run: |
+          if [[ "$HAS_TOKEN $HAS_ORGANIZATION $HAS_PROJECT_KEY" == "true true true" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::SonarQube Cloud skipped, not set up (secret SONAR_TOKEN: $HAS_TOKEN, variable SONAR_ORGANIZATION: $HAS_ORGANIZATION, variable SONAR_PROJECT_KEY: $HAS_PROJECT_KEY)"
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.setup.outputs.ready == 'true'
+        with:
+          # Full history: the new code of a pull request is computed against main.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scanner (sonar-scanner-cli)
+        if: steps.setup.outputs.ready == 'true'
+        env:
+          SCANNER: sonar-scanner-cli-8.5.0.16571-linux-x64
+          SCANNER_SHA256: 62a200079f5ed38682e59ce5fb507f75b7a3c8dd672cfaf647be15a2406422cd
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o scanner.zip "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/$SCANNER.zip"
+          printf '%s  scanner.zip\n' "$SCANNER_SHA256" | sha256sum --check --strict
+          unzip -q scanner.zip -d scanner
+          dirname "$RUNNER_TEMP"/scanner/*/bin/sonar-scanner >> "$GITHUB_PATH"
+      # The scanner itself reads the pull request or branch from the GitHub Actions environment, and SonarQube Cloud
+      # comments on the pull request. Fails when the quality gate is red.
+      - name: Analysis and quality gate (scripts/sonar.sh)
+        if: steps.setup.outputs.ready == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+        run: bash scripts/sonar.sh

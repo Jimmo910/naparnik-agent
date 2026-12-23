@@ -1,0 +1,75 @@
+//! Screen texts of `naparnik acp` (Russian): what the editor shows and what goes to stderr.
+
+use naparnik_core::config::PermissionMode;
+
+pub(super) const TERMINAL_HINT: &str = "Это сервер ACP для редакторов: он ждёт сообщений протокола в stdin. \
+     Подключите его в настройках редактора, а для работы в терминале запустите naparnik. Выход: Ctrl+C.";
+
+pub(super) const NOT_JSON: &str = "сообщение не разобрано: это не JSON";
+pub(super) const TOO_LONG: &str = "сообщение слишком длинное";
+pub(super) const NOT_A_MESSAGE: &str = "это не сообщение JSON-RPC 2.0";
+pub(super) const NOT_INITIALIZED: &str = "сначала нужен запрос initialize";
+pub(super) const UNKNOWN_METHOD: &str = "метод не поддерживается:";
+pub(super) const BAD_VERSION: &str = "нужна версия протокола: protocolVersion, целое число";
+pub(super) const BAD_CWD: &str = "cwd: нужен полный путь к существующему каталогу";
+pub(super) const NO_AUTH_METHODS: &str =
+    "вход через редактор не поддерживается: выполните naparnik login в терминале";
+pub(super) const UNKNOWN_SESSION: &str = "такой сессии нет";
+pub(super) const NO_PAST_SESSION: &str = "в этом каталоге нет такой сессии";
+pub(super) const BAD_CURSOR: &str =
+    "cursor: список сессий отдаётся целиком, продолжения у него нет";
+pub(super) const HISTORY_CUT: &str = "Беседа длинная, её начало здесь не показано.";
+pub(super) const NEW_CONVERSATION: &str = "Начат новый диалог.";
+pub(super) const NO_ATTACHMENTS: &str =
+    "Эта команда не принимает вложения: отправьте её отдельным сообщением.";
+/// What a `.workmate` command or a skill takes.
+pub(super) const ARGUMENTS: &str = "аргументы";
+pub(super) const BUSY: &str = "предыдущий запрос этой сессии ещё выполняется";
+pub(super) const EMPTY_PROMPT: &str = "пустой запрос";
+pub(super) const BAD_CONTENT: &str =
+    "поддерживаются только текст и ссылки на файлы, без изображений, звука и двоичных данных";
+
+pub(super) const OUTPUT_LOST: &str = "клиент не принимает сообщения, соединение считается закрытым";
+pub(super) const HIDDEN_CHARS: &str = "Внимание: в тексте правки есть невидимые или управляющие символы \
+     (например, смены направления письма), в показанном diff их может быть не видно.";
+
+pub(super) fn file_closed(name: &str) -> String {
+    format!("Файл закрыт как секретный, его содержимое модели не отправлено: {name}")
+}
+
+/// `name`: with the slash.
+pub(super) fn only_in_terminal(name: &str) -> String {
+    format!("Команда {name} работает только в терминале.")
+}
+
+pub(super) const NOT_TRUSTED: &str = "Проект не отмечен как доверенный: разрешения из его настроек, хуки, проверки, \
+     агенты и серверы MCP не действуют. Чтобы решить, доверять ли ему, один раз запустите naparnik \
+     в каталоге проекта в терминале, затем начните здесь новую сессию.";
+
+pub(super) const YES: &str = "Да";
+pub(super) const YES_CONTINUE: &str = "Продолжить";
+pub(super) const YES_UNSANDBOXED: &str = "Да, запустить без песочницы";
+pub(super) const ALWAYS: &str = "Да, всегда";
+pub(super) const ALWAYS_SERVER_TOOL: &str = "Да, этот инструмент до конца сессии";
+pub(super) const NO: &str = "Нет";
+pub(super) const NO_STOP: &str = "Остановить";
+
+pub(super) fn bad_mode(offered: &[PermissionMode]) -> String {
+    let names: Vec<&str> = offered.iter().map(|mode| mode.as_str()).collect();
+    format!("такого режима здесь нет, доступны: {}", names.join(", "))
+}
+
+pub(super) fn servers_ignored(count: usize) -> String {
+    format!(
+        "Серверы MCP от редактора не запускаются (их {count}): опишите нужные в настройках Напарника"
+    )
+}
+
+pub(super) fn mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Plan => "Только чтение (plan)",
+        PermissionMode::Ask => "С вопросами (ask)",
+        PermissionMode::AutoEdit => "Правки без вопросов (auto-edit)",
+        PermissionMode::FullAuto => "Правки и команды без вопросов (full-auto)",
+    }
+}

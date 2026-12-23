@@ -1,0 +1,126 @@
+//! Paths as the OS resolves them, and the protected ones of the guard (the program's own files,
+//! the home secrets of the sandbox list).
+
+use std::path::{Component, Path, PathBuf};
+
+use super::{PathGuard, components_under};
+
+/// `path` resolved against `cwd`, with symlinks followed for every existing prefix and `.`/`..`
+/// applied in order; components that do not exist yet are appended as they are.
+pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
+    resolve_links(path, cwd, |_| {})
+}
+
+/// [`resolve_path`], telling `link` every path it replaces by another one (a link, another
+/// spelling of the name), as it was before.
+fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                if let Ok(real) = std::fs::canonicalize(&out) {
+                    if real != out {
+                        link(&out);
+                    }
+                    out = real;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// macOS: its file systems usually ignore case, so a protected path is found in any spelling
+/// (Windows: [`components_under`] does that itself).
+pub(super) fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+impl PathGuard {
+    /// `path` (absolute or relative to `cwd`) is a protected file or lies in a protected
+    /// directory. Directory walkers do not enter such a directory.
+    pub fn is_protected(&self, path: &Path, cwd: &Path) -> bool {
+        self.resolve_protected(path, cwd).1
+    }
+
+    /// `path` resolved, and whether it is protected: where it lands, or a link on the way that
+    /// lies in a protected place and leads out of it (`~/.kube/config` -> elsewhere).
+    pub(super) fn resolve_protected(&self, path: &Path, cwd: &Path) -> (PathBuf, bool) {
+        let mut links = Vec::new();
+        let resolved = resolve_links(path, cwd, |link| links.push(link.to_path_buf()));
+        let lands = self.in_copy(&resolved);
+        let through = |link: &PathBuf| self.covers(link, lands || self.in_copy(link));
+        let protected = self.covers(&resolved, lands) || links.iter().any(through);
+        (resolved, protected)
+    }
+
+    /// The resolved `path` lies in the copy of the project this guard is for.
+    fn in_copy(&self, path: &Path) -> bool {
+        let copy = self.copy.as_deref();
+        copy.is_some_and(|copy| components_under(path, copy).is_some())
+    }
+
+    /// `place` is a directory above the copy: the program's own directory, in which the copies lie
+    /// (macOS and Windows: also that of the settings). As the sandbox does
+    /// ([`crate::sandbox::SandboxPolicy::project_in_data_dir`]), it is closed around the copy only.
+    fn is_around_copy(&self, place: &Path) -> bool {
+        let below = |copy: &Path| components_under(&folded(copy), &folded(place));
+        let below = self.copy.as_deref().and_then(below);
+        below.is_some_and(|rest| !rest.is_empty())
+    }
+
+    /// [`PathGuard::is_protected`] for the entries of a walk of the project root that follows no
+    /// link, each given by its path below the root. No call of the file system, and only the
+    /// places such a walk can meet are compared (in an ordinary project none), so it costs next
+    /// to nothing on a big tree.
+    pub fn walk_check(&self) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
+        let root = self.root.clone();
+        let base = folded(&root);
+        let in_copy = self.in_copy(&root);
+        let places: Vec<PathBuf> = self
+            .protected
+            .iter()
+            .filter(|place| !(in_copy && self.is_around_copy(place)))
+            .map(|place| folded(place))
+            .filter(|place| {
+                components_under(place, &base).is_some() || components_under(&base, place).is_some()
+            })
+            .collect();
+        move |below: &Path| {
+            if places.is_empty() {
+                return false;
+            }
+            let path = folded(&root.join(below));
+            places
+                .iter()
+                .any(|place| components_under(&path, place).is_some())
+        }
+    }
+
+    /// `path` lies in a protected place. `in_copy`: those around the copy do not count.
+    fn covers(&self, path: &Path, in_copy: bool) -> bool {
+        let path = folded(path);
+        self.protected.iter().any(|place| {
+            components_under(&path, &folded(place)).is_some()
+                && !(in_copy && self.is_around_copy(place))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

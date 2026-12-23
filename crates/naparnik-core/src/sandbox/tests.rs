@@ -1,0 +1,1192 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use super::*;
+use crate::config::{Dirs, SandboxSettings};
+use crate::permissions::SECRET_NAMES;
+
+mod changes;
+
+/// Runs probes for real (the tests' stand-in for `naparnik_tools::command::SystemProbeRunner`).
+pub(crate) struct TestRunner;
+
+impl ProbeRunner for TestRunner {
+    fn run(&self, argv: &[String]) -> io::Result<ProbeOutput> {
+        let (program, args) = argv.split_first().unwrap();
+        let out = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()?;
+        Ok(ProbeOutput {
+            success: out.status.success(),
+            status: out.status.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+fn new_sandbox(
+    mode: SandboxMode,
+    policy: SandboxPolicy,
+    backend: Arc<dyn SandboxBackend>,
+) -> CommandSandbox {
+    CommandSandbox::new(mode, policy, backend, &TestRunner)
+}
+
+fn touch(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "x").unwrap();
+}
+
+struct Sample {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    home: PathBuf,
+    project: PathBuf,
+    dirs: Dirs,
+}
+
+/// A home directory with some secrets, the program's directories and a project, all under one
+/// canonical temp directory.
+fn sample() -> Sample {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let home = base.join("home");
+    let project = base.join("proj");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    touch(&home.join(".netrc"));
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let dirs = Dirs::from_bases(&home.join(".config"), &home.join(".local/share"));
+    Sample {
+        _tmp: tmp,
+        base,
+        home,
+        project,
+        dirs,
+    }
+}
+
+fn policy_of(s: &Sample, settings: &SandboxSettings) -> SandboxPolicy {
+    let protected = [s.base.join("elsewhere/key.txt")];
+    SandboxPolicy::build(PolicyInputs {
+        project_root: &s.project,
+        home: Some(&s.home),
+        dirs: &s.dirs,
+        protected_files: &protected,
+        temp_dir: &s.base.join("tmp"),
+        settings,
+    })
+}
+
+/// A link in place of the project settings is ignored at load, so it refuses no command and
+/// nothing is mounted for it; `.git` and the home entries stay refused.
+#[cfg(unix)]
+#[test]
+fn linked_settings_do_not_refuse_commands() {
+    use std::os::unix::fs::symlink;
+    let s = sample();
+    let policy = policy_of(&s, &SandboxSettings::default());
+    let read_only = || {
+        bwrap::resolve_mounts(&policy, ScanLimits::default(), &[])
+            .unwrap()
+            .read_only
+    };
+    let plain = read_only();
+    // The link to the project itself would close the whole project if its target were mounted.
+    for (name, target) in [(".workmate", "elsewhere"), (".naparnik", ".")] {
+        symlink(s.project.join(target), s.project.join(name)).unwrap();
+    }
+    assert_eq!(bwrap::preflight(&policy), Ok(()));
+    assert_eq!(read_only(), plain);
+    // The links are no part of what has to exist until the end of the session.
+    let baseline = bwrap::Baseline::default();
+    baseline.record(&policy);
+    fs::rename(s.project.join(".naparnik"), s.project.join("gone")).unwrap();
+    assert_eq!(baseline.check(&policy), Ok(()));
+    touch(&s.project.join(".naparnik/config.toml"));
+    assert_eq!(
+        read_only().len(),
+        plain.len() + 1,
+        "the real directory is protected"
+    );
+}
+
+/// The real file of the session start replaced from outside by a link that leads nowhere.
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_recorded_settings_does_not_refuse_commands() {
+    let s = sample();
+    let policy = policy_of(&s, &SandboxSettings::default());
+    touch(&s.project.join(crate::config::PROJECT_SETTINGS));
+    let baseline = bwrap::Baseline::default();
+    baseline.record(&policy);
+    let dir = s.project.join(".workmate");
+    fs::rename(&dir, s.project.join("moved")).unwrap();
+    assert!(baseline.check(&policy).is_err());
+    std::os::unix::fs::symlink(s.project.join("missing"), &dir).unwrap();
+    assert_eq!(baseline.check(&policy), Ok(()));
+}
+
+#[test]
+fn policy_for_a_sample_project_gives_exact_lists() {
+    let s = sample();
+    let settings = SandboxSettings {
+        network: true,
+        writable: vec![
+            PathBuf::from("~/.cargo"),
+            s.base.join("cache"),
+            PathBuf::from("~/.cargo"),
+        ],
+        ..SandboxSettings::default()
+    };
+    let policy = policy_of(&s, &settings);
+    let h = |rel: &str| s.home.join(rel);
+    assert_eq!(policy.project_root, s.project);
+    assert_eq!(policy.secret_names, SECRET_NAMES);
+    assert_eq!(
+        policy.read_deny,
+        [
+            h(".ssh"),
+            h(".aws"),
+            h(".gnupg"),
+            h(".config/gcloud"),
+            h(".kube"),
+            h(".docker/config.json"),
+            h(".netrc"),
+            h(".npmrc"),
+            h(".cargo/credentials"),
+            h(".cargo/credentials.toml"),
+            h(".git-credentials"),
+            h(".config/gh"),
+            h(".pypirc"),
+            h(".pgpass"),
+            h(".vault-token"),
+            h(".azure"),
+            h(".terraform.d"),
+            h(".m2/settings.xml"),
+            h(".gradle/gradle.properties"),
+            h(".codex"),
+            h(".claude"),
+            h(".config/naparnik"),
+            h(".zsh_history"),
+            h(".bash_history"),
+            h("Library/Keychains"),
+            h(".password-store"),
+            h(".config/op"),
+            h("Library/Application Support/Google/Chrome"),
+            h(".config/google-chrome"),
+            h("Library/Application Support/Microsoft Edge"),
+            h(".config/microsoft-edge"),
+            h("Library/Application Support/Firefox"),
+            h(".mozilla/firefox"),
+            h(".config/mozilla/firefox"),
+            h("snap/firefox/common"),
+            h(".var/app/org.mozilla.firefox"),
+            h(".local/share/naparnik"),
+            s.base.join("elsewhere/key.txt"),
+        ]
+    );
+    assert_eq!(
+        policy.write_roots,
+        [
+            s.project.clone(),
+            s.base.join("tmp"),
+            h(".cargo"),
+            s.base.join("cache")
+        ]
+    );
+    assert_eq!(
+        policy.write_deny,
+        [
+            s.project.join(".naparnik"),
+            s.project.join(crate::config::PROJECT_SETTINGS)
+        ]
+    );
+    // Repositories are looked for in the project and the extra writable directories, not in
+    // the system temp directory.
+    assert_eq!(
+        policy.git_roots,
+        [s.project.clone(), h(".cargo"), s.base.join("cache")]
+    );
+    // The project is below the home directory, `~/.cargo` is writable: the home write-deny
+    // entries inside it are denied.
+    assert_eq!(
+        policy.home_write_deny,
+        [h(".cargo/bin"), h(".cargo/config.toml"), h(".cargo/config")]
+    );
+    assert!(policy.network);
+    assert!(!policy_of(&s, &SandboxSettings::default()).network);
+}
+
+/// When a write root contains or equals the home directory, every [`HOME_WRITE_DENY`] entry is
+/// denied for writing (existing or not; a symlinked dotfile also at its target); a write root
+/// inside the home (`~/.cargo`, a project at `~/.config`) denies the entries it contains, and a
+/// project that holds the target of a symlinked dotfile denies it too. The warning test: the
+/// project root at or above the home directory.
+#[cfg(unix)]
+#[test]
+fn home_write_deny_applies_when_a_write_root_contains_the_home() {
+    let s = sample();
+    let h = |rel: &str| s.home.join(rel);
+    std::fs::create_dir_all(s.base.join("dotfiles")).unwrap();
+    touch(&s.base.join("dotfiles/zshrc"));
+    std::os::unix::fs::symlink(s.base.join("dotfiles/zshrc"), h(".zshrc")).unwrap();
+    let policy = SandboxPolicy::build(PolicyInputs {
+        project_root: &s.home,
+        home: Some(&s.home),
+        dirs: &s.dirs,
+        protected_files: &[],
+        temp_dir: &s.base.join("tmp"),
+        settings: &SandboxSettings::default(),
+    });
+    let mut expected = vec![h(".zshrc"), s.base.join("dotfiles/zshrc")];
+    expected.extend(HOME_WRITE_DENY[1..].iter().map(|rel| h(rel)));
+    assert_eq!(policy.home_write_deny, expected);
+    assert_eq!(
+        HOME_WRITE_DENY,
+        [
+            ".zshrc",
+            ".zprofile",
+            ".zshenv",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".config/fish",
+            "Library/LaunchAgents",
+            ".config/autostart",
+            ".config/systemd",
+            ".gitconfig",
+            ".config/git",
+            ".ssh",
+            "bin",
+            ".local/bin",
+            ".cargo/bin",
+            ".bash_login",
+            ".bash_logout",
+            ".zlogin",
+            ".zlogout",
+            ".cargo/config.toml",
+            ".cargo/config",
+            ".gitconfig.local",
+            "Library/Python",
+            ".local/lib",
+            ".vimrc",
+            ".vim",
+            ".config/nvim",
+            ".emacs",
+            ".emacs.el",
+            ".emacs.d",
+            ".config/emacs",
+            ".tmux.conf",
+            ".config/tmux",
+        ]
+    );
+    // A write root above the home directory (`[sandbox] writable`) switches it on too.
+    let above = SandboxSettings {
+        writable: vec![s.base.clone()],
+        ..SandboxSettings::default()
+    };
+    assert_eq!(policy_of(&s, &above).home_write_deny, expected);
+    // `~/.cargo` writable, the project below the home: the entries in `~/.cargo`.
+    let inside = SandboxSettings {
+        writable: vec![PathBuf::from("~/.cargo")],
+        ..SandboxSettings::default()
+    };
+    assert_eq!(
+        policy_of(&s, &inside).home_write_deny,
+        [h(".cargo/bin"), h(".cargo/config.toml"), h(".cargo/config")]
+    );
+    // The project at `~/.config`: the entries below it.
+    let config = |root: &Path| {
+        SandboxPolicy::build(PolicyInputs {
+            project_root: root,
+            home: Some(&s.home),
+            dirs: &s.dirs,
+            protected_files: &[],
+            temp_dir: &s.base.join("tmp"),
+            settings: &SandboxSettings::default(),
+        })
+        .home_write_deny
+    };
+    std::fs::create_dir_all(h(".config")).unwrap();
+    assert_eq!(
+        config(&h(".config")),
+        [
+            h(".config/fish"),
+            h(".config/autostart"),
+            h(".config/systemd"),
+            h(".config/git"),
+            h(".config/nvim"),
+            h(".config/emacs"),
+            h(".config/tmux")
+        ]
+    );
+    // The project is the dotfiles repository a home profile links into: the link and its target.
+    assert_eq!(
+        config(&s.base.join("dotfiles")),
+        [h(".zshrc"), s.base.join("dotfiles/zshrc")]
+    );
+    // An ordinary project below the home: none.
+    assert!(config(&s.project).is_empty());
+    assert!(root_covers_home(&s.home, &s.home));
+    assert!(root_covers_home(&s.base, &s.home));
+    assert!(!root_covers_home(&s.project, &s.home));
+}
+
+/// With the project root at the home directory the file tools' path guard denies the home
+/// secrets the sandbox hides (the same list, [`HOME_SECRETS`]) in every mode, by reading and by
+/// writing, also a file below a listed directory; an ordinary file there stays inside.
+#[test]
+fn the_path_guard_denies_the_home_secrets() {
+    use crate::config::{PermissionMode, PermissionRules};
+    use crate::permissions::{PathVerdict, PermissionPolicy, PolicyDecision};
+    use crate::protocol::Risk;
+    use crate::tool::PathAccess;
+    let s = sample();
+    touch(&s.home.join(".ssh/config"));
+    touch(&s.home.join(".config/gh/hosts.yml"));
+    touch(&s.home.join("notes.txt"));
+    let key = s.base.join("elsewhere/key.txt");
+    let protected = policy::protected_with_home_secrets(std::slice::from_ref(&key), Some(&s.home));
+    assert_eq!(protected[0], key);
+    assert_eq!(protected.len(), 1 + HOME_SECRETS.len());
+    for mode in [
+        PermissionMode::Plan,
+        PermissionMode::Ask,
+        PermissionMode::AutoEdit,
+        PermissionMode::FullAuto,
+    ] {
+        let policy = PermissionPolicy::new(
+            mode,
+            &PermissionRules::default(),
+            &s.home,
+            protected.clone(),
+        )
+        .unwrap();
+        for rel in [
+            ".ssh/config",
+            ".ssh",
+            ".config/gh/hosts.yml",
+            ".netrc",
+            ".aws/x",
+        ] {
+            let path = s.home.join(rel);
+            assert_eq!(
+                policy.guard().check(&path, &s.home, false),
+                PathVerdict::Secret,
+                "{rel}"
+            );
+            for access in [PathAccess::Read(path.clone()), PathAccess::Write(path)] {
+                let decision = policy.decide("read_file", Risk::ReadOnly, rel, &[access], &s.home);
+                assert!(
+                    matches!(decision, PolicyDecision::Deny { .. }),
+                    "{mode:?} {rel}: {decision:?}"
+                );
+            }
+        }
+        assert_eq!(
+            policy
+                .guard()
+                .check(&s.home.join("notes.txt"), &s.home, false),
+            PathVerdict::Inside
+        );
+    }
+    assert_eq!(
+        policy::protected_with_home_secrets(std::slice::from_ref(&key), None),
+        [key]
+    );
+}
+
+/// Database credentials and application secrets by their usual names are hidden too
+/// (`*_SECRET_KEY` by its ending); look-alikes are not.
+#[test]
+fn database_and_application_secrets_are_hidden() {
+    for name in [
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "SECRET_KEY_BASE",
+        "DATABASE_URL",
+        "DJANGO_SECRET_KEY",
+        "AWS_SECRET_KEY",
+        "SMTP_PASSWORD",
+        "database_url",
+    ] {
+        assert!(is_hidden_env(name), "{name}");
+    }
+    for name in [
+        "DATABASE_NAME",
+        "PGHOST",
+        "MYSQL_HOST",
+        "SECRET_KEY_FILE_DIR",
+    ] {
+        assert!(!is_hidden_env(name), "{name}");
+    }
+}
+
+/// The variables a sandboxed command does not inherit: the listed sockets and tokens, names by
+/// ending and beginning (ASCII case ignored); `env_pass` of the settings lets named ones through.
+#[test]
+fn hidden_variables_and_env_pass() {
+    for name in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "GPG_AGENT_INFO",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "DOCKER_HOST",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "NPM_TOKEN",
+        "CI_JOB_TOKEN",
+        "MY_SECRET",
+        "DB_PASSWORD",
+        "PGPASSWD_X_PASSWD",
+        "OPENAI_API_KEY",
+        "MINIO_ACCESS_KEY",
+        "AWS_PROFILE",
+        "aws_session_token",
+        "github_token",
+    ] {
+        assert!(is_hidden_env(name), "{name}");
+    }
+    for name in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "TOKEN",
+        "TOKENS_DIR",
+        "SECRET_SAUCE",
+        "XDG_CONFIG_HOME",
+        "MY_TOKEN_FILE",
+        "DISPLAY_MODE",
+        "NAWS_X",
+    ] {
+        assert!(!is_hidden_env(name), "{name}");
+    }
+    let s = sample();
+    let settings = SandboxSettings {
+        env_pass: vec!["CI_JOB_TOKEN".to_owned()],
+        ..SandboxSettings::default()
+    };
+    let policy = policy_of(&s, &settings);
+    assert_eq!(policy.env_pass, ["CI_JOB_TOKEN"]);
+    assert!(!policy.hides_env("CI_JOB_TOKEN"));
+    assert!(policy.hides_env("ci_job_token"), "env_pass names are exact");
+    assert!(policy.hides_env("SSH_AUTH_SOCK"));
+    assert!(!policy.hides_env("PATH"));
+    assert!(policy_of(&s, &SandboxSettings::default()).hides_env("CI_JOB_TOKEN"));
+}
+
+/// Paths are canonical where they exist (a project reached through a symlink, macOS
+/// `/var` -> `/private/var`).
+#[cfg(unix)]
+#[test]
+fn policy_paths_are_canonical() {
+    let s = sample();
+    let link = s.base.join("link-to-proj");
+    std::os::unix::fs::symlink(&s.project, &link).unwrap();
+    let policy = SandboxPolicy::build(PolicyInputs {
+        project_root: &link,
+        home: None,
+        dirs: &s.dirs,
+        protected_files: &[],
+        temp_dir: &link,
+        settings: &SandboxSettings::default(),
+    });
+    assert_eq!(policy.project_root, s.project);
+    assert_eq!(policy.write_roots, std::slice::from_ref(&s.project));
+    assert_eq!(policy.write_deny[0], s.project.join(".naparnik"));
+    assert_eq!(policy.git_roots, std::slice::from_ref(&s.project));
+    // No home: no home secrets.
+    assert_eq!(policy.read_deny, [s.dirs.config.clone(), s.dirs.data]);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_secrets_lists_existing_secret_paths() {
+    use std::os::unix::fs::symlink;
+    let s = sample();
+    let p = &s.project;
+    touch(&p.join(".env"));
+    touch(&p.join("sub/deep/.ENV.local"));
+    touch(&p.join("keys/server.pem"));
+    touch(&p.join("certs.key/inside.txt"));
+    touch(&p.join(".git/stray.key"));
+    touch(&p.join("src/main.rs"));
+    fs::write(p.join(".gitignore"), ".env\n").unwrap();
+    touch(&s.base.join("outside/secret.pem"));
+    touch(&s.base.join("outside/readme.txt"));
+    symlink(p.join(".env"), p.join("link-to-env")).unwrap();
+    symlink(s.base.join("outside/secret.pem"), p.join("innocent")).unwrap();
+    symlink(s.base.join("outside/readme.txt"), p.join("id_rsa_link")).unwrap();
+    symlink(s.base.join("outside/readme.txt"), p.join("plain-link")).unwrap();
+    symlink(s.home.join(".netrc"), p.join("netrc.key")).unwrap();
+    symlink(p.join("missing.pem"), p.join("dangling")).unwrap();
+
+    let policy = policy_of(&s, &SandboxSettings::default());
+    let found = policy.project_secrets(ScanLimits::default()).unwrap();
+    let mut expected = vec![
+        p.join(".env"),
+        p.join(".git/stray.key"),
+        p.join("certs.key"),
+        p.join("keys/server.pem"),
+        p.join("sub/deep/.ENV.local"),
+        s.base.join("outside/readme.txt"),
+        s.base.join("outside/secret.pem"),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn project_secrets_refuses_past_its_limits() {
+    let s = sample();
+    for name in ["a.pem", "b.pem", "c.pem"] {
+        touch(&s.project.join(name));
+    }
+    let policy = policy_of(&s, &SandboxSettings::default());
+    let all = ScanLimits {
+        max_entries: 100,
+        max_found: 3,
+    };
+    assert_eq!(policy.project_secrets(all).unwrap().len(), 3);
+    assert_eq!(
+        policy.project_secrets(ScanLimits {
+            max_found: 2,
+            ..all
+        }),
+        Err(SandboxError::TooManySecrets { limit: 2 })
+    );
+    // `.git`, three files: four entries.
+    assert_eq!(
+        policy.project_secrets(ScanLimits {
+            max_entries: 3,
+            ..all
+        }),
+        Err(SandboxError::TooManyEntries { limit: 3 })
+    );
+}
+
+/// A backend that prefixes the argv and counts probes.
+#[derive(Debug)]
+struct Fake {
+    available: bool,
+    fail_wrap: bool,
+    probes: Mutex<u32>,
+}
+
+impl Fake {
+    fn new(available: bool) -> Arc<Self> {
+        Arc::new(Self {
+            available,
+            fail_wrap: false,
+            probes: Mutex::new(0),
+        })
+    }
+}
+
+impl SandboxBackend for Fake {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn probe(&self, _runner: &dyn ProbeRunner) -> Availability {
+        *self.probes.lock().unwrap() += 1;
+        if self.available {
+            Availability::Available
+        } else {
+            Availability::Unavailable("нет fake".into())
+        }
+    }
+
+    fn wrap(&self, policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
+        if self.fail_wrap {
+            return Err(SandboxError::UnsafePath(PathBuf::from("/a\nb")));
+        }
+        let mut out = vec!["fake-sandbox".to_owned(), format!("net={}", policy.network)];
+        out.extend(argv.iter().cloned());
+        Ok(out)
+    }
+
+    fn denial_markers(&self) -> &'static [&'static str] {
+        &["fake: denied"]
+    }
+}
+
+fn argv() -> Vec<String> {
+    vec!["sh".into(), "-c".into(), "cat .env".into()]
+}
+
+#[test]
+fn prepare_follows_mode_and_availability() {
+    let policy = SandboxPolicy::default();
+    // Active: wrapped.
+    let sandbox = new_sandbox(SandboxMode::Auto, policy.clone(), Fake::new(true));
+    assert_eq!(sandbox.state(), SandboxState::Active);
+    assert_eq!(
+        sandbox.prepare(&argv()),
+        Prepared::Wrapped(
+            ["fake-sandbox", "net=false", "sh", "-c", "cat .env"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    // Active in `required` too.
+    let sandbox = new_sandbox(SandboxMode::Required, policy.clone(), Fake::new(true));
+    assert!(matches!(sandbox.prepare(&argv()), Prepared::Wrapped(_)));
+    // A policy the backend cannot express: refused, never run plain.
+    let failing = Arc::new(Fake {
+        available: true,
+        fail_wrap: true,
+        probes: Mutex::new(0),
+    });
+    let sandbox = new_sandbox(SandboxMode::Auto, policy.clone(), failing);
+    let Prepared::Refused(refusal) = sandbox.prepare(&argv()) else {
+        panic!("not refused");
+    };
+    // The screen gets the Russian reason, the model the English one.
+    assert!(
+        refusal.screen.starts_with(text::SANDBOX_REFUSED),
+        "{refusal:?}"
+    );
+    assert!(
+        refusal.screen.contains(text::SANDBOX_UNSAFE_PATH),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        refusal.model,
+        "the command was not run: the sandbox cannot apply its restrictions safely: a path \
+         cannot be passed to the sandbox safely: /a\nb"
+    );
+
+    // auto + unavailable: as before, one warning per session.
+    let sandbox = new_sandbox(SandboxMode::Auto, policy.clone(), Fake::new(false));
+    assert_eq!(
+        sandbox.state(),
+        SandboxState::Unavailable("нет fake".into())
+    );
+    let Prepared::Plain {
+        warning: Some(warning),
+    } = sandbox.prepare(&argv())
+    else {
+        panic!("no warning");
+    };
+    assert!(warning.contains("нет fake"), "{warning}");
+    assert_eq!(sandbox.prepare(&argv()), Prepared::Plain { warning: None });
+    assert_eq!(sandbox.prepare(&argv()), Prepared::Plain { warning: None });
+
+    // required + unavailable: refused every time.
+    let sandbox = new_sandbox(SandboxMode::Required, policy.clone(), Fake::new(false));
+    for _ in 0..2 {
+        let Prepared::Refused(refusal) = sandbox.prepare(&argv()) else {
+            panic!("not refused");
+        };
+        assert!(
+            refusal
+                .screen
+                .starts_with(text::SANDBOX_REQUIRED_UNAVAILABLE),
+            "{refusal:?}"
+        );
+        assert!(refusal.screen.contains("нет fake"), "{refusal:?}");
+        assert_eq!(refusal.model, model_text::SANDBOX_REQUIRED_UNAVAILABLE);
+    }
+
+    // off: as before, no warning, the backend is not even probed.
+    let fake = Fake::new(true);
+    let sandbox = new_sandbox(SandboxMode::Off, policy, fake.clone());
+    assert_eq!(*fake.probes.lock().unwrap(), 0);
+    assert_eq!(sandbox.state(), SandboxState::Off);
+    assert_eq!(sandbox.prepare(&argv()), Prepared::Plain { warning: None });
+    assert_eq!(
+        CommandSandbox::off().prepare(&argv()),
+        Prepared::Plain { warning: None }
+    );
+}
+
+#[test]
+fn the_backend_is_probed_once_per_session() {
+    let fake = Fake::new(true);
+    let sandbox = new_sandbox(SandboxMode::Auto, SandboxPolicy::default(), fake.clone());
+    for _ in 0..3 {
+        sandbox.prepare(&argv());
+        sandbox.status_line();
+    }
+    assert_eq!(*fake.probes.lock().unwrap(), 1);
+}
+
+#[test]
+fn status_lines() {
+    let net = SandboxPolicy {
+        network: true,
+        ..SandboxPolicy::default()
+    };
+    let line = |mode, policy: &SandboxPolicy, available| {
+        new_sandbox(mode, policy.clone(), Fake::new(available)).status_line()
+    };
+    assert_eq!(
+        line(SandboxMode::Auto, &SandboxPolicy::default(), true),
+        "Песочница команд: fake, включена, сеть запрещена"
+    );
+    assert_eq!(
+        line(SandboxMode::Required, &net, true),
+        "Песочница команд: fake, включена, сеть разрешена"
+    );
+    assert_eq!(
+        line(SandboxMode::Auto, &SandboxPolicy::default(), false),
+        "Песочница команд: fake, недоступна (нет fake; команды выполняются без изоляции)"
+    );
+    assert_eq!(
+        line(SandboxMode::Required, &SandboxPolicy::default(), false),
+        "Песочница команд: fake, недоступна (нет fake; команды не выполняются \
+         (sandbox.mode = \"required\"))"
+    );
+    assert_eq!(
+        line(SandboxMode::Off, &net, true),
+        "Песочница команд: fake, выключена (sandbox.mode = \"off\")"
+    );
+    // The platform backend: Seatbelt on macOS (always present there), bwrap on Linux (active
+    // where it works, otherwise unavailable with a reason), none on Windows.
+    let platform = new_sandbox(
+        SandboxMode::Auto,
+        SandboxPolicy::default(),
+        platform_backend(std::env::var_os("PATH").as_deref(), &[], Vec::new(), None),
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(platform.backend_name(), "seatbelt");
+        assert_eq!(platform.state(), SandboxState::Active);
+    }
+    if cfg!(target_os = "linux") {
+        assert_eq!(platform.backend_name(), "bwrap");
+    }
+    if cfg!(windows) {
+        assert_eq!(platform.backend_name(), "нет");
+    }
+    let state = platform.state();
+    assert!(
+        state == SandboxState::Active
+            || matches!(&state, SandboxState::Unavailable(why) if !why.is_empty()),
+        "{state:?}"
+    );
+    let name = platform.backend_name();
+    assert!(
+        platform
+            .status_line()
+            .starts_with(&format!("Песочница команд: {name}, ")),
+        "{}",
+        platform.status_line()
+    );
+}
+
+#[test]
+fn denial_hint_needs_a_marker() {
+    let sandbox = new_sandbox(SandboxMode::Auto, SandboxPolicy::default(), Fake::new(true));
+    for output in [
+        "cat: .env: Operation not permitted",
+        "touch: cannot touch '/x': Read-only file system",
+        "curl: (7) Couldn't connect: Network is unreachable",
+        "fake: denied",
+    ] {
+        for asks in [true, false] {
+            assert_eq!(
+                sandbox.denial_hint(output, asks),
+                Some(model_text::denial_hint(false, asks)),
+                "{output}"
+            );
+        }
+    }
+    assert_eq!(
+        sandbox.denial_hint("error[E0308]: mismatched types", true),
+        None
+    );
+    // Not bwrap: a .git in the output does not change the hint.
+    assert_eq!(
+        sandbox.denial_hint("fatal: .git/index.lock: Read-only file system", true),
+        Some(model_text::denial_hint(false, true))
+    );
+}
+
+/// With confirmations the hint says the user decides; with confirmations off it promises no
+/// question and names the ask rules. Under bwrap (the whole .git is read-only) a refused write
+/// in a .git gets the hint that git add/commit/checkout need `unsandboxed: true`.
+#[test]
+fn denial_hint_variants() {
+    let asks = model_text::denial_hint(false, true);
+    assert!(asks.contains("unsandboxed: true"), "{asks}");
+    assert!(
+        asks.contains("the user decides whether to run it without isolation"),
+        "{asks}"
+    );
+    let quiet = model_text::denial_hint(false, false);
+    assert!(quiet.contains("unsandboxed: true"), "{quiet}");
+    assert!(!quiet.contains("the user decides whether"), "{quiet}");
+    assert!(quiet.contains("Confirmations are off"), "{quiet}");
+    assert!(quiet.contains("ask rule"), "{quiet}");
+
+    let bwrap = new_sandbox(
+        SandboxMode::Auto,
+        SandboxPolicy::default(),
+        Arc::new(NamedBwrap),
+    );
+    let refused = "fatal: Unable to create '/p/.git/index.lock': Read-only file system";
+    let git = bwrap.denial_hint(refused, true).unwrap();
+    assert!(
+        git.contains("on this system the whole .git directory is read-only inside the sandbox"),
+        "{git}"
+    );
+    for command in ["git add", "git commit", "git checkout"] {
+        assert!(git.contains(command), "{git}");
+    }
+    assert!(git.contains("unsandboxed: true"), "{git}");
+    assert!(git.contains("The user decides"), "{git}");
+    let git_quiet = bwrap.denial_hint(refused, false).unwrap();
+    assert!(!git_quiet.contains("The user decides"), "{git_quiet}");
+    assert!(git_quiet.contains("ask rule"), "{git_quiet}");
+    // Under bwrap, a denial that does not name .git: the plain hint.
+    assert_eq!(
+        bwrap.denial_hint("cat: .env: Permission denied", true),
+        Some(asks)
+    );
+}
+
+/// An available backend that only carries bwrap's name.
+#[derive(Debug)]
+struct NamedBwrap;
+
+impl SandboxBackend for NamedBwrap {
+    fn name(&self) -> &'static str {
+        bwrap::NAME
+    }
+
+    fn probe(&self, _runner: &dyn ProbeRunner) -> Availability {
+        Availability::Available
+    }
+
+    fn wrap(&self, _policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
+        Ok(argv.to_vec())
+    }
+}
+
+/// An available backend that only carries Seatbelt's name.
+#[derive(Debug)]
+struct NamedSeatbelt;
+
+impl SandboxBackend for NamedSeatbelt {
+    fn name(&self) -> &'static str {
+        seatbelt::NAME
+    }
+
+    fn probe(&self, _runner: &dyn ProbeRunner) -> Availability {
+        Availability::Available
+    }
+
+    fn wrap(&self, _policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
+        Ok(argv.to_vec())
+    }
+}
+
+/// Under Seatbelt a denial that names `HEAD` or `.git` gets the hint which git commands
+/// work in the sandbox and which (those that move `HEAD`) need `unsandboxed: true`; any other
+/// denial the plain hint.
+#[test]
+fn denial_hint_for_git_under_seatbelt() {
+    let sandbox = new_sandbox(
+        SandboxMode::Auto,
+        SandboxPolicy::default(),
+        Arc::new(NamedSeatbelt),
+    );
+    for refused in [
+        "error: unable to write symref for HEAD: Operation not permitted\nfatal: unable to update \
+         HEAD",
+        "error: could not write config file .git/config: Operation not permitted",
+    ] {
+        let hint = sandbox.denial_hint(refused, true).unwrap();
+        for name in [
+            "git checkout",
+            "git switch",
+            "git rebase",
+            "git status, add, commit",
+            "stash",
+            "unsandboxed: true",
+            "The user decides",
+        ] {
+            assert!(hint.contains(name), "{name}: {hint}");
+        }
+        let quiet = sandbox.denial_hint(refused, false).unwrap();
+        assert!(quiet.contains("Confirmations are off"), "{quiet}");
+    }
+    assert_eq!(
+        sandbox.denial_hint("cat: .env: Operation not permitted", true),
+        Some(model_text::denial_hint(false, true))
+    );
+}
+
+#[test]
+fn preamble_facts_only_when_active() {
+    let net = SandboxPolicy {
+        network: true,
+        ..SandboxPolicy::default()
+    };
+    let active = new_sandbox(SandboxMode::Auto, net.clone(), Fake::new(true));
+    assert_eq!(
+        active.preamble(),
+        Some(PreambleSandbox {
+            network: true,
+            home_protected: false,
+            writes_only: false,
+            reads: Reads::Everything,
+        })
+    );
+    let unavailable = new_sandbox(SandboxMode::Auto, net.clone(), Fake::new(false));
+    assert_eq!(unavailable.preamble(), None);
+    let off = new_sandbox(SandboxMode::Off, net, Fake::new(true));
+    assert_eq!(off.preamble(), None);
+}
+
+/// The program's config and data directories are made before the policy (private on
+/// Unix), so that they exist and are protected from the first command.
+#[test]
+fn the_program_directories_are_created() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = crate::config::Dirs::from_bases(&tmp.path().join("cfg"), &tmp.path().join("data"));
+    create_program_dirs(&dirs).unwrap();
+    assert!(dirs.config.is_dir() && dirs.data.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dirs.config)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    create_program_dirs(&dirs).unwrap();
+}
+
+/// The variables that name the sockets of the user's terminal multiplexers and editors
+/// (a client in the sandbox would find the user's server by them) are hidden.
+#[test]
+fn multiplexer_and_editor_variables_are_hidden() {
+    for name in [
+        "TMUX",
+        "TMUX_TMPDIR",
+        "STY",
+        "SCREENDIR",
+        "KITTY_LISTEN_ON",
+        "NVIM",
+        "NVIM_LISTEN_ADDRESS",
+        "EMACS_SERVER_FILE",
+    ] {
+        assert!(is_hidden_env(name), "{name}");
+    }
+}
+
+/// A write root of `/` (the project root `/` or `writable = ["/"]`) is refused by both
+/// backends, before anything is walked; any other root is not.
+#[test]
+fn a_root_write_root_is_refused_by_both_backends() {
+    let settings = SandboxSettings {
+        writable: vec![PathBuf::from("/")],
+        ..SandboxSettings::default()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(&tmp.path().join("cfg"), &tmp.path().join("data"));
+    let build = |root: &Path, settings: &SandboxSettings| {
+        SandboxPolicy::build(PolicyInputs {
+            project_root: root,
+            home: None,
+            dirs: &dirs,
+            protected_files: &[],
+            temp_dir: tmp.path(),
+            settings,
+        })
+    };
+    let refused = [
+        build(Path::new("/"), &SandboxSettings::default()),
+        build(tmp.path(), &settings),
+    ];
+    for policy in &refused {
+        assert_eq!(
+            policy.refuse_root_write_root(),
+            Err(SandboxError::RootWriteRoot)
+        );
+        assert_eq!(
+            seatbelt::profile(policy).unwrap_err(),
+            SandboxError::RootWriteRoot
+        );
+        assert_eq!(
+            bwrap::resolve_mounts(policy, ScanLimits::default(), &[]).unwrap_err(),
+            SandboxError::RootWriteRoot
+        );
+    }
+    let err = SandboxError::RootWriteRoot;
+    assert!(err.to_string().contains("[sandbox] writable"), "{err}");
+    assert!(
+        err.model().contains("[sandbox] writable"),
+        "{}",
+        err.model()
+    );
+    let fine = build(tmp.path(), &SandboxSettings::default());
+    assert_eq!(fine.refuse_root_write_root(), Ok(()));
+    assert!(seatbelt::profile(&fine).is_ok());
+}
+
+/// What the file tools of an agent may read when only the consent for the sandbox is given: not the
+/// program's directories, not what the command sees otherwise, nor a directory above them.
+#[test]
+fn commands_read_what_the_sandbox_does_not_hide() {
+    let s = sample();
+    let policy = policy_of(&s, &SandboxSettings::default());
+    let sandbox = |mode, backend| CommandSandbox {
+        mode,
+        backend,
+        availability: Availability::Available,
+        policy: RwLock::new(Arc::new(policy.clone())),
+        changes: RwLock::new(()),
+        warned: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+    };
+    let bwrap: Arc<dyn SandboxBackend> = Arc::new(bwrap::BwrapBackend::find(None, &[]));
+    let seatbelt: Arc<dyn SandboxBackend> = Arc::new(seatbelt::SeatbeltBackend::default());
+    let linux = ["/proc/self/environ", "/tmp/x.txt", "/var/tmp", "/run"];
+    let macos = ["/.vol/1/2", "/System/Volumes/Data/x.txt", "/System"];
+    let journal = s.dirs.data.join("sessions/x.jsonl");
+    let both = [journal.as_path(), &s.dirs.data, &s.home, Path::new("/")];
+    for (backend, hidden) in [(bwrap, &linux[..]), (seatbelt, &macos[..])] {
+        let hidden = hidden.iter().map(Path::new).chain(both);
+        let is_narrow = backend.name() == bwrap::NAME;
+        let on = sandbox(SandboxMode::Auto, Arc::clone(&backend));
+        let off = sandbox(SandboxMode::Off, backend);
+        let elsewhere = on.commands_read(Path::new("/srv/other/AGENTS.md"));
+        assert_eq!(elsewhere, !is_narrow, "only macOS shows all but the closed");
+        for path in hidden {
+            assert!(!on.commands_read(path), "{}", path.display());
+            assert!(off.commands_read(path), "{}", path.display());
+        }
+    }
+}
+
+/// A hidden directory is empty for a command, also inside a write root: it cannot start there, and
+/// an MCP server is not told of it. A copy of the project in the data directory is open.
+#[test]
+fn a_hidden_directory_is_not_there_for_a_command() {
+    let s = sample();
+    let copy = s.dirs.data.join("worktrees/id/fix");
+    let journals = s.dirs.data.join("sessions");
+    let docs = s.project.join("docs");
+    for dir in [&copy, &journals, &docs, &s.project.join("src")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut plain = policy_of(&s, &SandboxSettings::default());
+    plain.read_deny.push(docs.clone());
+    let mut in_copy = plain.clone();
+    in_copy.project_root.clone_from(&copy);
+    in_copy.write_roots.push(copy.clone());
+    let mut backends: Vec<Arc<dyn SandboxBackend>> =
+        vec![Arc::new(seatbelt::SeatbeltBackend::default())];
+    if cfg!(unix) {
+        backends.push(Arc::new(bwrap::BwrapBackend::find(None, &[])));
+    }
+    for backend in backends {
+        let sandbox = |mode, policy: &SandboxPolicy| CommandSandbox {
+            mode,
+            backend: Arc::clone(&backend),
+            availability: Availability::Available,
+            policy: RwLock::new(Arc::new(policy.clone())),
+            changes: RwLock::new(()),
+            warned: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        };
+        let on = sandbox(SandboxMode::Auto, &plain);
+        assert!(on.has_dir(&s.project) && on.has_dir(&s.project.join("src")));
+        for dir in [&docs, &journals, &copy, &s.home.join(".ssh")] {
+            assert!(!on.has_dir(dir), "{}: {}", backend.name(), dir.display());
+        }
+        assert!(sandbox(SandboxMode::Off, &plain).has_dir(&docs));
+        let on = sandbox(SandboxMode::Auto, &in_copy);
+        assert!(on.has_dir(&copy) && !on.has_dir(&journals));
+    }
+}
+
+/// An added directory gets the rules of the project: writable, its settings and git metadata
+/// closed, its secrets found.
+#[test]
+fn an_added_directory_gets_the_rules_of_the_project() {
+    let s = sample();
+    let lib = s.base.join("lib");
+    touch(&lib.join("conf/.env"));
+    touch(&lib.join(".naparnik/config.toml"));
+    fs::create_dir_all(lib.join(".git")).unwrap();
+    let sandbox = new_sandbox(
+        SandboxMode::Off,
+        policy_of(&s, &SandboxSettings::default()),
+        Arc::new(UnavailableBackend {
+            reason: String::new(),
+        }),
+    );
+    sandbox.add_root(&lib, Some(&s.home)).unwrap();
+    sandbox.add_root(&lib, Some(&s.home)).unwrap();
+    let policy = sandbox.policy();
+    assert_eq!(policy.extra_roots, std::slice::from_ref(&lib));
+    let count = |list: &[PathBuf], path: PathBuf| list.iter().filter(|p| **p == path).count();
+    assert_eq!(count(&policy.write_roots, lib.clone()), 1);
+    assert_eq!(count(&policy.git_roots, lib.clone()), 1);
+    for rel in PROJECT_WRITE_DENY {
+        assert_eq!(count(&policy.write_deny, lib.join(rel)), 1, "{rel}");
+        assert_eq!(count(&policy.write_deny, s.project.join(rel)), 1, "{rel}");
+    }
+    let secrets = policy.project_secrets(ScanLimits::default()).unwrap();
+    assert_eq!(secrets, [lib.join("conf/.env")]);
+}
+
+/// The secret places under AppData are asked of the OS on Windows only: elsewhere nothing
+/// changes.
+#[test]
+fn windows_directories_are_known_only_on_windows() {
+    assert_eq!(windows_dirs().is_some(), cfg!(windows));
+}
+
+/// Makes something for each command, like the private `/tmp` of bwrap.
+#[derive(Debug, Default)]
+struct MakesBackend {
+    made: AtomicBool,
+}
+
+impl SandboxBackend for MakesBackend {
+    fn name(&self) -> &'static str {
+        "makes"
+    }
+
+    fn probe(&self, _runner: &dyn ProbeRunner) -> Availability {
+        Availability::Available
+    }
+
+    fn wrap(&self, _policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
+        self.made.store(true, Ordering::SeqCst);
+        Ok(argv.to_vec())
+    }
+
+    fn close(&self) {
+        self.made.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The work for an interrupted command can end after the session: nothing starts then, and what was
+/// made does not stay.
+#[test]
+fn what_is_made_after_the_end_of_the_session_goes_too() {
+    let backend = Arc::new(MakesBackend::default());
+    let shared = Arc::clone(&backend) as Arc<dyn SandboxBackend>;
+    let sandbox = new_sandbox(SandboxMode::Auto, SandboxPolicy::default(), shared);
+    let argv = ["true".to_owned()];
+    assert!(matches!(sandbox.prepare(&argv), Prepared::Wrapped(_)));
+    assert!(backend.made.load(Ordering::SeqCst), "control");
+    sandbox.close();
+    assert!(matches!(sandbox.prepare(&argv), Prepared::Refused(_)));
+    assert!(!backend.made.load(Ordering::SeqCst));
+}

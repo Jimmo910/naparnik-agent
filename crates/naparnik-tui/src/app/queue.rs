@@ -1,0 +1,153 @@
+//! Enter while a turn runs: the text waits in the session's queue ([`naparnik_core::queue`]),
+//! shown above the input field. The engine takes messages from it within the turn; what is left
+//! goes when the turn has ended, and returns to the input field when the turn was stopped.
+
+use naparnik_core::display::sanitize;
+use naparnik_core::protocol::Event;
+use naparnik_core::queue::{Deliveries, MessageQueue, Queued, join};
+use naparnik_core::slash::{AgentsCommand, shell_command};
+use ratatui::text::{Line, Span};
+
+use super::lines::truncate;
+use super::loops::starts_turn;
+use super::{App, AppEffect, Command};
+use crate::text;
+
+/// Entries of the queue on the screen: the newest ones (Up takes the last).
+const SHOWN: usize = 3;
+
+#[derive(Debug, Default)]
+pub(super) struct Queue {
+    shared: MessageQueue,
+    deliveries: Deliveries,
+    /// A turn was started from the queue, the engine has not begun it yet.
+    starting: bool,
+}
+
+impl App {
+    /// The queue of the session's engine; again after a session switch.
+    pub fn set_queue(&mut self, queue: MessageQueue) {
+        self.queue = Queue {
+            shared: queue,
+            ..Queue::default()
+        };
+    }
+
+    pub(super) fn enqueue(&self, text: String) {
+        let entry = match self.parse(&text) {
+            // A message of the program's words: the model gets it within the turn.
+            Some(Command::Agents(Some(AgentsCommand::Run(request)))) => Queued::Message(request),
+            Some(_) => Queued::Command(text),
+            None if shell_command(&text).is_some() => Queued::Command(text),
+            None => Queued::Message(text),
+        };
+        self.queue.shared.push(entry);
+    }
+
+    /// Up on an empty field: the newest entry comes back to be edited.
+    pub(super) fn edit_queued(&mut self) -> bool {
+        // The search of the history has the arrows.
+        if !self.input.is_empty() || self.input.is_popup_open() {
+            return false;
+        }
+        let Some(entry) = self.queue.shared.take_last() else {
+            return false;
+        };
+        self.input.set_text(entry.shown());
+        true
+    }
+
+    /// After the app handled `event`.
+    pub(super) fn queue_event(&mut self, event: &Event, fx: &mut Vec<AppEffect>) {
+        if let Some(text) = self.queue.deliveries.track(event) {
+            self.echo(text, fx);
+        }
+        match event {
+            Event::TurnStarted => self.queue.starting = false,
+            Event::TurnCompleted { .. } => self.send_queued(fx),
+            Event::TurnInterrupted | Event::Error { .. } => self.return_queued(fx),
+            _ => {}
+        }
+    }
+
+    /// The dialogue goes on with a message from the queue: the end of the turn before it is not
+    /// the end of the work; the same while a goal is not met.
+    pub(crate) fn goes_on(&self) -> bool {
+        self.queue.starting || self.has_goal()
+    }
+
+    /// Sends what waited: commands one after another, up to the message or the user's own command
+    /// that starts a turn.
+    fn send_queued(&mut self, fx: &mut Vec<AppEffect>) {
+        while let Some(entry) = self.queue.shared.take_next() {
+            let text = entry.text().to_owned();
+            // These leave the session or the place in it: what is behind them is the user's to send.
+            let leaves = matches!(
+                self.parse(&text),
+                Some(Command::Resume(_) | Command::Rewind | Command::Fork | Command::Quit)
+            );
+            self.submit_or_find(text, fx);
+            if leaves {
+                self.return_queued(fx);
+                return;
+            }
+            self.queue.starting = fx.iter().any(starts_turn);
+            if self.queue.starting || self.is_workmate_pending() {
+                return;
+            }
+        }
+    }
+
+    /// Puts the waiting messages into the input field, in front of a draft. Commands do not mix
+    /// with them (a command takes the whole text), so they are only named; one alone comes back.
+    fn return_queued(&mut self, fx: &mut Vec<AppEffect>) {
+        let entries = self.queue.shared.take_all();
+        let alone = entries.len() == 1 && self.input.is_empty();
+        let (mut texts, mut dropped) = (Vec::new(), Vec::new());
+        for entry in entries {
+            let text = entry.shown().to_owned();
+            if is_command(&entry) && !alone {
+                dropped.push(text);
+            } else {
+                texts.push(text);
+            }
+        }
+        for command in dropped {
+            let note = format!("{} {command}", text::QUEUE_COMMAND_DROPPED);
+            self.note(&note, self.theme.warning(), fx);
+        }
+        if texts.is_empty() {
+            return;
+        }
+        if !self.input.is_empty() {
+            // A folded paste goes back in full: its label stands for nothing in a new text.
+            texts.push(self.input.expanded_text());
+        }
+        self.input.set_text(&join(&texts));
+    }
+
+    /// The rows above the input field; none while a dialog needs the room and the keyboard.
+    pub(super) fn queue_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let entries = self.queue.shared.snapshot();
+        if entries.is_empty() || self.dialog_open() {
+            return Vec::new();
+        }
+        let style = self.theme.dim();
+        let row = |text: String| truncate(Line::from(Span::styled(text, style)), width);
+        let shown = entries.iter().skip(entries.len().saturating_sub(SHOWN));
+        std::iter::once(row(text::queue_header(entries.len())))
+            .chain(shown.map(|entry| {
+                let text = sanitize(entry.shown()).replace('\n', text::APPROVAL_LINE_BREAK);
+                row(format!("  › {text}"))
+            }))
+            .collect()
+    }
+}
+
+/// The user typed a command: also `/agents run`, which waits as the message it stands for.
+fn is_command(entry: &Queued) -> bool {
+    matches!(entry, Queued::Command(_)) || entry.shown() != entry.text()
+}
+
+#[cfg(test)]
+mod tests;

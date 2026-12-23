@@ -1,0 +1,42 @@
+//! `/memory [text]`, `/add-dir DIR` and `/tools` in the line dialogue.
+
+use std::path::PathBuf;
+
+use naparnik_core::protocol::{Event, Op};
+use naparnik_core::rules::ADD_DIR_USAGE;
+
+use super::Repl;
+use crate::commands::tui_host::tools_text;
+use crate::text;
+
+impl Repl {
+    pub(super) fn memory(&self, words: &str) {
+        let rules = &self.session.rules;
+        if words.is_empty() {
+            println!("{}", rules.files().report);
+            return;
+        }
+        match rules.remember(words) {
+            Ok(answer) => println!("{answer}"),
+            Err(why) => eprintln!("{}: {why}", text::ERROR),
+        }
+    }
+
+    /// The engine tells how it went.
+    pub(super) async fn add_dir(&mut self, dir: String) -> anyhow::Result<()> {
+        if dir.is_empty() {
+            println!("{ADD_DIR_USAGE}");
+            return Ok(());
+        }
+        let path = PathBuf::from(dir);
+        self.send(Op::AddDir { path })?;
+        self.wait(|e| matches!(e, Event::Notice { .. } | Event::Warning { .. }))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn tools(&self) {
+        let server = &self.ctx.config.settings.server_tools.auto_accept;
+        println!("{}", tools_text(&self.session.tools, server));
+    }
+}

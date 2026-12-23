@@ -1,0 +1,89 @@
+//! Sessions: the JSONL journal of a session and what resume needs from it
+//! (`docs/ARCHITECTURE.md` "Сессии").
+//!
+//! The engine writes through [`JournalSink`]; [`JournalWriter`] is the file implementation,
+//! [`read_journal`] and the listing helpers read journals back for resume and front ends.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+mod archive;
+mod branch;
+mod export;
+mod fork;
+mod id;
+mod lock;
+mod reader;
+#[cfg(test)]
+mod tests;
+pub(crate) mod text;
+mod time;
+mod writer;
+
+pub use archive::{
+    ARCHIVE_EXT, RESTORED_EXT, archive, archive_path, is_archived, restored_path, unarchive,
+};
+pub use branch::recap;
+pub use export::{last_answer, last_code_block, markdown};
+pub use fork::{conversation_in_use, fork_journal};
+pub use id::{
+    JOURNAL_EXT, SESSIONS_DIR, is_session_id, journal_path, new_session_id, new_session_id_at,
+    sessions_dir,
+};
+pub use lock::{LOCK_EXT, LockError, LockInfo, SessionLock, lock_path};
+pub use reader::{
+    Journal, JournalError, JournalFile, JournalRecord, JournalSummary, JournalWarning,
+    RECAP_USER_MESSAGES, Recap, SUMMARY_HEAD_BYTES, SUMMARY_TAIL_BYTES, expired_sessions,
+    find_session, latest_for_project, list_archived_sessions, list_journal_files, list_sessions,
+    read_journal, remove_journal_files, same_base_url, summarize,
+};
+pub use time::{format_compact, format_rfc3339};
+pub use writer::{JOURNAL_VERSION, JournalWriter, SessionMeta, create_private_dir};
+
+pub use crate::prompts::shown;
+
+use crate::config::PermissionMode;
+use crate::protocol::{Event, Op};
+use crate::rewind::Mark;
+
+/// A tool call of the leaf assistant message that has no answer yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCall {
+    pub id: String,
+    pub name: String,
+}
+
+/// The engine state a resume needs; written as a `{"type": "state", ...}` line whenever it
+/// changes. The last such line of a journal wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub conversation_uuid: Option<String>,
+    pub leaf_uuid: Option<String>,
+    pub pending_calls: Vec<PendingCall>,
+    pub preamble_due: bool,
+    pub mode: PermissionMode,
+    /// The title of the conversation (`RenameChat` or `/rename`); shown in the session lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Directories the user added to the project (resolved); a resume asks about them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+/// Where the engine writes the session journal. A write error is returned once; the engine then
+/// emits one `Event::Warning` and stops calling the sink for the rest of the session.
+pub trait JournalSink: Send {
+    /// A user-originated op (UserInput, Approval, SetMode, Compact, Rewind, AddDir,
+    /// NewConversation, Rename).
+    fn op(&mut self, op: &Op) -> std::io::Result<()>;
+    /// An event; the sink itself skips `TextDelta`, `ReasoningDelta` and
+    /// `ToolOutputDelta`.
+    fn event(&mut self, event: &Event) -> std::io::Result<()>;
+    /// What `/rewind` needs ([`crate::rewind`]); a sink may ignore it.
+    fn mark(&mut self, _mark: &Mark) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// The engine state after a change.
+    fn state(&mut self, state: &SessionState) -> std::io::Result<()>;
+}

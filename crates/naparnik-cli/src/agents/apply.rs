@@ -1,0 +1,175 @@
+//! The client tool `apply_agent_patch`: puts the patch of a code agent into the project.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use naparnik_core::permissions::PolicyDecision;
+use naparnik_core::protocol::Risk;
+use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolSpec};
+use naparnik_tools::worktree::{self, Error};
+use serde_json::{Value, json};
+
+use super::store::{Record, Store};
+use super::{model_text, text};
+
+pub(super) const NAME: &str = "apply_agent_patch";
+
+pub(super) struct ApplyAgentPatch(pub(super) Arc<Store>);
+
+impl ApplyAgentPatch {
+    fn record(&self, args: &Value) -> Option<Record> {
+        self.0.load(args.get("agent")?.as_str()?.trim())
+    }
+}
+
+/// Where git puts the files of a patch now: the top of the repository of the session's project.
+/// That need not be [`Record::top`]: a session goes on in a copy (`--worktree`), or without the
+/// copy it began in. [`put`] checks that git finds the same.
+fn target(ctx: &ToolContext) -> PathBuf {
+    let project = &ctx.project_root;
+    let project = project.canonicalize().unwrap_or_else(|_| project.clone());
+    let is_top = |dir: &&Path| {
+        let git = dir.join(".git");
+        git.is_file() || git.join("HEAD").exists()
+    };
+    let top = project.ancestors().find(is_top).map(Path::to_path_buf);
+    top.unwrap_or(project)
+}
+
+/// The project the patch was made for, when that is not the one it would go into.
+fn made_elsewhere<'a>(record: &'a Record, ctx: &ToolContext) -> Option<&'a Path> {
+    let made_for = record.top.canonicalize();
+    let made_for = made_for.unwrap_or_else(|_| record.top.clone());
+    (made_for != target(ctx)).then_some(record.top.as_path())
+}
+
+/// Puts the patch into the project at `root`, whose files under `top` were checked. The error is
+/// the answer of the call.
+async fn put(root: &Path, top: &Path, patch: &[u8]) -> Result<(), ToolOutput> {
+    // Never cancelled.
+    let cancel = Default::default();
+    let found = worktree::top(root, &cancel).await.map_err(git_failed)?;
+    if found != top {
+        return Err(ToolOutput::error(model_text::other_top(top, &found))
+            .with_display(text::other_top(top, &found)));
+    }
+    let checked = worktree::check_apply(root, patch, &cancel).await;
+    checked.map_err(git_failed)?;
+    let applied = worktree::apply(root, patch, &cancel).await;
+    applied.map_err(git_failed)
+}
+
+fn git_failed(error: Error) -> ToolOutput {
+    match error {
+        Error::Conflict(why) => {
+            ToolOutput::error(model_text::conflict(&why)).with_display(text::conflict(&why))
+        }
+        Error::Partial(why) => ToolOutput::error(model_text::partly_applied(&why))
+            .with_display(text::partly_applied(&why)),
+        other => ToolOutput::error(model_text::not_applied(&other.to_string())),
+    }
+}
+
+/// The edit rules of the session hold for the files of a patch too.
+fn denied(record: &Record, ctx: &ToolContext) -> Option<ToolOutput> {
+    let policy = ctx.host.as_ref()?.policy();
+    let top = target(ctx);
+    record.files.iter().find_map(|file| {
+        let paths = [PathAccess::Write(top.join(file))];
+        ["edit_file", "write_file"].iter().find_map(|tool| {
+            match policy.decide(tool, Risk::Edit, file, &paths, &ctx.cwd) {
+                PolicyDecision::Deny { reason } => Some(
+                    ToolOutput::error(model_text::file_denied(file, &reason.model()))
+                        .with_display(format!("{file}: {}", reason.screen())),
+                ),
+                _ => None,
+            }
+        })
+    })
+}
+
+#[async_trait]
+impl Tool for ApplyAgentPatch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: NAME.into(),
+            description: model_text::APPLY_DESC.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "description": model_text::AGENT},
+                },
+                "required": ["agent"],
+            }),
+        }
+    }
+
+    fn risk(&self, _args: &Value, _ctx: &ToolContext) -> Risk {
+        Risk::Edit
+    }
+
+    fn paths(&self, args: &Value, ctx: &ToolContext) -> Vec<PathAccess> {
+        let Some(record) = self.record(args) else {
+            return Vec::new();
+        };
+        let (top, files) = (target(ctx), record.files.iter());
+        files
+            .map(|file| PathAccess::Write(top.join(file)))
+            .collect()
+    }
+
+    fn must_ask(&self, args: &Value, ctx: &ToolContext) -> Option<String> {
+        let record = self.record(args).filter(|record| !record.applied)?;
+        made_elsewhere(&record, ctx).map(text::made_elsewhere)
+    }
+
+    fn summary(&self, args: &Value, _ctx: &ToolContext) -> String {
+        match self.record(args) {
+            Some(record) => format!("{}: {}", record.agent, record.files.join(", ")),
+            None => NAME.to_owned(),
+        }
+    }
+
+    fn preview(&self, args: &Value, _ctx: &ToolContext) -> Option<String> {
+        let record = self.record(args).filter(|record| !record.applied)?;
+        let diff = std::fs::read(&record.patch).ok()?;
+        Some(String::from_utf8_lossy(&diff).into_owned())
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(record) = self.record(&args) else {
+            let known: Vec<String> = self.0.unapplied().into_iter().map(|r| r.agent).collect();
+            return ToolOutput::error(model_text::no_patch(&known)).with_display(text::NO_PATCH);
+        };
+        if record.applied {
+            return ToolOutput::error(model_text::ALREADY_APPLIED)
+                .with_display(text::ALREADY_APPLIED);
+        }
+        if let Some(refusal) = denied(&record, ctx) {
+            return refusal;
+        }
+        let bytes = match std::fs::read(&record.patch) {
+            Ok(bytes) => bytes,
+            Err(e) => return ToolOutput::error(model_text::not_applied(&e.to_string())),
+        };
+        let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
+        let agent = record.agent.clone();
+        let files = record.files.join(", ");
+        // A task of its own: an interrupt must not stop git halfway through the files.
+        let applied = tokio::spawn(async move {
+            put(&root, &top, &bytes).await?;
+            // Without the mark a second attempt still ends as a conflict.
+            let _ = store.mark_applied(&record);
+            Ok::<(), ToolOutput>(())
+        })
+        .await;
+        ctx.sandbox.files_changed();
+        match applied {
+            Ok(Ok(())) => ToolOutput::ok(model_text::applied(&agent, &files))
+                .with_display(text::applied(&agent, &files)),
+            Ok(Err(refusal)) => refusal,
+            Err(e) => ToolOutput::error(model_text::not_applied(&e.to_string())),
+        }
+    }
+}

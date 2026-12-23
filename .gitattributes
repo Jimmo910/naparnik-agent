@@ -1,0 +1,6 @@
+# LF also in a checkout on Windows (Git there makes CRLF by default): the program embeds texts of the tree.
+* text=auto eol=lf
+crates/*/tests/fixtures/** -text
+crates/*/fixtures/** -text
+# QUICKSTART.txt of the Windows archive: UTF-8 with a BOM and CRLF (Notepad of any Windows 10/11).
+scripts/quickstart/windows.txt -text

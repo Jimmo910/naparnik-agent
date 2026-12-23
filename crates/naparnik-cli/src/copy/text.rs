@@ -1,0 +1,215 @@
+//! Screen texts of `--worktree`, and why there can be no copy of a repository.
+
+use std::path::Path;
+
+use naparnik_core::display::sanitize;
+use naparnik_tools::worktree::Error;
+use naparnik_tools::worktree::named::Left;
+
+/// Ignored files named at most.
+const NAMES: usize = 3;
+
+/// Why git cannot copy the project; also for the agents.
+pub(crate) fn no_worktree(error: &Error) -> String {
+    match error {
+        Error::MissingGit => "программа git не найдена в PATH".to_owned(),
+        Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
+        Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
+        Error::NoCommits => {
+            "в репозитории git нет ни одного коммита (нужен хотя бы один)".to_owned()
+        }
+        Error::Taken(dir) => format!(
+            "каталог {} уже есть, и это не копия этого репозитория; выберите другое имя",
+            shown(dir)
+        ),
+        Error::Branch(branch) => {
+            format!("ветка {branch} уже есть, а копии с таким именем нет; выберите другое имя")
+        }
+        Error::Unfinished(dir) => format!(
+            "копия {} осталась недоделанной после прерванного запуска, и программа её не трогает: в ней \
+             ваши файлы или вы запустили программу из неё. Сохраните файлы и удалите копию \
+             (git worktree remove --force) или выберите другое имя",
+            shown(dir)
+        ),
+        Error::Changed => "в ней только что появились изменения".to_owned(),
+        Error::NoReflog => {
+            "у неё нет журнала ссылок (reflog), и не узнать, не остались ли в ней свои коммиты"
+                .to_owned()
+        }
+        Error::MissingObjects => {
+            "в репозитории нет части файлов (частичный клон), а сама программа \
+             их не скачивает; выполните git checkout нужного коммита в проекте"
+                .to_owned()
+        }
+        Error::Cancelled => "прервано".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn shown(path: &Path) -> String {
+    sanitize(&path.to_string_lossy()).into_owned()
+}
+
+pub(super) fn no_copy(error: &Error) -> String {
+    format!("рабочая копия не создана: {}", no_worktree(error))
+}
+
+pub(super) fn busy(name: &str, why: &str) -> String {
+    format!("рабочая копия {name} занята: {why}")
+}
+
+pub(super) fn making(root: &Path, branch: &str) -> String {
+    format!("Создаю рабочую копию {} на ветке {branch}", shown(root))
+}
+
+pub(super) fn again(root: &Path) -> String {
+    format!("Продолжаю в рабочей копии {}", shown(root))
+}
+
+pub(super) fn uncommitted(count: usize) -> String {
+    format!("незакоммиченные изменения в копию не попадут, файлов: {count}")
+}
+
+pub(super) fn many_files(count: usize) -> String {
+    format!("в копии будет много файлов: {count}; она займёт время и место на диске")
+}
+
+pub(super) fn copy_on(branch: Option<&str>) -> String {
+    match branch {
+        Some(branch) => format!("рабочая копия, ветка {}", sanitize(branch)),
+        None => "рабочая копия, без ветки".to_owned(),
+    }
+}
+
+pub(super) fn removed(branch: &str, with_branch: bool) -> String {
+    if with_branch {
+        format!("Рабочая копия и ветка {branch} удалены: изменений в них не было")
+    } else {
+        format!("Рабочая копия удалена: изменений в ней не было. Ветка {branch} осталась")
+    }
+}
+
+/// The first [`NAMES`] of `names` and how many there are besides.
+fn some_of(names: &[String]) -> String {
+    let first: Vec<&str> = names.iter().take(NAMES).map(String::as_str).collect();
+    let mut line = sanitize(&first.join(", ")).into_owned();
+    if names.len() > NAMES {
+        line.push_str(&format!(" и ещё {}", names.len() - NAMES));
+    }
+    line
+}
+
+/// The copy that only ignored files keep; [`how_to_remove_ignored`] is added.
+pub(super) fn kept_for_ignored(
+    name: &str,
+    root: &Path,
+    branch: &str,
+    ignored: &[String],
+) -> String {
+    format!(
+        "Рабочая копия осталась: {}, ветка {branch}: в ней есть игнорируемые файлы ({}). \
+         Продолжить: naparnik --worktree {name}. ",
+        shown(root),
+        some_of(ignored)
+    )
+}
+
+/// The copy that only patches of agents keep, each session with its own; [`how_to_remove`] is added.
+pub(super) fn kept_for_patches(
+    name: &str,
+    root: &Path,
+    branch: &str,
+    patches: &[(String, Vec<String>)],
+) -> String {
+    let sessions = patches.iter().map(|(session, agents)| {
+        let agents = agents.join(", ");
+        format!("{agents} - naparnik --worktree {name} resume {session}")
+    });
+    let sessions: Vec<String> = sessions.collect();
+    format!(
+        "Рабочая копия осталась: {}, ветка {branch}: не применены патчи агентов. Продолжить: {}. ",
+        shown(root),
+        sessions.join("; ")
+    )
+}
+
+fn locked(reason: &str) -> String {
+    let mut words = ", копия заблокирована (git worktree lock)".to_owned();
+    if !reason.is_empty() {
+        words.push_str(&format!(": {}", sanitize(reason)));
+    }
+    words
+}
+
+pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String {
+    let mut line = format!(
+        "Рабочая копия осталась: {}, ветка {branch}, изменено файлов: {}, коммитов: {}",
+        shown(root),
+        left.files,
+        left.commits
+    );
+    if left.hidden > 0 {
+        line.push_str(&format!(
+            ", файлов с отметкой assume-unchanged или skip-worktree: {}",
+            left.hidden
+        ));
+    }
+    if left.operation {
+        line.push_str(
+            ", не закончена операция git (merge, rebase, cherry-pick, revert или bisect)",
+        );
+    }
+    if left.submodules {
+        line.push_str(", в репозитории есть подмодули");
+    }
+    if let Some(reason) = &left.locked {
+        line.push_str(&locked(reason));
+    }
+    format!("{line}. Продолжить: naparnik --worktree {name}. ")
+}
+
+/// `path` as one word for the shell of this system: `sh`; on Windows PowerShell and `cmd`.
+pub(super) fn quoted(path: &Path) -> String {
+    let path = shown(path);
+    if !cfg!(windows) {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    } else if path.contains(['$', '`']) {
+        // PowerShell would read them in double quotes; `cmd` knows no other quotes.
+        format!("'{}'", path.replace('\'', "''"))
+    } else {
+        format!("\"{path}\"")
+    }
+}
+
+/// Added to [`kept`].
+pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {
+    let root = quoted(root);
+    let unlock = if locked {
+        format!("git worktree unlock {root}, затем ")
+    } else {
+        String::new()
+    };
+    format!(
+        "Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {root}, \
+         затем git branch -D {branch}",
+        shown(original)
+    )
+}
+
+/// Added to [`kept_for_ignored`]: the branch has no commits of its own, so `-d` is enough.
+pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) -> String {
+    format!(
+        "Удалить вместе с ними, из каталога {}: git worktree remove --force {}, \
+         затем git branch -d {branch}",
+        shown(original),
+        quoted(root)
+    )
+}
+
+pub(super) fn not_removed(root: &Path, error: &Error) -> String {
+    format!(
+        "Рабочая копия {} не удалена: {}",
+        shown(root),
+        sanitize(no_worktree(error).trim())
+    )
+}

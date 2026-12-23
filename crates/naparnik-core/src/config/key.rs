@@ -1,0 +1,436 @@
+//! Finding, saving and removing the API key.
+//!
+//! Order: `NAPARNIK_API_KEY` -> the file from `api_key_file` -> `<config>/naparnik/api_key`
+//! (written by `naparnik login`, mode 0600 on Unix) -> (later) the OS keychain.
+
+use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use naparnik_api::{ApiKey, KeyError};
+
+use super::Settings;
+use super::paths::{Dirs, EnvSource};
+use crate::text;
+
+/// Where the key was found. Never contains the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// `NAPARNIK_API_KEY`.
+    Env,
+    /// The `api_key_file` setting.
+    SettingsFile(PathBuf),
+    /// `<config>/naparnik/api_key`.
+    DefaultFile(PathBuf),
+}
+
+impl fmt::Display for KeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env => f.write_str(text::SOURCE_ENV),
+            Self::SettingsFile(p) => write!(f, "{} {}", text::SOURCE_SETTINGS_FILE, p.display()),
+            Self::DefaultFile(p) => write!(f, "{} {}", text::SOURCE_DEFAULT_FILE, p.display()),
+        }
+    }
+}
+
+/// The key and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundKey {
+    pub key: ApiKey,
+    pub source: KeySource,
+    /// E.g. the key file is readable by other users.
+    pub warnings: Vec<String>,
+}
+
+/// Why there is no usable key. Messages never contain the key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyLookupError {
+    #[error(
+        "{}. {}\n{}\n{}",
+        text::KEY_MISSING,
+        text::KEY_HELP[0],
+        text::KEY_HELP[1],
+        text::KEY_HELP[2]
+    )]
+    Missing,
+    #[error("{}: {}", text::KEY_FILE_MISSING, .0.display())]
+    ConfiguredFileMissing(PathBuf),
+    #[error("{} {path}: {message}", text::READ_FAILED, path = .path.display())]
+    Read { path: PathBuf, message: String },
+    #[error(
+        "{} ({source_desc}): {reason}. {}",
+        text::KEY_INVALID,
+        text::KEY_LOGIN_HINT
+    )]
+    Invalid {
+        source_desc: String,
+        reason: KeyError,
+    },
+}
+
+/// Finds the key in the documented order.
+pub fn find_key(
+    settings: &Settings,
+    dirs: &Dirs,
+    env: &dyn EnvSource,
+) -> Result<FoundKey, KeyLookupError> {
+    if let Some(raw) = env.var("NAPARNIK_API_KEY").filter(|v| !v.trim().is_empty()) {
+        let key = ApiKey::parse(&raw).map_err(|reason| KeyLookupError::Invalid {
+            source_desc: KeySource::Env.to_string(),
+            reason,
+        })?;
+        // On Unix the program restarts itself without the variable at the start and
+        // passes the key here as this name (`naparnik-cli` `keypipe.rs`); a failed restart is
+        // warned about there.
+        return Ok(FoundKey {
+            key,
+            source: KeySource::Env,
+            warnings: Vec::new(),
+        });
+    }
+    if let Some(path) = &settings.api_key_file {
+        if !path.exists() {
+            return Err(KeyLookupError::ConfiguredFileMissing(path.clone()));
+        }
+        return read_key_file(path, KeySource::SettingsFile(path.clone()));
+    }
+    let default = dirs.default_key_file();
+    if default.exists() {
+        return read_key_file(&default, KeySource::DefaultFile(default.clone()));
+    }
+    Err(KeyLookupError::Missing)
+}
+
+fn read_key_file(path: &Path, source: KeySource) -> Result<FoundKey, KeyLookupError> {
+    let bytes = std::fs::read(path).map_err(|e| KeyLookupError::Read {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    let raw = decode_key_text(&bytes).ok_or_else(|| KeyLookupError::Invalid {
+        source_desc: source.to_string(),
+        reason: KeyError::InvalidCharacters,
+    })?;
+    let key = ApiKey::parse(&raw).map_err(|reason| KeyLookupError::Invalid {
+        source_desc: source.to_string(),
+        reason,
+    })?;
+    let warnings = permission_warning(path).into_iter().collect();
+    Ok(FoundKey {
+        key,
+        source,
+        warnings,
+    })
+}
+
+/// Text of a key file: UTF-8 (a BOM is dropped) or UTF-16 with a BOM, as PowerShell 5.1 writes
+/// with `>`. `None` for anything else.
+fn decode_key_text(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], le: bool| {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                if le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
+}
+
+#[cfg(unix)]
+fn permission_warning(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode();
+    (mode & 0o077 != 0).then(|| format!("{} {}", text::KEY_PERMISSIONS, path.display()))
+}
+
+#[cfg(not(unix))]
+fn permission_warning(_path: &Path) -> Option<String> {
+    None
+}
+
+/// Saves the key (one line). On Unix the file gets mode 0600, also when it already existed.
+pub fn write_key_file(path: &Path, key: &ApiKey) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    writeln!(file, "{}", key.expose_secret())?;
+    file.sync_all()
+}
+
+/// Removes the saved key file (`naparnik logout`). `Ok(false)` if there was none.
+pub fn remove_key_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const KEY: &str = "nk-test-0123456789";
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        dirs: Dirs,
+        root: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_bases(&tmp.path().join("config"), &tmp.path().join("data"));
+        let root = tmp.path().to_path_buf();
+        Fixture {
+            _tmp: tmp,
+            dirs,
+            root,
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn save(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn env_wins_and_is_normalised() {
+        let f = fixture();
+        save(&f.dirs.default_key_file(), "from-file");
+        let found = find_key(
+            &Settings::default(),
+            &f.dirs,
+            &env(&[("NAPARNIK_API_KEY", " Bearer nk-env \n")]),
+        )
+        .unwrap();
+        assert_eq!(found.key.expose_secret(), "nk-env");
+        assert_eq!(found.source, KeySource::Env);
+        assert!(found.warnings.is_empty());
+    }
+
+    #[test]
+    fn empty_env_falls_through_to_files() {
+        let f = fixture();
+        save(&f.dirs.default_key_file(), KEY);
+        let found = find_key(
+            &Settings::default(),
+            &f.dirs,
+            &env(&[("NAPARNIK_API_KEY", "  ")]),
+        )
+        .unwrap();
+        assert_eq!(
+            found.source,
+            KeySource::DefaultFile(f.dirs.default_key_file())
+        );
+    }
+
+    #[test]
+    fn settings_file_before_default_file() {
+        let f = fixture();
+        save(&f.dirs.default_key_file(), "nk-default");
+        let custom = f.root.join("custom").join("key.txt");
+        save(&custom, "Bearer nk-custom\r\n");
+        let settings = Settings {
+            api_key_file: Some(custom.clone()),
+            ..Settings::default()
+        };
+        let found = find_key(&settings, &f.dirs, &HashMap::new()).unwrap();
+        assert_eq!(found.key.expose_secret(), "nk-custom");
+        assert_eq!(found.source, KeySource::SettingsFile(custom));
+        assert!(found.warnings.is_empty());
+    }
+
+    #[test]
+    fn default_file_is_trimmed() {
+        let f = fixture();
+        save(&f.dirs.default_key_file(), &format!("\n  {KEY}  \n"));
+        let found = find_key(&Settings::default(), &f.dirs, &HashMap::new()).unwrap();
+        assert_eq!(found.key.expose_secret(), KEY);
+        assert_eq!(
+            found.source,
+            KeySource::DefaultFile(f.dirs.default_key_file())
+        );
+    }
+
+    #[test]
+    fn bom_and_utf16_key_files() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        let found = |bytes: &[u8]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            find_key(&Settings::default(), &f.dirs, &HashMap::new())
+        };
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(format!("{KEY}\r\n").as_bytes());
+        assert_eq!(found(&utf8_bom).unwrap().key.expose_secret(), KEY);
+
+        let text = format!("{KEY}\r\n");
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(found(&le).unwrap().key.expose_secret(), KEY);
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(found(&be).unwrap().key.expose_secret(), KEY);
+
+        let err = found(&[0xC3, 0x28, b'k']).unwrap_err();
+        assert!(matches!(err, KeyLookupError::Invalid { .. }), "{err:?}");
+        assert!(err.to_string().contains("naparnik login"));
+    }
+
+    #[test]
+    fn configured_file_must_exist() {
+        let f = fixture();
+        save(&f.dirs.default_key_file(), KEY);
+        let missing = f.root.join("nope");
+        let settings = Settings {
+            api_key_file: Some(missing.clone()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            find_key(&settings, &f.dirs, &HashMap::new()),
+            Err(KeyLookupError::ConfiguredFileMissing(missing))
+        );
+    }
+
+    #[test]
+    fn no_key_anywhere_points_to_login() {
+        let f = fixture();
+        let err = find_key(&Settings::default(), &f.dirs, &HashMap::new()).unwrap_err();
+        assert_eq!(err, KeyLookupError::Missing);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("naparnik login") && msg.contains("NAPARNIK_API_KEY"),
+            "{msg}"
+        );
+        // Where a user gets an own key: the portal section and the tariff page.
+        assert!(
+            msg.contains("portal.1c.ru, раздел \"Ключи доступа\"")
+                && msg.contains("code.1c.ai/tokens"),
+            "{msg}"
+        );
+        assert_eq!(msg.lines().count(), 3, "{msg}");
+    }
+
+    #[test]
+    fn invalid_key_error_does_not_show_it() {
+        let f = fixture();
+        save(&f.dirs.default_key_file(), "two words-secret");
+        let err = find_key(&Settings::default(), &f.dirs, &HashMap::new()).unwrap_err();
+        assert!(matches!(
+            err,
+            KeyLookupError::Invalid {
+                reason: KeyError::InvalidCharacters,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("secret") && msg.contains("naparnik login"),
+            "{msg}"
+        );
+        let err = find_key(
+            &Settings::default(),
+            &f.dirs,
+            &env(&[("NAPARNIK_API_KEY", "a b")]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, KeyLookupError::Invalid { .. }));
+    }
+
+    #[test]
+    fn write_then_find_then_remove() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{KEY}\n"));
+        let found = find_key(&Settings::default(), &f.dirs, &HashMap::new()).unwrap();
+        assert_eq!(found.key.expose_secret(), KEY);
+        assert!(found.warnings.is_empty());
+        assert!(remove_key_file(&path).unwrap());
+        assert!(!path.exists());
+        assert!(!remove_key_file(&path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        // An existing world-readable file is tightened by `write_key_file`.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let found = find_key(&Settings::default(), &f.dirs, &HashMap::new()).unwrap();
+        assert_eq!(found.warnings.len(), 1);
+        assert!(
+            found.warnings[0].contains("chmod 600"),
+            "{:?}",
+            found.warnings
+        );
+
+        write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(
+            find_key(&Settings::default(), &f.dirs, &HashMap::new())
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+
+        // A brand-new file is created with 0600 too.
+        let fresh = f.root.join("fresh").join("api_key");
+        write_key_file(&fresh, &ApiKey::parse(KEY).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}

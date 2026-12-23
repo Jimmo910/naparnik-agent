@@ -1,0 +1,8 @@
+data: {"uuid":"","parent_uuid":null,"role":"tool","type":"tool","content":null,"content_delta":{"tool_call_id":"chatcmpl-tool-0000000000000c0e","name":"RenameChat"},"finished":false,"details":null,"usage":null,"diagnostics":null}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000a28","parent_uuid":"00000000-0000-4000-8000-000000000a27","role":"tool","type":"tool","content":{"content":"Диалог переименован: Черновик заголовка","tool_call_id":"chatcmpl-tool-0000000000000c0e","name":"RenameChat","status":"ok","details":{"response_details":"Переименование диалога"},"structured_content":{"title":"Черновик заголовка"},"attachments":null},"content_delta":null,"finished":true,"details":{"finish_reason":null,"max_context_length":null,"task_id":null,"source":null,"source_run_uuid":null},"usage":null,"diagnostics":{"reanchored":false,"anchor":"00000000","branch_tail":"00000000","replay":false,"ignored_tool_call_ids":[],"task_closed":false}}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000a29","parent_uuid":"00000000-0000-4000-8000-000000000a28","role":"assistant","type":"chat_assistant","content":null,"content_delta":null,"finished":false,"details":null,"usage":null,"diagnostics":null}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000a29","parent_uuid":"00000000-0000-4000-8000-000000000a28","role":"assistant","type":"chat_assistant","content":{"content":"готово","reasoning_content":null,"tool_calls":null},"content_delta":{"content":"готово","reasoning_content":null,"tool_calls":null},"finished":true,"details":{"finish_reason":"stop","max_context_length":384000,"task_id":null,"source":null,"source_run_uuid":null},"usage":{"prompt_tokens":4914,"cached_tokens":4480,"completion_tokens":21,"reasoning_tokens":0,"total_tokens":4935},"diagnostics":null}
+

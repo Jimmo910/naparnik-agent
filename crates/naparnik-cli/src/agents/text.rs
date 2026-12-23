@@ -1,0 +1,173 @@
+//! Screen texts of the agents (Russian).
+
+use std::path::Path;
+
+use naparnik_core::permissions::shown_root;
+use naparnik_tools::worktree::Error;
+
+use super::list;
+use super::runner::Ran;
+use super::store::Record;
+use crate::copy::text::no_worktree;
+
+pub(super) const WAITING: &str = "ждёт: одновременно работают не больше трёх агентов";
+pub(super) const STARTED: &str = "запущен";
+pub(super) const REJECTED: &str = "отклонено";
+pub(super) const WARNING: &str = "предупреждение";
+
+pub(super) const DONE: &str = "готово";
+pub(super) const FINISHING: &str = "заканчивает и отдаёт найденное";
+pub(super) const EARLY: &str = "закончен раньше по вашей просьбе";
+pub(super) const NOT_STARTED: &str = "не запущен: вы попросили агентов закончить";
+pub(super) const STOPPED: &str = "остановлен";
+pub(super) const LIMIT: &str = "остановлен на пределе раундов или лимита ключа";
+
+pub(super) const BAD_ARGUMENTS: &str = "неверные аргументы: нужны название, задача и роль агента";
+
+pub(super) fn unknown_agent(name: &str) -> String {
+    format!("нет агента {name}")
+}
+
+pub(super) const DELETE_TIMEOUT: &str = "сервер не ответил вовремя";
+
+pub(super) fn failed(why: &str) -> String {
+    format!("сбой: {why}")
+}
+
+/// Added to the outcome when the answer has references.
+pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> String {
+    let mut line = format!(", ссылок подтверждено: {verified}");
+    if missing > 0 {
+        line.push_str(&format!(
+            ", не подтверждено: {missing} ({})",
+            listed.join(", ")
+        ));
+    }
+    line
+}
+
+/// The reason of an agent's question: whose question it is, about which tool, and why.
+pub(super) fn question_reason(title: &str, tool: Option<&str>, reason: Option<&str>) -> String {
+    let mut line = format!("агент \"{title}\"");
+    if let Some(tool) = tool {
+        line.push_str(&format!(", {tool}"));
+    }
+    if let Some(reason) = reason {
+        line.push_str(&format!(": {reason}"));
+    }
+    line
+}
+
+pub(super) fn not_deleted(title: &str, why: &str) -> String {
+    format!("разговор агента \"{title}\" не удалён на сервере: {why}")
+}
+
+/// Why a code agent has no copy of the project.
+pub(super) fn no_copy(error: &Error) -> String {
+    let why = no_worktree(error);
+    format!("агенту с ролью code нужна копия проекта через git: {why}")
+}
+
+pub(super) fn copy_left(copy: &Path, why: &str) -> String {
+    format!(
+        "копия проекта {} не удалена ({why}), она будет удалена при следующем запуске",
+        copy.display()
+    )
+}
+
+/// The notice about the work of an interrupted agent.
+pub(super) fn partial_patch(title: &str, record: &Record) -> String {
+    format!(
+        "агент \"{title}\" остановлен; {}: {}",
+        patch(record),
+        list(&record.files)
+    )
+}
+
+/// Added to the outcome of a run agent.
+pub(super) const NOTHING_RUN: &str = ", команд не выполнял";
+
+pub(super) fn commands(count: usize) -> String {
+    format!(", команд: {count}")
+}
+
+/// Added to the outcome of a code agent.
+pub(super) const NO_CHANGES: &str = ", файлы не изменены";
+pub(super) const NO_COMMANDS: &str = "команд агент не выполнял, тесты не запускались";
+
+pub(super) fn changed(count: usize, agent: &str) -> String {
+    format!(", изменено файлов: {count}, патч {agent}")
+}
+
+pub(super) fn files(files: &[String]) -> String {
+    format!("файлы: {}", list(files))
+}
+
+pub(super) fn patch(record: &Record) -> String {
+    let partial = if record.partial {
+        "частичный "
+    } else {
+        ""
+    };
+    format!(
+        "{partial}патч {} (в проект не внесён): {}",
+        record.agent,
+        record.patch.display()
+    )
+}
+
+pub(super) fn patch_failed(why: &str, copy: &str) -> String {
+    format!("патч не сохранён: {why}; копия проекта останется до следующего запуска: {copy}")
+}
+
+pub(super) fn overlap(agent: &str, files: &[String]) -> String {
+    format!("те же файлы меняет патч {agent}: {}", list(files))
+}
+
+pub(super) fn command(ran: &Ran) -> String {
+    let exit = ran.exit.as_deref();
+    let exit = exit.unwrap_or("нет кода возврата: отклонена, не запустилась или остановлена");
+    format!("команда: {} -> {exit}", ran.command)
+}
+
+pub(super) fn more_commands(n: usize) -> String {
+    format!("… ещё команд до этих: {n}")
+}
+
+pub(super) fn untracked(count: usize, files: &[String]) -> String {
+    let more = if files.len() < count { ", …" } else { "" };
+    format!(
+        "неотслеживаемых файлов, которых не было в копии: {count} ({}{more})",
+        list(files)
+    )
+}
+
+pub(super) const NO_PATCH: &str = "такого патча нет";
+pub(super) const ALREADY_APPLIED: &str = "этот патч уже применён";
+
+/// The reason of the question about a patch from another project.
+pub(super) fn made_elsewhere(project: &Path) -> String {
+    format!("патч сделан в другом проекте: {}", shown_root(project))
+}
+
+/// Git takes another directory than the one whose files were checked as the top.
+pub(super) fn other_top(project: &Path, git: &Path) -> String {
+    format!(
+        "патч не применён: его файлы проверены в {}, а git считает корнем этого репозитория {} \
+         (проверьте core.worktree и файл .git)",
+        shown_root(project),
+        shown_root(git)
+    )
+}
+
+pub(super) fn conflict(why: &str) -> String {
+    format!("конфликт, ничего не изменено:\n{why}")
+}
+
+pub(super) fn partly_applied(why: &str) -> String {
+    format!("патч применён не полностью, проверьте файлы:\n{why}")
+}
+
+pub(super) fn applied(agent: &str, files: &str) -> String {
+    format!("патч {agent} применён: {files}")
+}

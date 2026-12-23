@@ -1,0 +1,231 @@
+//! What the front ends do with the journal of the running session: `/export`, `/copy` and
+//! `/fork`; and the deletion of `exec`, which spares a conversation another session uses.
+
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use naparnik_core::display::{as_written, sanitize};
+use naparnik_core::permissions::{PathGuard, PathVerdict};
+use naparnik_core::sandbox;
+use naparnik_core::session::{
+    Journal, conversation_in_use, fork_journal, last_answer, last_code_block, markdown,
+    read_journal,
+};
+use naparnik_core::slash::CopyWhat;
+
+use crate::context::Context;
+use crate::session::{self, DELETE_TIMEOUT, Session};
+use crate::text;
+
+/// The journal of the session, read off the async threads. `Err`: the message to show.
+async fn read(journal: Option<&Path>) -> Result<Journal, String> {
+    let path = journal.ok_or(text::NO_JOURNAL)?.to_path_buf();
+    blocking(move || read_journal(&path).map_err(|e| e.to_string())).await
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Where `/export` was asked to write.
+#[derive(Clone, Copy)]
+pub(crate) struct Export<'a> {
+    /// The argument; empty: a name with the session's id in the project directory.
+    pub file: &'a str,
+    pub cwd: &'a Path,
+    pub project_root: &'a Path,
+}
+
+impl Export<'_> {
+    fn target(&self, session_id: &str) -> PathBuf {
+        if self.file.is_empty() {
+            return self.project_root.join(format!("naparnik-{session_id}.md"));
+        }
+        let home = self.file.strip_prefix("~/").zip(sandbox::home_dir());
+        home.map_or_else(|| self.cwd.join(self.file), |(rest, home)| home.join(rest))
+    }
+}
+
+/// `/export`: the conversation as Markdown in a new file; an existing one is never overwritten,
+/// and a secret path (`guard`) is not written. The texts are as written, without control
+/// characters. `Ok`: the line to show and the warning about the text; `Err`: the line to show.
+pub(crate) async fn export(
+    journal: Option<&Path>,
+    what: Export<'_>,
+    guard: &PathGuard,
+) -> Result<String, String> {
+    let journal = read(journal).await?;
+    let path = what.target(&journal.meta.session_id);
+    let shown = sanitize(&path.display().to_string()).into_owned();
+    if guard.check(&path, what.cwd, true) == PathVerdict::Secret {
+        return Err(format!("{} {shown}", text::EXPORT_SECRET));
+    }
+    let written = as_written(&markdown(&journal));
+    let warning = text::text_warning(&written, text::KEPT_SAVED);
+    blocking(move || {
+        write_new(&path, &written.text).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => format!("{} {shown}", text::EXPORT_EXISTS),
+            _ => format!("{} {shown}: {e}", text::EXPORT_FAILED),
+        })?;
+        let line = format!("{} {shown}", text::EXPORTED);
+        Ok(with_warning(&line, warning.as_deref()))
+    })
+    .await
+}
+
+fn write_new(path: &Path, content: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(content.as_bytes())
+}
+
+/// `line` with the warning about the text on the line after it.
+pub(crate) fn with_warning(line: &str, warning: Option<&str>) -> String {
+    warning.map_or_else(|| line.to_owned(), |warning| format!("{line}\n{warning}"))
+}
+
+/// What `/copy` puts on the clipboard, as written and without control characters, and the
+/// warning to show once it is there.
+pub(crate) async fn copy_text(
+    journal: Option<&Path>,
+    what: CopyWhat,
+) -> Result<(String, Option<String>), String> {
+    let journal = read(journal).await?;
+    let found = match what {
+        CopyWhat::Answer => last_answer(&journal).ok_or(text::COPY_NO_ANSWER),
+        CopyWhat::Code => last_code_block(&journal).ok_or(text::COPY_NO_CODE),
+    }?;
+    let written = as_written(&found.replace("\r\n", "\n"));
+    let warning = text::text_warning(&written, text::KEPT_COPIED);
+    Ok((written.text, warning))
+}
+
+/// A new branch of the session.
+#[derive(Debug)]
+pub(crate) struct Forked {
+    pub session_id: String,
+    /// Its journal.
+    pub path: PathBuf,
+    /// The lines to show.
+    pub note: String,
+}
+
+/// `/fork`: the journal of a new session that goes on from the same message of the same server
+/// conversation; the caller switches to it.
+pub(crate) async fn fork(data_dir: &Path, journal: Option<&Path>) -> Result<Forked, String> {
+    let source = read(journal).await?;
+    let conversation = source.last_state.and_then(|s| s.conversation_uuid);
+    if conversation.is_none() {
+        return Err(text::FORK_NOTHING.to_owned());
+    }
+    let data_dir = data_dir.to_path_buf();
+    let from = source.path;
+    let path = blocking(move || {
+        fork_journal(&data_dir, &from).map_err(|e| format!("{}: {e}", text::FORK_FAILED))
+    })
+    .await?;
+    let session_id = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let note = text::forked(&session_id, &source.meta.session_id);
+    Ok(Forked {
+        session_id,
+        path,
+        note,
+    })
+}
+
+/// Deletes the conversation of `exec` on exit, unless the journal of another session (a fork)
+/// uses it on the same server.
+pub(crate) async fn delete_unshared(ctx: &Context, session: &Session, conversation: &str) {
+    let data_dir = ctx.dirs.data.clone();
+    let base_url = ctx.config.settings.base_url.clone();
+    let (id, uuid) = (session.session_id.clone(), conversation.to_owned());
+    let shared = blocking(move || Ok(conversation_in_use(&data_dir, &uuid, &id, &base_url))).await;
+    // A check that did not finish keeps the conversation.
+    if shared.unwrap_or(true) {
+        eprintln!("{} {conversation}", text::EXEC_KEPT_SHARED);
+    } else {
+        session::delete_conversation(&session.client, conversation, DELETE_TIMEOUT).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use naparnik_core::protocol::Event;
+    use naparnik_core::session::{JournalSink as _, JournalWriter, SessionMeta};
+
+    use super::*;
+
+    /// A journal with one answer of the model.
+    fn journal(dir: &Path, answer: &str) -> PathBuf {
+        let meta = SessionMeta::new(dir.into(), dir.into(), "http://example.com".into());
+        let mut writer = JournalWriter::create(dir, &meta).unwrap();
+        writer
+            .event(&Event::AssistantMessage {
+                uuid: "a".into(),
+                text: answer.into(),
+                tool_calls: Vec::new(),
+            })
+            .unwrap();
+        writer.path().unwrap().to_path_buf()
+    }
+
+    async fn exported(dir: &Path, journal: &Path) -> (String, String) {
+        let what = Export {
+            file: "out.md",
+            cwd: dir,
+            project_root: dir,
+        };
+        let guard = PathGuard::new(dir, &[]);
+        let said = export(Some(journal), what, &guard).await.unwrap();
+        (said, std::fs::read_to_string(dir.join("out.md")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn code_is_copied_and_saved_as_written_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal(
+            dir.path(),
+            "```bsl\r\nСооб\u{ad}щить(\"\x1b[31mдва\u{200b}\x1b[0m\");\r\n```",
+        );
+        let code = "Сооб\u{ad}щить(\"два\u{200b}\");";
+        let warning = |kept: &str| {
+            format!(
+                "В тексте есть невидимые знаки (2): U+00AD, U+200B. Они {kept} как есть. \
+                 Удалены управляющие знаки и последовательности (2): U+001B."
+            )
+        };
+        let (copied, said) = copy_text(Some(&path), CopyWhat::Code).await.unwrap();
+        assert_eq!(copied, code);
+        assert_eq!(said, Some(warning("скопированы")));
+        let (answer, _) = copy_text(Some(&path), CopyWhat::Answer).await.unwrap();
+        assert_eq!(answer, format!("```bsl\n{code}\n```"));
+
+        let (said, file) = exported(dir.path(), &path).await;
+        assert!(file.contains(&format!("```bsl\n{code}\n```")), "{file:?}");
+        assert!(said.starts_with(text::EXPORTED), "{said}");
+        assert!(
+            said.ends_with(&format!("\n{}", warning("сохранены"))),
+            "{said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_code_and_emoji_come_without_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer =
+            "Готово \u{2764}\u{FE0F}\n\n```bsl\nЕсли Истина Тогда\n\tВозврат;\nКонецЕсли;\n```";
+        let path = journal(dir.path(), answer);
+        let copied = copy_text(Some(&path), CopyWhat::Answer).await.unwrap();
+        assert_eq!(copied, (answer.to_owned(), None));
+        let (said, file) = exported(dir.path(), &path).await;
+        assert!(file.contains(answer), "{file:?}");
+        assert!(!said.contains('\n'), "{said}");
+    }
+}

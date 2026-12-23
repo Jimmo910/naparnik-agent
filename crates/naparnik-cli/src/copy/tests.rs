@@ -1,0 +1,254 @@
+use super::*;
+use naparnik_core::session::{JournalWriter, SessionMeta};
+use serde_json::json;
+use std::process::Command;
+
+struct Place {
+    tmp: tempfile::TempDir,
+    dirs: Dirs,
+    project: PathBuf,
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", nothing)
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {error}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+impl Place {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        git(&project, &["init", "-q"]);
+        fs::write(project.join("a.txt"), "one\n").unwrap();
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-qm", "first"]);
+        Self {
+            dirs: Dirs::from_bases(tmp.path(), tmp.path()),
+            tmp,
+            project,
+        }
+    }
+
+    async fn open(&self, name: &str) -> anyhow::Result<SessionCopy> {
+        SessionCopy::open(&self.dirs, &self.project, &self.project, name).await
+    }
+
+    /// [`Self::open`] from `cwd` after the copy was dropped. On Unix a program that another test
+    /// is just starting may hold the released lock for a moment.
+    async fn reopen(&self, cwd: &Path, name: &str) -> SessionCopy {
+        self.retry(cwd, cwd, name).await
+    }
+
+    async fn retry(&self, cwd: &Path, shell: &Path, name: &str) -> SessionCopy {
+        for _ in 0..50 {
+            match SessionCopy::open(&self.dirs, cwd, shell, name).await {
+                Err(e) if e.to_string().contains("занята") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                other => return other.unwrap(),
+            }
+        }
+        panic!("{name} stays locked");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_in_use_is_refused_and_then_goes_on() {
+    let place = Place::new();
+    let copy = place.open("a.b").await.unwrap();
+    let error = place.open("a.b").await.unwrap_err().to_string();
+    assert!(error.contains("копия a.b занята"), "{error}");
+    let root = copy.tree.root().to_owned();
+    // A name with the same beginning has a lock of its own.
+    let other = place.open("a.c").await.unwrap();
+    assert!(other.close().await.contains("naparnik/a.c удалены"));
+
+    fs::write(root.join("new.txt"), "x").unwrap();
+    let line = copy.close().await;
+    for part in [
+        root.to_str().unwrap(),
+        "ветка naparnik/a.b,",
+        "файлов: 1, коммитов: 0",
+        "naparnik --worktree a.b.",
+        "git branch -D naparnik/a.b",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    drop(copy);
+    let again = place.reopen(&place.project, "a.b").await;
+    assert!(again.tree.exists());
+    assert_eq!(again.tree.root(), root);
+    fs::rename(root.join("new.txt"), place.tmp.path().join("new.txt")).unwrap();
+    assert!(again.close().await.contains("удалены"));
+    assert!(!root.exists());
+    assert_eq!(git(&place.project, &["branch", "--list", "naparnik/*"]), "");
+}
+
+#[tokio::test]
+async fn a_copy_shows_its_original_and_branch() {
+    let place = Place::new();
+    let copy = place.open("").await.unwrap();
+    let root = copy.tree.root();
+    let (original, words) = about(&place.dirs, root).unwrap();
+    assert_eq!(original, place.project);
+    assert_eq!(
+        words,
+        format!("рабочая копия, ветка naparnik/{}", copy.name)
+    );
+    git(root, &["checkout", "-q", "--detach"]);
+    let (_, words) = about(&place.dirs, root).unwrap();
+    assert_eq!(words, "рабочая копия, без ветки");
+    assert!(about(&place.dirs, &place.project).is_none());
+}
+
+/// The shell stands in the copy: the same name is the same copy, and it is not taken away.
+#[tokio::test]
+async fn a_start_inside_the_copy_keeps_it() {
+    let place = Place::new();
+    let first = place.open("fix").await.unwrap();
+    let root = first.tree.root().to_owned();
+    drop(first);
+    let inside = place.reopen(&root, "fix").await;
+    assert_eq!(inside.tree.root(), root);
+    assert!(inside.close().await.contains("осталась"));
+    assert!(root.join("a.txt").is_file());
+}
+
+/// `--cwd <copy>` is a start inside it too; the commits count although `HEAD` there has them.
+#[tokio::test]
+async fn a_start_with_cwd_in_the_copy_counts_and_keeps_the_work() {
+    let place = Place::new();
+    let first = place.open("fix").await.unwrap();
+    let root = first.tree.root().to_owned();
+    git(&root, &["commit", "-qm", "own", "--allow-empty"]);
+    drop(first);
+    let again = place.reopen(&root, "fix").await;
+    assert!(again.close().await.contains("коммитов: 1"));
+    drop(again);
+    git(&place.project, &["merge", "-q", "naparnik/fix"]);
+    // The shell is elsewhere.
+    let again = place.retry(&root, &place.project, "fix").await;
+    let line = again.close().await;
+    assert!(line.contains("осталась") && line.contains("коммитов: 0"));
+    let from = format!("из каталога {}", place.project.display());
+    assert!(line.contains(&from), "{line}");
+    assert!(root.is_dir());
+}
+
+/// A plain start or `resume` in the copy takes the lock of `--worktree`.
+#[tokio::test]
+async fn a_session_in_the_copy_without_the_flag_holds_it() {
+    let place = Place::new();
+    let copy = place.open("a.b").await.unwrap();
+    let root = copy.tree.root().to_owned();
+    let error = hold(&place.dirs, &root).unwrap_err().to_string();
+    assert!(error.contains("копия a.b занята"), "{error}");
+    assert!(hold(&place.dirs, &place.project).unwrap().is_none());
+    drop(copy);
+    let mut held = hold(&place.dirs, &root);
+    for _ in 0..50 {
+        if held.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        held = hold(&place.dirs, &root);
+    }
+    assert!(held.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn without_a_repository_nothing_is_made() {
+    let place = Place::new();
+    let plain = place.tmp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let error = SessionCopy::open(&place.dirs, &plain, &plain, "fix").await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("не в репозитории git"), "{error}");
+    assert!(!place.dirs.data.exists());
+}
+
+#[tokio::test]
+async fn ignored_files_keep_the_copy_and_three_are_named() {
+    let place = Place::new();
+    let info = place.project.join(".git/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("exclude"), "*.skip\n").unwrap();
+    let copy = place.open("fix").await.unwrap();
+    let root = copy.tree.root().to_owned();
+    for name in ["a.skip", "b.skip", "c.skip", "d.skip", "e.skip"] {
+        fs::write(root.join(name), "mine").unwrap();
+    }
+    let line = copy.close().await;
+    for part in [
+        root.to_str().unwrap(),
+        "ветка naparnik/fix",
+        "(a.skip, b.skip, c.skip и ещё 2)",
+        "naparnik --worktree fix.",
+        &format!("git worktree remove --force {}", text::quoted(&root)),
+        "git branch -d naparnik/fix",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(root.join("e.skip").is_file() && root.join("a.txt").is_file());
+}
+
+/// The patch was made in the copy, and only a session there can apply it.
+#[tokio::test]
+async fn a_patch_that_is_not_applied_keeps_the_copy() {
+    let place = Place::new();
+    let copy = place.open("fix").await.unwrap();
+    let root = copy.tree.root().to_owned();
+    let top = root.canonicalize().unwrap();
+    let data = &place.dirs.data;
+    let save = |top: &Path, applied: bool| {
+        let meta = SessionMeta::new(root.clone(), root.clone(), "http://x".into());
+        drop(JournalWriter::create(data, &meta).unwrap());
+        let dir = agents::dir_of(data, &meta.session_id);
+        fs::create_dir_all(&dir).unwrap();
+        let record = json!({"partial": false, "applied": applied, "top": top, "files": ["a.txt"]});
+        fs::write(dir.join("agent-2.json"), record.to_string()).unwrap();
+        (meta.session_id, dir)
+    };
+    // Applied, and one of a session in the original.
+    save(&top, true);
+    save(&place.project, false);
+    let (id, dir) = save(&top, false);
+
+    let line = copy.close().await;
+    for part in [
+        root.to_str().unwrap(),
+        "ветка naparnik/fix",
+        &format!("agent-2 - naparnik --worktree fix resume {id}. "),
+        "git branch -D naparnik/fix",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    assert_eq!(line.matches("agent-2").count(), 1, "{line}");
+    assert!(root.join("a.txt").is_file());
+
+    fs::rename(dir.join("agent-2.json"), place.tmp.path().join("done")).unwrap();
+    assert!(copy.close().await.contains("удалены"));
+    assert!(!root.exists());
+}
+
+#[test]
+fn a_path_is_one_word_for_the_shell() {
+    let wanted = if cfg!(windows) {
+        "\"it's here\""
+    } else {
+        r"'it'\''s here'"
+    };
+    assert_eq!(text::quoted(Path::new("it's here")), wanted);
+}

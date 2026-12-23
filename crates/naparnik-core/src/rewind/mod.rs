@@ -1,0 +1,386 @@
+//! `/rewind`: going back to before an earlier message of the user, in the conversation, in the
+//! files the program changed, or in both.
+//!
+//! Everything it needs is in the session journal ([`Mark`] lines) and next to it ([`Backups`]):
+//!
+//! - [`Mark::Point`] says where on the server's message tree a message of the user was put. A
+//!   message sent later under the same parent starts a new branch, and the model knows only that
+//!   branch; the first message of a conversation is replaced by a new conversation.
+//! - [`Mark::Before`] and [`Mark::After`] are the states of a file around a change by
+//!   `edit_file`, `write_file` or `apply_agent_patch`; the bytes are in [`Backups`]. What commands
+//!   change is not recorded.
+//!
+//! A compaction does not get in the way: it leaves the tree as it is (`docs/NAPARNIK_API.md`).
+//!
+//! A front end reads the journal ([`points`], [`Offer::new`]), lets the user choose and sends
+//! [`crate::protocol::Op::Rewind`]; the engine carries it out between turns and journals it, so a
+//! resume and the lists follow the branch that is left ([`crate::session::Journal::branch`]).
+
+mod backups;
+#[cfg(test)]
+mod tests;
+pub(crate) mod text;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub use backups::{BACKUPS_EXT, Backups, MAX_FILE_BYTES, MAX_SESSION_BYTES, NotRestored};
+
+use crate::prompts::shown;
+use crate::protocol::{Event, Op};
+use crate::session::JournalRecord;
+
+/// What a file is like at some moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileState {
+    /// There is no such file.
+    Absent,
+    File {
+        sha256: String,
+        /// The permission bits (Unix).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+    },
+    /// Not a plain file, not readable, a secret, or over the limits of [`Backups`].
+    NotCovered,
+}
+
+/// A line of the journal only `/rewind` reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Mark {
+    /// The last [`Event::UserMessage`] is about to be sent under `parent`.
+    Point(Place),
+    /// Before the first change of the file in a turn, or before a rewind changes it.
+    Before { path: PathBuf, state: FileState },
+    /// After a change.
+    After { path: PathBuf, state: FileState },
+}
+
+/// A place in the server's message tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub conversation: String,
+    /// The message to continue from; `None`: the beginning, so a new conversation.
+    pub parent: Option<String>,
+    /// The environment preamble was due there; otherwise the branch above has it.
+    pub preamble: bool,
+}
+
+impl Place {
+    /// The conversation that goes on from here; `None`: a new one starts.
+    pub fn conversation(&self) -> Option<String> {
+        self.parent.as_ref()?;
+        Some(self.conversation.clone())
+    }
+}
+
+/// What [`Op::Rewind`] does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// [`Point::message`].
+    pub message: usize,
+    /// Where the conversation goes on; `None`: only the files go back.
+    pub to: Option<Place>,
+    pub files: Vec<FileChange>,
+}
+
+/// A file to put back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: PathBuf,
+    /// What the user was asked about: a file that is different by then is left alone.
+    pub now: FileState,
+    pub then: FileState,
+}
+
+/// A message `/rewind` can go back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Point {
+    /// Which [`Event::UserMessage`] of the journal it is, from 0.
+    pub message: usize,
+    /// RFC 3339, UTC.
+    pub ts: String,
+    /// As the user typed it: of a `/review` only that line, without the instruction.
+    pub text: String,
+    pub place: Place,
+    /// How many files its turn changed.
+    pub changed: usize,
+}
+
+/// The messages that can be gone back to, oldest first: those of the branch that is left after
+/// earlier rewinds.
+pub fn points(records: &[JournalRecord]) -> Vec<Point> {
+    let mut points: Vec<Point> = Vec::new();
+    let mut sent = Sent::default();
+    // The files of the running turn; `None`: what follows is not a turn's.
+    let mut turn: Option<Turn<'_>> = None;
+    for record in records {
+        if let Some(point) = sent.see(record) {
+            points.push(point);
+            turn = Some(Turn::default());
+            continue;
+        }
+        match record {
+            JournalRecord::Mark { mark, .. } => {
+                if let (Some(turn), Some(point)) = (&mut turn, points.last_mut()) {
+                    point.changed = turn.see(mark);
+                }
+            }
+            JournalRecord::Op {
+                op: Op::Rewind(request),
+                ..
+            } => {
+                turn = None;
+                if request.to.is_some() {
+                    points.retain(|p| p.message < request.message);
+                }
+            }
+            _ => {}
+        }
+    }
+    points
+}
+
+/// Finds the messages that were sent among the records.
+#[derive(Default)]
+struct Sent<'a> {
+    messages: usize,
+    last: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> Sent<'a> {
+    /// `Some` at a [`Mark::Point`].
+    fn see(&mut self, record: &'a JournalRecord) -> Option<Point> {
+        match record {
+            JournalRecord::Event {
+                ts,
+                event: Event::UserMessage { text },
+            } => {
+                self.messages += 1;
+                self.last = Some((ts, shown(text)));
+                None
+            }
+            JournalRecord::Mark {
+                mark: Mark::Point(place),
+                ..
+            } => {
+                let (ts, text) = self.last.take()?;
+                Some(Point {
+                    message: self.messages.checked_sub(1)?,
+                    ts: ts.to_owned(),
+                    text: text.to_owned(),
+                    place: place.clone(),
+                    changed: 0,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The first and the last state of each file of a turn.
+#[derive(Default)]
+struct Turn<'a>(BTreeMap<&'a Path, (&'a FileState, Option<&'a FileState>)>);
+
+impl<'a> Turn<'a> {
+    /// How many files are changed so far.
+    fn see(&mut self, mark: &'a Mark) -> usize {
+        match mark {
+            Mark::Before { path, state } => {
+                self.0.entry(path).or_insert((state, None));
+            }
+            Mark::After { path, state } => {
+                if let Some((_, after)) = self.0.get_mut(path.as_path()) {
+                    *after = Some(state);
+                }
+            }
+            Mark::Point(_) => {}
+        }
+        let changed = self.0.values().filter(|(b, a)| *a != Some(*b));
+        changed.count()
+    }
+}
+
+/// What going back to a message means for the files.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FilePlan {
+    /// Files that are as the program left them.
+    pub changes: Vec<FileChange>,
+    /// Files something else has changed since: overwritten only when the user says so.
+    pub conflicts: Vec<FileChange>,
+    /// Files whose earlier content was not kept.
+    pub not_covered: Vec<PathBuf>,
+}
+
+/// The files changed since `message` was sent; `now` tells what a file is like at present.
+pub fn plan(
+    records: &[JournalRecord],
+    message: usize,
+    now: impl Fn(&Path) -> FileState,
+) -> FilePlan {
+    let mut sent = Sent::default();
+    let mut since = false;
+    let mut then: BTreeMap<&Path, &FileState> = BTreeMap::new();
+    let mut written: BTreeMap<&Path, &FileState> = BTreeMap::new();
+    for record in records {
+        if let Some(point) = sent.see(record) {
+            since |= point.message == message;
+        }
+        match record {
+            JournalRecord::Mark {
+                mark: Mark::Before { path, state },
+                ..
+            } if since => {
+                then.entry(path).or_insert(state);
+            }
+            JournalRecord::Mark {
+                mark: Mark::After { path, state },
+                ..
+            } => {
+                written.insert(path, state);
+            }
+            _ => {}
+        }
+    }
+    let mut plan = FilePlan::default();
+    for (path, then) in then {
+        if *then == FileState::NotCovered {
+            plan.not_covered.push(path.to_owned());
+            continue;
+        }
+        let now = now(path);
+        if now == *then {
+            continue;
+        }
+        let ours = written.get(path) == Some(&&now);
+        let change = FileChange {
+            path: path.to_owned(),
+            now,
+            then: then.clone(),
+        };
+        if ours {
+            plan.changes.push(change);
+        } else {
+            plan.conflicts.push(change);
+        }
+    }
+    plan
+}
+
+/// What goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Both,
+    Conversation,
+    Files,
+}
+
+impl Choice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => text::REWIND_BOTH,
+            Self::Conversation => text::REWIND_CONVERSATION,
+            Self::Files => text::REWIND_FILES,
+        }
+    }
+
+    pub fn conversation(self) -> bool {
+        self != Self::Files
+    }
+
+    pub fn files(self) -> bool {
+        self != Self::Conversation
+    }
+}
+
+/// What both front ends show about going back to `point`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub point: Point,
+    pub plan: FilePlan,
+    /// Paths are shown relative to it.
+    root: PathBuf,
+}
+
+/// Files named in one list.
+const NAMED: usize = 5;
+
+impl Offer {
+    /// `project_root`: files under it are shown relative to it.
+    pub fn new(point: Point, plan: FilePlan, project_root: &Path) -> Self {
+        let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_owned());
+        Self { point, plan, root }
+    }
+
+    /// The choices that make sense here: the files only when some would change.
+    pub fn choices(&self) -> Vec<Choice> {
+        if self.plan.changes.is_empty() && self.plan.conflicts.is_empty() {
+            return vec![Choice::Conversation];
+        }
+        vec![Choice::Both, Choice::Conversation, Choice::Files]
+    }
+
+    /// `choice` needs the answer to [`Offer::conflict_lines`].
+    pub fn asks(&self, choice: Choice) -> bool {
+        choice.files() && !self.plan.conflicts.is_empty()
+    }
+
+    /// Lines under the choices: the files, what is not covered.
+    pub fn notes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let changes = self.plan.changes.iter().chain(&self.plan.conflicts);
+        self.named(text::REWIND_WILL_CHANGE, changes.map(|c| &c.path), &mut out);
+        let not_covered = self.plan.not_covered.iter();
+        self.named(text::REWIND_NOT_COVERED, not_covered, &mut out);
+        out.push(text::REWIND_COMMANDS.to_owned());
+        out
+    }
+
+    /// The question about the files something else has changed.
+    pub fn conflict_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let paths = self.plan.conflicts.iter().map(|c| &c.path);
+        self.named(text::REWIND_CONFLICTS, paths, &mut out);
+        out
+    }
+
+    fn named<'a>(
+        &self,
+        title: &str,
+        paths: impl Iterator<Item = &'a PathBuf>,
+        out: &mut Vec<String>,
+    ) {
+        let paths: Vec<_> = paths.collect();
+        if paths.is_empty() {
+            return;
+        }
+        out.push(title.to_owned());
+        for path in paths.iter().take(NAMED) {
+            let shown = path.strip_prefix(&self.root).unwrap_or(path);
+            out.push(format!("  {}", shown.display()));
+        }
+        if paths.len() > NAMED {
+            out.push(format!("  {}", text::rewind_more(paths.len() - NAMED)));
+        }
+    }
+
+    /// The op for the user's answers; `overwrite`: also the files something else has changed.
+    pub fn request(&self, choice: Choice, overwrite: bool) -> Op {
+        let mut files = Vec::new();
+        if choice.files() {
+            files.extend(self.plan.changes.iter().cloned());
+            if overwrite {
+                files.extend(self.plan.conflicts.iter().cloned());
+            }
+        }
+        Op::Rewind(Box::new(Request {
+            message: self.point.message,
+            to: choice.conversation().then(|| self.point.place.clone()),
+            files,
+        }))
+    }
+}

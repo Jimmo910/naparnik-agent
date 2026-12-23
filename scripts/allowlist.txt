@@ -1,0 +1,76 @@
+# Exceptions of the source checks of scripts/selfcheck.sh (scripts/selfcheck_rust.py); see
+# docs/QUALITY-GATES.md. THE LIST MAY ONLY SHRINK:
+#   file/fn   the measured value may not exceed the allowance; an allowance more than 10 lines above the measured value
+#             is a finding too (lower it), and so is a value back under the limit (remove the entry). Units:
+#             production lines (code lines outside test items; blank and comment-only lines do not count).
+#   counted   global/env/clock/panic/ru: the number of production lines with a hit must equal the count exactly;
+#             fewer = lower the count or remove the entry, more = a new hit (pass the value in as a parameter instead).
+# A new entry needs a reason that would convince a reviewer; growing an existing one is not acceptable.
+#
+# Format:
+#   file   <path> <max-lines>
+#   fn     <path> <fn-name> <max-lines>
+#   global|env|clock|panic|ru <path> <count> <reason...>
+#   model-ru <path> <word,word,...> <reason...>   Cyrillic words allowed in a model_text.rs (texts sent to the model)
+
+# ---- c. files over 500 production lines
+file crates/naparnik-core/src/engine.rs 1232
+file crates/naparnik-cli/src/commands/repl.rs 590
+file crates/naparnik-core/src/danger.rs 847
+file crates/naparnik-tools/src/onec/mod.rs 597
+file crates/naparnik-api/src/client.rs 639
+file crates/naparnik-core/src/config/mod.rs 543
+file crates/naparnik-testkit/src/backend.rs 514
+file crates/naparnik-testkit/src/mock.rs 507
+
+# ---- c. functions over 100 production lines
+fn crates/naparnik-cli/src/render.rs event 139
+fn crates/naparnik-tui/src/app/mod.rs on_event 124
+fn crates/naparnik-core/src/danger.rs script 117
+fn crates/naparnik-tools/src/onec/metadata.rs parse_object 105
+
+# ---- d. global state
+global crates/naparnik-core/src/session/id.rs 1 static COUNTER: uniqueness of session ids within the process
+global crates/naparnik-tui/src/terminal.rs 2 static TERMINAL_STATE (read by the panic hook to restore the terminal) and static ONCE (the hook is installed once)
+global crates/naparnik-tui/src/markdown/highlight.rs 2 LazyLock SYNTAXES and THEME: immutable syntect tables, loaded once
+global crates/naparnik-tools/src/worktree/mod.rs 1 one lock for the process: every git of the program shares the registrations of worktrees in the repository
+
+# ---- e. environment reads outside the settings layer
+env crates/naparnik-core/src/config/paths.rs 1 EnvSource for the real process environment: the settings layer itself
+env crates/naparnik-tools/src/command/process.rs 1 env_var: the real environment behind the Lookup trait (PATH of run_command) and the bwrap lookup of the sandbox
+env crates/naparnik-mcp/src/command.rs 2 PATH and PATHEXT to resolve the program of a stdio MCP server
+env crates/naparnik-cli/src/ui.rs 1 TERM to decide on colors in the line dialogue
+env crates/naparnik-cli/src/commands/diff.rs 1 vars_os to clear the environment of the git child (one process port later)
+env crates/naparnik-cli/src/commands/repl.rs 1 PATH to find git for /diff (duplicate of tui_host.rs)
+env crates/naparnik-cli/src/commands/tui_host.rs 1 PATH to find git for /diff (duplicate of repl.rs)
+env crates/naparnik-tui/src/terminal.rs 1 NO_COLOR, read once by the terminal adapter and passed to the app as an option
+env crates/naparnik-testkit/src/mcp.rs 4 test MCP server: scenario switches set by the tests through the child's environment
+env crates/naparnik-testkit/src/bin/mcp-test-server.rs 1 test MCP server binary: log file path from the test
+
+# ---- e. clock reads outside injected clocks; each has an _at/with_clock variant for tests unless noted
+clock crates/naparnik-core/src/preamble.rs 1 today() for the preamble date (only checked against the current time)
+clock crates/naparnik-core/src/session/id.rs 2 new_session_id() wraps new_session_id_at(); random_u64 seeds from the nanoseconds
+clock crates/naparnik-core/src/session/lock.rs 1 started_at in the lock file (informational)
+clock crates/naparnik-core/src/session/reader.rs 1 fallback when the file system has no modification time
+clock crates/naparnik-core/src/session/writer.rs 2 SessionMeta::new wraps SessionMeta::at; the default clock of the writer
+clock crates/naparnik-tools/src/command/live.rs 1 throttling of live command output (monotonic)
+clock crates/naparnik-cli/src/commands/repl.rs 1 IdlePresses::new wraps IdlePresses::with_clock
+clock crates/naparnik-cli/src/retention.rs 2 deadline of the cleanup job and the time it compares session ages with
+clock crates/naparnik-tui/src/terminal.rs 1 the terminal adapter stamps input events; the app gets the instant as a value
+
+# ---- g. unwrap/expect/panic!/todo!/unimplemented!/dbg! in production code: none outside the test infrastructure
+panic crates/naparnik-testkit/src/mock.rs 8 scripted HTTP server: a broken scenario fails the test loudly
+panic crates/naparnik-testkit/src/fixtures.rs 3 synthetic fixtures: a missing or broken fixture file fails the test
+panic crates/naparnik-testkit/src/backend.rs 1 scripted backend: a scenario that ran out of steps fails the test
+
+# ---- h. Russian string literals outside text.rs modules
+ru crates/naparnik-tools/src/onec/kinds.rs 51 1C domain vocabulary (metadata kinds in Russian and English), not UI text
+ru crates/naparnik-tools/src/onec/metadata.rs 17 1C type names as the platform spells them (Строка, Число, ...), not UI text
+ru crates/naparnik-tools/src/onec/outline.rs 8 BSL keywords (Процедура, Функция, ...) recognised in module text
+ru crates/naparnik-cli/src/cli.rs 5 clap value_name labels (КАТАЛОГ, РЕЖИМ, ...); should move to text.rs
+ru crates/naparnik-cli/src/commands/repl.rs 3 accepted answers да/всегда/нет (input words, not output)
+ru crates/naparnik-tui/src/markdown/highlight.rs 1 fence alias "1с" with a Cyrillic letter (input, not output)
+ru crates/naparnik-testkit/src/mcp.rs 2 test MCP server: tool descriptions of the scripted tools
+
+# ---- i. Cyrillic in model_text.rs modules (texts sent to the model are English); only 1C terms
+model-ru crates/naparnik-tools/src/model_text.rs Справочник,Документ,ОбщийМодуль,РегистрСведений,Номенклатура,Процедура,Функция,Асинх,Экспорт 1C metadata kinds and an object name in examples of tool parameters (the dumps use them), and the BSL keywords the outline result mirrors from the module

@@ -1,0 +1,134 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+# scripts/release-version.sh takes the first two numbers and counts the third; a plain cargo build shows this line.
+version = "0.3.0-dev"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Own crates
+naparnik-api = { path = "crates/naparnik-api" }
+naparnik-core = { path = "crates/naparnik-core" }
+naparnik-mcp = { path = "crates/naparnik-mcp" }
+naparnik-testkit = { path = "crates/naparnik-testkit" }
+naparnik-tools = { path = "crates/naparnik-tools" }
+naparnik-tui = { path = "crates/naparnik-tui" }
+naparnik-winsandbox = { path = "crates/naparnik-winsandbox" }
+
+# Runtime and HTTP
+tokio = { version = "1.54", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1.12"
+url = "2.5"
+
+# Engine and tools
+async-trait = "0.1"
+tokio-util = "0.7.20"
+cap-std = "=4.0.3"
+encoding_rs = "0.8.44"
+similar = "3.3"
+ignore = "0.4.35"
+globset = "0.4.22"
+regex = "1.13"
+process-wrap = { version = "11.1", default-features = false, features = ["tokio1", "process-group", "process-session", "job-object", "creation-flags", "kill-on-drop"] }
+toml_edit = "0.25"
+# 1C metadata files (onec detection, 1C tools): streaming, no DTD, no external entities.
+quick-xml = { version = "0.42", default-features = false }
+
+# MCP client (naparnik-mcp). rmcp's streamable HTTP client is built on reqwest 0.13 (a second
+# reqwest next to the workspace's 0.12); `reqwest-tls-no-provider` keeps it on rustls with the
+# ring provider the workspace already uses (naparnik-mcp installs it), not aws-lc-rs.
+rmcp = { version = "3.16", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+http = "1"
+
+# Terminal UI
+ratatui = "0.30"
+# The same crossterm ratatui 0.30 uses; `event-stream` for the async event loop.
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "event-stream", "windows"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }
+unicode-width = "0.2"
+unicode-segmentation = "1.14"
+# NFC of command and skill names (`naparnik_core::names`); already in the tree through rmcp.
+unicode-normalization = "0.1.26"
+
+# Serialization and errors
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+# Trusted projects are pinned to the SHA-256 of their settings file (already in Cargo.lock).
+sha2 = "0.10"
+thiserror = "2.0"
+anyhow = "1.0"
+
+# CLI and platform
+clap = { version = "4.6", features = ["derive", "env"] }
+directories = "6.0"
+# Local time zone for the limits' reset times (tz database bundled on Windows).
+jiff = "1.1"
+rpassword = "7.5"
+# The key handed over an inherited pipe at the restart (naparnik-cli keypipe.rs): `fcntl` and `close` of
+# a descriptor number without `unsafe`. Already in the tree through process-wrap.
+nix = { version = "0.32", default-features = false, features = ["fs"] }
+# The second layer of the Linux command sandbox: safe calls of the kernel's Landlock (landlock-lsm project).
+landlock = "0.4.8"
+tracing = "0.1"
+# The Windows calls of the command sandbox (naparnik-winsandbox); already in the tree through tokio.
+windows-sys = { version = "0.61.2", default-features = false }
+
+# Test infrastructure (mock server)
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tempfile = "3.27"
+
+# Lints of every crate (all have `[lints] workspace = true`); docs/QUALITY-GATES.md explains each group. scripts/check.sh
+# runs clippy with `-D warnings`, so "warn" fails the check as well; "deny" also fails a plain `cargo build`.
+# Thresholds are in clippy.toml. Existing offenders carry `#[expect(clippy::<lint>)] // gates: existing offender` on
+# the item: an expectation that stops firing is itself a warning, so the attribute has to go when the item is fixed,
+# and the list of offenders can only shrink.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# No panics in production code (tests may: clippy.toml allow-*-in-tests). Test infrastructure (naparnik-testkit)
+# allows `panic` at its crate root.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Libraries never print to the terminal (docs/ARCHITECTURE.md); the program naparnik-cli allows both at its root.
+print_stdout = "deny"
+print_stderr = "deny"
+# Correctness of async and memory handling.
+await_holding_lock = "deny"
+mem_forget = "deny"
+# Size and complexity (thresholds in clippy.toml).
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+large_enum_variant = "warn"
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+# Cheap ownership hygiene.
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+
+# Release builds (scripts/release-build.sh). Checked against the Cargo book, "Profiles"
+# (doc.rust-lang.org/cargo/reference/profiles.html, 2026-12-18): lto = "thin" is thin LTO across the
+# whole dependency graph; codegen-units takes an integer > 0; strip = true equals "symbols".
+# `panic` stays at the release default "unwind": the panic hook restores the terminal.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

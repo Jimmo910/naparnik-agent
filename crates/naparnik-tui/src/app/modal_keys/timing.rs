@@ -1,0 +1,145 @@
+//! A clock tick cannot turn an isolated answer into a burst of input.
+use crate::app::{ANSWER_DELAY, BURST_GAP};
+use crate::{App, AppEffect, AppInput, AppOptions, draw};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use naparnik_core::config::PermissionMode;
+use naparnik_core::protocol::{ApprovalKind, Decision, Event, Op, Risk};
+use ratatui::{Terminal, backend::TestBackend};
+use std::time::{Duration, Instant};
+
+fn app() -> App {
+    let mut tui = App::new(AppOptions {
+        width: 60,
+        height: 25,
+        no_color: true,
+        mode: PermissionMode::Ask,
+        trusted: false,
+    });
+    tui.set_adaptive_screen(true);
+    tui
+}
+
+fn draw_screen(tui: &App) -> String {
+    let mut term = Terminal::new(TestBackend::new(60, 25)).unwrap();
+    term.draw(|f| draw(tui, f)).unwrap();
+    term.backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn send(tui: &mut App, at: Instant, key: KeyCode) {
+    let fx = tui.handle(AppInput::Key(KeyEvent::new(key, KeyModifiers::NONE), at));
+    assert!(fx.is_empty());
+}
+
+const EARLY: Duration = Duration::from_millis(1);
+const LATE: Duration = Duration::from_millis(101);
+
+fn parent(tui: &mut App) {
+    let request = Event::ApprovalRequested {
+        request_id: 41,
+        call_id: None,
+        kind: ApprovalKind::Tool,
+        summary: "parent-question".to_owned(),
+        risk: Some(Risk::Edit),
+        reason: None,
+        preview: None,
+        agent: None,
+        reads_outside: Vec::new(),
+        always: None,
+    };
+    assert!(tui.handle(AppInput::Engine(request)).is_empty());
+    let screen = draw_screen(tui);
+    assert!(screen.contains("parent-question"));
+}
+
+fn press(tui: &mut App, shown: Instant, key: KeyCode) -> Instant {
+    assert!(tui.handle(AppInput::Tick(shown)).is_empty());
+    let at = shown + ANSWER_DELAY + EARLY;
+    send(tui, at, key);
+    at
+}
+
+fn parent_choice(key: char, decision: Decision) {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Char(key));
+    assert!(tui.handle(AppInput::Tick(at + EARLY)).is_empty());
+    assert_eq!(
+        tui.handle(AppInput::Tick(at + LATE)),
+        [AppEffect::SendOp(Op::Approval {
+            request_id: 41,
+            decision
+        })]
+    );
+    assert!(tui.handle(AppInput::Tick(at + LATE * 2)).is_empty());
+    assert!(!draw_screen(&tui).contains("parent-question"));
+}
+
+#[test]
+fn early_tick_preserves_one_parent_allow() {
+    parent_choice('y', Decision::Allow);
+}
+
+#[test]
+fn early_tick_preserves_one_parent_deny() {
+    parent_choice('n', Decision::Deny { comment: None });
+}
+
+#[test]
+fn a_new_key_at_the_exact_gap_delivers_before_handling_the_key() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
+    assert!(
+        tui.handle(AppInput::Tick(at + BURST_GAP - EARLY))
+            .is_empty()
+    );
+    let fx = tui.handle(AppInput::Key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        at + BURST_GAP,
+    ));
+    assert_eq!(
+        fx,
+        [AppEffect::SendOp(Op::Approval {
+            request_id: 41,
+            decision: Decision::Allow
+        })]
+    );
+    assert_eq!(tui.input.text(), "d");
+}
+
+#[test]
+fn a_clipped_frame_cannot_release_a_queued_answer() {
+    let mut tui = app();
+    parent(&mut tui);
+    let shown = Instant::now();
+    let at = press(&mut tui, shown, KeyCode::Char('y'));
+    let mut tiny = Terminal::new(TestBackend::new(20, 4)).unwrap();
+    tiny.draw(|frame| draw(&tui, frame)).unwrap();
+    assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+    draw_screen(&tui);
+    assert!(tui.handle(AppInput::Tick(at + LATE * 2)).is_empty());
+    assert!(draw_screen(&tui).contains("parent-question"));
+}
+
+#[test]
+fn a_second_press_cancels_the_answer_even_after_a_tick() {
+    for tick in [false, true] {
+        for second in [KeyCode::PageDown, KeyCode::Char('n')] {
+            let mut tui = app();
+            parent(&mut tui);
+            let shown = Instant::now();
+            let at = press(&mut tui, shown, KeyCode::Char('y'));
+            if tick {
+                assert!(tui.handle(AppInput::Tick(at + EARLY)).is_empty());
+            }
+            send(&mut tui, at + EARLY * 2, second);
+            assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+            assert!(draw_screen(&tui).contains("parent-question"));
+        }
+    }
+}

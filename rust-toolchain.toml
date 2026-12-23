@@ -1,0 +1,4 @@
+# The version of the release build too (.github/workflows/release.yml, docs/RELEASE-NOTICES.md): raise them together.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

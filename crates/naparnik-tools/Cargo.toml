@@ -1,0 +1,38 @@
+[package]
+name = "naparnik-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Built-in client tools of the agent: files, search, commands, plan"
+
+[dependencies]
+async-trait.workspace = true
+cap-std.workspace = true
+encoding_rs.workspace = true
+globset.workspace = true
+ignore.workspace = true
+naparnik-core.workspace = true
+process-wrap.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+naparnik-winsandbox.workspace = true
+
+[dev-dependencies]
+naparnik-api.workspace = true
+naparnik-testkit.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,203 @@
+//! The turns of one run: the task, and with `--output-schema` the requests to repair the answer.
+//! A repair is a turn without tools ([`Op::Conclude`]).
+
+use anyhow::bail;
+use naparnik_core::display::sanitize;
+use naparnik_core::protocol::{Event, Op};
+
+use super::structured::{self, Checked, Structured};
+use super::{Leave, Outcome, Output, exit_now};
+use crate::commands::budget;
+use crate::session::Session;
+use crate::signals::Interrupts;
+use crate::text;
+
+/// What the turns showed so far.
+pub(super) struct Turns {
+    pub(super) conversation: Option<String>,
+    /// After a 402/429 or a stop for the budget: print when the limits are reset.
+    pub(super) reset_time_wanted: bool,
+    interrupted: bool,
+    /// Refused calls of the task's own turn, the first one to complete. A repair turn refuses
+    /// every call, which says nothing about the task.
+    denied: Option<u32>,
+    /// The larger use of the key's two limits, as last reported.
+    budget_used: f64,
+    /// No repair at or above this use; `None`: `--ignore-budget`. The engine does not stop a turn
+    /// without tools for the budget, so it is done here.
+    budget_stop: Option<f64>,
+    structured: Option<Structured>,
+}
+
+enum Next {
+    Repair(String),
+    End(Outcome),
+}
+
+impl Turns {
+    pub(super) fn new(
+        conversation: Option<String>,
+        structured: Option<Structured>,
+        budget_stop: Option<f64>,
+    ) -> Self {
+        Self {
+            conversation,
+            reset_time_wanted: false,
+            interrupted: false,
+            denied: None,
+            budget_used: 0.0,
+            budget_stop,
+            structured,
+        }
+    }
+
+    /// Sends the task and follows the run to its end.
+    pub(super) async fn run(
+        &mut self,
+        session: &mut Session,
+        out: &mut Output,
+        interrupts: &mut Interrupts,
+        leave: &Leave,
+        task: String,
+    ) -> anyhow::Result<Outcome> {
+        let text = match &self.structured {
+            Some(structured) => structured.task(&task),
+            None => task,
+        };
+        let mut op = Op::UserInput { text };
+        loop {
+            let (outcome, checked) = self.turn(session, out, interrupts, leave, op).await?;
+            match self.after_turn(outcome, checked) {
+                Next::Repair(text) => op = Op::Conclude { text },
+                Next::End(outcome) => return Ok(outcome),
+            }
+        }
+    }
+
+    /// One turn: its end, and with a schema the check of the answer of a completed one.
+    async fn turn(
+        &mut self,
+        session: &mut Session,
+        out: &mut Output,
+        interrupts: &mut Interrupts,
+        leave: &Leave,
+        op: Op,
+    ) -> anyhow::Result<(Outcome, Option<Checked>)> {
+        if session.handle.ops.send(op).is_err() {
+            bail!(text::ENGINE_GONE);
+        }
+        loop {
+            tokio::select! {
+                event = session.handle.events.recv() => {
+                    let Some(event) = event else {
+                        out.error(text::ENGINE_GONE);
+                        return Ok((Outcome::Failed, None));
+                    };
+                    let checked = self.structured.as_mut().and_then(|s| s.observe(&event));
+                    show(out, &event, checked.as_ref())?;
+                    if let Some(outcome) = self.note(event) {
+                        return Ok((outcome, checked));
+                    }
+                }
+                () = interrupts.next() => {
+                    if self.interrupted {
+                        exit_now(leave);
+                    }
+                    self.interrupted = true;
+                    let _ = session.handle.ops.send(Op::Interrupt);
+                }
+            }
+        }
+    }
+
+    /// What `event` says about the run; `Some`: the turn ended this way.
+    fn note(&mut self, event: Event) -> Option<Outcome> {
+        match event {
+            Event::ConversationStarted { conversation_uuid } => {
+                self.conversation = Some(conversation_uuid);
+            }
+            Event::Budget {
+                sliding_5h_percent,
+                weekly_percent,
+            } => self.budget_used = sliding_5h_percent.max(weekly_percent),
+            Event::TurnCompleted { denied_calls, .. } => {
+                return Some(Outcome::Completed {
+                    denied: *self.denied.get_or_insert(denied_calls),
+                });
+            }
+            Event::TurnInterrupted => return Some(Outcome::Interrupted),
+            Event::Error { kind, message } => {
+                self.reset_time_wanted = budget::wants_reset_time(kind, &message);
+                return Some(if kind == naparnik_api::ErrorKind::BudgetExceeded {
+                    Outcome::Budget
+                } else {
+                    Outcome::Failed
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// After a turn: the end of the run, or a repair of its answer.
+    fn after_turn(&mut self, outcome: Outcome, checked: Option<Checked>) -> Next {
+        match (outcome, checked) {
+            (Outcome::Completed { .. }, Some(Checked::Repair { message, note })) => {
+                report(&note);
+                self.repair(message)
+            }
+            (Outcome::Completed { .. }, Some(Checked::Failed(note))) => {
+                report(&note);
+                Next::End(Outcome::Mismatch)
+            }
+            (outcome, _) => Next::End(outcome),
+        }
+    }
+
+    /// The repair `message` unless Ctrl+C or the budget stops the run.
+    fn repair(&mut self, message: String) -> Next {
+        if self.interrupted {
+            return Next::End(Outcome::Interrupted);
+        }
+        if let Some(stop) = self.budget_stop.filter(|stop| *stop <= self.budget_used) {
+            report(&structured::budget_stop(stop));
+            self.reset_time_wanted = true;
+            return Next::End(Outcome::Budget);
+        }
+        Next::Repair(message)
+    }
+}
+
+/// An event on the screen; the last one of a turn whose answer fits carries the answer.
+fn show(out: &mut Output, event: &Event, checked: Option<&Checked>) -> anyhow::Result<()> {
+    match checked {
+        Some(Checked::Fits(answer)) => out.answer(event, answer),
+        _ => out.event(event),
+    }
+}
+
+/// Lines on stderr; they may quote property names of the model's answer.
+fn report(note: &str) {
+    eprintln!("{}", sanitize(note));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_tasks_own_turn_counts_the_refusals() {
+        let done = |denied_calls| Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls,
+            executed_calls: 0,
+            stopped_by_user: false,
+        };
+        for (task, repair) in [(0, 2), (1, 0)] {
+            let mut turns = Turns::new(None, None, None);
+            let end = Some(Outcome::Completed { denied: task });
+            assert_eq!(turns.note(done(task)), end);
+            assert_eq!(turns.note(done(repair)), end);
+        }
+    }
+}

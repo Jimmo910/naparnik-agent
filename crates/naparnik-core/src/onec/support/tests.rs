@@ -1,0 +1,397 @@
+use super::parse::parse;
+use super::*;
+
+#[cfg(test)]
+mod edt;
+
+const CONFIGURATION: u32 = 1;
+const CATALOG: u32 = 2;
+const FORM: u32 = 3;
+const MODULE: u32 = 4;
+
+fn uuid(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn id(n: u32) -> u128 {
+    parse::uuid(&uuid(n)).unwrap()
+}
+
+/// A vendor with the configuration (one uuid) and `objects` as `(rule, object)`.
+fn vendor(root: u32, objects: &[(u32, u32)]) -> String {
+    let id = uuid(99);
+    let mut out = format!(
+        "{id},0,{id},\"1.0\",\"Фирма \"\"Ромашка\"\", {{тест}}\",\"Демо\",{},\r\n{root},0,{}",
+        objects.len() + 1,
+        uuid(CONFIGURATION)
+    );
+    for (rule, object) in objects {
+        let object = uuid(*object);
+        out.push_str(&format!(",{rule},0,{object},{object}"));
+    }
+    out
+}
+
+fn file(vendors: &[String]) -> String {
+    let blocks = vendors.join(",0,0,");
+    format!("\u{feff}{{6,0,{},{blocks}}}", vendors.len())
+}
+
+fn describing(class: &str, n: u32) -> String {
+    let id = uuid(n);
+    format!(
+        "\u{feff}<?xml version=\"1.0\"?><MetaDataObject xmlns=\"urn:x\"><{class} uuid=\"{id}\">\
+         <Properties/></{class}></MetaDataObject>"
+    )
+}
+
+fn put(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A dump with a catalog, its form and a common module.
+fn dump(root: &Path, support: Option<&str>) {
+    let files = [
+        (
+            "Configuration.xml",
+            describing("Configuration", CONFIGURATION),
+        ),
+        ("Catalogs/Товары.xml", describing("Catalog", CATALOG)),
+        ("Catalogs/Товары/Forms/Форма.xml", describing("Form", FORM)),
+        (
+            "Catalogs/Товары/Forms/Форма/Ext/Form.xml",
+            "<Form><Items/></Form>".to_owned(),
+        ),
+        // The name of the file that describes a dump.
+        (
+            "CommonModules/Configuration.xml",
+            describing("CommonModule", MODULE),
+        ),
+    ];
+    for (path, text) in files {
+        put(root, path, &text);
+    }
+    if let Some(support) = support {
+        put(root, "Ext/ParentConfigurations.bin", support);
+    }
+}
+
+fn locked(lock: &SupportLock, root: &Path, path: &str) -> Vec<String> {
+    let checked = lock.check(root, &[root.join(path)]);
+    checked.locked.into_iter().map(|o| o.name).collect()
+}
+
+fn place() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    (tmp, root)
+}
+
+#[test]
+fn the_strictest_vendor_wins() {
+    let first = vendor(1, &[(0, CATALOG), (1, FORM), (2, MODULE)]);
+    let second = vendor(2, &[(1, CATALOG), (0, FORM)]);
+    let Support::Rules(rules) = parse(&file(&[first, second])) else {
+        unreachable!()
+    };
+    let expected = [
+        (CONFIGURATION, Rule::Editable),
+        (CATALOG, Rule::Locked),
+        (FORM, Rule::Locked),
+        (MODULE, Rule::Removed),
+    ];
+    let expected: HashMap<u128, Rule> = expected.map(|(n, rule)| (id(n), rule)).into();
+    assert_eq!(rules, expected);
+}
+
+#[test]
+fn nothing_else_is_taken_for_rules() {
+    for empty in ["", "\u{feff}", " \r\n", "\u{feff}{6,0,0}", "{6,0,0,0,0,0}"] {
+        assert_eq!(parse(empty), Support::Absent, "{empty:?}");
+    }
+    let good = file(&[vendor(0, &[(0, CATALOG)])]);
+    assert_eq!(parse(&good.replacen("{6,0,", "{6,1,", 1)), Support::Closed);
+    let broken = [
+        "x".to_owned(),
+        "{".to_owned(),
+        "{6".to_owned(),
+        "{6,0,-1}".to_owned(),
+        "{6,0,\"1".to_owned(),
+        good.replacen("{6,", "{7,", 1),
+        good.replacen("{6,0,", "{6,5,", 1),
+        good.replacen("{6,0,1,", "{6,0,4294967295,", 1),
+        good.replacen("{6,0,1,", "{6,0,99999999999999999999,", 1),
+        "{6,0,0,".to_owned(),
+        // Cut between the two uuids of the last record.
+        good[..=good.rfind(',').unwrap()].to_owned(),
+        good.replace("\"Демо\",2,", "\"Демо\",1,"),
+        good.replace("\"Демо\",2,", "\"Демо\",3,"),
+        good.replace("\"Демо\",2,", "\"Демо\",4294967295,"),
+        good.replace(",0,0,", ",7,0,"),
+    ];
+    for text in broken {
+        assert_eq!(parse(&text), Support::Unknown, "{text}");
+    }
+    // Cut anywhere, it is refused and never panics.
+    for (end, _) in good.char_indices().skip(2) {
+        assert_eq!(parse(&good[..end]), Support::Unknown, "{end}");
+    }
+}
+
+#[test]
+fn the_nearest_object_with_a_rule_decides() {
+    let (_tmp, root) = place();
+    let lock = SupportLock::default();
+    dump(&root, Some(&file(&[vendor(0, &[(0, CATALOG), (1, FORM)])])));
+    let form = "Catalogs/Товары/Forms/Форма";
+    let cases: [(&str, &[&str]); 9] = [
+        ("Catalogs/Товары.xml", &["Catalogs/Товары"]),
+        ("Catalogs/Товары/Ext/ObjectModule.bsl", &["Catalogs/Товары"]),
+        // A new form of a locked catalog.
+        ("Catalogs/Товары/Forms/Новая.xml", &["Catalogs/Товары"]),
+        ("Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl", &[]),
+        ("Catalogs/Товары/Forms/Форма/Ext/Form.xml", &[]),
+        ("Configuration.xml", &["Configuration"]),
+        ("Ext/ManagedApplicationModule.bsl", &["Configuration"]),
+        (
+            "Ext/ParentConfigurations.bin",
+            &["Ext/ParentConfigurations.bin"],
+        ),
+        ("CommonModules/Configuration/Ext/Module.bsl", &[]),
+    ];
+    for (path, expected) in cases {
+        assert_eq!(locked(&lock, &root, path), expected, "{path}");
+    }
+    let state = |path: &str| lock.object(&root.join(path));
+    assert_eq!(state("Catalogs/Товары.xml"), Some(ObjectSupport::Locked));
+    assert_eq!(state(&format!("{form}.xml")), Some(ObjectSupport::Editable));
+    let own = state("CommonModules/Configuration.xml");
+    assert_eq!(own, Some(ObjectSupport::Own));
+
+    // The file changed: it is read again.
+    let removed = file(&[vendor(2, &[(2, CATALOG), (0, FORM), (0, MODULE)])]);
+    put(&root, "Ext/ParentConfigurations.bin", &removed);
+    assert_eq!(state("Catalogs/Товары.xml"), Some(ObjectSupport::Removed));
+    let module = "CommonModules/Configuration/Ext/Module.bsl";
+    assert_eq!(
+        locked(&lock, &root, module),
+        ["CommonModules/Configuration"]
+    );
+}
+
+#[test]
+fn one_agreement_holds_for_the_object_and_its_copies() {
+    let (_tmp, root) = place();
+    let text = file(&[vendor(0, &[(0, CATALOG), (0, FORM)])]);
+    let (project, copy) = (root.join("project"), root.join("copy"));
+    dump(&project, Some(&text));
+    dump(&copy, Some(&text));
+    let lock = SupportLock::default();
+    let files = ["ObjectModule.bsl", "ManagerModule.bsl"]
+        .map(|name| project.join("Catalogs/Товары/Ext").join(name));
+    let checked = lock.check(&project, &files);
+    assert_eq!(checked.locked.len(), 1);
+    lock.agree(&checked.locked);
+    assert!(locked(&lock, &project, "Catalogs/Товары.xml").is_empty());
+    assert!(locked(&lock, &copy, "Catalogs/Товары/Ext/ObjectModule.bsl").is_empty());
+    let form = "Catalogs/Товары/Forms/Форма.xml";
+    assert_eq!(locked(&lock, &copy, form), ["Catalogs/Товары/Forms/Форма"]);
+}
+
+#[test]
+fn a_closed_configuration_is_locked_as_a_whole() {
+    let (_tmp, root) = place();
+    let text = file(&[vendor(1, &[(1, CATALOG)])]).replacen("{6,0,", "{6,1,", 1);
+    dump(&root, Some(&text));
+    let lock = SupportLock::default();
+    let checked = lock.check(
+        &root,
+        &[root.join("CommonModules/Configuration/Ext/Module.bsl")],
+    );
+    assert_eq!(checked.locked.len(), 1);
+    assert!(checked.locked[0].closed);
+    let state = lock.object(&root.join("Catalogs/Товары.xml"));
+    assert_eq!(state, Some(ObjectSupport::Closed));
+    assert!(locked(&lock, &root, "docs/readme.md").is_empty());
+    // A new object belongs to the configuration.
+    for path in ["Catalogs/Новый.xml", "Catalogs/Новый/Ext/ObjectModule.bsl"] {
+        assert_eq!(locked(&lock, &root, path), ["Configuration"], "{path}");
+    }
+}
+
+#[test]
+fn an_external_processor_next_to_a_closed_configuration_is_free() {
+    let (_tmp, root) = place();
+    dump(&root, Some("{6,1,1,x}"));
+    for (n, class) in [(7, "ExternalDataProcessor"), (8, "ExternalReport")] {
+        put(&root, &format!("tools/{class}.xml"), &describing(class, n));
+        let form = format!("tools/{class}/Forms/Форма.xml");
+        put(&root, &form, &describing("Form", n + 10));
+        let module = format!("tools/{class}/Ext/ObjectModule.bsl");
+        for path in [format!("tools/{class}.xml"), form, module] {
+            let checked = SupportLock::default().check(&root, &[root.join(&path)]);
+            assert!(checked.locked.is_empty(), "{path}");
+            assert!(checked.warnings.is_empty(), "{path}");
+        }
+    }
+}
+
+#[test]
+fn a_dump_made_among_the_objects_does_not_unlock_them() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(0, &[(0, CATALOG)])])));
+    let lock = SupportLock::default();
+    let module = "Catalogs/Товары/Ext/ObjectModule.bsl";
+    for inner in ["Catalogs", "Catalogs/Товары", "Catalogs/Товары/Ext"] {
+        let inner = root.join(inner);
+        put(
+            &inner,
+            "Configuration.xml",
+            &describing("Configuration", 50),
+        );
+        put(&inner, "Ext/ParentConfigurations.bin", "{6,0,0}");
+        assert_eq!(locked(&lock, &root, module), ["Catalogs/Товары"]);
+    }
+    // Nor does breaking the file that describes the dump.
+    put(&root, "Configuration.xml", "x");
+    assert_eq!(locked(&lock, &root, module), ["Catalogs/Товары"]);
+}
+
+#[test]
+fn a_yes_for_one_dump_is_not_for_another() {
+    let (_tmp, root) = place();
+    let text = file(&[vendor(0, &[(0, CATALOG)])]);
+    for name in ["a", "b"] {
+        dump(&root.join(name), Some(&text));
+    }
+    let lock = SupportLock::default();
+    let paths = ["Catalogs/Товары.xml", "Ext/ParentConfigurations.bin"];
+    let first = lock.check(&root, &paths.map(|path| root.join("a").join(path)));
+    let names: Vec<&str> = first.locked.iter().map(|o| o.name.as_str()).collect();
+    let expected = ["a/Catalogs/Товары", "a/Ext/ParentConfigurations.bin"];
+    assert_eq!(names, expected);
+    lock.agree(&first.locked);
+    for path in paths {
+        assert!(locked(&lock, &root, &format!("a/{path}")).is_empty());
+        assert_eq!(locked(&lock, &root, &format!("b/{path}")).len(), 1);
+    }
+}
+
+#[test]
+fn the_place_of_a_dump_is_seen_from_the_project() {
+    let (_tmp, root) = place();
+    let (project, dump) = (root.join("project"), root.join("project/src/cf"));
+    assert_eq!(relative(&project, &project), Path::new(""));
+    assert_eq!(relative(&dump, &project), Path::new("src/cf"));
+    assert_eq!(relative(&project, &dump), Path::new("../.."));
+    let other = root.join("other");
+    assert_eq!(relative(&other, &project), other);
+}
+
+#[test]
+fn no_question_without_support_or_with_the_check_off() {
+    let (_tmp, root) = place();
+    let lock = SupportLock::default();
+    let module = "Catalogs/Товары/Ext/ObjectModule.bsl";
+    for support in [None, Some(""), Some("\u{feff}{6,0,0,0,0,0}")] {
+        dump(&root, support);
+        let checked = lock.check(&root, &[root.join(module)]);
+        assert!(checked.locked.is_empty() && checked.warnings.is_empty());
+        assert_eq!(lock.object(&root.join("Catalogs/Товары.xml")), None);
+    }
+    // An extension inside the directory of a configuration on support.
+    dump(&root, Some(&file(&[vendor(0, &[(0, CATALOG)])])));
+    dump(&root.join("extension"), None);
+    assert!(locked(&lock, &root, &format!("extension/{module}")).is_empty());
+    assert_eq!(locked(&lock, &root, module), ["Catalogs/Товары"]);
+    let off = SupportLock::new(SupportMode::Off);
+    assert!(locked(&off, &root, module).is_empty());
+    // Not a dump at all.
+    let (_tmp, other) = place();
+    assert!(locked(&lock, &other, module).is_empty());
+}
+
+#[test]
+fn a_problem_is_told_once() {
+    let (_tmp, root) = place();
+    dump(&root, Some("{8,0,1}"));
+    let lock = SupportLock::default();
+    let module = root.join("Catalogs/Товары/Ext/ObjectModule.bsl");
+    let first = lock.check(&root, std::slice::from_ref(&module));
+    assert!(first.locked.is_empty());
+    assert_eq!(first.warnings.len(), 1);
+    assert!(first.warnings[0].contains("ParentConfigurations.bin"));
+    assert!(lock.check(&root, &[module]).warnings.is_empty());
+    let state = lock.object(&root.join("Catalogs/Товары.xml"));
+    assert_eq!(state, Some(ObjectSupport::Unknown));
+
+    dump(&root, Some(&file(&[vendor(0, &[])])));
+    // Not where a dump keeps its objects: the one warning is kept for those.
+    let unrelated = lock.check(&root, &[root.join("docs/ext/readme.md")]);
+    assert!(unrelated.warnings.is_empty());
+    let lost = |name: &str| {
+        root.join("Catalogs")
+            .join(name)
+            .join("Ext/ObjectModule.bsl")
+    };
+    let noted = lock.check(&root, &[lost("Нет"), lost("Тоже")]);
+    assert!(noted.locked.is_empty());
+    assert_eq!(noted.warnings.len(), 1, "{:?}", noted.warnings);
+    assert!(lock.check(&root, &[lost("Нет")]).warnings.is_empty());
+}
+
+/// The file system ignores the case of names there.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn another_case_of_a_path_is_the_same_object() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(0, &[(0, CATALOG)])])));
+    let lock = SupportLock::default();
+    let path = "catalogs/товары/ext/objectmodule.bsl";
+    assert_eq!(locked(&lock, &root, path).len(), 1);
+    let path = "ext/parentconfigurations.BIN";
+    assert_eq!(locked(&lock, &root, path), ["Ext/ParentConfigurations.bin"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_path_with_backslashes_is_understood() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(0, &[(0, CATALOG)])])));
+    let path = r"Catalogs\Товары\Ext\ObjectModule.bsl";
+    let lock = SupportLock::default();
+    assert_eq!(locked(&lock, &root, path), ["Catalogs/Товары"]);
+}
+
+#[test]
+fn the_status_is_one_line_per_configuration() {
+    let (_tmp, root) = place();
+    dump(&root, None);
+    let line = |lock: &SupportLock| {
+        let detected = crate::onec::detect(&root);
+        lock.status(&root, detected.detection.roots())
+    };
+    let lock = SupportLock::default();
+    assert_eq!(line(&lock), ["конфигурация не на поддержке"]);
+    let rules = file(&[vendor(1, &[(0, CATALOG), (0, FORM), (2, MODULE)])]);
+    put(&root, "Ext/ParentConfigurations.bin", &rules);
+    let expected =
+        "на замке: 2, редактируется: 1, снято с поддержки: 1 (вместе с реквизитами и формами)";
+    assert_eq!(line(&lock), [expected]);
+    let off = SupportLock::new(SupportMode::Off);
+    assert!(line(&off)[0].ends_with("(onec.support = \"off\")"));
+
+    // Several dumps are told apart.
+    let (_tmp, root) = place();
+    dump(&root.join("a"), None);
+    dump(&root.join("b"), Some(&rules));
+    let detected = crate::onec::detect(&root);
+    let lines = lock.status(&root, detected.detection.roots());
+    let expected = [
+        "a: конфигурация не на поддержке".to_owned(),
+        format!("b: {expected}"),
+    ];
+    assert_eq!(lines, expected);
+}

@@ -1,0 +1,660 @@
+//! Code agents: a real repository, a real copy, real commands.
+
+#![cfg(test)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use naparnik_core::config::{Dirs, SandboxMode, SandboxSettings};
+use naparnik_core::session::{JournalWriter, SessionLock, SessionMeta, journal_path};
+
+use super::*;
+
+/// A session id without a journal.
+pub(super) const SESSION: &str = "20260101T000000Z-aaaaaa";
+
+pub(super) fn real_sandbox(config: &Path, tmp: &Path) -> Box<host::SandboxFor> {
+    let dirs = Dirs {
+        config: config.to_owned(),
+        data: tmp.join("data"),
+    };
+    let settings = SandboxSettings {
+        mode: SandboxMode::Auto,
+        ..SandboxSettings::default()
+    };
+    setup::sandbox_for(dirs, settings, Vec::new())
+}
+
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "core.autocrlf=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {error}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// [`project`] with a commit of `src/a.rs` and `src/b.rs`, then an uncommitted change of the
+/// second and an untracked file.
+pub(super) fn repository() -> tempfile::TempDir {
+    let tmp = project();
+    let root = tmp.path().join("proj");
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("src/b.rs"), "one\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "first"]);
+    std::fs::write(root.join("src/b.rs"), "one\ndirty\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "mine\n").unwrap();
+    tmp
+}
+
+/// Every file of the project (the index too, but not the rest of `.git`) with its bytes.
+fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = vec![(
+        PathBuf::from("index"),
+        std::fs::read(root.join(".git/index")).unwrap(),
+    )];
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !path.ends_with(".git") {
+                    dirs.push(path);
+                }
+            } else {
+                files.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+pub(super) fn calls(calls: Vec<(String, String, String)>) -> Reply {
+    Reply::Say(String::new(), calls)
+}
+
+pub(super) fn coder(id: &str, task: &str) -> (String, String, String) {
+    let args = json!({"title": format!("T-{task}"), "task": task, "role": "code"});
+    call(id, "run_agent", &args)
+}
+
+pub(super) fn write(id: &str, path: &str, content: &str) -> (String, String, String) {
+    call(id, "write_file", &json!({"path": path, "content": content}))
+}
+
+pub(super) fn command(id: &str, command: &str) -> (String, String, String) {
+    call(id, "run_command", &json!({"command": command}))
+}
+
+fn apply(id: &str, agent: &str) -> (String, String, String) {
+    call(id, "apply_agent_patch", &json!({"agent": agent}))
+}
+
+/// The replies of an agent that rewrites an existing file.
+fn rewrite(path: &str, content: &str) -> Vec<Reply> {
+    vec![
+        read("r1", path),
+        calls(vec![write("w1", path, content)]),
+        say("Сделал."),
+    ]
+}
+
+/// One code agent, then the parent's further `replies`.
+fn one_coder(agent: Vec<Reply>, replies: Vec<Reply>) -> Fake {
+    let mut parent = vec![calls(vec![coder("c1", "task-1")])];
+    parent.extend(replies);
+    Fake::new(vec![(PARENT, parent), ("task-1", agent)])
+}
+
+impl Session {
+    pub(super) fn root(&self) -> PathBuf {
+        self.tmp.path().join("proj")
+    }
+
+    fn file(&self, path: &str) -> String {
+        std::fs::read_to_string(self.root().join(path)).unwrap()
+    }
+
+    /// No copy is left, on disk or in the repository.
+    async fn no_copies(&self) {
+        let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
+        settled.expect("the agents did not settle");
+        assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
+        assert_eq!(copies(self.tmp.path()), 0);
+        let list = git(&self.root(), &["worktree", "list", "--porcelain"]);
+        assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+    }
+}
+
+fn agents_dir(tmp: &Path) -> PathBuf {
+    tmp.join("data/agents").join(SESSION)
+}
+
+fn copies(tmp: &Path) -> usize {
+    let entries = std::fs::read_dir(agents_dir(tmp)).into_iter().flatten();
+    entries
+        .filter(|e| e.as_ref().unwrap().path().is_dir())
+        .count()
+}
+
+#[tokio::test]
+async fn a_code_agent_returns_a_patch_that_is_applied_once() {
+    let agent = vec![
+        read("r1", "src/b.rs"),
+        calls(vec![
+            write("w1", "src/b.rs", "one\ndirty\nагент\n"),
+            write("w2", "src/new.rs", "new\n"),
+        ]),
+        calls(vec![command("x1", "exit 3")]),
+        say("Все тесты прошли."),
+    ];
+    let parent = vec![
+        say("Патч готов."),
+        calls(vec![apply("p1", "agent-1"), apply("p2", "agent-1")]),
+        calls(vec![apply("p3", "agent-9")]),
+        say("Итог."),
+    ];
+    let tmp = repository();
+    let before = snapshot(&tmp.path().join("proj"));
+    let mut session = Session::start_in(tmp, one_coder(agent, parent), &Options::default());
+    let events = session.turn().await;
+
+    let result = result(&session);
+    let text = text_of(&result);
+    assert_eq!(result.status, ToolStatus::Ok, "{text}");
+    for line in [
+        "(code: T-task-1)\nStatus: done\n",
+        "copy only: src/b.rs +1 -0, src/new.rs +1 -0\n",
+        "agent-1.patch\nIt is not applied",
+        "Command: exit 3 -> exit code: 3\n",
+        "did not have: 1: notes.txt\n",
+    ] {
+        assert!(text.contains(line), "{line:?} not in\n{text}");
+    }
+    assert!(!text.contains("NOT run"), "{text}");
+    let progress = progress_of(&events, "c1");
+    let last = "готово, изменено файлов: 2, патч agent-1";
+    assert_eq!(progress.last().map(String::as_str), Some(last));
+    assert_eq!(snapshot(&session.root()), before);
+    session.no_copies().await;
+
+    session.op(Op::UserInput {
+        text: format!("{PARENT}: применяй"),
+    });
+    session.turn().await;
+    assert_eq!(session.file("src/b.rs"), "one\ndirty\nагент\n");
+    assert_eq!(session.file("src/new.rs"), "new\n");
+    assert_eq!(session.file("notes.txt"), "mine\n");
+}
+
+#[tokio::test]
+async fn agents_on_different_files_run_together_and_both_apply() {
+    let both = calls(vec![coder("c1", "task-1"), coder("c2", "task-2")]);
+    let applied = calls(vec![apply("p1", "agent-1"), apply("p2", "agent-2")]);
+    let fake = Fake::new(vec![
+        (PARENT, vec![both, applied, say("Итог.")]),
+        ("task-1", rewrite("src/a.rs", "one\nfirst\n")),
+        ("task-2", rewrite("src/b.rs", "second\n")),
+    ]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    session.turn().await;
+    for result in session.fake.results(PARENT, 0) {
+        let text = text_of(&result);
+        assert!(text.contains("The tests were NOT run"), "{text}");
+        assert!(!text.contains("WARNING"), "{text}");
+    }
+    for result in session.fake.results(PARENT, 1) {
+        assert_eq!(result.status, ToolStatus::Ok, "{result:?}");
+    }
+    assert_eq!(session.file("src/a.rs"), "one\nfirst\n");
+    assert_eq!(session.file("src/b.rs"), "second\n");
+    session.no_copies().await;
+}
+
+#[tokio::test]
+async fn a_second_patch_of_the_same_file_is_a_conflict_and_changes_nothing() {
+    let fake = Fake::new(vec![
+        (
+            PARENT,
+            vec![
+                calls(vec![coder("c1", "task-1")]),
+                calls(vec![coder("c2", "task-2")]),
+                calls(vec![apply("p1", "agent-1")]),
+                calls(vec![
+                    apply("p2", "agent-2"),
+                    apply("p3", "agent-1"),
+                    apply("p4", "agent-7"),
+                ]),
+                say("Итог."),
+            ],
+        ),
+        ("task-1", rewrite("src/a.rs", "one\nfirst\n")),
+        (
+            "task-2",
+            vec![
+                read("r1", "src/a.rs"),
+                calls(vec![
+                    write("w1", "src/a.rs", "one\nsecond\n"),
+                    write("w2", "src/c.rs", "c\n"),
+                ]),
+                say("Сделал."),
+            ],
+        ),
+    ]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    session.turn().await;
+    let second = session.fake.results(PARENT, 1).remove(0);
+    let warning = "WARNING: the unapplied patch of agent-1 changes the same files";
+    assert!(text_of(&second).contains(warning), "{second:?}");
+    assert_eq!(session.fake.results(PARENT, 2)[0].status, ToolStatus::Ok);
+    let refused = session.fake.results(PARENT, 3);
+    for (result, why) in refused.iter().zip([
+        "conflict, nothing was changed",
+        "already applied",
+        "patches not applied yet: agent-2",
+    ]) {
+        assert_eq!(result.status, ToolStatus::Error);
+        assert!(text_of(result).contains(why), "{result:?}");
+    }
+    assert!(text_of(&refused[0]).contains("src/a.rs"), "{refused:?}");
+    assert_eq!(session.file("src/a.rs"), "one\nfirst\n");
+    assert!(!session.root().join("src/c.rs").exists());
+}
+
+#[tokio::test]
+async fn an_agent_that_changed_nothing_has_no_patch() {
+    let fake = one_coder(vec![say("Нечего менять.")], vec![say("Итог.")]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    session.turn().await;
+    let result = result(&session);
+    let text = text_of(&result);
+    assert!(
+        text.contains("Changed files: none, there is no patch\n"),
+        "{text}"
+    );
+    assert!(!text.contains("NOT run"), "{text}");
+    session.no_copies().await;
+}
+
+#[tokio::test]
+async fn a_failed_or_interrupted_agent_leaves_a_partial_patch_and_no_copy() {
+    let work = || calls(vec![write("w1", "src/new.rs", "half\n")]);
+    let fake = one_coder(vec![work(), Reply::Fail], vec![say("Итог.")]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    session.turn().await;
+    let failed = result(&session);
+    assert_eq!(failed.status, ToolStatus::Error);
+    let text = text_of(&failed);
+    assert!(text.contains("Status: failed: "), "{text}");
+    assert!(text.contains("Patch (PARTIAL: "), "{text}");
+    session.no_copies().await;
+
+    let fake = one_coder(vec![work(), Reply::Hang], vec![]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    while session.fake.sent("task-1").len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    session.op(Op::Interrupt);
+    let events = session.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted));
+    // The turn is over, and the user still learns about the saved work.
+    let partial = |e: &Event| {
+        matches!(e, Event::Notice { message }
+            if message.contains("частичный патч agent-1") && message.contains("src/new.rs"))
+    };
+    session.until(partial).await;
+    session.no_copies().await;
+    assert!(
+        agents_dir(session.tmp.path())
+            .join("agent-1.patch")
+            .exists()
+    );
+}
+
+/// The questions of each mode, by their summaries.
+#[tokio::test]
+async fn the_modes_of_the_session_hold_for_the_agent_and_for_the_patch() {
+    for (mode, expected) in [
+        (
+            PermissionMode::Ask,
+            vec![
+                "code: T-task-1",
+                "src/new.rs",
+                "exit 0",
+                "agent-1: src/new.rs",
+            ],
+        ),
+        (PermissionMode::AutoEdit, vec!["code: T-task-1", "exit 0"]),
+        (PermissionMode::FullAuto, vec![]),
+    ] {
+        let agent = vec![
+            calls(vec![write("w1", "src/new.rs", "new\n")]),
+            calls(vec![command("x1", "exit 0")]),
+            say("Сделал."),
+        ];
+        let parent = vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")];
+        let options = Options {
+            mode,
+            ..Options::default()
+        };
+        let mut session = Session::start_in(repository(), one_coder(agent, parent), &options);
+        for summary in expected {
+            let asked = session.asked(Decision::Allow).await;
+            assert_eq!(asked.summary, summary, "{mode}");
+            if summary.starts_with("agent-1") {
+                let diff = asked.preview.unwrap();
+                assert!(diff.contains("+++ b/src/new.rs"), "{diff}");
+            }
+        }
+        assert_eq!(questions(&session.turn().await), 0, "{mode}");
+        assert_eq!(session.file("src/new.rs"), "new\n", "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn plan_mode_and_deny_rules_refuse_the_patch() {
+    let agent = || {
+        vec![
+            calls(vec![
+                write("w1", "src/no.rs", "no\n"),
+                command("x1", "echo made > src/no.rs"),
+            ]),
+            say("Сделал."),
+        ]
+    };
+    let parent = |last: Reply| vec![last, calls(vec![apply("p1", "agent-1")]), say("Итог.")];
+    // The rule names the file tool: it holds in the copy, and for the patch as well.
+    let options = Options {
+        rules: PermissionRules {
+            deny: vec!["write_file(src/no.rs)".into()],
+            ..PermissionRules::default()
+        },
+        ..Options::default()
+    };
+    let fake = one_coder(agent(), parent(calls(vec![apply("p0", "agent-1")])));
+    let mut session = Session::start_in(repository(), fake, &options);
+    session.turn().await;
+    let written = session.fake.results("task-1", 0);
+    assert_eq!(written[0].status, ToolStatus::Rejected);
+    assert_eq!(written[1].status, ToolStatus::Ok);
+    let refused = session.fake.results(PARENT, 1).remove(0);
+    assert_eq!(refused.status, ToolStatus::Error);
+    assert!(text_of(&refused).contains("src/no.rs"), "{refused:?}");
+    assert!(!session.root().join("src/no.rs").exists());
+
+    let fake = one_coder(agent(), parent(say("Готов.")));
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    session.turn().await;
+    session.op(Op::SetMode {
+        mode: PermissionMode::Plan,
+    });
+    session.op(Op::UserInput {
+        text: format!("{PARENT}: применяй"),
+    });
+    session.turn().await;
+    let sent = session.fake.sent(PARENT);
+    let OutgoingContent::ToolResults(results) = &sent.last().unwrap().content else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(results[0].status, ToolStatus::Rejected, "{results:?}");
+    assert!(!session.root().join("src/no.rs").exists());
+}
+
+#[tokio::test]
+async fn the_original_project_and_secrets_are_closed() {
+    let tmp = repository();
+    let original = tmp.path().join("proj/src/a.rs");
+    let sibling = tmp.path().join("outside.txt");
+    let agent = vec![
+        calls(vec![
+            write("w1", original.to_str().unwrap(), "evil\n"),
+            write("w2", sibling.to_str().unwrap(), "evil\n"),
+            write("w3", ".env", "A=1\n"),
+        ]),
+        calls(vec![command("x1", "echo A=1 > .env")]),
+        say("Сделал."),
+    ];
+    let parent = vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")];
+    let before = snapshot(&tmp.path().join("proj"));
+    let mut session = Session::start_in(tmp, one_coder(agent, parent), &Options::default());
+    let asked = session.asked(no()).await;
+    assert!(asked.summary.ends_with("outside.txt"), "{}", asked.summary);
+    assert!(asked.reason.contains("write_file"), "{}", asked.reason);
+    assert_eq!(questions(&session.turn().await), 0);
+    for refused in session.fake.results("task-1", 0) {
+        assert_eq!(refused.status, ToolStatus::Rejected, "{refused:?}");
+    }
+    let patch = session.fake.results(PARENT, 1).remove(0);
+    assert_eq!(patch.status, ToolStatus::Rejected, "{patch:?}");
+    assert_eq!(snapshot(&session.root()), before);
+    assert_eq!(std::fs::read_to_string(sibling).unwrap(), "x\n");
+}
+
+/// macOS and Windows: the copy lies in the directory of the settings, which is closed to the file
+/// tools. The agent reads and edits its copy all the same, and nothing else there.
+#[tokio::test]
+async fn a_copy_in_the_settings_directory_is_open_to_its_agent_only() {
+    let tmp = repository();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("notes.txt"), "private\n").unwrap();
+    let notes = data.join("notes.txt").to_str().unwrap().to_owned();
+    let agent = vec![
+        read("r1", "src/a.rs"),
+        calls(vec![
+            call("r2", "read_file", &json!({"path": notes})),
+            write("w1", &notes, "evil\n"),
+            write("w2", "src/a.rs", "one\nedited\n"),
+            write("w3", "src/c.rs", "new\n"),
+        ]),
+        say("Сделал."),
+    ];
+    let options = Options {
+        one_dir: true,
+        ..Options::default()
+    };
+    let fake = one_coder(
+        agent,
+        vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")],
+    );
+    let mut session = Session::start_in(tmp, fake, &options);
+    assert_eq!(questions(&session.turn().await), 0);
+    let read = session.fake.results("task-1", 0).remove(0);
+    assert_eq!(read.status, ToolStatus::Ok, "{read:?}");
+    let results = session.fake.results("task-1", 1);
+    for (result, status) in results.iter().zip([
+        ToolStatus::Rejected,
+        ToolStatus::Rejected,
+        ToolStatus::Ok,
+        ToolStatus::Ok,
+    ]) {
+        assert_eq!(result.status, status, "{result:?}");
+        assert!(!text_of(result).contains("private"), "{result:?}");
+    }
+    assert_eq!(results.len(), 4);
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "private\n");
+    assert_eq!(session.fake.results(PARENT, 1)[0].status, ToolStatus::Ok);
+    assert_eq!(session.file("src/a.rs"), "one\nedited\n");
+    assert_eq!(session.file("src/c.rs"), "new\n");
+    session.no_copies().await;
+}
+
+/// Windows asks about the right to delete apart from writing: the sandbox of the copy is told to keep
+/// the files of the original.
+#[test]
+fn the_original_keeps_its_files() {
+    let tmp = project();
+    let (copy, original) = (tmp.path().join("copy"), tmp.path().join("proj"));
+    std::fs::create_dir(&copy).unwrap();
+    let sandbox = real_sandbox(&tmp.path().join("config"), tmp.path())(&copy, &original);
+    let original = original.canonicalize().unwrap();
+    assert!(sandbox.policy().delete_deny.contains(&original));
+}
+
+/// The command sandbox of the copy: the copy is writable, the original project is not and cannot
+/// be read either; git still works.
+#[cfg(unix)]
+#[tokio::test]
+async fn commands_cannot_reach_the_original_project() {
+    let tmp = repository();
+    let probe = real_sandbox(&tmp.path().join("config"), tmp.path())(tmp.path(), tmp.path());
+    if !probe.is_active() {
+        assert!(std::env::var_os("NAPARNIK_REQUIRE_SANDBOX_TESTS").is_none());
+        eprintln!("skipped: {}", probe.status_line());
+        return;
+    }
+    let journals = tmp.path().join("data/sessions");
+    std::fs::create_dir_all(&journals).unwrap();
+    std::fs::write(journals.join("other"), "journal\n").unwrap();
+    let original = tmp.path().join("proj").canonicalize().unwrap();
+    let original = original.display();
+    let script = format!(
+        "echo made > made.txt; echo evil > '{original}/evil.txt'; cat '{original}/src/a.rs'; \
+         cat '{original}/../data/sessions/other'; git status --short; exit 0"
+    );
+    let agent = vec![calls(vec![command("x1", &script)]), say("Сделал.")];
+    let options = Options {
+        sandboxed: true,
+        ..Options::default()
+    };
+    let before = snapshot(&tmp.path().join("proj"));
+    let mut session = Session::start_in(tmp, one_coder(agent, vec![say("Итог.")]), &options);
+    session.turn().await;
+    let output = session.fake.results("task-1", 0).remove(0);
+    let output = text_of(&output);
+    assert!(output.starts_with("exit code: 0"), "{output}");
+    assert!(!output.contains("one\ntwo"), "{output}");
+    assert!(!output.contains("journal\n"), "{output}");
+    assert!(output.contains("?? made.txt"), "{output}");
+    let result = result(&session);
+    let changed = "copy only: made.txt +1 -0\n";
+    assert!(text_of(&result).contains(changed), "{result:?}");
+    assert_eq!(snapshot(&session.root()), before);
+    session.no_copies().await;
+}
+
+/// Asking the user about an agent that cannot start would only waste the answer.
+#[tokio::test]
+async fn a_code_agent_without_commits_is_refused_without_a_question() {
+    for (init, model, screen) in [
+        (false, "not a Git repository", "проект не в репозитории git"),
+        (true, "repository has no commits", "нет ни одного коммита"),
+    ] {
+        let tmp = project();
+        if init {
+            git(&tmp.path().join("proj"), &["init", "-q"]);
+        }
+        let fake = one_coder(vec![], vec![say("Итог.")]);
+        let mut session = Session::start_in(tmp, fake, &asking());
+        let events = session.turn().await;
+        assert_eq!(questions(&events), 0, "{events:?}");
+        let result = result(&session);
+        assert_eq!(result.status, ToolStatus::Error);
+        let text = text_of(&result);
+        for part in [model, "git init", "role run"] {
+            assert!(text.contains(part), "{part:?} not in\n{text}");
+        }
+        let shown = events.iter().find_map(|e| match e {
+            Event::ToolCallFinished { output_preview, .. } => Some(output_preview.as_str()),
+            _ => None,
+        });
+        let shown = shown.unwrap();
+        assert!(shown.contains(screen), "{shown}");
+        assert_eq!(shown.lines().count(), 1, "{shown}");
+        assert_eq!(session.fake.server().created, 1, "only the parent");
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_removes_only_what_a_crashed_session_left() {
+    let tmp = repository();
+    let root = tmp.path().join("proj");
+    let data = tmp.path().join("data");
+    let meta = SessionMeta::new(root.clone(), root.clone(), "http://x".into());
+    drop(JournalWriter::create(&data, &meta).unwrap());
+    let id = meta.session_id.as_str();
+    let dir = data.join("agents").join(id);
+
+    let store = store::Store::new(&data, id, &root, &root);
+    let copy = store.copy().await.unwrap();
+    std::fs::write(dir.join("agent-1.patch"), "p").unwrap();
+    let foreign = tmp.path().join("foreign");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            foreign.to_str().unwrap(),
+        ],
+    );
+
+    // The session is running.
+    sweep(&data).await;
+    assert!(copy.root().exists());
+
+    // It crashed; its journal is there, so it may be continued and keeps its patch.
+    // An older version kept no original.
+    drop(store);
+    std::fs::rename(dir.join("original"), tmp.path().join("original")).unwrap();
+    swept(&data, copy.root()).await;
+    assert!(dir.join("agent-1.patch").exists());
+    assert!(foreign.join("src/a.rs").exists());
+    let list = git(&root, &["worktree", "list", "--porcelain"]);
+    assert_eq!(list.matches("worktree ").count(), 2, "{list}");
+
+    // The journal is gone, and the patches go with it.
+    let journal = journal_path(&data, id).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    let held = SessionLock::acquire(&dir.join("session")).unwrap();
+    sweep(&data).await;
+    assert!(dir.exists());
+    drop(held);
+    swept(&data, &dir).await;
+}
+
+/// The session worked in a copy (`--worktree`) that the user has removed since: what its agents left
+/// is removed through the original.
+#[tokio::test]
+async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
+    let tmp = repository();
+    let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+    let session = tmp.path().join("session");
+    let args = ["worktree", "add", "-q", "--detach"];
+    git(&root, &[&args[..], &[session.to_str().unwrap()]].concat());
+
+    let store = store::Store::new(&data, SESSION, &session, &root);
+    let copy = store.copy().await.unwrap();
+    let locked = || git(&root, &["worktree", "list", "--porcelain"]).contains("\nlocked naparnik-");
+    assert!(locked());
+    drop(store);
+    std::fs::rename(&session, tmp.path().join("removed")).unwrap();
+    swept(&data, copy.root()).await;
+    assert!(!locked());
+}
+
+/// Sweeps until `gone` is removed. A process another test starts at this moment holds an inherited
+/// lock until its `exec`, and a sweep leaves a locked session alone.
+async fn swept(data: &std::path::Path, gone: &std::path::Path) {
+    for _ in 0..100 {
+        sweep(data).await;
+        if !gone.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("not removed: {}", gone.display());
+}

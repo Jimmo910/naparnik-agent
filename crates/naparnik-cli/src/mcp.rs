@@ -1,0 +1,419 @@
+//! MCP servers of the program: starting them for a session (or for `naparnik mcp list` and
+//! `doctor`) and the status text shared by `naparnik mcp list`, `/mcp` (line REPL and TUI) and
+//! `doctor`. No text here holds a secret: the statuses of `naparnik-mcp` never do.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use naparnik_core::config::{McpServerConfig, McpSource, McpTransport, SystemEnv};
+use naparnik_core::permissions::PermissionPolicy;
+use naparnik_core::sandbox::CommandSandbox;
+use naparnik_mcp::{
+    DEFINITIONS_WARN_CHARS, McpManager, McpServerState, McpServerStatus, McpStartOptions,
+};
+use tokio::sync::watch;
+
+use crate::context::Context;
+use crate::errors::EXIT_OK;
+use crate::session;
+use crate::text;
+
+/// The user is told after this time what the start of the servers waits for.
+const SLOW: Duration = Duration::from_secs(1);
+
+/// The servers that should run: those of the project file only in a trusted project.
+fn to_start(ctx: &Context) -> impl Iterator<Item = &McpServerConfig> {
+    let trusted = ctx.config.project_trusted;
+    let servers = ctx.config.settings.mcp_servers.values();
+    servers.filter(move |s| s.enabled && (trusted || s.source == McpSource::User))
+}
+
+/// The `cwd` of the sandboxed servers in the user's own settings: they see it. A project cannot open
+/// a directory so.
+fn user_dirs(ctx: &Context) -> Vec<PathBuf> {
+    let dir = |server: &McpServerConfig| match &server.transport {
+        McpTransport::Stdio {
+            cwd: Some(dir),
+            sandbox: true,
+            ..
+        } if server.source == McpSource::User => Some(ctx.config.project_root.join(dir)),
+        _ => None,
+    };
+    to_start(ctx).filter_map(dir).collect()
+}
+
+/// The MCP servers of a start, within reach of whoever gives up waiting for it: a start may be
+/// stuck where it cannot be stopped, and holds them there. It keeps no server alive itself.
+#[derive(Clone, Default)]
+pub struct StartingServers(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    given_up: bool,
+    servers: Weak<McpManager>,
+}
+
+impl StartingServers {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The servers have started; those of a start given up meanwhile are killed at once.
+    fn put(&self, servers: &Arc<McpManager>) {
+        let mut held = self.held();
+        held.servers = Arc::downgrade(servers);
+        if held.given_up {
+            servers.kill_now();
+        }
+    }
+
+    /// Gives the start up: stops its servers, also those that have yet to start.
+    pub async fn give_up(&self) {
+        let servers = {
+            let mut held = self.held();
+            held.given_up = true;
+            held.servers.upgrade()
+        };
+        if let Some(servers) = servers {
+            servers.shutdown().await;
+        }
+    }
+}
+
+/// Starts the servers of the settings on the current runtime; the caller awaits the handle
+/// (at most the longest `startup_timeout`). Servers of the project file start only in a trusted
+/// project.
+pub fn spawn(ctx: &Context) -> tokio::task::JoinHandle<McpManager> {
+    tokio::spawn(start_of(ctx))
+}
+
+/// [`spawn`] for a session: the servers are also put into `reach` once they have started.
+pub fn spawn_into(
+    ctx: &Context,
+    reach: StartingServers,
+) -> tokio::task::JoinHandle<Arc<McpManager>> {
+    let starting = start_of(ctx);
+    tokio::spawn(async move {
+        let servers = Arc::new(starting.await);
+        reach.put(&servers);
+        servers
+    })
+}
+
+/// The start [`spawn`] runs; the sandbox of the servers is probed here and now.
+fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
+    let servers = ctx.config.settings.mcp_servers.clone();
+    // Its probe starts a process: only for a server that asks for it.
+    let sandbox = if to_start(ctx).any(|server| server.transport.is_sandboxed()) {
+        session::server_sandbox(ctx, user_dirs(ctx))
+    } else {
+        Arc::new(CommandSandbox::off())
+    };
+    let waited_for = Arc::clone(&sandbox);
+    let options = McpStartOptions {
+        project_root: ctx.config.project_root.clone(),
+        project_trusted: ctx.config.project_trusted,
+        trust_changed: ctx.config.trust_change.is_some(),
+        env: Arc::new(SystemEnv),
+        trusted_files: ctx.config.trusted_files.clone(),
+        hidden_env: naparnik_tools::command::hidden_variables(&sandbox.policy()),
+        sandbox,
+    };
+    async move {
+        let start = McpManager::start(&servers, options);
+        // On a line of its own: the TUI has left the cursor behind [`starting_text`].
+        let say = || eprintln!("\n{}", text::MCP_WAITS_FOR_RIGHTS);
+        told_when_slow(start, &waited_for, SLOW, say).await
+    }
+}
+
+/// Waits for `start`; calls `say` once when `sandbox` is still handing out rights for it after `every`,
+/// or after a later multiple of that. No screen is up during the start of a session, and the engine that
+/// has events is made after it. Only the sandbox of Windows is ever at work so long
+/// ([`CommandSandbox::busy_text`]).
+async fn told_when_slow<T>(
+    start: impl Future<Output = T>,
+    sandbox: &CommandSandbox,
+    every: Duration,
+    say: impl FnOnce(),
+) -> T {
+    let mut start = std::pin::pin!(start);
+    // Nothing is at work before the first look at `start`.
+    while sandbox.busy_text().is_none() {
+        tokio::select! {
+            biased;
+            done = &mut start => return done,
+            () = tokio::time::sleep(every) => {}
+        }
+    }
+    say();
+    start.await
+}
+
+/// Keeps the roots of the MCP servers as the session's policy has its added directories
+/// (`--add-dir`, `/add-dir`), until the session ends.
+pub fn follow_roots(manager: &Arc<McpManager>, mut policy: watch::Receiver<PermissionPolicy>) {
+    let manager = Arc::downgrade(manager);
+    tokio::spawn(async move {
+        loop {
+            let added = policy.borrow_and_update().guard().extra_roots().to_vec();
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            manager.set_added_dirs(&added).await;
+            drop(manager);
+            if policy.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// What the start of a session waits for: the servers [`spawn`] starts; empty without any.
+pub fn starting_text(ctx: &Context) -> String {
+    let names: Vec<_> = to_start(ctx).map(|s| s.name.to_string()).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    text::mcp_starting(&names.join(", "))
+}
+
+/// The status of `manager`'s servers (see [`status_text`]).
+pub fn manager_text(manager: &McpManager) -> String {
+    status_text(&manager.status(), manager.total_definition_chars())
+}
+
+/// One line per server (name, transport, where it is defined, whether it runs in the sandbox, the
+/// names of the variables it gets, state, tool count), the total size of the tool definitions and
+/// a warning when it is above [`DEFINITIONS_WARN_CHARS`].
+pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
+    if servers.is_empty() {
+        return format!("{}\n", text::MCP_NONE);
+    }
+    let mut out = format!("{}\n", text::MCP_SERVERS);
+    for server in servers {
+        let source = match server.source {
+            McpSource::User => text::MCP_SOURCE_USER,
+            McpSource::Project => text::MCP_SOURCE_PROJECT,
+        };
+        let labels = server
+            .sandbox
+            .into_iter()
+            .chain(server.variables.as_deref());
+        let labels: String = labels.map(|label| format!(", {label}")).collect();
+        // The last lines of a failed server's stderr go under its line.
+        let state = server.state.describe();
+        let (state, under) = state.split_at(state.find('\n').unwrap_or(state.len()));
+        let _ = writeln!(
+            out,
+            "  {} ({}, {source}{labels}): {state}; {} {}{under}",
+            server.name,
+            server.transport,
+            text::MCP_TOOLS,
+            server.tool_count
+        );
+    }
+    let _ = writeln!(out, "{} {total_chars}", text::MCP_DEFINITIONS);
+    if total_chars > DEFINITIONS_WARN_CHARS {
+        let _ = writeln!(
+            out,
+            "{} {DEFINITIONS_WARN_CHARS} {}",
+            text::MCP_DEFINITIONS_TOO_BIG,
+            text::MCP_DEFINITIONS_TOO_BIG_HINT
+        );
+    }
+    out
+}
+
+/// A server that should run but did not start (for `doctor`).
+pub fn has_failures(servers: &[McpServerStatus]) -> bool {
+    servers
+        .iter()
+        .any(|s| matches!(s.state, McpServerState::Failed(_)))
+}
+
+/// `naparnik mcp list`: starts the servers, prints their status, stops them. Always exit 0.
+pub async fn list(ctx: &Context) -> anyhow::Result<u8> {
+    let manager = spawn(ctx).await?;
+    for warning in manager.warnings() {
+        eprintln!("{}: {warning}", text::WARNING);
+    }
+    print!("{}", manager_text(&manager));
+    manager.shutdown().await;
+    Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use naparnik_core::config::SandboxMode;
+    use naparnik_core::sandbox::{
+        Availability, ProbeRunner, SandboxBackend, SandboxError, SandboxPolicy,
+    };
+
+    use super::*;
+
+    fn server(
+        name: &str,
+        source: McpSource,
+        state: McpServerState,
+        tools: usize,
+    ) -> McpServerStatus {
+        McpServerStatus {
+            name: name.to_owned(),
+            source,
+            transport: "stdio",
+            sandbox: Some("без песочницы"),
+            variables: None,
+            state,
+            tool_count: tools,
+            definition_chars: 0,
+            pid: None,
+        }
+    }
+
+    #[test]
+    fn status_lists_each_server_and_warns_about_big_definitions() {
+        assert_eq!(
+            status_text(&[], 0),
+            "Серверы MCP не настроены (раздел [mcp_servers] в config.toml).\n"
+        );
+        let servers = [
+            server("its", McpSource::User, McpServerState::Running, 3),
+            server("local", McpSource::Project, McpServerState::Untrusted, 0),
+        ];
+        let small = status_text(&servers, DEFINITIONS_WARN_CHARS);
+        assert_eq!(
+            small,
+            "Серверы MCP:\n  its (stdio, настройки пользователя, без песочницы): работает; инструментов: 3\n  \
+             local (stdio, настройки проекта, без песочницы): не запущен: сервер из настроек проекта, а в этой сессии \
+             проекту нет доверия; инструментов: 0\nОписания инструментов MCP, символов: 20000\n"
+        );
+        let big = status_text(&servers, DEFINITIONS_WARN_CHARS + 1);
+        assert!(
+            big.ends_with(
+                "Описания инструментов MCP, символов: 20001\nВнимание: описания инструментов MCP \
+                 больше 20000 символов. Они уходят в каждый запрос и занимают контекст; оставьте \
+                 нужные через tools_allow / tools_deny.\n"
+            ),
+            "{big}"
+        );
+        assert!(!has_failures(&servers));
+        assert!(has_failures(&[server(
+            "x",
+            McpSource::User,
+            McpServerState::Failed("e".into()),
+            0
+        )]));
+    }
+
+    /// At work when the test says so.
+    #[derive(Debug, Default)]
+    struct BusyBackend(AtomicBool);
+
+    impl SandboxBackend for BusyBackend {
+        fn name(&self) -> &'static str {
+            "busy"
+        }
+
+        fn probe(&self, _runner: &dyn ProbeRunner) -> Availability {
+            Availability::Available
+        }
+
+        fn wrap(
+            &self,
+            _policy: &SandboxPolicy,
+            argv: &[String],
+        ) -> Result<Vec<String>, SandboxError> {
+            Ok(argv.to_vec())
+        }
+
+        fn is_busy(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// One line when the start waits for rights, none when it is slow for another reason.
+    #[tokio::test]
+    async fn a_start_that_waits_for_rights_is_explained_once() {
+        let backend = Arc::new(BusyBackend::default());
+        let shared = Arc::clone(&backend) as Arc<dyn SandboxBackend>;
+        let runner = naparnik_tools::command::SystemProbeRunner;
+        let policy = SandboxPolicy::default();
+        let sandbox = CommandSandbox::new(SandboxMode::Auto, policy, shared, &runner);
+
+        let slow = async {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::ZERO).await;
+            }
+            "started"
+        };
+        let mut said = false;
+        let done = told_when_slow(slow, &sandbox, Duration::ZERO, || said = true).await;
+        assert_eq!((done, said), ("started", false));
+
+        // Ends only when the user has been told.
+        let (told, heard) = tokio::sync::oneshot::channel();
+        let waiting = async {
+            backend.0.store(true, Ordering::SeqCst);
+            heard.await
+        };
+        let say = || told.send("told").unwrap();
+        let start = told_when_slow(waiting, &sandbox, Duration::ZERO, say);
+        let done = tokio::time::timeout(Duration::from_secs(20), start).await;
+        assert_eq!(done.unwrap(), Ok("told"));
+    }
+
+    /// Only the user's own settings open the working directory of a server in the sandbox.
+    #[test]
+    fn the_directories_of_the_users_servers_are_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let user = ctx.dirs.user_config_file();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        let settings = "[mcp_servers.a]\ncommand = \"x\"\nsandbox = true\ncwd = \"tools\"\n\
+                        [mcp_servers.b]\ncommand = \"x\"\ncwd = \"plain\"\n\
+                        [mcp_servers.c]\ncommand = \"x\"\nsandbox = true\n";
+        std::fs::write(&user, settings).unwrap();
+        ctx.reload().unwrap();
+        assert_eq!(user_dirs(&ctx), [ctx.config.project_root.join("tools")]);
+        let servers = &mut ctx.config.settings.mcp_servers;
+        for server in servers.values_mut() {
+            server.source = McpSource::Project;
+        }
+        ctx.config.project_trusted = true;
+        assert!(user_dirs(&ctx).is_empty());
+    }
+
+    #[test]
+    fn the_lines_of_a_failed_server_go_under_its_line() {
+        let failed = McpServerState::Failed("why\n  tail".to_owned());
+        let shown = status_text(&[server("x", McpSource::User, failed, 0)], 0);
+        let line = "ошибка: why; инструментов: 0\n  tail\nОписания";
+        assert!(shown.contains(line), "{shown}");
+    }
+
+    /// `sandbox = true` where commands run without a sandbox: the server is not started, and
+    /// `/mcp`, `mcp list` and `doctor` say why.
+    #[tokio::test]
+    async fn a_sandboxed_server_is_refused_without_a_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let user = ctx.dirs.user_config_file();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        let settings = "[sandbox]\nmode = \"off\"\n[mcp_servers.s]\ncommand = \"never-started\"\n\
+                        sandbox = true\nenv = { A = \"${PATH}\" }\n";
+        std::fs::write(&user, settings).unwrap();
+        ctx.reload().unwrap();
+        let manager = spawn(&ctx).await.unwrap();
+        let shown = manager_text(&manager);
+        let line = "  s (stdio, настройки пользователя, в песочнице, получает переменные среды: \
+                    PATH): ошибка: для него задано sandbox = true, а песочница команд выключена";
+        assert!(shown.contains(line), "{shown}");
+        assert!(has_failures(&manager.status()));
+        assert_eq!(manager.warnings().len(), 1, "{:?}", manager.warnings());
+    }
+}

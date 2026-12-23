@@ -1,0 +1,73 @@
+{
+ "uuid": "00000000-0000-4000-8000-000000000b01",
+ "create_time": "2026-01-01T11:00:00.000000+00:00",
+ "skill_name": "public_api",
+ "title": null,
+ "details": {
+  "ui_language": "ru",
+  "script_language": "ru",
+  "programming_language": "1c"
+ },
+ "messages": [
+  {
+   "uuid": "00000000-0000-4000-8000-000000000b02",
+   "parent_uuid": null,
+   "role": "user",
+   "content": "Перескажи записки из plan-1.txt и plan-2.txt.",
+   "create_time": "2026-01-01T11:00:01.000000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000b03",
+   "parent_uuid": "00000000-0000-4000-8000-000000000b02",
+   "role": "assistant",
+   "content": {
+    "content": "Открываю первую записку.",
+    "reasoning_content": null,
+    "tool_calls": [
+     {
+      "id": "chatcmpl-tool-0000000000000d01",
+      "function": {
+       "arguments": "{\"path\": \"plan-1.txt\"}",
+       "name": "read_note"
+      },
+      "type": "function"
+     }
+    ]
+   },
+   "create_time": "2026-01-01T11:00:02.000000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000b04",
+   "parent_uuid": "00000000-0000-4000-8000-000000000b03",
+   "role": "tool",
+   "content": {
+    "content": "read_note done plan-1.txt",
+    "tool_call_id": "chatcmpl-tool-0000000000000d01",
+    "name": "read_note",
+    "status": "ok",
+    "details": null,
+    "structured_content": null,
+    "attachments": null
+   },
+   "create_time": "2026-01-01T11:00:03.000000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000b05",
+   "parent_uuid": "00000000-0000-4000-8000-000000000b04",
+   "role": "user",
+   "content": "Вторую записку не открывай.",
+   "create_time": "2026-01-01T11:00:04.000000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000b06",
+   "parent_uuid": "00000000-0000-4000-8000-000000000b05",
+   "role": "assistant",
+   "content": {
+    "content": "Хорошо, вторую не открываю.",
+    "reasoning_content": null,
+    "tool_calls": null
+   },
+   "create_time": "2026-01-01T11:00:05.000000+00:00"
+  }
+ ]
+}

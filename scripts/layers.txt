@@ -1,0 +1,55 @@
+# Crate layer map of the workspace (docs/ARCHITECTURE.md, section "3. Состав (workspace)").
+# Read by scripts/selfcheck_ws.py (layers, flags on manifests) and scripts/selfcheck_rust.py (flags on sources).
+#
+# Format: <crate> <layer> [flags...]
+#   A dependency of a workspace crate on another one must go to a STRICTLY LOWER layer, in every dependency kind
+#   ([dependencies], [build-dependencies], [dev-dependencies], target tables), unless an "allow"/"allow-dev" line below
+#   permits it. Every workspace member must be listed here, and every listed crate must exist.
+# Flags (each must hold today; an exception needs its own line with a reason):
+#   noUnsafe    no `unsafe` in production code of src/ (the workspace lint unsafe_code = "forbid" holds tests too)
+#   unsafeFfi   in place of noUnsafe, for one crate of the workspace only: Windows calls behind a safe interface, with
+#               its own [lints] table; every unsafe block has a "SAFETY:" comment
+#   noterm      no dependency on ratatui, crossterm or clap (no terminal, no command line)
+#   nonet       no dependency on reqwest, hyper, hyper-util or rmcp and no tokio feature "net" (no network client or
+#               server of its own)
+#   noexec      no dependency on process-wrap, no tokio feature "process", no Command::new / process::Command /
+#               CommandWrap in production code
+#   pure-ui:<dir>  files under <crate>/<dir> are the UI state machine: no I/O (std/tokio fs, io, net), no clock
+#               reads, no environment, no processes or threads, no tokio, no printing; crossterm only for its
+#               event types (crossterm::event::...). The host around it does all of that and passes values in.
+#   devonly     may be used only as a dev-dependency (test infrastructure, never linked into the program)
+#   program     the binary crate (top layer); the only one that may use anyhow (see "ban lib anyhow")
+#
+# Exceptions:
+#   allow <from> <to> <reason...>      a normal dependency that is not strictly downward
+#   allow-dev <from> <to> <reason...>  a dev-dependency that is not strictly downward
+#   ban <crate|lib> <dep>... # reason  extra banned normal/build dependencies of a crate ("lib" = every crate without
+#                                      the program flag); workspace crates may be named too
+# Layers: 0 adapter of the 1C:Naparnik HTTP API and the Windows calls of the command sandbox, 1 engine (domain), 2 adapters and the terminal UI on top of the engine,
+# 3 test infrastructure (dev only), 4 the program.
+
+naparnik-api      0 noUnsafe noterm noexec
+# The command sandbox of Windows needs calls no safe crate offers (restricted token, access lists, process start under
+# that token), and the terminal UI asks what the keys of the keyboard layouts type. They are all here, so that the ban on unsafe holds everywhere else.
+naparnik-winsandbox 0 unsafeFfi noterm nonet
+naparnik-core     1 noUnsafe noterm nonet noexec
+naparnik-tools    2 noUnsafe noterm nonet
+naparnik-mcp      2 noUnsafe noterm
+naparnik-tui      2 noUnsafe nonet noexec pure-ui:src/app
+naparnik-testkit  3 noUnsafe noterm devonly
+naparnik-cli      4 noUnsafe program
+
+# Every crate below testkit tests itself against the scripted server/backend of naparnik-testkit (layer 3). A
+# dev-dependency cycle is fine for cargo (testkit is built once against the crate, the tests are a separate target);
+# testkit never becomes a normal dependency (flag devonly).
+allow-dev naparnik-api   naparnik-testkit  scripted HTTP server and synthetic SSE fixtures for the client tests
+allow-dev naparnik-core  naparnik-testkit  scripted backend for the engine tests (crates/naparnik-core/tests/engine_*)
+allow-dev naparnik-tools naparnik-testkit  scripted backend and tool contexts for the tool tests
+allow-dev naparnik-mcp   naparnik-testkit  scripted MCP servers (mcp-test-server) for the client tests
+
+# Adapters and the UI talk to the engine only: not to the HTTP client directly.
+# Their tests may still use naparnik-api (dev-dependencies are not banned).
+ban naparnik-tools naparnik-api  # tools are engine adapters; server types come through naparnik-core
+ban naparnik-mcp   naparnik-api  # same for MCP
+ban naparnik-tui   naparnik-api  # the UI only sends Op and draws Event (docs/ARCHITECTURE.md)
+ban lib anyhow  # errors: thiserror in libraries, anyhow only in the program (docs/ARCHITECTURE.md)

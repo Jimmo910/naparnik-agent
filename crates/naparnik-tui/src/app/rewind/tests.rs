@@ -1,0 +1,221 @@
+use std::path::Path;
+use std::time::Duration;
+
+use naparnik_core::config::PermissionMode;
+use naparnik_core::protocol::{Event, Op};
+use naparnik_core::rewind::{FileChange, FilePlan, FileState, Place, Point, Request};
+
+use super::*;
+use crate::app::{AppInput, AppOptions};
+use crate::host::HostReply;
+
+struct Screen {
+    app: App,
+    now: Instant,
+}
+
+impl Screen {
+    fn new() -> Self {
+        let app = App::new(AppOptions {
+            width: 70,
+            height: 24,
+            no_color: true,
+            mode: PermissionMode::Ask,
+            trusted: true,
+        });
+        let now = Instant::now();
+        Self { app, now }
+    }
+
+    fn key_after(&mut self, code: KeyCode, pause: Duration) -> Vec<AppEffect> {
+        self.now += pause;
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        self.app.handle(AppInput::Key(key, self.now))
+    }
+
+    fn key(&mut self, code: KeyCode) -> Vec<AppEffect> {
+        self.key_after(code, ANSWER_DELAY)
+    }
+
+    fn reply(&mut self, reply: HostReply) {
+        self.app.handle(AppInput::Host(reply));
+    }
+
+    fn shown(&self) -> String {
+        let lines = self.app.rewind.lines(70, self.app.theme);
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    fn list(&mut self) {
+        let entry = |message| RewindEntry {
+            message,
+            label: format!("сообщение {message}"),
+        };
+        self.reply(HostReply::RewindList(vec![entry(1), entry(0)]));
+    }
+}
+
+fn change(path: &str) -> FileChange {
+    FileChange {
+        path: path.into(),
+        now: FileState::Absent,
+        then: FileState::Absent,
+    }
+}
+
+fn offer(conflicts: Vec<FileChange>) -> HostReply {
+    let point = Point {
+        message: 1,
+        ts: String::new(),
+        text: "поправь\nфайл".into(),
+        place: Place {
+            conversation: "c".into(),
+            parent: Some("a1".into()),
+            preamble: false,
+        },
+        changed: 1,
+    };
+    let plan = FilePlan {
+        changes: vec![change("a.txt")],
+        conflicts,
+        not_covered: Vec::new(),
+    };
+    HostReply::RewindOffer(Box::new(Offer::new(point, plan, Path::new("/p"))))
+}
+
+fn asks_for_list(effects: &[AppEffect]) -> bool {
+    effects.contains(&AppEffect::Host(HostRequest::RewindList))
+}
+
+fn sent(effects: &[AppEffect]) -> Option<&Request> {
+    effects.iter().find_map(|effect| match effect {
+        AppEffect::SendOp(Op::Rewind(request)) => Some(request.as_ref()),
+        _ => None,
+    })
+}
+
+#[test]
+fn esc_twice_opens_the_list_only_on_an_empty_idle_field() {
+    let mut s = Screen::new();
+    assert!(!asks_for_list(&s.key(KeyCode::Esc)));
+    assert!(s.app.rewind_armed());
+    assert!(asks_for_list(&s.key(KeyCode::Esc)));
+    // Too late, and something typed between.
+    s.key(KeyCode::Esc);
+    let late = DOUBLE_PRESS + Duration::from_millis(1);
+    assert!(!asks_for_list(&s.key_after(KeyCode::Esc, late)));
+    s.key(KeyCode::Char('a'));
+    s.key(KeyCode::Backspace);
+    assert!(!asks_for_list(&s.key(KeyCode::Esc)));
+    // With a draft.
+    s.app.input.set_text("черновик");
+    for _ in 0..2 {
+        assert!(!asks_for_list(&s.key(KeyCode::Esc)));
+    }
+    assert_eq!(s.app.input.text(), "черновик");
+    // During a turn it interrupts; that press does not count afterwards.
+    s.app.input.clear();
+    s.app.handle(AppInput::Engine(Event::TurnStarted));
+    let interrupt = AppEffect::SendOp(Op::Interrupt);
+    assert!(s.key(KeyCode::Esc).contains(&interrupt));
+    s.app.handle(AppInput::Engine(Event::TurnInterrupted));
+    assert!(!asks_for_list(&s.key(KeyCode::Esc)));
+}
+
+#[test]
+fn a_message_and_what_goes_back_are_chosen() {
+    let mut s = Screen::new();
+    s.list();
+    assert!(s.shown().contains("› 1. сообщение 1\n  2. сообщение 0\n"));
+    let asked = AppEffect::Host(HostRequest::RewindOffer(1));
+    assert!(s.key(KeyCode::Enter).contains(&asked));
+    s.reply(offer(Vec::new()));
+    let shown = s.shown();
+    for part in [
+        "поправь файл",
+        "› Вернуть файлы и разговор",
+        "  Вернуть только файлы",
+        "a.txt",
+        "командами",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    // Enter still held down from the list does not choose.
+    for _ in 0..20 {
+        let held = s.key_after(KeyCode::Enter, Duration::from_millis(30));
+        assert_eq!(sent(&held), None);
+    }
+    let effects = s.key(KeyCode::Enter);
+    let request = sent(&effects).unwrap();
+    assert_eq!((request.message, request.files.len()), (1, 1));
+    assert!(request.to.is_some() && !s.app.dialog_open());
+    // The message is back to be changed.
+    assert_eq!(s.app.input.text(), "поправь\nфайл");
+}
+
+#[test]
+fn files_changed_by_something_else_are_asked_about_and_left_by_default() {
+    for (keys, files) in [(vec![], 1), (vec![KeyCode::Down], 2)] {
+        let mut s = Screen::new();
+        s.reply(offer(vec![change("mine.txt")]));
+        s.key(KeyCode::End);
+        assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+        let shown = s.shown();
+        assert!(
+            shown.contains("mine.txt") && !shown.contains("a.txt"),
+            "{shown}"
+        );
+        for key in keys {
+            s.key(key);
+        }
+        let effects = s.key(KeyCode::Enter);
+        let request = sent(&effects).unwrap();
+        assert_eq!((request.files.len(), &request.to), (files, &None));
+        assert!(s.app.input.is_empty());
+    }
+}
+
+/// `о` is on the key of `j`, which moves the highlight to "overwrite".
+#[test]
+fn enter_after_a_paste_answers_nothing_about_the_files() {
+    for typed in [false, true] {
+        let mut s = Screen::new();
+        s.reply(offer(vec![change("mine.txt")]));
+        s.key(KeyCode::End);
+        s.key(KeyCode::Enter);
+        if typed {
+            s.key(KeyCode::Char('о'));
+            s.key_after(KeyCode::Char('о'), Duration::from_millis(1));
+        } else {
+            s.app.handle(AppInput::Paste("ответ".into()));
+        }
+        // The end of a paste that came late.
+        s.key(KeyCode::Char('о'));
+        let shown = s.shown();
+        assert!(shown.contains(text::TEXT_REFUSED), "{shown}");
+        assert!(shown.contains("› Оставить эти файлы"), "{shown}");
+        assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+        assert!(s.app.dialog_open());
+        s.key(KeyCode::Up);
+        assert!(!s.shown().contains(text::TEXT_REFUSED));
+        let effects = s.key(KeyCode::Enter);
+        assert_eq!(sent(&effects).unwrap().files.len(), 1);
+    }
+}
+
+#[test]
+fn esc_and_a_turn_close_the_dialog() {
+    let mut s = Screen::new();
+    s.list();
+    assert_eq!(s.key(KeyCode::Esc), []);
+    assert!(!s.app.dialog_open());
+    s.reply(offer(vec![change("mine.txt")]));
+    s.key(KeyCode::Enter);
+    assert_eq!(sent(&s.key(KeyCode::Esc)), None);
+    assert!(!s.app.dialog_open());
+    s.list();
+    s.app.handle(AppInput::Engine(Event::TurnStarted));
+    assert!(!s.app.dialog_open());
+    s.list();
+    assert!(!s.app.dialog_open());
+}

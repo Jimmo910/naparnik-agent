@@ -1,0 +1,66 @@
+//! Whether the server takes a new key, asked before it is saved: the budget request of `doctor`
+//! (authorised, changes nothing), sent once and waited for briefly.
+
+use std::time::Duration;
+
+use naparnik_api::{ApiKey, ClientBuilder, ErrorKind, RetryPolicy};
+use naparnik_core::display::sanitize;
+
+use crate::errors::describe_api_error;
+use crate::text as common;
+
+mod text;
+
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// What the server said about the key.
+pub(super) enum Check {
+    Accepted,
+    /// 401: the key is not to be saved.
+    Refused(String),
+    /// No answer, or one that says nothing about the key (5xx, 402, ...).
+    Unchecked(String),
+}
+
+pub(super) async fn ask(base_url: &str, key: ApiKey) -> Check {
+    let once = RetryPolicy {
+        network_retries: 0,
+        server_error_retries: 0,
+        rate_limit_attempts: 1,
+        ..RetryPolicy::default()
+    };
+    let client = ClientBuilder::new(key)
+        .base_url(base_url)
+        .connect_timeout(CONNECT_WAIT)
+        .request_timeout(ANSWER_WAIT)
+        .retry_policy(once)
+        .build();
+    let client = match client {
+        Ok(client) => client,
+        Err(e) => return Check::Unchecked(e.to_string()),
+    };
+    match client.budget().await {
+        Ok(_) => Check::Accepted,
+        Err(e) if e.kind() == ErrorKind::Unauthorized => Check::Refused(describe_api_error(&e)),
+        Err(e) => Check::Unchecked(describe_api_error(&e)),
+    }
+}
+
+impl Check {
+    /// Says what the check found.
+    pub(super) fn report(&self) {
+        match self {
+            Self::Accepted => println!("{}", text::ACCEPTED),
+            Self::Refused(why) => {
+                eprintln!("{}: {}", common::ERROR, sanitize(why));
+                eprintln!("{}", text::NOT_SAVED);
+            }
+            Self::Unchecked(why) => {
+                let why = sanitize(why);
+                eprintln!("{}: {} {why}", common::WARNING, text::UNCHECKED);
+                println!("{}", common::LOGIN_CHECK_HINT);
+            }
+        }
+    }
+}

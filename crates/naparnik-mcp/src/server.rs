@@ -1,0 +1,714 @@
+//! One configured server: starting it (child process or HTTP), its state, restarts after a crash
+//! (at most [`MAX_RESTARTS`] per session), and stopping it with its whole process tree.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use http::{HeaderName, HeaderValue};
+use naparnik_core::backend::workspace_ring_provider;
+use naparnik_core::config::{
+    EnvSource, EnvTemplate, FilePins, McpServerConfig, McpTransport, SecretValue,
+};
+use naparnik_core::display::sanitize;
+use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
+use process_wrap::tokio::ChildWrapper;
+use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use tokio::sync::Mutex;
+
+use crate::launch::{self, Problem};
+use crate::roots::{self, Client, Roots};
+use crate::stderr::{self, Stderr};
+use crate::{model_text, text};
+
+/// How long a child may take to exit by itself after its stdin is closed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long to wait for the tree after it is killed.
+const KILL_GRACE: Duration = Duration::from_secs(1);
+/// How long a server has to take the news of changed roots, the wait for its connection included.
+const ROOTS_NOTICE_LIMIT: Duration = Duration::from_secs(5);
+/// Upper bound of `tools/list` pages.
+const MAX_LIST_PAGES: usize = 100;
+/// Restarts of one server after crashes, per session; then it stays down.
+pub const MAX_RESTARTS: usize = 3;
+/// Values (of `${VAR}` references and whole `env` / header values) shorter than this are not
+/// masked in error texts: masking `"1"` would garble every number. In the end of stderr some
+/// shorter ones are ([`stderr::is_short_secret`]).
+pub(crate) const MIN_SECRET_CHARS: usize = 6;
+
+/// What every server of a session shares.
+pub(crate) struct StartContext {
+    pub(crate) project_root: PathBuf,
+    pub(crate) env: Arc<dyn EnvSource + Send + Sync>,
+    /// [`crate::McpStartOptions::trusted_files`].
+    pub(crate) trusted_files: FilePins,
+    /// [`crate::McpStartOptions::sandbox`].
+    pub(crate) sandbox: Arc<CommandSandbox>,
+    /// [`crate::McpStartOptions::hidden_env`].
+    pub(crate) hidden_env: Vec<String>,
+    /// `None` in a project that is not trusted: no server gets roots.
+    pub(crate) roots: Option<Arc<Roots>>,
+}
+
+/// A started child process; on drop the whole tree is killed (process group / job object).
+pub(crate) struct ChildGuard {
+    pub(crate) child: Box<dyn ChildWrapper>,
+}
+
+impl ChildGuard {
+    /// Lets the child exit by itself for a moment (its stdin is closed by then), then kills
+    /// whatever is left of its tree.
+    async fn stop(mut self) {
+        let _ = tokio::time::timeout(EXIT_GRACE, self.child.wait()).await;
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(KILL_GRACE, self.child.wait()).await;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // Group / job: also the processes the server started. Harmless if all are gone.
+        let _ = self.child.start_kill();
+    }
+}
+
+/// The child process of a stdio server, kept apart from the connection so that
+/// [`Server::kill_now`] reaches it even while a restart holds the connection lock.
+#[derive(Default)]
+struct ChildSlot {
+    guard: Option<ChildGuard>,
+    /// Set by [`Server::kill_now`]: a child started afterwards is killed at once.
+    killed: bool,
+}
+
+/// A running connection.
+pub(crate) struct Live {
+    service: RunningService<RoleClient, Client>,
+}
+
+impl Live {
+    pub(crate) fn peer(&self) -> Peer<RoleClient> {
+        self.service.peer().clone()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.service.peer().is_transport_closed()
+    }
+
+    async fn stop(self) {
+        let Self { mut service } = self;
+        // Closing the service closes the transport: stdin of the child, or the HTTP session.
+        let _ = tokio::time::timeout(EXIT_GRACE, service.close()).await;
+    }
+}
+
+/// The state shown by `status()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerState {
+    /// `enabled = false`.
+    Disabled,
+    /// Defined in the project file of an untrusted project: not started.
+    Untrusted,
+    /// Defined in the project file of a project listed in `trusted_projects` whose settings
+    /// file changed since the trust: not started.
+    TrustChanged,
+    Running,
+    /// Did not start (or could not be restarted); the text names no secret.
+    Failed(String),
+    /// The process exited or the connection closed; the next call restarts it (at most
+    /// [`MAX_RESTARTS`] times per session, then the state is `Failed`).
+    Crashed,
+    /// After `shutdown()`.
+    Stopped,
+}
+
+impl McpServerState {
+    /// A short Russian description for status lines.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Disabled => text::STATE_DISABLED.to_owned(),
+            Self::Untrusted => text::STATE_UNTRUSTED.to_owned(),
+            Self::TrustChanged => text::STATE_TRUST_CHANGED.to_owned(),
+            Self::Running => text::STATE_RUNNING.to_owned(),
+            Self::Failed(error) => format!("{}: {error}", text::STATE_FAILED),
+            Self::Crashed => text::STATE_CRASHED.to_owned(),
+            Self::Stopped => text::STATE_STOPPED.to_owned(),
+        }
+    }
+}
+
+enum Conn {
+    /// Never started (disabled, untrusted, or failed at start).
+    Idle,
+    Live(Live),
+    /// Crashed; `restart_left` is whether the next call may restart it.
+    Down {
+        restart_left: bool,
+    },
+    Stopped,
+}
+
+/// One configured server.
+pub(crate) struct Server {
+    pub(crate) config: McpServerConfig,
+    context: Arc<StartContext>,
+    /// Our side of its connections, with the roots if this server gets them.
+    client: Client,
+    conn: Mutex<Conn>,
+    child: StdMutex<ChildSlot>,
+    /// The stderr of the last child started, until a failed start takes it.
+    stderr: StdMutex<Option<Stderr>>,
+    /// Restarts so far (each attempt counts, also a failed one).
+    restarts: AtomicUsize,
+    state: StdMutex<McpServerState>,
+    pid: StdMutex<Option<u32>>,
+    /// Values of `${VAR}` references and whole expanded `env` / header values (at least
+    /// [`MIN_SECRET_CHARS`] long), removed from every error text, longest first; and the short
+    /// ones removed only from the end of stderr.
+    secrets: StdMutex<Vec<String>>,
+}
+
+impl Server {
+    pub(crate) fn new(config: McpServerConfig, context: Arc<StartContext>) -> Self {
+        let local = roots::is_local(&config.transport, context.env.as_ref());
+        let sandboxed = config.transport.is_sandboxed();
+        let client = Client {
+            roots: context.roots.clone().filter(|_| local),
+            sandbox: sandboxed.then(|| Arc::clone(&context.sandbox)),
+        };
+        Self {
+            config,
+            context,
+            client,
+            conn: Mutex::new(Conn::Idle),
+            child: StdMutex::new(ChildSlot::default()),
+            stderr: StdMutex::new(None),
+            restarts: AtomicUsize::new(0),
+            state: StdMutex::new(McpServerState::Stopped),
+            pid: StdMutex::new(None),
+            secrets: StdMutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.config.name.as_str()
+    }
+
+    pub(crate) fn state(&self) -> McpServerState {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_state(&self, state: McpServerState) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        *self.pid.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `message` with every remembered secret value replaced by `***`.
+    pub(crate) fn redact(&self, message: &str) -> String {
+        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = message.to_owned();
+        for secret in secrets.iter().filter(|s| !stderr::is_short_secret(s)) {
+            out = out.replace(secret.as_str(), "***");
+        }
+        out
+    }
+
+    /// `message` for a state, a warning or a tool result: secrets masked, control characters
+    /// (ESC, BEL, bidi, ...) of the server's own text escaped.
+    pub(crate) fn clean(&self, message: &str) -> String {
+        sanitize(&self.redact(message)).into_owned()
+    }
+
+    /// Remembers the value of every `${VAR}` of `template` and the whole `value` (those of at
+    /// least [`MIN_SECRET_CHARS`] characters).
+    fn remember_secrets(&self, template: &EnvTemplate, value: &SecretValue) {
+        let env = self.context.env.as_ref();
+        let mut values: Vec<String> = template
+            .references()
+            .into_iter()
+            .filter_map(|name| env.var(name))
+            .collect();
+        values.push(value.expose().to_owned());
+        self.remember(values);
+    }
+
+    /// Masks each of `values` from now on (those of at least [`MIN_SECRET_CHARS`] characters; the
+    /// short ones of [`stderr::is_short_secret`] only in the end of stderr).
+    fn remember(&self, values: Vec<String>) {
+        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        for value in values {
+            let masked =
+                value.chars().count() >= MIN_SECRET_CHARS || stderr::is_short_secret(&value);
+            if masked && !secrets.contains(&value) {
+                secrets.push(value);
+            }
+        }
+        // Longest first: a whole value goes before the variable inside it.
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    }
+
+    /// Keeps the guard of a just started child; refuses (and kills it) after `kill_now`.
+    fn keep_child(&self, guard: ChildGuard) -> Result<(), String> {
+        let mut slot = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.killed {
+            drop(guard);
+            return Err(text::KILLED.to_owned());
+        }
+        // An older child (crashed) is killed with its tree when its guard is dropped.
+        slot.guard = Some(guard);
+        Ok(())
+    }
+
+    /// Kills the current child's tree, if any, without waiting.
+    fn kill_child(&self) {
+        let guard = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .guard
+            .take();
+        drop(guard);
+    }
+
+    fn stderr_slot(&self) -> MutexGuard<'_, Option<Stderr>> {
+        self.stderr.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last lines the child of a failed start wrote to stderr, for the screen; the child is
+    /// killed by then.
+    async fn stderr_tail(&self) -> String {
+        let taken = self.stderr_slot().take();
+        let Some(stderr) = taken else {
+            return String::new();
+        };
+        let (written, cut) = stderr.end().await;
+        let masked = self.redact(&written);
+        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        stderr::shown(&masked, cut, &secrets)
+    }
+
+    /// Starts the server within its startup timeout and lists its tools.
+    pub(crate) async fn start(&self) -> Result<Vec<rmcp::model::Tool>, String> {
+        let mut conn = self.conn.lock().await;
+        let started = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
+        let result = match started {
+            Ok(Ok((live, tools))) => {
+                *conn = Conn::Live(live);
+                self.set_state(McpServerState::Running);
+                return Ok(tools);
+            }
+            Ok(Err(error)) => error.screen,
+            Err(_) => text::start_timeout(self.config.startup_timeout.as_secs()),
+        };
+        // The child of a start that failed or timed out is not left running.
+        self.kill_child();
+        let mut error = self.clean(&result);
+        // Its own stderr names such a path at best, not the setting that opens it.
+        for line in launch::hidden_args(self, &self.context.sandbox) {
+            error.push_str("\n  ");
+            error.push_str(&line);
+        }
+        error.push_str(&self.stderr_tail().await);
+        self.set_state(McpServerState::Failed(error.clone()));
+        Err(error)
+    }
+
+    /// The connection to call on: the live one, or a restart after a crash (at most
+    /// [`MAX_RESTARTS`] per session).
+    /// The error is `(model, screen)`: the call's result and its display.
+    pub(crate) async fn peer(&self) -> Result<Peer<RoleClient>, (String, String)> {
+        let mut conn = self.conn.lock().await;
+        if let Conn::Live(live) = &*conn {
+            if !live.is_closed() {
+                return Ok(live.peer());
+            }
+            self.mark_down(&mut conn);
+        }
+        match &*conn {
+            Conn::Down { restart_left: true } => {}
+            _ => return Err(self.down_texts()),
+        }
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+        let restarted = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
+        match restarted {
+            Ok(Ok((live, _tools))) => {
+                let peer = live.peer();
+                *conn = Conn::Live(live);
+                self.set_state(McpServerState::Running);
+                Ok(peer)
+            }
+            Ok(Err(error)) => Err(self
+                .restart_failed(&mut conn, &error.screen, &error.model)
+                .await),
+            Err(_) => Err(self
+                .restart_failed(&mut conn, text::START_TIMEOUT, model_text::START_TIMEOUT)
+                .await),
+        }
+    }
+
+    /// Marks the server failed with `state_error` and returns the call's result with
+    /// `model_error` and its display with `state_error`: `(model, screen)`.
+    async fn restart_failed(
+        &self,
+        conn: &mut Conn,
+        state_error: &str,
+        model_error: &str,
+    ) -> (String, String) {
+        *conn = Conn::Down {
+            restart_left: false,
+        };
+        self.kill_child();
+        let state_error = self.clean(state_error);
+        // Before the wait: an interrupted call drops it, and the server stays down all the same.
+        self.set_state(McpServerState::Failed(state_error.clone()));
+        let state_error = state_error + &self.stderr_tail().await;
+        self.set_state(McpServerState::Failed(state_error.clone()));
+        let model = format!(
+            "{} {}: {}: {}",
+            model_text::SERVER,
+            self.name(),
+            model_text::RESTART_FAILED,
+            self.clean(model_error)
+        );
+        let screen = format!(
+            "{} {}: {}: {state_error}",
+            text::SERVER,
+            self.name(),
+            text::RESTART_FAILED
+        );
+        (model, screen)
+    }
+
+    /// Tells a running server that gets roots that they changed; it asks for them again. A server
+    /// that does not know the notification ignores it. One that is down, busy restarting or too
+    /// slow to take it gets the present roots when it asks for them or is restarted.
+    pub(crate) async fn roots_changed(&self) {
+        if self.client.roots.is_none() {
+            return;
+        }
+        let tell = async {
+            let peer = match &*self.conn.lock().await {
+                Conn::Live(live) => live.peer(),
+                _ => return,
+            };
+            let _ = peer.notify_roots_list_changed().await;
+        };
+        let _ = tokio::time::timeout(ROOTS_NOTICE_LIMIT, tell).await;
+    }
+
+    /// After a failed call: if the connection is gone, the server counts as crashed.
+    pub(crate) async fn check_crashed(&self) -> bool {
+        let mut conn = self.conn.lock().await;
+        match &*conn {
+            Conn::Live(live) if live.is_closed() => {
+                self.mark_down(&mut conn);
+                true
+            }
+            Conn::Down { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn mark_down(&self, conn: &mut Conn) {
+        let restart_left = !self.restarts_used_up();
+        let old = std::mem::replace(conn, Conn::Down { restart_left });
+        drop(old);
+        // The tree may still be running (a crashed child of a launcher): kill it now.
+        self.kill_child();
+        if restart_left {
+            self.set_state(McpServerState::Crashed);
+        } else {
+            self.set_state(McpServerState::Failed(restart_limit_text()));
+        }
+    }
+
+    fn restarts_used_up(&self) -> bool {
+        self.restarts.load(Ordering::Relaxed) >= MAX_RESTARTS
+    }
+
+    /// Why a call cannot be made: down, and after the last restart also that it stays down;
+    /// `(model, screen)`.
+    pub(crate) fn down_texts(&self) -> (String, String) {
+        let mut model = format!(
+            "{} {}: {}",
+            model_text::SERVER,
+            self.name(),
+            model_text::SERVER_DOWN
+        );
+        let mut screen = format!("{} {}: {}", text::SERVER, self.name(), text::SERVER_DOWN);
+        if self.restarts_used_up() {
+            model.push_str("; ");
+            model.push_str(&model_text::restart_limit(MAX_RESTARTS));
+            screen.push_str("; ");
+            screen.push_str(&restart_limit_text());
+        }
+        (model, screen)
+    }
+
+    /// Closes the connection and stops the child's tree.
+    pub(crate) async fn shutdown(&self) {
+        let old = std::mem::replace(&mut *self.conn.lock().await, Conn::Stopped);
+        if let Conn::Live(live) = old {
+            live.stop().await;
+        }
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .guard
+            .take();
+        if let Some(child) = child {
+            child.stop().await;
+        }
+        if matches!(
+            self.state(),
+            McpServerState::Running | McpServerState::Crashed
+        ) {
+            self.set_state(McpServerState::Stopped);
+        }
+    }
+
+    /// Kills the child's tree without waiting (for `Drop` and a second Ctrl+C), also while a
+    /// restart holds the connection lock; a child that restart starts later is killed at once.
+    pub(crate) fn kill_now(&self) {
+        {
+            let mut slot = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.killed = true;
+            drop(slot.guard.take());
+        }
+        if let Ok(mut conn) = self.conn.try_lock() {
+            *conn = Conn::Stopped;
+        }
+    }
+
+    /// What the servers in the sandbox did to git repositories since this was last asked (Linux, Windows;
+    /// [`naparnik_core::sandbox::bwrap::repo_watch`]); asked after every call of such a server.
+    /// The watch itself lasts as long as the manager ([`crate::McpManager`]).
+    pub(crate) fn sandbox_notice(&self) -> Option<SandboxNotice> {
+        if !self.config.transport.is_sandboxed() {
+            return None;
+        }
+        self.context.sandbox.command_starts().finish()
+    }
+
+    /// The variables of a stdio server with their values.
+    fn expand_env(
+        &self,
+        env: &BTreeMap<String, EnvTemplate>,
+    ) -> Result<Vec<(String, SecretValue)>, String> {
+        let mut expanded = Vec::with_capacity(env.len());
+        for (name, template) in env {
+            let value = template
+                .expand(self.context.env.as_ref())
+                .map_err(|e| e.to_string())?;
+            self.remember_secrets(template, &value);
+            expanded.push((name.clone(), value));
+        }
+        Ok(expanded)
+    }
+
+    async fn connect(&self) -> Result<(Live, Vec<rmcp::model::Tool>), Problem> {
+        // Of the child before: a start that fails before a new one must not show it.
+        *self.stderr_slot() = None;
+        let live = match &self.config.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+                sandbox,
+            } => {
+                let expanded = self.expand_env(env)?;
+                self.remember(stderr::proxy_secrets(self.context.env.as_ref()));
+                let cwd = match cwd {
+                    Some(dir) => self.context.project_root.join(dir),
+                    None => self.context.project_root.clone(),
+                };
+                let sandbox = sandbox.then_some(self.context.as_ref());
+                let start =
+                    launch::command_to_start(command, args, &expanded, &cwd, sandbox).await?;
+                // Last: preparing the sandbox walks the project, which takes seconds in a big one.
+                launch::check_files(self, &self.context)?;
+                let (child, stdout, stdin, stderr) = launch::spawn(start)
+                    .map_err(|e| format!("{} {command}: {e}", text::SPAWN_FAILED))?;
+                *self.stderr_slot() = Some(stderr);
+                *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = child.child.id();
+                // From here `kill_now` reaches the child; if the start fails or times out, the
+                // caller kills it.
+                self.keep_child(child)?;
+                let service = self
+                    .client
+                    .clone()
+                    .serve((stdout, stdin))
+                    .await
+                    .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
+                Live { service }
+            }
+            McpTransport::Http { url, headers } => {
+                let mut map = HashMap::with_capacity(headers.len());
+                for (name, template) in headers {
+                    let value = template
+                        .expand(self.context.env.as_ref())
+                        .map_err(|e| e.to_string())?;
+                    self.remember_secrets(template, &value);
+                    let header = HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| format!("{}: {name}", text::BAD_HEADER))?;
+                    let mut header_value = HeaderValue::from_str(value.expose())
+                        .map_err(|_| format!("{}: {name}", text::BAD_HEADER))?;
+                    header_value.set_sensitive(true);
+                    map.insert(header, header_value);
+                }
+                install_tls_provider();
+                let config =
+                    StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(map);
+                let transport = StreamableHttpClientTransport::from_config(config);
+                let service = self
+                    .client
+                    .clone()
+                    .serve(transport)
+                    .await
+                    .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
+                Live { service }
+            }
+        };
+        let tools = live
+            .service
+            .peer()
+            .list_all_tools_with_max_pages(MAX_LIST_PAGES)
+            .await
+            .map_err(|e| format!("{}: {e}", text::LIST_FAILED))?;
+        Ok((live, tools.items))
+    }
+}
+
+/// The state text of a server that crashed after its last restart.
+fn restart_limit_text() -> String {
+    format!(
+        "{} {MAX_RESTARTS} {}",
+        text::RESTART_LIMIT,
+        text::RESTART_LIMIT_END
+    )
+}
+
+/// reqwest 0.13 (inside rmcp) is built without a crypto provider; use ring, as the rest of the
+/// program does. Installing twice is harmless (the first one stays).
+fn install_tls_provider() {
+    let _ = workspace_ring_provider().install_default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use naparnik_core::config::{McpServerName, McpSource};
+
+    fn context(env: &HashMap<String, String>) -> Arc<StartContext> {
+        Arc::new(StartContext {
+            project_root: PathBuf::from("."),
+            env: Arc::new(env.clone()),
+            trusted_files: FilePins::new(),
+            sandbox: Arc::new(CommandSandbox::off()),
+            hidden_env: Vec::new(),
+            roots: None,
+        })
+    }
+
+    /// Roots are the user's paths: a server on another computer is not told of the capability.
+    #[test]
+    fn only_a_local_server_of_a_trusted_project_declares_roots() {
+        let declares = |url: &str, trusted: bool| {
+            let config = McpServerConfig {
+                name: McpServerName::try_from("s".to_owned()).unwrap(),
+                source: McpSource::User,
+                transport: McpTransport::Http {
+                    url: url.to_owned(),
+                    headers: BTreeMap::new(),
+                },
+                enabled: true,
+                startup_timeout: Duration::from_secs(1),
+                tool_timeout: Duration::from_secs(1),
+                tools_allow: None,
+                tools_deny: Vec::new(),
+            };
+            let mut shared = context(&HashMap::new());
+            Arc::get_mut(&mut shared).unwrap().roots =
+                trusted.then(|| Arc::new(Roots::new(PathBuf::from("."))));
+            let client = Server::new(config, shared).client;
+            rmcp::ClientHandler::get_info(&client)
+                .capabilities
+                .roots
+                .is_some()
+        };
+        assert!(declares("http://127.0.0.1:1/mcp", true));
+        assert!(!declares("https://example.com/mcp", true));
+        assert!(!declares("http://127.0.0.1:1/mcp", false));
+    }
+
+    #[test]
+    fn error_texts_lose_expanded_secrets() {
+        let config = McpServerConfig {
+            name: McpServerName::try_from("s".to_owned()).unwrap(),
+            source: McpSource::User,
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: true,
+            startup_timeout: Duration::from_secs(1),
+            tool_timeout: Duration::from_secs(1),
+            tools_allow: None,
+            tools_deny: Vec::new(),
+        };
+        let env: HashMap<String, String> = HashMap::from([("T".to_owned(), "tok-9".to_owned())]);
+        let server = Server::new(config, context(&env));
+        let template = EnvTemplate::new("Bearer ${T}");
+        let value = template.expand(&env).unwrap();
+        server.remember_secrets(&template, &value);
+        assert_eq!(
+            server.redact("401 for header Bearer tok-9"),
+            "401 for header ***"
+        );
+    }
+
+    /// Each referenced variable's value is masked on its own (a server that echoes only the
+    /// token of `Bearer ${T}`); a value shorter than 6 characters is not masked at all.
+    #[tokio::test]
+    async fn each_variable_value_is_masked_and_short_ones_are_not() {
+        let headers = BTreeMap::from([
+            ("Authorization".to_owned(), EnvTemplate::new("Bearer ${T}")),
+            ("X-Count".to_owned(), EnvTemplate::new("${ONE}")),
+        ]);
+        let config = McpServerConfig {
+            name: McpServerName::try_from("s".to_owned()).unwrap(),
+            source: McpSource::User,
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                headers,
+            },
+            enabled: true,
+            startup_timeout: Duration::from_secs(5),
+            tool_timeout: Duration::from_secs(1),
+            tools_allow: None,
+            tools_deny: Vec::new(),
+        };
+        let env: HashMap<String, String> = HashMap::from([
+            ("T".to_owned(), "tok-123456".to_owned()),
+            ("ONE".to_owned(), "1".to_owned()),
+        ]);
+        let server = Server::new(config, context(&env));
+        assert!(server.start().await.is_err());
+        assert_eq!(
+            server.redact("got tok-123456 for 1 item"),
+            "got *** for 1 item"
+        );
+    }
+}

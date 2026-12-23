@@ -1,0 +1,54 @@
+//! The Windows calls of the command sandbox (`docs/ARCHITECTURE.md`, "Песочница команд"): the one
+//! crate of the workspace that may use `unsafe`. Its interface is safe; what to allow and what to
+//! deny is decided in `naparnik_core::sandbox::windows`. On other systems the crate is empty.
+//!
+//! - [`apply`], [`is_set`], [`is_open`], [`close_if_open`], [`remove`], [`sddl`], [`can_change`],
+//!   [`is_about_label`]: the access list (DACL) and the integrity label of a file or directory.
+//! - [`hold`]: a directory that cannot be renamed or removed while we have it open.
+//! - [`volume`]: whether a path lies on a volume with access lists.
+//! - [`run`]: a program under a write-restricted copy of our token at the low integrity level, with only its
+//!   standard handles.
+//! - [`protect_this_process`]: other processes of the user cannot read our memory any more.
+//! - [`plain_characters`]: what the keys of the keyboard type; for the terminal UI, not the sandbox (it is here
+//!   because of `unsafe`).
+
+#[cfg(any(windows, test))]
+mod acl;
+#[cfg(windows)]
+mod files;
+#[cfg(windows)]
+mod keyboard;
+#[cfg(any(windows, test))]
+mod label;
+#[cfg(windows)]
+mod process;
+#[cfg(windows)]
+mod protect;
+#[cfg(windows)]
+mod token;
+
+#[cfg(windows)]
+pub use acl::Rule;
+#[cfg(windows)]
+pub use files::{
+    Volume, apply, can_change, close_if_open, hold, is_about_label, is_open, is_set, remove, sddl,
+    volume,
+};
+#[cfg(windows)]
+pub use keyboard::plain_characters;
+#[cfg(windows)]
+pub use process::{is_running, run};
+#[cfg(windows)]
+pub use protect::protect_this_process;
+
+/// `text` as the zero-terminated UTF-16 the calls take; a zero inside is refused.
+#[cfg(windows)]
+fn wide(text: &std::ffi::OsStr) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out: Vec<u16> = text.encode_wide().collect();
+    if out.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    out.push(0);
+    Ok(out)
+}

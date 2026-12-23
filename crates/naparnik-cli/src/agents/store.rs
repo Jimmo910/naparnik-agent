@@ -1,0 +1,260 @@
+//! What the code agents of a session keep on disk: `<data>/agents/<session id>/` with their
+//! copies of the project while they work and their patches (`agent-<n>.patch`, a record of each in
+//! `agent-<n>.json`). A running session holds `session.lock` in it, so that [`sweep`] of another
+//! process removes only what a crash left.
+
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
+use naparnik_tools::worktree::{self, Patch, Worktree};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+const DIR: &str = "agents";
+/// The lock is `session.lock`.
+const LOCK: &str = "session";
+/// Holds the project's path: a left copy is removed through its repository.
+const PROJECT: &str = "project";
+/// Holds the path of the original when the project is itself a copy (`--worktree`), which may be
+/// gone; an older directory has no such file.
+const ORIGINAL: &str = "original";
+const COPY_PREFIX: &str = "naparnik-";
+/// A [`sweep`] may hold the lock for a moment: tries and the pause between them.
+const LOCK_TRIES: u32 = 50;
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
+
+pub(super) struct Store {
+    dir: PathBuf,
+    project: PathBuf,
+    /// The project itself or the one it is a copy of.
+    original: PathBuf,
+    lock: Mutex<Option<SessionLock>>,
+}
+
+/// A saved patch.
+#[derive(Debug)]
+pub(super) struct Record {
+    /// `agent-<n>`, unique in the session.
+    pub(super) agent: String,
+    pub(super) patch: PathBuf,
+    /// The agent was stopped before its end.
+    pub(super) partial: bool,
+    pub(super) applied: bool,
+    /// The top directory of the repository, which `files` are relative to.
+    pub(super) top: PathBuf,
+    pub(super) files: Vec<String>,
+}
+
+impl Store {
+    /// `original`: what `project` is a copy of, else `project` again.
+    pub(super) fn new(data_dir: &Path, session_id: &str, project: &Path, original: &Path) -> Self {
+        Self {
+            dir: dir_of(data_dir, session_id),
+            project: project.to_path_buf(),
+            original: original.to_path_buf(),
+            lock: Mutex::new(None),
+        }
+    }
+
+    /// Why [`Self::copy`] cannot work; looks only. `None` also when that is not known.
+    pub(super) async fn obstacle(&self) -> Option<worktree::Error> {
+        let error = worktree::check(&self.project, &self.dir).await.err()?;
+        (!error.is_inconclusive()).then_some(error)
+    }
+
+    /// A copy of the project's tracked files with the user's uncommitted changes. Not to be
+    /// cancelled: a half-made copy could not be found again.
+    pub(super) async fn copy(&self) -> worktree::Result<Worktree> {
+        self.open().await?;
+        worktree::create(&self.project, &self.dir, &Default::default()).await
+    }
+
+    /// Takes the directory for the rest of the session.
+    async fn open(&self) -> io::Result<()> {
+        let mut lock = self.lock.lock().await;
+        let mut tries = LOCK_TRIES;
+        while lock.is_none() {
+            create_private_dir(&self.dir)?;
+            match SessionLock::acquire(&self.dir.join(LOCK)) {
+                Ok(held) => {
+                    for (name, path) in [(PROJECT, &self.project), (ORIGINAL, &self.original)] {
+                        let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                        fs::write(self.dir.join(name), path)?;
+                    }
+                    *lock = Some(held);
+                }
+                Err(e) if tries == 0 => return Err(io::Error::other(e)),
+                Err(_) => tokio::time::sleep(LOCK_PAUSE).await,
+            }
+            tries = tries.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Saves `patch` (its files relative to `top`) under the next free name.
+    pub(super) fn save(&self, patch: &Patch, partial: bool, top: &Path) -> io::Result<Record> {
+        let mut n = 1;
+        let (agent, path, mut file) = loop {
+            let agent = format!("agent-{n}");
+            let path = self.dir.join(format!("{agent}.patch"));
+            match fs::File::create_new(&path) {
+                Ok(file) => break (agent, path, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        file.write_all(&patch.bytes)?;
+        let record = Record {
+            agent,
+            patch: path,
+            partial,
+            applied: false,
+            top: top.to_path_buf(),
+            files: patch.files.iter().map(|file| file.path.clone()).collect(),
+        };
+        self.write(&record)?;
+        Ok(record)
+    }
+
+    fn write(&self, record: &Record) -> io::Result<()> {
+        let top = record.top.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let value = json!({
+            "partial": record.partial,
+            "applied": record.applied,
+            "top": top,
+            "files": record.files,
+        });
+        fs::write(record.patch.with_extension("json"), value.to_string())
+    }
+
+    pub(super) fn mark_applied(&self, record: &Record) -> io::Result<()> {
+        self.write(&Record {
+            agent: record.agent.clone(),
+            patch: record.patch.clone(),
+            top: record.top.clone(),
+            files: record.files.clone(),
+            partial: record.partial,
+            applied: true,
+        })
+    }
+
+    pub(super) fn load(&self, agent: &str) -> Option<Record> {
+        load(&self.dir, agent)
+    }
+
+    /// The patches of the session that are not applied yet.
+    pub(super) fn unapplied(&self) -> Vec<Record> {
+        unapplied(&self.dir)
+    }
+}
+
+fn load(dir: &Path, agent: &str) -> Option<Record> {
+    let number = agent.strip_prefix("agent-")?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let patch = dir.join(format!("{agent}.patch"));
+    let bytes = fs::read(patch.with_extension("json")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let files = value["files"].as_array()?.iter();
+    Some(Record {
+        agent: agent.to_owned(),
+        patch,
+        partial: value["partial"].as_bool()?,
+        applied: value["applied"].as_bool()?,
+        top: value["top"].as_str()?.into(),
+        files: files
+            .map(|file| file.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+    })
+}
+
+fn unapplied(dir: &Path) -> Vec<Record> {
+    let mut records: Vec<Record> = names(dir)
+        .iter()
+        .filter_map(|name| load(dir, name.strip_suffix(".json")?))
+        .filter(|record| !record.applied)
+        .collect();
+    records.sort_by_key(|record| (record.agent.len(), record.agent.clone()));
+    records
+}
+
+/// The patches made in the project at `top` that are not applied yet: each session that can go on
+/// (its journal is there) with its agents.
+pub(crate) fn unapplied_from(data_dir: &Path, top: &Path) -> Vec<(String, Vec<String>)> {
+    let Ok(top) = top.canonicalize() else {
+        return Vec::new();
+    };
+    let mut sessions = names(&data_dir.join(DIR));
+    sessions.retain(|id| journal_path(data_dir, id).is_some_and(|journal| journal.exists()));
+    sessions.sort();
+    let agents = |id: &String| -> Vec<String> {
+        let records = unapplied(&dir_of(data_dir, id)).into_iter();
+        let made_here = records.filter(|record| record.top == top);
+        made_here.map(|record| record.agent).collect()
+    };
+    let found = sessions.into_iter().map(|id| (agents(&id), id));
+    found
+        .filter(|(agents, _)| !agents.is_empty())
+        .map(|(agents, id)| (id, agents))
+        .collect()
+}
+
+/// Where the copies and patches of the agents of a session are.
+pub(crate) fn dir_of(data_dir: &Path, session_id: &str) -> PathBuf {
+    data_dir.join(DIR).join(session_id)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// Removes what agents of sessions that do not run any more left: their copies, and the patches of
+/// sessions whose journal is gone.
+pub(crate) async fn sweep(data_dir: &Path) {
+    for session_id in names(&data_dir.join(DIR)) {
+        sweep_session(data_dir, &session_id).await;
+    }
+}
+
+/// Removes the copy `name` through the repository of the project, or of its original when the project
+/// is gone. One that cannot be removed now (both are away) goes with the session.
+async fn remove_copy(dir: &Path, name: &str) {
+    let never = Default::default();
+    for place in [PROJECT, ORIGINAL] {
+        let Ok(project) = fs::read_to_string(dir.join(place)) else {
+            continue;
+        };
+        let removed = worktree::remove_stale(Path::new(&project), dir, name, &never).await;
+        if removed.is_ok() {
+            return;
+        }
+    }
+}
+
+/// [`sweep`] for one session.
+pub(crate) async fn sweep_session(data_dir: &Path, session_id: &str) {
+    let dir = dir_of(data_dir, session_id);
+    if !is_session_id(session_id) || !dir.is_dir() {
+        return;
+    }
+    let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) else {
+        return;
+    };
+    for name in names(&dir) {
+        if name.starts_with(COPY_PREFIX) {
+            remove_copy(&dir, &name).await;
+        }
+    }
+    if journal_path(data_dir, session_id).is_some_and(|journal| !journal.exists()) {
+        // Nobody can continue this session: its patches go too. Windows removes no open file.
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

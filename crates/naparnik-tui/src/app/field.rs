@@ -1,0 +1,89 @@
+//! What the input field's keys and lines do in the app beyond sending a message: Ctrl+C, the
+//! external editor and the user's own `!` commands.
+
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use naparnik_core::protocol::Op;
+use ratatui::text::Line;
+
+use super::{App, AppEffect, BURST_GAP, DOUBLE_PRESS};
+use crate::text;
+
+impl App {
+    /// Ctrl+C: interrupts a turn (a second press within [`DOUBLE_PRESS`] while the turn still
+    /// runs quits); when idle clears the field; on an empty idle field the second press within
+    /// [`DOUBLE_PRESS`] quits. A first press that can be followed by a quitting one shows a hint
+    /// in the status line.
+    pub(super) fn ctrl_c(&mut self, fx: &mut Vec<AppEffect>) {
+        let busy = self.turn.is_some();
+        if !busy && !self.input.is_empty() {
+            self.quit_armed = None;
+            self.input.discard();
+            return;
+        }
+        let now = self.last_tick;
+        let within = |first: Option<Instant>| match (first, now) {
+            (Some(first), Some(now)) => now.saturating_duration_since(first) <= DOUBLE_PRESS,
+            // No clock (no tick yet): a second press counts.
+            _ => true,
+        };
+        match self.quit_armed.take() {
+            Some(first) if within(first) => fx.push(AppEffect::Quit),
+            _ => {
+                self.quit_armed = Some(now);
+                if busy {
+                    fx.push(AppEffect::SendOp(Op::Interrupt));
+                }
+            }
+        }
+    }
+
+    /// `true` while the "press Ctrl+C again" hint is due.
+    pub fn quit_armed(&self) -> bool {
+        match (self.quit_armed, self.last_tick) {
+            (Some(Some(first)), Some(now)) => now.saturating_duration_since(first) <= DOUBLE_PRESS,
+            (Some(_), _) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// No key followed the last one at once: a paste typed as keys has ended.
+    pub(super) fn end_burst(&mut self, now: Instant) {
+        let quiet = |key| now.saturating_duration_since(key) >= BURST_GAP;
+        if self.last_key.is_some_and(quiet) {
+            self.input.burst_over();
+        }
+    }
+
+    /// Any other key the field leaves: Ctrl+G opens the external editor.
+    pub(super) fn other_key(&mut self, key: KeyEvent, fx: &mut Vec<AppEffect>) {
+        self.quit_armed = None;
+        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.edit_externally(fx);
+        }
+    }
+
+    /// Ctrl+G: the field's text goes to the external editor; not while a turn runs.
+    fn edit_externally(&mut self, fx: &mut Vec<AppEffect>) {
+        if self.turn.is_some() {
+            self.note(text::EDITOR_BUSY, self.theme.dim(), fx);
+        } else {
+            fx.push(AppEffect::Edit(self.input.expanded_text()));
+        }
+    }
+
+    /// `!command`: runs without a question; its call shows it, so it is not echoed.
+    pub(super) fn run_shell(&mut self, command: &str, fx: &mut Vec<AppEffect>) {
+        if command.is_empty() {
+            self.note(text::SHELL_EMPTY, self.theme.warning(), fx);
+            return;
+        }
+        self.keep_startup();
+        self.history(vec![Line::default()], fx);
+        self.follow_transcript_tail();
+        fx.push(AppEffect::SendOp(Op::UserCommand {
+            command: command.to_owned(),
+        }));
+    }
+}

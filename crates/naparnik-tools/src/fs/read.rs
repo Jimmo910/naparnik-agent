@@ -1,0 +1,310 @@
+//! `read_file` and `list_dir`.
+
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+
+use async_trait::async_trait;
+use naparnik_core::protocol::Risk;
+use naparnik_core::tool::{PathAccess, ReadRecord, Tool, ToolContext, ToolOutput, ToolSpec};
+use serde_json::{Value, json};
+
+use super::encoding::{Binary, Decoded, decode};
+use super::{
+    MAX_LINE_CHARS, MAX_PATHS, MAX_READ_LINES, args, blocking, cut_line, missing_dir, missing_file,
+    read_access, split_lines, summary_of,
+};
+use crate::model_text;
+
+/// `read_file(path, offset?, limit?)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadFile;
+
+#[async_trait]
+impl Tool for ReadFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_file".into(),
+            description: model_text::READ_FILE_DESC.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 1, "description": model_text::READ_FILE_OFFSET},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES},
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        }
+    }
+
+    fn risk(&self, _args: &Value, _ctx: &ToolContext) -> Risk {
+        Risk::ReadOnly
+    }
+
+    fn paths(&self, args: &Value, _ctx: &ToolContext) -> Vec<PathAccess> {
+        read_access(args, None)
+    }
+
+    fn summary(&self, args: &Value, ctx: &ToolContext) -> String {
+        summary_of(args, ctx, None)
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let parsed = (|| {
+            Ok::<_, String>((
+                args::req_nonempty(&args, "path")?,
+                args::opt_count(&args, "offset")?,
+                args::opt_count(&args, "limit")?,
+            ))
+        })();
+        let (path, offset, limit) = match parsed {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let ctx = ctx.clone();
+        blocking(move || match read_file(&ctx, &path, offset, limit) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(failed) => failed,
+        })
+        .await
+    }
+}
+
+fn read_file(
+    ctx: &ToolContext,
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<String, ToolOutput> {
+    let abs = ctx.resolve(Path::new(path));
+    let (decoded, meta) = read_decoded(ctx, &abs, path)?;
+    let canonical =
+        fs::canonicalize(&abs).map_err(|e| ToolOutput::error(model_text::io_failed(path, &e)))?;
+    ctx.read_tracker.record(
+        &canonical,
+        ReadRecord {
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+            encoding: decoded.encoding,
+            bom: decoded.bom,
+            line_ending: decoded.line_ending,
+        },
+    );
+
+    let lines = split_lines(&decoded.text);
+    let total = lines.len();
+    if total == 0 {
+        return Ok(model_text::EMPTY_FILE.to_owned());
+    }
+    let start = offset.unwrap_or(1).max(1);
+    if start > total {
+        return Err(ToolOutput::error(model_text::offset_past_end(start, total)));
+    }
+    let limit = limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
+    let budget = ctx.limits.max_output_chars;
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut last = start - 1;
+    for (index, line) in lines.iter().enumerate().skip(start - 1).take(limit) {
+        let entry = format!("{}\t{}\n", index + 1, cut_line(line, MAX_LINE_CHARS));
+        let chars = entry.chars().count();
+        if used > 0 && used + chars > budget {
+            break;
+        }
+        used += chars;
+        out.push_str(&entry);
+        last = index + 1;
+    }
+    if last < total {
+        out.push_str(&model_text::read_more(start, last, total));
+    } else {
+        out.pop();
+    }
+    Ok(out)
+}
+
+/// Reads and decodes the text file `abs` (`path`: how it is named in messages) the way
+/// `read_file` does: a regular file within the read limit, encodings UTF-8 (with or without BOM),
+/// UTF-16 with BOM and Windows-1251; binary files are refused. Line ends become `\n`. The error is
+/// the result of the call.
+pub(crate) fn read_decoded(
+    ctx: &ToolContext,
+    abs: &Path,
+    path: &str,
+) -> Result<(Decoded, fs::Metadata), ToolOutput> {
+    // Checked before opening: opening a FIFO would block until a writer appears.
+    let before = fs::metadata(abs).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => missing_file(ctx, path),
+        _ => ToolOutput::error(model_text::io_failed(path, &e)),
+    })?;
+    decode_file(&before, abs, path, ctx.limits.max_read_bytes).map_err(ToolOutput::error)
+}
+
+/// The text of [`read_decoded`]; an error is the model's text.
+pub(crate) fn read_text(ctx: &ToolContext, abs: &Path, path: &str) -> Result<String, String> {
+    read_decoded(ctx, abs, path)
+        .map(|(decoded, _)| decoded.text)
+        .map_err(|failed| failed.text)
+}
+
+/// [`read_decoded`] of a file that was there a moment ago (`before`).
+fn decode_file(
+    before: &fs::Metadata,
+    abs: &Path,
+    path: &str,
+    max: u64,
+) -> Result<(Decoded, fs::Metadata), String> {
+    check_readable(before, path, max)?;
+    let mut file = fs::File::open(abs).map_err(|e| model_text::io_failed(path, &e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| model_text::io_failed(path, &e))?;
+    // The path may have been swapped between the two looks.
+    check_readable(&meta, path, max)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| model_text::io_failed(path, &e))?;
+    if bytes.len() as u64 > max {
+        return Err(model_text::too_large(path, bytes.len() as u64, max));
+    }
+    let decoded = decode(&bytes).map_err(|Binary| model_text::binary(path))?;
+    Ok((decoded, meta))
+}
+
+/// The text of `abs` like [`read_decoded`], but at most the first `head` bytes of it (cut at
+/// the last whole line; a UTF-16 head at a whole code unit). `complete` tells whether the whole
+/// file was read.
+pub(crate) fn read_head(abs: &Path, path: &str, head: u64) -> Result<(String, bool), String> {
+    let before = fs::metadata(abs).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => model_text::not_found(path),
+        _ => model_text::io_failed(path, &e),
+    })?;
+    check_readable(&before, path, u64::MAX)?;
+    let mut file = fs::File::open(abs).map_err(|e| model_text::io_failed(path, &e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| model_text::io_failed(path, &e))?;
+    check_readable(&meta, path, u64::MAX)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(head.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| model_text::io_failed(path, &e))?;
+    let complete = bytes.len() as u64 <= head;
+    if !complete {
+        bytes.truncate(usize::try_from(head).unwrap_or(usize::MAX));
+        let utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        if utf16 {
+            bytes.truncate(bytes.len() & !1);
+        } else if let Some(last) = bytes.iter().rposition(|&b| b == b'\n') {
+            bytes.truncate(last + 1);
+        }
+    }
+    let decoded = decode(&bytes).map_err(|Binary| model_text::binary(path))?;
+    Ok((decoded.text, complete))
+}
+
+/// A regular file within the size limit (directories, FIFOs, devices and sockets are refused).
+fn check_readable(meta: &fs::Metadata, path: &str, max: u64) -> Result<(), String> {
+    if meta.is_dir() {
+        return Err(model_text::is_a_dir(path));
+    }
+    if !meta.is_file() {
+        return Err(model_text::not_regular(path));
+    }
+    if meta.len() > max {
+        return Err(model_text::too_large(path, meta.len(), max));
+    }
+    Ok(())
+}
+
+/// `list_dir(path)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListDir;
+
+#[async_trait]
+impl Tool for ListDir {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "list_dir".into(),
+            description: model_text::LIST_DIR_DESC.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        }
+    }
+
+    fn risk(&self, _args: &Value, _ctx: &ToolContext) -> Risk {
+        Risk::ReadOnly
+    }
+
+    fn paths(&self, args: &Value, _ctx: &ToolContext) -> Vec<PathAccess> {
+        read_access(args, None)
+    }
+
+    fn summary(&self, args: &Value, ctx: &ToolContext) -> String {
+        summary_of(args, ctx, None)
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let path = match args::req_nonempty(&args, "path") {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let ctx = ctx.clone();
+        blocking(move || match list_dir(&ctx, &path) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(failed) => failed,
+        })
+        .await
+    }
+}
+
+fn list_dir(ctx: &ToolContext, path: &str) -> Result<String, ToolOutput> {
+    let abs = ctx.resolve(Path::new(path));
+    let entries = fs::read_dir(&abs).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => missing_dir(ctx, path),
+        _ if abs.is_file() => ToolOutput::error(model_text::not_a_dir(path)),
+        _ => ToolOutput::error(model_text::io_failed(path, &e)),
+    })?;
+    listing(entries, path).map_err(ToolOutput::error)
+}
+
+/// The names of `entries`, sorted, directories with `/`.
+fn listing(entries: fs::ReadDir, path: &str) -> Result<String, String> {
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| model_text::io_failed(path, &e))?;
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        // Follow symlinks: a link to a directory is listed as a directory.
+        let is_dir = fs::metadata(entry.path()).map_or_else(
+            |_| entry.file_type().is_ok_and(|t| t.is_dir()),
+            |m| m.is_dir(),
+        );
+        if is_dir {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Ok(model_text::EMPTY_DIR.to_owned());
+    }
+    names.sort();
+    let extra = names.len().saturating_sub(MAX_PATHS);
+    names.truncate(MAX_PATHS);
+    let mut out = names.join("\n");
+    if extra > 0 {
+        out.push('\n');
+        out.push_str(&model_text::more_items(extra));
+    }
+    Ok(out)
+}

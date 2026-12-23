@@ -1,0 +1,400 @@
+//! API errors: HTTP errors before a stream, errors inside a stream, transport failures.
+
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::text;
+
+/// Which wait ran out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutKind {
+    /// Connecting to the server (DNS, TCP, TLS) took longer than the connect timeout: nothing
+    /// was sent.
+    Connect,
+    /// A whole ordinary (non-stream) request, or waiting for the response headers of a stream.
+    Request,
+    /// No bytes arrived in an open stream for the idle timeout.
+    StreamIdle,
+}
+
+impl fmt::Display for TimeoutKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connect => text::TIMEOUT_CONNECT,
+            Self::Request => text::TIMEOUT_REQUEST,
+            Self::StreamIdle => text::TIMEOUT_STREAM_IDLE,
+        })
+    }
+}
+
+/// An error from the Naparnik API or from the way to it. Never contains the API key.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ApiError {
+    /// The server answered with an HTTP error status (before any stream started).
+    #[error("{} (HTTP {status}{}): {message}", text::HTTP_ERROR, type_suffix(.error_type))]
+    Http {
+        status: u16,
+        error_type: Option<String>,
+        message: String,
+    },
+    /// An error packet inside a stream that had already started with HTTP 200.
+    #[error("{}{}: {message}", text::STREAM_ERROR, type_suffix(.error_type))]
+    Stream {
+        error_type: Option<String>,
+        message: String,
+    },
+    /// Connection failed or broke.
+    #[error("{}: {message}", text::NETWORK_ERROR)]
+    Network { message: String },
+    /// The server sent something that could not be decoded.
+    #[error("{}: {message}", text::DECODE_ERROR)]
+    Decode { message: String },
+    /// A timeout ran out.
+    #[error("{}: {kind}", text::TIMEOUT_ERROR)]
+    Timeout { kind: TimeoutKind },
+}
+
+fn type_suffix(error_type: &Option<String>) -> String {
+    match error_type {
+        Some(t) if !t.is_empty() => format!(", {t}"),
+        _ => String::new(),
+    }
+}
+
+/// The client could not be built.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BuildError {
+    #[error("{}: {url} ({reason})", text::BUILD_BAD_URL)]
+    InvalidBaseUrl { url: String, reason: String },
+    #[error("{}: {message}", text::BUILD_HTTP)]
+    Http { message: String },
+}
+
+/// What the client should do about an error (`docs/NAPARNIK_API.md` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// 401: the key was not accepted - suggest `naparnik login`.
+    Unauthorized,
+    /// 402 `budget_exceeded`: show the limits and their reset time.
+    BudgetExceeded,
+    /// 402 `no_active_tariff`: the key has no active subscription.
+    NoActiveTariff,
+    /// 403: access denied or the conversation belongs to someone else.
+    AccessDenied,
+    /// 404: the conversation (or other resource) is gone.
+    NotFound,
+    /// 409: a generation is already running.
+    Conflict,
+    /// 422: the request was malformed (a client bug).
+    Validation,
+    /// 424: not enough context (title generation) - skip silently.
+    InsufficientContext,
+    /// 429: retry with a growing pause.
+    RateLimited,
+    /// 5xx or an internal error inside a stream.
+    Server,
+    /// Transport failure.
+    Network,
+    /// A timeout.
+    Timeout,
+    /// Undecodable response.
+    Decode,
+    /// Anything else.
+    Other,
+}
+
+impl ErrorKind {
+    /// Maps the server's `error_type` code; `None` for codes this client does not know.
+    pub fn from_error_type(error_type: &str) -> Option<Self> {
+        Some(match error_type {
+            "no_token" | "invalid_token" | "token_not_found" => Self::Unauthorized,
+            "budget_exceeded" => Self::BudgetExceeded,
+            "no_active_tariff" => Self::NoActiveTariff,
+            "access_denied" | "user_conversation_conflict" => Self::AccessDenied,
+            "resource_not_found" => Self::NotFound,
+            "conflict" => Self::Conflict,
+            "validation" => Self::Validation,
+            "insufficient_context" => Self::InsufficientContext,
+            "rate_limit_exceeded" => Self::RateLimited,
+            "internal" | "connection" | "database" | "llm" => Self::Server,
+            _ => return None,
+        })
+    }
+
+    /// Fallback by HTTP status when the `error_type` is missing or unknown.
+    pub fn from_status(status: u16) -> Self {
+        match status {
+            401 => Self::Unauthorized,
+            402 => Self::BudgetExceeded,
+            403 => Self::AccessDenied,
+            404 => Self::NotFound,
+            409 => Self::Conflict,
+            422 => Self::Validation,
+            424 => Self::InsufficientContext,
+            429 => Self::RateLimited,
+            500..=599 => Self::Server,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl ApiError {
+    /// The class of the error, from `error_type` first and the HTTP status second.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Http {
+                status, error_type, ..
+            } => error_type
+                .as_deref()
+                .and_then(ErrorKind::from_error_type)
+                .unwrap_or_else(|| ErrorKind::from_status(*status)),
+            Self::Stream { error_type, .. } => error_type
+                .as_deref()
+                .and_then(ErrorKind::from_error_type)
+                .unwrap_or(ErrorKind::Other),
+            Self::Network { .. } => ErrorKind::Network,
+            Self::Decode { .. } => ErrorKind::Decode,
+            Self::Timeout { .. } => ErrorKind::Timeout,
+        }
+    }
+
+    /// The HTTP status, for [`ApiError::Http`].
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// The server's `error_type` code, if any.
+    pub fn error_type(&self) -> Option<&str> {
+        match self {
+            Self::Http { error_type, .. } | Self::Stream { error_type, .. } => {
+                error_type.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Builds an [`ApiError::Http`] from a status and an error body
+    /// `{"error": string | object | list, "error_type": "..."}`; a non-JSON body is kept as text.
+    pub fn from_http_body(status: u16, body: &[u8]) -> Self {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Object(map))
+                if map.contains_key("error") || map.contains_key("error_type") =>
+            {
+                Self::Http {
+                    status,
+                    error_type: map
+                        .get("error_type")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    message: render_error_value(map.get("error").unwrap_or(&Value::Null)),
+                }
+            }
+            _ => {
+                let raw = String::from_utf8_lossy(body);
+                let raw = raw.trim();
+                Self::Http {
+                    status,
+                    error_type: None,
+                    message: if raw.is_empty() {
+                        text::NO_DETAILS.to_owned()
+                    } else {
+                        truncate_chars(raw, 300)
+                    },
+                }
+            }
+        }
+    }
+
+    /// Builds an [`ApiError::Stream`] from the fields of an in-stream error packet.
+    pub fn from_stream_packet(error: &Value, error_type: Option<&str>) -> Self {
+        Self::Stream {
+            error_type: error_type.map(str::to_owned),
+            message: render_error_value(error),
+        }
+    }
+}
+
+/// Renders the `error` field of an error body as readable text.
+///
+/// A string stays as is. A 422 list of `{type, loc, msg, input}` becomes
+/// `"body.tools.0.name: String should match ..."` items joined with `"; "`.
+/// An object uses its `message`/`msg`/`detail` string if present, else compact JSON.
+pub fn render_error_value(error: &Value) -> String {
+    match error {
+        Value::Null => text::NO_DETAILS.to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(render_validation_item).collect();
+            if parts.is_empty() {
+                text::NO_DETAILS.to_owned()
+            } else {
+                parts.join("; ")
+            }
+        }
+        Value::Object(map) => ["message", "msg", "detail"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string()),
+        other => other.to_string(),
+    }
+}
+
+fn render_validation_item(item: &Value) -> String {
+    let msg = item.get("msg").and_then(Value::as_str);
+    let loc = item.get("loc").and_then(Value::as_array).map(|parts| {
+        parts
+            .iter()
+            .map(|p| match p {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    });
+    match (loc, msg) {
+        (Some(loc), Some(msg)) if !loc.is_empty() => format!("{loc}: {msg}"),
+        (_, Some(msg)) => msg.to_owned(),
+        _ => match item {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        },
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn error_type_table() {
+        let cases = [
+            ("no_token", ErrorKind::Unauthorized),
+            ("invalid_token", ErrorKind::Unauthorized),
+            ("token_not_found", ErrorKind::Unauthorized),
+            ("budget_exceeded", ErrorKind::BudgetExceeded),
+            ("no_active_tariff", ErrorKind::NoActiveTariff),
+            ("access_denied", ErrorKind::AccessDenied),
+            ("user_conversation_conflict", ErrorKind::AccessDenied),
+            ("resource_not_found", ErrorKind::NotFound),
+            ("conflict", ErrorKind::Conflict),
+            ("validation", ErrorKind::Validation),
+            ("insufficient_context", ErrorKind::InsufficientContext),
+            ("rate_limit_exceeded", ErrorKind::RateLimited),
+            ("internal", ErrorKind::Server),
+            ("connection", ErrorKind::Server),
+            ("database", ErrorKind::Server),
+            ("llm", ErrorKind::Server),
+        ];
+        for (code, kind) in cases {
+            assert_eq!(ErrorKind::from_error_type(code), Some(kind), "{code}");
+        }
+        assert_eq!(ErrorKind::from_error_type("something_new"), None);
+    }
+
+    #[test]
+    fn kind_prefers_error_type_then_status() {
+        let e = ApiError::from_http_body(402, br#"{"error":"x","error_type":"no_active_tariff"}"#);
+        assert_eq!(e.kind(), ErrorKind::NoActiveTariff);
+        let e = ApiError::from_http_body(402, br#"{"error":"x","error_type":"budget_exceeded"}"#);
+        assert_eq!(e.kind(), ErrorKind::BudgetExceeded);
+        let e = ApiError::from_http_body(401, br#"{"error":"x","error_type":"brand_new_code"}"#);
+        assert_eq!(e.kind(), ErrorKind::Unauthorized);
+        let e = ApiError::from_http_body(503, b"<html>Service Unavailable</html>");
+        assert_eq!(e.kind(), ErrorKind::Server);
+        assert_eq!(e.status(), Some(503));
+        assert_eq!(ErrorKind::from_status(418), ErrorKind::Other);
+        let e = ApiError::from_stream_packet(&json!("boom"), Some("llm"));
+        assert_eq!(e.kind(), ErrorKind::Server);
+        assert_eq!(
+            ApiError::from_stream_packet(&json!("?"), None).kind(),
+            ErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn http_body_string_error() {
+        let e = ApiError::from_http_body(
+            401,
+            br#"{"error":"No token provided","error_type":"no_token"}"#,
+        );
+        assert_eq!(
+            e,
+            ApiError::Http {
+                status: 401,
+                error_type: Some("no_token".into()),
+                message: "No token provided".into()
+            }
+        );
+        assert_eq!(e.error_type(), Some("no_token"));
+        let shown = e.to_string();
+        assert!(
+            shown.contains("401")
+                && shown.contains("no_token")
+                && shown.contains("No token provided")
+        );
+    }
+
+    #[test]
+    fn validation_list_is_rendered_readably() {
+        let body = json!({
+            "error": [
+                {"type": "string_pattern_mismatch", "loc": ["body", "tools", 0, "name"],
+                 "msg": "String should match pattern '^[a-zA-Z0-9_-]+$'", "input": "выполнить"},
+                {"type": "missing", "loc": ["body", "role"], "msg": "Field required"}
+            ],
+            "error_type": "validation"
+        });
+        let e = ApiError::from_http_body(422, body.to_string().as_bytes());
+        let ApiError::Http { message, .. } = &e else {
+            panic!("not http: {e:?}")
+        };
+        assert_eq!(
+            message,
+            "body.tools.0.name: String should match pattern '^[a-zA-Z0-9_-]+$'; body.role: Field required"
+        );
+        assert_eq!(e.kind(), ErrorKind::Validation);
+    }
+
+    #[test]
+    fn render_other_shapes() {
+        assert_eq!(render_error_value(&json!({"message": "m"})), "m");
+        assert_eq!(render_error_value(&json!({"a": 1})), r#"{"a":1}"#);
+        assert_eq!(render_error_value(&json!(null)), text::NO_DETAILS);
+        assert_eq!(render_error_value(&json!([])), text::NO_DETAILS);
+        assert_eq!(render_error_value(&json!(["plain"])), "plain");
+        assert_eq!(render_error_value(&json!(42)), "42");
+    }
+
+    #[test]
+    fn non_json_body_is_kept_as_truncated_text() {
+        let long = "x".repeat(1000);
+        let ApiError::Http {
+            message,
+            error_type,
+            ..
+        } = ApiError::from_http_body(500, long.as_bytes())
+        else {
+            panic!("not http")
+        };
+        assert_eq!(error_type, None);
+        assert_eq!(message.chars().count(), 301);
+        let ApiError::Http { message, .. } = ApiError::from_http_body(502, b"") else {
+            panic!("not http")
+        };
+        assert_eq!(message, text::NO_DETAILS);
+    }
+}

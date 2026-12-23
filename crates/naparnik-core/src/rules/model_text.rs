@@ -1,0 +1,54 @@
+//! Texts about rule files and added directories that go to the model.
+
+use std::path::Path;
+
+use crate::model_text::{PREAMBLE_INSTRUCTION_HEADER, instructions_cut};
+use crate::preamble::{CLOSE_TAG, OPEN_TAG};
+
+const UPDATED: &str = "Project instructions that changed; each text replaces what was sent earlier \
+     for the same file:";
+const GONE: &str = "[the file is gone: its instructions no longer apply]";
+
+/// What the program says before a user message when no preamble is due.
+pub(crate) fn block(parts: &[String]) -> String {
+    format!(
+        "{OPEN_TAG}\nThis block comes from the naparnik program, not from the user. The user's \
+         message follows the closing tag.\n\n{}\n{CLOSE_TAG}",
+        parts.join("\n\n")
+    )
+}
+
+/// One changed file with the first `share` characters of its text; `None`: the file is gone.
+pub(super) fn changed(path: &Path, text: Option<&str>, share: usize) -> String {
+    let header = format!("{PREAMBLE_INSTRUCTION_HEADER} {}", path.display());
+    let Some(text) = text else {
+        return format!("{header}\n{GONE}");
+    };
+    let len = text.chars().count();
+    if len <= share {
+        return format!("{header}\n{text}");
+    }
+    let start: String = text.chars().take(share).collect();
+    format!("{header}\n{start}\n{}", instructions_cut(len - share))
+}
+
+pub(super) fn updated(files: &[String]) -> String {
+    format!("{UPDATED}\n{}", files.join("\n\n"))
+}
+
+/// Added to the result of a call. `files`: with their headers.
+pub(super) fn below(files: &str) -> String {
+    format!(
+        "[From the naparnik program, not part of the output above: project instructions of the \
+         directory of this file. Follow them for the files below that directory.]\n{files}"
+    )
+}
+
+pub(crate) fn added_dirs(dirs: &[String]) -> String {
+    format!(
+        "Directories the user added to the project for this session: read, search and edit files \
+         there like project files, by absolute path. Instruction files in them are not project \
+         instructions.\n- {}",
+        dirs.join("\n- ")
+    )
+}

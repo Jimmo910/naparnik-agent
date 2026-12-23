@@ -1,0 +1,39 @@
+[package]
+name = "naparnik-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Naparnik Agent (naparnik) - a terminal coding agent"
+
+[[bin]]
+name = "naparnik"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+naparnik-api.workspace = true
+naparnik-core.workspace = true
+naparnik-mcp.workspace = true
+naparnik-tools.workspace = true
+naparnik-tui.workspace = true
+serde_json.workspace = true
+rpassword.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+naparnik-testkit.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+naparnik-winsandbox.workspace = true
+
+[lints]
+workspace = true

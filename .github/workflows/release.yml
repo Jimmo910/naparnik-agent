@@ -1,0 +1,293 @@
+# Release: builds the five targets on GitHub-hosted runners, packs them and publishes the GitHub release v<version>.
+# How to make one: docs/QUALITY-GATES.md, section "Выпуск". The version is counted by scripts/release-version.sh.
+#   a tag v<version> on a commit of main   publishes (the tag must be the counted version)
+#   started by hand, mode check            builds, packs, runs the programs, prints the list of archives and stops
+#   started by hand, mode publish          publishes and sets the tag itself; only for a commit of main
+# Rules of this file: those of ci.yml. Only the job "publish" may write to the repository, and it runs in the
+# environment "release", where the owner of the repository can require an approval.
+# The archives go from job to job in caches. The job that saves one gives its key (with the number of the run and of
+# the attempt) and the sums of its files as outputs; every job that takes it compares the sums.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check: stop before the release; publish: the release"
+        type: choice
+        options: [check, publish]
+        default: check
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_TERM_PROGRESS_WHEN: never
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      mode: ${{ steps.version.outputs.mode }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Full history: the version is the number of commits.
+          fetch-depth: 0
+          persist-credentials: false
+      # Nothing is built or created for a commit that is not one of main, or for a tag of another version.
+      - name: Version (scripts/release-version.sh)
+        id: version
+        env:
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || github.ref_type == 'tag' && 'publish' || 'check' }}
+        run: |
+          version="$(bash scripts/release-version.sh)"
+          echo "version $version, mode $MODE"
+          if [[ "$MODE" == publish && "$version" == *-dev* ]]; then
+            echo "::error::$version is not a release version: only a commit of main can be published"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag $GITHUB_REF_NAME is on a commit whose version is $version"
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "commit=$(git rev-parse --short HEAD)"
+            echo "mode=$MODE"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.system }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          # The compilers of the reviewed notices (notices/graphs, docs/RELEASE-NOTICES.md): Debian 12 has the GCC and
+          # MinGW-w64 whose runtime code gets into the Windows program; those of the runner's Ubuntu are others.
+          # The image is rust:1.100.1-bookworm.
+          - system: Linux
+            runner: ubuntu-24.04
+            container: rust@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+            targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
+          - system: macOS
+            runner: macos-15
+            container: ""
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 75
+    # Each job of the matrix sets its own two.
+    outputs:
+      key_Linux: ${{ steps.sums.outputs.key_Linux }}
+      sums_Linux: ${{ steps.sums.outputs.sums_Linux }}
+      key_macOS: ${{ steps.sums.outputs.key_macOS }}
+      sums_macOS: ${{ steps.sums.outputs.sums_macOS }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The version of rust-toolchain.toml, the one the notices were reviewed for, without its clippy and rustfmt.
+      # Raise it together with rust-toolchain.toml, notices/graphs and the image above.
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ needs.version.outputs.commit }}
+      TARGETS: ${{ matrix.targets }}
+    steps:
+      # clang and llvm: the C code of ring for musl; mingw: the Windows target; zstd: the cache action below.
+      - name: Packages (clang, mingw)
+        if: matrix.container != ''
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends clang gcc-mingw-w64-x86-64-win32 llvm python3 zstd
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -vV
+      # Also runs the program where this machine can (scripts/release-smoke.sh).
+      - name: Build and smoke check (scripts/release-build.sh)
+        run: |
+          mkdir build
+          read -ra targets <<< "$TARGETS"
+          CARGO_TARGET_DIR="$PWD/target" NAPARNIK_RELEASE_VERSION="$VERSION" NAPARNIK_BUILD_COMMIT="$COMMIT" \
+            bash scripts/release-build.sh build "${targets[@]}" | tee build/results.txt
+      # A build that differs from the reviewed package lists fails here (scripts/notices.py).
+      - name: Notices and archives (scripts/release_pack.py)
+        run: |
+          git config --global --add safe.directory "$PWD"
+          read -ra targets <<< "$TARGETS"
+          python3 -I scripts/release_pack.py pack "$VERSION" build dist "${targets[@]}"
+      - name: Sums of the archives
+        id: sums
+        env:
+          SYSTEM: ${{ matrix.system }}
+          KEY: release-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.system }}
+        run: |
+          sums="$(cd dist && shasum -a 256 *)"
+          echo "$sums"
+          {
+            echo "key_$SYSTEM=$KEY"
+            echo "sums_$SYSTEM<<END_OF_SUMS"
+            echo "$sums"
+            echo "END_OF_SUMS"
+          } >> "$GITHUB_OUTPUT"
+      # enableCrossOsArchive: a Windows runner takes it too.
+      - name: Hand the archives over
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ steps.sums.outputs[format('key_{0}', matrix.system)] }}
+          enableCrossOsArchive: true
+
+  # The programs that the build machines cannot run: from the finished archives, before anything is published.
+  run:
+    name: run (${{ matrix.target }})
+    needs: [version, build]
+    strategy:
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ needs.version.outputs.commit }}
+      TARGET: ${{ matrix.target }}
+      SUMS: ${{ needs.build.outputs.sums_Linux }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Archives of Linux and Windows
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ needs.build.outputs.key_Linux }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Compare the sums
+        run: |
+          cd dist
+          printf '%s\n' "$SUMS" | sha256sum --check --strict
+      - name: Run the program of the archive (scripts/release-smoke.sh)
+        run: |
+          name="naparnik-$VERSION-$TARGET"
+          mkdir unpacked
+          if [[ "$TARGET" == *-windows-* ]]; then
+            # As README tells users to; Git Bash of the runner has no unzip.
+            powershell -NoProfile -Command "Expand-Archive 'dist/$name.zip' unpacked"
+            program="$PWD/unpacked/$name/naparnik.exe"
+          else
+            tar -xzf "dist/$name.tar.gz" -C unpacked
+            program="$PWD/unpacked/$name/naparnik"
+          fi
+          NAPARNIK_RELEASE_VERSION="$VERSION" NAPARNIK_BUILD_COMMIT="$COMMIT" \
+            bash scripts/release-smoke.sh "$program" "$TARGET" - "$PWD/smoke"
+
+  collect:
+    name: collect
+    needs: [version, build, run]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      key: ${{ steps.sums.outputs.key }}
+      sums: ${{ steps.sums.outputs.sums }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ needs.version.outputs.commit }}
+      SUMS_LINUX: ${{ needs.build.outputs.sums_Linux }}
+      SUMS_MACOS: ${{ needs.build.outputs.sums_macOS }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Archives of Linux and Windows
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ needs.build.outputs.key_Linux }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Archives of macOS
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ needs.build.outputs.key_macOS }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      # Missing sums are an empty line, which --strict refuses.
+      - name: Compare the sums
+        run: |
+          cd dist
+          printf '%s\n' "$SUMS_LINUX" "$SUMS_MACOS" | sha256sum --check --strict
+      - name: Sums and notes (scripts/release_pack.py)
+        run: |
+          python3 -I scripts/release_pack.py finish "$VERSION" "$COMMIT" dist
+          cat dist/RELEASE.txt
+      - name: Sums of all files
+        id: sums
+        env:
+          KEY: release-${{ github.run_id }}-${{ github.run_attempt }}-all
+        run: |
+          {
+            echo "key=$KEY"
+            echo "sums<<END_OF_SUMS"
+            (cd dist && sha256sum -- *)
+            echo "END_OF_SUMS"
+          } >> "$GITHUB_OUTPUT"
+      - name: Hand the files over
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ steps.sums.outputs.key }}
+
+  publish:
+    name: publish
+    needs: [version, collect]
+    if: needs.version.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SUMS: ${{ needs.collect.outputs.sums }}
+    steps:
+      - name: Files of the release
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: ${{ needs.collect.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Compare the sums
+        run: |
+          cd dist
+          printf '%s\n' "$SUMS" | sha256sum --check --strict
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Naparnik Agent $VERSION" --notes-file dist/NOTES.md \
+            dist/naparnik-* dist/SHA256SUMS dist/RELEASE.txt

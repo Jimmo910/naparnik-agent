@@ -1,0 +1,571 @@
+//! `scripts/install.ps1` run for real on Windows, `-InstallDir` in a temporary directory: updating
+//! and uninstalling while the installed program runs, with `-NoPath`, so no registry value is
+//! written ("Running" is the installed `naparnik login` waiting for a key on a piped stdin); and
+//! the PATH entry, written to a registry key of the test's own (`-EnvironmentKey`), never to the
+//! user's PATH. Every scenario runs under Windows PowerShell and, where installed, `PowerShell` 7.
+//! The script's messages are Russian in the console code page: only ASCII parts are checked.
+
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::ffi::OsStr;
+use std::io::Write as _;
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+/// `FILE_SHARE_READ`: others may read the file, not rename or delete it.
+const SHARE_READ: u32 = 1;
+
+/// `powershell.exe` (5.1) and, when present, `pwsh.exe` from PATH.
+fn powershells() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found: Vec<PathBuf> = ["powershell.exe", "pwsh.exe"]
+        .iter()
+        .filter_map(|name| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+        .collect();
+    assert!(!found.is_empty(), "no PowerShell in PATH");
+    // Not captured by the test harness: the CI log shows which editions ran.
+    writeln!(std::io::stderr(), "install.ps1 runs under {found:?}").unwrap();
+    found
+}
+
+/// A process of the installed program; ended by its handle when the test is done with it.
+struct Running(Child);
+
+impl Running {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn assert_running(&mut self) {
+        assert!(self.0.try_wait().unwrap().is_none(), "the program ended");
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Setup {
+    tmp: tempfile::TempDir,
+    shell: PathBuf,
+    dir: PathBuf,
+}
+
+impl Setup {
+    fn new(shell: &Path) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("install dir");
+        Self {
+            tmp,
+            shell: shell.to_owned(),
+            dir,
+        }
+    }
+
+    fn dest(&self) -> PathBuf {
+        self.dir.join("naparnik.exe")
+    }
+
+    /// A distinct build of the program: the real one with `tag` appended (still runs).
+    fn build(&self, tag: &str) -> PathBuf {
+        let dir = self.tmp.path().join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("naparnik.exe");
+        let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_naparnik")).unwrap();
+        bytes.extend_from_slice(tag.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn script(&self, args: &[&OsStr]) -> Output {
+        self.script_env(&[], args)
+    }
+
+    /// [`Setup::script`] with more variables. The user's own settings and key variables are never
+    /// seen: `%APPDATA%` is a temporary directory.
+    fn script_env(&self, envs: &[(&str, &OsStr)], args: &[&OsStr]) -> Output {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1");
+        Command::new(&self.shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-File")
+            .arg(script)
+            .arg("-NoPath")
+            .arg("-InstallDir")
+            .arg(&self.dir)
+            .args(args)
+            // Inherited from another PowerShell edition it breaks the module loading.
+            .env_remove("PSModulePath")
+            .env_remove("NAPARNIK_API_KEY")
+            .env_remove("NAPARNIK_API_KEY_FILE")
+            .env_remove("NAPARNIK_CONFIG_DIR")
+            .env("APPDATA", self.tmp.path().join("appdata"))
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Installs `binary`, expects success and the installed version as the last line.
+    fn install(&self, binary: &Path) -> Output {
+        self.install_env(&[], binary)
+    }
+
+    fn install_env(&self, envs: &[(&str, &OsStr)], binary: &Path) -> Output {
+        let out = self.script_env(envs, &["-Binary".as_ref(), binary.as_os_str()]);
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert_eq!(read(&self.dest()), read(binary), "{}", show(&out));
+        let version = Command::new(self.dest()).arg("--version").output().unwrap();
+        let version = String::from_utf8(version.stdout).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let last = stdout.lines().rfind(|line| !line.trim().is_empty());
+        assert_eq!(last, Some(version.trim()), "{}", show(&out));
+        out
+    }
+
+    fn uninstall(&self) -> Output {
+        self.script(&["-Uninstall".as_ref()])
+    }
+
+    /// Starts the installed program; it waits for the end of its stdin.
+    fn start(&self) -> Running {
+        let child = Command::new(self.dest())
+            .arg("login")
+            .env_remove("NAPARNIK_API_KEY")
+            .env("NAPARNIK_CONFIG_DIR", self.tmp.path().join("config"))
+            .env("NAPARNIK_DATA_DIR", self.tmp.path().join("data"))
+            .env("NAPARNIK_WORKMATE_HOME", self.tmp.path().join("home"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut running = Running(child);
+        running.assert_running();
+        running
+    }
+
+    /// The names in the install directory, sorted.
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
+}
+
+fn show(out: &Output) -> String {
+    format!(
+        "{:?}\n{}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The error names the process by number, followed by its start time.
+fn assert_fails_naming(out: &Output, process: &Running) {
+    assert_eq!(out.status.code(), Some(1), "{}", show(out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(" {} (", process.id())),
+        "process {} is not named: {}",
+        process.id(),
+        show(out)
+    );
+}
+
+/// An invented key: the installer only looks whether a key is there and never prints it.
+const FAKE_KEY: &str = "nk-test-installer-0000";
+
+/// Installs and returns stdout; the key is nowhere in the output.
+fn install_output(setup: &Setup, envs: &[(&str, &OsStr)], binary: &Path) -> String {
+    let out = setup.install_env(envs, binary);
+    assert!(!show(&out).contains(FAKE_KEY), "{}", show(&out));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+// Only ASCII is compared: the key help names portal.1c.ru, the line about the variable names it,
+// and every closing line has ": naparnik " after its first word.
+fn assert_asks_for_a_key(stdout: &str) {
+    assert!(stdout.contains("portal.1c.ru"), "{stdout}");
+    assert!(stdout.contains(": naparnik login"), "{stdout}");
+}
+
+fn assert_key_is_there(stdout: &str, from_variable: bool) {
+    assert!(!stdout.contains("portal.1c.ru"), "{stdout}");
+    assert!(!stdout.contains("naparnik login"), "{stdout}");
+    assert!(stdout.contains(": naparnik "), "{stdout}");
+    let named = stdout.contains("NAPARNIK_API_KEY");
+    assert_eq!(named, from_variable, "{stdout}");
+}
+
+fn save_key(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, FAKE_KEY).unwrap();
+}
+
+/// An update does not ask for a key that is already there.
+#[test]
+fn a_key_that_is_there_is_not_asked_for_again() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        let config = setup.tmp.path().join("config dir");
+        let key_file = setup.tmp.path().join("own key");
+        let config_dir = [("NAPARNIK_CONFIG_DIR", config.as_os_str())];
+        let own_file = [("NAPARNIK_API_KEY_FILE", key_file.as_os_str())];
+        assert_asks_for_a_key(&install_output(&setup, &[], &v1));
+        for blank in ["", "  "] {
+            let envs = [("NAPARNIK_API_KEY", OsStr::new(blank))];
+            assert_asks_for_a_key(&install_output(&setup, &envs, &v1));
+        }
+        let envs = [("NAPARNIK_API_KEY", OsStr::new(FAKE_KEY))];
+        assert_key_is_there(&install_output(&setup, &envs, &v1), true);
+
+        save_key(&setup.tmp.path().join("appdata/naparnik/api_key"));
+        assert_key_is_there(&install_output(&setup, &[], &v1), false);
+        // The variables move the key: the file in %APPDATA% is not the one then.
+        assert_asks_for_a_key(&install_output(&setup, &config_dir, &v1));
+        assert_asks_for_a_key(&install_output(&setup, &own_file, &v1));
+        save_key(&config.join("api_key"));
+        save_key(&key_file);
+        assert_key_is_there(&install_output(&setup, &config_dir, &v1), false);
+        assert_key_is_there(&install_output(&setup, &own_file, &v1), false);
+    }
+}
+
+/// `bytes` with every `from` replaced by the equally long `to`.
+fn patched(mut bytes: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut found = 0;
+    for at in 0..=bytes.len() - from.len() {
+        if bytes[at..].starts_with(from.as_bytes()) {
+            bytes[at..at + to.len()].copy_from_slice(to.as_bytes());
+            found += 1;
+        }
+    }
+    assert!(found > 0, "no {from:?} in the program");
+    bytes
+}
+
+/// The update names both versions; an installed copy that does not run stops nothing.
+#[test]
+fn an_update_names_the_old_version_when_there_is_one() {
+    let now = naparnik_core::VERSION;
+    let before = format!("9{}", &now[1..]);
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (old, new, same) = (setup.build("v1"), setup.build("v2"), setup.build("v3"));
+        let bytes = patched(read(&old), &format!("{now} ("), &format!("{before} ("));
+        std::fs::write(&old, bytes).unwrap();
+        assert!(!install_output(&setup, &[], &old).contains(" -> "));
+        let update = install_output(&setup, &[], &new);
+        assert!(update.contains(&format!(": {before} -> {now}")), "{update}");
+        let again = install_output(&setup, &[], &same);
+        assert!(!again.contains(" -> "), "{again}");
+        assert!(again.contains(&format!(" {now} ")), "{again}");
+        std::fs::write(setup.dest(), "not a program").unwrap();
+        let repaired = install_output(&setup, &[], &new);
+        assert!(!repaired.contains(" -> "), "{repaired}");
+    }
+}
+
+#[test]
+fn two_updates_in_a_row_while_the_first_program_runs() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2, v3, v4) = (
+            setup.build("v1"),
+            setup.build("v2"),
+            setup.build("v3"),
+            setup.build("v4"),
+        );
+        setup.install(&v1);
+        // Not names of the installer: never touched.
+        std::fs::write(setup.dir.join("naparnik.exe.old.bak"), "mine").unwrap();
+        std::fs::write(setup.dir.join("naparnik.exe.old.1"), "mine").unwrap();
+        let mut first = setup.start();
+        setup.install(&v2);
+        let mut second = setup.start();
+        setup.install(&v3);
+        let mut third = setup.start();
+        setup.install(&v4);
+        first.assert_running();
+        second.assert_running();
+        third.assert_running();
+        assert_eq!(read(&setup.dir.join("naparnik.exe.old")), read(&v1));
+        assert_eq!(read(&setup.dir.join("naparnik.exe.old.2")), read(&v2));
+        assert_eq!(read(&setup.dir.join("naparnik.exe.old.3")), read(&v3));
+
+        // The programs ended: the next run, even with nothing to replace, removes their files.
+        drop((first, second, third));
+        setup.install(&v4);
+        assert_eq!(
+            setup.files(),
+            ["naparnik.exe", "naparnik.exe.old.1", "naparnik.exe.old.bak"]
+        );
+    }
+}
+
+#[test]
+fn a_failed_replacement_keeps_the_old_program_and_names_the_process() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        setup.install(&v1);
+        let mut program = setup.start();
+        // Something (an antivirus, say) that holds the file so it cannot be renamed.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(setup.dest())
+            .unwrap();
+        let out = setup.script(&["-Binary".as_ref(), v2.as_os_str()]);
+        assert_fails_naming(&out, &program);
+        program.assert_running();
+        assert_eq!(read(&setup.dest()), read(&v1));
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+        drop(hold);
+    }
+}
+
+#[test]
+fn uninstall_removes_the_program_and_later_its_set_aside_copies() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        setup.install(&v1);
+        let first = setup.start();
+        // The installed file itself runs: it stays, the error names the process.
+        assert_fails_naming(&setup.uninstall(), &first);
+        assert_eq!(read(&setup.dest()), read(&v1));
+
+        setup.install(&v2);
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert_eq!(setup.files(), ["naparnik.exe.old"]);
+
+        drop(first);
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert!(setup.files().is_empty(), "{}", show(&out));
+    }
+}
+
+/// Runs `code` in `shell`, with `envs`, and returns its output (in the console code page: only ASCII
+/// is compared). `code` has no double quotes: they would have to survive the command line.
+fn powershell(shell: &Path, envs: &[(&str, &OsStr)], code: &str) -> String {
+    let out = Command::new(shell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            code,
+        ])
+        .env_remove("PSModulePath")
+        .envs(envs.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+}
+
+/// The kind, length and hash of the user's real PATH: enough to see a change, never the value.
+const REAL_PATH: &str = "
+$key = Get-Item -LiteralPath 'HKCU:\\Environment'
+$value = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+$kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { 'none' }
+$bytes = [Text.Encoding]::UTF8.GetBytes($value)
+$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes))
+'{0} {1} {2}' -f $kind, $value.Length, $hash
+";
+
+/// The user's real PATH as it was; compared when dropped, also after a failed assertion.
+struct RealPath {
+    shell: PathBuf,
+    before: String,
+}
+
+impl RealPath {
+    fn new(shell: &Path) -> Self {
+        Self {
+            shell: shell.to_owned(),
+            before: powershell(shell, &[], REAL_PATH),
+        }
+    }
+}
+
+impl Drop for RealPath {
+    fn drop(&mut self) {
+        let after = powershell(&self.shell, &[], REAL_PATH);
+        let shown = format!("real PATH before: {}, after: {after}", self.before);
+        writeln!(std::io::stderr(), "{shown}").unwrap();
+        if !std::thread::panicking() {
+            assert_eq!(after, self.before, "the user's real PATH changed");
+        }
+    }
+}
+
+/// A registry key of the test's own under `HKCU:\Software`, removed when dropped.
+struct TestKey {
+    shell: PathBuf,
+    name: String,
+}
+
+impl TestKey {
+    fn new(setup: &Setup) -> Self {
+        let unique = setup.tmp.path().file_name().unwrap().to_str().unwrap();
+        let key = Self {
+            shell: setup.shell.clone(),
+            name: format!(r"HKCU:\Software\naparnik-install-test-{unique}"),
+        };
+        key.run("New-Item -Path $env:NK_KEY | Out-Null", &[]);
+        key
+    }
+
+    fn run(&self, code: &str, envs: &[(&str, &OsStr)]) -> String {
+        let mut all = vec![("NK_KEY", OsStr::new(&self.name))];
+        all.extend_from_slice(envs);
+        powershell(&self.shell, &all, code)
+    }
+
+    /// Sets the `Path` value as Windows keeps it (`REG_EXPAND_SZ`).
+    fn set(&self, value: &str) {
+        let code = "Set-ItemProperty -LiteralPath $env:NK_KEY -Name Path -Value $env:NK_VALUE \
+                    -Type ExpandString";
+        self.run(code, &[("NK_VALUE", OsStr::new(value))]);
+    }
+
+    /// The `Path` value as stored: `kind|value`. Through a file (UTF-8), whatever the console's
+    /// code page.
+    fn path(&self, setup: &Setup) -> String {
+        let out = setup.tmp.path().join("value");
+        let code = "$key = Get-Item -LiteralPath $env:NK_KEY
+$value = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+[IO.File]::WriteAllText($env:NK_OUT, [string]$key.GetValueKind('Path') + '|' + $value)";
+        self.run(code, &[("NK_OUT", out.as_os_str())]);
+        std::fs::read_to_string(out).unwrap()
+    }
+}
+
+impl Drop for TestKey {
+    fn drop(&mut self) {
+        // Never fails: a panic while unwinding would abort the run.
+        let code = "Remove-Item -LiteralPath $env:NK_KEY -Recurse -Force -ErrorAction Ignore
+exit 0";
+        self.run(code, &[]);
+    }
+}
+
+/// `install.ps1` without `-NoPath` on the test's key, run inside one session to see what it does
+/// to that session: its PATH stays and the type that announces a change is never loaded.
+const RUN_ON_KEY: &str = "
+# For an entry written with a variable: the directory spelled as the script spells it.
+$paths = $ExecutionContext.SessionState.Path
+$env:NK_TEST_ROOT = Split-Path -Parent $paths.GetUnresolvedProviderPathFromPSPath($env:NK_DIR)
+$before = $env:Path
+& $env:NK_SCRIPT -InstallDir $env:NK_DIR -Binary $env:NK_BINARY -EnvironmentKey $env:NK_KEY \
+-Uninstall:([bool]$env:NK_UNINSTALL)
+'session-path-unchanged=' + ($env:Path -ceq $before)
+'announced=' + [bool]('Naparnik.Win32' -as [type])
+";
+
+fn script_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1")
+}
+
+/// Checked before anything runs: a script that does not take the key (an unknown parameter is
+/// silently ignored), or that names a key in a registry cmdlet, would change the real PATH.
+fn assert_safe_to_run_on_a_test_key() {
+    let script = std::fs::read_to_string(script_path()).unwrap();
+    assert!(script.contains("[string]$EnvironmentKey = "));
+    for line in script.lines().filter(|line| line.contains("-Item")) {
+        assert!(!line.contains("HKCU:"), "{line}");
+    }
+}
+
+fn run_on_key(setup: &Setup, key: &TestKey, binary: &Path, uninstall: bool) {
+    let script = script_path();
+    let envs = [
+        ("NK_SCRIPT", script.as_os_str()),
+        ("NK_DIR", setup.dir.as_os_str()),
+        ("NK_BINARY", binary.as_os_str()),
+        ("NK_KEY", OsStr::new(&key.name)),
+        ("NK_UNINSTALL", OsStr::new(if uninstall { "1" } else { "" })),
+    ];
+    let out = powershell(&setup.shell, &envs, RUN_ON_KEY);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines.contains(&"session-path-unchanged=True"), "{out}");
+    assert!(lines.contains(&"announced=False"), "{out}");
+    assert_eq!(setup.dest().exists(), !uninstall, "{out}");
+}
+
+/// The entry is added once, `%VARIABLES%` and the entries of others stay, and uninstalling
+/// removes only ours.
+#[test]
+fn the_path_entry_is_added_once_and_only_ours_is_removed() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let binary = setup.build("v1");
+        let install = || run_on_key(&setup, &key, &binary, false);
+        let uninstall = || run_on_key(&setup, &key, &binary, true);
+
+        // No `Path` value yet.
+        install();
+        let added = key.path(&setup);
+        let own = added.strip_prefix("ExpandString|").unwrap().to_owned();
+        assert!(own.ends_with(r"\install dir"), "{added}");
+        install();
+        assert_eq!(key.path(&setup), added);
+        uninstall();
+        assert_eq!(key.path(&setup), "ExpandString|");
+
+        // Entries of others, one with a variable, one that only begins like ours.
+        let others = format!(r"%SystemRoot%\invented;C:\invented tools;{own}2");
+        key.set(&others);
+        install();
+        let both = format!("ExpandString|{others};{own}");
+        assert_eq!(key.path(&setup), both);
+        install();
+        assert_eq!(key.path(&setup), both);
+        uninstall();
+        assert_eq!(key.path(&setup), format!("ExpandString|{others}"));
+
+        // Ours is there already, written with a variable, another case and a trailing `\`.
+        let spelled = r"C:\invented tools;%NK_TEST_ROOT%\Install Dir\;%SystemRoot%\invented";
+        key.set(spelled);
+        install();
+        assert_eq!(key.path(&setup), format!("ExpandString|{spelled}"));
+        uninstall();
+        assert_eq!(
+            key.path(&setup),
+            r"ExpandString|C:\invented tools;%SystemRoot%\invented"
+        );
+    }
+}

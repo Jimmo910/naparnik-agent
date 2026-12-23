@@ -1,0 +1,541 @@
+//! The text being edited and its cursor: grapheme-aware editing operations, no keys and no
+//! screen geometry (those are in the parent module and in [`super::layout`]).
+//!
+//! A part of the text may be a placeholder for something longer (a big paste): it is one unit -
+//! the cursor never stops inside it, deleting any of it deletes all of it - and
+//! [`Editor::expanded`] gives the text with what it stands for.
+
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Spaces a tab is replaced with (a tab has no fixed width in a terminal cell grid).
+const TAB_SPACES: &str = "    ";
+
+/// A placeholder in the text: where it is and what it stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fold {
+    start: usize,
+    end: usize,
+    content: String,
+}
+
+/// Text of the field and the cursor position.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Editor {
+    text: String,
+    /// Byte offset of the cursor, always on a grapheme boundary and outside the placeholders.
+    cursor: usize,
+    /// In the order of the text.
+    folds: Vec<Fold>,
+}
+
+/// Text as the field keeps it: line breaks are `\n` (`\r\n` and a lone `\r` become `\n`), a tab
+/// becomes four spaces, other control characters (ESC, BEL, ...) are dropped so pasted bytes can
+/// never drive the terminal.
+pub(crate) fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str(TAB_SPACES),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Letters, digits and `_` make words for Alt+B/F, Ctrl+Left/Right and Alt+Backspace.
+fn is_word(grapheme: &str) -> bool {
+    grapheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn is_space(grapheme: &str) -> bool {
+    grapheme.chars().all(char::is_whitespace)
+}
+
+impl Editor {
+    /// The field with `text` (cleaned) and the cursor at its end.
+    pub(crate) fn with(text: &str) -> Self {
+        let mut editor = Self::default();
+        editor.set(text);
+        editor
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Replaces the text (cleaned) and puts the cursor at its end.
+    pub(crate) fn set(&mut self, text: &str) {
+        self.folds.clear();
+        self.text = clean(text);
+        self.cursor = self.text.len();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.folds.clear();
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    /// Moves the cursor to `pos`, or to the grapheme boundary before it. Inside a placeholder it
+    /// goes on to the side it was moving to, so that Down gets past a wrapped one.
+    pub(crate) fn set_cursor(&mut self, pos: usize) {
+        if pos >= self.text.len() {
+            self.cursor = self.text.len();
+            return;
+        }
+        let boundary = self
+            .text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= pos)
+            .last()
+            .unwrap_or(0);
+        self.cursor = self.outside(boundary, boundary > self.cursor);
+    }
+
+    pub(crate) fn move_to_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
+    /// Inserts `text` (cleaned) at the cursor and moves the cursor after it.
+    pub(crate) fn insert(&mut self, text: &str) {
+        self.splice(self.cursor, self.cursor, &clean(text));
+    }
+
+    /// Replaces `start..end` (cleaned) and puts the cursor after the new text.
+    pub(crate) fn replace(&mut self, start: usize, end: usize, with: &str) {
+        self.splice(start, end, &clean(with));
+    }
+
+    fn delete(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.splice(start, end, "");
+        } else {
+            self.cursor = start;
+        }
+    }
+
+    /// Every change of the text goes through here: a placeholder touched at all goes as a
+    /// whole, the ones after the change move with it.
+    fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
+        for fold in &self.folds {
+            if fold.start < end && fold.end > start {
+                start = start.min(fold.start);
+                end = end.max(fold.end);
+            }
+        }
+        self.folds.retain(|f| f.end <= start || f.start >= end);
+        for fold in self.folds.iter_mut().filter(|f| f.start >= end) {
+            fold.start = fold.start - (end - start) + with.len();
+            fold.end = fold.end - (end - start) + with.len();
+        }
+        self.text.replace_range(start..end, with);
+        self.cursor = start + with.len();
+    }
+
+    /// Puts `label` in the place of `start..end`, which it stands for from now on.
+    pub(crate) fn fold(&mut self, start: usize, end: usize, label: &str) {
+        let content = self.expanded_range(start, end);
+        self.splice(start, end, label);
+        let fold = Fold {
+            start,
+            end: start + label.len(),
+            content,
+        };
+        let at = self.folds.partition_point(|f| f.start < start);
+        self.folds.insert(at, fold);
+    }
+
+    pub(crate) fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
+    }
+
+    /// The text with what the placeholders stand for.
+    pub(crate) fn expanded(&self) -> String {
+        self.expanded_range(0, self.text.len())
+    }
+
+    /// [`Self::expanded`] of `start..end` (no placeholder may cross its ends).
+    pub(crate) fn expanded_range(&self, start: usize, end: usize) -> String {
+        let mut out = String::new();
+        let mut at = start;
+        for fold in self
+            .folds
+            .iter()
+            .filter(|f| f.start >= start && f.end <= end)
+        {
+            out.push_str(&self.text[at..fold.start]);
+            out.push_str(&fold.content);
+            at = fold.end;
+        }
+        out.push_str(&self.text[at..end]);
+        out
+    }
+
+    /// `pos`, or the end of the placeholder it is inside of (`forward`: the one after it).
+    fn outside(&self, pos: usize, forward: bool) -> usize {
+        self.folds
+            .iter()
+            .find(|f| f.start < pos && pos < f.end)
+            .map_or(pos, |f| if forward { f.end } else { f.start })
+    }
+
+    fn prev_boundary(&self) -> usize {
+        self.text[..self.cursor]
+            .graphemes(true)
+            .next_back()
+            .map_or(0, |g| self.cursor - g.len())
+    }
+
+    fn next_boundary(&self) -> usize {
+        self.text[self.cursor..]
+            .graphemes(true)
+            .next()
+            .map_or(self.text.len(), |g| self.cursor + g.len())
+    }
+
+    /// Start of the line the cursor is on.
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    /// End of the line the cursor is on (before its `\n`).
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |i| self.cursor + i)
+    }
+
+    /// Start of the word before the cursor (non-word graphemes skipped first).
+    fn word_start_before(&self) -> usize {
+        let mut pos = self.cursor;
+        let mut in_word = false;
+        for (i, g) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            if is_word(g) {
+                in_word = true;
+            } else if in_word {
+                break;
+            }
+            pos = i;
+        }
+        pos
+    }
+
+    /// End of the word after the cursor (non-word graphemes skipped first).
+    fn word_end_after(&self) -> usize {
+        let mut pos = self.cursor;
+        let mut in_word = false;
+        for (i, g) in self.text[self.cursor..].grapheme_indices(true) {
+            if is_word(g) {
+                in_word = true;
+            } else if in_word {
+                break;
+            }
+            pos = self.cursor + i + g.len();
+        }
+        pos
+    }
+
+    pub(crate) fn move_left(&mut self) {
+        self.cursor = self.outside(self.prev_boundary(), false);
+    }
+
+    pub(crate) fn move_right(&mut self) {
+        self.cursor = self.outside(self.next_boundary(), true);
+    }
+
+    pub(crate) fn move_line_start(&mut self) {
+        self.cursor = self.line_start();
+    }
+
+    pub(crate) fn move_line_end(&mut self) {
+        self.cursor = self.line_end();
+    }
+
+    pub(crate) fn move_word_left(&mut self) {
+        self.cursor = self.outside(self.word_start_before(), false);
+    }
+
+    pub(crate) fn move_word_right(&mut self) {
+        self.cursor = self.outside(self.word_end_after(), true);
+    }
+
+    /// Backspace: the grapheme before the cursor.
+    pub(crate) fn delete_back(&mut self) {
+        self.delete(self.prev_boundary(), self.cursor);
+    }
+
+    /// Delete: the grapheme after the cursor.
+    pub(crate) fn delete_forward(&mut self) {
+        let end = self.next_boundary();
+        self.delete(self.cursor, end);
+    }
+
+    /// Ctrl+W: back to the previous whitespace, like a shell (spaces before the cursor first).
+    pub(crate) fn delete_space_word_back(&mut self) {
+        let mut start = self.cursor;
+        let mut in_word = false;
+        for (i, g) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            if !is_space(g) {
+                in_word = true;
+            } else if in_word {
+                break;
+            }
+            start = i;
+        }
+        self.delete(start, self.cursor);
+    }
+
+    /// Alt+Backspace: back to the start of the previous word.
+    pub(crate) fn delete_word_back(&mut self) {
+        self.delete(self.word_start_before(), self.cursor);
+    }
+
+    /// Alt+D: up to the end of the next word.
+    pub(crate) fn delete_word_forward(&mut self) {
+        let end = self.word_end_after();
+        self.delete(self.cursor, end);
+    }
+
+    /// Ctrl+U: up to the start of the line; at the start of a line, the line break before it.
+    pub(crate) fn kill_to_line_start(&mut self) {
+        let start = self.line_start();
+        if start == self.cursor {
+            self.delete_back();
+        } else {
+            self.delete(start, self.cursor);
+        }
+    }
+
+    /// Ctrl+K: up to the end of the line; at the end of a line, the line break after it.
+    pub(crate) fn kill_to_line_end(&mut self) {
+        let end = self.line_end();
+        if end == self.cursor {
+            self.delete_forward();
+        } else {
+            self.delete(self.cursor, end);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An editor with the text and the cursor where `|` is.
+    fn ed(marked: &str) -> Editor {
+        let cursor = marked.find('|').unwrap();
+        Editor {
+            text: marked.replacen('|', "", 1),
+            cursor,
+            folds: Vec::new(),
+        }
+    }
+
+    fn shown(e: &Editor) -> String {
+        let mut s = e.text.clone();
+        s.insert(e.cursor, '|');
+        s
+    }
+
+    fn after(marked: &str, op: fn(&mut Editor)) -> String {
+        let mut e = ed(marked);
+        op(&mut e);
+        shown(&e)
+    }
+
+    #[test]
+    fn clean_normalizes_line_breaks_tabs_and_controls() {
+        assert_eq!(clean("a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(clean("x\ty"), "x    y");
+        assert_eq!(clean("a\u{1b}[2Jb\u{7}c\u{9b}d"), "a[2Jbcd");
+        assert_eq!(clean("привет 👋"), "привет 👋");
+    }
+
+    #[test]
+    fn left_right_and_backspace_step_over_whole_graphemes() {
+        // "e" + combining acute, a family emoji (ZWJ sequence), a flag (two regional indicators).
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let text = format!("e\u{301}{family}🇷🇺|");
+        let mut e = ed(&text);
+        e.move_left();
+        assert_eq!(shown(&e), format!("e\u{301}{family}|🇷🇺"));
+        e.move_left();
+        assert_eq!(shown(&e), format!("e\u{301}|{family}🇷🇺"));
+        e.move_left();
+        assert_eq!(shown(&e), format!("|e\u{301}{family}🇷🇺"));
+        e.move_left();
+        assert_eq!(e.cursor, 0);
+        e.move_right();
+        assert_eq!(shown(&e), format!("e\u{301}|{family}🇷🇺"));
+        e.move_right();
+        e.delete_back();
+        assert_eq!(shown(&e), "e\u{301}|🇷🇺");
+        e.delete_forward();
+        assert_eq!(shown(&e), "e\u{301}|");
+        e.delete_forward();
+        assert_eq!(shown(&e), "e\u{301}|");
+        e.delete_back();
+        assert_eq!(shown(&e), "|");
+        e.delete_back();
+        assert_eq!(shown(&e), "|");
+    }
+
+    #[test]
+    fn insert_cleans_and_moves_the_cursor() {
+        let mut e = ed("ab|cd");
+        e.insert("X\r\nY\u{1b}");
+        assert_eq!(shown(&e), "abX\nY|cd");
+    }
+
+    #[test]
+    fn home_and_end_stay_on_the_current_line() {
+        assert_eq!(
+            after("one\ntw|o\nthree", Editor::move_line_start),
+            "one\n|two\nthree"
+        );
+        assert_eq!(
+            after("one\ntw|o\nthree", Editor::move_line_end),
+            "one\ntwo|\nthree"
+        );
+        assert_eq!(after("on|e", Editor::move_line_start), "|one");
+        assert_eq!(after("on|e", Editor::move_line_end), "one|");
+    }
+
+    #[test]
+    fn word_movement_uses_letters_digits_and_underscore() {
+        assert_eq!(
+            after("foo_bar, привет |мир", Editor::move_word_left),
+            "foo_bar, |привет мир"
+        );
+        assert_eq!(
+            after("foo_bar, |привет", Editor::move_word_left),
+            "|foo_bar, привет"
+        );
+        assert_eq!(
+            after("|foo_bar, привет", Editor::move_word_right),
+            "foo_bar|, привет"
+        );
+        assert_eq!(
+            after("foo_bar|, привет", Editor::move_word_right),
+            "foo_bar, привет|"
+        );
+        assert_eq!(after("a\n|b", Editor::move_word_left), "|a\nb");
+        assert_eq!(after("|", Editor::move_word_left), "|");
+    }
+
+    #[test]
+    fn ctrl_w_deletes_back_to_whitespace() {
+        assert_eq!(
+            after("git commit -m|", Editor::delete_space_word_back),
+            "git commit |"
+        );
+        assert_eq!(
+            after("path/to/file.rs  |x", Editor::delete_space_word_back),
+            "|x"
+        );
+        assert_eq!(after("one\n|", Editor::delete_space_word_back), "|");
+    }
+
+    #[test]
+    fn alt_backspace_and_alt_d_delete_words() {
+        assert_eq!(
+            after("path/to/file|", Editor::delete_word_back),
+            "path/to/|"
+        );
+        assert_eq!(after("|path/to", Editor::delete_word_forward), "|/to");
+    }
+
+    #[test]
+    fn ctrl_u_and_ctrl_k_kill_within_the_line_then_join_lines() {
+        assert_eq!(after("one\ntw|o", Editor::kill_to_line_start), "one\n|o");
+        assert_eq!(after("one\n|two", Editor::kill_to_line_start), "one|two");
+        assert_eq!(after("o|ne\ntwo", Editor::kill_to_line_end), "o|\ntwo");
+        assert_eq!(after("one|\ntwo", Editor::kill_to_line_end), "one|two");
+        assert_eq!(after("|", Editor::kill_to_line_start), "|");
+        assert_eq!(after("|", Editor::kill_to_line_end), "|");
+    }
+
+    /// "ab [P] cd": the placeholder `[P]` stands for "один\nдва".
+    fn folded() -> Editor {
+        let mut e = Editor::with("ab один\nдва cd");
+        e.fold(3, e.text.len() - 3, "[P x]");
+        e
+    }
+
+    #[test]
+    fn a_placeholder_is_one_unit_for_the_cursor() {
+        let mut e = folded();
+        assert_eq!(shown(&e), "ab [P x]| cd");
+        assert_eq!(e.expanded(), "ab один\nдва cd");
+        e.move_left();
+        assert_eq!(shown(&e), "ab |[P x] cd");
+        e.move_right();
+        assert_eq!(shown(&e), "ab [P x]| cd");
+        e.move_word_left();
+        assert_eq!(shown(&e), "ab |[P x] cd");
+        e.move_word_right();
+        assert_eq!(shown(&e), "ab [P x]| cd");
+        e.set_cursor(5); // inside it, coming from after it
+        assert_eq!(shown(&e), "ab |[P x] cd");
+        e.set_cursor(0);
+        e.set_cursor(5);
+        assert_eq!(shown(&e), "ab [P x]| cd");
+        e.set_cursor(5);
+        assert_eq!(shown(&e), "ab |[P x] cd");
+    }
+
+    #[test]
+    fn editing_next_to_a_placeholder_keeps_it_and_deleting_in_it_removes_it() {
+        let mut e = folded();
+        e.insert("!");
+        e.set_cursor(0);
+        e.insert(">> ");
+        assert_eq!(e.text(), ">> ab [P x]! cd");
+        assert_eq!(e.expanded(), ">> ab один\nдва! cd");
+        e.set_cursor(6);
+        e.delete_back();
+        assert_eq!(e.expanded(), ">> abодин\nдва! cd");
+        for (op, want) in [
+            (Editor::delete_back as fn(&mut Editor), "ab  cd"),
+            (Editor::delete_space_word_back, "ab  cd"),
+            (Editor::delete_word_back, "ab  cd"),
+        ] {
+            let mut e = folded();
+            op(&mut e);
+            assert_eq!((e.expanded().as_str(), e.has_folds()), (want, false));
+        }
+        let mut e = folded();
+        e.move_left();
+        e.delete_forward();
+        assert_eq!(shown(&e), "ab | cd");
+        let mut e = folded();
+        e.kill_to_line_start();
+        assert_eq!((shown(&e).as_str(), e.has_folds()), ("| cd", false));
+    }
+
+    #[test]
+    fn set_cursor_snaps_to_a_grapheme_boundary() {
+        let mut e = ed("ae\u{301}b|");
+        e.set_cursor(2); // inside "e" + combining acute
+        assert_eq!(e.cursor, 1);
+        e.set_cursor(100);
+        assert_eq!(e.cursor, e.text.len());
+    }
+}

@@ -1,0 +1,431 @@
+//! `naparnik exec <prompt>`: one turn of the engine without an interface.
+//!
+//! `--output-schema` ([`structured`]): the answer must be a JSON value that fits the schema; up to
+//! two more turns without tools repair it ([`turns`]), and stdout of the text mode holds that
+//! value alone (the model's text goes to stderr). With `--json` the `turn_completed` of the answer
+//! that fits has the field `structured`.
+//!
+//! Text mode: assistant text to stdout as it streams; tool lines, warnings and the usage line to
+//! stderr. `--json`: every engine event as one JSON line on stdout and nothing else there, except
+//! [`Event::ToolOutputDelta`]: the live output of a running command is untruncated and only for
+//! the TUI; the result comes in `tool_call_finished`.
+//! Anything the mode and the rules would ask about is refused (the engine runs non-interactive);
+//! with `--yolo` nothing is asked, so only `deny` and `ask` rules (and secrets) refuse.
+//!
+//! Exit codes: 0 the turn completed; 1 an error; 2 the turn completed but at least one call was
+//! refused ([`EXIT_DENIED`]; refusals of the repair turns do not count); 3 the key's budget
+//! ([`EXIT_BUDGET`]: the engine's stop at `budget.stop_percent`, checked before the turn since the
+//! budget is fetched first, unless `--ignore-budget`; or the server's 402 `budget_exceeded`); 130
+//! interrupted. After a 402/429 from the server the reset time is fetched from `/budget` and printed
+//! (best effort). The first Ctrl+C interrupts the turn, the second exits at once. 4: the answer does
+//! not fit the schema of `--output-schema` ([`EXIT_SCHEMA`]).
+//!
+//! Sessions: every run writes a journal and keeps the server conversation, so it can be continued
+//! with `exec --resume <id>` or `naparnik resume <id>` (`--keep` is a no-op alias of this).
+//! `--ephemeral` writes the journal but deletes the conversation on exit; `--no-session` writes
+//! no journal and deletes the conversation. A conversation that another session uses too (a
+//! `/fork`) is kept. Deleting waits at most [`session::DELETE_TIMEOUT`]. A resumed
+//! conversation that is gone on the server ends the run with exit code 1 before anything is sent.
+//! Old sessions are removed in the background ([`crate::retention`]); at exit the run waits for
+//! that job at most until its cap since the start is over.
+
+mod structured;
+mod turns;
+
+use std::io::{IsTerminal as _, Read as _, Write as _};
+
+use anyhow::bail;
+use naparnik_core::permissions::Confirmations;
+use naparnik_core::protocol::{Event, Op};
+use naparnik_mcp::McpManager;
+
+use self::structured::Structured;
+use self::turns::Turns;
+use crate::cli::{Cli, ExecArgs};
+use crate::commands::budget;
+use crate::context::Context;
+use crate::errors::{EXIT_BUDGET, EXIT_DENIED, EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK, EXIT_SCHEMA};
+use crate::history;
+use crate::journal_commands;
+use crate::render::Renderer;
+use crate::retention::Retention;
+use crate::session::{self, Session, Setup, Source};
+use crate::signals::Interrupts;
+use crate::text;
+
+/// How the turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Completed {
+        denied: u32,
+    },
+    Interrupted,
+    Failed,
+    /// Refused or stopped for the key's budget.
+    Budget,
+    /// The answer does not fit the schema of `--output-schema`.
+    Mismatch,
+}
+
+impl Outcome {
+    fn exit_code(self) -> u8 {
+        match self {
+            Self::Completed { denied: 0 } => EXIT_OK,
+            Self::Completed { .. } => EXIT_DENIED,
+            Self::Interrupted => EXIT_INTERRUPTED,
+            Self::Failed => EXIT_ERROR,
+            Self::Budget => EXIT_BUDGET,
+            Self::Mismatch => EXIT_SCHEMA,
+        }
+    }
+}
+
+pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8> {
+    let mut prompt = Prompt::new(opts, task);
+    let args = &opts.session;
+    let (ctx, source) = match &opts.resume {
+        Some(id) => {
+            let locked = history::by_id(&history::data_dir()?, id)?;
+            let cwd = history::resume_cwd(args.cwd.as_deref(), &locked.journal);
+            let ctx = Context::load_for(cli, cwd.as_deref(), args.trust_project)?;
+            history::check_server(&locked.journal, &ctx.config.settings.base_url)?;
+            (ctx, Source::Resume(Box::new(locked)))
+        }
+        None => (
+            Context::load_for(cli, args.cwd.as_deref(), args.trust_project)?,
+            Source::New {
+                journal: !opts.no_session,
+            },
+        ),
+    };
+    // The schema is read and checked before the session makes its first request.
+    let structured = opts
+        .output_schema
+        .as_deref()
+        .map(Structured::load)
+        .transpose()?;
+    let mut interrupts = Interrupts::new()?;
+    let setup = Setup {
+        mode: args.mode,
+        max_rounds: args.max_rounds,
+        non_interactive: true,
+        persist_rules: false,
+        ignore_budget: opts.ignore_budget,
+        prefetch_budget: true,
+        yolo: args.yolo,
+    };
+    // Ctrl+C while the MCP servers start: return normally, so that the runtime's shutdown drops
+    // the start and with it the children.
+    let mut session = tokio::select! {
+        session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
+        () = interrupts.next() => {
+            eprintln!("\n{}", text::INTERRUPTED);
+            return Ok(EXIT_INTERRUPTED);
+        }
+    };
+    let leave = Leave::of(&session);
+    let retention = session::start_retention(&ctx, &session);
+    let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
+    let started = tokio::select! {
+        started = startup(&mut session, &mut out, &mut prompt) => started?,
+        () = interrupts.next() => exit_now(&leave),
+    };
+    if let Err(message) = started {
+        out.error(&message);
+        let _ = session.handle.ops.send(Op::Shutdown);
+        leave.mcp.shutdown().await;
+        return Ok(EXIT_ERROR);
+    }
+    let budget_stop =
+        (!opts.ignore_budget).then(|| f64::from(ctx.config.settings.budget.stop_percent.get()));
+    let conversation = session.resumed_conversation.clone();
+    let mut turns = Turns::new(conversation, structured, budget_stop);
+    let outcome = turns
+        .run(&mut session, &mut out, &mut interrupts, &leave, prompt.text)
+        .await?;
+    let _ = session.handle.ops.send(Op::Shutdown);
+    wind_down(
+        &ctx,
+        opts,
+        &session,
+        turns,
+        retention,
+        &leave,
+        &mut interrupts,
+    )
+    .await;
+    Ok(outcome.exit_code())
+}
+
+/// After the last turn: the reset time, the session and its conversation, the background jobs.
+async fn wind_down(
+    ctx: &Context,
+    opts: &ExecArgs,
+    session: &Session,
+    turns: Turns,
+    retention: Retention,
+    leave: &Leave,
+    interrupts: &mut Interrupts,
+) {
+    let Turns {
+        conversation,
+        reset_time_wanted,
+        ..
+    } = turns;
+    if reset_time_wanted {
+        tokio::select! {
+            note = budget::reset_note(&session.client) => {
+                if let Some(note) = note {
+                    eprintln!("{note}");
+                }
+            }
+            () = interrupts.next() => exit_now(leave),
+        }
+    }
+    if session.journal_path.is_some() {
+        eprintln!("{} {}", text::SESSION_SAVED, session.session_id);
+    }
+
+    if let Some(conversation) = conversation {
+        if !opts.deletes_conversation() {
+            eprintln!("{} {conversation}", text::EXEC_KEPT);
+        } else {
+            tokio::select! {
+                () = journal_commands::delete_unshared(ctx, session, &conversation) => {}
+                () = interrupts.next() => exit_now(leave),
+            }
+        }
+    }
+    tokio::select! {
+        () = retention.finish() => {}
+        () = interrupts.next() => exit_now(leave),
+    }
+    tokio::select! {
+        () = leave.mcp.shutdown() => {}
+        () = interrupts.next() => exit_now(leave),
+    }
+}
+
+/// The task of `exec` and the skill of `--skill` / `--params`.
+struct Prompt {
+    text: String,
+    skill: Option<(String, Option<String>)>,
+}
+
+impl Prompt {
+    /// `text`: as [`read_prompt`] gave it.
+    fn new(opts: &ExecArgs, text: String) -> Self {
+        Self {
+            text,
+            skill: opts.skill.clone().map(|id| (id, opts.params.clone())),
+        }
+    }
+}
+
+/// Waits for `SessionStarted`, then expands a `.workmate` task ([`crate::workmate::exec_task`]).
+/// `Err(message)`: the resumed conversation is gone on the server (the engine's `ResumeFailed`;
+/// `exec` does not start a new one), or the task cannot be expanded (nothing is sent).
+async fn startup(
+    session: &mut Session,
+    out: &mut Output,
+    prompt: &mut Prompt,
+) -> anyhow::Result<Result<(), String>> {
+    if let Err(message) = wait_started(session, out).await? {
+        return Ok(Err(message));
+    }
+    let skill = prompt
+        .skill
+        .as_ref()
+        .map(|(id, params)| (id.as_str(), params.as_deref()));
+    let expanded = crate::workmate::exec_task(
+        &session.workmate,
+        &session.handle.skill_tools,
+        &prompt.text,
+        skill,
+    )
+    .await;
+    match expanded {
+        Ok((text, warnings)) => {
+            for message in warnings {
+                out.event(&Event::Warning { message })?;
+            }
+            prompt.text = text;
+            Ok(Ok(()))
+        }
+        Err(message) => Ok(Err(message)),
+    }
+}
+
+/// Waits for `SessionStarted`. `Err(message)`: the resumed conversation is gone on the server
+/// (the engine's `ResumeFailed`); `exec` does not start a new one.
+async fn wait_started(
+    session: &mut Session,
+    out: &mut Output,
+) -> anyhow::Result<Result<(), String>> {
+    loop {
+        let Some(event) = session.handle.events.recv().await else {
+            bail!(text::ENGINE_GONE);
+        };
+        if let Event::ResumeFailed {
+            conversation_uuid,
+            kind,
+            message,
+        } = &event
+        {
+            if matches!(out, Output::Json) {
+                out.event(&event)?;
+            }
+            let why = if *kind == naparnik_api::ErrorKind::NotFound {
+                text::EXEC_CONVERSATION_DELETED
+            } else {
+                message
+            };
+            return Ok(Err(format!(
+                "{} ({conversation_uuid}): {why}",
+                text::EXEC_RESUME_FAILED
+            )));
+        }
+        out.event(&event)?;
+        if let Event::SessionStarted {
+            conversation_uuid, ..
+        } = &event
+            && (conversation_uuid.is_some() || session.resumed_conversation.is_none())
+        {
+            return Ok(Ok(()));
+        }
+    }
+}
+
+/// What the second Ctrl+C releases itself: `process::exit` runs no destructors.
+struct Leave {
+    mcp: std::sync::Arc<McpManager>,
+    sandbox: std::sync::Arc<naparnik_core::sandbox::CommandSandbox>,
+}
+
+impl Leave {
+    fn of(session: &session::Session) -> Self {
+        Self {
+            mcp: std::sync::Arc::clone(&session.mcp),
+            sandbox: std::sync::Arc::clone(&session.sandbox),
+        }
+    }
+}
+
+/// The second Ctrl+C: leave without waiting for anything.
+fn exit_now(leave: &Leave) -> ! {
+    // `process::exit` runs no destructors; the OS releases the session lock with the process,
+    // the MCP servers' process trees are killed here and the sandbox's session directory is
+    // removed.
+    leave.mcp.kill_now();
+    leave.sandbox.close();
+    let _ = std::io::stdout().flush();
+    eprintln!("\n{}", text::INTERRUPTED);
+    std::process::exit(i32::from(EXIT_INTERRUPTED));
+}
+
+/// The prompt argument; `-`: all of the standard input.
+pub fn read_prompt(prompt: &str) -> anyhow::Result<String> {
+    let text = if prompt == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes)?;
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!(text::EXEC_STDIN_NOT_UTF8))?
+    } else {
+        prompt.to_owned()
+    };
+    if text.trim().is_empty() {
+        bail!(text::EXEC_EMPTY_PROMPT);
+    }
+    Ok(text)
+}
+
+/// Where the model's text goes in the text mode.
+type AnswerStream = Box<dyn std::io::Write + Send>;
+
+/// Text through the renderer, or JSON lines.
+enum Output {
+    Text(Box<Renderer<AnswerStream, std::io::Stderr>>),
+    Json,
+}
+
+impl Output {
+    /// `schema`: stdout of the text mode is left for the JSON answer, the model's text goes to
+    /// stderr.
+    fn new(json: bool, confirmations: Confirmations, schema: bool) -> Self {
+        if json {
+            Self::Json
+        } else {
+            let answer: AnswerStream = if schema {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::stdout())
+            };
+            Self::Text(Box::new(
+                Renderer::new(answer, std::io::stderr())
+                    .with_dim(std::io::stderr().is_terminal())
+                    .with_server_progress(false)
+                    .with_confirmations(confirmations),
+            ))
+        }
+    }
+
+    fn event(&mut self, event: &Event) -> anyhow::Result<()> {
+        match self {
+            Self::Text(renderer) => renderer.event(event)?,
+            // Live command output: untruncated, for the TUI only (see the module docs).
+            Self::Json if matches!(event, Event::ToolOutputDelta { .. }) => {}
+            Self::Json => print_line(&serde_json::to_string(event)?)?,
+        }
+        Ok(())
+    }
+
+    /// The `turn_completed` of a turn whose answer fits the schema. `answer`: its JSON on one
+    /// line - alone on stdout in the text mode, the field `structured` of the event line otherwise.
+    fn answer(&mut self, event: &Event, answer: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Text(renderer) => {
+                renderer.event(event)?;
+                print_line(answer)
+            }
+            Self::Json => {
+                let mut line = serde_json::to_string(event)?;
+                // An event is an object with fields: the new one goes before its `}`.
+                line.pop();
+                print_line(&format!("{line},\"structured\":{answer}}}"))
+            }
+        }
+    }
+
+    fn error(&mut self, message: &str) {
+        if let Self::Text(renderer) = self {
+            let _ = renderer.close_line();
+        }
+        eprintln!(
+            "{}: {}",
+            text::ERROR,
+            naparnik_core::display::sanitize(message)
+        );
+    }
+}
+
+/// One line on stdout, at once.
+fn print_line(line: &str) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(Outcome::Completed { denied: 0 }.exit_code(), 0);
+        assert_eq!(Outcome::Completed { denied: 1 }.exit_code(), 2);
+        assert_eq!(Outcome::Interrupted.exit_code(), 130);
+        assert_eq!(Outcome::Failed.exit_code(), 1);
+        assert_eq!(Outcome::Budget.exit_code(), 3);
+        assert_eq!(Outcome::Mismatch.exit_code(), 4);
+    }
+}

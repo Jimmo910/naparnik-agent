@@ -1,0 +1,677 @@
+//! `/diff`: the changes of the project (`git diff` by file, `git diff --stat` for `/diff stat`,
+//! the names of untracked files), hardened against a hostile repository.
+//!
+//! Each command is fixed (no shell): optional locks, fsmonitor and hooks off, no implicit bare
+//! repository (`safe.bareRepository=explicit`: a bare repository planted at the project root
+//! next to a broken `.git` is refused), no external diff
+//! drivers or textconv filters, submodules not looked into (git would run `git status` in each,
+//! with that repository's config), no system config, no pager, no terminal prompt. `git` is
+//! resolved once from `PATH` to an absolute path, and a `git` that resolves inside the project
+//! directory is refused (on Windows a bare `git` would also be looked up in the current
+//! directory first).
+//!
+//! Filter drivers (`filter.<name>.clean`, `.smudge`, `.process`, chosen by `.gitattributes` or
+//! `.git/info/attributes`) cannot be switched off as a whole, and `git diff` runs the clean
+//! filter on changed files. So [`filter_overrides`] first lists (with `git config`, which runs
+//! nothing) every driver the repository's own config defines and switches each off by name with
+//! `-c`: that config may have been written by a sandboxed command (on Linux a command can create
+//! a `.git` where there was none), and `/diff` then runs nothing it names.
+//! Drivers of the user's global config are kept (out of reach of sandboxed commands; git-lfs
+//! lives there). On top of that, when the session's sandbox is active git runs under
+//! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
+//! --git-common-dir` and refuses unless the repository keeps its config and hooks in
+//! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
+//! by an earlier command).
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::text;
+use naparnik_core::display::sanitize;
+use naparnik_core::sandbox::{CommandSandbox, Prepared};
+
+/// The arguments of `git` for `/diff`, in this order ([`filter_overrides`] go between the
+/// [`GIT_OPTIONS`] and `diff`).
+pub const DIFF_ARGS: [&str; 12] = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "safe.bareRepository=explicit",
+    "diff",
+    "--stat",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+];
+
+/// The subcommand of the patch, in place of the last five of [`DIFF_ARGS`]; names of files are
+/// left as they are (not octal), the headers do not depend on the user's prefixes.
+const PATCH_ARGS: [&str; 9] = [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+];
+
+/// The subcommand that names the untracked files, separated by NUL.
+const UNTRACKED_ARGS: [&str; 4] = ["ls-files", "--others", "--exclude-standard", "-z"];
+
+/// What a run of git for `/diff` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// `git diff --stat`.
+    Stat,
+    /// The patch.
+    Patch,
+    /// The untracked files (`git ls-files`).
+    Untracked,
+}
+
+/// The environment `git` gets on top of the inherited one (without `NAPARNIK_*`).
+pub const DIFF_ENV: [(&str, &str); 3] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_PAGER", "cat"),
+];
+
+/// The file names `git` may have on this OS.
+const GIT_NAMES: &[&str] = if cfg!(windows) {
+    &["git.exe"]
+} else {
+    &["git"]
+};
+
+/// The first `git` on `path_var` (relative entries count from `cwd`) as an absolute, canonical
+/// path. `Err`: the message to print (not found, or found inside `project_root` or one of
+/// `write_roots`, the directories sandboxed commands may write).
+pub fn resolve_git(
+    path_var: Option<&OsStr>,
+    cwd: &Path,
+    project_root: &Path,
+    write_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = canonical(project_root);
+    let writable: Vec<PathBuf> = write_roots.iter().map(|p| canonical(p)).collect();
+    let dirs = path_var.map(std::env::split_paths).into_iter().flatten();
+    for dir in dirs {
+        let dir = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else {
+            cwd.join(dir)
+        };
+        for name in GIT_NAMES {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(found) = candidate.canonicalize() else {
+                continue;
+            };
+            let refused = if found.starts_with(&root) {
+                Some(text::REPL_DIFF_GIT_IN_PROJECT)
+            } else if writable.iter().any(|dir| found.starts_with(dir)) {
+                Some(text::REPL_DIFF_GIT_IN_WRITE_ROOT)
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                return Err(format!("{why} {}", sanitize(&found.display().to_string())));
+            }
+            return Ok(found);
+        }
+    }
+    Err(text::REPL_DIFF_NO_GIT.to_owned())
+}
+
+/// The options before the subcommand of every git call of `/diff` (the first seven of
+/// [`DIFF_ARGS`]). `safe.bareRepository=explicit`: git does not take a directory
+/// for a bare repository unless told so, so a bare repository a command planted at the project
+/// root (its `config` naming programs) is refused, not used.
+const GIT_OPTIONS: [&str; 7] = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "safe.bareRepository=explicit",
+];
+
+/// How long the common-directory check may take.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `argv` as a command in `root` with the `/diff` environment: without `NAPARNIK_*` and without
+/// the variables `hidden` names, plus [`DIFF_ENV`].
+fn git_command(
+    argv: &[String],
+    root: &Path,
+    hidden: impl Fn(&str) -> bool,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        let name_text = name.to_string_lossy();
+        if name_text.starts_with("NAPARNIK_") || hidden(&name_text) {
+            cmd.env_remove(&name);
+        }
+    }
+    cmd.envs(DIFF_ENV);
+    cmd
+}
+
+/// The plain `git` argument list of `/diff` with `overrides` ([`filter_overrides`]).
+fn diff_argv(git: &Path, overrides: &[String], show: Show) -> Vec<String> {
+    let (options, stat) = DIFF_ARGS.split_at(GIT_OPTIONS.len());
+    let diff: &[&str] = match show {
+        Show::Stat => stat,
+        Show::Patch => &PATCH_ARGS,
+        Show::Untracked => &UNTRACKED_ARGS,
+    };
+    std::iter::once(git.display().to_string())
+        .chain(options.iter().map(|a| (*a).to_owned()))
+        .chain(overrides.iter().cloned())
+        .chain(diff.iter().map(|a| (*a).to_owned()))
+        .collect()
+}
+
+/// The `/diff` command for `git` (absolute) in `root` with `overrides` ([`filter_overrides`]),
+/// without the sandbox.
+pub fn plain_diff_command(
+    git: &Path,
+    root: &Path,
+    overrides: &[String],
+    show: Show,
+) -> tokio::process::Command {
+    git_command(&diff_argv(git, overrides, show), root, |_| false)
+}
+
+/// The `/diff` command for `git` (absolute) in `root`, the repository's filter drivers off
+/// ([`filter_overrides`]): under `sandbox` when it is active (the variables the sandbox hides
+/// are removed as for a command of the model), otherwise plain after [`check_common_dir`].
+/// `Err`: the message to print (refused by the sandbox, or a check).
+pub async fn diff_command(
+    git: &Path,
+    root: &Path,
+    sandbox: &CommandSandbox,
+    show: Show,
+) -> Result<tokio::process::Command, String> {
+    let overrides = filter_overrides(git, root, sandbox).await?;
+    if sandbox.is_active() {
+        return match sandbox.prepare(&diff_argv(git, &overrides, show)) {
+            Prepared::Wrapped(argv) => Ok(git_command(&argv, root, |name| {
+                sandbox.policy().hides_env(name)
+            })),
+            Prepared::Refused(refusal) => Err(refusal.screen),
+            Prepared::Plain { .. } => {
+                check_common_dir(git, root).await?;
+                Ok(plain_diff_command(git, root, &overrides, show))
+            }
+        };
+    }
+    check_common_dir(git, root).await?;
+    Ok(plain_diff_command(git, root, &overrides, show))
+}
+
+/// Config scopes whose filter drivers `/diff` keeps: the user's own (`git config --show-scope`
+/// names; the system config is not read at all, [`DIFF_ENV`]).
+const KEPT_SCOPES: [&str; 3] = ["global", "system", "command"];
+
+/// The `-c` options that switch off every filter driver the repository's config defines
+/// (scopes `local` and `worktree`, with the files they include): `clean`, `smudge` and
+/// `process` empty (git then runs no filter) and `required` false (else git stops on a file the
+/// driver would have filtered). Listed with `git config --show-scope --name-only --get-regexp`,
+/// which runs nothing; under `sandbox` when it is active (git reads the
+/// repository's config, which a command may have written). `Err`: the message to print (git
+/// failed, refused by the sandbox, or a driver name with `=` that a `-c` option cannot name).
+pub async fn filter_overrides(
+    git: &Path,
+    root: &Path,
+    sandbox: &CommandSandbox,
+) -> Result<Vec<String>, String> {
+    let mut cmd = overrides_command(git, root, sandbox)?;
+    let output = match tokio::time::timeout(CHECK_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
+        Err(_) => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
+    };
+    parse_overrides(&output)
+}
+
+/// The `git config` command of [`filter_overrides`]: under `sandbox` when it is active (the
+/// variables it hides removed), plain otherwise. `Err`: the sandbox refused it.
+pub fn overrides_command(
+    git: &Path,
+    root: &Path,
+    sandbox: &CommandSandbox,
+) -> Result<tokio::process::Command, String> {
+    let argv: Vec<String> = std::iter::once(git.display().to_string())
+        .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
+        .chain(
+            [
+                "config",
+                "--show-scope",
+                "--name-only",
+                "--get-regexp",
+                "^filter\\.",
+            ]
+            .map(str::to_owned),
+        )
+        .collect();
+    if !sandbox.is_active() {
+        return Ok(git_command(&argv, root, |_| false));
+    }
+    match sandbox.prepare(&argv) {
+        Prepared::Wrapped(wrapped) => Ok(git_command(&wrapped, root, |name| {
+            sandbox.policy().hides_env(name)
+        })),
+        Prepared::Refused(refusal) => Err(refusal.screen),
+        Prepared::Plain { .. } => Ok(git_command(&argv, root, |_| false)),
+    }
+}
+
+/// The `-c` options of [`filter_overrides`] from what `git config` printed.
+fn parse_overrides(output: &std::process::Output) -> Result<Vec<String>, String> {
+    let listed = String::from_utf8_lossy(&output.stdout);
+    // Exit code 1 with nothing listed: no filter drivers at all.
+    if !output.status.success() && !(output.status.code() == Some(1) && listed.trim().is_empty()) {
+        let why = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{} {}",
+            text::REPL_DIFF_CHECK_FAILED,
+            sanitize(why.trim())
+        ));
+    }
+    let mut drivers: Vec<&str> = Vec::new();
+    for line in listed.lines() {
+        let Some((scope, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some((driver, _key)) = name
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if KEPT_SCOPES.contains(&scope) || drivers.contains(&driver) {
+            continue;
+        }
+        if driver.contains('=') {
+            return Err(format!(
+                "{} {}",
+                text::REPL_DIFF_BAD_FILTER,
+                sanitize(driver)
+            ));
+        }
+        drivers.push(driver);
+    }
+    Ok(drivers
+        .iter()
+        .flat_map(|driver| {
+            ["clean=", "smudge=", "process=", "required=false"]
+                .map(|key| ["-c".to_owned(), format!("filter.{driver}.{key}")])
+        })
+        .flatten()
+        .collect())
+}
+
+/// What `/diff` starts, or says instead.
+pub enum Start {
+    /// This command (under the sandbox when it is active).
+    Run(tokio::process::Command),
+    /// The project is not a git repository.
+    NotGit,
+    /// The message to print as an error.
+    Error(String),
+}
+
+/// The `/diff` command of the project `root` (none without a `.git`): `git` is resolved once
+/// per dialogue into `git`
+/// (from `path`, the value of `PATH`, relative entries from `cwd`; a failure is tried again
+/// next time), then [`diff_command`].
+pub async fn start(
+    git: &mut Option<PathBuf>,
+    path: Option<&OsStr>,
+    cwd: &Path,
+    root: &Path,
+    sandbox: &CommandSandbox,
+    show: Show,
+) -> Start {
+    if !root.join(".git").exists() {
+        return Start::NotGit;
+    }
+    let program = match git {
+        Some(program) => program.clone(),
+        None => match resolve_git(path, cwd, root, &sandbox.policy().write_roots) {
+            Ok(program) => git.insert(program).clone(),
+            Err(message) => return Start::Error(message),
+        },
+    };
+    match diff_command(&program, root, sandbox, show).await {
+        Ok(cmd) => Start::Run(cmd),
+        Err(message) => Start::Error(message),
+    }
+}
+
+/// `Ok` when `git rev-parse --git-common-dir` in `root` names `<root>/.git` (compared
+/// canonical). Otherwise the config and hooks git would use come from elsewhere (a `commondir`
+/// file, a `.git` file, `GIT_DIR`/`GIT_COMMON_DIR`), and `/diff` does not run git there without
+/// a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
+pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
+    let argv: Vec<String> = std::iter::once(git.display().to_string())
+        .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
+        .chain(["rev-parse", "--git-common-dir"].map(str::to_owned))
+        .collect();
+    let mut cmd = git_command(&argv, root, |_| false);
+    let output = match tokio::time::timeout(CHECK_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        Ok(Ok(output)) => {
+            let why = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "{} {}",
+                text::REPL_DIFF_CHECK_FAILED,
+                sanitize(why.trim())
+            ));
+        }
+        Ok(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
+        Err(_) => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
+    };
+    let named = String::from_utf8_lossy(&output.stdout);
+    let common = root.join(named.trim_end_matches(['\n', '\r']));
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if canonical(&common) == canonical(&root.join(".git")) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} {}",
+            text::REPL_DIFF_FOREIGN_COMMON_DIR,
+            sanitize(&common.display().to_string())
+        ))
+    }
+}
+
+/// Where `/diff` runs git, and for how long at most.
+pub struct Project<'a> {
+    pub path: Option<&'a OsStr>,
+    pub cwd: &'a Path,
+    pub root: &'a Path,
+    pub sandbox: &'a CommandSandbox,
+    pub limit: Duration,
+}
+
+/// The changes of the working tree: the patch and the untracked files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    pub patch: String,
+    pub untracked: Vec<String>,
+}
+
+/// Why `/diff` has nothing to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    NotGit,
+    /// The message to print as an error.
+    Error(String),
+}
+
+/// The changes of the project, each command of git started like that of `/diff stat`.
+pub async fn changes(git: &mut Option<PathBuf>, of: &Project<'_>) -> Result<Changes, Refused> {
+    let patch = stdout_of(git, of, Show::Patch).await?;
+    let untracked = stdout_of(git, of, Show::Untracked).await?;
+    let untracked = untracked.split('\0').filter(|name| !name.is_empty());
+    Ok(Changes {
+        patch,
+        untracked: untracked.map(str::to_owned).collect(),
+    })
+}
+
+async fn stdout_of(
+    git: &mut Option<PathBuf>,
+    of: &Project<'_>,
+    show: Show,
+) -> Result<String, Refused> {
+    let mut cmd = match start(git, of.path, of.cwd, of.root, of.sandbox, show).await {
+        Start::Run(cmd) => cmd,
+        Start::NotGit => return Err(Refused::NotGit),
+        Start::Error(message) => return Err(Refused::Error(message)),
+    };
+    let output = tokio::time::timeout(of.limit, cmd.output())
+        .await
+        .map_err(|_| Refused::Error(timed_out(of.limit)))?
+        .map_err(|e| Refused::Error(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)))?;
+    if !output.status.success() {
+        return Err(Refused::Error(diff_text(&output)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The message about a git that did not finish within `limit`.
+pub fn timed_out(limit: Duration) -> String {
+    format!(
+        "{} {} {}",
+        text::REPL_DIFF_TIMEOUT,
+        limit.as_secs(),
+        text::SECONDS_SHORT
+    )
+}
+
+/// The changes as the line dialogue prints them: at most `limit` lines of the patch and as many
+/// names of untracked files.
+pub fn printed(changes: &Changes, limit: usize) -> String {
+    if changes.patch.trim().is_empty() && changes.untracked.is_empty() {
+        return text::REPL_DIFF_CLEAN.to_owned();
+    }
+    let mut out: Vec<String> = changes
+        .patch
+        .lines()
+        .take(limit)
+        .map(|line| sanitize(line).into_owned())
+        .collect();
+    let left = changes.patch.lines().count().saturating_sub(limit);
+    if left > 0 {
+        out.push(text::diff_cut(left));
+    }
+    if !changes.untracked.is_empty() {
+        out.push(text::DIFF_UNTRACKED.to_owned());
+        let names = changes.untracked.iter().take(limit);
+        out.extend(names.map(|name| format!("  {}", sanitize(name))));
+    }
+    out.join("\n")
+}
+
+/// What `/diff` prints for the finished command.
+pub fn diff_text(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() {
+        if stdout.trim().is_empty() {
+            return text::REPL_DIFF_CLEAN.to_owned();
+        }
+        return sanitize(stdout.trim_end()).into_owned();
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let code = output
+        .status
+        .code()
+        .map_or_else(|| "?".to_owned(), |c| c.to_string());
+    let body = format!("{}\n{}", stdout.trim_end(), stderr.trim_end());
+    format!(
+        "{}\n{} {code}",
+        sanitize(body.trim()),
+        text::REPL_DIFF_FAILED
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_has_the_exact_arguments_and_environment() {
+        assert_eq!(GIT_OPTIONS, DIFF_ARGS[..GIT_OPTIONS.len()]);
+        let overrides = ["-c".to_owned(), "filter.x.clean=".to_owned()];
+        let cmd = plain_diff_command(
+            Path::new("/usr/bin/git"),
+            Path::new("/work/p"),
+            &overrides,
+            Show::Stat,
+        );
+        let inner = cmd.as_std();
+        assert_eq!(inner.get_program(), "/usr/bin/git");
+        let args: Vec<&OsStr> = inner.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "safe.bareRepository=explicit",
+                "-c",
+                "filter.x.clean=",
+                "diff",
+                "--stat",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+            ]
+            .map(OsStr::new)
+        );
+        let envs: Vec<(&OsStr, Option<&OsStr>)> =
+            inner.get_envs().filter(|(_, v)| v.is_some()).collect();
+        assert_eq!(
+            envs,
+            [
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_PAGER", "cat"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ]
+            .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+        );
+        assert_eq!(inner.get_current_dir(), Some(Path::new("/work/p")));
+    }
+
+    /// The patch and the untracked names are asked for with the same options, filters off and
+    /// environment as the summary.
+    #[test]
+    fn the_patch_and_the_untracked_names_keep_the_options() {
+        let overrides = ["-c".to_owned(), "filter.x.clean=".to_owned()];
+        for (show, rest) in [
+            (Show::Patch, PATCH_ARGS.as_slice()),
+            (Show::Untracked, UNTRACKED_ARGS.as_slice()),
+        ] {
+            let argv = diff_argv(Path::new("/usr/bin/git"), &overrides, show);
+            let want: Vec<&str> = std::iter::once("/usr/bin/git")
+                .chain(GIT_OPTIONS)
+                .chain(["-c", "filter.x.clean="])
+                .chain(rest.iter().copied())
+                .collect();
+            assert_eq!(argv, want, "{show:?}");
+        }
+        assert!(PATCH_ARGS.contains(&"--no-ext-diff") && PATCH_ARGS.contains(&"--no-textconv"));
+    }
+
+    /// The line dialogue cuts a long patch and says by how much.
+    #[test]
+    fn printed_changes_are_cut_and_name_the_untracked_files() {
+        let changes = Changes {
+            patch: "+a\r\n+b\x1b[2J\n+c\n".to_owned(),
+            untracked: vec!["новый.bsl".to_owned()],
+        };
+        let shown = printed(&changes, 2);
+        assert_eq!(
+            shown,
+            format!(
+                "+a\n+b\\x1b[2J\n{}\n{}\n  новый.bsl",
+                text::diff_cut(1),
+                text::DIFF_UNTRACKED
+            )
+        );
+        let clean = Changes {
+            patch: String::new(),
+            untracked: Vec::new(),
+        };
+        assert_eq!(printed(&clean, 2), text::REPL_DIFF_CLEAN);
+    }
+
+    /// No `.git`: not a repository. Any `.git` goes on to the `git` lookup (here: not found).
+    #[tokio::test]
+    async fn without_a_git_entry_it_is_not_a_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let off = CommandSandbox::off();
+        let check = || async { start(&mut None, None, root, root, &off, Show::Stat).await };
+        assert!(matches!(check().await, Start::NotGit));
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert!(matches!(check().await, Start::Error(m) if m == text::REPL_DIFF_NO_GIT));
+    }
+
+    fn fake_git(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let git = dir.join(GIT_NAMES[0]);
+        std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        git
+    }
+
+    /// A git inside the project or another write root is refused; one elsewhere is absolute.
+    #[test]
+    fn git_inside_the_project_is_refused_and_one_outside_is_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("bin");
+        fake_git(&project);
+        let real = fake_git(&outside);
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+        // A PATH entry in the project, also as a relative one (`.`) and an empty one.
+        for dirs in [
+            vec![project.as_path(), outside.as_path()],
+            vec![Path::new("."), outside.as_path()],
+        ] {
+            let err = resolve_git(Some(&path(&dirs)), &project, &project, &[]).unwrap_err();
+            assert!(err.contains("внутри каталога проекта"), "{err}");
+        }
+        let empty_first = std::ffi::OsString::from(format!(
+            "{}{}",
+            if cfg!(windows) { ";" } else { ":" },
+            outside.display()
+        ));
+        assert!(resolve_git(Some(&empty_first), &project, &project, &[]).is_err());
+
+        let found =
+            resolve_git(Some(&path(&[outside.as_path()])), &project, &project, &[]).unwrap();
+        assert!(found.is_absolute());
+        assert_eq!(found, real.canonicalize().unwrap());
+        let err = resolve_git(None, &project, &project, &[]).unwrap_err();
+        assert_eq!(err, text::REPL_DIFF_NO_GIT);
+        // A git in another directory sandboxed commands may write (`[sandbox] writable`,
+        // the temp directory) is refused as well.
+        let err = resolve_git(
+            Some(&path(&[outside.as_path()])),
+            &project,
+            &project,
+            &[tmp.path().join("elsewhere"), outside.clone()],
+        )
+        .unwrap_err();
+        assert!(err.starts_with(text::REPL_DIFF_GIT_IN_WRITE_ROOT), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod real;

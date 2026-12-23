@@ -1,0 +1,410 @@
+//! The events of the engine as `session/update` notifications.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use naparnik_core::display::{self, sanitize};
+use naparnik_core::protocol::{CallStatus, Event, PlanItem, PlanStatus, ToolCallInfo, ToolKind};
+use naparnik_core::server_tools;
+use serde_json::{Value, json};
+
+use super::text as screen;
+
+const EDIT: &str = "edit";
+const EXECUTE: &str = "execute";
+
+/// What the client was told about a call.
+#[derive(Debug, Default)]
+pub(super) struct Call {
+    pub(super) summary: String,
+    pub(super) title: String,
+    pub(super) kind: &'static str,
+    /// The file the call names.
+    pub(super) path: Option<PathBuf>,
+}
+
+/// The state between events of one session.
+pub(super) struct View {
+    cwd: PathBuf,
+    /// The arguments of the calls that have not started yet.
+    arguments: HashMap<String, String>,
+    calls: HashMap<String, Call>,
+    /// Text of the current message was streamed.
+    streamed: bool,
+}
+
+pub(super) fn message(text: &str) -> Value {
+    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+}
+
+/// The answer of a command: a table of the terminal keeps its columns.
+pub(super) fn answer(text: &str) -> Value {
+    let text = text.trim_end();
+    if text.contains('\n') {
+        message(&fenced(text))
+    } else {
+        message(&sanitize(text))
+    }
+}
+
+/// Content of a tool call or of a question about it.
+pub(super) fn block(text: &str) -> Value {
+    json!({"type": "content", "content": {"type": "text", "text": text}})
+}
+
+pub(super) fn call_status(call_id: &str, status: &str) -> Value {
+    json!({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": status})
+}
+
+impl View {
+    pub(super) fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            arguments: HashMap::new(),
+            calls: HashMap::new(),
+            streamed: false,
+        }
+    }
+
+    pub(super) fn call(&self, call_id: &str) -> Option<&Call> {
+        self.calls.get(call_id)
+    }
+
+    /// The update for `event`; `None`: the client is not told.
+    pub(super) fn update(&mut self, event: &Event) -> Option<Value> {
+        match event {
+            Event::TextDelta { text } => {
+                self.streamed = true;
+                Some(message(text))
+            }
+            Event::ReasoningDelta { text } => {
+                let content = json!({"type": "text", "text": text});
+                Some(json!({"sessionUpdate": "agent_thought_chunk", "content": content}))
+            }
+            Event::AssistantMessage {
+                text, tool_calls, ..
+            } => self.assistant_message(text, tool_calls),
+            Event::ToolCallStarted {
+                call_id,
+                name,
+                summary,
+                kind,
+            } => Some(self.started(call_id, name, summary, *kind)),
+            // The server runs it now; `ServerToolResult` ends it.
+            Event::ToolCallFinished {
+                status: CallStatus::Accepted,
+                ..
+            } => None,
+            Event::ToolCallFinished {
+                call_id,
+                status,
+                output_preview: output,
+                ..
+            }
+            | Event::ServerToolResult {
+                call_id,
+                status,
+                summary: output,
+                ..
+            } => self.finished(call_id, *status, output),
+            // The message was cut: the next one has not been streamed yet.
+            Event::Error { .. } | Event::TurnInterrupted => {
+                self.streamed = false;
+                None
+            }
+            Event::PlanUpdated { items, .. } => Some(plan(items)),
+            Event::Usage {
+                context_tokens,
+                max_context,
+                ..
+            } if *max_context > 0 => Some(
+                json!({"sessionUpdate": "usage_update", "used": context_tokens, "size": max_context}),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The end of a message: its calls start next. Its text, if it did not come as deltas.
+    fn assistant_message(&mut self, text: &str, calls: &[ToolCallInfo]) -> Option<Value> {
+        for call in calls {
+            let arguments = call.arguments.clone();
+            self.arguments.insert(call.id.clone(), arguments);
+        }
+        let streamed = std::mem::take(&mut self.streamed);
+        (!streamed && !text.is_empty()).then(|| message(text))
+    }
+
+    fn started(&mut self, call_id: &str, name: &str, summary: &str, kind: ToolKind) -> Value {
+        let arguments = self.arguments.remove(call_id).unwrap_or_default();
+        let arguments: Value = serde_json::from_str(&arguments).unwrap_or_default();
+        let call = Call {
+            summary: summary.to_owned(),
+            title: title(name, summary, kind),
+            kind: tool_kind(name),
+            path: arguments["path"].as_str().map(|path| self.cwd.join(path)),
+        };
+        let mut update = json!({
+            "sessionUpdate": "tool_call", "toolCallId": call_id, "title": call.title,
+            "name": name, "kind": call.kind, "status": "in_progress",
+        });
+        if let Some(path) = &call.path {
+            update["locations"] = json!([{"path": path.to_string_lossy()}]);
+        }
+        // The arguments of an edit are shown as its diff.
+        if call.kind != EDIT {
+            update["rawInput"] = arguments;
+        }
+        self.calls.insert(call_id.to_owned(), call);
+        update
+    }
+
+    /// `None` for a call the client never heard of: after a cancel or a refusal the engine also
+    /// closes the calls it has not started.
+    fn finished(&self, call_id: &str, status: CallStatus, output: &str) -> Option<Value> {
+        let call = self.call(call_id)?;
+        let status = if status == CallStatus::Ok {
+            "completed"
+        } else {
+            "failed"
+        };
+        let mut update = call_status(call_id, status);
+        let content = call.content(output);
+        if !content.is_empty() {
+            update["content"] = Value::Array(content);
+        }
+        Some(update)
+    }
+}
+
+impl Call {
+    /// What the call gives or would change: the diffs of an edit, any other text as it is.
+    pub(super) fn content(&self, text: &str) -> Vec<Value> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        let (hunks, rest) = split_diff(text);
+        let path = self.path.as_ref().filter(|_| self.kind == EDIT);
+        let Some(path) = path.filter(|_| !hunks.is_empty()) else {
+            return vec![block(&fenced(text))];
+        };
+        let path = path.to_string_lossy();
+        let diff = |hunk: &Hunk| {
+            let old = (!hunk.old.is_empty()).then_some(hunk.old.as_str());
+            json!({"type": "diff", "path": path, "oldText": old, "newText": hunk.new})
+        };
+        let mut content: Vec<Value> = hunks.iter().map(diff).collect();
+        // The diff stays exact, so what the terminal would make visible is pointed out.
+        if hunks.iter().any(Hunk::hides) {
+            content.push(block(screen::HIDDEN_CHARS));
+        }
+        if !rest.is_empty() {
+            content.push(block(&fenced(&rest)));
+        }
+        content
+    }
+}
+
+fn title(name: &str, summary: &str, kind: ToolKind) -> String {
+    let title = if kind == ToolKind::Server && summary.is_empty() {
+        server_tools::display_name(name).to_owned()
+    } else if summary.is_empty() {
+        name.to_owned()
+    } else if kind == ToolKind::Server || tool_kind(name) == EXECUTE || summary.starts_with(name) {
+        summary.to_owned()
+    } else {
+        format!("{name} {summary}")
+    };
+    sanitize(&title).into_owned()
+}
+
+fn tool_kind(name: &str) -> &'static str {
+    match name {
+        "read_file" | "bsl_outline" | "form_outline" | "metadata_list" | "metadata_object" => {
+            "read"
+        }
+        "list_dir" | "glob" | "grep" => "search",
+        "edit_file" | "write_file" | "apply_agent_patch" => EDIT,
+        "run_command" => EXECUTE,
+        "update_plan" | "run_agent" => "think",
+        "present_plan" => "switch_mode",
+        _ => "other",
+    }
+}
+
+fn plan(items: &[PlanItem]) -> Value {
+    let entry = |item: &PlanItem| {
+        let status = match item.status {
+            PlanStatus::Pending => "pending",
+            PlanStatus::InProgress => "in_progress",
+            PlanStatus::Completed => "completed",
+        };
+        json!({"content": item.step, "priority": "medium", "status": status})
+    };
+    let entries: Vec<Value> = items.iter().map(entry).collect();
+    json!({"sessionUpdate": "plan", "entries": entries})
+}
+
+/// The text as a Markdown code block: clients draw content as Markdown.
+fn fenced(text: &str) -> String {
+    let mut fence = String::from("```");
+    while text.contains(&fence) {
+        fence.push('`');
+    }
+    format!("{fence}\n{}\n{fence}", sanitize(text.trim_end()))
+}
+
+/// The two sides of one piece of a unified diff.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Hunk {
+    old: String,
+    new: String,
+}
+
+impl Hunk {
+    /// Holds characters that [`sanitize`] escapes.
+    fn hides(&self) -> bool {
+        display::hides(&self.old) || display::hides(&self.new)
+    }
+}
+
+/// The pieces of a unified diff and the lines after it (that it was cut, results of checks).
+fn split_diff(diff: &str) -> (Vec<Hunk>, String) {
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut rest = String::new();
+    // Lines of the current piece still to come.
+    let (mut old_left, mut new_left) = (0_usize, 0_usize);
+    for line in diff.lines() {
+        if let Some(counts) = hunk_lines(line).filter(|_| old_left + new_left == 0) {
+            (old_left, new_left) = counts;
+            hunks.push(Hunk::default());
+            continue;
+        }
+        let Some(hunk) = hunks.last_mut() else {
+            continue;
+        };
+        let (old, new) = sides(line)
+            .filter(|_| old_left + new_left > 0)
+            .unwrap_or_default();
+        let text = line.get(1..).unwrap_or_default();
+        if old {
+            hunk.old.push_str(text);
+            hunk.old.push('\n');
+            old_left = old_left.saturating_sub(1);
+        }
+        if new {
+            hunk.new.push_str(text);
+            hunk.new.push('\n');
+            new_left = new_left.saturating_sub(1);
+        }
+        if !old && !new && !line.starts_with('\\') {
+            rest.push_str(line);
+            rest.push('\n');
+        }
+    }
+    (hunks, rest)
+}
+
+/// Whether a line of a piece belongs to the old and to the new text.
+fn sides(line: &str) -> Option<(bool, bool)> {
+    match line.as_bytes().first() {
+        Some(b'-') => Some((true, false)),
+        Some(b'+') => Some((false, true)),
+        Some(b' ') | None => Some((true, true)),
+        Some(_) => None,
+    }
+}
+
+/// The numbers of old and new lines of `@@ -1,3 +1,4 @@`.
+fn hunk_lines(line: &str) -> Option<(usize, usize)> {
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let count = |range: &str| {
+        let count = range.split_once(',').map_or("1", |(_, count)| count);
+        count.parse().ok()
+    };
+    Some((count(old)?, count(new)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_diff_becomes_its_two_sides_and_what_follows_it() {
+        let diff = "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n--- x\n+++ y\n c\n@@ -9 +9,2 @@\n-d\n\
+                    \\ No newline at end of file\n+d\n+e\n- check failed\n… 3 more diff lines";
+        let (hunks, rest) = split_diff(diff);
+        let hunk = |old: &str, new: &str| Hunk {
+            old: old.into(),
+            new: new.into(),
+        };
+        assert_eq!(
+            hunks,
+            [hunk("a\n-- x\nc\n", "a\n++ y\nc\n"), hunk("d\n", "d\ne\n")]
+        );
+        assert_eq!(rest, "- check failed\n… 3 more diff lines\n");
+        assert_eq!(split_diff("(no changes)"), (Vec::new(), String::new()));
+    }
+
+    #[test]
+    fn a_new_file_has_no_old_text_and_other_output_is_a_code_block() {
+        let call = |kind| Call {
+            kind,
+            path: Some(PathBuf::from("f")),
+            ..Call::default()
+        };
+        let created = "--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x";
+        assert_eq!(
+            call(EDIT).content(created),
+            [json!({"type": "diff", "path": "f", "oldText": null, "newText": "x\n"})]
+        );
+        // A file that holds a diff was read, not changed.
+        let read = call("read").content(created);
+        assert_eq!(read, [block(&format!("```\n{created}\n```"))]);
+        assert_eq!(fenced("a ``` b\n"), "````\na ``` b\n````");
+        assert!(call(EDIT).content(" \n").is_empty());
+    }
+
+    #[test]
+    fn hidden_characters_of_a_diff_are_pointed_out() {
+        let call = Call {
+            kind: EDIT,
+            path: Some(PathBuf::from("f")),
+            ..Call::default()
+        };
+        for diff in [
+            "@@ -0,0 +1 @@\n+a \u{202e}b",
+            "@@ -1 +0,0 @@\n-a\u{200b}b",
+            "@@ -0,0 +1 @@\n+a\u{e0072}\u{e006d}b",
+        ] {
+            let content = call.content(diff);
+            assert_eq!(content.len(), 2, "{content:?}");
+            assert_eq!(content[1], block(screen::HIDDEN_CHARS));
+        }
+        assert_eq!(call.content("@@ -0,0 +1 @@\n+\tb\r\n").len(), 1);
+    }
+
+    #[test]
+    fn a_cut_message_does_not_hide_the_next_one() {
+        let next = Event::AssistantMessage {
+            uuid: "a1".into(),
+            text: "целиком".into(),
+            tool_calls: Vec::new(),
+        };
+        let cut = [
+            Event::TurnInterrupted,
+            Event::Error {
+                kind: naparnik_api::ErrorKind::Other,
+                message: "сбой".into(),
+            },
+        ];
+        for event in cut {
+            let mut view = View::new("/p".into());
+            view.update(&Event::TextDelta {
+                text: "Нач".into()
+            });
+            view.update(&event);
+            assert_eq!(view.update(&next), Some(message("целиком")));
+        }
+    }
+}

@@ -1,0 +1,27 @@
+# Synthetic test fixtures: every file listed here is synthetic, made up by hand in the shape of the
+# service's answers. No recording of the real service. Checked by scripts/git-guard.sh; after a
+# deliberate change run: scripts/git-guard.sh --update-manifest (AGENTS.md).
+c7c2e51c79ac99806af8e2761a842ffb6ec50d1a4e977cc7f273bc2242200a0d  crates/naparnik-api/tests/fixtures/server_tool/conversation.json
+a4886728658ad1f96e7fa19d1e1b5d3147a97de2aac89bcda13f57278edd8d5a  crates/naparnik-api/tests/fixtures/server_tool/its_fetch/sse_01.txt
+f5a60da0d0a6a5023ffe7240e91f30b109dbd4e34ff8317405c4d5eaa05324bb  crates/naparnik-api/tests/fixtures/server_tool/its_fetch/sse_02.txt
+c1eef1a218519860779d14eed1330311a5085739e12f3248bd2dde4b4dcf031c  crates/naparnik-api/tests/fixtures/server_tool/its_search/sse_01.txt
+ff4c0911273355cd7f31aca1c900d5bb135ef80fe62c4c97af0b6f1fbb7dbc7e  crates/naparnik-api/tests/fixtures/server_tool/its_search/sse_02.txt
+8fc4249afe34ca35114010d11f2f5537afe6709123769c1c2db2a1a9ecc3f796  crates/naparnik-api/tests/fixtures/server_tool/rename_chat/sse_01.txt
+02dee2284cce945ff921eda50a323736a7883a5f7350d21ed72059425ebefc64  crates/naparnik-api/tests/fixtures/server_tool/rename_chat/sse_02.txt
+dcd6341251ced4420f1fad63aadc7b2fe957cfa388f42f1dbb424531e9bdc5b1  crates/naparnik-api/tests/fixtures/server_tool/sse_01.txt
+d25b2d9b4f258b2a8819588a61d74760d752f63f89cc8e5f3a59f342a79acd2c  crates/naparnik-api/tests/fixtures/server_tool/sse_02.txt
+2d87dcdcf5c2839777570338baef282e2bd0ad8407fd7a653922a6d0fdffe999  crates/naparnik-api/tests/fixtures/server_tool/syntax_errors/sse_01.txt
+d124fce9be98df15b823d7b9b233ad5c5290ffd300f958626d84b3bf7e64c9b8  crates/naparnik-api/tests/fixtures/server_tool/syntax_errors/sse_02.txt
+05db069fe76fc56a82ea16b6ae7e9621c43021fd2b19b55e427cd602968ddac4  crates/naparnik-api/tests/fixtures/server_tool/web_fetch/sse_01.txt
+1dc7ba1dd3c02a6875ce480892a0ba82898f1d6cd854b4c15329a288a6b3859c  crates/naparnik-api/tests/fixtures/server_tool/web_fetch/sse_02.txt
+8eb30af24737e567a5eed1dc10c2f97325096af552535c897e052bcaaa9d62c4  crates/naparnik-api/tests/fixtures/steer/conversation.json
+2d72819bfe4ef47823dd0f9b052d19bec5e71ec79ca82b43457fe3f90d215cb2  crates/naparnik-api/tests/fixtures/steer/sse_01.txt
+15a735be1163faa8da444a97c3e77828644643ce09ed1e3e085a38261c2ef35c  crates/naparnik-api/tests/fixtures/steer/sse_02.txt
+3da0e1f1ab311c7a7bf3c8b9a8835854468c01da1a5b2453701f2688e14aed9f  crates/naparnik-api/tests/fixtures/steer/sse_03.txt
+2f8a82caa00163c3f7229d3ea8f1ce2990dc99ad4f616d06760b789c4a97c52a  crates/naparnik-api/tests/fixtures/typo_fix/conversation.json
+ddde627c1f6e963af0c9fcf33c2702fa5f3b056cef6aa26ed7d25512b419d8cc  crates/naparnik-api/tests/fixtures/typo_fix/sse_01.txt
+cf397846fb5883681e5011a012f995bc4aed3be23eeeecd46b2f1b319ee963b3  crates/naparnik-api/tests/fixtures/typo_fix/sse_02.txt
+cef0f1664b4f5579f9084b02f630eb00d300606ca3aecec72f687365ede67342  crates/naparnik-api/tests/fixtures/typo_fix/sse_03.txt
+0608aa0eb9fb3338dc0023bdacfa4e05f61dae9a6115bd1b57b05449994c3392  crates/naparnik-api/tests/fixtures/typo_fix/sse_04.txt
+4d100d4e2a28771bac46c45a4efc13056949dd6a4d61a93dc33f697494517335  crates/naparnik-api/tests/fixtures/typo_fix/sse_05.txt
+b88e8f325571683d1ee6110b057365b0d376b85c54bcbad376dac126e483508e  crates/naparnik-api/tests/fixtures/typo_fix/sse_06.txt

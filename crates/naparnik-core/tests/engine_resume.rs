@@ -1,0 +1,476 @@
+//! Resume: the engine checks the saved conversation, continues under the saved leaf, closes the
+//! saved pending calls first, and makes the preamble due with the resume note.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use common::{Harness, ROOT, budget, config, policy, result, tool_msg};
+use naparnik_api::{ApiError, CompactStatus, ErrorKind, ToolStatus};
+use naparnik_core::config::{CompactSettings, PermissionMode, Ratio};
+use naparnik_core::engine::{Engine, EngineConfig, PreambleSource, ResumeState};
+use naparnik_core::protocol::{CallStatus, Event, Op};
+use naparnik_core::session::{
+    JournalSink, JournalWriter, PendingCall, SessionMeta, SessionState, read_journal,
+};
+use naparnik_core::tool::{LineEnding, ReadRecord, TextEncoding, ToolRegistry};
+use naparnik_testkit::{BackendCall, ScriptedBackend, SseBuilder};
+
+const ENV: &str = "<naparnik_env>env</naparnik_env>";
+const NOTE: &str = "The session was resumed: read files again before you edit them.";
+/// The model gets the English comment, the screen the Russian one.
+const CLOSED: &str = "The call was not run: the user sent a new message";
+const CLOSED_SCREEN: &str = "Вызов не выполнен: пользователь отправил новое сообщение";
+
+fn resume(conversation: &str, leaf: &str, pending: &[(&str, &str)]) -> ResumeState {
+    ResumeState::from_state(&SessionState {
+        conversation_uuid: Some(conversation.to_owned()),
+        leaf_uuid: Some(leaf.to_owned()),
+        pending_calls: pending
+            .iter()
+            .map(|(id, name)| PendingCall {
+                id: (*id).to_owned(),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        preamble_due: false,
+        mode: PermissionMode::Ask,
+        title: None,
+        extra_dirs: Vec::new(),
+    })
+    .unwrap()
+}
+
+fn resumed_config(state: ResumeState) -> EngineConfig {
+    let mut config = config();
+    config.preamble = PreambleSource::Text(ENV.to_owned());
+    config.resume = Some(state);
+    config
+}
+
+/// Starts the engine and returns the start events up to `SessionStarted` and what follows it
+/// right away (`ResumeFailed` or a warning), if anything.
+async fn start(script: ScriptedBackend, config: EngineConfig) -> (Harness, Event) {
+    let tools = ToolRegistry::new();
+    let engine = Engine::spawn(
+        script.shared(),
+        tools.clone(),
+        policy(PermissionMode::Ask),
+        config,
+    );
+    let mut h = Harness {
+        script,
+        engine,
+        tools,
+    };
+    let first = h.next().await;
+    (h, first)
+}
+
+fn answer_under(parent: &str, user: &str, assistant: &str) -> SseBuilder {
+    SseBuilder::new()
+        .user_echo(user, Some(parent))
+        .assistant_start(assistant, user)
+        .assistant_final(assistant, user, "Продолжаю.", &[], "stop", None)
+}
+
+#[test]
+fn resume_state_needs_a_conversation() {
+    let state = SessionState {
+        conversation_uuid: None,
+        leaf_uuid: None,
+        pending_calls: vec![],
+        preamble_due: true,
+        mode: PermissionMode::Ask,
+        title: None,
+        extra_dirs: Vec::new(),
+    };
+    assert_eq!(ResumeState::from_state(&state), None);
+}
+
+#[tokio::test]
+async fn resume_sends_the_next_message_under_the_saved_leaf_with_the_note() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send(answer_under("a7", "u8", "a8"))
+        .always_budget(Ok(budget()));
+    let mut config = resumed_config(resume("conv-1", "a7", &[]));
+    let tracker = Arc::clone(&config.read_tracker);
+    let file = Path::new(ROOT).join("a.txt");
+    tracker.record(
+        &file,
+        ReadRecord {
+            mtime: None,
+            len: 1,
+            encoding: TextEncoding::Utf8,
+            bom: false,
+            line_ending: LineEnding::Lf,
+        },
+    );
+    config.session_id = "s1".into();
+    let (mut h, first) = start(script, config).await;
+    assert_eq!(
+        first,
+        Event::SessionStarted {
+            session_id: "s1".into(),
+            conversation_uuid: Some("conv-1".into()),
+            cwd: PathBuf::from(ROOT),
+        }
+    );
+    assert_eq!(tracker.get(&file), None, "the read tracker is emptied");
+
+    h.input("дальше");
+    let events = h.turn().await;
+    assert!(
+        matches!(events.last(), Some(Event::TurnCompleted { last_message_uuid: Some(l), .. }) if l == "a8"),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ConversationStarted { .. }))
+    );
+    assert_eq!(
+        h.sent(),
+        [h.user(Some("a7"), &format!("{ENV}\n{NOTE}\n\nдальше"))]
+    );
+    assert_eq!(
+        h.script.calls()[0],
+        BackendCall::GetConversation {
+            conversation: "conv-1".into()
+        }
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resume_closes_the_saved_pending_calls_before_the_first_input() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send(
+            SseBuilder::new()
+                .tool_message("t1", "a7", "c1", "edit_file", "rejected", None)
+                .tool_message("t2", "t1", "c2", "srv", "rejected", None),
+        )
+        .expect_send(answer_under("t2", "u8", "a8"))
+        .always_budget(Ok(budget()));
+    let config = resumed_config(resume(
+        "conv-1",
+        "a7",
+        &[("c1", "edit_file"), ("c2", "srv")],
+    ));
+    let (mut h, first) = start(script, config).await;
+    assert!(matches!(
+        first,
+        Event::SessionStarted {
+            conversation_uuid: Some(_),
+            ..
+        }
+    ));
+
+    h.input("дальше");
+    let events = h.turn().await;
+    for id in ["c1", "c2"] {
+        assert!(
+            events.contains(&Event::ToolCallFinished {
+                call_id: id.into(),
+                status: CallStatus::Rejected,
+                output_preview: CLOSED_SCREEN.into(),
+                missing: false,
+            }),
+            "{events:?}"
+        );
+    }
+    let sent = h.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[0],
+        tool_msg(
+            "a7",
+            vec![
+                result("c1", ToolStatus::Rejected, Some(CLOSED)),
+                result("c2", ToolStatus::Rejected, Some(CLOSED)),
+            ]
+        )
+        .without_generation()
+    );
+    assert_eq!(
+        sent[1],
+        h.user(Some("t2"), &format!("{ENV}\n{NOTE}\n\nдальше"))
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_deleted_conversation_is_a_typed_resume_failure_and_a_new_one_starts() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Err(ApiError::Http {
+            status: 404,
+            error_type: Some("resource_not_found".into()),
+            message: "Conversation not found".into(),
+        }))
+        .expect_create("conv-1")
+        .expect_send(SseBuilder::answer("u1", "a1", "Привет."))
+        .always_budget(Ok(budget()));
+    let config = resumed_config(resume("conv-old", "a7", &[("c1", "edit_file")]));
+    let (mut h, first) = start(script, config).await;
+    assert!(
+        matches!(
+            first,
+            Event::SessionStarted {
+                conversation_uuid: None,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    assert_eq!(
+        h.next().await,
+        Event::ResumeFailed {
+            conversation_uuid: "conv-old".into(),
+            kind: ErrorKind::NotFound,
+            message: "диалог удалён на сервере; следующее сообщение начнёт новый диалог \
+                      (журнал сеанса сохранён)"
+                .into(),
+        }
+    );
+
+    // The engine stays usable: a new conversation, no saved leaf, no closing, no resume note.
+    h.input("привет");
+    let events = h.turn().await;
+    assert!(events.contains(&Event::ConversationStarted {
+        conversation_uuid: "conv-1".into()
+    }));
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert_eq!(h.sent(), [h.user(None, &format!("{ENV}\n\nпривет"))]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_server_keeps_the_resumed_conversation_with_a_warning() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Err(ApiError::Network {
+            message: "refused".into(),
+        }))
+        .expect_send(answer_under("a7", "u8", "a8"))
+        .always_budget(Ok(budget()));
+    let (mut h, first) = start(script, resumed_config(resume("conv-1", "a7", &[]))).await;
+    assert!(matches!(
+        first,
+        Event::SessionStarted {
+            conversation_uuid: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(h.next().await, Event::Warning { message } if message.contains("refused")));
+    h.input("дальше");
+    h.turn().await;
+    assert_eq!(
+        h.sent(),
+        [h.user(Some("a7"), &format!("{ENV}\n{NOTE}\n\nдальше"))]
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send_err(ApiError::Http {
+            status: 422,
+            error_type: Some("validation".into()),
+            message: "tool_call_id: no such pending call".into(),
+        })
+        .expect_send(answer_under("a7", "u8", "a8"))
+        .always_budget(Ok(budget()));
+    let config = resumed_config(resume("conv-1", "a7", &[("c1", "edit_file")]));
+    let (mut h, _) = start(script, config).await;
+
+    h.input("дальше");
+    let events = h.turn().await;
+    let warnings: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{events:?}");
+    assert!(warnings[0].contains("уже закрыты"), "{warnings:?}");
+    assert!(warnings[0].contains("no such pending call"), "{warnings:?}");
+    assert!(
+        matches!(events.last(), Some(Event::TurnCompleted { last_message_uuid: Some(l), .. }) if l == "a8"),
+        "{events:?}"
+    );
+    let sent = h.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[0],
+        tool_msg("a7", vec![result("c1", ToolStatus::Rejected, Some(CLOSED))]).without_generation()
+    );
+    assert_eq!(
+        sent[1],
+        h.user(Some("a7"), &format!("{ENV}\n{NOTE}\n\nдальше"))
+    );
+
+    // Dropped for good: the next input closes nothing.
+    h.script.expect_send(answer_under("a8", "u9", "a9"));
+    h.input("ещё");
+    h.turn().await;
+    assert_eq!(h.sent()[2], h.user(Some("a8"), "ещё"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
+    // Calls left by an interrupt in this process are not "restored": a 422 ends the turn.
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("u8", Some("a7"))
+                .assistant_start("a8", "u8")
+                .assistant_final("a8", "u8", "", &[("c9", "srv", "{}")], "tool_calls", None),
+        )
+        .expect_send_err(ApiError::Http {
+            status: 422,
+            error_type: Some("validation".into()),
+            message: "bad".into(),
+        })
+        .expect_send_err(ApiError::Http {
+            status: 422,
+            error_type: Some("validation".into()),
+            message: "bad".into(),
+        });
+    let (mut h, _) = start(script, resumed_config(resume("conv-1", "a7", &[]))).await;
+    h.input("дальше");
+    h.until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    h.send(Op::Interrupt);
+    let events = h.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted), "{events:?}");
+    h.input("снова");
+    let events = h.turn().await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Error {
+                kind: ErrorKind::Validation,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    h.finish().await;
+}
+
+fn usage(context_tokens: u64) -> Event {
+    Event::Usage {
+        prompt_tokens: context_tokens,
+        cached_tokens: 0,
+        completion_tokens: 0,
+        context_tokens,
+        max_context: 1000,
+    }
+}
+
+/// A journal of conversation `conv-1` with these events, its leaf `a7`; returns the path.
+fn journal_with(dir: &Path, events: &[Event]) -> PathBuf {
+    let meta = SessionMeta::new(ROOT.into(), ROOT.into(), "http://naparnik.test".into());
+    let mut w = JournalWriter::create(dir, &meta).unwrap();
+    w.event(&Event::ConversationStarted {
+        conversation_uuid: "conv-1".into(),
+    })
+    .unwrap();
+    for event in events {
+        w.event(event).unwrap();
+    }
+    w.state(&SessionState {
+        conversation_uuid: Some("conv-1".into()),
+        leaf_uuid: Some("a7".into()),
+        pending_calls: vec![],
+        preamble_due: false,
+        mode: PermissionMode::Ask,
+        title: None,
+        extra_dirs: Vec::new(),
+    })
+    .unwrap();
+    w.path().unwrap().to_path_buf()
+}
+
+fn last_usage(events: &[Event]) -> Option<(u64, u64)> {
+    let tmp = tempfile::tempdir().unwrap();
+    let journal = read_journal(&journal_with(tmp.path(), events)).unwrap();
+    ResumeState::from_journal(&journal).unwrap().last_usage
+}
+
+#[test]
+fn from_journal_takes_the_last_usage_of_the_conversation() {
+    let compacted = Event::Compacted {
+        status: "compact_finished".into(),
+    };
+    assert_eq!(last_usage(&[]), None);
+    assert_eq!(last_usage(&[usage(300), usage(850)]), Some((850, 1000)));
+    // A compaction makes the old size meaningless until the next usage.
+    assert_eq!(last_usage(&[usage(850), compacted.clone()]), None);
+    assert_eq!(
+        last_usage(&[usage(850), compacted, usage(400)]),
+        Some((400, 1000))
+    );
+    // The usage of an earlier conversation does not count.
+    assert_eq!(
+        last_usage(&[
+            usage(850),
+            Event::ConversationStarted {
+                conversation_uuid: "conv-1".into()
+            }
+        ]),
+        None
+    );
+}
+
+#[tokio::test]
+async fn the_first_input_after_resume_compacts_when_the_saved_usage_is_over_the_threshold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = journal_with(tmp.path(), &[usage(850)]);
+    let resume = ResumeState::from_journal(&read_journal(&path).unwrap()).unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_compact(Ok(CompactStatus::Finished))
+        .expect_send(answer_under("a7", "u8", "a8"))
+        .always_budget(Ok(budget()));
+    let mut config = resumed_config(resume);
+    config.compact = CompactSettings {
+        auto: true,
+        auto_threshold: Ratio::new(0.80).unwrap(),
+    };
+    let (mut h, _) = start(script, config).await;
+
+    h.input("дальше");
+    let events = h.turn().await;
+    assert!(
+        events.contains(&Event::Compacted {
+            status: "compact_finished".into()
+        }),
+        "{events:?}"
+    );
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert_eq!(
+        h.script.calls()[1],
+        BackendCall::Compact {
+            conversation: "conv-1".into(),
+            instruction: String::new(),
+        }
+    );
+    h.finish().await;
+}

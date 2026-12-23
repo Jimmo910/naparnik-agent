@@ -1,0 +1,89 @@
+//! The engine talks to the server through [`Backend`], so tests can script it.
+
+use async_trait::async_trait;
+#[doc(hidden)]
+pub use naparnik_api::workspace_ring_provider;
+use naparnik_api::{
+    ApiError, Budget, Client, CompactStatus, ContextTokens, ConversationParams, EventStream,
+    OutgoingMessage,
+};
+
+/// What the engine needs from the Naparnik API.
+#[async_trait]
+pub trait Backend: Send + Sync {
+    /// Creates a conversation; returns its uuid.
+    async fn create_conversation(&self, params: &ConversationParams) -> Result<String, ApiError>;
+
+    /// Sends one message; HTTP errors come from the call, the rest from the stream.
+    async fn send(
+        &self,
+        conversation: &str,
+        message: &OutgoingMessage,
+    ) -> Result<EventStream, ApiError>;
+
+    async fn budget(&self) -> Result<Budget, ApiError>;
+
+    async fn compact(
+        &self,
+        conversation: &str,
+        instruction: &str,
+    ) -> Result<CompactStatus, ApiError>;
+
+    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError>;
+
+    async fn delete_conversation(&self, conversation: &str) -> Result<(), ApiError>;
+
+    /// `PUT /conversations/{uuid}/title`. The default is for test doubles, which keep none.
+    async fn set_title(&self, _conversation: &str, _title: &str) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    /// `GET /conversations/{uuid}`: `Ok` if the conversation exists (resume checks it; the
+    /// messages are not needed). A deleted one answers 404 ([`naparnik_api::ErrorKind::NotFound`]).
+    async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError>;
+}
+
+#[async_trait]
+impl Backend for Client {
+    async fn create_conversation(&self, params: &ConversationParams) -> Result<String, ApiError> {
+        Ok(Client::create_conversation(self, params).await?.uuid)
+    }
+
+    async fn send(
+        &self,
+        conversation: &str,
+        message: &OutgoingMessage,
+    ) -> Result<EventStream, ApiError> {
+        self.send_message(conversation, message).await
+    }
+
+    async fn budget(&self) -> Result<Budget, ApiError> {
+        Client::budget(self).await
+    }
+
+    async fn compact(
+        &self,
+        conversation: &str,
+        instruction: &str,
+    ) -> Result<CompactStatus, ApiError> {
+        Client::compact(self, conversation, instruction).await
+    }
+
+    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError> {
+        Client::context_tokens(self, conversation, Some("latest")).await
+    }
+
+    async fn delete_conversation(&self, conversation: &str) -> Result<(), ApiError> {
+        Client::delete_conversation(self, conversation).await
+    }
+
+    async fn set_title(&self, conversation: &str, title: &str) -> Result<(), ApiError> {
+        Client::set_title(self, conversation, title).await
+    }
+
+    async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError> {
+        Client::get_conversation(self, conversation)
+            .await
+            .map(|_| ())
+    }
+}

@@ -1,0 +1,65 @@
+# Keep every rule to names that are never sources.
+
+# build output, at any depth (a crate built on its own gets its own target/)
+target/
+**/*.rs.bk
+# release archives (scripts/release_pack.py) and any other archive anywhere
+/dist/
+*.tar
+*.tar.gz
+*.tar.xz
+*.tgz
+*.zip
+*.7z
+*.rar
+
+# editors and the OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# secrets never belong here: API keys and their copies, env files, credentials, private keys
+api_key*
+.api_key*
+.env
+.env.*
+.envrc
+.secrets
+.secrets/
+.netrc
+.npmrc
+.pypirc
+.git-credentials
+.cargo/credentials*
+**/.cargo/credentials*
+.config/sonar/
+**/.config/sonar/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+.claude/settings.local.json
+
+# local settings of the agent and of 1C:Workmate (keys, tokens, local paths)
+.naparnik/
+.workmate/
+mcp-bridge.json
+
+# logs and session journals (a journal holds a real conversation with the service)
+*.log
+sessions/**/*.jsonl
+**/sessions/**/*.jsonl
+# recordings of the real service: only here, never in git (AGENTS.md); fixtures are synthetic
+recordings/
+# 1C infobases and dumps, local databases (real data)
+*.1CD
+*.dt
+*.sqlite
+*.db
+
+# SonarQube scanner work directory (scripts/sonar.sh)
+.scannerwork/

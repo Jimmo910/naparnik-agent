@@ -1,0 +1,119 @@
+//! `/btw` ([`Op::Btw`](crate::protocol::Op::Btw)): a question on a branch of its own under the leaf
+//! of the conversation. The leaf stays where it is, so the next message does not know the question
+//! (`docs/NAPARNIK_API.md` §9, "Ветки"). The front end sees a turn; its events do not go to the
+//! journal, and the hooks are not run. No tool is offered; a call the model makes anyway (a server
+//! tool) is not answered: its branch ends there.
+
+mod text;
+
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use naparnik_api::{ApiError, OutgoingMessage, StreamEvent};
+
+use super::{Gate, State, Stop, send_with_retry};
+use crate::model_text;
+use crate::protocol::Event;
+
+impl State {
+    pub(super) async fn btw(&mut self, question: &str) {
+        self.show(Event::TurnStarted);
+        let end = match self.side_answer(question).await {
+            Ok(()) => Event::TurnCompleted {
+                last_message_uuid: self.leaf.clone(),
+                denied_calls: 0,
+                executed_calls: 0,
+                stopped_by_user: false,
+            },
+            Err(Stop::Interrupted | Stop::Declined(_)) => Event::TurnInterrupted,
+            Err(Stop::Api(e)) => Event::Error {
+                kind: e.kind(),
+                message: e.to_string(),
+            },
+        };
+        self.show(end);
+    }
+
+    /// An event for the front end only.
+    fn show(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn show_warning(&self, message: &str) {
+        self.show(Event::Warning {
+            message: message.to_owned(),
+        });
+    }
+
+    async fn side_answer(&mut self, question: &str) -> Result<(), Stop> {
+        let (Some(conversation), Some(leaf)) = (self.conversation.clone(), self.leaf.clone())
+        else {
+            self.show_warning(text::NOTHING_YET);
+            return Ok(());
+        };
+        // The server would close the calls of the leaf itself: a change of the conversation.
+        if self.pending.is_some() {
+            self.show_warning(text::CALLS_PENDING);
+            return Ok(());
+        }
+        match self.budget_gate().await? {
+            Gate::Go => {}
+            Gate::Declined => return Err(Stop::Interrupted),
+            Gate::Refused(message) => {
+                self.show_warning(&message);
+                return Err(Stop::Interrupted);
+            }
+        }
+        let content = self.compose(Some(model_text::BTW_NOTE), question);
+        let message = OutgoingMessage::user(Some(leaf), content, Vec::new());
+        self.side_exchange(conversation, message).await?;
+        self.show(Event::Notice {
+            message: text::NOT_KEPT.to_owned(),
+        });
+        self.emit_budget().await;
+        self.emit_status();
+        Ok(())
+    }
+
+    /// Unlike [`State::exchange`] it changes nothing of the conversation's state.
+    async fn side_exchange(
+        &mut self,
+        conversation: String,
+        message: OutgoingMessage,
+    ) -> Result<(), Stop> {
+        let send = send_with_retry(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.config.sleep),
+            conversation,
+            message,
+        );
+        let mut stream = self.race(send).await??;
+        while let Some(item) = self.race(stream.next()).await? {
+            match item {
+                Ok(event) => self.side_event(event),
+                Err(ApiError::Decode { message }) => self.show_warning(&message),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn side_event(&self, event: StreamEvent) {
+        match event {
+            StreamEvent::TextDelta { text, .. } => self.show(Event::TextDelta { text }),
+            StreamEvent::ReasoningDelta { text, .. } => self.show(Event::ReasoningDelta { text }),
+            StreamEvent::AssistantMessage(answer) => {
+                let calls = !answer.tool_calls.is_empty();
+                self.show(Event::AssistantMessage {
+                    uuid: answer.uuid,
+                    text: answer.text,
+                    tool_calls: Vec::new(),
+                });
+                if calls {
+                    self.show_warning(text::NO_TOOLS);
+                }
+            }
+            _ => {}
+        }
+    }
+}

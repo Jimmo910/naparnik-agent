@@ -1,0 +1,361 @@
+//! The host side of the TUI's slash commands (`naparnik_tui::host`): requests that need more than
+//! the engine (the server's limits, the session list, `git diff`) are served here, on a task of
+//! their own, so the TUI stays responsive meanwhile. The texts are the line REPL's.
+
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::Output;
+use std::sync::Arc;
+use std::time::Duration;
+
+use naparnik_api::Client;
+use naparnik_core::config::SystemEnv;
+use naparnik_core::permissions::PathGuard;
+use naparnik_core::session::list_sessions;
+use naparnik_core::slash::CopyWhat;
+use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::clipboard;
+use crate::commands::{budget, diff, session_admin};
+use crate::context::Context;
+use crate::errors::describe_api_error;
+use crate::history;
+use crate::journal_commands::{self, Export};
+use crate::rewind;
+use crate::session::Session;
+use crate::status::StatusFacts;
+use crate::text;
+
+/// `/diff` gives up on a `git` that has not finished by then (it is killed): the host answers
+/// one request at a time, and a hung `git` must not leave every later command unanswered.
+pub(super) const DIFF_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The output of `cmd`, or `None` when it has not finished within `limit` (dropping the future
+/// kills a `kill_on_drop` child).
+async fn output_within(
+    mut cmd: tokio::process::Command,
+    limit: Duration,
+) -> Option<std::io::Result<Output>> {
+    tokio::time::timeout(limit, cmd.output()).await.ok()
+}
+
+/// `/tools`: the client tools and the server tools accepted without a question (both front ends).
+pub(super) fn tools_text(tools: &[String], server_auto_accept: &[String]) -> String {
+    let mut out = format!("{}\n", text::REPL_TOOLS);
+    for name in tools {
+        out.push_str(&format!("  {name}\n"));
+    }
+    let server = if server_auto_accept.is_empty() {
+        text::REPL_NONE.to_owned()
+    } else {
+        server_auto_accept.join(", ")
+    };
+    out.push_str(&format!("{} {server}", text::REPL_SERVER_TOOLS));
+    out
+}
+
+/// What the requests of one session need.
+pub(super) struct Host {
+    client: Arc<Client>,
+    /// The server a session deleted from `/resume` must be of.
+    base_url: String,
+    tools: Vec<String>,
+    mcp: Arc<naparnik_mcp::McpManager>,
+    hooks: Arc<naparnik_tools::Hooks>,
+    server_auto_accept: Vec<String>,
+    data: PathBuf,
+    /// The user's settings file (`/theme` writes it).
+    user_file: PathBuf,
+    /// What `/config` reads and writes.
+    config_files: super::config_list::Files,
+    cwd: PathBuf,
+    project_root: PathBuf,
+    session_id: String,
+    /// The journal of the session (`/rewind`, `/fork`, `/export`, `/copy` read it).
+    journal: Option<PathBuf>,
+    /// Where `/export` must not write.
+    guard: PathGuard,
+    trust_command: super::trust::TrustCommand,
+    /// What `/status` tells about the session.
+    status: StatusFacts,
+    /// The session's command sandbox (`/diff` runs git under it when it is active).
+    command_sandbox: Arc<naparnik_core::sandbox::CommandSandbox>,
+    /// Runs the `!tool(...)` calls of skills (in the engine, with its live policy).
+    skill_tools: naparnik_core::engine::SkillTools,
+    /// `git`, resolved at the first `/diff`.
+    git: Option<PathBuf>,
+    context: naparnik_core::context_report::ContextSources,
+    rules: Arc<naparnik_core::rules::Rules>,
+}
+
+fn rewind_entry(point: &naparnik_core::rewind::Point) -> RewindEntry {
+    RewindEntry {
+        message: point.message,
+        label: rewind::label(point),
+    }
+}
+
+impl Host {
+    pub(super) fn new(ctx: &Context, session: &Session) -> Self {
+        let config = &ctx.config;
+        Self {
+            client: Arc::clone(&session.client),
+            base_url: config.settings.base_url.clone(),
+            tools: session.tools.clone(),
+            mcp: Arc::clone(&session.mcp),
+            hooks: Arc::clone(&session.hooks),
+            server_auto_accept: config.settings.server_tools.auto_accept.clone(),
+            data: ctx.dirs.data.clone(),
+            user_file: config.user_file.path.clone(),
+            config_files: super::config_list::Files::of(config),
+            cwd: ctx.cwd.clone(),
+            project_root: config.project_root.clone(),
+            session_id: session.session_id.clone(),
+            journal: session.journal_path.clone(),
+            guard: session.handle.policy.borrow().guard().clone(),
+            trust_command: super::trust::TrustCommand::new(ctx),
+            status: StatusFacts::new(ctx, session),
+            command_sandbox: Arc::clone(&session.sandbox),
+            skill_tools: session.handle.skill_tools.clone(),
+            git: None,
+            context: session.context.clone(),
+            rules: Arc::clone(&session.rules),
+        }
+    }
+
+    /// Answers the requests until either channel closes.
+    pub(super) async fn serve(
+        mut self,
+        mut requests: UnboundedReceiver<HostRequest>,
+        replies: UnboundedSender<HostReply>,
+    ) {
+        // One at a time and in order: the last selection is the one that stays.
+        let (copies, mut selected) = tokio::sync::mpsc::unbounded_channel();
+        let copied = replies.clone();
+        tokio::spawn(async move {
+            while let Some(text) = selected.recv().await {
+                let end = clipboard::copy(&SystemEnv, text).await;
+                let _ = copied.send(HostReply::Copied(end));
+            }
+        });
+        while let Some(request) = requests.recv().await {
+            if let HostRequest::Copy(text) = request {
+                let _ = copies.send(text);
+                continue;
+            }
+            if let HostRequest::SkillTools(expansion) = request {
+                // The engine serves it between turns: on a task of its own, so the other
+                // requests are not held up meanwhile.
+                let skill_tools = self.skill_tools.clone();
+                let replies = replies.clone();
+                tokio::spawn(async move {
+                    let (results, warnings) =
+                        crate::workmate::tool_results(&skill_tools, &expansion).await;
+                    let _ = replies.send(HostReply::SkillResults { results, warnings });
+                });
+                continue;
+            }
+            let reply = self.answer(request).await;
+            if replies.send(reply).is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn answer(&mut self, request: HostRequest) -> HostReply {
+        match request {
+            HostRequest::Budget => match self.client.budget().await {
+                Ok(b) => HostReply::Text(budget::render(&b)),
+                Err(e) => HostReply::Error(describe_api_error(&e)),
+            },
+            HostRequest::Tools => {
+                HostReply::Text(tools_text(&self.tools, &self.server_auto_accept))
+            }
+            HostRequest::Mcp => {
+                HostReply::Text(crate::mcp::manager_text(&self.mcp).trim_end().to_owned())
+            }
+            HostRequest::Hooks => HostReply::Text(crate::hooks::status_text(&self.hooks)),
+            HostRequest::SaveTheme(theme) => super::look::reply(&self.user_file, theme),
+            HostRequest::Config { set, list } => self.config_files.reply(set, list),
+            HostRequest::Sessions => match self.sessions().await {
+                Ok(sessions) if sessions.is_empty() => {
+                    HostReply::Text(text::SESSIONS_NONE.to_owned())
+                }
+                Ok(sessions) => HostReply::Text(history::table(&sessions)),
+                Err(e) => HostReply::Error(e),
+            },
+            HostRequest::Status(snapshot) => HostReply::Text(self.status.report(&snapshot).await),
+            HostRequest::Agents => HostReply::Text(self.status.agents()),
+            HostRequest::Memory(words) => self.memory(&words),
+            HostRequest::Trust(arg) => HostReply::Text(self.trust_command.run(&arg)),
+            HostRequest::TrustQuestion => self.trust_command.question(),
+            HostRequest::TrustAnswer(yes) => self.trust_command.answer(yes),
+            HostRequest::Diff => self.diff(false).await,
+            HostRequest::DiffFiles => self.diff(true).await,
+            HostRequest::Fork => self.fork().await,
+            HostRequest::Export(file) => self.export(&file).await,
+            HostRequest::CopyLast(what) => self.copy_last(what).await,
+            HostRequest::Context { all, usage } => {
+                HostReply::Text(self.context.report(usage, all).await)
+            }
+            HostRequest::SkillTools(expansion) => {
+                let (results, warnings) =
+                    crate::workmate::tool_results(&self.skill_tools, &expansion).await;
+                HostReply::SkillResults { results, warnings }
+            }
+            HostRequest::Copy(text) => HostReply::Copied(clipboard::copy(&SystemEnv, text).await),
+            HostRequest::RewindList => match rewind::list(self.journal.as_deref()).await {
+                Ok(points) => HostReply::RewindList(points.iter().map(rewind_entry).collect()),
+                Err(e) => HostReply::Error(e),
+            },
+            HostRequest::RewindOffer(message) => {
+                match rewind::offer(self.journal.as_deref(), message).await {
+                    Ok(offer) => HostReply::RewindOffer(Box::new(offer)),
+                    Err(e) => HostReply::Error(e),
+                }
+            }
+            HostRequest::ResumeList => match self.sessions().await {
+                Ok(sessions) => HostReply::ResumeList(
+                    history::of_project(sessions, &self.project_root, &self.session_id)
+                        .iter()
+                        .map(|s| ResumeEntry {
+                            session_id: s.session_id.clone(),
+                            path: s.path.clone(),
+                            label: history::label(s),
+                            search: history::search_text(s),
+                        })
+                        .collect(),
+                ),
+                Err(e) => HostReply::Error(e),
+            },
+            HostRequest::DeleteSession(path) => {
+                let server = self.client.as_ref();
+                session_admin::delete_listed(&self.data, &self.base_url, server, path).await
+            }
+            HostRequest::ArchiveSession(path) => session_admin::archive_listed(&self.data, path),
+        }
+    }
+
+    /// `/memory`: the files to choose from; with words, a line for the user's own file.
+    fn memory(&self, words: &str) -> HostReply {
+        if !words.is_empty() {
+            let answer = self.rules.remember(words);
+            return answer.map_or_else(HostReply::Error, HostReply::Text);
+        }
+        let found = self.rules.files();
+        let entry = |(label, path)| RuleEntry { label, path };
+        HostReply::RuleFiles {
+            report: found.report,
+            files: found.files.into_iter().map(entry).collect(),
+        }
+    }
+
+    async fn sessions(&self) -> Result<Vec<naparnik_core::session::JournalSummary>, String> {
+        let data = self.data.clone();
+        tokio::task::spawn_blocking(move || list_sessions(&data))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// `/diff`: `git diff --stat` of the project, or with `files` the patch and the untracked
+    /// files (see [`diff`] for the hardening).
+    async fn diff(&mut self, files: bool) -> HostReply {
+        let path = std::env::var_os("PATH");
+        if files {
+            return self.diff_files(path.as_deref()).await;
+        }
+        let (root, sandbox) = (&self.project_root, &self.command_sandbox);
+        let show = diff::Show::Stat;
+        let git = &mut self.git;
+        let start = diff::start(git, path.as_deref(), &self.cwd, root, sandbox, show);
+        let cmd = match start.await {
+            diff::Start::Run(cmd) => cmd,
+            diff::Start::NotGit => return HostReply::Text(text::REPL_DIFF_NOT_GIT.to_owned()),
+            diff::Start::Error(message) => return HostReply::Error(message),
+        };
+        match output_within(cmd, DIFF_TIMEOUT).await {
+            Some(Ok(output)) => HostReply::Text(diff::diff_text(&output)),
+            Some(Err(e)) => HostReply::Error(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
+            None => HostReply::Error(diff::timed_out(DIFF_TIMEOUT)),
+        }
+    }
+
+    async fn diff_files(&mut self, path: Option<&OsStr>) -> HostReply {
+        let of = diff::Project {
+            path,
+            cwd: &self.cwd,
+            root: &self.project_root,
+            sandbox: &self.command_sandbox,
+            limit: DIFF_TIMEOUT,
+        };
+        match diff::changes(&mut self.git, &of).await {
+            Ok(changes) => HostReply::Diff {
+                patch: changes.patch,
+                untracked: changes.untracked,
+            },
+            Err(diff::Refused::NotGit) => HostReply::Text(text::REPL_DIFF_NOT_GIT.to_owned()),
+            Err(diff::Refused::Error(message)) => HostReply::Error(message),
+        }
+    }
+
+    async fn fork(&self) -> HostReply {
+        match journal_commands::fork(&self.data, self.journal.as_deref()).await {
+            Ok(forked) => HostReply::Forked {
+                entry: ResumeEntry {
+                    session_id: forked.session_id,
+                    path: forked.path,
+                    label: String::new(),
+                    search: String::new(),
+                },
+                note: forked.note,
+            },
+            Err(e) => HostReply::Error(e),
+        }
+    }
+
+    async fn export(&self, file: &str) -> HostReply {
+        let what = Export {
+            file,
+            cwd: &self.cwd,
+            project_root: &self.project_root,
+        };
+        match journal_commands::export(self.journal.as_deref(), what, &self.guard).await {
+            Ok(line) => HostReply::Text(line),
+            Err(e) => HostReply::Error(e),
+        }
+    }
+
+    async fn copy_last(&self, what: CopyWhat) -> HostReply {
+        match journal_commands::copy_text(self.journal.as_deref(), what).await {
+            Ok((content, warning)) => HostReply::CopiedLast {
+                copied: clipboard::copy(&SystemEnv, content).await,
+                warning,
+            },
+            Err(e) => HostReply::Text(e),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A `git` that hangs does not hold `/diff` (and every later command) forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_does_not_finish_is_given_up_after_the_limit() {
+        let mut slow = tokio::process::Command::new("sleep");
+        slow.arg("30").kill_on_drop(true);
+        let started = std::time::Instant::now();
+        assert!(
+            output_within(slow, Duration::from_millis(200))
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let quick = tokio::process::Command::new("true");
+        let output = output_within(quick, Duration::from_secs(10)).await;
+        assert!(matches!(output, Some(Ok(o)) if o.status.success()));
+    }
+}

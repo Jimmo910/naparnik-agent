@@ -1,0 +1,85 @@
+//! `accepted` or `rejected` for a call of one of the server's own tools.
+
+use naparnik_api::{ToolCall, ToolStatus};
+
+use super::{State, Stop, ToolQuestion, TurnStats, server_summary};
+use crate::protocol::{ApprovalKind, Decision, Event, ToolKind};
+use crate::refusal::Note;
+use crate::server_tools::decision::Decision as ServerDecision;
+use crate::{model_text, server_tools, text};
+
+impl State {
+    pub(super) async fn decide_server(
+        &mut self,
+        call: &ToolCall,
+        stats: &mut TurnStats,
+    ) -> Result<(), Stop> {
+        let summary = server_summary(call);
+        self.emit(Event::ToolCallStarted {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            summary: summary.clone(),
+            kind: ToolKind::Server,
+        });
+        if call.name == server_tools::RENAME_CHAT && self.title_by_user {
+            self.keep_title(&call.id);
+            return Ok(());
+        }
+        let route = self.server.decide(&self.policy, &call.name);
+        if route == ServerDecision::Reject {
+            self.reject(&call.id, Note::NonInteractive.texts(), stats);
+            return Ok(());
+        }
+        if let Some(refusal) = self.server_hook_refusal(call).await? {
+            self.reject(&call.id, refusal, stats);
+            return Ok(());
+        }
+        if route == ServerDecision::Accept {
+            self.accept(&call.id, stats);
+            return Ok(());
+        }
+        if let ServerDecision::Limit(limit) = route {
+            // The in-a-row limit: continue (the answer resets the count) or stop the turn.
+            let decision = self
+                .ask(
+                    Some(call.id.clone()),
+                    ToolQuestion {
+                        reason: Some(text::server_limit(limit)),
+                        ..ToolQuestion::new(ApprovalKind::ServerToolLimit, summary)
+                    },
+                )
+                .await?;
+            if decision.allows() {
+                self.accept(&call.id, stats);
+                return Ok(());
+            }
+            stats.denied += 1;
+            stats.stopped = true;
+            return Err(Stop::Declined(Note::ServerLimit));
+        }
+        let decision = self
+            .ask(
+                Some(call.id.clone()),
+                ToolQuestion::new(ApprovalKind::ServerTool, summary),
+            )
+            .await?;
+        if decision == Decision::AllowAlways {
+            self.server.remember(call.name.clone());
+        }
+        if decision.allows() {
+            self.accept(&call.id, stats);
+        } else {
+            let comment = decision.into_comment();
+            self.reject(&call.id, Note::user_comment(comment), stats);
+        }
+        Ok(())
+    }
+
+    /// `RenameChat` after the user's `/rename`: refused, so the server's title stays too. Not
+    /// counted as a denied call: nobody was asked and nothing of the task was held back.
+    fn keep_title(&mut self, call_id: &str) {
+        let model = Some(model_text::TITLE_IS_THE_USERS.to_owned());
+        let screen = (Some(crate::session::text::TITLE_KEPT.to_owned()), false);
+        self.finish(call_id, ToolStatus::Rejected, model, screen);
+    }
+}

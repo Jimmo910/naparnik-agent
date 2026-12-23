@@ -1,0 +1,352 @@
+//! Rule files during a session: changes, subdirectories, limits, `/memory`.
+
+use super::*;
+use crate::workmate::Level;
+
+struct Project {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn project() -> Project {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    write(&base.join("proj/AGENTS.md"), "root rules");
+    write(&base.join("proj/sub/AGENTS.md"), "sub rules");
+    write(&base.join("proj/sub/.workmate/WORKMATE.md"), "sub workmate");
+    write(&base.join("proj/sub/deep/a.rs"), "x");
+    write(&base.join("proj/main.rs"), "x");
+    Project { _tmp: tmp, base }
+}
+
+impl Project {
+    fn path(&self, rel: &str) -> PathBuf {
+        self.base.join("proj").join(rel)
+    }
+
+    fn memory(&self) -> PathBuf {
+        self.base.join("data/memory/id/MEMORY.md")
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            project_root: self.base.join("proj"),
+            cwd: self.base.join("proj"),
+            user_config_dir: self.base.join("config"),
+            workmate: Some(Locations {
+                project: self.base.join("proj"),
+                ..Locations::default()
+            }),
+            memory: Some(self.memory()),
+            trusted: true,
+            protected: Vec::new(),
+        }
+    }
+
+    /// After the first message.
+    fn started(&self) -> Rules {
+        let (rules, _) = Rules::open(self.place());
+        rules.refresh(true);
+        rules.taken();
+        rules
+    }
+}
+
+/// The rules a successful call that names `path` adds.
+fn call(rules: &Rules, path: PathBuf) -> String {
+    rules.touch("c1", vec![path]);
+    rules.for_call("c1").text.unwrap_or_default()
+}
+
+fn names(files: &[InstructionFile]) -> Vec<&str> {
+    files.iter().map(|file| file.text.as_str()).collect()
+}
+
+#[test]
+fn only_changed_files_are_sent_again() {
+    let project = project();
+    let (rules, start) = Rules::open(project.place());
+    assert_eq!(names(&start.files), ["root rules"]);
+    let first = rules.refresh(true);
+    assert_eq!(names(&first.files), ["root rules"]);
+    assert_eq!(first.update, None);
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+
+    write(&project.path("AGENTS.md"), "new root rules");
+    rules.remember("Пиши тесты").unwrap();
+    // Not sent (the message failed): due again.
+    for _ in 0..2 {
+        let update = rules.refresh(false).update.unwrap();
+        assert!(update.contains("new root rules"), "{update}");
+        assert!(update.contains("- Пиши тесты"), "{update}");
+    }
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+
+    fs::write(project.path("AGENTS.md"), "").unwrap();
+    let fresh = rules.refresh(false);
+    let update = fresh.update.unwrap();
+    assert!(update.contains("no longer apply"), "{update}");
+    assert!(!update.contains("Пиши тесты"), "{update}");
+    assert_eq!(fresh.changed, [project.path("AGENTS.md")]);
+}
+
+#[test]
+fn rules_of_subdirectories_are_added_once() {
+    let project = project();
+    let rules = project.started();
+    assert_eq!(call(&rules, project.path("main.rs")), "");
+    assert_eq!(call(&rules, project.path("sub")), "", "not a file");
+    assert_eq!(call(&rules, project.path("sub/none.rs")), "", "no file");
+    let added = call(&rules, project.path("sub/deep/a.rs"));
+    let (first, second) = (added.find("sub rules"), added.find("sub workmate"));
+    assert!(first.is_some() && first < second, "{added}");
+    assert!(!added.contains("root rules"), "{added}");
+    assert_eq!(call(&rules, project.path("sub/deep/a.rs")), "");
+    let loaded = rules.loaded();
+    assert_eq!(
+        names(&loaded.files),
+        ["root rules", "sub rules", "sub workmate"]
+    );
+
+    write(&project.path("sub/AGENTS.md"), "other sub rules");
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("other sub rules"), "{update}");
+    assert!(!update.contains("sub workmate"), "{update}");
+    rules.taken();
+    rules.forget();
+    assert!(call(&rules, project.path("sub/deep/a.rs")).contains("other sub rules"));
+}
+
+/// macOS and Windows: the settings directory, which is protected, is also that of the data. The
+/// user's own file is read; its neighbours, a link in its place and the protected rules of a
+/// subdirectory are not.
+#[test]
+fn protected_places_are_closed_to_rules_but_for_the_own_file() {
+    let project = project();
+    write(&project.memory(), "own rules");
+    write(&project.base.join("data/WORKMATE.md"), "private");
+    let place = Place {
+        protected: vec![project.base.join("data"), project.path("sub")],
+        ..project.place()
+    };
+    let (rules, start) = Rules::open(place);
+    assert_eq!(names(&start.files), ["root rules", "own rules"]);
+    assert_eq!(start.warnings, Vec::<String>::new());
+    rules.refresh(true);
+    rules.taken();
+    assert_eq!(call(&rules, project.path("sub/deep/a.rs")), "");
+    #[cfg(unix)]
+    {
+        let private = project.base.join("data/WORKMATE.md");
+        fs::rename(project.memory(), project.base.join("old.md")).unwrap();
+        std::os::unix::fs::symlink(private, project.memory()).unwrap();
+        let found = rules.loaded();
+        assert_eq!(names(&found.files), ["root rules"]);
+        assert!(found.warnings[0].contains("файл с секретами"), "{found:?}");
+    }
+}
+
+#[test]
+fn an_untrusted_project_adds_nothing() {
+    let project = project();
+    let place = Place {
+        trusted: false,
+        ..project.place()
+    };
+    let (rules, _) = Rules::open(place);
+    assert_eq!(call(&rules, project.path("sub/deep/a.rs")), "");
+    assert!(rules.files().report.contains("не доверенный"));
+}
+
+/// Files outside the project have no rules for it, also by `..`; those of the way to the current
+/// directory are in the preamble.
+#[test]
+fn only_directories_below_the_project_count() {
+    let project = project();
+    write(&project.base.join("lib/AGENTS.md"), "lib rules");
+    write(&project.base.join("lib/src/AGENTS.md"), "lib src rules");
+    write(&project.base.join("lib/src/b.rs"), "x");
+    let rules = project.started();
+    for path in ["../lib/src/b.rs", "sub/../../lib/src/b.rs"] {
+        assert_eq!(call(&rules, project.path(path)), "", "{path}");
+    }
+    assert!(call(&rules, project.path("sub/../sub/deep/a.rs")).contains("sub rules"));
+
+    let (inside, _) = Rules::open(Place {
+        cwd: project.path("sub"),
+        ..project.place()
+    });
+    inside.refresh(true);
+    inside.taken();
+    assert_eq!(call(&inside, project.path("sub/deep/a.rs")), "");
+}
+
+/// The copy an agent works in: its own state, and what the preamble has from the original is not
+/// added from the copy.
+#[test]
+fn an_agent_gets_the_rules_anew_and_from_its_copy() {
+    let project = project();
+    let rules = project.started();
+    call(&rules, project.path("sub/deep/a.rs"));
+    let copy = project.base.join("copy");
+    write(&copy.join("AGENTS.md"), "copy root rules");
+    write(&copy.join("sub/AGENTS.md"), "copy sub rules");
+    write(&copy.join("sub/a.rs"), "x");
+    let agent = rules.for_agent(&copy);
+    assert_eq!(names(&agent.refresh(true).files), ["root rules"]);
+    agent.taken();
+    let added = call(&agent, copy.join("sub/a.rs"));
+    assert!(added.contains("copy sub rules"), "{added}");
+    assert!(!added.contains("copy root rules"), "{added}");
+    assert_eq!(call(&agent, project.path("sub/deep/a.rs")), "");
+}
+
+/// The copies lie in the program's directory, on macOS and Windows that of the settings too: the
+/// rules of the copy are read, those of the program and of another copy are not.
+#[test]
+fn an_agent_gets_the_rules_of_a_copy_in_the_protected_directory() {
+    let project = project();
+    let own = project.base.join("data");
+    let (copy, other) = (own.join("agents/s/a"), own.join("agents/s/b"));
+    for dir in [&copy, &other] {
+        write(&dir.join("sub/AGENTS.md"), "copy sub rules");
+        write(&dir.join("sub/a.rs"), "x");
+        write(&dir.join("closed/AGENTS.md"), "closed rules");
+        write(&dir.join("closed/a.rs"), "x");
+    }
+    let place = Place {
+        protected: vec![own.clone(), copy.join("closed")],
+        ..project.place()
+    };
+    let (rules, _) = Rules::open(place);
+    let agent = rules.for_agent(&copy);
+    agent.refresh(true);
+    agent.taken();
+    let added = call(&agent, copy.join("sub/a.rs"));
+    assert!(added.contains("copy sub rules"), "{added}");
+    assert!(names(&agent.loaded().files).contains(&"copy sub rules"));
+    for path in [copy.join("closed/a.rs"), other.join("sub/a.rs")] {
+        assert_eq!(call(&agent, path.clone()), "", "{}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        write(&own.join("private.md"), "private");
+        write(&copy.join("linked/a.rs"), "x");
+        let link = copy.join("linked/AGENTS.md");
+        std::os::unix::fs::symlink(own.join("private.md"), link).unwrap();
+        assert_eq!(call(&agent, copy.join("linked/a.rs")), "");
+    }
+}
+
+#[test]
+fn all_rules_together_stay_within_the_limit() {
+    let project = project();
+    write(
+        &project.path("AGENTS.md"),
+        &"a".repeat(INSTRUCTIONS_MAX_CHARS - 10),
+    );
+    let rules = project.started();
+    write(&project.path("sub/AGENTS.md"), &"b".repeat(100));
+    let added = call(&rules, project.path("sub/deep/a.rs"));
+    assert_eq!(added.matches("bb").count(), 5, "{added}");
+    assert!(added.contains("instructions cut"), "{added}");
+    assert!(!added.contains("sub workmate"), "{added}");
+    // An update has the room that the files before it leave.
+    write(&project.path("sub/AGENTS.md"), &"c".repeat(100));
+    let update = rules.refresh(false).update.unwrap();
+    assert_eq!(update.matches("cc").count(), 5, "{update}");
+    let files = rules.files();
+    assert!(
+        files.report.contains("вошло не целиком"),
+        "{}",
+        files.report
+    );
+    let answer = rules.remember("Последнее правило").unwrap();
+    assert!(answer.contains("Записано"), "{answer}");
+}
+
+#[test]
+fn memory_adds_a_line_once() {
+    let project = project();
+    let rules = project.started();
+    let files = rules.files();
+    assert_eq!(files.files.last().unwrap().1, project.memory());
+    assert!(!project.memory().exists(), "looking creates nothing");
+    let added = rules.remember("  Отвечай \n коротко ").unwrap();
+    assert!(added.contains("\"Отвечай коротко\""), "{added}");
+    assert!(added.contains("MEMORY.md"), "{added}");
+    for again in ["Отвечай коротко", "- Отвечай  коротко"] {
+        assert!(rules.remember(again).unwrap().contains("уже есть"));
+    }
+    // A file edited by hand without a line end.
+    fs::write(project.memory(), "- Отвечай коротко\nсвоё").unwrap();
+    rules.remember("Второе").unwrap();
+    let text = fs::read_to_string(project.memory()).unwrap();
+    assert_eq!(text, "- Отвечай коротко\nсвоё\n- Второе\n");
+    let last = rules.loaded().files.pop().unwrap();
+    assert_eq!(last.kind, InstructionKind::Memory);
+    assert!(!project.path(".git").exists() && !project.path("MEMORY.md").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(project.memory()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn the_list_says_what_is_not_loaded() {
+    let project = project();
+    write(&project.path(".workmate/WORKMATE.md"), " \n");
+    let rules = project.started();
+    let files = rules.files();
+    assert!(files.report.contains("пустой"), "{}", files.report);
+    assert_eq!(files.files.len(), 2, "{files:?}");
+    assert!(files.files[0].0.contains("AGENTS.md"));
+    let kind = InstructionKind::Workmate(Level::Project);
+    assert!(!rules.loaded().files.iter().any(|file| file.kind == kind));
+}
+
+/// Links out of the project and secrets are refused, each with one warning.
+#[cfg(unix)]
+#[test]
+fn links_out_and_secrets_are_refused() {
+    use std::os::unix::fs::symlink;
+    let project = project();
+    write(&project.base.join("lib/rules.md"), "foreign rules");
+    write(&project.path("keys/.env"), "KEY=1");
+    write(&project.path("keys/a.rs"), "x");
+    symlink(project.path("keys/.env"), project.path("keys/AGENTS.md")).unwrap();
+    write(&project.path("out/a.rs"), "x");
+    symlink(
+        project.base.join("lib/rules.md"),
+        project.path("out/AGENTS.md"),
+    )
+    .unwrap();
+    symlink(project.base.join("lib"), project.path("linked")).unwrap();
+    write(&project.base.join("lib/AGENTS.md"), "foreign agents");
+    let rules = project.started();
+    for (path, why) in [("keys/a.rs", "секрет"), ("out/a.rs", "за пределы")] {
+        rules.touch("c1", vec![project.path(path)]);
+        let below = rules.for_call("c1");
+        assert_eq!(below.text, None, "{path}");
+        assert_eq!(below.warnings.len(), 1, "{path}");
+        assert!(below.warnings[0].contains(why), "{:?}", below.warnings);
+        rules.touch("c2", vec![project.path(path)]);
+        assert!(rules.for_call("c2").warnings.is_empty(), "once");
+    }
+    assert_eq!(call(&rules, project.path("linked/rules.md")), "");
+    // A loaded file replaced by a link out: its rules are withdrawn.
+    fs::rename(project.path("AGENTS.md"), project.path("old.md")).unwrap();
+    symlink(project.base.join("lib/rules.md"), project.path("AGENTS.md")).unwrap();
+    let fresh = rules.refresh(false);
+    assert!(fresh.update.unwrap().contains("no longer apply"));
+    assert_eq!(fresh.warnings.len(), 1);
+}

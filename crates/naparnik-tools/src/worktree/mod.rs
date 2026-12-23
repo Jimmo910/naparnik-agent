@@ -1,0 +1,402 @@
+//! Detached worktrees for code agents. Use a private session directory outside the
+//! repository as parent. Keep the id for explicit recovery after a crash.
+//! Like all linked Git worktrees these share repository metadata, including refs.
+mod git;
+pub mod named;
+#[cfg(test)]
+mod tests;
+
+use git::{Git, Step};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Held while Git changes the registrations of worktrees: `add`, `list` and `remove` read the files
+/// of all of them and fail on one that another Git is just writing.
+static REGISTRATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("git executable not found on PATH")]
+    MissingGit,
+    #[error("not a Git repository")]
+    NotRepository,
+    #[error("bare Git repository")]
+    Bare,
+    #[error("repository has no commits")]
+    NoCommits,
+    #[error("worktree ownership check failed")]
+    Ownership,
+    /// Something else has the place of a named copy.
+    #[error("{} is in the way", .0.display())]
+    Taken(PathBuf),
+    /// Something else has the branch of a named copy.
+    #[error("branch {0} exists")]
+    Branch(String),
+    /// The making of a named copy was interrupted, and files of the user are in it.
+    #[error("{} is not complete and holds files that are not in its commit", .0.display())]
+    Unfinished(PathBuf),
+    /// Work appeared in a named copy that was to be removed.
+    #[error("the copy has changed")]
+    Changed,
+    /// Without its reflog the commits left behind in a named copy cannot be seen.
+    #[error("the copy has no reflog")]
+    NoReflog,
+    /// A partial clone without the objects needed; nothing is fetched.
+    #[error("objects are missing in the partial clone")]
+    MissingObjects,
+    #[error("git cancelled")]
+    Cancelled,
+    #[error("git timed out")]
+    Timeout,
+    #[error("git: {0}")]
+    Git(String),
+    #[error("patch does not apply: {0}")]
+    Conflict(String),
+    /// Git reported success, but not all of the patch is in the project.
+    #[error("only a part of the patch was applied: {0}")]
+    Partial(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl Error {
+    /// Says nothing about the repository (a slow network folder, a busy file): [`create`] may
+    /// still work.
+    pub fn is_inconclusive(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Cancelled | Self::Io(_))
+    }
+}
+
+#[derive(Debug)]
+pub struct Worktree {
+    root: PathBuf,
+    project: PathBuf,
+    source: PathBuf,
+    id: String,
+    base: String,
+    pub untracked_count: usize,
+    pub untracked_names: Vec<String>,
+}
+
+impl Worktree {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+}
+
+#[derive(Debug)]
+pub struct Patch {
+    pub bytes: Vec<u8>,
+    pub files: Vec<Change>,
+}
+
+/// Renames appear as deletion plus addition. Both counts are None for binary data.
+#[derive(Debug)]
+pub struct Change {
+    pub path: String,
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| Error::Git("non-UTF-8 git output".into()))
+}
+
+fn fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|&b| b == 0).filter(|field| !field.is_empty())
+}
+
+// Even stash create can refresh the caller's index. Use a byte copy for both
+// snapshotting and staging, including when the caller itself is a linked worktree.
+// The copy keeps the time of the original: Git compares the content of files that are not older
+// than the index. With a later time an edit of the same length made in the tick of the index would
+// be taken for no change.
+async fn copy_index(git: &mut Git<'_>) -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let path = git.line(&["rev-parse", "--git-path", "index"]).await?;
+    let index = dir.path().join("index");
+    let mut original = fs::File::open(git.root.join(path))?;
+    let mut copy = fs::File::create(&index)?;
+    std::io::copy(&mut original, &mut copy)?;
+    copy.set_modified(original.metadata()?.modified()?)?;
+    git.index = Some(index);
+    Ok(dir)
+}
+
+const PREFIX: &str = "naparnik-";
+
+/// How long [`check`] may take: it runs before a message and a question.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The repository of a project that [`create`] can copy.
+struct Source<'a> {
+    git: Git<'a>,
+    /// The project below the top of the repository.
+    relative: PathBuf,
+    head: String,
+}
+
+impl<'a> Source<'a> {
+    async fn open(
+        project_root: &Path,
+        parent_dir: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let git = Git::open(project_root, cancel).await?;
+        let top = git.root.canonicalize()?;
+        let relative = project_root
+            .canonicalize()?
+            .strip_prefix(&top)
+            .map_err(|_| Error::NotRepository)?
+            .to_owned();
+        // The directory itself may not be made yet.
+        let mut parents = parent_dir.ancestors();
+        if parents
+            .find_map(|dir| dir.canonicalize().ok())
+            .is_some_and(|dir| dir.starts_with(&top))
+        {
+            return Err(Error::Ownership);
+        }
+        let head = match git.line(&["rev-parse", "--verify", "HEAD"]).await {
+            Err(Error::Git(_)) => return Err(Error::NoCommits),
+            other => other?,
+        };
+        Ok(Self {
+            git,
+            relative,
+            head,
+        })
+    }
+}
+
+/// Whether [`create`] would find a repository it can copy into `parent_dir`. Changes nothing.
+pub async fn check(project_root: &Path, parent_dir: &Path) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let source = Source::open(project_root, parent_dir, &cancel);
+    let source = tokio::time::timeout(CHECK_TIMEOUT, source).await;
+    source.map_err(|_| Error::Timeout)?.map(|_| ())
+}
+
+/// Snapshot the tracked working state, leaving untracked files in the original.
+pub async fn create(
+    project_root: &Path,
+    parent_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Worktree> {
+    let Source {
+        mut git,
+        relative,
+        head,
+    } = Source::open(project_root, parent_dir, cancel).await?;
+    let _index = copy_index(&mut git).await?;
+    let others = git
+        .run(&["ls-files", "--others", "--exclude-standard", "-z"])
+        .await?;
+    let untracked_count = fields(&others).count();
+    let untracked_names = fields(&others)
+        .take(10)
+        .map(|v| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    let stash = git.line(&["stash", "create"]).await?;
+    let base = if stash.is_empty() { head } else { stash };
+    git.index = None;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(PREFIX).rand_bytes(16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir_in(std::path::absolute(parent_dir)?)?;
+    let path = dir.path().to_str().ok_or(Error::Ownership)?;
+    let id = dir
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Error::Ownership)?
+        .to_owned();
+    let added = {
+        let _one_at_a_time = REGISTRATIONS.lock().await;
+        git.run(&[
+            "worktree", "add", "--detach", "--lock", "--reason", &id, path, &base,
+        ])
+        .await
+    };
+    if let Err(err) = added {
+        // An interrupted Git can leave a locked registration even without a checkout.
+        drop(dir);
+        let cleanup = CancellationToken::new();
+        let _ = remove_stale(&git.root, parent_dir, &id, &cleanup).await;
+        return Err(err);
+    }
+    let root = dir.keep();
+    let wt = Worktree {
+        project: root.join(&relative),
+        root,
+        source: git.root,
+        id,
+        base,
+        untracked_count,
+        untracked_names,
+    };
+    if let Err(error) = make_project(&wt.root, &relative) {
+        remove(&wt, &CancellationToken::new()).await?;
+        return Err(error.into());
+    }
+    Ok(wt)
+}
+
+/// Git does not track empty directories or directories containing only local files: the project
+/// `relative` to the top of the copy at `root` may be missing there.
+fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
+    if relative.as_os_str().is_empty() {
+        return Ok(());
+    }
+    cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?.create_dir_all(relative)
+}
+
+/// Capture the final files regardless of intermediate agent commits or staging.
+pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
+    let mut git = Git::open(&wt.root, cancel).await?;
+    if git.root.canonicalize()? != wt.root.canonicalize()? {
+        return Err(Error::Ownership);
+    }
+    let _index = copy_index(&mut git).await?;
+    git.run(&["add", "-A", "--", "."]).await?;
+    let mut args = vec![
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &wt.base,
+        "--binary",
+    ];
+    let bytes = git.run(&args).await?;
+    args.pop();
+    args.extend(["--numstat", "-z"]);
+    let stats = git.run(&args).await?;
+    let files = fields(&stats).map(change).collect::<Result<_>>()?;
+    Ok(Patch { bytes, files })
+}
+
+fn change(record: &[u8]) -> Result<Change> {
+    let mut parts = utf8(record)?.splitn(3, '\t');
+    let invalid = || Error::Git("invalid numstat".into());
+    let mut count = || match parts.next() {
+        Some("-") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(|_| invalid()),
+        None => Err(invalid()),
+    };
+    Ok(Change {
+        added: count()?,
+        removed: count()?,
+        path: parts.next().ok_or_else(invalid)?.to_owned(),
+    })
+}
+
+/// The top of the repository of `project_root` (canonical): where [`apply`] puts the files.
+pub async fn top(project_root: &Path, cancel: &CancellationToken) -> Result<PathBuf> {
+    let git = Git::open(project_root, cancel).await?;
+    Ok(git.root.canonicalize()?)
+}
+
+pub async fn check_apply(
+    project_root: &Path,
+    patch: &[u8],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    Git::open(project_root, cancel)
+        .await?
+        .patch(patch, Step::Check)
+        .await
+}
+
+/// Always repeat the check, even if a preview succeeded. Never update the index.
+/// Success means that the whole patch is in the project.
+pub async fn apply(project_root: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
+    let git = Git::open(project_root, cancel).await?;
+    for step in [Step::Check, Step::Apply, Step::Verify] {
+        git.patch(patch, step).await?;
+    }
+    Ok(())
+}
+
+pub async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
+    let parent = wt.root.parent().ok_or(Error::Ownership)?;
+    remove_stale(&wt.source, parent, &wt.id, cancel).await
+}
+
+/// Only remove an explicitly selected worktree with the original Git lock reason.
+/// Never globally prune or unlock a worktree.
+pub async fn remove_stale(
+    project_root: &Path,
+    parent_dir: &Path,
+    id: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if !id
+        .strip_prefix(PREFIX)
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(Error::Ownership);
+    }
+    let git = Git::open(project_root, cancel).await?;
+    let parent = parent_dir.canonicalize()?;
+    let root = parent.join(id);
+    match root.symlink_metadata() {
+        Ok(meta)
+            if meta.is_dir()
+                && root
+                    .join(".git")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file()) => {}
+        // A crash or manual move can leave just the locked Git entry.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(Error::Ownership),
+    }
+    let _one_at_a_time = REGISTRATIONS.lock().await;
+    match registration(&git, &parent, id).await? {
+        Some((path, about)) if about.contains(&format!("locked {id}")) => {
+            git.run(&["worktree", "remove", "--force", "--force", &path])
+                .await?;
+            Ok(())
+        }
+        _ => Err(Error::Ownership),
+    }
+}
+
+/// The worktree `name` in `parent` (canonical) as Git has registered it: its path and the lines
+/// about it.
+async fn registration(
+    git: &Git<'_>,
+    parent: &Path,
+    name: &str,
+) -> Result<Option<(String, Vec<String>)>> {
+    let list = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+    let found = utf8(&list)?.split("\0\0").find_map(|record| {
+        let mut lines = record.split('\0');
+        let path = lines.next()?.strip_prefix("worktree ")?;
+        let place = Path::new(path);
+        let here = place.file_name() == Some(name.as_ref())
+            && place.parent()?.canonicalize().ok()? == parent;
+        here.then(|| (path.to_owned(), lines.map(str::to_owned).collect()))
+    });
+    Ok(found)
+}

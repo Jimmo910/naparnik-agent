@@ -1,0 +1,78 @@
+{
+ "uuid": "00000000-0000-4000-8000-000000000a10",
+ "create_time": "2026-01-01T10:00:15.055000+00:00",
+ "skill_name": "public_api",
+ "title": null,
+ "details": {
+  "ui_language": "ru",
+  "script_language": "ru",
+  "programming_language": "1c"
+ },
+ "messages": [
+  {
+   "uuid": "00000000-0000-4000-8000-000000000a11",
+   "parent_uuid": null,
+   "role": "user",
+   "content": "Сделай на 1С функцию, которая перемножает два числа, и проверь её синтаксис инструментом проверки. Ответь кратко.",
+   "create_time": "2026-01-01T10:00:16.192000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000a12",
+   "parent_uuid": "00000000-0000-4000-8000-000000000a11",
+   "role": "assistant",
+   "content": {
+    "content": "",
+    "reasoning_content": "Short job: write the function, then run the checker on it.",
+    "tool_calls": [
+     {
+      "id": "chatcmpl-tool-0000000000000c08",
+      "function": {
+       "arguments": "{\"code\": \"Функция Произведение(Множитель1, Множитель2) Экспорт\\n\\tВозврат Множитель1 * Множитель2;\\nКонецФункции\"}",
+       "name": "mcp__syntax-checker__validate"
+      },
+      "type": "function"
+     }
+    ]
+   },
+   "create_time": "2026-01-01T10:00:17.329000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000a13",
+   "parent_uuid": "00000000-0000-4000-8000-000000000a12",
+   "role": "tool",
+   "content": {
+    "content": "{\"_meta\": null, \"content\": [{\"type\": \"text\", \"text\": \"{\\\"validation_result\\\": {\\\"uri\\\": \\\"file:///tmp/check.bsl\\\", \\\"fullPath\\\": \\\"/tmp/check.bsl\\\", \\\"version\\\": \\\"1767225610.1234567\\\", \\\"fileErrors\\\": []}, \\\"short_desc\\\": {\\\"ru\\\": \\\"Готово: ошибок 0, предупреждений 0\\\", \\\"en\\\": \\\"Done: 0 errors, 0 warnings\\\"}, \\\"description\\\": {\\\"ru\\\": \\\"Код 1С проверен, диагностик: 0\\\", \\\"en\\\": \\\"1C code checked, diagnostics: 0\\\"}}\", \"annotations\": null, \"_meta\": null}], \"structuredContent\": null, \"isError\": false}",
+    "tool_call_id": "chatcmpl-tool-0000000000000c08",
+    "name": "mcp__syntax-checker__validate",
+    "status": "ok",
+    "details": null,
+    "structured_content": {
+     "_meta": null,
+     "content": [
+      {
+       "text": "{\"validation_result\": {\"uri\": \"file:///tmp/check.bsl\", \"fullPath\": \"/tmp/check.bsl\", \"version\": \"1767225610.1234567\", \"fileErrors\": []}, \"short_desc\": {\"ru\": \"Готово: ошибок 0, предупреждений 0\", \"en\": \"Done: 0 errors, 0 warnings\"}, \"description\": {\"ru\": \"Код 1С проверен, диагностик: 0\", \"en\": \"1C code checked, diagnostics: 0\"}}",
+       "type": "text",
+       "_meta": null,
+       "annotations": null
+      }
+     ],
+     "isError": false,
+     "structuredContent": null
+    },
+    "attachments": null
+   },
+   "create_time": "2026-01-01T10:00:18.466000+00:00"
+  },
+  {
+   "uuid": "00000000-0000-4000-8000-000000000a14",
+   "parent_uuid": "00000000-0000-4000-8000-000000000a13",
+   "role": "assistant",
+   "content": {
+    "content": "```bsl\nФункция Произведение(Множитель1, Множитель2) Экспорт\n\tВозврат Множитель1 * Множитель2;\nКонецФункции\n```\n\nСинтаксис проверен: ошибок 0, предупреждений 0.",
+    "reasoning_content": null,
+    "tool_calls": null
+   },
+   "create_time": "2026-01-01T10:00:19.603000+00:00"
+  }
+ ]
+}

@@ -1,0 +1,38 @@
+//! What the user reads about `/rename`, `/fork`, `/export` and `/copy` (Russian).
+
+use crate::display::sanitize;
+
+pub(crate) const CMD_RENAME_ARGS: &str = "<название>";
+pub(crate) const CMD_RENAME: &str = "назвать сессию";
+pub(crate) const RENAME_USAGE: &str = "Укажите: /rename <название>";
+pub(crate) const CMD_FORK: &str = "продолжить разговор в новой сессии, прежняя остаётся";
+pub(crate) const CMD_EXPORT_ARGS: &str = "[файл]";
+pub(crate) const CMD_EXPORT: &str = "сохранить разговор в Markdown";
+pub(crate) const CMD_COPY_ARGS: &str = "[код]";
+pub(crate) const CMD_COPY: &str = "скопировать последний ответ (код - последний блок кода)";
+/// The argument of `/copy` for the last code block (`code` works too).
+pub(crate) const COPY_CODE_WORD: &str = "код";
+pub(crate) const COPY_USAGE: &str = "Укажите: /copy или /copy код";
+
+/// Headings of `/export` ([`super::markdown`]).
+pub(crate) const EXPORT_TITLE: &str = "Разговор с Напарником";
+pub(crate) const EXPORT_SESSION: &str = "Сессия";
+pub(crate) const EXPORT_NEW: &str = "Начат новый диалог.";
+pub(crate) const EXPORT_USER: &str = "Вы";
+pub(crate) const EXPORT_ASSISTANT: &str = "Напарник";
+
+/// The preview line of a `RenameChat` refused after `/rename`.
+pub(crate) const TITLE_KEPT: &str = "сессию назвали вы: название не меняется";
+pub(crate) const RENAME_STOPPED: &str = "запрос прерван";
+
+pub(crate) fn renamed(title: &str) -> String {
+    format!("Название сессии: {}", sanitize(title))
+}
+
+pub(crate) fn rename_failed(why: &str) -> String {
+    format!("название на сервере не изменено: {why}")
+}
+
+/// The note under `/sessions` in `/help`.
+pub(crate) const CMD_SESSIONS_NOTE: &str =
+    "удалить или в архив: naparnik sessions delete|archive ИД";

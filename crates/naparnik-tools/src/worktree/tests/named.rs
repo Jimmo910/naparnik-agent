@@ -1,0 +1,434 @@
+#![cfg(test)]
+//! The named copies of `--worktree`.
+use std::future::pending;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use naparnik_testkit::link_dir;
+
+use super::super::named::{Left, Named, find, is_name};
+use super::{Error, Path, Repo, fs, git};
+
+const NOTHING: Left = Left {
+    files: 0,
+    commits: 0,
+    hidden: 0,
+    operation: false,
+    submodules: false,
+    ignored: Vec::new(),
+    locked: None,
+};
+
+impl Repo {
+    async fn look(&self, project: &Path, name: &str) -> super::super::Result<Named> {
+        find(project, &self.root, &self.parent, name).await
+    }
+
+    async fn named(&self, project: &Path) -> Named {
+        let copy = self.look(project, "fix").await.unwrap();
+        copy.make(pending()).await.unwrap();
+        copy
+    }
+
+    fn commit(&self, name: &str) -> String {
+        let commit = git(&self.root, &["rev-parse", name]);
+        String::from_utf8(commit).unwrap().trim().to_owned()
+    }
+
+    /// What a start leaves that was killed while it wrote the files: the mark, the branch and a
+    /// part of the copy without an index.
+    fn half_made(&self) -> (PathBuf, PathBuf) {
+        let root = self.parent.join("fix");
+        let mark = self.parent.join(".fix.making");
+        fs::write(&mark, self.commit("HEAD")).unwrap();
+        let path = root.to_str().unwrap();
+        let args = ["worktree", "add", "-q", "--no-checkout", "-b"];
+        let args: Vec<&str> = args.into_iter().chain(["naparnik/fix", path]).collect();
+        git(&self.root, &args);
+        fs::write(root.join("other"), "original\n").unwrap();
+        (root, mark)
+    }
+
+    fn has_branch(&self) -> bool {
+        !git(&self.root, &["branch", "--list", "naparnik/fix"]).is_empty()
+    }
+}
+
+#[test]
+fn names() {
+    for name in ["fix", "a.b-c_1", "_x", "20261223T101010Z-abcdef"] {
+        assert!(is_name(name), "{name}");
+    }
+    let long = "x".repeat(65);
+    for name in [
+        "", ".", "..", "a/b", "a\\b", "-x", ".x", "x.", "a..b", "a b", "x.lock", "x.LOCK", "имя",
+        "a:b", &long,
+    ] {
+        assert!(!is_name(name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_without_work_goes_and_leaves_the_repository_as_it_was() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("other"), "mine\n").unwrap();
+    fs::write(repo.root.join("new"), "untracked\n").unwrap();
+    let before = repo.snapshot();
+    let copy = repo.named(&repo.root).await;
+    assert!(!copy.exists());
+    assert_eq!((copy.tracked, copy.uncommitted), (6, 2));
+    assert_eq!(copy.branch(), "naparnik/fix");
+    assert_eq!(copy.root(), repo.parent.join("fix"));
+    let head = git(copy.root(), &["symbolic-ref", "HEAD"]);
+    assert_eq!(head, b"refs/heads/naparnik/fix\n");
+    // The last commit, not the working state.
+    assert_eq!(fs::read(copy.root().join("other")).unwrap(), b"original\n");
+    assert!(!copy.root().join("new").exists());
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+    assert!(copy.remove().await.unwrap());
+    assert!(!copy.root().exists());
+    assert_eq!(repo.snapshot(), before);
+    assert!(fs::read_dir(&repo.parent).unwrap().next().is_none());
+}
+
+/// The original stands on the very commit of the copy without a branch: it is no base then.
+#[tokio::test]
+async fn commits_of_an_older_copy_count_until_another_branch_has_them() {
+    let repo = Repo::new();
+    let first = repo.named(&repo.root).await;
+    git(first.root(), &["commit", "-qm", "own", "--allow-empty"]);
+    let own = Left {
+        commits: 1,
+        ..NOTHING
+    };
+    git(&repo.root, &["checkout", "-q", "--detach", "naparnik/fix"]);
+    for start in [repo.root.as_path(), first.root()] {
+        let again = repo.named(start).await;
+        assert_eq!(again.left().await.unwrap(), own);
+        assert!(matches!(again.remove().await, Err(Error::Changed)));
+        assert!(repo.has_branch());
+    }
+    let commit = repo.commit("naparnik/fix");
+    git(&repo.root, &["update-ref", "refs/remotes/o/x", &commit]);
+    // Started inside, removed from the original.
+    let again = repo.named(first.root()).await;
+    assert_eq!(again.left().await.unwrap(), NOTHING);
+    assert!(again.remove().await.unwrap());
+    assert!(!again.root().exists() && !repo.has_branch());
+}
+
+/// An ignored file, a repository in an ignored directory and a link (on Windows a junction).
+#[tokio::test]
+async fn ignored_files_keep_the_copy_untouched() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    let target = repo.root.parent().unwrap().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "mine").unwrap();
+    fs::write(copy.root().join("env.skip"), "mine").unwrap();
+    let nested = copy.root().join("deps.skip");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    fs::write(nested.join("work"), "mine").unwrap();
+    let link = copy.root().join("link.skip");
+    link_dir(&target, &link).unwrap();
+    let left = copy.left().await.unwrap();
+    assert!(left.only_ignored(), "{left:?}");
+    let names = left.ignored.iter().map(|name| name.trim_end_matches('/'));
+    let names: Vec<&str> = names.collect();
+    assert_eq!(names, ["deps.skip", "env.skip", "link.skip"]);
+    assert!(matches!(copy.remove().await, Err(Error::Changed)));
+    for file in [
+        copy.root().join("env.skip"),
+        nested.join("work"),
+        link.join("keep"),
+    ] {
+        assert_eq!(fs::read(file).unwrap(), b"mine");
+    }
+    assert!(nested.join(".git").is_dir() && repo.has_branch());
+}
+
+#[tokio::test]
+async fn a_locked_copy_stays() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    let path = copy.root().to_str().unwrap();
+    git(&repo.root, &["worktree", "lock", "--reason", "mine", path]);
+    let left = copy.left().await.unwrap();
+    assert_eq!(left.locked.as_deref(), Some("mine"));
+    assert!(!left.is_nothing() && !left.only_ignored());
+    assert!(matches!(copy.remove().await, Err(Error::Changed)));
+    assert!(copy.root().is_dir() && repo.has_branch());
+}
+
+/// Commits that only a reflog of the copy still knows.
+#[tokio::test]
+async fn commits_left_behind_are_work() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    let root = copy.root();
+    git(root, &["commit", "-qm", "reset away", "--allow-empty"]);
+    git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(copy.left().await.unwrap().commits, 1);
+    git(root, &["checkout", "-q", "--detach"]);
+    git(root, &["commit", "-qm", "loose", "--allow-empty"]);
+    git(root, &["checkout", "-q", "naparnik/fix"]);
+    assert_eq!(copy.left().await.unwrap().commits, 2);
+    assert!(matches!(copy.remove().await, Err(Error::Changed)));
+    assert!(root.is_dir() && repo.has_branch());
+}
+
+/// Without its reflog nobody can tell what was left behind.
+#[tokio::test]
+async fn a_copy_without_its_reflog_stays() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    let log = git(copy.root(), &["rev-parse", "--git-path", "logs/HEAD"]);
+    let log = copy.root().join(String::from_utf8(log).unwrap().trim());
+    fs::rename(log, repo.parent.join("log")).unwrap();
+    assert!(matches!(copy.left().await, Err(Error::NoReflog)));
+    assert!(matches!(copy.remove().await, Err(Error::NoReflog)));
+    assert!(copy.root().is_dir() && repo.has_branch());
+}
+
+/// Files, ignored ones too, and commits that appear between the look and the removal.
+#[tokio::test]
+async fn late_work_stops_the_removal() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+    for name in ["late", "late.skip"] {
+        let late = copy.root().join(name);
+        fs::write(&late, "x").unwrap();
+        assert!(matches!(copy.remove().await, Err(Error::Changed)));
+        assert_eq!(fs::read(&late).unwrap(), b"x");
+        fs::rename(&late, repo.parent.join(name)).unwrap();
+    }
+    git(copy.root(), &["commit", "-qm", "own", "--allow-empty"]);
+    assert!(matches!(copy.remove().await, Err(Error::Changed)));
+    assert!(copy.root().is_dir() && repo.has_branch());
+}
+
+#[tokio::test]
+async fn a_branch_in_use_elsewhere_stays() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    git(copy.root(), &["checkout", "-q", "--detach"]);
+    git(&repo.root, &["checkout", "-q", "naparnik/fix"]);
+    assert!(!copy.remove().await.unwrap());
+    assert!(!copy.root().exists() && repo.has_branch());
+}
+
+#[tokio::test]
+async fn unfinished_operations_and_hidden_files_are_work() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    let root = copy.root();
+    for (on, off) in [
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ] {
+        git(root, &["update-index", on, "other"]);
+        fs::write(root.join("other"), "hidden\n").unwrap();
+        let left = copy.left().await.unwrap();
+        assert_eq!((left.files, left.hidden), (0, 1), "{on}");
+        git(root, &["update-index", off, "other"]);
+        git(root, &["checkout", "--", "other"]);
+    }
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+    git(root, &["bisect", "start"]);
+    let left = copy.left().await.unwrap();
+    assert!(left.operation && !left.is_nothing());
+}
+
+/// Ctrl+C in the middle: nothing stays, and the name can be used again.
+#[tokio::test]
+async fn an_interrupted_start_leaves_nothing() {
+    let repo = Repo::new();
+    let before = repo.snapshot();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    let mark = repo.parent.join(".fix.making");
+    let stop = async {
+        while !mark.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    assert!(matches!(copy.make(stop).await, Err(Error::Cancelled)));
+    assert!(!copy.root().exists() && !mark.exists());
+    assert_eq!(repo.snapshot(), before);
+    let copy = repo.named(&repo.root).await;
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+}
+
+#[tokio::test]
+async fn a_half_made_copy_is_made_anew_unless_it_holds_other_files() {
+    let repo = Repo::new();
+    let (root, mark) = repo.half_made();
+    fs::write(root.join("notes.skip"), "mine").unwrap();
+    let refused = repo.look(&repo.root, "fix").await;
+    assert!(matches!(refused, Err(Error::Unfinished(dir)) if dir == root));
+    assert_eq!(fs::read(root.join("notes.skip")).unwrap(), b"mine");
+    fs::rename(root.join("notes.skip"), repo.parent.join("notes")).unwrap();
+
+    git(&repo.root, &["commit", "-qm", "newer", "--allow-empty"]);
+    let copy = repo.named(&repo.root).await;
+    assert!(!copy.exists() && !mark.exists());
+    assert_eq!(repo.commit("naparnik/fix"), repo.commit("HEAD"));
+    assert!(root.join("src dir/code").is_file());
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+}
+
+/// It is made between the look and the start, at the same commit.
+#[tokio::test]
+async fn a_branch_of_somebody_else_survives_a_failed_start() {
+    let repo = Repo::new();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    git(&repo.root, &["branch", "naparnik/fix"]);
+    assert!(matches!(copy.make(pending()).await, Err(Error::Git(_))));
+    assert!(repo.has_branch() && !copy.root().exists());
+    let refused = repo.look(&repo.root, "fix").await;
+    assert!(matches!(refused, Err(Error::Branch(_))));
+}
+
+/// The files of a partial clone are not fetched, though the remote is there.
+#[tokio::test]
+async fn missing_objects_are_an_error_and_are_not_fetched() {
+    let repo = Repo::new();
+    let clone = repo.root.parent().unwrap().join("clone");
+    let mut args = vec!["clone", "-q", "--no-checkout", "--no-local"];
+    // Not in the settings of the repository: on macOS git does not find them there when the path has
+    // Russian letters, and the clone gets every object.
+    args.extend(["-u", "git -c uploadpack.allowFilter=true upload-pack"]);
+    args.extend(["--filter=blob:none", ".", clone.to_str().unwrap()]);
+    git(&repo.root, &args);
+    let missing = ["rev-list", "--objects", "--all", "--missing=print"];
+    assert!(git(&clone, &missing).contains(&b'?'));
+    let url = repo.root.to_str().unwrap();
+    git(&clone, &["remote", "set-url", "origin", url]);
+    let copy = find(&clone, &clone, &repo.parent, "fix").await.unwrap();
+    let made = copy.make(pending()).await;
+    assert!(matches!(made, Err(Error::MissingObjects)), "{made:?}");
+    assert!(!copy.root().exists());
+    assert!(git(&clone, &["branch", "--list", "naparnik/*"]).is_empty());
+}
+
+#[tokio::test]
+async fn a_second_start_goes_on_in_the_same_copy() {
+    let repo = Repo::new();
+    let first = repo.named(&repo.root).await;
+    fs::write(first.root().join("other"), "changed\n").unwrap();
+    fs::write(first.root().join("untracked"), "x").unwrap();
+    let again = repo.named(&repo.root).await;
+    assert!(again.exists());
+    assert_eq!(again.root(), first.root());
+    let files = |files| Left { files, ..NOTHING };
+    assert_eq!(again.left().await.unwrap(), files(2));
+    git(again.root(), &["checkout", "--", "other"]);
+    assert_eq!(again.left().await.unwrap(), files(1));
+    // An own commit stays the copy's own until another branch has it.
+    git(again.root(), &["add", "."]);
+    git(again.root(), &["commit", "-qm", "own"]);
+    let commit = Left {
+        commits: 1,
+        ..NOTHING
+    };
+    assert_eq!(again.left().await.unwrap(), commit);
+    git(&repo.root, &["merge", "-q", "naparnik/fix"]);
+    assert_eq!(again.left().await.unwrap(), NOTHING);
+    // Also a commit without any branch.
+    git(again.root(), &["checkout", "-q", "--detach"]);
+    git(again.root(), &["commit", "-qm", "loose", "--allow-empty"]);
+    assert_eq!(again.left().await.unwrap(), commit);
+}
+
+#[tokio::test]
+async fn a_foreign_branch_or_directory_is_left_alone() {
+    let repo = Repo::new();
+    let r = &repo.root;
+    git(r, &["branch", "naparnik/fix"]);
+    let before = repo.snapshot();
+    let refused = repo.look(r, "fix").await;
+    assert!(matches!(refused, Err(Error::Branch(name)) if name == "naparnik/fix"));
+    let foreign = repo.parent.join("own");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("file"), "keep").unwrap();
+    let refused = repo.look(r, "own").await;
+    assert!(matches!(refused, Err(Error::Taken(dir)) if dir == foreign));
+    // The copy of another repository.
+    let other = Repo::new();
+    git(
+        &other.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            repo.parent.join("else").to_str().unwrap(),
+        ],
+    );
+    let refused = repo.look(r, "else").await;
+    assert!(matches!(refused, Err(Error::Taken(_))));
+    assert_eq!(fs::read(foreign.join("file")).unwrap(), b"keep");
+    assert_eq!(repo.snapshot(), before);
+}
+
+/// The user deleted the directory by hand: the commits of its branch come back with the name.
+#[tokio::test]
+async fn a_deleted_directory_is_made_again_on_its_branch() {
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    git(copy.root(), &["commit", "-qm", "own", "--allow-empty"]);
+    fs::rename(copy.root(), repo.parent.join("away")).unwrap();
+    let again = repo.named(&repo.root).await;
+    assert!(again.root().join("other").exists());
+    assert_eq!(again.left().await.unwrap().commits, 1);
+}
+
+#[tokio::test]
+async fn a_subdirectory_is_the_same_one_in_the_copy() {
+    let repo = Repo::new();
+    let local = repo.root.join("local/only");
+    fs::create_dir_all(&local).unwrap();
+    let copy = repo.named(&local).await;
+    assert_eq!(copy.project(), copy.root().join("local").join("only"));
+    assert!(copy.project().is_dir());
+    let again = repo.named(&repo.root.join("src dir")).await;
+    assert!(again.project().join("code").is_file());
+    assert_eq!(again.left().await.unwrap(), NOTHING);
+}
+
+#[tokio::test]
+async fn hooks_do_not_run_and_a_failed_start_leaves_nothing() {
+    let repo = Repo::new();
+    let r = &repo.root;
+    let hook = r.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\ntouch ran\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let copy = repo.named(r).await;
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+    assert!(copy.remove().await.unwrap());
+    assert!(!repo.has_branch());
+    // The place is taken between the look and the start.
+    let late = repo.look(r, "fix").await.unwrap();
+    fs::create_dir(repo.parent.join("fix")).unwrap();
+    fs::write(repo.parent.join("fix/file"), "keep").unwrap();
+    assert!(late.make(pending()).await.is_err());
+    assert!(!repo.has_branch());
+    assert_eq!(fs::read(repo.parent.join("fix/file")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn without_a_repository_or_a_commit_there_is_no_copy() {
+    let repo = Repo::empty();
+    let look = || repo.look(&repo.root, "fix");
+    assert!(matches!(look().await, Err(Error::NotRepository)));
+    git(&repo.root, &["init", "-q"]);
+    assert!(matches!(look().await, Err(Error::NoCommits)));
+    git(&repo.root, &["init", "-q", "--bare", "bare"]);
+    let bare = repo.look(&repo.root.join("bare"), "fix").await;
+    assert!(matches!(bare, Err(Error::Bare)));
+}

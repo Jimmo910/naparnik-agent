@@ -1,0 +1,10 @@
+data: {"uuid":"00000000-0000-4000-8000-000000000b02","parent_uuid":null,"role":"user","type":"chat_skill_user","content":null,"content_delta":null,"finished":true,"details":{"finish_reason":null,"max_context_length":null,"task_id":null,"source":null,"source_run_uuid":null},"usage":null,"diagnostics":{"reanchored":false,"anchor":null,"branch_tail":null,"replay":false,"ignored_tool_call_ids":[],"task_closed":false}}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000b03","parent_uuid":"00000000-0000-4000-8000-000000000b02","role":"assistant","type":"chat_assistant","content":null,"content_delta":null,"finished":false,"details":null,"usage":null,"diagnostics":null}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000b03","parent_uuid":null,"role":null,"type":null,"content":null,"content_delta":{"content":"Открываю первую записку.","reasoning_content":null,"tool_calls":null},"finished":false,"details":null,"usage":null,"diagnostics":null}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000b03","parent_uuid":null,"role":null,"type":null,"content":null,"content_delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"chatcmpl-tool-0000000000000d01","function":{"arguments":"{\"path\": \"plan-1.txt\"}","name":"read_note"},"type":"function"}]},"finished":false,"details":null,"usage":null,"diagnostics":null}
+
+data: {"uuid":"00000000-0000-4000-8000-000000000b03","parent_uuid":"00000000-0000-4000-8000-000000000b02","role":"assistant","type":"chat_assistant","content":{"content":"Открываю первую записку.","reasoning_content":null,"tool_calls":[{"id":"chatcmpl-tool-0000000000000d01","function":{"arguments":"{\"path\": \"plan-1.txt\"}","name":"read_note"},"type":"function"}]},"content_delta":{"content":null,"reasoning_content":null,"tool_calls":null},"finished":true,"details":{"finish_reason":"tool_calls","max_context_length":384000,"task_id":null,"source":null,"source_run_uuid":null},"usage":{"prompt_tokens":812,"cached_tokens":0,"completion_tokens":24,"reasoning_tokens":0,"total_tokens":836},"diagnostics":{"reanchored":false,"anchor":null,"branch_tail":null,"replay":false,"ignored_tool_call_ids":[],"task_closed":false}}
+

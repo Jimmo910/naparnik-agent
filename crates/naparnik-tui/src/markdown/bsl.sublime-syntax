@@ -1,0 +1,45 @@
+%YAML 1.2
+---
+# Minimal 1C:Enterprise (BSL) grammar for code blocks in answers: keywords in Russian and English
+# spelling (case-insensitive), comments, strings, dates, numbers, preprocessor lines, annotations.
+name: 1C (BSL)
+file_extensions:
+  - bsl
+  - os
+scope: source.bsl
+contexts:
+  main:
+    - match: '//.*$'
+      scope: comment.line.double-slash.bsl
+    - match: '"'
+      scope: punctuation.definition.string.begin.bsl
+      push: string
+    - match: "'"
+      scope: punctuation.definition.string.begin.bsl
+      push: date
+    - match: '^\s*#.*$'
+      scope: keyword.other.preprocessor.bsl
+    - match: '&\w+'
+      scope: storage.modifier.annotation.bsl
+    - match: '(?i)(?<!\w)(Процедура|КонецПроцедуры|Функция|КонецФункции|Перем|Экспорт|Знач|Асинх|Procedure|EndProcedure|Function|EndFunction|Var|Export|Val|Async)(?!\w)'
+      scope: storage.type.bsl
+    - match: '(?i)(?<!\w)(Если|Тогда|ИначеЕсли|Иначе|КонецЕсли|Для|Каждого|Из|По|Пока|Цикл|КонецЦикла|Возврат|Продолжить|Прервать|Попытка|Исключение|КонецПопытки|ВызватьИсключение|Перейти|Новый|Выполнить|Ждать|If|Then|ElsIf|Else|EndIf|For|Each|In|To|While|Do|EndDo|Return|Continue|Break|Try|Except|EndTry|Raise|Goto|New|Execute|Await)(?!\w)'
+      scope: keyword.control.bsl
+    - match: '(?i)(?<!\w)(И|ИЛИ|НЕ|And|Or|Not)(?!\w)'
+      scope: keyword.operator.logical.bsl
+    - match: '(?i)(?<!\w)(Истина|Ложь|Неопределено|Null|True|False|Undefined)(?!\w)'
+      scope: constant.language.bsl
+    - match: '(?<!\w)\d+(\.\d+)?(?!\w)'
+      scope: constant.numeric.bsl
+  string:
+    - meta_scope: string.quoted.double.bsl
+    - match: '""'
+      scope: constant.character.escape.bsl
+    - match: '"'
+      scope: punctuation.definition.string.end.bsl
+      pop: true
+  date:
+    - meta_scope: string.quoted.single.bsl
+    - match: "'"
+      scope: punctuation.definition.string.end.bsl
+      pop: true

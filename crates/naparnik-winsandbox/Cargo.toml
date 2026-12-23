@@ -1,0 +1,46 @@
+[package]
+name = "naparnik-winsandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Windows calls of the command sandbox and of the keyboard layouts behind a safe interface; empty on other systems"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true
+
+# Not `workspace = true`: the workspace forbids `unsafe`, and this is the one crate that may use it
+# (scripts/layers.txt, flag unsafeFfi). Everything else as in the root Cargo.toml.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+needless_pass_by_value = "warn"
+redundant_clone = "warn"

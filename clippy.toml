@@ -1,0 +1,13 @@
+# Clippy thresholds of the quality gates (docs/QUALITY-GATES.md); the lints are enabled in the root Cargo.toml.
+# Tests may unwrap, expect, panic and print: unwrap_used/expect_used/panic/print_* stay denied in production code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+# Functions: at most 100 lines (code lines, comments and blank lines excluded), the same limit as scripts/selfcheck.sh.
+too-many-lines-threshold = 100
+# Start value; lower it as the offenders listed in docs/QUALITY-GATES.md are split.
+cognitive-complexity-threshold = 30
+too-many-arguments-threshold = 7
+max-struct-bools = 3
+max-fn-params-bools = 3

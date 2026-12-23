@@ -1,0 +1,45 @@
+//! Ctrl+C as a stream: once created, every press is delivered (none is lost between two waits)
+//! and the process is no longer killed by it.
+
+/// Presses of Ctrl+C (SIGINT on Unix, CTRL_C_EVENT on Windows).
+pub struct Interrupts {
+    #[cfg(unix)]
+    inner: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    inner: tokio::signal::windows::CtrlC,
+}
+
+impl Interrupts {
+    /// Installs the handler (needs the tokio runtime).
+    pub fn new() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let inner = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        #[cfg(windows)]
+        let inner = tokio::signal::windows::ctrl_c()?;
+        Ok(Self { inner })
+    }
+
+    /// Waits for the next press. Never returns if the handler went away.
+    pub async fn next(&mut self) {
+        if self.inner.recv().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Waits for SIGTERM or SIGHUP and gives the exit code a shell shows for it; elsewhere never returns.
+pub async fn terminated() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let kinds = [SignalKind::terminate(), SignalKind::hangup()];
+        if let [Ok(mut terminate), Ok(mut hangup)] = kinds.map(signal) {
+            let kind = tokio::select! {
+                _ = terminate.recv() => SignalKind::terminate(),
+                _ = hangup.recv() => SignalKind::hangup(),
+            };
+            return 128 + kind.as_raw_value();
+        }
+    }
+    std::future::pending().await
+}

@@ -1,0 +1,22 @@
+//! Test helpers: a scripted mock HTTP server ([`MockServer`]), a scripted engine backend
+//! ([`ScriptedBackend`]), an SSE stream builder ([`SseBuilder`]), the synthetic server streams
+//! ([`fixtures`]) and scripted MCP servers ([`mcp`]).
+//!
+//! The mock runs on its own thread with its own runtime, so it works from `#[tokio::test]` and from
+//! plain `#[test]` functions that start the `naparnik` binary.
+
+// Test infrastructure, never linked into the program: a broken scenario fails the test loudly.
+#![allow(clippy::panic)]
+
+mod backend;
+pub mod fixtures;
+mod links;
+pub mod mcp;
+mod mock;
+mod sse;
+pub mod text;
+
+pub use backend::{BackendCall, ScriptedBackend, ScriptedStream};
+pub use links::link_dir;
+pub use mock::{Expectation, MockResponse, MockServer, RecordedRequest};
+pub use sse::{SseBuilder, split_every};
