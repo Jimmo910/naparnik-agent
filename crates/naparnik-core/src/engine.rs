@@ -51,6 +51,7 @@ mod agent_answers;
 mod btw;
 mod client_call;
 mod closing;
+mod gone;
 mod hooks;
 mod live_rules;
 mod recover;
@@ -902,42 +903,18 @@ impl State {
         cancel: &CancellationToken,
         stats: &mut TurnStats,
     ) -> Result<(), Stop> {
-        let conversation = match self.conversation.clone() {
-            Some(c) => c,
-            None => {
-                let backend = Arc::clone(&self.backend);
-                let params = self.conversation_params();
-                let created = self
-                    .race(async move { backend.create_conversation(&params).await })
-                    .await??;
-                self.conversation = Some(created.clone());
-                self.leaf = None;
-                self.pending = None;
-                self.emit(Event::ConversationStarted {
-                    conversation_uuid: created.clone(),
-                });
-                created
-            }
-        };
-        if self.pending.is_some() {
-            match self.close_pending(Note::NewInput).await {
-                Err(Stop::Api(e))
-                    if self.pending.as_ref().is_some_and(|p| p.restored) && already_closed(&e) =>
-                {
-                    self.pending = None;
-                    self.partial.clear();
-                    self.warn(text::restored_calls_dropped(&e.to_string()));
-                }
-                other => other?,
-            }
-        }
-        if self.compact_due(self.config.compact.auto_threshold.get()) {
-            self.auto_compact(&conversation).await?;
-        }
-        self.restore_dirs().await?;
-        self.rewind_point(&conversation);
-        self.send_user(&conversation, input, None).await?;
+        let conversation = self.start_with(input).await?;
+        let result = self.call_rounds(&conversation, cancel, stats).await;
+        self.leave_if_gone(result)
+    }
 
+    /// Answers the calls of the model until it makes none.
+    async fn call_rounds(
+        &mut self,
+        conversation: &str,
+        cancel: &CancellationToken,
+        stats: &mut TurnStats,
+    ) -> Result<(), Stop> {
         let max_rounds = self.max_rounds();
         let mut rounds = 0u32;
         while let Some(pending) = self.pending.clone() {
@@ -969,7 +946,7 @@ impl State {
                 rounds = 0;
             }
             let results = self.handle_calls(&pending.calls, cancel, stats).await?;
-            self.answer_calls(&conversation, pending.parent, results)
+            self.answer_calls(conversation, pending.parent, results)
                 .await?;
             rounds += 1;
             // The leaf is now an assistant message with unanswered calls. Compacting there is
@@ -978,7 +955,7 @@ impl State {
             // неотвеченном вызове").
             let in_turn = IN_TURN_COMPACT_THRESHOLD.max(self.config.compact.auto_threshold.get());
             if self.pending.is_some() && self.compact_due(in_turn) {
-                self.auto_compact(&conversation).await?;
+                self.auto_compact(conversation).await?;
             }
         }
         Ok(())
@@ -1016,7 +993,8 @@ impl State {
         hold.low = Some(hold.low.map_or(used, |low| low.min(used)));
     }
 
-    /// A failed auto-compaction is a warning (once per conversation); the turn goes on.
+    /// A failed auto-compaction is a warning (once per conversation); the turn goes on, unless the
+    /// conversation is [gone].
     async fn auto_compact(&mut self, conversation: &str) -> Result<(), Stop> {
         match self.compact_now(conversation, "").await {
             Ok(limited) => {
@@ -1026,7 +1004,7 @@ impl State {
                 }
                 Ok(())
             }
-            Err(Stop::Api(e)) => {
+            Err(Stop::Api(e)) if !gone::is_gone(&e) => {
                 self.last_usage = None;
                 if !self.compact_failed_warned {
                     self.compact_failed_warned = true;

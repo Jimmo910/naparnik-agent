@@ -2486,6 +2486,48 @@ fn exec_resume_of_a_deleted_conversation_exits_1() {
     server.verify();
 }
 
+/// The conversation is there when the session is resumed and gone when the message is sent: the
+/// message goes to a new one, the same way in `exec` and in the line dialogue.
+#[test]
+fn a_conversation_deleted_before_the_message_is_replaced_and_the_exit_code_is_0() {
+    for exec in [true, false] {
+        let sb = Sandbox::new();
+        let server = MockServer::start();
+        let id = session_id_of(&first_dialogue(&sb, &server));
+
+        expect_conversation_exists(&server);
+        if exec {
+            expect_budget(&server);
+        }
+        server.expect_request(
+            Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
+                .json_body_contains(json!({"parent_uuid": "a1", "role": "user"}))
+                .respond(MockResponse::api_error(
+                    404,
+                    "resource_not_found",
+                    json!("Conversation not found"),
+                )),
+        );
+        expect_create(&server);
+        expect_user_message(
+            &server,
+            SseBuilder::answer("u2", "a2", "новый ответ").into_bytes(),
+        );
+        expect_budget(&server);
+        let cmd = sb.command(Some(&server.url()), true);
+        let r = if exec {
+            run(cmd, &["exec", "--resume", &id, "ещё"])
+        } else {
+            run_with_stdin(cmd, &["--continue", "--no-tui"], "ещё\n")
+        };
+        assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+        server.verify();
+        assert!(r.stdout.contains("новый ответ"), "{}", r.stdout);
+        let notices = r.stderr.matches("диалог не найден на сервере").count();
+        assert_eq!(notices, 1, "{}", r.stderr);
+    }
+}
+
 // ---------------------------------------------------------------- retention of old sessions
 
 /// A journal written by an earlier version of this program `days` ago, with `conversation`.

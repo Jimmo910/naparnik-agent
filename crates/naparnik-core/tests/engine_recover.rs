@@ -262,6 +262,65 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
     }
 }
 
+fn gone() -> ApiError {
+    ApiError::Http {
+        status: 404,
+        error_type: Some("resource_not_found".into()),
+        message: "Conversation not found".into(),
+    }
+}
+
+/// The conversation is gone while the engine looks for the answer: the turn ends with the error of
+/// the stream. The 404 to the next message replaces the conversation without a question about the
+/// old one, and a cut in the new conversation is looked up there.
+#[tokio::test]
+async fn a_gone_conversation_is_not_a_cut_and_a_cut_in_the_new_one_is_recovered() {
+    let script = ScriptedBackend::new();
+    let cut = |user: &str, assistant: &str| {
+        ScriptedStream::sse(SseBuilder::answer(user, assistant, "Готово.")).cut_after(1)
+    };
+    script
+        .expect_create("conv-1")
+        .expect_send(cut("u1", "a1"))
+        .expect_get_conversation(Err(gone()))
+        .expect_send_err(gone())
+        .expect_create("conv-2")
+        .expect_send(cut("u2", "a2"))
+        .expect_saved(vec![
+            saved("u2", None, "user", json!("два")),
+            saved_text("a2", "u2", "Готово."),
+        ]);
+    let mut h = start(script, &Log::default(), config()).await;
+    h.input("раз");
+    let events = h.turn().await;
+    let network = |e: &Event| {
+        matches!(
+            e,
+            Event::Error {
+                kind: ErrorKind::Network,
+                ..
+            }
+        )
+    };
+    assert!(events.last().is_some_and(network), "{events:?}");
+
+    h.input("два");
+    let events = h.turn().await;
+    assert!(completed_at(&events, "a2"), "{events:?}");
+    assert_eq!(notices(&events), 1, "{events:?}");
+    let asked: Vec<String> = h
+        .script
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            BackendCall::GetConversation { conversation } => Some(conversation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["conv-1", "conv-2"]);
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn an_interrupted_turn_does_not_ask_for_the_conversation() {
     let script = ScriptedBackend::new();
