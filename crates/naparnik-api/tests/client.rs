@@ -495,6 +495,45 @@ async fn clean_close_before_the_final_packet_is_an_error() {
     server.verify();
 }
 
+/// A clean close without an answer of the model is the same cut: after the echo, after the progress
+/// of a server tool and after its result. A request with `no_generate` waits for no answer, only for
+/// a finished packet.
+#[tokio::test]
+async fn clean_close_without_an_answer_is_an_error() {
+    let user = OutgoingMessage::user(None, "q", vec![]);
+    let stored = user.clone().without_generation();
+    let accepted = OutgoingMessage::tool_results(
+        "a1",
+        vec![ToolContent {
+            tool_call_id: "c1".into(),
+            status: ToolStatus::Accepted,
+            content: None,
+        }],
+    );
+    let progress = || SseBuilder::new().progress("c1", "mcp__x");
+    let result = progress().tool_message("t1", "a1", "c1", "mcp__x", "ok", Some("{}"));
+    let cases = [
+        (&user, SseBuilder::new().user_echo("u1", None)),
+        (&accepted, progress()),
+        (&accepted, result),
+        (&stored, SseBuilder::new()),
+    ];
+    for (message, body) in cases {
+        let server = MockServer::start();
+        server.expect_request(
+            Expectation::post(&path(&format!("/conversations/{C}/messages")))
+                .respond(MockResponse::sse(body.build())),
+        );
+        let (client, _) = client(&server);
+        let items = collect(client.send_message(C, message).await.unwrap()).await;
+        assert!(
+            matches!(items.last(), Some(Err(ApiError::Network { .. }))),
+            "{items:?}"
+        );
+        server.verify();
+    }
+}
+
 #[tokio::test]
 async fn silent_stream_times_out() {
     let server = MockServer::start();

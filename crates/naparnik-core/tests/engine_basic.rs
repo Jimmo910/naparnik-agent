@@ -677,6 +677,43 @@ async fn broken_connection_mid_stream_is_an_error_and_the_leaf_is_the_echo() {
     h.finish().await;
 }
 
+/// A stream that closes without an error and without an answer of the model is a cut connection,
+/// not a finished turn: after the echo alone, after the progress of a server tool and after its
+/// result.
+#[tokio::test]
+async fn a_stream_closed_without_an_answer_is_a_network_error() {
+    const SERVER: &str = "mcp__knowledge-hub__Search_ITS";
+    let call = || calls_stream("u1", "a1", &[("s1", SERVER, "{}")]);
+    let progress = || SseBuilder::new().progress("s1", SERVER);
+    let result = progress().tool_message("t1", "a1", "s1", SERVER, "ok", Some("{}"));
+    let cases = [
+        vec![SseBuilder::new().user_echo("u1", None)],
+        vec![call(), progress()],
+        vec![call(), result],
+    ];
+    for streams in cases {
+        let script = ScriptedBackend::new();
+        script.expect_create("conv-1").always_budget(Ok(budget()));
+        for stream in streams {
+            script.expect_send(stream);
+        }
+        let tools = registry(Vec::new());
+        let policy = policy(PermissionMode::FullAuto);
+        let mut h = Harness::start(script, tools, policy, config()).await;
+        h.input("вопрос");
+        let events = h.turn().await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::Error { kind: ErrorKind::Network, message })
+                    if message.contains("ответ модели не пришёл")
+            ),
+            "{events:?}"
+        );
+        h.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn start_warnings_are_events_before_session_started() {
     let script = ScriptedBackend::new();
