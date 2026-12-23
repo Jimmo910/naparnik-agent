@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Default)]
 pub struct SseBuilder {
     out: String,
+    diagnostics: Option<Value>,
 }
 
 impl SseBuilder {
@@ -15,9 +16,19 @@ impl SseBuilder {
 
     /// Any JSON packet.
     pub fn packet(mut self, packet: &Value) -> Self {
+        let mut packet = packet.clone();
+        if let Some(diagnostics) = self.diagnostics.take() {
+            packet["diagnostics"] = diagnostics;
+        }
         self.out.push_str("data: ");
         self.out.push_str(&packet.to_string());
         self.out.push_str("\n\n");
+        self
+    }
+
+    /// The next packet (an object) carries this value as its `diagnostics`.
+    pub fn diagnostics(mut self, value: Value) -> Self {
+        self.diagnostics = Some(value);
         self
     }
 

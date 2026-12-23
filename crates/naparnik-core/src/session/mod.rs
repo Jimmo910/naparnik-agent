@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use naparnik_api::Diagnostics;
 use serde::{Deserialize, Serialize};
 
 mod archive;
@@ -82,6 +83,10 @@ pub trait JournalSink: Send {
     fn event(&mut self, event: &Event) -> std::io::Result<()>;
     /// What `/rewind` needs ([`crate::rewind`]); a sink may ignore it.
     fn mark(&mut self, _mark: &Mark) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// What the service reported about a message; a sink may ignore it.
+    fn diagnostics(&mut self, _diagnostics: &Diagnostics) -> std::io::Result<()> {
         Ok(())
     }
     /// The engine state after a change.

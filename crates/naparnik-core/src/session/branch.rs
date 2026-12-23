@@ -1,6 +1,7 @@
 //! What is left of a session after the rewinds of its conversation ([`crate::rewind`]).
 
 use super::reader::{Journal, JournalRecord, RECAP_USER_MESSAGES, Recap};
+use crate::prompts::shown;
 use crate::protocol::{Event, Op};
 
 impl Journal {
@@ -35,6 +36,45 @@ impl Journal {
             out.push(record);
         }
         out
+    }
+
+    /// The user's messages of the [`Journal::branch`] in order: the `UserMessage` events, or the
+    /// `UserInput` ops when the journal has no turn events at all (neither `UserMessage` nor `TurnStarted`: a turn stopped
+    /// by the budget gate has `TurnStarted` but no `UserMessage`, and was never sent).
+    pub fn user_messages(&self) -> Vec<&str> {
+        let events: Vec<&str> = self
+            .branch()
+            .into_iter()
+            .filter_map(|r| match r {
+                JournalRecord::Event {
+                    event: Event::UserMessage { text },
+                    ..
+                } => Some(shown(text)),
+                _ => None,
+            })
+            .collect();
+        let turns_recorded = self.records.iter().any(|r| {
+            matches!(
+                r,
+                JournalRecord::Event {
+                    event: Event::TurnStarted,
+                    ..
+                }
+            )
+        });
+        if !events.is_empty() || turns_recorded {
+            return events;
+        }
+        self.records
+            .iter()
+            .filter_map(|r| match r {
+                JournalRecord::Op {
+                    op: Op::UserInput { text },
+                    ..
+                } => Some(shown(text)),
+                _ => None,
+            })
+            .collect()
     }
 }
 

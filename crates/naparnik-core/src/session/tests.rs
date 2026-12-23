@@ -374,6 +374,33 @@ fn reader_returns_header_records_and_the_last_state() {
 }
 
 #[test]
+fn a_diagnostics_line_is_written_and_read_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p"))
+        .unwrap()
+        .with_clock(fixed_clock);
+    let diagnostics = Diagnostics {
+        reanchored: true,
+        anchor: Some("a0".into()),
+        ignored_tool_call_ids: vec!["c1".into()],
+        ..Diagnostics::default()
+    };
+    w.diagnostics(&diagnostics).unwrap();
+    let path = w.path().unwrap().to_path_buf();
+    assert_eq!(
+        lines(&path)[1],
+        r#"{"ts":"2026-12-18T10:20:30.045Z","diagnostics":{"reanchored":true,"anchor":"a0","branch_tail":null,"replay":false,"ignored_tool_call_ids":["c1"],"task_closed":false}}"#
+    );
+    let journal = read_journal(&path).unwrap();
+    assert!(journal.warnings.is_empty(), "{:?}", journal.warnings);
+    let expected = JournalRecord::Diagnostics {
+        ts: "2026-12-18T10:20:30.045Z".into(),
+        report: diagnostics,
+    };
+    assert_eq!(journal.records, [expected]);
+}
+
+#[test]
 fn a_torn_last_line_is_ignored() {
     let tmp = tempfile::tempdir().unwrap();
     let path = write_session(tmp.path(), ID_A, "/p", &["one"], Some("c1"), day(0));
