@@ -26,8 +26,9 @@ Scenarios:
 - phrases: a phrase about agents is typed, pasted and recalled from the history; each is answered
   (the Rust test checks the bytes the server got).
 - scroll, scroll-sigterm: `/help` fills a small screen; the wheel and the keys scroll it and leave
-  the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and on; Ctrl+D or SIGTERM ends
-  with the mouse reporting off before the main screen is back.
+  the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and
+  on, the second time typed while the program is stopped for 0.5 s, as on a loaded machine; Ctrl+D or
+  SIGTERM ends with the mouse reporting off before the main screen is back.
 - line-queue: the line dialogue (`TERM=dumb`): a line typed while the answer streams and one typed at
   the approval question wait for the model, only `y` answers the question.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
@@ -96,6 +97,7 @@ class Tui:
         self.raw = b""
         self.status = None
         self.closed = False
+        self.resume_at = None
         self.t0 = time.time()
         gate_r, gate_w = os.pipe()
         pid, master = pty.fork()
@@ -132,7 +134,18 @@ class Tui:
             if pid:
                 self.status = os.waitstatus_to_exitcode(status)
 
+    def stall(self, seconds):
+        """Stops the program for `seconds`, as a loaded machine that gives it no time does: what is
+        typed meanwhile waits in the terminal and is then read at once."""
+        self.log(f"the program is stopped for {seconds} s")
+        os.kill(self.pid, signal.SIGSTOP)
+        self.resume_at = time.time() + seconds
+
     def read_once(self, timeout):
+        if self.resume_at is not None and time.time() >= self.resume_at:
+            self.resume_at = None
+            os.kill(self.pid, signal.SIGCONT)
+            self.log("the program goes on")
         if self.closed:
             self.reap()
             time.sleep(timeout)
@@ -190,16 +203,33 @@ class Tui:
         while time.time() < end:
             self.read_once(0.02)
 
-    def wait_for(self, what, seconds):
+    def wait_until(self, condition, seconds):
+        """Whether `condition` came true within `seconds`."""
         end = time.time() + seconds
         while time.time() < end:
-            if what in self.text():
-                self.log(f"seen: {what!r}")
-                return
+            if condition():
+                return True
             if self.status is not None:
                 break
             self.read_once(0.02)
-        raise Failure(f"not on the screen within {seconds} s: {what!r}")
+        return condition()
+
+    def wait_for(self, what, seconds):
+        if not self.wait_until(lambda: what in self.text(), seconds):
+            raise Failure(f"not on the screen within {seconds} s: {what!r}")
+        self.log(f"seen: {what!r}")
+
+    def field(self):
+        """The first row of the input field without its prompt. The dialogue shows the messages sent
+        in the same way, but above the field."""
+        rows = [row.rstrip() for row in self.screen.display if row.startswith("› ")]
+        return rows[-1][2:] if rows else None
+
+    def wait_field(self, text):
+        """Waits until the input field shows exactly `text` (`INPUT_HINT`: it is empty)."""
+        if not self.wait_until(lambda: self.field() == text, 20):
+            raise Failure(f"the input field shows {self.field()!r}, expected {text!r}")
+        self.log(f"in the input field: {text!r}")
 
     def wait_exit(self, seconds):
         end = time.time() + seconds
@@ -216,15 +246,10 @@ class Tui:
 
     def wait_gone(self, what, seconds):
         """Whether `what` left the screen within `seconds`."""
-        end = time.time() + seconds
-        while time.time() < end:
-            if what not in self.text():
-                self.log(f"gone: {what!r}")
-                return True
-            if self.status is not None:
-                break
-            self.read_once(0.02)
-        return what not in self.text()
+        gone = self.wait_until(lambda: what not in self.text(), seconds)
+        if gone:
+            self.log(f"gone: {what!r}")
+        return gone
 
     def spinner(self, line_mark):
         """The spinner frame (a braille character) at the start of the row with `line_mark`."""
@@ -261,6 +286,13 @@ class Tui:
     def type(self, text):
         for ch in text:
             self.keys(ch.encode())
+
+    def enter(self):
+        """Enter, for a caller that has seen on the screen what the key before it did. The program
+        has read that key by then, so the gap holds however slow the program is. Without it both
+        may be read at once: a burst, where Enter is a line break of pasted text."""
+        self.pump(KEY_GAP)
+        self.keys(b"\r")
 
     def resize(self, rows, cols):
         self.screen.resize(rows, cols)
@@ -346,7 +378,7 @@ def choose_trust(tui, trust):
     if trust:
         tui.keys(b"\x1b[A")
         tui.wait_for("› Да, доверять", 5)
-    tui.keys(b"\r")
+    tui.enter()
     tui.wait_for("✓ доверенный" if trust else "✗ недоверенный", 12)
     check("Продолжить без доверия" not in tui.text(), "the trust question is still on the screen:\n" + tui.text())
 
@@ -358,9 +390,7 @@ def turn(cfg):
         tui.wait_for(INPUT_HINT, 20)
         tui.pump(0.3)
         at_start = tui.queries
-        tui.type("проверь")
-        tui.pump(0.1)
-        tui.keys(b"\r")
+        command(tui, "проверь")
         tui.wait_for("Строка 14", 20)
         tui.show("streaming")
         tui.resize(24, 100)
@@ -373,9 +403,7 @@ def turn(cfg):
         idle_empty = tui.empty_rows_above_input()
         check(idle_empty <= 1, f"{idle_empty} empty rows above the input field when idle")
         check(INPUT_HINT in tui.text(), "the input field is not empty after the approval")
-        tui.type("/status")
-        tui.pump(0.1)
-        tui.keys(b"\r")
+        command(tui, "/status")
         tui.wait_for("Подробнее: /status all", 20)
         tui.pump(0.3)
         tui.show("status")
@@ -427,18 +455,16 @@ def no_cursor_reply(cfg):
         tui.wait_for(INPUT_HINT, 10)
         check(tui.raw_mode(), "the adaptive screen did not enter raw mode")
         check(previous_output not in tui.text(), "the alternate screen shows the old shell output")
-        tui.type("/trust")
-        tui.keys(b"\r")
+        command(tui, "/trust")
         tui.wait_for("› Оставить как есть", 10)
         check("Не доверять (сейчас)" in tui.text(), "the saved answer is not marked")
         tui.keys(b"\x1b[B")
         tui.wait_for("› Да, доверять", 5)
-        tui.keys(b"\r")
+        tui.enter()
         tui.wait_for("Перезапустите", 10)
         check("Оставить как есть" not in tui.text(), "the trust question is still on the screen")
         check("✗ недоверенный" in tui.text(), "trust changed under a running session")
-        tui.type("/status")
-        tui.keys(b"\r")
+        command(tui, "/status")
         tui.wait_for("Подробнее: /status all", 10)
         tui.keys(b"\x04")
         code = tui.wait_exit(10)
@@ -482,19 +508,20 @@ def phrases(cfg):
         choose_trust(tui, True)
         tui.wait_for(INPUT_HINT, 20)
         tui.pump(0.3)
-        tui.type("Запусти агента, который найдёт ключ")
-        tui.pump(0.1)
-        tui.keys(b"\r")
+        command(tui, "Запусти агента, который найдёт ключ")
         tui.wait_for("Ответ 1", 20)
         tui.pump(1.0)
-        tui.keys(b"\x1b[200~" + "Plan and delegate the review".encode() + b"\x1b[201~")
-        tui.pump(0.3)
-        tui.keys(b"\r")
+        pasted = "Plan and delegate the review"
+        tui.wait_field(INPUT_HINT)
+        tui.keys(b"\x1b[200~" + pasted.encode() + b"\x1b[201~")
+        tui.wait_field(pasted)
+        tui.enter()
         tui.wait_for("Ответ 2", 20)
         tui.pump(1.0)
+        tui.wait_field(INPUT_HINT)
         tui.keys(b"\x1b[A")
-        tui.pump(0.3)
-        tui.keys(b"\r")
+        tui.wait_field(pasted)
+        tui.enter()
         tui.wait_for("Ответ 3", 20)
         tui.pump(1.0)
         tui.keys(b"\x04")
@@ -547,9 +574,11 @@ def select_a_row(tui):
 
 
 def command(tui, text):
+    """Types `text` into the empty input field and sends it once the field shows all of it."""
+    tui.wait_field(INPUT_HINT)
     tui.type(text)
-    tui.pump(0.1)
-    tui.keys(b"\r")
+    tui.wait_field(text)
+    tui.enter()
 
 
 def check_trust_mouse(tui):
@@ -596,11 +625,14 @@ def scroll(cfg):
         check(INPUT_HINT in tui.text(), "a scrolling key reached the input field")
         select_a_row(tui)
         command(tui, "/mouse")
-        tui.pump(0.5)
-        check(not mouse_on(tui), f"/mouse left the reporting on: {modes(tui)}")
+        check(tui.wait_until(lambda: not mouse_on(tui), 10),
+              f"/mouse left the reporting on: {modes(tui)}")
+        # Stopped with an empty field, for longer than the whole command takes to type.
+        tui.wait_field(INPUT_HINT)
+        tui.stall(0.5)
         command(tui, "/mouse")
-        tui.pump(0.5)
-        check("1000" in mouse_on(tui), f"/mouse did not switch the reporting on: {modes(tui)}")
+        check(tui.wait_until(lambda: "1000" in mouse_on(tui), 10),
+              f"/mouse did not switch the reporting on: {modes(tui)}")
         if cfg["scenario"] == "scroll-sigterm":
             os.kill(tui.pid, signal.SIGTERM)
         else:
