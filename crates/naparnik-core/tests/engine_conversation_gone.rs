@@ -259,17 +259,9 @@ async fn a_compaction_that_finds_the_conversation_gone_leaves_it() {
     let events = h.turn().await;
     assert!(completed(&events), "{events:?}");
     assert_eq!(warnings(&events).len(), 1, "{events:?}");
-    // The old size of the context is not shown for the new conversation.
-    let percent = |e: &Event| {
-        matches!(
-            e,
-            Event::Status {
-                context_percent: Some(_),
-                ..
-            }
-        )
-    };
-    assert_eq!(count(&events, percent), 0, "{events:?}");
+    // The size of the context is that of the new conversation, not the 85 % of the old one.
+    let small = |e: &Event| matches!(e, Event::Status { context_percent: Some(p), .. } if *p < 1.0);
+    assert_eq!(count(&events, small), 1, "{events:?}");
     assert_eq!(conversations(&h), ["conv-1", "conv-2"]);
     h.finish().await;
 }
