@@ -4258,6 +4258,83 @@ mod mcp {
         }
     }
 
+    /// The API refuses a request with a tool name longer than 64 characters. The model gets a short
+    /// name and calls by it; the rule, the journal, `mcp list` and `doctor` have the real one.
+    #[test]
+    fn a_tool_with_a_name_too_long_for_the_api_is_offered_and_called_by_a_short_one() {
+        const SERVER: &str = "a-server-with-a-name-so-long-that-its-tools-do-not-fit-at-all";
+        const SHORT_ECHO: &str = "mcp__a-server-with-a-name-so-long-that-its-tools-do-not_27961c10";
+        const SHORT_ENV: &str = "mcp__a-server-with-a-name-so-long-that-its-tools-do-not_9009e1a5";
+        let long_echo = format!("mcp__{SERVER}__echo");
+        let sb = Sandbox::new();
+        let (_rt, mcp) = http_server();
+        std::fs::create_dir_all(sb.config_dir()).unwrap();
+        std::fs::write(
+            sb.config_dir().join("config.toml"),
+            format!(
+                "[permissions]\nallow = [\"{long_echo}\"]\n[mcp_servers.{SERVER}]\nurl = \"{}\"\n",
+                mcp.url
+            ),
+        )
+        .unwrap();
+        let server = MockServer::start();
+        expect_budget(&server);
+        expect_create(&server);
+        expect_user_message(
+            &server,
+            first_round("u1", "a1", &[("c1", SHORT_ECHO, ECHO_ARGS)]),
+        );
+        expect_tool_message(
+            &server,
+            "a1",
+            client_round(
+                "a1",
+                &[("t1", "c1", SHORT_ECHO, "ok")],
+                "a2",
+                &[],
+                "Готово.",
+            ),
+        );
+        expect_budget(&server);
+        let r = run(command(&sb, &server), &["exec", "Скажи привет"]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        server.verify();
+
+        let sent = server.received()[created_at(&server) + 1].json();
+        let names: Vec<&str> = sent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.iter().all(|n| n.chars().count() <= 64), "{names:?}");
+        assert!(
+            names.contains(&SHORT_ECHO) && names.contains(&SHORT_ENV),
+            "{names:?}"
+        );
+        // The preamble names the tools as the request does.
+        let content = text_of(&sent["content"]);
+        assert!(
+            content.contains(SHORT_ECHO) && !content.contains(&long_echo),
+            "{content}"
+        );
+        assert_eq!(
+            tool_message(&server, 2, "a1"),
+            [("c1".to_owned(), "ok".to_owned(), json!("привет из MCP"))]
+        );
+        assert_eq!(calls(&mcp), ["call echo"]);
+        let journal = std::fs::read_to_string(&journals(&sb)[0]).unwrap();
+        assert!(journal.contains(&long_echo), "{journal}");
+
+        let line = format!("{long_echo} -> {SHORT_ECHO}\n");
+        let list = run(command(&sb, &server), &["mcp", "list"]);
+        assert!(list.stdout.contains(&line), "{}", list.stdout);
+        let mut doctor = command(&sb, &server);
+        doctor.env_remove("NAPARNIK_API_KEY");
+        let doctor = run(doctor, &["doctor"]);
+        assert!(doctor.stdout.contains(&line), "{}", doctor.stdout);
+    }
+
     #[test]
     fn plan_mode_runs_an_mcp_tool_only_with_an_allow_rule_that_may_use_a_wildcard() {
         let (_rt, mcp) = http_server();
