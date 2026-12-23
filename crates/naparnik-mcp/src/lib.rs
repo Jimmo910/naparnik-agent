@@ -35,7 +35,7 @@ use std::sync::Arc;
 use naparnik_core::config::{EnvSource, FilePins, McpServerConfig, McpServers, McpSource};
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{BackgroundWatch, CommandSandbox, CommandWatch};
-use naparnik_core::tool::Tool;
+use naparnik_core::tool::{Tool, shortened_names};
 
 use roots::Roots;
 pub use server::{MAX_RESTARTS, McpServerState};
@@ -92,6 +92,8 @@ pub struct McpServerStatus {
     pub tool_count: usize,
     /// Characters of those tool definitions ([`definition_chars`]).
     pub definition_chars: usize,
+    /// Those of its tools whose names are too long for the API: the name and the one the model gets.
+    pub shortened: Vec<(String, String)>,
     /// Process id of the child (stdio servers that started).
     pub pid: Option<u32>,
 }
@@ -271,6 +273,9 @@ impl McpManager {
 
     /// All configured servers, in name order.
     pub fn status(&self) -> Vec<McpServerStatus> {
+        // As in the session: a short name starts with `mcp__`, so no other tool can have it.
+        let names: Vec<String> = self.tools.iter().map(|t| t.spec().name).collect();
+        let short = shortened_names(&names);
         self.servers
             .iter()
             .map(|server| {
@@ -288,6 +293,11 @@ impl McpManager {
                     state: server.state(),
                     tool_count: own.len(),
                     definition_chars: own.iter().map(|t| definition_chars(&t.spec())).sum(),
+                    shortened: own
+                        .iter()
+                        .filter_map(|t| short.get_key_value(&t.spec().name))
+                        .map(|(name, short)| (name.clone(), short.clone()))
+                        .collect(),
                     pid: server.pid(),
                 }
             })

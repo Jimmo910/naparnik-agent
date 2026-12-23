@@ -1079,7 +1079,7 @@ impl State {
                     self.sync_state();
                     return Ok(());
                 }
-                Some(Ok(event)) => self.on_stream_event(event),
+                Some(Ok(event)) => self.on_stream_event(self.tools.with_real_names(event)),
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
                 Some(Err(e)) => return Err(e.into()),
             }

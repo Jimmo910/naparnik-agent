@@ -20,6 +20,7 @@ use crate::onec::{self, OnecRoot};
 use crate::permissions::{Confirmations, skips_confirmations};
 use crate::sandbox::PreambleSandbox;
 use crate::text;
+use crate::tool::request_names;
 use crate::workmate::{self, Level, Locations, SourceGuard};
 
 mod layout;
@@ -247,7 +248,7 @@ pub struct PreambleFacts {
     /// Confirmations switched off (`--yolo`): with `full-auto` the mode text says nothing is
     /// asked at all.
     pub confirmations: Confirmations,
-    /// Names of the client tools offered to the model.
+    /// Names of the client tools offered to the model (the text has them as the request does).
     pub tools: Vec<String>,
     /// The session has `present_plan`: the text of the `plan` mode names it.
     pub plan_tool: bool,
@@ -427,7 +428,7 @@ pub fn build_preamble_for(
     let tools = if facts.tools.is_empty() {
         model_text::PREAMBLE_NO_TOOLS.to_owned()
     } else {
-        facts.tools.join(", ")
+        request_names(&facts.tools).join(", ")
     };
     let cwd = facts.cwd.display().to_string();
     let root = facts.project_root.display().to_string();

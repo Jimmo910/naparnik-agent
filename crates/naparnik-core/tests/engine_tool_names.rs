@@ -5,11 +5,14 @@
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 
-use common::{FakeTool, Harness, Log, budget, config, policy_with};
+use common::{FakeTool, Harness, Log, ROOT, budget, config, policy_with};
 use naparnik_api::{OutgoingContent, OutgoingMessage, ToolStatus};
 use naparnik_core::config::{PermissionMode, PermissionRules};
+use naparnik_core::context_report::ContextSources;
+use naparnik_core::preamble::{PreambleFacts, build_preamble};
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::ToolRegistry;
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
@@ -57,6 +60,23 @@ fn called(events: &[Event]) -> Vec<&str> {
         .flatten()
         .map(|call| call.name.as_str())
         .collect()
+}
+
+/// The model reads the short names, `/context all` shows the user the real ones.
+#[tokio::test]
+async fn the_preamble_has_the_short_names_and_the_context_report_the_real_ones() {
+    let tools = tools(&Log::default());
+    let root = Path::new(ROOT);
+    let facts = PreambleFacts::detect(root, root, PermissionMode::Ask, tools.names());
+    let preamble = build_preamble(&facts, &[]);
+    assert!(preamble.contains(&format!("{DAY_SHORT}, {MONTH_SHORT}, {FITS}")));
+    let report = ContextSources::new(&facts, &[], tools)
+        .report(None, true)
+        .await;
+    for name in [DAY, MONTH, FITS] {
+        assert!(report.contains(name), "{report}");
+    }
+    assert!(!report.contains(DAY_SHORT), "{report}");
 }
 
 #[tokio::test]
