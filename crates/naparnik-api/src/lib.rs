@@ -9,6 +9,7 @@
 
 mod assembler;
 mod client;
+mod diagnostics;
 mod error;
 mod key;
 mod packet;
@@ -23,6 +24,7 @@ pub use assembler::{
 pub use reqwest::dns;
 
 pub use client::{Client, ClientBuilder, DEFAULT_BASE_URL, EventStream, RetryPolicy, SleepFn};
+pub use diagnostics::Diagnostics;
 pub use error::{ApiError, BuildError, ErrorKind, TimeoutKind, render_error_value};
 pub use key::{ApiKey, KeyError};
 pub use packet::{

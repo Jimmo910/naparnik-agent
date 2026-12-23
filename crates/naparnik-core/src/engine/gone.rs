@@ -23,6 +23,7 @@ impl State {
     /// Sends the user's `input` that starts a turn and reads the answer; returns the conversation
     /// it went to.
     pub(super) async fn start_with(&mut self, input: &str) -> Result<String, Stop> {
+        self.reported.new_turn();
         // A conversation is replaced once per message. The words of a concluding turn are the
         // program's and mean nothing in a new one.
         let mut replaceable = self.conversation.is_some() && !self.closing;
@@ -58,7 +59,7 @@ impl State {
                 Err(Stop::Api(e))
                     if self.pending.as_ref().is_some_and(|p| p.restored) && already_closed(&e) =>
                 {
-                    self.pending = None;
+                    self.reported.closed(self.pending.take());
                     self.partial.clear();
                     self.warn(restored_calls_dropped(&e.to_string()));
                 }

@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use naparnik_api::Diagnostics;
 use serde_json::Value;
 
 use super::SessionState;
@@ -45,12 +46,14 @@ pub struct JournalWarning {
     pub message: String,
 }
 
-/// An op, event or `/rewind` line of a journal.
+/// An op, event, `/rewind` or diagnostics line of a journal. Nothing is restored from the
+/// diagnostics: they are what the service reported about a message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalRecord {
     Op { ts: String, op: Op },
     Event { ts: String, event: Event },
     Mark { ts: String, mark: Mark },
+    Diagnostics { ts: String, report: Diagnostics },
 }
 
 /// A journal read back.
@@ -58,7 +61,7 @@ pub enum JournalRecord {
 pub struct Journal {
     pub path: PathBuf,
     pub meta: SessionMeta,
-    /// Op, event and `/rewind` lines in file order.
+    /// Op, event, `/rewind` and diagnostics lines in file order.
     pub records: Vec<JournalRecord>,
     /// The last state line (what resume continues from).
     pub last_state: Option<SessionState>,
@@ -200,51 +203,15 @@ fn parse_line(raw: &[u8]) -> Result<Line, String> {
     } else if let Some(mark) = map.remove("mark") {
         let mark = serde_json::from_value(mark).map_err(|e| e.to_string())?;
         Ok(Line::Record(JournalRecord::Mark { ts, mark }))
+    } else if let Some(report) = map.remove("diagnostics") {
+        let report = serde_json::from_value(report).map_err(|e| e.to_string())?;
+        Ok(Line::Record(JournalRecord::Diagnostics { ts, report }))
     } else {
         Err("neither \"event\" nor \"op\"".to_owned())
     }
 }
 
 impl Journal {
-    /// The user's messages of the [`Journal::branch`] in order: the `UserMessage` events, or the
-    /// `UserInput` ops when the journal has no turn events at all (neither `UserMessage` nor `TurnStarted`: a turn stopped
-    /// by the budget gate has `TurnStarted` but no `UserMessage`, and was never sent).
-    pub fn user_messages(&self) -> Vec<&str> {
-        let events: Vec<&str> = self
-            .branch()
-            .into_iter()
-            .filter_map(|r| match r {
-                JournalRecord::Event {
-                    event: Event::UserMessage { text },
-                    ..
-                } => Some(shown(text)),
-                _ => None,
-            })
-            .collect();
-        let turns_recorded = self.records.iter().any(|r| {
-            matches!(
-                r,
-                JournalRecord::Event {
-                    event: Event::TurnStarted,
-                    ..
-                }
-            )
-        });
-        if !events.is_empty() || turns_recorded {
-            return events;
-        }
-        self.records
-            .iter()
-            .filter_map(|r| match r {
-                JournalRecord::Op {
-                    op: Op::UserInput { text },
-                    ..
-                } => Some(shown(text)),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Every server conversation of the session, in order and without repeats: each
     /// `ConversationStarted` (`/new` leaves the earlier ones behind) and the last state's one.
     pub fn conversations(&self) -> Vec<String> {

@@ -4,6 +4,8 @@ use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::diagnostics::{Diagnostics, diagnostics_or_none};
+
 /// A packet as it comes from the server. Every field is optional; unknown fields are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Packet {
@@ -30,6 +32,9 @@ pub struct Packet {
     pub details: Option<PacketDetails>,
     #[serde(default)]
     pub usage: Option<Usage>,
+    /// `None` also for a value of an unexpected shape.
+    #[serde(default, deserialize_with = "diagnostics_or_none")]
+    pub diagnostics: Option<Diagnostics>,
     /// Present only in an in-stream error packet.
     #[serde(default)]
     pub error: Option<Value>,

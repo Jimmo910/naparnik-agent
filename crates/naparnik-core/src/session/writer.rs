@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use naparnik_api::Diagnostics;
 use serde::{Deserialize, Serialize};
 
 use super::id::{journal_path, new_session_id_at};
@@ -83,6 +84,12 @@ struct EventLine<'a> {
 struct MarkLine<'a> {
     ts: &'a str,
     mark: &'a Mark,
+}
+
+#[derive(Serialize)]
+struct DiagnosticsLine<'a> {
+    ts: &'a str,
+    diagnostics: &'a Diagnostics,
 }
 
 /// Writes a session journal: one `write` and one `flush` per line, nothing is ever rewritten.
@@ -223,6 +230,14 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
     fn mark(&mut self, mark: &Mark) -> io::Result<()> {
         let ts = self.now();
         self.write_line(&MarkLine { ts: &ts, mark })
+    }
+
+    fn diagnostics(&mut self, diagnostics: &Diagnostics) -> io::Result<()> {
+        let ts = self.now();
+        self.write_line(&DiagnosticsLine {
+            ts: &ts,
+            diagnostics,
+        })
     }
 
     fn state(&mut self, state: &SessionState) -> io::Result<()> {

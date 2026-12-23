@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::diagnostics::Diagnostics;
 use crate::error::{ApiError, render_error_value};
 use crate::packet::{Packet, PacketContent, PacketView, ToolCallChunk, Usage};
 use crate::text;
@@ -115,6 +116,9 @@ pub enum StreamEvent {
         tool_call_id: Option<String>,
         name: Option<String>,
     },
+    /// What the service reports about the message of the event before it. Only a value that says
+    /// something ([`Diagnostics::is_notable`]) makes an event.
+    Diagnostics(Diagnostics),
     /// An error packet after the stream started.
     StreamError {
         error_type: Option<String>,
@@ -216,6 +220,13 @@ impl MessageAssembler {
 
     /// Processes one packet.
     pub fn feed(&mut self, packet: &Packet) -> Vec<StreamEvent> {
+        let mut events = self.message_events(packet);
+        let notable = packet.diagnostics.as_ref().filter(|d| d.is_notable());
+        events.extend(notable.cloned().map(StreamEvent::Diagnostics));
+        events
+    }
+
+    fn message_events(&mut self, packet: &Packet) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         match packet.view() {
             PacketView::Error { error, error_type } => events.push(StreamEvent::StreamError {

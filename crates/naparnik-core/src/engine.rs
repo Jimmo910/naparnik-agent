@@ -13,10 +13,10 @@
 //! whether the next user message must carry the environment preamble.
 //!
 //! Journal ([`EngineConfig::journal`]): the user ops (UserInput, Approval, SetMode, Compact, Rewind,
-//! NewConversation, Rename) as they arrive, every event (the sink drops the deltas itself), and a
-//! [`SessionState`] whenever it changes. The first write error becomes one [`Event::Warning`] and
-//! the journal is switched off; the turn goes on. Events of tools (`PlanUpdated`) pass through the
-//! engine, so they are journaled too.
+//! NewConversation, Rename) as they arrive, every event (the sink drops the deltas itself), what the
+//! service reports about our messages (`engine::diagnostics`), and a [`SessionState`] whenever it
+//! changes. The first write error becomes one [`Event::Warning`] and the journal is switched off; the
+//! turn goes on. Events of tools (`PlanUpdated`) pass through the engine, so they are journaled too.
 //!
 //! Messages typed during a turn ([`EngineHandle::queue`]) go to the model after the running calls,
 //! in the same turn; each that the server took is an [`Event::UserMessage`] of its own
@@ -51,6 +51,7 @@ mod agent_answers;
 mod btw;
 mod client_call;
 mod closing;
+mod diagnostics;
 mod gone;
 mod hooks;
 mod live_rules;
@@ -419,6 +420,7 @@ impl Engine {
             title: None,
             title_by_user: false,
             partial: HashMap::new(),
+            reported: diagnostics::Reported::default(),
             closing: false,
             steer,
             kept: HashSet::new(),
@@ -561,6 +563,7 @@ struct State {
     title_by_user: bool,
     /// Results of the calls being handled, by call id (kept on interrupt).
     partial: HashMap<String, ToolContent>,
+    reported: diagnostics::Reported,
     /// The turn has no tools ([`Op::Conclude`]).
     closing: bool,
     /// The user's messages for the running turn.
@@ -1039,7 +1042,7 @@ impl State {
         };
         // The server took the message: it answers the pending calls (or follows their closing).
         // Saved at once, so a kill while the model thinks does not leave stale pending calls.
-        self.pending = None;
+        self.reported.closed(self.pending.take());
         if is_user {
             self.preamble_due = false;
             self.refresh_note = None;
@@ -1147,6 +1150,7 @@ impl State {
                         .collect(),
                 });
             }
+            StreamEvent::Diagnostics(report) => self.on_diagnostics(&report),
             StreamEvent::AssistantStarted { .. }
             | StreamEvent::ToolCallDelta { .. }
             | StreamEvent::StreamError { .. } => {}
