@@ -513,7 +513,8 @@ fn push_work(app: &App, fields: &mut Fields) {
         (StatusPart::Week, text::STATUS_WEEK, status.weekly_percent),
     ] {
         if let Some(p) = percent.filter(|_| app.status_parts.has(part)) {
-            fields.push(format!("{label} {p:.0}%"), Style::new());
+            let grown = status.grown(part);
+            fields.push(format!("{label} {p:.0}%{grown}"), Style::new());
         }
     }
     for (part, running) in [

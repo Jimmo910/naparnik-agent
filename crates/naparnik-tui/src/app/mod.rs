@@ -158,6 +158,9 @@ pub struct StatusInfo {
     pub context_percent: Option<f64>,
     pub sliding_5h_percent: Option<f64>,
     pub weekly_percent: Option<f64>,
+    /// How much the limits grew, from `Event::Budget`; empty while a turn runs.
+    pub sliding_5h_growth: Option<f64>,
+    pub weekly_growth: Option<f64>,
     pub session_id: Option<String>,
     pub trusted: bool,
     /// Completion tokens of the running turn (from `Event::Usage`).
@@ -268,6 +271,8 @@ impl App {
                 context_percent: None,
                 sliding_5h_percent: None,
                 weekly_percent: None,
+                sliding_5h_growth: None,
+                weekly_growth: None,
                 session_id: None,
                 trusted: options.trusted,
                 turn_tokens: 0,
@@ -486,6 +491,9 @@ impl App {
                 self.quit_armed = None;
                 self.close_lists();
                 self.status.turn_tokens = 0;
+                // What the previous turn took is not what this one takes.
+                self.status.sliding_5h_growth = None;
+                self.status.weekly_growth = None;
                 self.turn = Some(Turn {
                     started: self.last_tick,
                     waited: Duration::ZERO,
@@ -537,13 +545,7 @@ impl App {
             }
             q @ (Event::ApprovalRequested { .. } | Event::Question { .. }) => self.open_approval(q),
             usage @ Event::Usage { .. } => self.on_usage(&usage),
-            Event::Budget {
-                sliding_5h_percent,
-                weekly_percent,
-            } => {
-                self.status.sliding_5h_percent = Some(sliding_5h_percent);
-                self.status.weekly_percent = Some(weekly_percent);
-            }
+            budget @ Event::Budget { .. } => self.on_budget(&budget),
             Event::Status {
                 context_percent,
                 sliding_5h_percent,

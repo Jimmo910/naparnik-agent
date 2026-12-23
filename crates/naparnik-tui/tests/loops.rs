@@ -214,6 +214,8 @@ fn the_budget_threshold_stops_the_loop_before_its_run() {
     t.ev(Event::Budget {
         sliding_5h_percent: 98.0,
         weekly_percent: 10.0,
+        sliding_5h_growth: None,
+        weekly_growth: None,
     });
     t.ev(completed());
     let out = t.tick(60 * SEC);
@@ -347,6 +349,8 @@ fn the_budget_threshold_stops_the_goal() {
     t.ev(Event::Budget {
         sliding_5h_percent: 98.0,
         weekly_percent: 10.0,
+        sliding_5h_growth: None,
+        weekly_growth: None,
     });
     t.ev(completed());
     let out = t.tick(SEC);
