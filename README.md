@@ -95,6 +95,9 @@ Enter. Режимы (Shift+Tab переключает `ask` -> `auto-edit` -> `p
 (или `/quit`), Ctrl+C дважды или Ctrl+D на пустом поле; `/help` - команды; `naparnik --continue` - продолжить прошлую сессию. Сессии лежат в `<каталог данных>/naparnik/sessions`
 (Linux `~/.local/share`, macOS `~/Library/Application Support`, Windows `%APPDATA%`).
 
+Если поток ответа оборвался или сервер закрыл его без ответа модели, ход заканчивается ошибкой сети.
+Сама программа поток не повторяет: отправьте сообщение ещё раз.
+
 **5. Удаление:** сначала `naparnik logout` (удаляет сохранённый ключ), затем `./install.sh
 --uninstall` или `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall`.
 

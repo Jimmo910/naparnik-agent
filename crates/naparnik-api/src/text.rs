@@ -24,5 +24,7 @@ pub(crate) const BUILD_HTTP_NOT_LOCAL: &str =
     "ключ нельзя отправлять по http: нужен https (http допустим только для localhost)";
 pub(crate) const BUILD_HTTP: &str = "не удалось создать HTTP-клиент";
 pub(crate) const STREAM_CUT: &str = "поток оборвался до конца сообщения ассистента";
+pub(crate) const NO_ANSWER: &str = "поток ответа закрылся, а ответ модели не пришёл";
+pub(crate) const STREAM_EMPTY: &str = "поток закрылся без подтверждения, что сообщение сохранено";
 pub(crate) const ENCODE_ERROR: &str = "не удалось сформировать тело запроса";
 pub(crate) const MISSING_FIELD: &str = "в ответе нет поля";
