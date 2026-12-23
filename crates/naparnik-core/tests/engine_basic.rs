@@ -657,6 +657,7 @@ async fn broken_connection_mid_stream_is_an_error_and_the_leaf_is_the_echo() {
     script
         .expect_create("conv-1")
         .expect_send(ScriptedStream::sse(SseBuilder::answer("u1", "a1", "Ок.")).cut_after(2))
+        .expect_get_conversation(Ok(()))
         .expect_send(SseBuilder::answer("u2", "a2", "Ок."))
         .always_budget(Ok(budget()));
     let log = Log::default();
@@ -702,6 +703,7 @@ async fn a_stream_closed_without_an_answer_is_a_network_error() {
         for stream in streams {
             script.expect_send(stream);
         }
+        script.expect_get_conversation(Ok(()));
         let tools = registry(Vec::new());
         let policy = policy(PermissionMode::FullAuto);
         let mut h = Harness::start(script, tools, policy, config()).await;

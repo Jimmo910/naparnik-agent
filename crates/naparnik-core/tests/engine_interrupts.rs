@@ -207,6 +207,7 @@ async fn pending_calls_are_closed_before_a_new_input() {
             ))
             .cut_after(3),
         )
+        .expect_get_conversation(Ok(()))
         .expect_send(SseBuilder::new().tool_message(
             "t1",
             "a1",

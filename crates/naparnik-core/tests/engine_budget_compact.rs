@@ -11,8 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::{Harness, budget, config, policy};
 use naparnik_api::{
-    ApiError, Budget, CompactStatus, ContextTokens, ConversationParams, EventStream,
-    OutgoingMessage,
+    ApiError, Budget, CompactStatus, ContextTokens, ConversationMessage, ConversationParams,
+    EventStream, OutgoingMessage,
 };
 use naparnik_core::backend::Backend;
 use naparnik_core::config::PermissionMode;
@@ -74,7 +74,10 @@ impl Backend for Hanging {
         self.inner.delete_conversation(conversation).await
     }
 
-    async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError> {
+    async fn get_conversation(
+        &self,
+        conversation: &str,
+    ) -> Result<Vec<ConversationMessage>, ApiError> {
         self.inner.get_conversation(conversation).await
     }
 }

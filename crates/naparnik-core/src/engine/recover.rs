@@ -1,0 +1,325 @@
+//! After a cut stream: the answer the service has saved although it did not arrive. The conversation
+//! is kept on the server (`docs/NAPARNIK_API.md` §4), so before the turn ends with the error the
+//! engine asks for it once and goes on from the answer, if a complete one is there. Anything
+//! doubtful is not taken: the turn then ends with the error, and the leaf stays as it was.
+
+use std::sync::Arc;
+
+use naparnik_api::{
+    ApiError, ConversationMessage, MessageAssembler, OutgoingContent, OutgoingMessage, Packet,
+    StreamEvent, ToolCallChunk, ToolContent, ToolStatus,
+};
+
+use super::{State, Stop};
+use crate::protocol::Event;
+use crate::text;
+
+/// A message the server took and what has arrived of the answer to it.
+pub(super) struct Sent {
+    message: OutgoingMessage,
+    /// The last message that arrived whole in this stream: an echo, a result, an answer.
+    arrived: Option<String>,
+    /// The text of the answer that has begun and is not finished: the user has seen it.
+    shown: String,
+}
+
+impl Sent {
+    pub(super) fn new(message: &OutgoingMessage) -> Self {
+        Self {
+            message: message.clone(),
+            arrived: None,
+            shown: String::new(),
+        }
+    }
+
+    pub(super) fn note(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::Echo { uuid, .. } | StreamEvent::ToolMessage { uuid, .. } => {
+                self.arrived = Some(uuid.clone());
+            }
+            StreamEvent::AssistantMessage(answer) => {
+                self.arrived = Some(answer.uuid.clone());
+                self.shown.clear();
+            }
+            StreamEvent::TextDelta { text, .. } => self.shown.push_str(text),
+            _ => {}
+        }
+    }
+
+    /// `saved` is the message we sent (or the first of the results we sent, or the result of the
+    /// server tool we accepted): nothing of it has arrived, so only its place and content tell.
+    fn is_saved_as(&self, saved: &ConversationMessage) -> bool {
+        saved.parent_uuid == self.message.parent_uuid
+            && match &self.message.content {
+                OutgoingContent::Text(text) => {
+                    saved.role == "user" && saved.user_text() == Some(text.as_str())
+                }
+                OutgoingContent::ToolResults(results) => {
+                    is_result(saved) && results.iter().any(|sent| answers_same_call(saved, sent))
+                }
+            }
+    }
+
+    /// The saved messages that did not arrive, down to the complete answer that ends the branch.
+    /// Empty when that answer did arrive; `None` when there is none or anything is in doubt.
+    fn missed<'a>(&self, saved: &'a [ConversationMessage]) -> Option<Vec<&'a ConversationMessage>> {
+        let mut missed = Vec::new();
+        let mut last = if let Some(uuid) = &self.arrived {
+            saved.iter().find(|m| &m.uuid == uuid)?
+        } else {
+            let own = only(saved.iter().filter(|m| self.is_saved_as(m)))?;
+            missed.push(own);
+            own
+        };
+        // At most as many steps as messages: a damaged list may go round in circles.
+        for _ in saved {
+            let mut below = saved
+                .iter()
+                .filter(|m| m.parent_uuid.as_ref() == Some(&last.uuid))
+                .peekable();
+            if below.peek().is_none() {
+                return is_answer(last).then_some(missed);
+            }
+            last = only(below).filter(|m| is_answer(m) || is_result(m))?;
+            missed.push(last);
+        }
+        None
+    }
+
+    /// [`Sent::missed`] as the events the stream would have brought.
+    fn missed_events(&self, saved: &[ConversationMessage]) -> Option<Vec<StreamEvent>> {
+        let mut assembler = MessageAssembler::for_outgoing(&self.message);
+        let missed = self.missed(saved)?;
+        Some(
+            missed
+                .into_iter()
+                .flat_map(|m| assembler.feed(&finished_packet(m)))
+                .collect(),
+        )
+    }
+}
+
+impl State {
+    /// The stream of the answer to `sent` ended with `error`. `Ok`: it was cut, but the service has
+    /// the answer, which is taken as if it had arrived.
+    pub(super) async fn after_cut(
+        &mut self,
+        conversation: &str,
+        mut sent: Sent,
+        error: ApiError,
+    ) -> Result<(), Stop> {
+        let cut = matches!(error, ApiError::Network { .. } | ApiError::Timeout { .. });
+        if !cut || sent.message.no_generate {
+            return Err(error.into());
+        }
+        let backend = Arc::clone(&self.backend);
+        let conversation = conversation.to_owned();
+        let saved = self
+            .race(async move { backend.get_conversation(&conversation).await })
+            .await?;
+        let Some(events) = saved.ok().and_then(|saved| sent.missed_events(&saved)) else {
+            return Err(error.into());
+        };
+        let taken = !events.is_empty();
+        for event in events {
+            if let StreamEvent::AssistantMessage(answer) = &event {
+                self.show_rest(&std::mem::take(&mut sent.shown), &answer.text);
+            }
+            self.on_stream_event(self.tools.with_real_names(event));
+        }
+        self.sync_state();
+        if taken {
+            self.emit(Event::Notice {
+                message: text::ANSWER_RECOVERED.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The part of `text` behind what was `shown`, as a delta: a front end that shows an answer by
+    /// its deltas would stop in the middle of it.
+    fn show_rest(&self, shown: &str, text: &str) {
+        if let Some(rest) = text.strip_prefix(shown)
+            && !shown.is_empty()
+            && !rest.is_empty()
+        {
+            self.emit(Event::TextDelta {
+                text: rest.to_owned(),
+            });
+        }
+    }
+}
+
+/// The only item; `None` when there are none or several.
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+/// `saved` is the result of the call `sent` answers: with the status we sent, or whatever the server
+/// tool we accepted ended with.
+fn answers_same_call(saved: &ConversationMessage, sent: &ToolContent) -> bool {
+    saved.structured().is_some_and(|content| {
+        let status = serde_json::to_value(sent.status).unwrap_or_default();
+        content.tool_call_id.as_ref() == Some(&sent.tool_call_id)
+            && (sent.status == ToolStatus::Accepted || content.status.as_deref() == status.as_str())
+    })
+}
+
+/// A saved result of a tool call.
+fn is_result(message: &ConversationMessage) -> bool {
+    message.role == "tool"
+        && message
+            .structured()
+            .is_some_and(|content| content.tool_call_id.is_some())
+}
+
+/// A complete answer of the model: it says something or calls tools, and every call is whole. The
+/// service does not save an answer the model has not finished.
+fn is_answer(message: &ConversationMessage) -> bool {
+    message.role == "assistant"
+        && message.structured().is_some_and(|content| {
+            let calls = content.tool_calls.unwrap_or_default();
+            let says = content.content.is_some_and(|text| !text.trim().is_empty());
+            (says || !calls.is_empty()) && calls.iter().all(is_whole_call)
+        })
+}
+
+fn is_whole_call(call: &ToolCallChunk) -> bool {
+    let filled = |field: &Option<String>| field.as_ref().is_some_and(|value| !value.is_empty());
+    let whole = |arguments: &str| {
+        arguments.trim().is_empty() || serde_json::from_str::<serde_json::Value>(arguments).is_ok()
+    };
+    filled(&call.id)
+        && call.function.as_ref().is_some_and(|function| {
+            filled(&function.name) && function.arguments.as_deref().is_some_and(whole)
+        })
+}
+
+/// The packet a stream brings a finished message with.
+fn finished_packet(message: &ConversationMessage) -> Packet {
+    Packet {
+        uuid: Some(message.uuid.clone()),
+        parent_uuid: message.parent_uuid.clone(),
+        role: Some(message.role.clone()),
+        content: message.structured(),
+        finished: Some(true),
+        ..Packet::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn saved(uuid: &str, parent: Option<&str>, role: &str, content: Value) -> ConversationMessage {
+        ConversationMessage {
+            uuid: uuid.to_owned(),
+            parent_uuid: parent.map(str::to_owned),
+            role: role.to_owned(),
+            content,
+            create_time: None,
+        }
+    }
+
+    fn question(uuid: &str) -> ConversationMessage {
+        saved(uuid, Some("a0"), "user", json!("вопрос"))
+    }
+
+    fn answer(uuid: &str, parent: &str) -> ConversationMessage {
+        saved(uuid, Some(parent), "assistant", json!({"content": "ответ"}))
+    }
+
+    fn call(arguments: &str) -> ConversationMessage {
+        let function = json!({"name": "read_file", "arguments": arguments});
+        let calls = json!([{"id": "c1", "type": "function", "function": function}]);
+        let content = json!({"content": "", "tool_calls": calls});
+        saved("a1", Some("u1"), "assistant", content)
+    }
+
+    fn result(status: &str) -> ConversationMessage {
+        let content = json!({"content": "r", "tool_call_id": "c0", "status": status});
+        saved("t1", Some("a0"), "tool", content)
+    }
+
+    fn sent_question(arrived: Option<&str>) -> Sent {
+        let message = OutgoingMessage::user(Some("a0".to_owned()), "вопрос", Vec::new());
+        Sent {
+            arrived: arrived.map(str::to_owned),
+            ..Sent::new(&message)
+        }
+    }
+
+    fn sent_result(status: ToolStatus) -> Sent {
+        let result = ToolContent {
+            tool_call_id: "c0".to_owned(),
+            status,
+            content: None,
+        };
+        Sent::new(&OutgoingMessage::tool_results("a0", vec![result]))
+    }
+
+    fn uuids(sent: &Sent, saved: &[ConversationMessage]) -> Option<Vec<String>> {
+        let missed = sent.missed(saved)?;
+        Some(missed.into_iter().map(|m| m.uuid.clone()).collect())
+    }
+
+    fn found(uuids: &[&str]) -> Option<Vec<String>> {
+        Some(uuids.iter().map(|uuid| (*uuid).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_complete_answer_below_our_message_is_found() {
+        let list = [question("u1"), answer("a1", "u1")];
+        assert_eq!(uuids(&sent_question(None), &list), found(&["u1", "a1"]));
+        assert_eq!(uuids(&sent_question(Some("u1")), &list), found(&["a1"]));
+        // The answer itself arrived, only the end of the stream did not.
+        assert_eq!(uuids(&sent_question(Some("a1")), &list), found(&[]));
+        let list = [question("u1"), call(r#"{"path":"a"}"#)];
+        assert_eq!(uuids(&sent_question(Some("u1")), &list), found(&["a1"]));
+        // The status of an accepted server call is the one its result got.
+        let list = [result("error"), answer("a1", "t1")];
+        let accepted = sent_result(ToolStatus::Accepted);
+        assert_eq!(uuids(&accepted, &list), found(&["t1", "a1"]));
+    }
+
+    #[test]
+    fn in_doubt_nothing_is_taken() {
+        let empty = saved("a1", Some("u1"), "assistant", json!({"content": " "}));
+        let circle = saved("u1", Some("a1"), "tool", json!({"tool_call_id": "c"}));
+        let lists = [
+            vec![],
+            vec![question("u1")],
+            vec![question("u1"), empty],
+            vec![question("u1"), call(r#"{"path":"#)],
+            // Two answers, and an answer that somebody has gone on from.
+            vec![question("u1"), answer("a1", "u1"), answer("a2", "u1")],
+            vec![
+                question("u1"),
+                answer("a1", "u1"),
+                saved("u2", Some("a1"), "user", json!("дальше")),
+            ],
+            vec![circle, answer("a1", "u1")],
+        ];
+        for list in lists {
+            let sent = sent_question(Some("u1"));
+            assert_eq!(uuids(&sent, &list), None, "{list:?}");
+        }
+        // Without an echo: another text, another place, and the same message twice.
+        let other_text = saved("u1", Some("a0"), "user", json!("другой"));
+        let other_place = saved("u1", Some("b0"), "user", json!("вопрос"));
+        let twice = vec![question("u1"), question("u2"), answer("a1", "u1")];
+        for list in [
+            vec![other_text, answer("a1", "u1")],
+            vec![other_place, answer("a1", "u1")],
+            twice,
+        ] {
+            assert_eq!(uuids(&sent_question(None), &list), None, "{list:?}");
+        }
+        // The call was answered with something else than we sent.
+        let list = [result("ignored"), answer("a1", "t1")];
+        assert_eq!(uuids(&sent_result(ToolStatus::Ok), &list), None);
+    }
+}

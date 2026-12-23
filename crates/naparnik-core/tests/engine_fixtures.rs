@@ -223,6 +223,7 @@ async fn server_tool_result_is_the_leaf_when_the_stream_breaks_after_it() {
         .expect_send(ScriptedStream::new(server_tool::STREAMS[0]))
         // Packets: progress, the tool result; then the connection breaks.
         .expect_send(ScriptedStream::new(server_tool::STREAMS[1]).cut_after(2))
+        .expect_get_conversation(Ok(()))
         .expect_send(naparnik_testkit::SseBuilder::answer("u2", "a2", "Ок."))
         .always_budget(Ok(budget()));
     let mut h = Harness::start(

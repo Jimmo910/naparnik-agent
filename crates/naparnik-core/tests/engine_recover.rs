@@ -1,0 +1,343 @@
+//! A cut stream: the engine asks the service once for the conversation and goes on from the answer
+//! saved there. Without a complete one the turn ends with the error of the stream.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{FakeTool, Harness, Log, budget, config, policy, registry, result, tool_msg};
+use naparnik_api::{ApiError, ConversationMessage, ErrorKind, ToolStatus};
+use naparnik_core::config::{PermissionMode, ServerToolsSettings};
+use naparnik_core::engine::EngineConfig;
+use naparnik_core::protocol::{CallStatus, Event, Op, Risk};
+use naparnik_testkit::{BackendCall, ScriptedBackend, ScriptedStream, SseBuilder};
+use serde_json::{Value, json};
+
+const READ_A: &str = r#"{"path":"a.txt"}"#;
+const READ_B: &str = r#"{"path":"b.txt"}"#;
+
+fn saved(uuid: &str, parent: Option<&str>, role: &str, content: Value) -> ConversationMessage {
+    ConversationMessage {
+        uuid: uuid.to_owned(),
+        parent_uuid: parent.map(str::to_owned),
+        role: role.to_owned(),
+        content,
+        create_time: None,
+    }
+}
+
+fn saved_question(text: &str) -> ConversationMessage {
+    saved("u1", None, "user", json!(text))
+}
+
+fn saved_text(uuid: &str, parent: &str, text: &str) -> ConversationMessage {
+    let content = json!({"content": text, "tool_calls": null});
+    saved(uuid, Some(parent), "assistant", content)
+}
+
+fn saved_call(uuid: &str, parent: &str, call: (&str, &str, &str)) -> ConversationMessage {
+    let (id, name, arguments) = call;
+    let function = json!({"name": name, "arguments": arguments});
+    let calls = json!([{"id": id, "type": "function", "function": function}]);
+    let content = json!({"content": "", "tool_calls": calls});
+    saved(uuid, Some(parent), "assistant", content)
+}
+
+fn saved_result(uuid: &str, parent: &str, call_id: &str, name: &str) -> ConversationMessage {
+    let content = json!({"content": "r", "tool_call_id": call_id, "name": name, "status": "ok"});
+    saved(uuid, Some(parent), "tool", content)
+}
+
+fn first_call(call: (&str, &str, &str)) -> SseBuilder {
+    SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .assistant_final("a1", "u1", "", &[call], "tool_calls", None)
+}
+
+async fn start(script: ScriptedBackend, log: &Log, config: EngineConfig) -> Harness {
+    script.always_budget(Ok(budget()));
+    let tools = registry(vec![FakeTool::new("read_file", Risk::ReadOnly, log)]);
+    Harness::start(script, tools, policy(PermissionMode::Ask), config).await
+}
+
+fn notices(events: &[Event]) -> usize {
+    let is_notice = |e: &&Event| matches!(e, Event::Notice { .. });
+    events.iter().filter(is_notice).count()
+}
+
+fn completed_at(events: &[Event], uuid: &str) -> bool {
+    matches!(
+        events.last(),
+        Some(Event::TurnCompleted { last_message_uuid: Some(last), .. }) if last == uuid
+    )
+}
+
+fn streamed(events: &[Event]) -> String {
+    let delta = |e: &Event| match e {
+        Event::TextDelta { text } => Some(text.clone()),
+        _ => None,
+    };
+    events.iter().filter_map(delta).collect()
+}
+
+/// Cut before the echo (the message is known by its place and text), after the echo and in the
+/// middle of the text, whose rest comes as a delta.
+#[tokio::test]
+async fn a_saved_answer_ends_the_turn_without_a_second_generation() {
+    for (packets, shown) in [(0, ""), (1, ""), (3, "Готово.")] {
+        let script = ScriptedBackend::new();
+        let answer = SseBuilder::answer("u1", "a1", "Готово.");
+        script
+            .expect_create("conv-1")
+            .expect_send(ScriptedStream::sse(answer).cut_after(packets))
+            .expect_saved(vec![
+                saved_question("вопрос"),
+                saved_text("a1", "u1", "Готово."),
+            ]);
+        let mut h = start(script, &Log::default(), config()).await;
+        h.input("вопрос");
+        let events = h.turn().await;
+        assert!(completed_at(&events, "a1"), "{events:?}");
+        assert!(events.contains(&Event::AssistantMessage {
+            uuid: "a1".into(),
+            text: "Готово.".into(),
+            tool_calls: Vec::new(),
+        }));
+        assert_eq!(streamed(&events), shown);
+        assert_eq!(notices(&events), 1, "{events:?}");
+        assert_eq!(h.sent(), [h.user(None, "вопрос")]);
+        h.finish().await;
+    }
+}
+
+/// The answer itself arrived, only the end of the stream did not: nothing is shown twice.
+#[tokio::test]
+async fn an_answer_that_arrived_before_the_cut_is_not_repeated() {
+    let script = ScriptedBackend::new();
+    let answer = SseBuilder::answer("u1", "a1", "Готово.");
+    script
+        .expect_create("conv-1")
+        .expect_send(ScriptedStream::sse(answer).cut_after(4))
+        .expect_saved(vec![
+            saved_question("вопрос"),
+            saved_text("a1", "u1", "Готово."),
+        ]);
+    let mut h = start(script, &Log::default(), config()).await;
+    h.input("вопрос");
+    let events = h.turn().await;
+    assert!(completed_at(&events, "a1"), "{events:?}");
+    let answers = events
+        .iter()
+        .filter(|e| matches!(e, Event::AssistantMessage { .. }));
+    assert_eq!(answers.count(), 1, "{events:?}");
+    assert_eq!(notices(&events), 0, "{events:?}");
+    h.finish().await;
+}
+
+/// The results were sent and the stream broke at once; the next answer, saved, calls a tool again.
+#[tokio::test]
+async fn a_saved_answer_to_tool_results_goes_on_with_its_calls() {
+    let script = ScriptedBackend::new();
+    let echo = SseBuilder::new().tool_message("t1", "a1", "c1", "read_file", "ok", None);
+    let last = SseBuilder::new()
+        .tool_message("t2", "a2", "c2", "read_file", "ok", None)
+        .assistant_start("a3", "t2")
+        .assistant_final("a3", "t2", "Готово.", &[], "stop", None);
+    script
+        .expect_create("conv-1")
+        .expect_send(first_call(("c1", "read_file", READ_A)))
+        .expect_send(ScriptedStream::sse(echo).cut_after(0))
+        .expect_saved(vec![
+            saved_question("вопрос"),
+            saved_call("a1", "u1", ("c1", "read_file", READ_A)),
+            saved_result("t1", "a1", "c1", "read_file"),
+            saved_call("a2", "t1", ("c2", "read_file", READ_B)),
+        ])
+        .expect_send(last);
+    let log = Log::default();
+    let mut h = start(script, &log, config()).await;
+    h.input("вопрос");
+    let events = h.turn().await;
+    assert!(completed_at(&events, "a3"), "{events:?}");
+    assert_eq!(
+        log.lines(),
+        [
+            "start read_file a.txt",
+            "end read_file a.txt",
+            "start read_file b.txt",
+            "end read_file b.txt"
+        ]
+    );
+    let answered = |parent: &str, call: &str, text: &str| {
+        tool_msg(parent, vec![result(call, ToolStatus::Ok, Some(text))])
+    };
+    assert_eq!(
+        h.sent()[1..],
+        [
+            answered("a1", "c1", "read_file done a.txt"),
+            answered("a2", "c2", "read_file done b.txt"),
+        ]
+    );
+    h.finish().await;
+}
+
+/// The result of a server tool is taken together with the answer behind it.
+#[tokio::test]
+async fn a_saved_server_result_and_the_answer_after_it_are_taken() {
+    let script = ScriptedBackend::new();
+    let progress = SseBuilder::new().progress("s1", "srv");
+    script
+        .expect_create("conv-1")
+        .expect_send(first_call(("s1", "srv", "{}")))
+        .expect_send(ScriptedStream::sse(progress).cut_after(1))
+        .expect_saved(vec![
+            saved_question("вопрос"),
+            saved_call("a1", "u1", ("s1", "srv", "{}")),
+            saved_result("r1", "a1", "s1", "srv"),
+            saved_text("a2", "r1", "Готово."),
+        ]);
+    let mut config = config();
+    config.server_tools = ServerToolsSettings {
+        auto_accept: vec!["srv".into()],
+        max_auto_accept_in_row: 5,
+        always_ask: false,
+    };
+    let mut h = start(script, &Log::default(), config).await;
+    h.input("вопрос");
+    let events = h.turn().await;
+    assert!(completed_at(&events, "a2"), "{events:?}");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::ServerToolResult { call_id, status: CallStatus::Ok, .. } if call_id == "s1"
+        )),
+        "{events:?}"
+    );
+    h.finish().await;
+}
+
+/// Nothing saved, or the request for it failed: the error of the stream, and the next message goes
+/// under the last message known to be saved.
+#[tokio::test]
+async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
+    let refused = ApiError::Http {
+        status: 500,
+        error_type: Some("internal".into()),
+        message: "сбой сервера".into(),
+    };
+    let cases = [
+        (0, Ok(Vec::new()), None),
+        (2, Ok(vec![saved_question("раз")]), Some("u1")),
+        (2, Err(refused), Some("u1")),
+    ];
+    for (packets, answer, parent) in cases {
+        let script = ScriptedBackend::new();
+        let cut = ScriptedStream::sse(SseBuilder::answer("u1", "a1", "Готово."));
+        script
+            .expect_create("conv-1")
+            .expect_send(cut.cut_after(packets));
+        match answer {
+            Ok(messages) => script.expect_saved(messages),
+            Err(error) => script.expect_get_conversation(Err(error)),
+        };
+        script.expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+        let mut h = start(script, &Log::default(), config()).await;
+        h.input("раз");
+        let events = h.turn().await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::Error { kind: ErrorKind::Network, message })
+                    if message.contains("connection cut")
+            ),
+            "{events:?}"
+        );
+        assert_eq!(notices(&events), 0, "{events:?}");
+        h.input("два");
+        let events = h.turn().await;
+        assert!(completed_at(&events, "a2"), "{events:?}");
+        assert_eq!(h.sent()[1], h.user(parent, "два"));
+        h.finish().await;
+    }
+}
+
+fn gone() -> ApiError {
+    ApiError::Http {
+        status: 404,
+        error_type: Some("resource_not_found".into()),
+        message: "Conversation not found".into(),
+    }
+}
+
+/// The conversation is gone while the engine looks for the answer: the turn ends with the error of
+/// the stream. The 404 to the next message replaces the conversation without a question about the
+/// old one, and a cut in the new conversation is looked up there.
+#[tokio::test]
+async fn a_gone_conversation_is_not_a_cut_and_a_cut_in_the_new_one_is_recovered() {
+    let script = ScriptedBackend::new();
+    let cut = |user: &str, assistant: &str| {
+        ScriptedStream::sse(SseBuilder::answer(user, assistant, "Готово.")).cut_after(1)
+    };
+    script
+        .expect_create("conv-1")
+        .expect_send(cut("u1", "a1"))
+        .expect_get_conversation(Err(gone()))
+        .expect_send_err(gone())
+        .expect_create("conv-2")
+        .expect_send(cut("u2", "a2"))
+        .expect_saved(vec![
+            saved("u2", None, "user", json!("два")),
+            saved_text("a2", "u2", "Готово."),
+        ]);
+    let mut h = start(script, &Log::default(), config()).await;
+    h.input("раз");
+    let events = h.turn().await;
+    let network = |e: &Event| {
+        matches!(
+            e,
+            Event::Error {
+                kind: ErrorKind::Network,
+                ..
+            }
+        )
+    };
+    assert!(events.last().is_some_and(network), "{events:?}");
+
+    h.input("два");
+    let events = h.turn().await;
+    assert!(completed_at(&events, "a2"), "{events:?}");
+    assert_eq!(notices(&events), 1, "{events:?}");
+    let asked: Vec<String> = h
+        .script
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            BackendCall::GetConversation { conversation } => Some(conversation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["conv-1", "conv-2"]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_turn_does_not_ask_for_the_conversation() {
+    let script = ScriptedBackend::new();
+    let begun = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Думаю");
+    script
+        .expect_create("conv-1")
+        .expect_send(ScriptedStream::sse(begun).hang());
+    let mut h = start(script, &Log::default(), config()).await;
+    h.input("вопрос");
+    h.until(|e| matches!(e, Event::TextDelta { .. })).await;
+    h.send(Op::Interrupt);
+    let events = h.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted), "{events:?}");
+    let asked = |c: &BackendCall| matches!(c, BackendCall::GetConversation { .. });
+    assert!(!h.script.calls().iter().any(asked));
+    h.finish().await;
+}

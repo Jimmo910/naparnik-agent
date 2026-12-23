@@ -54,6 +54,7 @@ mod closing;
 mod gone;
 mod hooks;
 mod live_rules;
+mod recover;
 mod results;
 mod rewind;
 mod server_calls;
@@ -651,7 +652,7 @@ impl State {
     async fn check_resume(&mut self, conversation: &str) -> Result<(), ApiError> {
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
-        self.race(async move { backend.get_conversation(&conversation).await })
+        self.race(async move { backend.get_conversation(&conversation).await.map(drop) })
             .await
             .unwrap_or(Ok(()))
     }
@@ -1015,7 +1016,8 @@ impl State {
         }
     }
 
-    /// Sends `message` and reads its stream to the end, updating the leaf and the pending calls.
+    /// Sends `message` and reads its stream to the end, updating the leaf and the pending calls. If
+    /// the stream is cut, the answer may still be taken from the server ([`recover`]).
     async fn exchange(
         &mut self,
         conversation: &str,
@@ -1023,6 +1025,7 @@ impl State {
         interruptible: bool,
     ) -> Result<(), Stop> {
         let is_user = message.role == Role::User;
+        let mut sent = recover::Sent::new(&message);
         let send = send_with_retry(
             Arc::clone(&self.backend),
             Arc::clone(&self.config.sleep),
@@ -1057,9 +1060,12 @@ impl State {
                     self.sync_state();
                     return Ok(());
                 }
-                Some(Ok(event)) => self.on_stream_event(self.tools.with_real_names(event)),
+                Some(Ok(event)) => {
+                    sent.note(&event);
+                    self.on_stream_event(self.tools.with_real_names(event));
+                }
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
-                Some(Err(e)) => return Err(e.into()),
+                Some(Err(e)) => return self.after_cut(conversation, sent, e).await,
             }
         }
     }
@@ -1487,16 +1493,6 @@ fn threshold_permille(threshold: f64) -> u128 {
 /// The name and the beginning of the arguments of a server call.
 fn server_summary(call: &ToolCall) -> String {
     server_tools::call_summary(&call.name, &call.arguments)
-}
-
-fn call_status(status: ToolStatus) -> CallStatus {
-    match status {
-        ToolStatus::Ok => CallStatus::Ok,
-        ToolStatus::Error => CallStatus::Error,
-        ToolStatus::Timeout => CallStatus::Timeout,
-        ToolStatus::Rejected | ToolStatus::Ignored => CallStatus::Rejected,
-        ToolStatus::Accepted => CallStatus::Accepted,
-    }
 }
 
 fn preview(text: &str) -> String {

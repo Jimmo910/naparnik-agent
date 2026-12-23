@@ -244,6 +244,10 @@ pub(crate) fn resume_unchecked(error: &str) -> String {
     format!("не удалось проверить диалог на сервере, продолжаю его: {error}")
 }
 
+/// The answer did not arrive whole and was taken from the conversation the service keeps.
+pub(crate) const ANSWER_RECOVERED: &str =
+    "связь оборвалась, но сервис успел сохранить ответ: он взят из сохранённого диалога";
+
 pub(crate) const COMPACT_LIMITED: &str = "диалог сжат не полностью (compact_limited): контекст \
      почти исчерпан, начните новый диалог командой /new";
 

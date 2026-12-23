@@ -2,8 +2,8 @@
 
 use naparnik_api::{ToolContent, ToolStatus};
 
-use super::{State, TurnStats, call_status, preview};
-use crate::protocol::Event;
+use super::{State, TurnStats, preview};
+use crate::protocol::{CallStatus, Event};
 use crate::tool::{ToolOutcome, ToolOutput, truncate_for_both};
 
 impl State {
@@ -51,5 +51,15 @@ impl State {
                 content,
             },
         );
+    }
+}
+
+pub(super) fn call_status(status: ToolStatus) -> CallStatus {
+    match status {
+        ToolStatus::Ok => CallStatus::Ok,
+        ToolStatus::Error => CallStatus::Error,
+        ToolStatus::Timeout => CallStatus::Timeout,
+        ToolStatus::Rejected | ToolStatus::Ignored => CallStatus::Rejected,
+        ToolStatus::Accepted => CallStatus::Accepted,
     }
 }
