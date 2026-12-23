@@ -113,15 +113,11 @@ async fn http_server_lists_and_calls_with_expanded_headers() {
 
 #[tokio::test]
 async fn unreachable_http_server_is_one_warning() {
-    // Bind and drop a listener: the port is (almost certainly) closed now.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Nothing listens there. A fixed port below the range the system hands out: a port that was
+    // bound and released can go to the server of a test running beside this one.
     let mut config = http_server(
         "gone",
-        &format!("http://127.0.0.1:{port}/mcp"),
+        "http://127.0.0.1:9/mcp",
         &[("X-Key", "${MCP_TOKEN}")],
     );
     config.startup_timeout = Duration::from_secs(5);

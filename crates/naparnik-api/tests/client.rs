@@ -832,14 +832,10 @@ async fn slow_request_times_out() {
 
 #[tokio::test]
 async fn connection_refused_is_a_network_error() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let sleeps: Sleeps = Arc::default();
     let recorded = Arc::clone(&sleeps);
     let client = ClientBuilder::new(ApiKey::parse(FAKE_KEY).unwrap())
-        .base_url(format!("http://127.0.0.1:{port}"))
+        .base_url(format!("http://{}", closed_port_addr()))
         .sleep_fn(Arc::new(move |d| {
             recorded.lock().unwrap().push(d);
             Box::pin(async {})
@@ -1219,9 +1215,10 @@ fn server_addr(server: &MockServer) -> std::net::SocketAddr {
     server.url().trim_start_matches("http://").parse().unwrap()
 }
 
+/// Nothing listens there. A fixed port below the range the system hands out: a port that was
+/// bound and released can go to the mock server of a test running beside this one.
 fn closed_port_addr() -> std::net::SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+    std::net::SocketAddr::from(([127, 0, 0, 1], 9))
 }
 
 /// A client for `http://localhost` (no port) that resolves through `resolver`.
