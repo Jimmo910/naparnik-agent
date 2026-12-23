@@ -26,8 +26,9 @@ Scenarios:
 - phrases: a phrase about agents is typed, pasted and recalled from the history; each is answered
   (the Rust test checks the bytes the server got).
 - scroll, scroll-sigterm: `/help` fills a small screen; the wheel and the keys scroll it and leave
-  the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and on; Ctrl+D or SIGTERM ends
-  with the mouse reporting off before the main screen is back.
+  the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and
+  on, the second time typed while the program is stopped for 0.5 s, as on a loaded machine; Ctrl+D or
+  SIGTERM ends with the mouse reporting off before the main screen is back.
 - line-queue: the line dialogue (`TERM=dumb`): a line typed while the answer streams and one typed at
   the approval question wait for the model, only `y` answers the question.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
@@ -96,6 +97,7 @@ class Tui:
         self.raw = b""
         self.status = None
         self.closed = False
+        self.resume_at = None
         self.t0 = time.time()
         gate_r, gate_w = os.pipe()
         pid, master = pty.fork()
@@ -132,7 +134,18 @@ class Tui:
             if pid:
                 self.status = os.waitstatus_to_exitcode(status)
 
+    def stall(self, seconds):
+        """Stops the program for `seconds`, as a loaded machine that gives it no time does: what is
+        typed meanwhile waits in the terminal and is then read at once."""
+        self.log(f"the program is stopped for {seconds} s")
+        os.kill(self.pid, signal.SIGSTOP)
+        self.resume_at = time.time() + seconds
+
     def read_once(self, timeout):
+        if self.resume_at is not None and time.time() >= self.resume_at:
+            self.resume_at = None
+            os.kill(self.pid, signal.SIGCONT)
+            self.log("the program goes on")
         if self.closed:
             self.reap()
             time.sleep(timeout)
@@ -598,6 +611,8 @@ def scroll(cfg):
         command(tui, "/mouse")
         tui.pump(0.5)
         check(not mouse_on(tui), f"/mouse left the reporting on: {modes(tui)}")
+        # Longer than the whole command takes to type.
+        tui.stall(0.5)
         command(tui, "/mouse")
         tui.pump(0.5)
         check("1000" in mouse_on(tui), f"/mouse did not switch the reporting on: {modes(tui)}")
