@@ -810,6 +810,26 @@ fn status_line_idle_and_during_a_turn() {
     assert!(!screen(&app, 140, 4).contains("ток."));
 }
 
+/// What the last turn took of a limit stands beside it until the next turn starts.
+#[test]
+fn status_line_says_how_much_a_limit_grew() {
+    let mut app = app(100);
+    ev(
+        &mut app,
+        Event::Budget {
+            sliding_5h_percent: 30.0,
+            weekly_percent: 9.6,
+            sliding_5h_growth: Some(0.4),
+            weekly_growth: None,
+        },
+    );
+    let idle = screen(&app, 140, 4);
+    assert!(idle.contains("5 ч 30% (+0.4) · неделя 10% ·"), "{idle}");
+    ev(&mut app, Event::TurnStarted);
+    let running = screen(&app, 140, 4);
+    assert!(running.contains("5 ч 30% · неделя 10% ·"), "{running}");
+}
+
 #[test]
 fn the_viewport_is_as_tall_as_the_live_parts_need() {
     let mut app = app(80);

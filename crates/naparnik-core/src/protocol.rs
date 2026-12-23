@@ -333,9 +333,16 @@ pub enum Event {
         context_tokens: u64,
         max_context: u64,
     },
+    /// The limits of the key, percent used (0: not reported). `*_growth`: how much the limit
+    /// grew since the previous reading ([`crate::limit_growth`]); absent without an earlier
+    /// reading and when the limit did not go up.
     Budget {
         sliding_5h_percent: f64,
         weekly_percent: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sliding_5h_growth: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weekly_growth: Option<f64>,
     },
     /// Data for the status line, after each completed turn (before `TurnCompleted`). `None`:
     /// not known yet (no usage in this conversation since the last compaction, budget not
@@ -685,12 +692,24 @@ mod tests {
             ),
             "{old:?}"
         );
+        // Without a growth the form is the one of older journals.
         same(
             Event::Budget {
                 sliding_5h_percent: 0.5,
                 weekly_percent: 1.25,
+                sliding_5h_growth: None,
+                weekly_growth: None,
             },
             r#"{"type":"budget","sliding_5h_percent":0.5,"weekly_percent":1.25}"#,
+        );
+        same(
+            Event::Budget {
+                sliding_5h_percent: 0.5,
+                weekly_percent: 1.25,
+                sliding_5h_growth: Some(0.25),
+                weekly_growth: None,
+            },
+            r#"{"type":"budget","sliding_5h_percent":0.5,"weekly_percent":1.25,"sliding_5h_growth":0.25}"#,
         );
         same(
             Event::Compacted {

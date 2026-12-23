@@ -256,6 +256,62 @@ async fn ignore_budget_runs_the_turn_at_the_stop_threshold() {
     h.finish().await;
 }
 
+/// The growth in each `Event::Budget` of `events`: 5 hours, week.
+fn grown(events: &[Event]) -> Vec<(Option<f64>, Option<f64>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Budget {
+                sliding_5h_growth,
+                weekly_growth,
+                ..
+            } => Some((*sliding_5h_growth, *weekly_growth)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The growth is counted from the reading of the turn before, over a new conversation too. A
+/// lower reading gives none and is the next one's start; so does a limit that is not reported.
+#[tokio::test]
+async fn a_turn_says_how_much_each_limit_grew_since_the_reading_before() {
+    let mut no_week = limits(2.25, 0.0);
+    no_week.limits.weekly = None;
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(SseBuilder::answer("u1", "a1", "раз"))
+        .expect_budget(Ok(limits(10.0, 3.0)))
+        // After `/new`.
+        .expect_create("conv-2")
+        .expect_send(SseBuilder::answer("u2", "a2", "два"))
+        .expect_budget(Ok(limits(10.4, 3.0)))
+        .expect_send(SseBuilder::answer("u3", "a3", "три"))
+        .expect_budget(Ok(limits(2.0, 3.5)))
+        .expect_send(SseBuilder::answer("u4", "a4", "четыре"))
+        .expect_budget(Ok(no_week))
+        .expect_send(SseBuilder::answer("u5", "a5", "пять"))
+        .expect_budget(Ok(limits(2.25, 4.0)));
+    let mut h = start(script, config()).await;
+
+    let expected = [
+        (None, None),
+        (Some(0.4), None),
+        (None, Some(0.5)),
+        (Some(0.25), None),
+        (None, None),
+    ];
+    for (turn, want) in expected.into_iter().enumerate() {
+        if turn == 1 {
+            h.send(Op::NewConversation);
+        }
+        h.input("дальше");
+        let events = h.turn().await;
+        assert_eq!(grown(&events), [want], "turn {turn}: {events:?}");
+    }
+    h.finish().await;
+}
+
 /// A real journal for `config` in `dir`; returns its path.
 fn journaled(config: &mut EngineConfig, dir: &Path) -> PathBuf {
     let meta = SessionMeta::new(ROOT.into(), ROOT.into(), "http://naparnik.test".into());

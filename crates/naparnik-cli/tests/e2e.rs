@@ -760,6 +760,29 @@ fn exec_streams_a_plain_answer_and_keeps_the_conversation() {
     assert_auth(&server);
 }
 
+/// `exec` reads the limits before its turn and after it: the line says what the turn took.
+#[test]
+fn exec_says_how_much_of_a_limit_the_turn_took() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    let before = json!({"limits": {
+        "sliding_5h": {"used_percent": 12.1, "resets_at": null},
+        "weekly": {"used_percent": 3.0, "resets_at": null}}});
+    server
+        .expect_request(Expectation::get(&p("/budget")).respond(MockResponse::json(200, &before)));
+    expect_create(&server);
+    expect_user_message(&server, SseBuilder::answer("u1", "a1", "Да.").into_bytes());
+    expect_budget(&server);
+    let r = run(sb.command(Some(&server.url()), true), &["exec", "Привет"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("лимиты: 5 ч 12.5 % (+0.4), неделя 3 %\n"),
+        "{}",
+        r.stderr
+    );
+    server.verify();
+}
+
 /// The project root is the home directory (HOME points at the project): one warning line at
 /// the start of the session; a project below the home gives none.
 #[cfg(unix)]
