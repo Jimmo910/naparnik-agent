@@ -59,10 +59,21 @@ impl State {
         note: Option<&str>,
     ) -> Result<(), Stop> {
         let added = self.message_hooks(input).await?;
+        self.send_hooked(conversation, input, note, &added).await
+    }
+
+    /// [`Self::send_user`] after the hooks: `added` is what they add.
+    pub(super) async fn send_hooked(
+        &mut self,
+        conversation: &str,
+        input: &str,
+        note: Option<&str>,
+        added: &str,
+    ) -> Result<(), Stop> {
         let preamble = self.prefix(input);
         let parts: Vec<&str> = preamble.as_deref().into_iter().chain(note).collect();
         let before = (!parts.is_empty()).then(|| parts.join("\n\n"));
-        let content = self.compose(before.as_deref(), input) + &added;
+        let content = self.compose(before.as_deref(), input) + added;
         let registry = self.tools.clone();
         let tools = self.race(registry.current_tools()).await?;
         let message = OutgoingMessage::user(self.leaf.clone(), content, tools);
