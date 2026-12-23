@@ -6,6 +6,7 @@ use std::io::{self, Write};
 
 use naparnik_core::config::PermissionMode;
 use naparnik_core::display::{sanitize, sanitize_piece};
+use naparnik_core::limit_growth;
 use naparnik_core::permissions::{Confirmations, mode_label};
 use naparnik_core::protocol::{ApprovalKind, CallStatus, Event, PlanItem, PlanStatus, ToolKind};
 use naparnik_core::server_tools;
@@ -15,6 +16,9 @@ use crate::text;
 
 /// `Event::Status` without its tag: context, 5 hours, week, mode.
 type StatusFields = (Option<f64>, Option<f64>, Option<f64>, PermissionMode);
+
+/// The 5-hour and the weekly limit of `Event::Budget`: percent used and how much it grew.
+type BudgetFields = [(f64, Option<f64>); 2];
 
 /// Text output of a session.
 pub struct Renderer<O: Write, E: Write> {
@@ -29,7 +33,7 @@ pub struct Renderer<O: Write, E: Write> {
     /// The call whose `>` line was printed last (its result goes right under it).
     last_started: Option<String>,
     usage: Option<(u64, u64, u64, u64)>,
-    budget: Option<(f64, f64)>,
+    budget: Option<BudgetFields>,
     /// The last `Event::Status` of the turn: context, 5 hours, week, mode.
     status: Option<StatusFields>,
     /// The status line is dimmed (`err` is a terminal).
@@ -202,10 +206,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 max_context: m,
                 ..
             } => self.usage = Some((*p, *c, *t, *m)),
-            Event::Budget {
-                sliding_5h_percent,
-                weekly_percent,
-            } => self.budget = Some((*sliding_5h_percent, *weekly_percent)),
+            Event::Budget { .. } => self.budget = budget_fields(event),
             Event::Compacted { status } => {
                 self.note(&format!("{} ({status})", text::COMPACTED))?;
             }
@@ -334,7 +335,8 @@ impl<O: Write, E: Write> Renderer<O, E> {
         self.close_line()
     }
 
-    /// `Токены: запрос 1200, ответ 30; контекст 1230 из 384000; лимиты: 5 ч 12.5 %, неделя 3 %`.
+    /// `Токены: запрос 1200, ответ 30; контекст 1230 из 384000; лимиты: 5 ч 12.5 %, неделя 3 %`;
+    /// a limit that grew says by how much: `5 ч 12.5 % (+0.4)`.
     fn usage_line(&self) -> Option<String> {
         let (prompt, completion, context, max) = self.usage?;
         let mut line = format!(
@@ -349,13 +351,13 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 text::USAGE_CONTEXT_OF
             ));
         }
-        if let Some((h5, week)) = self.budget {
+        if let Some([h5, week]) = self.budget {
             line.push_str(&format!(
-                "; {} {} %, {} {} %",
+                "; {} {}, {} {}",
                 text::USAGE_LIMITS,
-                percent(h5),
+                limit(h5),
                 text::USAGE_LIMITS_WEEK,
-                percent(week)
+                limit(week)
             ));
         }
         Some(line)
@@ -365,6 +367,27 @@ impl<O: Write, E: Write> Renderer<O, E> {
     fn into_parts(self) -> (O, E) {
         (self.out, self.err)
     }
+}
+
+/// The limits of an [`Event::Budget`]; `None` for any other event.
+fn budget_fields(event: &Event) -> Option<BudgetFields> {
+    match *event {
+        Event::Budget {
+            sliding_5h_percent,
+            weekly_percent,
+            sliding_5h_growth,
+            weekly_growth,
+        } => Some([
+            (sliding_5h_percent, sliding_5h_growth),
+            (weekly_percent, weekly_growth),
+        ]),
+        _ => None,
+    }
+}
+
+/// `12.5 %`, and `12.5 % (+0.4)` for a limit that grew.
+fn limit((used, growth): (f64, Option<f64>)) -> String {
+    format!("{} %{}", percent(used), limit_growth::note(growth))
 }
 
 /// [`call_result`]; a missing file or directory is said as it is, not as a failure.
@@ -867,8 +890,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn usage_line_with_limits_ends_the_turn() {
+    /// What a turn with usage and these limits prints at its end.
+    fn turn_with_limits(growth: [Option<f64>; 2]) -> String {
         let (_, err) = render(&[
             Event::Usage {
                 prompt_tokens: 1200,
@@ -880,6 +903,8 @@ mod tests {
             Event::Budget {
                 sliding_5h_percent: 12.5,
                 weekly_percent: 3.0,
+                sliding_5h_growth: growth[0],
+                weekly_growth: growth[1],
             },
             Event::TurnCompleted {
                 last_message_uuid: None,
@@ -888,9 +913,23 @@ mod tests {
                 stopped_by_user: false,
             },
         ]);
+        err
+    }
+
+    #[test]
+    fn usage_line_with_limits_ends_the_turn() {
         assert_eq!(
-            err,
+            turn_with_limits([None, None]),
             "Токены: запрос 1200, ответ 30; контекст 1230 из 384000; лимиты: 5 ч 12.5 %, неделя 3 %\n"
+        );
+    }
+
+    #[test]
+    fn usage_line_says_how_much_a_limit_grew() {
+        assert_eq!(
+            turn_with_limits([Some(0.4), Some(0.1)]),
+            "Токены: запрос 1200, ответ 30; контекст 1230 из 384000; лимиты: 5 ч 12.5 % (+0.4), \
+             неделя 3 % (+0.1)\n"
         );
     }
 

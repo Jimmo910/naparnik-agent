@@ -44,7 +44,9 @@
 //! with [`Event::TurnInterrupted`], nothing is sent); without an interface it ends with
 //! `Event::Error { kind: BudgetExceeded }` whose message has the reset time (`exec` maps it to
 //! exit code 3), unless [`EngineConfig::ignore_budget`]. Each completed turn ends with
-//! [`Event::Budget`] (if fetched), [`Event::Status`], then [`Event::TurnCompleted`].
+//! [`Event::Budget`] (if fetched), [`Event::Status`], then [`Event::TurnCompleted`]. The event
+//! says how much each limit grew since the reading before it ([`crate::limit_growth`]); a new
+//! conversation keeps that reading, as the limits belong to the key.
 
 mod added_dirs;
 mod agent_answers;
@@ -1300,11 +1302,9 @@ impl State {
 
     /// Emits [`Event::Budget`] and the warnings for limits that reached `warn_percent`.
     fn on_budget(&mut self, budget: Budget) {
-        let used = |l: &Option<BudgetLimit>| l.as_ref().map_or(0.0, |l| l.used_percent);
-        self.emit(Event::Budget {
-            sliding_5h_percent: used(&budget.limits.sliding_5h),
-            weekly_percent: used(&budget.limits.weekly),
-        });
+        // The growth is counted from the last reading: the previous turn's, or this turn's own
+        // one before its first request ([`EngineConfig::prefetch_budget`]).
+        self.emit(Event::budget(&budget, self.last_budget.as_ref()));
         let warn = f64::from(self.config.budget.warn_percent.get());
         for (i, (name, limit)) in budget_limits(&budget).into_iter().enumerate() {
             if let Some(limit) = limit

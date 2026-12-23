@@ -77,7 +77,9 @@ async fn plain_answer() {
             },
             Event::Budget {
                 sliding_5h_percent: 12.5,
-                weekly_percent: 3.0
+                weekly_percent: 3.0,
+                sliding_5h_growth: None,
+                weekly_growth: None,
             },
             Event::Status {
                 context_percent: Some(1230.0 * 100.0 / 384000.0),

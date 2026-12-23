@@ -116,7 +116,7 @@ enum Event {
     ServerToolProgress { name },
     ServerToolResult { call_id, name, status, summary },     // строка результата серверного инструмента
     Usage { prompt_tokens, completion_tokens, context_tokens, max_context },
-    Budget { sliding_5h_percent, weekly_percent },
+    Budget { sliding_5h_percent, weekly_percent, sliding_5h_growth, weekly_growth },  // *_growth: прирост с прошлого замера (`limit_growth`), пишется только когда есть
     Warning { message }, Notice { message },                  // Notice: не проблема (правило сохранено)
     TurnCompleted { last_message_uuid, denied_calls, executed_calls, stopped_by_user },  // stopped_by_user: "нет" на пределе раундов или серверных вызовов, пишется только когда true
     TurnInterrupted,

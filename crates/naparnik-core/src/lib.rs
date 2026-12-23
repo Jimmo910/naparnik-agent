@@ -3,7 +3,7 @@
 //! with the path guard ([`permissions`]), the environment preamble ([`preamble`]), Naparnik's server tools as shown to the user
 //! ([`server_tools`]), 1C project detection ([`onec`]), the Windows program lookup ([`winpath`]), the slash commands of the
 //! interactive front ends ([`slash`]), the `/loop` scheduler ([`loops`]), background commands ([`background`]), the `.workmate` directories of the EDT
-//! Naparnik plugin ([`workmate`]), the `/context` report ([`context_report`]), the copies of a project for `--worktree` ([`copies`]), the model's questions to the user ([`user_question`]), the hooks ([`hooks`]), the rule files of a running session ([`rules`]) and the turn loop ([`engine`])
+//! Naparnik plugin ([`workmate`]), the `/context` report ([`context_report`]), the copies of a project for `--worktree` ([`copies`]), the model's questions to the user ([`user_question`]), the hooks ([`hooks`]), the rule files of a running session ([`rules`]), how much a turn took of the key's limits ([`limit_growth`]) and the turn loop ([`engine`])
 //! (`docs/ARCHITECTURE.md` §3.2).
 
 pub mod backend;
@@ -16,6 +16,7 @@ pub mod display;
 pub mod engine;
 pub mod hooks;
 pub mod input_history;
+pub mod limit_growth;
 pub mod loops;
 mod model_text;
 pub mod names;

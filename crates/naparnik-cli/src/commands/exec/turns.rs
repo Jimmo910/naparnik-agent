@@ -119,6 +119,7 @@ impl Turns {
             Event::Budget {
                 sliding_5h_percent,
                 weekly_percent,
+                ..
             } => self.budget_used = sliding_5h_percent.max(weekly_percent),
             Event::TurnCompleted { denied_calls, .. } => {
                 return Some(Outcome::Completed {
