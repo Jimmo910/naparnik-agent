@@ -376,7 +376,8 @@ pub enum Event {
         message: String,
     },
     /// Right after `SessionStarted`: the conversation of a resumed session cannot be continued
-    /// (`kind: not_found` - deleted on the server; `access_denied` - not this key's). The engine
+    /// (`kind: not_found` - deleted on the server; `access_denied` - not this key's). Also before
+    /// the `Error` that ends a turn whose conversation was deleted while tools ran. The engine
     /// starts a new conversation on the next input; the journal is kept.
     ResumeFailed {
         conversation_uuid: String,

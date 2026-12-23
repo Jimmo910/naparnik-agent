@@ -127,6 +127,10 @@ pub fn points(records: &[JournalRecord]) -> Vec<Point> {
         match record {
             JournalRecord::Mark { mark, .. } => {
                 if let (Some(turn), Some(point)) = (&mut turn, points.last_mut()) {
+                    // The same message again: its conversation was gone, it went to a new one.
+                    if let Mark::Point(place) = mark {
+                        point.place = place.clone();
+                    }
                     point.changed = turn.see(mark);
                 }
             }

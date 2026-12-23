@@ -142,6 +142,23 @@ fn the_plan_goes_by_the_first_state_since_the_message() {
     assert_eq!(changed, [1, 3]);
 }
 
+/// The conversation of the message was gone: it was sent again, to a new one.
+#[test]
+fn a_message_sent_again_has_the_place_of_its_last_sending() {
+    let new = Place {
+        conversation: "new".into(),
+        parent: None,
+        preamble: true,
+    };
+    let mut records = Vec::from(message("1"));
+    records.extend(message("2"));
+    records.push(mark(Mark::Point(new.clone())));
+    let found = points(&records);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].place.conversation, "c");
+    assert_eq!((found[1].message, &found[1].place), (1, &new));
+}
+
 /// A `/review` is listed by its typed line. A message from the queue has no point of its own: the
 /// turn goes back as a whole, and the numbers still count every message.
 #[test]
