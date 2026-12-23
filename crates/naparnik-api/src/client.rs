@@ -33,7 +33,8 @@ pub const DEFAULT_BASE_URL: &str = "https://code.1c.ai";
 ///
 /// Inside the stream, [`ApiError::Decode`] marks ONE packet that could not be decoded: the stream
 /// goes on, the consumer should log it and keep reading. Any other error (`Stream`, `Network`,
-/// `Timeout`) is the last item.
+/// `Timeout`) is the last item. A stream closed without what its request asked for ends with
+/// `Network` too ([`MessageAssembler::cut`]).
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send>>;
 
 /// The pause used between retries; replaceable so tests do not wait.
@@ -748,11 +749,9 @@ where
                 Ok(None) => {
                     let packets = st.decoder.finish();
                     st.push_packets(packets);
-                    if !st.done && st.assembler.unfinished_message().is_some() {
-                        st.pending.push_back(Err(ApiError::Network {
-                            message: text::STREAM_CUT.to_owned(),
-                        }));
-                    }
+                    // An error packet among the last ones has ended the stream already.
+                    let cut = st.assembler.cut().filter(|_| !st.done);
+                    st.pending.extend(cut.map(Err));
                     st.done = true;
                 }
             }
