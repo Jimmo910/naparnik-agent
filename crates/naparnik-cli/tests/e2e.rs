@@ -531,25 +531,28 @@ fn login_refuses_a_bad_key_and_saves_an_unchecked_one() {
 #[test]
 fn a_network_error_names_the_proxy_without_its_password() {
     let sb = Sandbox::new();
-    // A closed port of this computer. `HTTPS_PROXY` does not act on `http`, so nothing leaves.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let url = format!("http://127.0.0.1:{port}");
+    // Nothing listens there, and `HTTPS_PROXY` does not act on `http`, so nothing leaves. A fixed
+    // port below the range the system hands out: a port that was bound and released can go to the
+    // mock server of a test running beside this one, and `login` would ask that server.
+    let url = "http://127.0.0.1:9";
     let behind_proxy = || {
-        let mut command = sb.command(Some(&url), false);
+        let mut command = sb.command(Some(url), false);
         let proxy = "http://proxy-user-name:proxy-secret-word@proxy.example.com:3128";
         command.env("HTTPS_PROXY", proxy);
         command
     };
     let login = run_with_stdin(behind_proxy(), &["login"], FAKE_KEY);
-    assert_eq!(login.code, Some(0), "{}", login.stderr);
-    assert!(login.stderr.contains("не проверен"), "{}", login.stderr);
+    let said = format!("stdout: {}\nstderr: {}", login.stdout, login.stderr);
+    assert_eq!(login.code, Some(0), "{said}");
+    assert!(login.stderr.contains("не проверен"), "not warned\n{said}");
     let named = "Прокси: HTTPS_PROXY=http://proxy.example.com:3128";
-    assert!(login.stderr.contains(named), "{}", login.stderr);
-    assert!(sb.key_file().exists());
+    assert!(login.stderr.contains(named), "proxy not named\n{said}");
+    assert!(
+        sb.key_file().exists(),
+        "no key file, the directory holds {:?}\n{said}",
+        std::fs::read_dir(sb.config_dir())
+            .map(|d| d.flatten().map(|f| f.path()).collect::<Vec<_>>())
+    );
 
     let doctor = run(behind_proxy(), &["doctor"]);
     assert_eq!(doctor.code, Some(1), "{}", doctor.stdout);
