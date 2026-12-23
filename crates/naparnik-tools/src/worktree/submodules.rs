@@ -1,17 +1,25 @@
-//! The submodules in the copy of an agent. A patch cannot carry them: `git apply` takes a changed
-//! commit of a submodule, ends with success and leaves the submodule as it was. So
-//! [`super::finish`] leaves them out of the patch and names those that have changed.
+//! The submodules of a project and of the copy of an agent. A patch cannot carry them: `git apply`
+//! takes a changed commit of a submodule, ends with success and leaves the submodule as it was. So
+//! [`super::finish`] leaves them out of the patch and names those that have changed. And Git must
+//! not look into them on its own: it would run by their settings.
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
 use super::git::Git;
-use super::named::{changes, is_submodule, open_copy};
+use super::named::{changes, is_hidden, is_submodule, open_copy};
 use super::{Error, Result, fields, utf8};
 
 /// The file that describes the submodules. Its change goes with theirs.
 const LIST: &str = ".gitmodules";
+
+/// Files named in an error.
+const NAMED: usize = 10;
+
+/// The index with the flags of its entries.
+const INDEX: [&str; 4] = ["ls-files", "-v", "--stage", "-z"];
 
 #[derive(Clone)]
 pub(super) struct Submodule {
@@ -22,67 +30,175 @@ pub(super) struct Submodule {
 }
 
 impl Submodule {
-    /// From its line of `ls-files -v --stage`.
-    fn parse(line: &[u8]) -> Option<Self> {
-        let line = String::from_utf8_lossy(line);
-        let (about, path) = line.split_once('\t')?;
-        Some(Self {
+    /// From its line of [`INDEX`].
+    fn parse(line: &[u8]) -> Result<Self> {
+        let invalid = || Error::Git("invalid ls-files".into());
+        let (about, path) = utf8(line)?.split_once('\t').ok_or_else(invalid)?;
+        Ok(Self {
             path: path.to_owned(),
-            commit: about.split(' ').nth(2)?.to_owned(),
+            commit: about.split(' ').nth(2).ok_or_else(invalid)?.to_owned(),
             skipped: about.starts_with(['S', 's']),
         })
     }
 }
 
-/// The submodules in the index.
-pub(super) async fn list(git: &Git<'_>) -> Result<Vec<Submodule>> {
-    let index = git.run(&["ls-files", "-v", "--stage", "-z"]).await?;
-    let submodules = fields(&index).filter(|line| is_submodule(line));
-    Ok(submodules.filter_map(Submodule::parse).collect())
+/// The submodules in what [`INDEX`] printed.
+fn links(index: &[u8]) -> Result<Vec<Submodule>> {
+    let lines = fields(index).filter(|line| is_submodule(line));
+    lines.map(Submodule::parse).collect()
 }
 
-/// The pathspec of everything but `path` and what is below it.
-fn except(path: &str) -> String {
-    format!(":(exclude,literal){path}")
+fn is_directory(place: &Path) -> bool {
+    place.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
-/// Stages everything but the submodules: Git would look into them and run by their settings.
-pub(super) async fn stage_the_rest(git: &Git<'_>, submodules: &[Submodule]) -> Result<()> {
-    let others: Vec<String> = submodules.iter().map(|s| except(&s.path)).collect();
-    let mut args = vec!["add", "-A", "--", "."];
-    args.extend(others.iter().map(String::as_str));
-    git.run(&args).await.map(|_| ())
+/// Whether a submodule is checked out at `place`.
+fn is_checkout(place: &Path) -> bool {
+    is_directory(place) && place.join(".git").symlink_metadata().is_ok()
 }
 
-/// The submodules (and [`LIST`] with them) that are not what they are in `base`: `known` are those
-/// of the index before [`stage_the_rest`].
-pub(super) async fn changed(
+/// Whether something else stands at the `place` of a submodule: a file, a link, a directory of
+/// ordinary files. The directory of a submodule that is not checked out is empty.
+fn is_replaced(place: &Path) -> bool {
+    if !is_directory(place) {
+        return place.symlink_metadata().is_ok();
+    }
+    let is_empty = fs::read_dir(place).is_ok_and(|mut entries| entries.next().is_none());
+    !is_empty && !is_checkout(place)
+}
+
+/// Sets `option` of `update-index` for `submodules`. Their names are the input: all of them could
+/// be too long for a command line.
+async fn update(git: &Git<'_>, option: &str, submodules: &[Submodule]) -> Result<()> {
+    if submodules.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<&str> = submodules.iter().map(|s| s.path.as_str()).collect();
+    let args = ["update-index", option, "-z", "--stdin"];
+    git.fed(&args, paths.join("\0").as_bytes())
+        .await
+        .map(|_| ())
+}
+
+/// Git takes such a submodule for unchanged and does not look into it.
+const PASS_BY: &str = "--assume-unchanged";
+
+/// Git does not look into the checked-out submodules any more. Its index must be a copy
+/// ([`super::copy_index`]).
+pub(super) async fn pass_by(git: &Git<'_>) -> Result<()> {
+    let mut submodules = links(&git.run(&INDEX).await?)?;
+    submodules.retain(|submodule| is_checkout(&git.root.join(&submodule.path)));
+    update(git, PASS_BY, &submodules).await
+}
+
+/// Stages everything but the submodules in the copy of the index, and gives these. What stands in
+/// the place of one is staged like any file.
+pub(super) async fn stage_the_rest(git: &Git<'_>) -> Result<Vec<Submodule>> {
+    let submodules = links(&git.run(&INDEX).await?)?;
+    let (replaced, submodules): (Vec<_>, Vec<_>) = submodules
+        .into_iter()
+        .partition(|submodule| is_replaced(&git.root.join(&submodule.path)));
+    update(git, "--force-remove", &replaced).await?;
+    update(git, PASS_BY, &submodules).await?;
+    git.run(&["add", "-A", "--", "."]).await?;
+    Ok(submodules)
+}
+
+/// What is not in the patch of an agent.
+#[derive(Default)]
+pub(super) struct LeftOut {
+    /// Submodules, and [`LIST`] with them when it differs.
+    submodules: Vec<String>,
+    /// Ordinary files in the place of a submodule.
+    files: Vec<String>,
+}
+
+impl LeftOut {
+    pub(super) fn names(self) -> Vec<String> {
+        [self.submodules, self.files].concat()
+    }
+
+    /// The arguments that keep all of it out of a diff.
+    pub(super) fn pathspecs(&self) -> Vec<String> {
+        let mut args = vec!["--".to_owned(), ".".to_owned()];
+        let except = |path: &String| format!(":(exclude,literal){path}");
+        args.extend(self.submodules.iter().map(except));
+        args
+    }
+}
+
+/// The submodules that are not what they are in `base`, with the files in their place. `known` are
+/// those of [`stage_the_rest`].
+pub(super) async fn left_out(
     git: &Git<'_>,
     base: &str,
     known: &[Submodule],
     cancel: &CancellationToken,
-) -> Result<Vec<String>> {
-    let (mut names, list_changed) = staged(git, base).await?;
+) -> Result<LeftOut> {
+    let staged = staged(git, base).await?;
+    let (links, others): (Vec<_>, Vec<_>) = staged.into_iter().partition(|entry| entry.is_link);
+    let mut submodules: Vec<String> = links.into_iter().map(|entry| entry.path).collect();
     for submodule in known {
-        if !names.contains(&submodule.path) && touched(&git.root, submodule, cancel).await? {
-            names.push(submodule.path.clone());
+        if !submodules.contains(&submodule.path) && touched(&git.root, submodule, cancel).await? {
+            submodules.push(submodule.path.clone());
         }
     }
-    if list_changed && !names.is_empty() {
-        names.push(LIST.to_owned());
+    if submodules.is_empty() {
+        return Ok(LeftOut::default());
     }
-    Ok(names)
+    if let Some(path) = submodules.iter().find(|path| is_cut_off(&git.root, path)) {
+        return Err(Error::CutOff(path.clone()));
+    }
+    let (inside, others): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|entry| submodules.iter().any(|path| entry.is_below(path)));
+    let files = inside.into_iter().filter(|entry| !entry.is_deleted);
+    let files: Vec<String> = files.map(|entry| entry.path).collect();
+    let mut deleted = others.iter().filter(|entry| entry.is_deleted);
+    if !files.is_empty() && deleted.any(|entry| entry.path != LIST) {
+        return Err(Error::Stranded(some(&files)));
+    }
+    if others.iter().any(|entry| entry.path == LIST) {
+        submodules.push(LIST.to_owned());
+    }
+    Ok(LeftOut { submodules, files })
 }
 
-/// The arguments that keep `names` out of a diff.
-pub(super) fn leave_out(names: &[String]) -> Vec<String> {
-    let mut args = vec!["--".to_owned(), ".".to_owned()];
-    args.extend(names.iter().map(|name| except(name)));
-    args
+/// The first of `files`, and how many more there are.
+fn some(files: &[String]) -> String {
+    let shown = files.len().min(NAMED);
+    let names = files[..shown].join(", ");
+    match files.len() - shown {
+        0 => names,
+        more => format!("{names}, +{more}"),
+    }
 }
 
-/// Paths that are a submodule in `base` or in the index and differ, and whether [`LIST`] differs.
-async fn staged(git: &Git<'_>, base: &str) -> Result<(Vec<String>, bool)> {
+/// Whether a file or a link stands in the place of a directory above `path`.
+fn is_cut_off(root: &Path, path: &str) -> bool {
+    let mut above = Path::new(path).ancestors().skip(1);
+    above.any(|dir| {
+        let meta = root.join(dir).symlink_metadata();
+        meta.is_ok_and(|meta| !meta.is_dir())
+    })
+}
+
+/// A path that is not in the index what it is in the base.
+struct Entry {
+    path: String,
+    /// A submodule in one of the two.
+    is_link: bool,
+    is_deleted: bool,
+}
+
+impl Entry {
+    fn is_below(&self, dir: &str) -> bool {
+        let rest = self.path.strip_prefix(dir);
+        rest.is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+async fn staged(git: &Git<'_>, base: &str) -> Result<Vec<Entry>> {
     let args = [
         "diff",
         "--cached",
@@ -95,14 +211,15 @@ async fn staged(git: &Git<'_>, base: &str) -> Result<(Vec<String>, bool)> {
     ];
     let raw = git.run(&args).await?;
     let mut records = fields(&raw);
-    let (mut names, mut list_changed) = (Vec::new(), false);
+    let mut entries = Vec::new();
     while let (Some(about), Some(path)) = (records.next(), records.next()) {
-        if is_link(about) {
-            names.push(utf8(path)?.to_owned());
-        }
-        list_changed |= path == LIST.as_bytes();
+        entries.push(Entry {
+            path: utf8(path)?.to_owned(),
+            is_link: is_link(about),
+            is_deleted: about.ends_with(b" D"),
+        });
     }
-    Ok((names, list_changed))
+    Ok(entries)
 }
 
 /// By the start of a raw record, `:<old mode> <new mode> `.
@@ -116,13 +233,12 @@ fn is_link(about: &[u8]) -> bool {
 async fn touched(top: &Path, submodule: &Submodule, cancel: &CancellationToken) -> Result<bool> {
     let mut pending = in_dir(top, vec![submodule.clone()]);
     while let Some((dir, submodule)) = pending.pop() {
-        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            if submodule.skipped {
-                continue;
-            }
-            return Ok(true);
+        match dir.symlink_metadata() {
+            Err(e) if submodule.skipped && e.kind() == ErrorKind::NotFound => continue,
+            Ok(_) if !is_replaced(&dir) => {}
+            _ => return Ok(true),
         }
-        if fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()) {
+        if !is_checkout(&dir) {
             continue;
         }
         match clean_checkout(&dir, &submodule.commit, cancel).await {
@@ -135,7 +251,8 @@ async fn touched(top: &Path, submodule: &Submodule, cancel: &CancellationToken) 
     Ok(false)
 }
 
-/// The submodules of the repository at `dir` when it has `commit` checked out without changes.
+/// The submodules of the repository at `dir` when it has `commit` checked out without changes, also
+/// without files whose changes Git does not show.
 async fn clean_checkout(
     dir: &Path,
     commit: &str,
@@ -143,10 +260,12 @@ async fn clean_checkout(
 ) -> Result<Option<Vec<Submodule>>> {
     let git = open_copy(dir, cancel).await?;
     let head = git.line(&["rev-parse", "--verify", "HEAD"]).await?;
-    if head != commit || changes(&git).await? > 0 {
+    let index = git.run(&INDEX).await?;
+    let hides = fields(&index).any(|line| is_hidden(&git.root, line));
+    if head != commit || hides || changes(&git).await? > 0 {
         return Ok(None);
     }
-    list(&git).await.map(Some)
+    links(&index).map(Some)
 }
 
 fn in_dir(dir: &Path, submodules: Vec<Submodule>) -> Vec<(PathBuf, Submodule)> {

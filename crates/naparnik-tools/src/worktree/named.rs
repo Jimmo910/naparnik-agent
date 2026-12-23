@@ -190,7 +190,7 @@ pub(super) async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) ->
 /// Whether Git does not show the changes of a file, by its line of `ls-files -v --stage`: a small
 /// letter is assume-unchanged, `S` skip-worktree. Without the file (a sparse checkout) nothing can
 /// be lost.
-fn is_hidden(root: &Path, line: &[u8]) -> bool {
+pub(super) fn is_hidden(root: &Path, line: &[u8]) -> bool {
     let tag = line.first().copied().unwrap_or_default();
     if tag != b'S' {
         return tag.is_ascii_lowercase();

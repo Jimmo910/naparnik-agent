@@ -60,6 +60,13 @@ pub enum Error {
     /// Git reported success, but not all of the patch is in the project.
     #[error("only a part of the patch was applied: {0}")]
     Partial(String),
+    /// Files may have been moved into the place of a submodule. The patch would delete the old
+    /// ones and cannot carry the new ones.
+    #[error("the patch deletes files, but these in the place of a submodule cannot be in it: {0}")]
+    Stranded(String),
+    /// The patch would put that file or link where the project has the submodule.
+    #[error("a directory above the submodule {0} was replaced by a file or a link")]
+    CutOff(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -102,7 +109,8 @@ impl Worktree {
 pub struct Patch {
     pub bytes: Vec<u8>,
     pub files: Vec<Change>,
-    /// Submodules whose changes are not in the patch, `.gitmodules` with them when it differs.
+    /// Submodules whose changes are not in the patch, `.gitmodules` with them when it differs, then
+    /// the ordinary files in the place of a submodule.
     pub submodules: Vec<String>,
 }
 
@@ -213,6 +221,7 @@ pub async fn create(
         .take(10)
         .map(|v| String::from_utf8_lossy(v).into_owned())
         .collect();
+    submodules::pass_by(&git).await?;
     let stash = git.line(&["stash", "create"]).await?;
     let base = if stash.is_empty() { head } else { stash };
     git.index = None;
@@ -279,10 +288,9 @@ pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> 
         return Err(Error::Ownership);
     }
     let _index = copy_index(&mut git).await?;
-    let known = submodules::list(&git).await?;
-    submodules::stage_the_rest(&git, &known).await?;
-    let submodules = submodules::changed(&git, &wt.base, &known, cancel).await?;
-    let others = submodules::leave_out(&submodules);
+    let known = submodules::stage_the_rest(&git).await?;
+    let left_out = submodules::left_out(&git, &wt.base, &known, cancel).await?;
+    let others = left_out.pathspecs();
     let args = [
         "diff",
         "--cached",
@@ -305,7 +313,7 @@ pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> 
     Ok(Patch {
         bytes,
         files,
-        submodules,
+        submodules: left_out.names(),
     })
 }
 

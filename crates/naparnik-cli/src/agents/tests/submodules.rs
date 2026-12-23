@@ -39,19 +39,20 @@ fn submodule(root: &Path) -> [String; 4] {
     ]
 }
 
-/// The changes an agent can make to a submodule: its commit, a file in it, its removal.
-fn changes() -> [(String, String, String); 3] {
+/// The changes an agent can make to a submodule: its commit, a file in it, its removal. With what
+/// the reports name.
+fn changes() -> [((String, String, String), &'static str); 3] {
     let moved = format!("git update-index --cacheinfo 160000 {COMMIT} sub");
     [
-        command("s1", &moved),
-        write("s1", "sub/f.txt", "agent\n"),
-        command("s1", "git update-index --force-remove sub"),
+        (command("s1", &moved), "sub"),
+        (write("s1", "sub/f.txt", "agent\n"), "sub, sub/f.txt"),
+        (command("s1", "git update-index --force-remove sub"), "sub"),
     ]
 }
 
 #[tokio::test]
 async fn a_patch_without_the_changes_of_a_submodule_says_so() {
-    for change in changes() {
+    for (change, named) in changes() {
         let case = change.2.clone();
         let agent = vec![
             calls(vec![change]),
@@ -66,8 +67,9 @@ async fn a_patch_without_the_changes_of_a_submodule_says_so() {
         for report in [0, 1] {
             let result = session.fake.results(PARENT, report).remove(0);
             assert_eq!(result.status, ToolStatus::Ok, "{case}: {result:?}");
-            let warning = "submodules are NOT moved into the project, no patch has them: sub. ";
-            assert!(text_of(&result).contains(warning), "{case}: {result:?}");
+            let warning = "submodules are NOT moved into the project, no patch has them";
+            let warning = format!("{warning}: {named}. ");
+            assert!(text_of(&result).contains(&warning), "{case}: {result:?}");
         }
         let new = std::fs::read_to_string(session.root().join("src/new.rs")).unwrap();
         assert_eq!(new, "new\n", "{case}");
@@ -78,7 +80,7 @@ async fn a_patch_without_the_changes_of_a_submodule_says_so() {
 
 #[tokio::test]
 async fn an_agent_that_changed_only_a_submodule_has_no_patch_and_a_warning() {
-    for change in changes() {
+    for (change, named) in changes() {
         let case = change.2.clone();
         let agent = vec![calls(vec![change]), say("Сделал.")];
         let fake = one_coder(agent, vec![say("Итог.")]);
@@ -87,7 +89,8 @@ async fn an_agent_that_changed_only_a_submodule_has_no_patch_and_a_warning() {
         let result = result(&session);
         let text = text_of(&result);
         assert!(text.contains("There is no patch"), "{case}: {text}");
-        assert!(text.contains("no patch has them: sub. "), "{case}: {text}");
+        let warning = format!("no patch has them: {named}. ");
+        assert!(text.contains(&warning), "{case}: {text}");
         let progress = progress_of(&events, "c1");
         let last = "готово, изменены только подмодули, патча нет";
         assert_eq!(progress.last().map(String::as_str), Some(last), "{case}");
@@ -110,7 +113,7 @@ async fn the_user_learns_about_the_submodule_of_an_interrupted_agent() {
     session.op(Op::Interrupt);
     let warned = |e: &Event| {
         matches!(e, Event::Warning { message }
-            if message.contains("изменения подмодулей") && message.ends_with(": sub"))
+            if message.contains("изменения подмодулей") && message.ends_with(": sub, sub/f.txt"))
     };
     session.until(warned).await;
     session.no_copies().await;
