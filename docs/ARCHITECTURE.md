@@ -1675,6 +1675,10 @@ stdio, streamable HTTP поверх reqwest с rustls).
   (соседние коммиты, повтор, ветка, слияние, неполный клон), состав и повторяемость архивов, полнота
   уведомлений, отказ при другом составе пакетов или другом GCC, при неудачной сборке и неполном наборе
   целей, проверка версии и коммита в smoke.
+- `scripts/notice_graphs.py` (тоже шаг части quality): имена, версии и features пакетов в `notices/graphs`
+  всех пяти целей равны тому, что показывает `cargo tree` программы без dev- и build-зависимостей и proc-макросов,
+  так что расхождение видно в pull request, а не при упаковке выпуска. Тест с поддельным `cargo` -
+  `scripts/tests/notice_graphs_test.py`.
 - `scripts/install.sh` (Linux, macOS; POSIX sh, запускается и как `sh install.sh` без bash):
   `~/.local/bin` или `--prefix` (относительный - от текущего каталога), снимает `com.apple.quarantine`
   со своей копии (до проверки), подсказка про `PATH` (для fish - `fish_add_path`), без sudo и правки
