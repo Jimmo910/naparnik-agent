@@ -31,6 +31,7 @@ mod outputs;
 mod questions;
 mod reads;
 mod run;
+mod submodules;
 mod support;
 
 const PARENT: &str = "PARENT-INPUT";

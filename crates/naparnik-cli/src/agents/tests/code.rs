@@ -98,7 +98,7 @@ pub(super) fn command(id: &str, command: &str) -> (String, String, String) {
     call(id, "run_command", &json!({"command": command}))
 }
 
-fn apply(id: &str, agent: &str) -> (String, String, String) {
+pub(super) fn apply(id: &str, agent: &str) -> (String, String, String) {
     call(id, "apply_agent_patch", &json!({"agent": agent}))
 }
 
@@ -112,7 +112,7 @@ fn rewrite(path: &str, content: &str) -> Vec<Reply> {
 }
 
 /// One code agent, then the parent's further `replies`.
-fn one_coder(agent: Vec<Reply>, replies: Vec<Reply>) -> Fake {
+pub(super) fn one_coder(agent: Vec<Reply>, replies: Vec<Reply>) -> Fake {
     let mut parent = vec![calls(vec![coder("c1", "task-1")])];
     parent.extend(replies);
     Fake::new(vec![(PARENT, parent), ("task-1", agent)])
@@ -128,7 +128,7 @@ impl Session {
     }
 
     /// No copy is left, on disk or in the repository.
-    async fn no_copies(&self) {
+    pub(super) async fn no_copies(&self) {
         let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
         settled.expect("the agents did not settle");
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
