@@ -166,7 +166,7 @@ async fn tip(git: &Git<'_>, branch: &str) -> Result<Option<String>> {
 }
 
 /// Changed and untracked files. Git does not look into submodules: it would run by their settings.
-async fn changes(git: &Git<'_>) -> Result<usize> {
+pub(super) async fn changes(git: &Git<'_>) -> Result<usize> {
     let args = [
         "status",
         "--porcelain",
@@ -179,7 +179,7 @@ async fn changes(git: &Git<'_>) -> Result<usize> {
 }
 
 /// The worktree at `root`, and no other repository around it.
-async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) -> Result<Git<'a>> {
+pub(super) async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) -> Result<Git<'a>> {
     let git = Git::open(root, cancel).await?;
     if git.root.canonicalize()? != root.canonicalize()? {
         return Err(Error::Ownership);
@@ -200,7 +200,8 @@ fn is_hidden(root: &Path, line: &[u8]) -> bool {
     path.is_none_or(|path| root.join(path).symlink_metadata().is_ok())
 }
 
-fn is_submodule(line: &[u8]) -> bool {
+/// By a line of `ls-files -v --stage`.
+pub(super) fn is_submodule(line: &[u8]) -> bool {
     line.get(2..)
         .is_some_and(|mode| mode.starts_with(b"160000 "))
 }

@@ -71,6 +71,17 @@ fn git_failed(error: Error) -> ToolOutput {
     }
 }
 
+/// The whole patch is in the project; `submodules` are those whose changes it does not have.
+fn done(agent: &str, files: &str, submodules: &[String]) -> ToolOutput {
+    let mut model = model_text::applied(agent, files);
+    let mut screen = text::applied(agent, files);
+    if !submodules.is_empty() {
+        model = format!("{model}\n{}", model_text::submodules(submodules));
+        screen = format!("{screen}\n{}", text::submodules(submodules));
+    }
+    ToolOutput::ok(model).with_display(screen)
+}
+
 /// The edit rules of the session hold for the files of a patch too.
 fn denied(record: &Record, ctx: &ToolContext) -> Option<ToolOutput> {
     let policy = ctx.host.as_ref()?.policy();
@@ -156,6 +167,7 @@ impl Tool for ApplyAgentPatch {
         let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
         let agent = record.agent.clone();
         let files = record.files.join(", ");
+        let submodules = record.submodules.clone();
         // A task of its own: an interrupt must not stop git halfway through the files.
         let applied = tokio::spawn(async move {
             put(&root, &top, &bytes).await?;
@@ -166,8 +178,7 @@ impl Tool for ApplyAgentPatch {
         .await;
         ctx.sandbox.files_changed();
         match applied {
-            Ok(Ok(())) => ToolOutput::ok(model_text::applied(&agent, &files))
-                .with_display(text::applied(&agent, &files)),
+            Ok(Ok(())) => done(&agent, &files, &submodules),
             Ok(Err(refusal)) => refusal,
             Err(e) => ToolOutput::error(model_text::not_applied(&e.to_string())),
         }

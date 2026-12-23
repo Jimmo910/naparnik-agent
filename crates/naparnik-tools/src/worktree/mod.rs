@@ -3,6 +3,7 @@
 //! Like all linked Git worktrees these share repository metadata, including refs.
 mod git;
 pub mod named;
+mod submodules;
 #[cfg(test)]
 mod tests;
 
@@ -101,6 +102,8 @@ impl Worktree {
 pub struct Patch {
     pub bytes: Vec<u8>,
     pub files: Vec<Change>,
+    /// Submodules whose changes are not in the patch, `.gitmodules` with them when it differs.
+    pub submodules: Vec<String>,
 }
 
 /// Renames appear as deletion plus addition. Both counts are None for binary data.
@@ -268,15 +271,19 @@ fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
     cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?.create_dir_all(relative)
 }
 
-/// Capture the final files regardless of intermediate agent commits or staging.
+/// Capture the final files regardless of intermediate agent commits or staging. Changes of
+/// submodules are left out and named.
 pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
     let mut git = Git::open(&wt.root, cancel).await?;
     if git.root.canonicalize()? != wt.root.canonicalize()? {
         return Err(Error::Ownership);
     }
     let _index = copy_index(&mut git).await?;
-    git.run(&["add", "-A", "--", "."]).await?;
-    let mut args = vec![
+    let known = submodules::list(&git).await?;
+    submodules::stage_the_rest(&git, &known).await?;
+    let submodules = submodules::changed(&git, &wt.base, &known, cancel).await?;
+    let others = submodules::leave_out(&submodules);
+    let args = [
         "diff",
         "--cached",
         "--no-ext-diff",
@@ -286,14 +293,20 @@ pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> 
         "--src-prefix=a/",
         "--dst-prefix=b/",
         &wt.base,
-        "--binary",
     ];
-    let bytes = git.run(&args).await?;
-    args.pop();
-    args.extend(["--numstat", "-z"]);
-    let stats = git.run(&args).await?;
+    let diff = |form: &[&'static str]| {
+        let others = others.iter().map(String::as_str);
+        let options = args.iter().chain(form).copied();
+        options.chain(others).collect::<Vec<&str>>()
+    };
+    let bytes = git.run(&diff(&["--binary"])).await?;
+    let stats = git.run(&diff(&["--numstat", "-z"])).await?;
     let files = fields(&stats).map(change).collect::<Result<_>>()?;
-    Ok(Patch { bytes, files })
+    Ok(Patch {
+        bytes,
+        files,
+        submodules,
+    })
 }
 
 fn change(record: &[u8]) -> Result<Change> {

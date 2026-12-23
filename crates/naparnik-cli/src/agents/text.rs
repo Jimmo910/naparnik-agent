@@ -93,6 +93,7 @@ pub(super) fn commands(count: usize) -> String {
 
 /// Added to the outcome of a code agent.
 pub(super) const NO_CHANGES: &str = ", файлы не изменены";
+pub(super) const ONLY_SUBMODULES: &str = ", изменены только подмодули, патча нет";
 pub(super) const NO_COMMANDS: &str = "команд агент не выполнял, тесты не запускались";
 
 pub(super) fn changed(count: usize, agent: &str) -> String {
@@ -118,6 +119,18 @@ pub(super) fn patch(record: &Record) -> String {
 
 pub(super) fn patch_failed(why: &str, copy: &str) -> String {
     format!("патч не сохранён: {why}; копия проекта останется до следующего запуска: {copy}")
+}
+
+pub(super) fn submodules(names: &[String]) -> String {
+    format!(
+        "изменения подмодулей в проект не переносятся, сделайте их в самом проекте: {}",
+        list(names)
+    )
+}
+
+/// The warning about the work of an interrupted agent.
+pub(super) fn stopped_with_submodules(title: &str, names: &[String]) -> String {
+    format!("агент \"{title}\" остановлен; {}", submodules(names))
 }
 
 pub(super) fn overlap(agent: &str, files: &[String]) -> String {

@@ -48,7 +48,10 @@ impl Work {
     pub(super) fn for_model(&self, ran: &[Ran]) -> String {
         let mut lines = Vec::new();
         match &self.patch {
-            Saved::Empty => lines.push(model_text::NO_CHANGES.to_owned()),
+            Saved::Empty if self.submodules.is_empty() => {
+                lines.push(model_text::NO_CHANGES.to_owned());
+            }
+            Saved::Empty => lines.push(model_text::ONLY_SUBMODULES.to_owned()),
             Saved::Patch(record) => {
                 lines.push(model_text::changed(&self.changes()));
                 lines.push(model_text::patch(record));
@@ -56,6 +59,9 @@ impl Work {
             Saved::Failed(why, copy) => {
                 lines.push(model_text::patch_failed(why, &copy.display().to_string()));
             }
+        }
+        if !self.submodules.is_empty() {
+            lines.push(model_text::submodules(&self.submodules));
         }
         lines.extend(self.overlaps.iter().map(|(a, f)| model_text::overlap(a, f)));
         lines.extend(for_model(ran));
@@ -71,7 +77,8 @@ impl Work {
     /// The end of the outcome line.
     pub(super) fn outcome(&self) -> String {
         match &self.patch {
-            Saved::Empty => text::NO_CHANGES.to_owned(),
+            Saved::Empty if self.submodules.is_empty() => text::NO_CHANGES.to_owned(),
+            Saved::Empty => text::ONLY_SUBMODULES.to_owned(),
             Saved::Patch(record) => text::changed(self.files.len(), &record.agent),
             Saved::Failed(..) => String::new(),
         }
@@ -88,6 +95,9 @@ impl Work {
             Saved::Failed(why, copy) => {
                 lines.push(text::patch_failed(why, &copy.display().to_string()));
             }
+        }
+        if !self.submodules.is_empty() {
+            lines.push(text::submodules(&self.submodules));
         }
         lines.extend(self.overlaps.iter().map(|(a, f)| text::overlap(a, f)));
         lines.extend(for_screen(ran));
