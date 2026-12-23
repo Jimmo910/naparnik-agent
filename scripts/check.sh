@@ -4,9 +4,10 @@
 # section "CI").
 # SonarQube is not part of it: scripts/sonar.sh runs that scan separately.
 #   bash scripts/check.sh [--windows]                     everything (both parts below, in this order)
-#   bash scripts/check.sh --part quality                  selfcheck, git-guard and its self-test, the self-tests of
-#                                                         sonar.sh and of the release scripts, cargo fmt --check,
-#                                                         clippy -D warnings, cargo deny
+#   bash scripts/check.sh --part quality                  selfcheck, git-guard and its self-test, the self-test of
+#                                                         sonar.sh, the release package lists (notices/graphs) and
+#                                                         their self-test, the self-test of the release scripts,
+#                                                         cargo fmt --check, clippy -D warnings, cargo deny
 #   bash scripts/check.sh --part build-test [--windows]   cargo check -p naparnik-cli, cargo test --workspace and, with
 #                                                         --windows, cargo check for x86_64-pc-windows-gnu
 #   NAPARNIK_LOCKED=1   pass --locked to cargo (CI)
@@ -62,6 +63,13 @@ quality() {
     # The settings scripts/sonar.sh requires and the scanner's arguments (no scanner, no network).
     echo "== sonar.sh self-test"
     bash scripts/tests/sonar_test.sh
+
+    # The reviewed package lists of a release (notices/graphs) against `cargo tree`: names, versions, features; no
+    # build. Before the release scripts self-test: that one stops at stale notice inputs without naming the package.
+    echo "== release package lists self-test"
+    python3 -I scripts/tests/notice_graphs_test.py
+    echo "== release package lists (notices/graphs against cargo tree)"
+    python3 -I scripts/notice_graphs.py
 
     # Version, build, packing and notices of a release, with fake compilers.
     echo "== release scripts self-test"

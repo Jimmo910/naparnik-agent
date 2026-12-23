@@ -9,15 +9,18 @@
 | cargo-deny | уязвимости и заброшенные крейты (RustSec), лицензии, дубли версий, один TLS-стек, только crates.io | `scripts/check.sh` | `scripts/deny.sh` |
 | SonarQube | баги, уязвимости, "запахи", дублирование; новое замечание блокирует | SonarQube Cloud, отдельно от `check.sh`, в CI | `scripts/sonar.sh` |
 | git-guard | секреты (gitleaks), записи реального сервиса в фикстурах, отслеживаемые игнорируемые файлы | хук pre-commit; второй шаг `scripts/check.sh` | `scripts/git-guard.sh` (только чтение файлов, без cargo) |
+| списки пакетов выпуска | `notices/graphs` совпадают с графом зависимостей всех пяти целей: имена, версии и возможности пакетов | `scripts/check.sh`, часть quality | `scripts/notice_graphs.py` (`cargo tree`, без компиляции) |
 
 Полный прогон: `bash scripts/check.sh --windows` - в выводе шаги `== selfcheck`, `== git-guard`,
-`== git-guard self-test`, `== sonar.sh self-test`, `== release scripts self-test`, `== cargo fmt --check`, `== cargo clippy`, `== cargo deny`,
+`== git-guard self-test`, `== sonar.sh self-test`, `== release package lists self-test`, `== release package lists`,
+`== release scripts self-test`, `== cargo fmt --check`, `== cargo clippy`, `== cargo deny`,
 затем сборка, тесты и проверка под Windows. Смоук-тест TUI запускается отдельно: `scripts/pty-smoke.sh`.
 Сам скан SonarQube в `check.sh` не входит: он идёт несколько минут, требует токена и ничего не говорит о
 поведении (раздел 4).
 
 `scripts/check.sh` делится на две части (без `--part` - обе подряд, как раньше): `--part quality` - selfcheck,
-git-guard и его тесты, тесты `scripts/sonar.sh` и скриптов выпуска, `cargo fmt --check`, clippy, cargo deny (тестовые бинарники не
+git-guard и его тесты, тесты `scripts/sonar.sh`, сверка списков пакетов выпуска и её тест, тесты скриптов
+выпуска, `cargo fmt --check`, clippy, cargo deny (тестовые бинарники не
 собираются); `--part build-test [--windows]` - `cargo check -p naparnik-cli`, `cargo test --workspace` и с
 `--windows` проверка под `x86_64-pc-windows-gnu`. `--windows` вместе с `--part quality` - ошибка (код 2). Части
 вызывают задания CI (раздел 7), команды в workflow не повторяются.
@@ -217,6 +220,17 @@ BSD-3-Clause, ISC, Unicode-3.0, Zlib, CDLA-Permissive-2.0; MPL-2.0 - исклю�
 `scripts/git-guard.sh --update-manifest` и `scripts/git-guard.sh`. Исключений у правил нет: реальную
 запись нельзя "разрешить", её место - `recordings/`.
 
+### Списки пакетов выпуска (`scripts/notice_graphs.py`)
+
+`notices/graphs/<цель>.json` - проверенные списки пакетов, которые входят в программу: их снимают с настоящей
+сборки выпуска, а упаковка отказывает, если сборка с ними расходится ([RELEASE-NOTICES.md](RELEASE-NOTICES.md)).
+Чтобы это не выяснялось только на выпуске, часть quality сверяет поле `packages` каждого списка с
+`cargo tree --locked -p naparnik-cli --target <цель> -e normal,no-proc-macro`. Имена, версии и наборы
+возможностей должны совпадать. Версии Rust, GCC и MinGW из списков эта проверка не смотрит. При расхождении
+печатаются по каждой цели пакеты, которые есть только в списке или только в графе, и пакеты с разными
+возможностями (оба набора). Списки обновляют из сборки выпуска и заново запечатывают (`seal`). Тест проверки
+с поддельным `cargo`: `python3 -I scripts/tests/notice_graphs_test.py`.
+
 ## 6. Что запускать перед pull request
 
 - `bash scripts/selfcheck.sh` и `scripts/git-guard.sh` - быстро, только читают файлы.
@@ -231,7 +245,7 @@ CI проверяет каждый pull request в `main`, каждый push в 
 
 | Задание | Раннер | Что делает |
 |---|---|---|
-| `quality (Linux)` | `ubuntu-24.04` | `scripts/check.sh --part quality`: selfcheck (архитектура: слои, размеры, глобальное состояние и др.), git-guard и его тесты, тесты `sonar.sh` и скриптов выпуска, `cargo fmt --check`, clippy `-D warnings`, cargo deny. Поиск секретов обязателен: без gitleaks задание падает |
+| `quality (Linux)` | `ubuntu-24.04` | `scripts/check.sh --part quality`: selfcheck (архитектура: слои, размеры, глобальное состояние и др.), git-guard и его тесты, тесты `sonar.sh`, сверка списков пакетов выпуска с графом зависимостей и её тест, тесты скриптов выпуска, `cargo fmt --check`, clippy `-D warnings`, cargo deny. Поиск секретов обязателен: без gitleaks задание падает |
 | `build and test (Linux)` | `ubuntu-24.04` | `scripts/check.sh --part build-test --windows` с настоящими тестами песочницы (bwrap и Landlock), затем `scripts/pty-smoke.sh` |
 | `build and test (macOS)` | `macos-15` | `cargo test --workspace --locked --no-fail-fast` с настоящими тестами песочницы (sandbox-exec), `scripts/pty-smoke.sh` |
 | `build and test (Windows)` | `windows-2025` | `cargo build -p naparnik-cli --locked`, сборка всех тестов, `cargo test --workspace --locked --no-fail-fast` |
