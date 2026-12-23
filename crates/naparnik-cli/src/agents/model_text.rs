@@ -87,7 +87,8 @@ pub(super) const CODE_INSTRUCTION: &str = "You are a code agent: the main agent 
      with the user's uncommitted changes of tracked files; ignored and untracked files are not in \
      it. Work only there: the original project is closed to you. When you finish, the program \
      makes a patch of every changed file that git does not ignore, so do not commit and leave no \
-     temporary files. Run the project's tests when the task allows it.\n\
+     temporary files. Changes of git submodules are not in the patch: do not make them. Run the \
+     project's tests when the task allows it.\n\
      Your last message is returned to the main agent: say what you changed, what you checked and \
      what is left. The program itself adds the changed files and the exit codes of your commands.";
 
@@ -156,6 +157,7 @@ pub(super) const NOTHING_RUN: &str = "Commands run by the agent: none";
 
 pub(super) const NOTHING_DONE: &str = "Nothing was changed";
 pub(super) const NO_CHANGES: &str = "Changed files: none, there is no patch";
+pub(super) const ONLY_SUBMODULES: &str = "There is no patch: only submodules were changed";
 pub(super) const NO_COMMANDS: &str = "Commands run by the agent: none. The tests were NOT run";
 
 pub(super) fn changed(files: &[String]) -> String {
@@ -179,6 +181,14 @@ pub(super) fn patch(record: &Record) -> String {
 pub(super) fn patch_failed(why: &str, copy: &str) -> String {
     format!(
         "The patch could NOT be saved: {why}. The agent's copy is kept until the next start: {copy}"
+    )
+}
+
+pub(super) fn submodules(names: &[String]) -> String {
+    format!(
+        "WARNING: changes of submodules are NOT moved into the project, no patch has them: {}. \
+         Tell the user: they have to be made in the project itself",
+        list(names)
     )
 }
 

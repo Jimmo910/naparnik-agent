@@ -493,6 +493,7 @@ async fn later_edit_in_same_file_survives_and_empty_project_exists() {
 mod arrival;
 mod named;
 mod settings;
+mod submodules;
 
 #[test]
 fn only_a_failure_of_the_look_itself_is_inconclusive() {

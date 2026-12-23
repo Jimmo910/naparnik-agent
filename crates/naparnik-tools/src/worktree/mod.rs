@@ -3,6 +3,7 @@
 //! Like all linked Git worktrees these share repository metadata, including refs.
 mod git;
 pub mod named;
+mod submodules;
 #[cfg(test)]
 mod tests;
 
@@ -59,6 +60,13 @@ pub enum Error {
     /// Git reported success, but not all of the patch is in the project.
     #[error("only a part of the patch was applied: {0}")]
     Partial(String),
+    /// Files may have been moved into the place of a submodule. The patch would delete the old
+    /// ones and cannot carry the new ones.
+    #[error("the patch deletes files, but these in the place of a submodule cannot be in it: {0}")]
+    Stranded(String),
+    /// The patch would put that file or link where the project has the submodule.
+    #[error("a directory above the submodule {0} was replaced by a file or a link")]
+    CutOff(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -101,6 +109,9 @@ impl Worktree {
 pub struct Patch {
     pub bytes: Vec<u8>,
     pub files: Vec<Change>,
+    /// Submodules whose changes are not in the patch, `.gitmodules` with them when it differs, then
+    /// the ordinary files in the place of a submodule.
+    pub submodules: Vec<String>,
 }
 
 /// Renames appear as deletion plus addition. Both counts are None for binary data.
@@ -210,6 +221,7 @@ pub async fn create(
         .take(10)
         .map(|v| String::from_utf8_lossy(v).into_owned())
         .collect();
+    submodules::pass_by(&git).await?;
     let stash = git.line(&["stash", "create"]).await?;
     let base = if stash.is_empty() { head } else { stash };
     git.index = None;
@@ -268,15 +280,18 @@ fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
     cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?.create_dir_all(relative)
 }
 
-/// Capture the final files regardless of intermediate agent commits or staging.
+/// Capture the final files regardless of intermediate agent commits or staging. Changes of
+/// submodules are left out and named.
 pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
     let mut git = Git::open(&wt.root, cancel).await?;
     if git.root.canonicalize()? != wt.root.canonicalize()? {
         return Err(Error::Ownership);
     }
     let _index = copy_index(&mut git).await?;
-    git.run(&["add", "-A", "--", "."]).await?;
-    let mut args = vec![
+    let known = submodules::stage_the_rest(&git).await?;
+    let left_out = submodules::left_out(&git, &wt.base, &known, cancel).await?;
+    let others = left_out.pathspecs();
+    let args = [
         "diff",
         "--cached",
         "--no-ext-diff",
@@ -286,14 +301,20 @@ pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> 
         "--src-prefix=a/",
         "--dst-prefix=b/",
         &wt.base,
-        "--binary",
     ];
-    let bytes = git.run(&args).await?;
-    args.pop();
-    args.extend(["--numstat", "-z"]);
-    let stats = git.run(&args).await?;
+    let diff = |form: &[&'static str]| {
+        let others = others.iter().map(String::as_str);
+        let options = args.iter().chain(form).copied();
+        options.chain(others).collect::<Vec<&str>>()
+    };
+    let bytes = git.run(&diff(&["--binary"])).await?;
+    let stats = git.run(&diff(&["--numstat", "-z"])).await?;
     let files = fields(&stats).map(change).collect::<Result<_>>()?;
-    Ok(Patch { bytes, files })
+    Ok(Patch {
+        bytes,
+        files,
+        submodules: left_out.names(),
+    })
 }
 
 fn change(record: &[u8]) -> Result<Change> {

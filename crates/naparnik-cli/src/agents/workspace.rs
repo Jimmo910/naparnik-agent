@@ -28,6 +28,8 @@ pub(super) struct Workspace {
 #[derive(Debug)]
 pub(super) struct Work {
     pub(super) files: Vec<Change>,
+    /// Submodules with changes that are not in the patch.
+    pub(super) submodules: Vec<String>,
     pub(super) patch: Saved,
     /// Unapplied patches of other agents with files of this one: `(agent, files)`.
     pub(super) overlaps: Vec<(String, Vec<String>)>,
@@ -86,7 +88,7 @@ impl Workspace {
         status: &Status,
         ctx: &ToolContext,
     ) -> Work {
-        let mut files = Vec::new();
+        let (mut files, mut submodules) = (Vec::new(), Vec::new());
         let made = worktree::finish(&self.tree, &Default::default()).await;
         let saved = made.and_then(|patch| {
             let partial = *status != Status::Done;
@@ -95,7 +97,7 @@ impl Workspace {
             } else {
                 Saved::Patch(store.save(&patch, partial, &self.top)?)
             };
-            files = patch.files;
+            (files, submodules) = (patch.files, patch.submodules);
             Ok(saved)
         });
         let patch = match saved {
@@ -109,6 +111,11 @@ impl Workspace {
             }
             Err(e) => Saved::Failed(e.to_string(), self.tree.root().to_owned()),
         };
+        if *status == Status::Stopped && !submodules.is_empty() {
+            ctx.emit(Event::Warning {
+                message: text::stopped_with_submodules(title, &submodules),
+            });
+        }
         let mut overlaps = Vec::new();
         if let Saved::Patch(own) = &patch {
             // Nobody reads the result of a call that was interrupted.
@@ -127,6 +134,7 @@ impl Workspace {
         }
         Work {
             files,
+            submodules,
             patch,
             overlaps,
             untracked: (self.tree.untracked_count, self.tree.untracked_names.clone()),

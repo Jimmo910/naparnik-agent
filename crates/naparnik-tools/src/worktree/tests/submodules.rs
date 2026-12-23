@@ -1,0 +1,427 @@
+#![cfg(test)]
+//! A change of a submodule is left out of the patch and named; everything else arrives.
+use super::{Error, Path, PathBuf, Repo, Worktree, apply, finish, fs, git, remove};
+
+const LIST: &str = ".gitmodules";
+
+/// A repository with two commits of the file `f`; the first and the second of them.
+fn library(at: &Path) -> [String; 2] {
+    fs::create_dir(at).unwrap();
+    git(at, &["init", "-q"]);
+    for (key, value) in [
+        ("user.name", "Tester"),
+        ("user.email", "test@example.org"),
+        ("core.autocrlf", "false"),
+    ] {
+        git(at, &["config", key, value]);
+    }
+    ["first\n", "second\n"].map(|data| {
+        fs::write(at.join("f"), data).unwrap();
+        git(at, &["add", "."]);
+        git(at, &["commit", "-qm", "data"]);
+        commit_of(at)
+    })
+}
+
+fn commit_of(repository: &Path) -> String {
+    let head = git(repository, &["rev-parse", "HEAD"]);
+    String::from_utf8(head).unwrap().trim_end().to_owned()
+}
+
+/// Checks out `commit` of `library` in the directory `at`, missing or empty.
+fn checkout(library: &Path, at: &Path, commit: &str) {
+    let (from, to) = (library.to_str().unwrap(), at.to_str().unwrap());
+    let parent = at.parent().unwrap();
+    git(
+        parent,
+        &["clone", "-q", "-c", "core.autocrlf=false", from, to],
+    );
+    git(at, &["checkout", "-q", "--detach", commit]);
+}
+
+fn entry(path: &str) -> String {
+    format!("[submodule \"{path}\"]\n\tpath = {path}\n\turl = ../library\n")
+}
+
+/// A project whose submodule `sub dir` is at the first commit of the library.
+struct Project {
+    repo: Repo,
+    library: PathBuf,
+    commits: [String; 2],
+}
+
+impl Project {
+    fn new() -> Self {
+        let repo = Repo::new();
+        let library = repo.parent.parent().unwrap().join("library");
+        let commits = self::library(&library);
+        let root = &repo.root;
+        checkout(&library, &root.join("sub dir"), &commits[0]);
+        fs::write(root.join(LIST), entry("sub dir")).unwrap();
+        git(root, &["add", LIST, "sub dir"]);
+        git(root, &["commit", "-qm", "submodule"]);
+        Self {
+            repo,
+            library,
+            commits,
+        }
+    }
+
+    /// Checks out the submodule in a copy, where its directory is empty.
+    fn fill(&self, wt: &Worktree, commit: usize) -> PathBuf {
+        let at = wt.root().join("sub dir");
+        checkout(&self.library, &at, &self.commits[commit]);
+        at
+    }
+
+    /// Moves the work in the copy, with an edit of an ordinary file, into the project: the edit
+    /// arrives, `named` are left out, and nothing else changes.
+    async fn only_the_file_arrives(&self, wt: &Worktree, named: &[&str]) {
+        let (root, token) = (&self.repo.root, &self.repo.token);
+        fs::write(wt.root().join("other"), "agent\n").unwrap();
+        let mut expected = self.repo.snapshot();
+        let patch = finish(wt, token).await.unwrap();
+        remove(wt, token).await.unwrap();
+        assert_eq!(patch.submodules, named);
+        let files: Vec<&str> = patch.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(files, ["other"]);
+        apply(root, &patch.bytes, token).await.unwrap();
+        let other = expected.files.iter_mut();
+        let mut other = other.filter(|(path, _)| path.ends_with("other"));
+        other.next().unwrap().1 = b"agent\n".to_vec();
+        expected.status = b" M other\0".to_vec();
+        assert_eq!(self.repo.snapshot(), expected);
+        assert_eq!(commit_of(&root.join("sub dir")), self.commits[0]);
+    }
+}
+
+#[tokio::test]
+async fn another_commit_of_a_submodule_is_named() {
+    let project = Project::new();
+    for committed in [false, true] {
+        let wt = project.repo.create().await;
+        project.fill(&wt, 1);
+        if committed {
+            git(wt.root(), &["commit", "-qam", "agent"]);
+        }
+        project.only_the_file_arrives(&wt, &["sub dir"]).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+/// With this setting Git shows no change of the submodule at all.
+#[tokio::test]
+async fn another_commit_is_named_when_the_repository_ignores_the_submodule() {
+    let project = Project::new();
+    let key = "submodule.sub dir.ignore";
+    git(&project.repo.root, &["config", key, "all"]);
+    let wt = project.repo.create().await;
+    project.fill(&wt, 1);
+    project.only_the_file_arrives(&wt, &["sub dir"]).await;
+}
+
+#[tokio::test]
+async fn a_file_changed_in_a_submodule_is_named() {
+    let project = Project::new();
+    for name in ["f", "new file"] {
+        let wt = project.repo.create().await;
+        let sub = project.fill(&wt, 0);
+        fs::write(sub.join(name), "agent\n").unwrap();
+        project.only_the_file_arrives(&wt, &["sub dir"]).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+/// In a new copy the directory of a submodule is empty.
+#[tokio::test]
+async fn a_file_written_where_the_submodule_belongs_is_named() {
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    fs::write(wt.root().join("sub dir/f"), "agent\n").unwrap();
+    let named = ["sub dir", "sub dir/f"];
+    project.only_the_file_arrives(&wt, &named).await;
+}
+
+/// The patch would only delete the file, and the copy with its new place would be removed.
+#[tokio::test]
+async fn a_file_moved_into_the_place_of_a_submodule_keeps_the_patch_from_being_made() {
+    let project = Project::new();
+    for in_index in [true, false] {
+        let wt = project.repo.create().await;
+        if !in_index {
+            git(wt.root(), &["rm", "-q", "--cached", "sub dir"]);
+        }
+        let moved = wt.root().join("sub dir/code");
+        fs::rename(wt.root().join("src dir/code"), &moved).unwrap();
+        let finished = finish(&wt, &project.repo.token).await;
+        let named = |e: &Error| matches!(e, Error::Stranded(files) if files == "sub dir/code");
+        assert!(finished.as_ref().is_err_and(named), "{finished:?}");
+        assert_eq!(fs::read(&moved).unwrap(), b"initial\n");
+        remove(&wt, &project.repo.token).await.unwrap();
+    }
+}
+
+/// Also where Git expects nothing, as in a sparse checkout.
+#[tokio::test]
+async fn a_file_instead_of_a_submodule_is_named() {
+    let project = Project::new();
+    for expected in [true, false] {
+        let wt = project.repo.create().await;
+        if !expected {
+            git(wt.root(), &["update-index", "--skip-worktree", "sub dir"]);
+        }
+        let place = wt.root().join("sub dir");
+        fs::remove_dir(&place).unwrap();
+        fs::write(&place, "agent\n").unwrap();
+        project.only_the_file_arrives(&wt, &["sub dir"]).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+#[tokio::test]
+async fn a_submodule_outside_of_a_sparse_checkout_is_not_named() {
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    git(wt.root(), &["update-index", "--skip-worktree", "sub dir"]);
+    fs::remove_dir(wt.root().join("sub dir")).unwrap();
+    project.only_the_file_arrives(&wt, &[]).await;
+}
+
+/// `git status` does not show it.
+#[tokio::test]
+async fn a_change_that_git_was_told_not_to_show_is_named() {
+    let project = Project::new();
+    for option in ["--assume-unchanged", "--skip-worktree"] {
+        let wt = project.repo.create().await;
+        let sub = project.fill(&wt, 0);
+        git(&sub, &["update-index", option, "f"]);
+        fs::write(sub.join("f"), "agent\n").unwrap();
+        project.only_the_file_arrives(&wt, &["sub dir"]).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+/// The index of the copy still has the repository that was there before.
+#[tokio::test]
+async fn a_file_instead_of_a_repository_that_was_only_staged_arrives() {
+    let project = Project::new();
+    let (root, token) = (&project.repo.root, &project.repo.token);
+    let wt = project.repo.create().await;
+    let more = wt.root().join("more");
+    checkout(&project.library, &more, &project.commits[0]);
+    git(wt.root(), &["add", "more"]);
+    fs::rename(&more, project.library.with_file_name("elsewhere")).unwrap();
+    fs::write(&more, "agent\n").unwrap();
+    let patch = finish(&wt, token).await.unwrap();
+    remove(&wt, token).await.unwrap();
+    assert!(patch.submodules.is_empty(), "{:?}", patch.submodules);
+    apply(root, &patch.bytes, token).await.unwrap();
+    assert_eq!(fs::read(root.join("more")).unwrap(), b"agent\n");
+}
+
+/// The patch would put the file where the project has the submodule.
+#[tokio::test]
+async fn a_file_instead_of_the_directory_above_a_submodule_is_an_error() {
+    let project = Project::new();
+    let root = &project.repo.root;
+    fs::create_dir(root.join("dir")).unwrap();
+    checkout(
+        &project.library,
+        &root.join("dir/deep"),
+        &project.commits[0],
+    );
+    git(root, &["add", "dir/deep"]);
+    git(root, &["commit", "-qm", "deep"]);
+    for is_link in [false, cfg!(unix)] {
+        let wt = project.repo.create().await;
+        let dir = wt.root().join("dir");
+        fs::remove_dir(dir.join("deep")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        if is_link {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&project.library, &dir).unwrap();
+        } else {
+            fs::write(&dir, "agent\n").unwrap();
+        }
+        let finished = finish(&wt, &project.repo.token).await;
+        let named = |e: &Error| matches!(e, Error::CutOff(path) if path == "dir/deep");
+        assert!(finished.as_ref().is_err_and(named), "{finished:?}");
+        remove(&wt, &project.repo.token).await.unwrap();
+    }
+}
+
+/// Another name would stand for another file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_submodule_whose_name_is_not_utf8_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    let mut entry = format!("160000,{},", project.commits[0]).into_bytes();
+    entry.extend(b"bad \xff");
+    let added = super::Command::new("git")
+        .current_dir(wt.root())
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(std::ffi::OsStr::from_bytes(&entry))
+        .status();
+    assert!(added.unwrap().success());
+    let finished = finish(&wt, &project.repo.token).await;
+    let named = |e: &Error| matches!(e, Error::Git(why) if why.contains("non-UTF-8"));
+    assert!(finished.as_ref().is_err_and(named), "{finished:?}");
+    remove(&wt, &project.repo.token).await.unwrap();
+}
+
+/// All the names together are longer than a command line of Windows may be.
+#[tokio::test]
+async fn hundreds_of_submodules_do_not_keep_the_patch_from_being_made() {
+    let project = Project::new();
+    let (root, commit) = (&project.repo.root, &project.commits[0]);
+    let names: Vec<String> = (0..400).map(|i| format!("{i:0100}")).collect();
+    for some in names.chunks(100) {
+        let entries: Vec<String> = some
+            .iter()
+            .map(|name| format!("160000,{commit},{name}"))
+            .collect();
+        let mut args = vec!["update-index", "--add"];
+        for (name, entry) in some.iter().zip(&entries) {
+            fs::create_dir(root.join(name)).unwrap();
+            args.extend(["--cacheinfo", entry.as_str()]);
+        }
+        git(root, &args);
+    }
+    git(root, &["commit", "-qm", "many"]);
+    let wt = project.repo.create().await;
+    project.only_the_file_arrives(&wt, &[]).await;
+}
+
+#[tokio::test]
+async fn an_added_submodule_is_named_and_its_entry_stays_out() {
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    checkout(
+        &project.library,
+        &wt.root().join("more"),
+        &project.commits[1],
+    );
+    let list = entry("sub dir") + &entry("more");
+    fs::write(wt.root().join(LIST), list).unwrap();
+    project.only_the_file_arrives(&wt, &["more", LIST]).await;
+    assert!(!project.repo.root.join("more").exists());
+}
+
+#[tokio::test]
+async fn a_removed_submodule_is_named_and_stays() {
+    let project = Project::new();
+    for by_git in [false, true] {
+        let wt = project.repo.create().await;
+        if by_git {
+            git(wt.root(), &["rm", "-q", "sub dir"]);
+        } else {
+            fs::remove_dir(wt.root().join("sub dir")).unwrap();
+            fs::write(wt.root().join(LIST), "").unwrap();
+        }
+        project.only_the_file_arrives(&wt, &["sub dir", LIST]).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+/// Its files would land in the submodule of the project.
+#[tokio::test]
+async fn a_submodule_replaced_by_files_is_named_and_stays() {
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    git(wt.root(), &["rm", "-q", "--cached", "sub dir"]);
+    fs::write(wt.root().join("sub dir/mine"), "agent\n").unwrap();
+    let named = ["sub dir", "sub dir/mine"];
+    project.only_the_file_arrives(&wt, &named).await;
+}
+
+#[tokio::test]
+async fn a_submodule_without_changes_is_not_named() {
+    let project = Project::new();
+    for filled in [false, true] {
+        let wt = project.repo.create().await;
+        if filled {
+            project.fill(&wt, 0);
+        }
+        project.only_the_file_arrives(&wt, &[]).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+/// The entry alone is an ordinary edit.
+#[tokio::test]
+async fn an_edit_of_the_list_of_submodules_alone_arrives() {
+    let project = Project::new();
+    let (repo, list) = (&project.repo, entry("sub dir") + "\tbranch = main\n");
+    let wt = repo.create().await;
+    fs::write(wt.root().join(LIST), &list).unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    remove(&wt, &repo.token).await.unwrap();
+    assert!(patch.submodules.is_empty());
+    apply(&repo.root, &patch.bytes, &repo.token).await.unwrap();
+    assert_eq!(fs::read_to_string(repo.root.join(LIST)).unwrap(), list);
+}
+
+#[tokio::test]
+async fn a_change_in_a_submodule_of_a_submodule_is_named() {
+    let mut project = Project::new();
+    let inner = project.library.with_file_name("inner");
+    let inner_commits = library(&inner);
+    checkout(&inner, &project.library.join("deep"), &inner_commits[0]);
+    git(&project.library, &["add", "deep"]);
+    git(&project.library, &["commit", "-qm", "deep"]);
+    project.commits[0] = commit_of(&project.library);
+    let sub = project.repo.root.join("sub dir");
+    git(&sub, &["fetch", "-q", "--no-recurse-submodules", "origin"]);
+    git(&sub, &["checkout", "-q", &project.commits[0]]);
+    git(&project.repo.root, &["commit", "-qam", "deep"]);
+    for (data, named) in [("first\n", vec![]), ("agent\n", vec!["sub dir"])] {
+        let wt = project.repo.create().await;
+        let deep = project.fill(&wt, 0).join("deep");
+        checkout(&inner, &deep, &inner_commits[0]);
+        fs::write(deep.join("f"), data).unwrap();
+        project.only_the_file_arrives(&wt, &named).await;
+        git(&project.repo.root, &["checkout", "-q", "other"]);
+    }
+}
+
+/// Names a program in the settings of the submodule at `sub` and changes the file it is for; the
+/// program makes the file that is returned.
+#[cfg(unix)]
+fn set_filter(project: &Project, sub: &Path) -> PathBuf {
+    let mark = project.library.with_file_name("mark");
+    let filter = format!("echo ran > '{}'; cat", mark.display());
+    git(sub, &["config", "filter.x.clean", &filter]);
+    fs::write(sub.join(".git/info/attributes"), "* filter=x\n").unwrap();
+    // The same length: only the content tells.
+    fs::write(sub.join("f"), "agent\n").unwrap();
+    mark
+}
+
+/// A program named in the settings of a submodule does not run.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_filter_of_a_submodule_does_not_run() {
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    let sub = project.fill(&wt, 0);
+    let mark = set_filter(&project, &sub);
+    project.only_the_file_arrives(&wt, &["sub dir"]).await;
+    assert!(!mark.exists());
+}
+
+/// Nor while the copy is made; the changes of the user are in it all the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_filter_of_a_submodule_of_the_project_does_not_run() {
+    let project = Project::new();
+    let (root, token) = (&project.repo.root, &project.repo.token);
+    let mark = set_filter(&project, &root.join("sub dir"));
+    fs::write(root.join("other"), "user\n").unwrap();
+    let wt = project.repo.create().await;
+    assert!(!mark.exists());
+    assert_eq!(fs::read(wt.root().join("other")).unwrap(), b"user\n");
+    assert!(finish(&wt, token).await.unwrap().bytes.is_empty());
+    remove(&wt, token).await.unwrap();
+}

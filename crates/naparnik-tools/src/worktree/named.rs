@@ -166,7 +166,7 @@ async fn tip(git: &Git<'_>, branch: &str) -> Result<Option<String>> {
 }
 
 /// Changed and untracked files. Git does not look into submodules: it would run by their settings.
-async fn changes(git: &Git<'_>) -> Result<usize> {
+pub(super) async fn changes(git: &Git<'_>) -> Result<usize> {
     let args = [
         "status",
         "--porcelain",
@@ -179,7 +179,7 @@ async fn changes(git: &Git<'_>) -> Result<usize> {
 }
 
 /// The worktree at `root`, and no other repository around it.
-async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) -> Result<Git<'a>> {
+pub(super) async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) -> Result<Git<'a>> {
     let git = Git::open(root, cancel).await?;
     if git.root.canonicalize()? != root.canonicalize()? {
         return Err(Error::Ownership);
@@ -190,7 +190,7 @@ async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) -> Result<Git
 /// Whether Git does not show the changes of a file, by its line of `ls-files -v --stage`: a small
 /// letter is assume-unchanged, `S` skip-worktree. Without the file (a sparse checkout) nothing can
 /// be lost.
-fn is_hidden(root: &Path, line: &[u8]) -> bool {
+pub(super) fn is_hidden(root: &Path, line: &[u8]) -> bool {
     let tag = line.first().copied().unwrap_or_default();
     if tag != b'S' {
         return tag.is_ascii_lowercase();
@@ -200,7 +200,8 @@ fn is_hidden(root: &Path, line: &[u8]) -> bool {
     path.is_none_or(|path| root.join(path).symlink_metadata().is_ok())
 }
 
-fn is_submodule(line: &[u8]) -> bool {
+/// By a line of `ls-files -v --stage`.
+pub(super) fn is_submodule(line: &[u8]) -> bool {
     line.get(2..)
         .is_some_and(|mode| mode.starts_with(b"160000 "))
 }
