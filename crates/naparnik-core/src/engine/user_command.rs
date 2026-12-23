@@ -10,7 +10,8 @@ use std::pin::pin;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{State, call_status, preview};
+use super::results::call_status;
+use super::{State, preview};
 use crate::model_text;
 use crate::protocol::{Event, ToolKind};
 use crate::slash::SHELL_CALL;

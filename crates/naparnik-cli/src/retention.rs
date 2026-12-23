@@ -610,7 +610,10 @@ mod tests {
             self.refused.lock().unwrap().push(refused);
             self.inner.delete_conversation(conversation).await
         }
-        async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError> {
+        async fn get_conversation(
+            &self,
+            conversation: &str,
+        ) -> Result<Vec<naparnik_api::ConversationMessage>, ApiError> {
             self.inner.get_conversation(conversation).await
         }
     }

@@ -14,6 +14,8 @@
 //! [`SseDecoder`] and [`MessageAssembler::for_outgoing`] for the sent message, exactly as
 //! [`naparnik_api::Client`] does, plus options for timing, a broken connection and a hang.
 
+mod saved;
+
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,8 +24,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use naparnik_api::{
-    ApiError, Budget, CompactStatus, ContextTokens, ConversationParams, DecodeError, EventStream,
-    MessageAssembler, OutgoingMessage, Packet, SseDecoder, StreamEvent,
+    ApiError, Budget, CompactStatus, ContextTokens, ConversationMessage, ConversationParams,
+    DecodeError, EventStream, MessageAssembler, OutgoingMessage, Packet, SseDecoder, StreamEvent,
 };
 use naparnik_core::backend::Backend;
 
@@ -154,7 +156,7 @@ enum Expected {
     Compact(Result<CompactStatus, ApiError>),
     ContextTokens(Result<ContextTokens, ApiError>),
     Delete(Result<(), ApiError>),
-    Get(Result<(), ApiError>),
+    Get(Result<Vec<ConversationMessage>, ApiError>),
 }
 
 impl Expected {
@@ -276,11 +278,6 @@ impl ScriptedBackend {
     /// The next call is `delete_conversation`.
     pub fn expect_delete(&self, answer: Result<(), ApiError>) -> &Self {
         self.push(Expected::Delete(answer))
-    }
-
-    /// The next call is `get_conversation` (resume checks the conversation exists).
-    pub fn expect_get_conversation(&self, answer: Result<(), ApiError>) -> &Self {
-        self.push(Expected::Get(answer))
     }
 
     /// Every `send` so far: `(conversation, message)`, in order (unexpected ones included).
@@ -494,7 +491,10 @@ impl Backend for ScriptedBackend {
         }
     }
 
-    async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError> {
+    async fn get_conversation(
+        &self,
+        conversation: &str,
+    ) -> Result<Vec<ConversationMessage>, ApiError> {
         let call = BackendCall::GetConversation {
             conversation: conversation.to_owned(),
         };

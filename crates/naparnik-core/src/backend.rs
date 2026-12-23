@@ -4,8 +4,8 @@ use async_trait::async_trait;
 #[doc(hidden)]
 pub use naparnik_api::workspace_ring_provider;
 use naparnik_api::{
-    ApiError, Budget, Client, CompactStatus, ContextTokens, ConversationParams, EventStream,
-    OutgoingMessage,
+    ApiError, Budget, Client, CompactStatus, ContextTokens, ConversationMessage,
+    ConversationParams, EventStream, OutgoingMessage,
 };
 
 /// What the engine needs from the Naparnik API.
@@ -38,9 +38,13 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// `GET /conversations/{uuid}`: `Ok` if the conversation exists (resume checks it; the
-    /// messages are not needed). A deleted one answers 404 ([`naparnik_api::ErrorKind::NotFound`]).
-    async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError>;
+    /// `GET /conversations/{uuid}`: the saved messages, a flat list of the whole tree (a cut answer
+    /// is looked for there; a resume only checks that the conversation exists). A deleted one
+    /// answers 404 ([`naparnik_api::ErrorKind::NotFound`]).
+    async fn get_conversation(
+        &self,
+        conversation: &str,
+    ) -> Result<Vec<ConversationMessage>, ApiError>;
 }
 
 #[async_trait]
@@ -81,9 +85,10 @@ impl Backend for Client {
         Client::set_title(self, conversation, title).await
     }
 
-    async fn get_conversation(&self, conversation: &str) -> Result<(), ApiError> {
-        Client::get_conversation(self, conversation)
-            .await
-            .map(|_| ())
+    async fn get_conversation(
+        &self,
+        conversation: &str,
+    ) -> Result<Vec<ConversationMessage>, ApiError> {
+        Ok(Client::get_conversation(self, conversation).await?.messages)
     }
 }

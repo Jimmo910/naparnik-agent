@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt as _;
 use naparnik_api::{
     ApiError, AssistantMessage, Budget, BudgetLimit, BudgetLimits, CompactStatus, ContextTokens,
-    ConversationParams, EchoRole, EventStream, OutgoingContent, OutgoingMessage, StreamEvent,
-    ToolCall, ToolContent, ToolStatus,
+    ConversationMessage, ConversationParams, EchoRole, EventStream, OutgoingContent,
+    OutgoingMessage, StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
 use naparnik_core::backend::Backend;
 use naparnik_core::config::{AgentConsent, PermissionMode, PermissionRules};
@@ -234,8 +234,8 @@ impl Backend for Fake {
         }
     }
 
-    async fn get_conversation(&self, _: &str) -> Result<(), ApiError> {
-        Ok(())
+    async fn get_conversation(&self, _: &str) -> Result<Vec<ConversationMessage>, ApiError> {
+        Ok(Vec::new())
     }
 }
 
