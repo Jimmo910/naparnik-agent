@@ -151,7 +151,7 @@ mod tests {
         // A tool that really has the short name keeps it.
         let mut with_taken = names(&["_a"]);
         let taken = shortened_by(&with_taken, same)[&with_taken[0]].clone();
-        with_taken.push(taken.clone());
+        with_taken.push(taken);
         let short = shortened_by(&with_taken, same);
         assert_eq!(short.len(), 1);
         assert!(short[&with_taken[0]].ends_with("_0000abcd_2"));
