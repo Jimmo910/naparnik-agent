@@ -265,7 +265,12 @@ async fn invalid_json_arguments_give_an_error_result_without_approval() {
     script
         .expect_create("conv-1")
         .expect_send(calls_stream("u1", "a1", &[("c1", "edit_file", "{oops")]))
-        .expect_send(SseBuilder::new().tool_message("t1", "a1", "c1", "edit_file", "error", None))
+        .expect_send(
+            SseBuilder::new()
+                .tool_message("t1", "a1", "c1", "edit_file", "error", None)
+                .assistant_start("a2", "t1")
+                .assistant_final("a2", "t1", "Не вышло.", &[], "stop", None),
+        )
         .always_budget(Ok(budget()));
     let log = Log::default();
     let tools = registry(vec![FakeTool::new("edit_file", Risk::Edit, &log)]);
@@ -304,7 +309,7 @@ async fn invalid_json_arguments_give_an_error_result_without_approval() {
     assert_eq!(
         events.last(),
         Some(&Event::TurnCompleted {
-            last_message_uuid: Some("t1".into()),
+            last_message_uuid: Some("a2".into()),
             denied_calls: 0,
             executed_calls: 0,
             stopped_by_user: false,

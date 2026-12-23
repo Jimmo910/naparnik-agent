@@ -608,10 +608,8 @@ fn event_stream(
                     if st.hang {
                         futures_util::future::pending::<()>().await;
                     }
-                    if st.assembler.unfinished_message().is_some() {
-                        st.pending.push_back(Err(ApiError::Network {
-                            message: "scripted: the stream ended inside a message".to_owned(),
-                        }));
+                    if let Some(error) = st.assembler.cut() {
+                        st.pending.push_back(Err(error));
                     }
                     st.done = true;
                 }

@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::error::render_error_value;
+use crate::error::{ApiError, render_error_value};
 use crate::packet::{Packet, PacketContent, PacketView, ToolCallChunk, Usage};
+use crate::text;
 use crate::types::{OutgoingContent, OutgoingMessage, ToolStatus};
 
 /// Why an assistant message ended.
@@ -142,12 +143,13 @@ struct PartialCall {
 /// answers a call we sent `accepted` for (the server sends no echo for `accepted`), or when it
 /// comes after an assistant message of this stream. Other finished tool packets are echoes of the
 /// results we sent. Build the assembler with [`MessageAssembler::for_outgoing`] so it knows the
-/// accepted calls.
+/// accepted calls and whether an answer of the model is due ([`MessageAssembler::cut`]).
 #[derive(Debug, Default)]
 pub struct MessageAssembler {
     partial: HashMap<String, Partial>,
     open: Vec<String>,
     seen_assistant: bool,
+    answer_due: bool,
     accepted_calls: HashSet<String>,
     last_echo_uuid: Option<String>,
     last_saved_uuid: Option<String>,
@@ -170,6 +172,7 @@ impl MessageAssembler {
             OutgoingContent::Text(_) => HashSet::new(),
         };
         Self {
+            answer_due: !message.no_generate,
             accepted_calls,
             ..Self::default()
         }
@@ -190,6 +193,25 @@ impl MessageAssembler {
     /// stream leaves one; the server does not store it).
     pub fn unfinished_message(&self) -> Option<&str> {
         self.open.last().map(String::as_str)
+    }
+
+    /// The error of a stream that was closed here without an error of its own: a message of the
+    /// model had begun and did not finish, or the request asked for an answer and none came (an
+    /// echo, the progress of a server tool or its result are not one). A request with
+    /// `no_generate` asks only to store the message: one finished packet is enough for it.
+    pub fn cut(&self) -> Option<ApiError> {
+        let reason = if self.unfinished_message().is_some() {
+            text::STREAM_CUT
+        } else if self.answer_due && !self.seen_assistant {
+            text::NO_ANSWER
+        } else if self.last_saved_uuid.is_none() {
+            text::STREAM_EMPTY
+        } else {
+            return None;
+        };
+        Some(ApiError::Network {
+            message: reason.to_owned(),
+        })
     }
 
     /// Processes one packet.
