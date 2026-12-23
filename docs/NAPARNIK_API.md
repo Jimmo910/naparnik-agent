@@ -53,7 +53,8 @@
 
 ```jsonc
 // ClientTool. Имя: ^[a-zA-Z0-9_-]+$ (кириллица -> 422) [факт], не длиннее 64 символов: на более
-// длинное 422 `string_too_long`, loc ["body","tools",N,"name"], max_length 64 [факт, 2026-12-23]
+// длинное 422 `string_too_long`, loc ["body","tools",N,"name"], max_length 64 [факт, 2026-12-23].
+// Программа отправляет такое имя сокращённым: начало, "_" и 8 знаков SHA-256 полного имени
 {"name": "read_file", "description": "…", "parameters": { /* JSON Schema */ }}
 
 // ToolContent - элемент content при role=tool

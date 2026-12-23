@@ -18,7 +18,9 @@ use tokio::sync::watch;
 use crate::context::Context;
 use crate::errors::EXIT_OK;
 use crate::session;
-use crate::text;
+use crate::text as common;
+
+mod text;
 
 /// The user is told after this time what the start of the servers waits for.
 const SLOW: Duration = Duration::from_secs(1);
@@ -186,8 +188,9 @@ pub fn manager_text(manager: &McpManager) -> String {
 }
 
 /// One line per server (name, transport, where it is defined, whether it runs in the sandbox, the
-/// names of the variables it gets, state, tool count), the total size of the tool definitions and
-/// a warning when it is above [`DEFINITIONS_WARN_CHARS`].
+/// names of the variables it gets, state, tool count), under it the tools whose names the model gets
+/// shortened, then the total size of the tool definitions and a warning when it is above
+/// [`DEFINITIONS_WARN_CHARS`].
 pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
     if servers.is_empty() {
         return format!("{}\n", text::MCP_NONE);
@@ -195,8 +198,8 @@ pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
     let mut out = format!("{}\n", text::MCP_SERVERS);
     for server in servers {
         let source = match server.source {
-            McpSource::User => text::MCP_SOURCE_USER,
-            McpSource::Project => text::MCP_SOURCE_PROJECT,
+            McpSource::User => common::MCP_SOURCE_USER,
+            McpSource::Project => common::MCP_SOURCE_PROJECT,
         };
         let labels = server
             .sandbox
@@ -214,6 +217,9 @@ pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
             text::MCP_TOOLS,
             server.tool_count
         );
+        for (name, short) in &server.shortened {
+            let _ = writeln!(out, "    {} {name} -> {short}", text::MCP_SHORTENED);
+        }
     }
     let _ = writeln!(out, "{} {total_chars}", text::MCP_DEFINITIONS);
     if total_chars > DEFINITIONS_WARN_CHARS {
@@ -238,7 +244,7 @@ pub fn has_failures(servers: &[McpServerStatus]) -> bool {
 pub async fn list(ctx: &Context) -> anyhow::Result<u8> {
     let manager = spawn(ctx).await?;
     for warning in manager.warnings() {
-        eprintln!("{}: {warning}", text::WARNING);
+        eprintln!("{}: {warning}", common::WARNING);
     }
     print!("{}", manager_text(&manager));
     manager.shutdown().await;
@@ -271,6 +277,7 @@ mod tests {
             state,
             tool_count: tools,
             definition_chars: 0,
+            shortened: Vec::new(),
             pid: None,
         }
     }
@@ -393,6 +400,16 @@ mod tests {
         let failed = McpServerState::Failed("why\n  tail".to_owned());
         let shown = status_text(&[server("x", McpSource::User, failed, 0)], 0);
         let line = "ошибка: why; инструментов: 0\n  tail\nОписания";
+        assert!(shown.contains(line), "{shown}");
+    }
+
+    #[test]
+    fn a_shortened_name_goes_under_the_line_of_its_server() {
+        let mut its = server("its", McpSource::User, McpServerState::Running, 1);
+        its.shortened = vec![("real".to_owned(), "short".to_owned())];
+        let shown = status_text(&[its], 0);
+        let line = "инструментов: 1\n    имя слишком длинное для API, модель получает короткое: \
+                    real -> short\nОписания";
         assert!(shown.contains(line), "{shown}");
     }
 

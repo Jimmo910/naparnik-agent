@@ -22,6 +22,9 @@ use crate::protocol::{AgentQuestion, Decision, Event, Risk};
 use crate::refusal::Note;
 use crate::sandbox::CommandSandbox;
 
+mod request_names;
+pub use request_names::{MAX_REQUEST_NAME_CHARS, request_names, shortened_names};
+
 /// The marker of the program's restart without `NAPARNIK_API_KEY` (the key is in an
 /// inherited pipe, `naparnik-cli` `keypipe.rs`): the number of that pipe's descriptor. Not secret.
 pub const KEY_FD_VAR: &str = "NAPARNIK_KEY_FD";
@@ -429,7 +432,8 @@ pub fn is_mcp_tool(name: &str) -> bool {
     name.starts_with(MCP_TOOL_PREFIX)
 }
 
-/// `^[a-zA-Z0-9_-]+$` (the server answers 422 to anything else).
+/// `^[a-zA-Z0-9_-]+$` (the server answers 422 to anything else). A name of any length is valid
+/// here: a request has a long one shortened ([`request_names`]).
 pub fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -475,22 +479,19 @@ impl ToolRegistry {
     }
 
     /// The `tools` field of the next user message: the tools offered now ([`Tool::offered`]),
-    /// each by its [`Tool::current_spec`].
+    /// each by its [`Tool::current_spec`], a name too long for the API shortened.
     pub async fn current_tools(&self) -> Vec<ClientTool> {
         let mut tools = Vec::new();
         for tool in self.tools.iter().filter(|t| t.offered()) {
             tools.push(tool.current_spec().await.into());
         }
-        tools
+        self.with_request_names(tools)
     }
 
-    /// The tools offered now ([`Tool::offered`]), by their [`Tool::spec`]: no look at the project.
+    /// [`Self::current_tools`] by their [`Tool::spec`]: no look at the project.
     pub fn client_tools(&self) -> Vec<ClientTool> {
-        self.tools
-            .iter()
-            .filter(|t| t.offered())
-            .map(|t| t.spec().into())
-            .collect()
+        let offered = self.tools.iter().filter(|t| t.offered());
+        self.with_request_names(offered.map(|t| t.spec().into()).collect())
     }
 
     pub fn is_empty(&self) -> bool {

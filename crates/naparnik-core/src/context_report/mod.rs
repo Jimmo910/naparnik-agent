@@ -237,7 +237,10 @@ impl ContextSources {
 
     /// The text of `/context` (`all`: `/context all`).
     pub async fn report(&self, usage: Option<LastUsage>, all: bool) -> String {
-        let tools = tool_sizes(&self.tools.current_tools().await);
+        let mut tools = tool_sizes(&self.tools.current_tools().await);
+        for tool in &mut tools {
+            tool.name = self.tools.real_name(&tool.name);
+        }
         let Some(rules) = &self.rules else {
             return render(&self.preamble, &self.files, &tools, usage, all);
         };
