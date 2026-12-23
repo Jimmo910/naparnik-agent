@@ -1,7 +1,8 @@
 # Release: builds the five targets on GitHub-hosted runners, packs them and publishes the GitHub release v<version>.
 # How to make one: docs/QUALITY-GATES.md, section "Выпуск". The version is counted by scripts/release-version.sh.
 #   a tag v<version> on a commit of main   publishes (the tag must be the counted version)
-#   started by hand, mode check            builds, packs, runs the programs, prints the list of archives and stops
+#   started by hand, mode check            builds, packs, runs the programs, prints the list of archives and stops;
+#                                          the files stay with the run for 3 days: gh run download RUN_ID
 #   started by hand, mode publish          publishes and sets the tag itself; only for a commit of main
 # Rules of this file: those of ci.yml. Only the job "publish" may write to the repository, and it runs in the
 # environment "release", where the owner of the repository can require an approval.
@@ -260,6 +261,16 @@ jobs:
         with:
           path: dist
           key: ${{ steps.sums.outputs.key }}
+      # A check run ends here: the files can be downloaded, to try the programs by hand before a release.
+      - name: Files of a check run, for download
+        if: needs.version.outputs.mode == 'check'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: naparnik-${{ env.VERSION }}-check
+          path: dist
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
 
   publish:
     name: publish
