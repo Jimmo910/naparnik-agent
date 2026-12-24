@@ -172,6 +172,8 @@ fn ctrl_c_during_the_start_keeps_the_sign_in() {
 fn ctrl_c_ends_the_wait_for_a_renewal() {
     let sb = Sandbox::new();
     let (rt, site) = site(&sb);
+    // Over by the clock at once: a DELETE that is only refused by the server renews nothing.
+    site.script(|script| script.expires_in = 0);
     sign_in(&sb, &rt);
     let server = MockServer::start();
     let mut child = spawn(sb.command(Some(&server.url()), true), &["--no-tui"]);
@@ -182,9 +184,10 @@ fn ctrl_c_ends_the_wait_for_a_renewal() {
     while !seen.contains("работает") {
         assert_ne!(output.read_line(&mut seen).unwrap(), 0, "{seen}");
     }
+    let before = renewals(&site);
     hold_back(&site);
     input.write_all(b"/quit\n").unwrap();
-    wait_until("no renewal", || renewals(&site) == 1);
+    wait_until("no renewal", || renewals(&site) > before);
     // While the servers are stopped a press does nothing; then the first one ends the program.
     let mut code = None;
     wait_until("the program did not end", || {

@@ -41,8 +41,9 @@ async fn dialogue(cli: &Cli, args: &SessionArgs, start: repl::Start) -> anyhow::
 }
 
 /// Runs the command (the dialogue without one), with `--worktree` in its copy of the project;
-/// returns the exit code.
-pub async fn run(mut cli: Cli) -> anyhow::Result<u8> {
+/// returns the exit code. `since` gets the presses of Ctrl+C since the command has ended, if the copy had
+/// to be looked at after that.
+pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result<u8> {
     // Before the copy: making it takes over Ctrl+C, and then nothing would end the wait for a
     // prompt from stdin.
     let task = match &cli.command {
@@ -50,14 +51,23 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<u8> {
         _ => String::new(),
     };
     let copy = SessionCopy::enter(&mut cli).await?;
-    let ended = run_command(cli, task).await;
+    // On the heap: the main thread has only 1 MB of stack on Windows.
+    let ended = Box::pin(run_command(cli, task)).await;
     if let Some(copy) = copy {
-        copy.leave().await;
+        copy.leave(since.insert(Interrupts::new()?).next()).await;
     }
     ended
 }
 
-async fn mcp(ctx: Context, command: &McpCommand) -> anyhow::Result<u8> {
+/// Not in [`run_command`], as [`mcp`]: all of a dialogue runs above the frame of that on the main thread,
+/// whose stack is small on Windows.
+async fn doctor(cli: &Cli) -> anyhow::Result<u8> {
+    let ctx = Context::load(cli)?;
+    until_interrupted(async move { doctor::run(&ctx).await }).await
+}
+
+async fn mcp(cli: &Cli, command: &McpCommand) -> anyhow::Result<u8> {
+    let ctx = Context::load(cli)?;
     match command {
         McpCommand::List => until_interrupted(async move { crate::mcp::list(&ctx).await }).await,
         McpCommand::Login { server, no_browser } => {
@@ -114,12 +124,9 @@ async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
         Some(Command::Login) => login::login(&Context::load(&cli)?).await,
         Some(Command::Logout) => login::logout(&Context::load(&cli)?),
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
-        Some(Command::Doctor { offline: false }) => {
-            let ctx = Context::load(&cli)?;
-            until_interrupted(async move { doctor::run(&ctx).await }).await
-        }
+        Some(Command::Doctor { offline: false }) => Box::pin(doctor(&cli)).await,
         Some(Command::Exec(args)) => exec::run(&cli, args, task).await,
-        Some(Command::Mcp(command)) => mcp(Context::load(&cli)?, command).await,
+        Some(Command::Mcp(command)) => Box::pin(mcp(&cli, command)).await,
         Some(Command::Sandbox(SandboxCommand::Clean { path })) => {
             sandbox::clean(&cli, path.as_deref())
         }

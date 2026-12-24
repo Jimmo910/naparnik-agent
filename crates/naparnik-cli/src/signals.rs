@@ -34,9 +34,11 @@ impl Interrupts {
     }
 }
 
-/// Waits for a press of Ctrl+C from the first poll on.
-pub async fn interrupted() {
-    match Interrupts::new() {
+/// Whether Ctrl+C is or has been pressed: a press `since` has given counts too. Without `since`: from the
+/// first poll on.
+pub async fn pressed(since: Option<Interrupts>) {
+    match since.map_or_else(Interrupts::new, Ok) {
+        Ok(interrupts) if interrupts.presses() > 0 => {}
         Ok(mut interrupts) => interrupts.next().await,
         Err(_) => std::future::pending().await,
     }
