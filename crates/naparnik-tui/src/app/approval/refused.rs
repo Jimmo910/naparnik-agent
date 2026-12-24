@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 
 use super::ApprovalPrompt;
 use crate::app::lines::truncate;
+use crate::input::clean;
 use crate::text;
 use crate::theme::Theme;
 
@@ -29,10 +30,10 @@ impl ApprovalPrompt {
         }
     }
 
-    /// A paste goes into the comment field; otherwise it is not taken.
+    /// A paste goes into the comment field, cleaned as in the input field; otherwise it is not taken.
     pub(crate) fn paste(&mut self, pasted: &str) {
         if let Some(comment) = &mut self.comment {
-            comment.push_str(pasted);
+            comment.push_str(&clean(pasted));
         } else {
             self.refuse_text();
         }

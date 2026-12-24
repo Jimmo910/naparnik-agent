@@ -1,6 +1,7 @@
 //! The window of the console and the text of the clipboard, for the terminal UI.
 
 use std::ffi::c_void;
+use std::io;
 use std::ptr;
 use std::slice;
 use std::thread;
@@ -27,9 +28,12 @@ unsafe extern "system" {
     fn GlobalSize(memory: HGLOBAL) -> usize;
 }
 
-/// The class of the window the console draws itself. Under another terminal the console has a window of
-/// the class `PseudoConsoleWindow` or a hidden one.
+/// The class of the window the console draws itself; hidden, it shows nothing to the user.
 const CONSOLE_CLASS: &str = "ConsoleWindowClass";
+/// The class of the window nobody sees that the console has under another terminal, such as Windows
+/// Terminal (`InteractivityFactory::CreatePseudoWindow` in
+/// <https://github.com/microsoft/terminal/blob/main/src/interactivity/base/InteractivityFactory.cpp>).
+const PSEUDO_CLASS: &str = "PseudoConsoleWindow";
 /// Text in UTF-16; the system makes it from the other kinds of text.
 const CF_UNICODETEXT: u32 = 13;
 /// Another program may have the clipboard open for a moment.
@@ -38,44 +42,64 @@ const PAUSE: Duration = Duration::from_millis(10);
 
 /// Whether the console draws its own window (`conhost.exe`): no other terminal shows this program.
 pub fn in_console_window() -> bool {
-    // SAFETY: no arguments; without a console the result is null.
-    let window = unsafe { GetConsoleWindow() };
-    if window.is_null() {
-        return false;
-    }
-    let mut name = [0_u16; 64];
-    // SAFETY: `name` has room for the 64 units, the closing zero included; for a window that is gone the
-    // result is 0.
-    let length = unsafe { GetClassNameW(window, name.as_mut_ptr(), 64) };
-    let length = usize::try_from(length).unwrap_or(0);
-    // SAFETY: takes any handle, a window that is gone is not visible.
+    let window = console_window();
+    // SAFETY: takes any handle; null and a window that is gone are not visible.
     let visible = unsafe { IsWindowVisible(window) } != 0;
-    let class = String::from_utf16_lossy(name.get(..length).unwrap_or_default());
-    visible && class == CONSOLE_CLASS
+    visible && class_of(window) == CONSOLE_CLASS
 }
 
-/// The text on the clipboard, empty when there is none; `None`: the clipboard cannot be read now.
-pub fn clipboard_text() -> Option<String> {
+/// Whether another terminal on this computer shows the program through a pseudo console. Also when the
+/// system started that terminal for it, and no variable tells which one it is.
+pub fn in_pseudo_console() -> bool {
+    class_of(console_window()) == PSEUDO_CLASS
+}
+
+fn console_window() -> HWND {
+    // SAFETY: no arguments; without a console the result is null.
+    unsafe { GetConsoleWindow() }
+}
+
+/// Empty for null and for a window that is gone.
+fn class_of(window: HWND) -> String {
+    let mut name = [0_u16; 64];
+    // SAFETY: `name` has room for the 64 units, the closing zero included; without a window the result
+    // is 0.
+    let length = unsafe { GetClassNameW(window, name.as_mut_ptr(), 64) };
+    let length = usize::try_from(length).unwrap_or(0);
+    String::from_utf16_lossy(name.get(..length).unwrap_or_default())
+}
+
+/// The text on the clipboard, empty when there is none. `limit`: a text that takes more bytes there is not
+/// read, the error is [`io::ErrorKind::FileTooLarge`]. Any other error: the clipboard cannot be read now.
+pub fn clipboard_text(limit: usize) -> io::Result<String> {
     let _open = Clipboard::open()?;
     // SAFETY: this thread has the clipboard open.
     let memory = unsafe { GetClipboardData(CF_UNICODETEXT) };
     if memory.is_null() {
-        return Some(String::new());
+        return Ok(String::new());
     }
     // SAFETY: the memory is the clipboard's and stays while the clipboard is open, until the end of
     // this function.
+    let units = units_within(unsafe { GlobalSize(memory) }, limit)?;
+    // SAFETY: as above.
     let start = unsafe { GlobalLock(memory) };
     if start.is_null() {
-        return None;
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: as above.
-    let units = unsafe { GlobalSize(memory) } / size_of::<u16>();
     // SAFETY: `start` points at `GlobalSize` bytes, aligned for any type; nobody writes there while the
     // memory is locked, and the slice is gone after this statement.
     let text = text_of(unsafe { slice::from_raw_parts(start.cast::<u16>(), units) });
     // SAFETY: locked above, not used any more.
     unsafe { GlobalUnlock(memory) };
-    Some(text)
+    Ok(text)
+}
+
+/// The UTF-16 units in a memory of `bytes`, unless it is over `limit`.
+fn units_within(bytes: usize, limit: usize) -> io::Result<usize> {
+    if bytes > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes / size_of::<u16>())
 }
 
 /// The text up to its closing zero: the memory may be longer.
@@ -88,15 +112,15 @@ fn text_of(units: &[u16]) -> String {
 struct Clipboard;
 
 impl Clipboard {
-    fn open() -> Option<Self> {
+    fn open() -> io::Result<Self> {
         for _ in 0..TRIES {
             // SAFETY: null: no window of ours; closed when the value is dropped.
             if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
-                return Some(Self);
+                return Ok(Self);
             }
             thread::sleep(PAUSE);
         }
-        None
+        Err(io::ErrorKind::ResourceBusy.into())
     }
 }
 
@@ -151,7 +175,8 @@ mod tests {
             while !in_console_window() && start.elapsed() < Duration::from_secs(3) {
                 thread::sleep(PAUSE);
             }
-            return fs::write(answer, in_console_window().to_string()).unwrap();
+            let found = format!("{} {}", in_console_window(), in_pseudo_console());
+            return fs::write(answer, found).unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
         let this = env::current_exe().unwrap();
@@ -159,7 +184,10 @@ mod tests {
         own.arg(&this);
         let mut hidden = Command::new(&this);
         hidden.creation_flags(CREATE_NO_WINDOW);
-        for (name, mut command, want) in [("own", own, "true"), ("hidden", hidden, "false")] {
+        for (name, mut command, want) in [
+            ("own", own, "true false"),
+            ("hidden", hidden, "false false"),
+        ] {
             let answer = dir.path().join(name);
             command.args([WINDOW_TEST, "--exact"]).env(ANSWER, &answer);
             ends(command.spawn().unwrap());
@@ -180,7 +208,17 @@ mod tests {
             .env("TEXT", text)
             .spawn();
         assert!(ends(set.unwrap()), "the clipboard was not set");
-        assert_eq!(clipboard_text().as_deref(), Some(text));
+        assert_eq!(clipboard_text(1024).unwrap(), text);
+        let refused = clipboard_text(8).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn a_text_over_the_limit_is_not_read() {
+        assert_eq!(units_within(8, 8).unwrap(), 4);
+        assert_eq!(units_within(0, 8).unwrap(), 0);
+        let refused = units_within(9, 8).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::FileTooLarge);
     }
 
     #[test]

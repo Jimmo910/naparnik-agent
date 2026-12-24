@@ -1,6 +1,6 @@
 //! Pastes. The field remembers what was pasted: the mentions in it (`@...`) are not the user's
-//! ([`InputState::take_typed`]). More than [`PASTE_LINES`] lines show as one placeholder
-//! `[вставка 1, 120 строк]` and are sent in full. A paste arrives as one bracketed paste, or
+//! ([`InputState::take_typed`]). More than [`PASTE_LINES`] lines or [`PASTE_CHARS`] characters show as one
+//! placeholder `[вставка 1, 120 строк]` and are sent in full. A paste arrives as one bracketed paste, or
 //! (Windows) as keys typed in a burst: what a burst typed is a paste when it ends.
 
 use naparnik_core::queue::BETWEEN;
@@ -12,6 +12,8 @@ use crate::text;
 
 /// A paste of more lines than this is folded.
 const PASTE_LINES: usize = 10;
+/// So is one of more characters, however few its lines: the field lays out its whole text for every frame.
+const PASTE_CHARS: usize = 2000;
 /// A burst of fewer characters is typing: two keys can come as fast. The shortest mention, `@a:b`,
 /// has as many.
 const MIN_BURST_CHARS: usize = 4;
@@ -66,12 +68,17 @@ impl InputState {
     /// `start..end` was just pasted. Folds it if it is big.
     pub(super) fn pasted(&mut self, start: usize, end: usize) {
         self.editor.mark_pasted(start, end);
-        let lines = self.editor.expanded_range(start, end).lines().count();
-        if lines <= PASTE_LINES {
+        let pasted = self.editor.expanded_range(start, end);
+        let (lines, chars) = (pasted.lines().count(), pasted.chars().count());
+        if lines <= PASTE_LINES && chars <= PASTE_CHARS {
             return;
         }
         self.pastes += 1;
-        let label = text::paste_label(self.pastes, lines);
+        let label = if lines > PASTE_LINES {
+            text::paste_label(self.pastes, lines)
+        } else {
+            text::long_paste_label(self.pastes, chars)
+        };
         self.editor.fold(start, end, &label);
     }
 

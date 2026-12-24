@@ -659,6 +659,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_paste_into_the_comment_is_cleaned() {
+        let mut prompt = prompt(ApprovalKind::Tool);
+        prompt.handle_key(key(KeyCode::Tab));
+        prompt.paste("a\r\nb\u{1b}[2J\rc");
+        assert_eq!(prompt.comment.as_deref(), Some("a\nb[2J\nc"));
+        let comment = Some("a b[2J c".to_owned());
+        let decided = Outcome::Decided(Decision::Deny { comment });
+        assert_eq!(prompt.handle_key(key(KeyCode::Enter)), decided);
+    }
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }

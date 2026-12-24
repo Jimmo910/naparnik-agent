@@ -68,6 +68,7 @@ pub use draw::{Areas, draw, layout, wanted_rows};
 pub use history::LayoutHistoryLine;
 pub(crate) use keys::relabel;
 pub use naparnik_core::slash::{COMMANDS, Command};
+pub use pictures::PasteProblem;
 pub use resume::{RESUME_ROWS, ResumeList};
 pub use scroll::WHEEL_ROWS;
 pub use tools::{COMMAND_TAIL, MAX_DIFF_LINES, SPINNER};
@@ -94,6 +95,8 @@ pub enum AppInput {
     LostKey(Instant),
     /// A bracketed paste (never submits).
     Paste(String),
+    /// A key asked for a paste, and there is nothing to paste.
+    PasteFailed(PasteProblem),
     /// The left button, a drag with it or a notch of the wheel, and the time it was read.
     Mouse(MouseEvent, Instant),
     /// The terminal's new size (columns, rows).
@@ -355,6 +358,7 @@ impl App {
             AppInput::Key(..) => {}
             AppInput::LostKey(at) => _ = self.key_read(at, &mut fx),
             AppInput::Paste(text) => self.paste_noted(&text, &mut fx),
+            AppInput::PasteFailed(problem) => self.paste_failed(problem, &mut fx),
             AppInput::Mouse(event, at) => self.mouse_event(event, at, &mut fx),
             AppInput::Host(reply) => {
                 self.on_host(reply, &mut fx);

@@ -68,6 +68,8 @@ use editor::Editor;
 use history::History;
 use search::Search;
 
+pub(crate) use editor::clean;
+
 pub use complete::CommandInfo;
 pub use control::normalize as normalize_control;
 pub use control::{answer_key, latin_of_russian_key};

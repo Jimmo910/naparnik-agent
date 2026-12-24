@@ -14,7 +14,30 @@ const EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 /// Most paths of one message the host is asked about.
 const MAX_ASKED: usize = 8;
 
+/// Why a key that asks for a paste pasted nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteProblem {
+    NoText,
+    /// More than this many MiB.
+    TooLarge(usize),
+    /// The clipboard cannot be read now.
+    Busy,
+}
+
 impl App {
+    /// Says why nothing was pasted. A window that takes no pastes says nothing.
+    pub(super) fn paste_failed(&mut self, problem: PasteProblem, fx: &mut Vec<AppEffect>) {
+        if self.dialog_open() && self.approval.is_none() {
+            return;
+        }
+        let why = match problem {
+            PasteProblem::NoText => text::PASTE_WITHOUT_TEXT.to_owned(),
+            PasteProblem::TooLarge(mib) => text::paste_too_large(mib),
+            PasteProblem::Busy => text::PASTE_BUSY.to_owned(),
+        };
+        self.note(&why, self.theme.warning(), fx);
+    }
+
     /// A paste, and the note about a picture in it when it went to the input field.
     pub(super) fn paste_noted(&mut self, pasted: &str, fx: &mut Vec<AppEffect>) {
         let to_field = !self.dialog_open();

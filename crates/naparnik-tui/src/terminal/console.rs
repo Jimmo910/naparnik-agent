@@ -5,14 +5,16 @@
 //! **Paste.** It pastes on Ctrl+V and Shift+Insert only while `ENABLE_PROCESSED_INPUT` is on
 //! (`ShouldTakeOverKeyboardShortcuts` in
 //! <https://github.com/microsoft/terminal/blob/main/src/host/input.cpp>); raw mode switches it off, and the
-//! program gets the keys. A terminal that pastes by itself (Windows Terminal) keeps them, so a key that
-//! has come means nothing was pasted: the clipboard is read here, and its text goes the way of every
-//! other paste. In a remote session the clipboard is not the user's.
+//! program gets the keys. So the clipboard is read here ([`with_paste`]), and its text goes the way of every
+//! other paste. Another terminal has its own keys for a paste, and in a remote session the clipboard is not
+//! the user's: there the keys stay what they are.
+
+use std::io;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use naparnik_core::config::EnvSource;
 
-use crate::app::{App, AppInput};
+use crate::app::{App, AppInput, PasteProblem};
 
 /// Set by the terminals of Windows that take a character from another font when their own lacks it: Windows
 /// Terminal; VS Code, WezTerm, mintty and others; the terminals with a `TERM`; the IDEs of JetBrains;
@@ -25,26 +27,66 @@ const TERMINALS: [&str; 5] = [
     "ALACRITTY_WINDOW_ID",
 ];
 
-/// The text of the clipboard; `None`: it cannot be read now.
-pub(super) type ReadClipboard = fn() -> Option<String>;
+/// A larger text on the clipboard is not read. It takes two bytes there for most characters, so this is half a
+/// million of them, more than the context of the model holds of most texts.
+const LIMIT_MIB: usize = 1;
+
+/// The text of the clipboard, empty when it has none; a text of more bytes than the limit is the error
+/// [`io::ErrorKind::FileTooLarge`].
+pub(super) type ReadClipboard = fn(usize) -> io::Result<String>;
+
+/// Who shows the program, by the window of the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// The console itself, in its own window.
+    Console,
+    /// Another terminal, through a pseudo console.
+    Terminal,
+    /// The window does not tell.
+    Unknown,
+}
+
+fn shown() -> Shown {
+    #[cfg(windows)]
+    let (own, pseudo) = (
+        naparnik_winsandbox::in_console_window(),
+        naparnik_winsandbox::in_pseudo_console(),
+    );
+    #[cfg(not(windows))]
+    let (own, pseudo) = (false, false);
+    if own {
+        Shown::Console
+    } else if pseudo {
+        Shown::Terminal
+    } else {
+        Shown::Unknown
+    }
+}
 
 fn is_set(env: &dyn EnvSource, name: &str) -> bool {
     env.var(name).is_some_and(|value| !value.is_empty())
 }
 
-/// Whether the font of this terminal may lack marks.
-pub(super) fn old_font(env: &dyn EnvSource) -> bool {
-    #[cfg(windows)]
-    let own_window = naparnik_winsandbox::in_console_window();
-    #[cfg(not(windows))]
-    let own_window = false;
-    lacks_marks(cfg!(windows), own_window, env)
+fn is_remote(env: &dyn EnvSource) -> bool {
+    is_set(env, "SSH_CONNECTION") || is_set(env, "SSH_TTY")
 }
 
-/// On Windows: the console draws its own window, or nothing says which terminal it is. The window comes
-/// first: a console started from another terminal inherits its variables.
-fn lacks_marks(windows: bool, own_window: bool, env: &dyn EnvSource) -> bool {
-    windows && (own_window || !TERMINALS.iter().any(|name| is_set(env, name)))
+/// Whether the font of this terminal may lack marks.
+pub(super) fn old_font(env: &dyn EnvSource) -> bool {
+    cfg!(windows) && lacks_marks(shown(), env)
+}
+
+/// The window comes first: a console started from another terminal inherits its variables, and Windows
+/// Terminal started by the system for a program sets none
+/// (<https://github.com/microsoft/terminal/issues/13006>). The server of ssh has a pseudo console too, and
+/// the terminal at the other end is not known.
+fn lacks_marks(shown: Shown, env: &dyn EnvSource) -> bool {
+    let named = TERMINALS.iter().any(|name| is_set(env, name));
+    match shown {
+        Shown::Console => true,
+        Shown::Terminal => is_remote(env) && !named,
+        Shown::Unknown => !named,
+    }
 }
 
 /// How to read the clipboard on Ctrl+V; `None`: this is not for the program to do.
@@ -53,22 +95,31 @@ pub(super) fn clipboard(env: &dyn EnvSource) -> Option<ReadClipboard> {
     let read: Option<ReadClipboard> = Some(naparnik_winsandbox::clipboard_text);
     #[cfg(not(windows))]
     let read: Option<ReadClipboard> = None;
-    read.filter(|_| !is_remote(env))
+    read.filter(|_| pastes_here(shown(), env))
 }
 
-fn is_remote(env: &dyn EnvSource) -> bool {
-    is_set(env, "SSH_CONNECTION") || is_set(env, "SSH_TTY")
+fn pastes_here(shown: Shown, env: &dyn EnvSource) -> bool {
+    shown != Shown::Terminal && !is_remote(env)
 }
 
-/// Ctrl+V or Shift+Insert as the paste it asks for; any other input, and a key the user gave to an action,
-/// as it is.
+/// Ctrl+V or Shift+Insert as the paste it asks for, or as why there is none; any other input, and a key the
+/// user gave to an action, as it is.
 pub(super) fn with_paste(input: AppInput, app: &App, read: Option<ReadClipboard>) -> AppInput {
-    let AppInput::Key(key, _) = input else {
-        return input;
-    };
-    let asked = asks_to_paste(key) && !app.has_action(key);
-    let pasted = read.filter(|_| asked).and_then(|read| read());
-    pasted.map_or(input, AppInput::Paste)
+    match (&input, read) {
+        (AppInput::Key(key, _), Some(read)) if asks_to_paste(*key) && !app.has_action(*key) => {
+            pasted(read(LIMIT_MIB << 20))
+        }
+        _ => input,
+    }
+}
+
+fn pasted(read: io::Result<String>) -> AppInput {
+    AppInput::PasteFailed(match read {
+        Ok(text) if text.is_empty() => PasteProblem::NoText,
+        Ok(text) => return AppInput::Paste(text),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => PasteProblem::TooLarge(LIMIT_MIB),
+        Err(_) => PasteProblem::Busy,
+    })
 }
 
 fn asks_to_paste(key: KeyEvent) -> bool {
@@ -92,10 +143,11 @@ mod tests {
     use super::*;
     use crate::app::AppEffect;
     use crate::terminal::{TuiOptions, app_input};
+    use crate::text;
 
     const CTRL: KeyModifiers = KeyModifiers::CONTROL;
     const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
-    const COPIED: ReadClipboard = || Some("@docs:a\r\ny".to_owned());
+    const COPIED: ReadClipboard = |_| Ok("@docs:a\r\ny".to_owned());
 
     fn env(names: &[&str]) -> HashMap<String, String> {
         let set = |name: &&str| ((*name).to_owned(), "1".to_owned());
@@ -104,6 +156,23 @@ mod tests {
 
     fn app() -> App {
         TuiOptions::from_env(PermissionMode::Ask, true).app()
+    }
+
+    fn with_question() -> App {
+        let mut app = app();
+        app.handle(AppInput::Engine(Event::ApprovalRequested {
+            request_id: 1,
+            call_id: None,
+            kind: ApprovalKind::Tool,
+            summary: "dir".into(),
+            risk: Some(Risk::Execute),
+            reason: None,
+            preview: None,
+            agent: None,
+            reads_outside: Vec::new(),
+            always: None,
+        }));
+        app
     }
 
     /// The key as it comes from the terminal, with the clipboard `read`.
@@ -120,24 +189,36 @@ mod tests {
     }
 
     #[test]
-    fn the_console_and_an_unknown_terminal_of_windows_get_the_marks_of_old_fonts() {
+    fn the_console_and_an_unknown_terminal_get_the_marks_of_old_fonts() {
         for name in TERMINALS {
-            assert!(!lacks_marks(true, false, &env(&[name])), "{name}");
+            assert!(!lacks_marks(Shown::Unknown, &env(&[name])), "{name}");
             // A console started from that terminal.
-            assert!(lacks_marks(true, true, &env(&[name])), "{name}");
+            assert!(lacks_marks(Shown::Console, &env(&[name])), "{name}");
         }
-        assert!(lacks_marks(true, true, &env(&[])));
-        assert!(lacks_marks(true, false, &env(&[])));
+        assert!(lacks_marks(Shown::Console, &env(&[])));
+        assert!(lacks_marks(Shown::Unknown, &env(&[])));
         let empty = HashMap::from([("WT_SESSION".to_owned(), String::new())]);
-        assert!(lacks_marks(true, false, &empty));
-        assert!(!lacks_marks(false, false, &env(&[])));
+        assert!(lacks_marks(Shown::Unknown, &empty));
+    }
+
+    /// Windows Terminal as the default terminal sets no variable.
+    #[test]
+    fn a_terminal_over_a_pseudo_console_keeps_its_marks_and_its_paste() {
+        assert!(!lacks_marks(Shown::Terminal, &env(&[])));
+        assert!(!pastes_here(Shown::Terminal, &env(&[])));
+        // The server of ssh: the terminal is somewhere else.
+        assert!(lacks_marks(Shown::Terminal, &env(&["SSH_CONNECTION"])));
+        let named = env(&["SSH_CONNECTION", "TERM"]);
+        assert!(!lacks_marks(Shown::Terminal, &named));
     }
 
     #[test]
-    fn a_remote_session_has_no_clipboard_of_the_user() {
-        assert!(clipboard(&env(&["SSH_CONNECTION"])).is_none());
-        assert!(clipboard(&env(&["SSH_TTY"])).is_none());
-        assert_eq!(clipboard(&env(&[])).is_some(), cfg!(windows));
+    fn the_clipboard_is_read_in_the_console_but_not_in_a_remote_session() {
+        for shown in [Shown::Console, Shown::Unknown] {
+            assert!(pastes_here(shown, &env(&[])));
+            assert!(!pastes_here(shown, &env(&["SSH_CONNECTION"])));
+            assert!(!pastes_here(shown, &env(&["SSH_TTY"])));
+        }
     }
 
     #[test]
@@ -164,7 +245,6 @@ mod tests {
         }
         for (code, modifiers, read) in [
             (v, CTRL, None),
-            (v, CTRL, Some((|| None) as ReadClipboard)),
             (v, CTRL | KeyModifiers::ALT, Some(COPIED)),
             (KeyCode::Insert, KeyModifiers::NONE, Some(COPIED)),
             (KeyCode::Char('b'), CTRL, Some(COPIED)),
@@ -176,21 +256,38 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_that_brings_nothing_says_why() {
+        // The reader is told the limit and refuses by it.
+        let large: ReadClipboard = |limit| {
+            assert_eq!(limit, 1024 * 1024);
+            Err(io::ErrorKind::FileTooLarge.into())
+        };
+        let busy: ReadClipboard = |_| Err(io::ErrorKind::ResourceBusy.into());
+        let empty: ReadClipboard = |_| Ok(String::new());
+        for (read, why) in [
+            (large, text::paste_too_large(1)),
+            (busy, text::PASTE_BUSY.to_owned()),
+            (empty, text::PASTE_WITHOUT_TEXT.to_owned()),
+        ] {
+            for mut app in [app(), with_question()] {
+                let fx = press(&mut app, KeyCode::Char('v'), CTRL, Some(read));
+                let lines = fx.iter().filter_map(|fx| match fx {
+                    AppEffect::InsertHistory(lines) => Some(lines),
+                    _ => None,
+                });
+                let said: String = lines.flatten().map(ToString::to_string).collect();
+                // Wrapped to the width of the screen.
+                let plain = |text: &str| text.replace(' ', "");
+                assert_eq!(plain(&said), plain(&why));
+                assert_eq!(app.input.text(), "");
+            }
+        }
+    }
+
+    #[test]
     fn a_paste_by_key_does_not_answer_a_question() {
-        let mut app = app();
-        app.handle(AppInput::Engine(Event::ApprovalRequested {
-            request_id: 1,
-            call_id: None,
-            kind: ApprovalKind::Tool,
-            summary: "dir".into(),
-            risk: Some(Risk::Execute),
-            reason: None,
-            preview: None,
-            agent: None,
-            reads_outside: Vec::new(),
-            always: None,
-        }));
-        let yes: ReadClipboard = || Some("y".to_owned());
+        let mut app = with_question();
+        let yes: ReadClipboard = |_| Ok("y".to_owned());
         let fx = press(&mut app, KeyCode::Char('v'), CTRL, Some(yes));
         assert!(fx.is_empty(), "{fx:?}");
         assert!(app.approval.is_some());
