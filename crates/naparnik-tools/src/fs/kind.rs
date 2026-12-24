@@ -47,12 +47,16 @@ fn look(file: &mut (impl Read + Seek)) -> io::Result<Kind> {
     if is_picture(&head[..head.len().min(PICTURE_HEAD)]) {
         return Ok(Kind::Picture);
     }
-    let is_pdf = match pdf_header(&head) {
-        Some(Header::First) => has_nul(file)? || names_table(file)?,
-        // A program that writes PDF files has their header and their end in its text.
-        Some(Header::Later) => has_nul(file)?,
-        None => false,
+    let Some(header) = pdf_header(&head) else {
+        return Ok(Kind::Text);
     };
+    file.rewind()?;
+    let start = at_most(file, PDF_HEAD)?;
+    // A whole PDF has a NUL byte or its objects and the place of their table, mostly all of them; a
+    // part of one mostly the first. A program that writes PDF files has their header and their end
+    // in its text.
+    let is_pdf = start.contains(&0)
+        || matches!(header, Header::First) && has_object(&start) && ends_like_pdf(file)?;
     Ok(if is_pdf { Kind::Pdf } else { Kind::Text })
 }
 
@@ -109,24 +113,53 @@ fn pdf_header(head: &[u8]) -> Option<Header> {
     })
 }
 
-/// Whether a file with the header of a PDF is no text. A whole PDF has a NUL byte or the place of
-/// its table ([`names_table`]), mostly both, a part of one mostly the first.
-fn has_nul(file: &mut (impl Read + Seek)) -> io::Result<bool> {
-    file.rewind()?;
-    Ok(at_most(file, PDF_HEAD)?.contains(&0))
+/// Whether an object begins in `bytes`: `12 0 obj`, with any blanks and line breaks between.
+fn has_object(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b"obj";
+    let numbered = |at: usize| before_number(&bytes[..at]).and_then(before_number);
+    let mut parts = bytes.windows(KEY.len()).enumerate();
+    parts.any(|(at, part)| part == KEY && numbered(at).is_some())
 }
 
-/// Whether the end of the file says where the table of its objects is: `startxref` and a number.
-fn names_table(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+/// What stands before the number at the end of `bytes`; `None`: there is no number with blanks
+/// after it.
+fn before_number(bytes: &[u8]) -> Option<&[u8]> {
+    let number = bytes.trim_ascii_end();
+    let digits = number.iter().rev().take_while(|b| b.is_ascii_digit());
+    let digits = digits.count();
+    (digits > 0 && number.len() < bytes.len()).then(|| &number[..number.len() - digits])
+}
+
+/// Whether the file ends as a PDF does. Other bytes after the end are common, zeros among them.
+fn ends_like_pdf(file: &mut (impl Read + Seek)) -> io::Result<bool> {
     const KEY: &[u8] = b"startxref";
     let size = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(size.saturating_sub(PDF_TAIL)))?;
     let tail = at_most(file, PDF_TAIL)?;
-    let at = tail.windows(KEY.len()).rposition(|part| part == KEY);
-    Ok(at.is_some_and(|at| {
-        let number = tail[at + KEY.len()..].trim_ascii_start();
-        number.first().is_some_and(u8::is_ascii_digit)
-    }))
+    let mut parts = tail.windows(KEY.len()).enumerate();
+    let named = parts.any(|(at, part)| {
+        part == KEY && may_end(&tail[..at]) && names_table(&tail[at + KEY.len()..])
+    });
+    Ok(named || tail.contains(&0))
+}
+
+/// Whether the objects of a file may end with `before`, so that a `startxref` after it is no word
+/// of a sentence: with a line, a dictionary or an object, and blanks.
+fn may_end(before: &[u8]) -> bool {
+    let blanks = before.iter().rev().take_while(|b| b" \t\x0C".contains(b));
+    let before = &before[..before.len() - blanks.count()];
+    let ends: [&[u8]; 4] = [b"\n", b"\r", b">>", b"endobj"];
+    before.is_empty() || ends.iter().any(|end| before.ends_with(end))
+}
+
+/// Whether a `startxref` that `rest` follows says where the table of the objects is: a number, and
+/// after it the mark of the end, a part of it or nothing.
+fn names_table(rest: &[u8]) -> bool {
+    const END: &[u8] = b"%%EOF";
+    let rest = rest.trim_ascii_start();
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let after = rest[digits..].trim_ascii_start();
+    digits > 0 && (after.starts_with(END) || END.starts_with(after))
 }
 
 #[cfg(test)]
@@ -155,10 +188,11 @@ mod tests {
         }
     }
 
+    /// Both sides of the border: files that must be read as PDF, and texts that begin like one.
     #[test]
-    fn a_text_may_begin_like_another_format() {
+    fn a_pdf_is_told_from_a_text() {
         let far = [[b' '; 1024].as_slice(), b"%PDF-1.4 \0"].concat();
-        for text in [
+        let texts = [
             b"".as_slice(),
             b"%PDF",
             b"%PDF-1.7",
@@ -172,23 +206,58 @@ mod tests {
             b"%PDF-format examples",
             b"%PDF-1.7 is the first line of a file, and startxref is near its end",
             b"print(\"%PDF-1.4\")\nprint(\"startxref\")\nprint(\"startxref 0\")",
+            b"%PDF-1.7 is the header.\nThe writer emits startxref 123 here.",
+            b"%PDF-1.7 is the header, 1 0 obj an object.\nIt emits startxref 123 %%EOF at the end.",
+            b"%PDF-1.7 is the header, 1 0 obj an object.\nstartxref 123 is the place of the table",
+            b"%PDF-1.7 is the header. Any obj may follow. The end:\nstartxref\n123\n%%EOF\n",
+            b"%PDF-1.7 is the header, 1 0 obj an object. The end:\nstartxref\n(a number)\n%%EOF\n",
+            b"%PDF-1.7 is the header, 1 0 obj an object. The end is startxref\n123\n%%EOF\n",
+            b"%PDF-1.7 is the header, 1 and 0 obj are no object. The end:\nstartxref\n123\n%%EOF\n",
             &far,
-        ] {
-            assert_eq!(kind(text), Kind::Text, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn a_pdf_is_told_by_what_follows_its_header() {
+        ];
         let far = [b"%PDF-1.4\n".as_slice(), &[b'a'; 9000], b"\0"].concat();
-        for pdf in [
+        let whole = b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n".as_slice();
+        let zeros = [whole, &[b'\n'; 70_000], &[0; 4096]].concat();
+        // The first part of a linearised file ends with a table of its own, the place of which is 0.
+        let linearised = [
+            b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n12 0 obj\n<</Linearized 1/L 90000>>\nendobj\n"
+                .as_slice(),
+            b"startxref\r\n0\r\n%%EOF\r\n",
+            &[b' '; 80_000],
+            b"\r\n1 0 obj\r\nendobj\r\nstartxref\r\n116\r\n%%EOF\r\n",
+        ]
+        .concat();
+        let pdfs = [
+            zeros.as_slice(),
+            &linearised,
+            // Other blanks between the words of an object, and before the place of the table.
+            b"%PDF-1.4\n1  0 obj\nendobj\nstartxref\n9\n%%EOF\n",
+            b"%PDF-1.4\n1 0  obj\nendobj\nstartxref\n9\n%%EOF\n",
+            b"%PDF-1.4\n1\t0\tobj\nendobj\nstartxref\n9\n%%EOF\n",
+            b"%PDF-1.4\r\n1\r\n0\r\nobj<<>>endobj\r\nstartxref\r\n9\r\n%%EOF\r\n",
+            b"%PDF-1.4\n1 0\x0C \nobj\nendobj\n \t startxref\n9\n%%EOF\n",
+            b"%PDF-1.4\n1 0 obj\nendobj\ntrailer<</Size 2/Root 1 0 R>>startxref\n9\n%%EOF",
+            b"%PDF-1.4\n1 0 obj\nendobj\ntrailer<</Size 2/Root 1 0 R>> startxref 9 %%EOF",
+            b"%PDF-1.4\n1 0 obj\nendobj startxref\n9\n%%EOF",
+            // The last bytes are lost.
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EO",
+            // Other bytes after the end, or no mark of the end.
+            b"%PDF-1.4\r1 0 obj\rendobj\rstartxref\r9\r%%EOF\r<!-- sent by a server -->\r",
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\nthe word startxref after the end",
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n",
+            // The end of an old version, then that of the new one.
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n1 0 obj\nendobj\nstartxref\n50\n%%EOF",
             b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n".as_slice(),
             b"%PDF-1.7\n\0 the rest is lost",
             b"\xEF\xBB\xBF\r\n%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n",
             b"X-Header: from a printer\n%PDF-1.7\n\0 the rest",
             &far,
-        ] {
-            assert_eq!(kind(pdf), Kind::Pdf, "{} bytes", pdf.len());
+        ];
+        for (expected, files) in [(Kind::Text, texts.as_slice()), (Kind::Pdf, &pdfs)] {
+            for file in files {
+                let start = String::from_utf8_lossy(&file[..file.len().min(120)]);
+                assert_eq!(kind(file), expected, "{start:?}");
+            }
         }
     }
 }

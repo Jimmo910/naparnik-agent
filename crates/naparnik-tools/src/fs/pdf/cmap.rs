@@ -66,10 +66,7 @@ impl CharMap {
                 units
             }
         };
-        // Programs write these for a sign they do not know either.
-        let known = String::from_utf16(&units).ok()?;
-        let nothing = |c: char| c == '\u{FFFD}' || c.is_control() && !"\t\r\n".contains(c);
-        (!known.contains(nothing)).then_some(known)
+        String::from_utf16(&units).ok().filter(|text| is_text(text))
     }
 
     /// About how many bytes of memory it takes.
@@ -172,6 +169,17 @@ impl CharMap {
         self.units += count;
         Some(units(characters))
     }
+}
+
+/// `characters` that a file gives are text. Programs write the replacement character and control
+/// characters for a sign they do not know either.
+pub(super) fn is_text(characters: &str) -> bool {
+    !characters.contains(|c: char| c == '\u{FFFD}' || is_control(c))
+}
+
+/// A control character that is no tab and no line break.
+pub(super) fn is_control(c: char) -> bool {
+    c.is_control() && !"\t\r\n".contains(c)
 }
 
 /// `None`: a code has one to four bytes.

@@ -6,7 +6,10 @@
 
 mod cmap;
 mod font;
+mod marked;
+mod matrix;
 mod page;
+mod pen;
 mod signs;
 #[cfg(test)]
 mod tests;
@@ -21,7 +24,7 @@ use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::read::read_bytes;
-use super::{MAX_PDF_BYTES, MAX_PDF_PAGES};
+use super::{MAX_PDF_BYTES, MAX_PDF_PAGES, chars, first_chars};
 use crate::{model_text, text};
 use font::UNKNOWN;
 use page::{Cancelled, Missing, Page, Pages};
@@ -146,7 +149,7 @@ fn page_ids(doc: &Document, stop: &CancellationToken) -> Result<Vec<ObjectId>, C
 }
 
 /// The pages asked for, each under its marker, as many whole ones as fit into `budget` characters
-/// with the line that names the next page.
+/// with the line that names the next page. The last page of the document needs no such line.
 fn show(
     doc: &Document,
     ids: &[ObjectId],
@@ -163,39 +166,37 @@ fn show(
     }
     let limit = asked.limit.unwrap_or(MAX_PDF_PAGES);
     let mut pages = Pages::new(doc, stop);
-    let (mut out, mut used, mut last, mut found) = (String::new(), 0, start - 1, false);
-    for id in ids[start - 1..].iter().take(limit.clamp(1, MAX_PDF_PAGES)) {
+    // Each page with the size of the answer up to its end.
+    let (mut read, mut size) = (Vec::new(), 0);
+    let asked = ids[start - 1..].iter().take(limit.clamp(1, MAX_PDF_PAGES));
+    for (number, id) in (start..).zip(asked) {
         let page = pages.read(*id).map_err(|Cancelled| interrupted())?;
-        let entry = Entry::new(&page, last + 1, total);
-        let first = last < start;
-        let after = chars(&read_more(start, last + 1, total));
-        let left = budget.saturating_sub(used + usize::from(!first) + after);
-        let mut shown = entry.whole();
-        if chars(&shown) > left {
-            if !first {
-                break;
-            }
-            shown = entry.cut(left);
+        let entry = Entry::new(&page, number, total);
+        size += chars(&entry.whole()) + usize::from(number > start);
+        read.push((entry, size));
+        if size > budget {
+            break;
         }
-        if !first {
-            shown.insert(0, '\n');
-        }
-        used += chars(&shown);
-        out.push_str(&shown);
-        last += 1;
-        found |= !entry.empty;
     }
-    if !found {
-        let message = model_text::pdf_no_text(path, start, last, total);
+    let fits = |(index, (_, size)): (usize, &(Entry, usize))| {
+        size + chars(&read_more(start, start + index, total)) <= budget
+    };
+    let whole = read.iter().enumerate().rposition(fits);
+    let last = start + whole.unwrap_or(0);
+    read.truncate(last + 1 - start);
+    if read.iter().all(|(entry, _)| entry.empty) {
+        let message = no_text(path, (start, last), total, budget);
         let shown = text::pdf_no_text(path, start, last, total);
         return Err(ToolOutput::error(message).with_display(shown));
     }
-    out.push_str(&read_more(start, last, total));
-    Ok(out)
-}
-
-fn chars(text: &str) -> usize {
-    text.chars().count()
+    let more = read_more(start, last, total);
+    Ok(match (whole, read.first()) {
+        (None, Some((entry, _))) => entry.cut(budget, &more, (last < total).then_some(last + 1)),
+        _ => {
+            let shown: Vec<String> = read.iter().map(|(entry, _)| entry.whole()).collect();
+            shown.join("\n") + &more
+        }
+    })
 }
 
 /// The last line of an answer, when there are pages after it.
@@ -205,6 +206,20 @@ fn read_more(start: usize, last: usize, total: usize) -> String {
     } else {
         String::new()
     }
+}
+
+/// What is said of the `pages` from the first to the last when none has text, in at most `budget`
+/// characters. The next page is named as a whole or not at all, before anything else.
+fn no_text(path: &str, pages: (usize, usize), total: usize, budget: usize) -> String {
+    let (start, last) = pages;
+    let short = model_text::pdf_no_text_short(start, last, total);
+    let mut known = vec![model_text::pdf_no_text(path, start, last, total)];
+    if last < total {
+        let next = model_text::pdf_read_on(last + 1);
+        known.extend([format!("{short}\n{next}"), next]);
+    }
+    let fitting = known.into_iter().find(|text| chars(text) <= budget);
+    fitting.unwrap_or_else(|| first_chars(&short, budget).to_owned())
 }
 
 /// A page in the answer: its marker, its text and what must be said about it, line by line.
@@ -249,15 +264,57 @@ impl Entry {
         self.with(&self.text, None)
     }
 
-    /// The page in at most `most` characters, for one that is longer than a whole answer.
-    fn cut(&self, most: usize) -> String {
+    /// An answer of at most `most` characters for a page that does not fit with `more`, the last
+    /// line, which names the page `next`: the whole page with the short form of that line, or a
+    /// part of the page.
+    fn cut(&self, most: usize, more: &str, next: Option<usize>) -> String {
+        if let Some(next) = next {
+            let whole = format!("{}\n{}", self.whole(), model_text::pdf_read_on(next));
+            if chars(&whole) <= most {
+                return whole;
+            }
+        }
         let note = model_text::pdf_page_cut(chars(&self.text));
-        let without_text = self.with("", Some(&note));
-        // One more for the line break after the text.
-        let room = most.saturating_sub(chars(&without_text) + 1);
-        let end = self.text.char_indices().nth(room);
-        let text = &self.text[..end.map_or(self.text.len(), |(at, _)| at)];
-        self.with(text, Some(&note))
+        let ours = chars(&self.with("", Some(&note))) + chars(more);
+        if self.text.is_empty() || ours > most / 2 {
+            return self.squeezed(most, next);
+        }
+        // One less for the line break after the text.
+        let text = first_chars(&self.text, most.saturating_sub(ours + 1));
+        self.with(text, Some(&note)) + more
+    }
+
+    /// The same when our own lines would take most of the answer: they are short, and each stands
+    /// there only if it fits, the one that names the next page first of all. A note leaves half of
+    /// the room to the text; without the notes the whole text may fit, and then it is not cut.
+    fn squeezed(&self, most: usize, next: Option<usize>) -> String {
+        // Each line takes one more for its line break, but the last has none.
+        let mut left = most.saturating_add(1);
+        let mut fitting = |line: &str, part: usize| {
+            let size = chars(line) + 1;
+            let fits = size <= left / part;
+            left -= if fits { size } else { 0 };
+            fits
+        };
+        let more = next.map(model_text::pdf_read_on);
+        let more = more.as_deref().filter(|line| fitting(line, 1));
+        let marker = Some(self.marker.as_str()).filter(|line| fitting(line, 1));
+        let part = if self.text.is_empty() { 1 } else { 2 };
+        let notes = self.notes.iter().copied();
+        let notes: Vec<&str> = notes.filter(|line| fitting(line, part)).collect();
+        let whole = self.text.is_empty() || (marker.is_some() && fitting(&self.text, 1));
+        let cut = Some(model_text::PDF_PAGE_CUT).filter(|line| !whole && fitting(line, 1));
+        let text = match marker {
+            Some(_) if whole => self.text.as_str(),
+            Some(_) => first_chars(&self.text, left.saturating_sub(1)),
+            None => "",
+        };
+        let mut lines: Vec<&str> = marker.into_iter().collect();
+        lines.extend(Some(text).filter(|text| !text.is_empty()));
+        lines.extend(cut);
+        lines.extend(notes);
+        lines.extend(more);
+        lines.join("\n")
     }
 
     fn with(&self, text: &str, cut: Option<&str>) -> String {
