@@ -41,8 +41,6 @@ use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 
-use clap::Parser;
-
 /// How long the exit waits for blocking tasks still running after the command finished.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -62,9 +60,9 @@ fn main() -> ExitCode {
     if let Some(code) = naparnik_tools::command::child_main() {
         std::process::exit(code);
     }
-    let mut cli = cli::Cli::parse();
+    let mut cli = cli::Cli::read(std::env::args_os()).unwrap_or_else(|e| cli::exit(&e));
     if let Err(e) = cli.check() {
-        e.exit();
+        cli::exit(&e);
     }
     // With the key in `NAPARNIK_API_KEY` the program restarts itself here without the
     // variable (before the runtime and any thread) and takes the key from a pipe.

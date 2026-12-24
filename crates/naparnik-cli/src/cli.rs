@@ -3,14 +3,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::proxy::ProxyChoice;
 use naparnik_tools::worktree::named::is_name;
 
 use crate::text;
 
+mod help;
 mod options;
+
+pub use help::{exit, localized};
 
 #[derive(Debug, Parser)]
 #[command(name = "naparnik", version = crate::version::version(), about = text::ABOUT)]
@@ -78,6 +81,22 @@ pub struct SessionArgs {
 }
 
 impl Cli {
+    /// The definition the program parses and shows: the derived one with Russian help.
+    pub fn definition() -> clap::Command {
+        localized(Self::command())
+    }
+
+    /// [`Parser::try_parse_from`] over [`Self::definition`].
+    pub fn read<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut definition = Self::definition();
+        let mut matches = definition.try_get_matches_from_mut(args)?;
+        Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut definition))
+    }
+
     /// The session options of the command that runs; `None`: it has no session.
     fn session_args(&self) -> Option<&SessionArgs> {
         match &self.command {
@@ -145,7 +164,7 @@ impl Cli {
             Ok(()) if self.widens_mode() => text::YOLO_MODE_CONFLICT.to_owned(),
             Ok(()) => return Ok(()),
         };
-        Err(Self::command().error(clap::error::ErrorKind::ArgumentConflict, conflict))
+        Err(Self::definition().error(clap::error::ErrorKind::ArgumentConflict, conflict))
     }
 
     /// `--yolo` with a `--mode` it would override.

@@ -5,7 +5,7 @@ use clap::{Arg, Command, CommandFactory as _};
 use clap_complete::{Shell, generate};
 use naparnik_core::config::PermissionMode;
 
-use crate::cli::{Cli, CompletionShell};
+use crate::cli::{Cli, CompletionShell, localized};
 
 const PROGRAM: &str = "naparnik";
 
@@ -22,7 +22,7 @@ fn script(program: &Command, shell: CompletionShell) -> anyhow::Result<String> {
         CompletionShell::PowerShell => Shell::PowerShell,
     };
     let mut out = Vec::new();
-    generate(shell, &mut public(program), PROGRAM, &mut out);
+    generate(shell, &mut localized(public(program)), PROGRAM, &mut out);
     Ok(String::from_utf8(out)?)
 }
 
