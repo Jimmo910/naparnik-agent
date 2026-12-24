@@ -5,6 +5,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::config::{StatusParts, ThemeName};
+use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -12,6 +13,7 @@ use super::lines::truncate;
 use super::resume::{Move, move_selection, pick_rows};
 use super::{App, AppEffect};
 use crate::host::HostRequest;
+use crate::marks;
 use crate::text;
 use crate::theme::Theme;
 
@@ -68,6 +70,23 @@ impl App {
 
     pub fn theme_name(&self) -> ThemeName {
         self.theme.name
+    }
+
+    /// Whether the terminal's font lacks some of the marks: others are drawn then (`crate::marks`).
+    pub(crate) fn set_old_font(&mut self, old_font: bool) {
+        self.old_font = old_font;
+    }
+
+    pub(crate) fn old_font(&self) -> bool {
+        self.old_font
+    }
+
+    /// The drawn screen in the colors of the theme and with the marks the font has.
+    pub(super) fn finish_screen(&self, buf: &mut Buffer) {
+        self.theme.repaint(buf);
+        if self.old_font {
+            marks::redraw(buf);
+        }
     }
 
     /// The parts of the status line (`[tui] status`).

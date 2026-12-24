@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{DisableBracketedPaste, Event as TermEvent, PopKeyboardEnhancementFlags};
 use crossterm::execute;
 use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
-use naparnik_core::config::PermissionMode;
+use naparnik_core::config::{PermissionMode, SystemEnv};
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{Event, Op};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
@@ -144,6 +144,7 @@ static TERMINAL_STATE: AtomicU8 = AtomicU8::new(0);
 
 mod adaptive;
 mod alt_codes;
+mod console;
 #[cfg(windows)]
 mod console_events;
 mod effects;
@@ -487,11 +488,9 @@ pub async fn run(
     stall_log: Option<&Path>,
 ) -> io::Result<Exit> {
     install_panic_hook();
-    let ticker = crate::ticker::Ticker::start(TICK, now)?;
-    let log = StallLog::open(stall_log, now);
+    let mut lp = Loop::new(stall_log)?;
     let guard = Guard::enter()?;
     let mut screen = Screen::start(app)?;
-    let mut lp = Loop { ticker, log };
     let mut terminate = Terminate::new();
     let result = lp
         .run(&mut screen, ops, events, &mut host, app, &mut terminate)
@@ -508,13 +507,22 @@ fn now() -> Instant {
     Instant::now()
 }
 
-/// The tick source and the stall log of one run of the loop.
+/// The tick source and the stall log of one run of the loop, and how it pastes by key.
 struct Loop {
     ticker: crate::ticker::Ticker,
     log: StallLog,
+    clipboard: Option<console::ReadClipboard>,
 }
 
 impl Loop {
+    fn new(stall_log: Option<&Path>) -> io::Result<Self> {
+        Ok(Self {
+            ticker: crate::ticker::Ticker::start(TICK, now)?,
+            log: StallLog::open(stall_log, now),
+            clipboard: console::clipboard(&SystemEnv),
+        })
+    }
+
     fn process_input(
         &mut self,
         screen: &mut Screen,
@@ -523,6 +531,7 @@ impl Loop {
         app: &mut App,
         input: AppInput,
     ) -> io::Result<Option<Exit>> {
+        let input = console::with_paste(input, app, self.clipboard);
         let resized = match input {
             AppInput::Resize(width, height) => Some((width, height)),
             _ => None,

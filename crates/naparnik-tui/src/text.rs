@@ -240,6 +240,17 @@ pub(crate) const ASKED_FIELD_KEYS: &str = "Enter - отправить; Esc - н�
 pub(crate) fn paste_label(number: u32, lines: usize) -> String {
     format!("[вставка {number}, {lines} {}]", lines_word(lines))
 }
+/// The same for a paste of few long lines.
+pub(crate) fn long_paste_label(number: u32, chars: usize) -> String {
+    let word = plural(chars, ["знак", "знака", "знаков"]);
+    format!("[вставка {number}, {chars} {word}]")
+}
+/// Ctrl+V without a paste; `mib`: the limit.
+pub(crate) fn paste_too_large(mib: usize) -> String {
+    format!("Текст в буфере обмена слишком большой для вставки: он занимает больше {mib} МБ")
+}
+pub(crate) const PASTE_BUSY: &str =
+    "Буфер обмена сейчас не читается: возможно, он занят другой программой. Вставьте ещё раз";
 /// After a picture was dropped on the window or named with `@`.
 pub(crate) const PICTURE_NOT_ACCEPTED: &str = "Сервис не принимает картинки: модель получит только \
      путь к файлу. Опишите словами, что на картинке";
@@ -253,10 +264,15 @@ pub(crate) fn more_lines(n: usize) -> String {
 }
 
 fn lines_word(n: usize) -> &'static str {
+    plural(n, ["строка", "строки", "строк"])
+}
+
+/// The form of a word after `n`: of one, of two to four, of the rest.
+fn plural(n: usize, [one, few, many]: [&'static str; 3]) -> &'static str {
     match (n % 10, n % 100) {
-        (1, r) if r != 11 => "строка",
-        (2..=4, r) if !(12..=14).contains(&r) => "строки",
-        _ => "строк",
+        (1, r) if r != 11 => one,
+        (2..=4, r) if !(12..=14).contains(&r) => few,
+        _ => many,
     }
 }
 
