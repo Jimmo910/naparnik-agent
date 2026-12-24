@@ -19,13 +19,16 @@ const EDITABLE_MODULE: &str = "Catalogs/Stores/Ext/ObjectModule.bsl";
 pub(super) fn locked_dump(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("Ext")).unwrap();
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
-    for (name, class, id) in [
-        ("Configuration.xml", "Configuration", CONFIGURATION),
-        ("Catalogs/Goods.xml", "Catalog", CATALOG),
-        ("Catalogs/Stores.xml", "Catalog", EDITABLE),
+    for (dir, name, class, id) in [
+        ("", "Configuration", "Configuration", CONFIGURATION),
+        ("Catalogs", "Goods", "Catalog", CATALOG),
+        ("Catalogs", "Stores", "Catalog", EDITABLE),
     ] {
-        let text = format!("<MetaDataObject><{class} uuid=\"{id}\"/></MetaDataObject>");
-        std::fs::write(root.join(name), text).unwrap();
+        let text = format!(
+            "<MetaDataObject><{class} uuid=\"{id}\"><Properties><Name>{name}</Name></Properties>\
+             </{class}></MetaDataObject>"
+        );
+        std::fs::write(root.join(dir).join(format!("{name}.xml")), text).unwrap();
     }
     let support = format!(
         "{{6,0,1,{CATALOG},0,{CATALOG},\"1\",\"V\",\"N\",3,1,0,{CONFIGURATION},0,0,{CATALOG},\

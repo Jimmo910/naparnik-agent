@@ -365,14 +365,14 @@ fn dumps_at(root: &Path) -> impl Iterator<Item = Dump<'_>> {
 /// the file decides; a broken or missing one does not take the support away.
 fn dump_at(root: &Path, format: DumpFormat) -> Option<Dump<'_>> {
     let found = parts::described(&configuration_file(root, format), format);
-    let found = found.filter(|(class, _)| class == "Configuration");
+    let found = found.filter(|found| found.class == "Configuration");
     if found.is_none() && !occupied(&support_file(root, format)) {
         return None;
     }
     Some(Dump {
         root,
         format,
-        configuration: found.and_then(|(_, id)| id),
+        configuration: found.and_then(|found| found.uuid),
     })
 }
 

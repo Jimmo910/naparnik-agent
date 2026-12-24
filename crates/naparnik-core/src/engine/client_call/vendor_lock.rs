@@ -8,6 +8,7 @@ use super::{State, Stop};
 use crate::config::SupportMode;
 use crate::onec::support::LockedObject;
 use crate::onec::support::text::vendor_lock;
+use crate::permissions::protected::resolve_opened;
 use crate::permissions::{PolicyDecision, resolve_path};
 use crate::refusal::{DenyReason, Note};
 
@@ -24,7 +25,8 @@ impl State {
         let project = self.config.project_root.clone();
         let files = files.to_vec();
         let check = tokio::task::spawn_blocking(move || {
-            let files: Vec<PathBuf> = files.iter().map(|file| resolve_path(file, &cwd)).collect();
+            let files = files.iter().map(|file| resolve_opened(file, &cwd));
+            let files: Vec<PathBuf> = files.collect();
             support.check(&resolve_path(&project, &cwd), &files)
         });
         let checked = self.race(check).await?.unwrap_or_default();

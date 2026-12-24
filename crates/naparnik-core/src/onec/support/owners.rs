@@ -13,8 +13,8 @@ use super::super::{DumpFormat, display_path};
 use super::parse::{Rule, Support};
 use super::parts::{Child, Parts, child, described, locked_parts};
 use super::places::{
-    configuration_file, description, in_metadata, is_configuration, is_embedded, is_named,
-    is_of_configuration, object_dirs,
+    configuration_file, description, in_metadata, is_configuration, is_embedded, is_in_collection,
+    is_named, is_of_configuration, is_of_object, object_dirs,
 };
 use super::{Dump, ObjectId, ObjectSupport, occupied, whole};
 use crate::names::key;
@@ -49,8 +49,7 @@ pub(super) fn state_of(
     let owners = owners(file, dump);
     if let Some(state) = whole(support) {
         // A new object belongs to the configuration.
-        let placed = is_configuration(file, dump.root, dump.format)
-            || in_metadata(file, dump.root, dump.format);
+        let placed = is_configuration(file, dump.root, dump.format) || is_in_new(file, dump);
         let known = owners.into_iter().find(|owner| owner.uuid.is_some());
         let owner = known.or_else(|| placed.then(|| configuration(dump)))?;
         return Some((owner, state));
@@ -61,6 +60,21 @@ pub(super) fn state_of(
     let (owner, state) = decide(owners, rules)?;
     let state = with_parts(state, file, dump, rules);
     Some((owner, state))
+}
+
+/// `file`, which nothing known describes, may belong to a new object of the configuration.
+fn is_in_new(file: &Path, dump: &Dump<'_>) -> bool {
+    let dirs = object_dirs(file, dump.root, dump.format);
+    let Some(dir) = dirs.first() else {
+        return false;
+    };
+    let above = configuration_file(dump.root, dump.format);
+    in_metadata(file, dump.root, dump.format)
+        && is_of_object(file, dump.root, dump.format)
+        // `reports/result.xml` of the project, unless the configuration has such an object.
+        && (dirs.len() > 1
+            || is_in_collection(dir)
+            || child(&above, dir, dump.format) != Child::Missing)
 }
 
 /// `file` belongs to a new object whose description is written together with it: it is among `files`.
@@ -140,7 +154,7 @@ fn owners(file: &Path, dump: &Dump<'_>) -> Vec<Owner> {
     let dirs = object_dirs(file, dump.root, dump.format);
     let is_object = |dir: &PathBuf| {
         let found = described(&description(dir, dump.format), dump.format);
-        found.is_some_and(|(class, _)| !is_external(&class))
+        found.is_some_and(|found| !is_external(&found.class))
     };
     // A kind of objects unknown here is recognised by the description.
     if in_metadata(file, dump.root, dump.format) || dirs.first().is_some_and(is_object) {
@@ -153,23 +167,24 @@ fn owners(file: &Path, dump: &Dump<'_>) -> Vec<Owner> {
 fn by_place(file: &Path, dirs: &[PathBuf], dump: &Dump<'_>) -> Vec<Owner> {
     let mut owners = Vec::new();
     let mut above = configuration_file(dump.root, dump.format);
+    let placed = is_of_object(file, dump.root, dump.format);
     for dir in dirs {
         let own = description(dir, dump.format);
         let embedded = is_embedded(dir, dump.format);
-        let mut found = if embedded {
+        let found = if embedded {
             child(&above, dir, dump.format)
         } else {
-            by_own_file(&own, &above, dir, dump.format)
+            by_own_file(&own, &above, dir, dump)
         };
-        // The configuration does not name it. A description written now makes a new object of it;
-        // other files of an object nothing describes are not understood.
-        if owners.is_empty() && found == Child::Missing && own != file {
-            found = Child::Unread;
-        }
         let uuid = match found {
-            Child::Missing => break,
             Child::Found(uuid) => uuid,
+            // Only its directory is called like one of objects.
+            _ if owners.is_empty() && !placed => break,
             Child::Unread => None,
+            // The configuration does not name it. A description written now makes a new object of
+            // it; other files of an object nothing describes are not understood.
+            Child::Missing if owners.is_empty() && own != file => None,
+            Child::Missing => break,
         };
         let name = display_path(dir.strip_prefix(dump.root).unwrap_or(dir));
         owners.push(Owner { uuid, name });
@@ -183,14 +198,17 @@ fn by_place(file: &Path, dirs: &[PathBuf], dump: &Dump<'_>) -> Vec<Owner> {
     owners
 }
 
-/// The object with the description `own`. Without that file it is new, unless the description
+/// The object with the description `own`. One that describes another object, by its name or kind,
+/// tells nothing about this one. If it describes none, the object is new, unless the description
 /// `above` has it.
-fn by_own_file(own: &Path, above: &Path, dir: &Path, format: DumpFormat) -> Child {
-    match described(own, format) {
-        Some((_, uuid)) => Child::Found(uuid),
-        None if occupied(own) => Child::Unread,
-        None => child(above, dir, format),
+fn by_own_file(own: &Path, above: &Path, dir: &Path, dump: &Dump<'_>) -> Child {
+    let Some(found) = described(own, dump.format) else {
+        return child(above, dir, dump.format);
+    };
+    if found.is_named_as(dir) && (found.is_of_kind(dir) || !is_in_collection(dir)) {
+        return Child::Found(found.uuid);
     }
+    Child::Unread
 }
 
 /// The objects described above a file that is not where the dump keeps its objects; none for an
@@ -201,15 +219,19 @@ fn elsewhere(file: &Path, dump: &Dump<'_>) -> Vec<Owner> {
     let above = above.map(|dir| description(dir, dump.format));
     let mut owners = Vec::new();
     for path in std::iter::once(file.to_owned()).chain(above) {
-        let Some((class, uuid)) = described(&path, dump.format) else {
+        let Some(found) = described(&path, dump.format) else {
             continue;
         };
-        if is_external(&class) {
+        if is_external(&found.class) {
             return Vec::new();
         }
-        let place = path.strip_prefix(dump.root).unwrap_or(&path);
-        let name = display_path(&place.with_extension(""));
-        owners.extend(uuid.is_some().then_some(Owner { uuid, name }));
+        if found.uuid.is_some() {
+            let place = path.strip_prefix(dump.root).unwrap_or(&path);
+            owners.push(Owner {
+                uuid: found.uuid,
+                name: display_path(&place.with_extension("")),
+            });
+        }
     }
     owners
 }

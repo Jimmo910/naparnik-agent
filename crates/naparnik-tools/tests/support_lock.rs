@@ -427,6 +427,28 @@ async fn exec_refuses_what_it_is_not_sure_about() {
     }
 }
 
+/// Windows opens the locked files by these names too.
+#[cfg(windows)]
+#[tokio::test]
+async fn another_spelling_of_a_locked_file_is_the_same_file() {
+    let (_tmp, root) = dump();
+    fs::create_dir_all(root.join(LOCKED_FILE).parent().unwrap()).unwrap();
+    let locked = "locked: Catalogs/Товары.";
+    let support = "locked: Ext/ParentConfigurations.bin.";
+    for (path, why) in [
+        ("Catalogs/Товары.xml.", locked),
+        ("Catalogs/Товары.xml ", locked),
+        ("Catalogs/Товары.xml::$DATA", locked),
+        ("Catalogs./Товары/Ext/ObjectModule.bsl", locked),
+        (r"catalogs\Товары.\Ext\ObjectModule.bsl.", locked),
+        ("Ext/ParentConfigurations.bin.", support),
+    ] {
+        let (_, results) = write(&root, &exec(), &[path], &Decision::Allow).await;
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{path}: {results:?}");
+        assert!(results[0].1.contains(why), "{path}: {results:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_unreadable_support_file_opens_nothing() {
     let good = support(&[&[(1, CONFIGURATION), (1, LOCKED), (1, EDITABLE)]]);

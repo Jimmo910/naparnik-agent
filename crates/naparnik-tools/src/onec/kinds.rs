@@ -181,7 +181,9 @@ mod tests {
         for kind in KINDS {
             assert!(known.contains(&kind.dir), "{}", kind.dir);
         }
-        assert_eq!(known.len(), KINDS.len());
+        // The interfaces of ordinary applications, which the tools do not show.
+        assert!(known.contains(&"Interfaces"));
+        assert_eq!(known.len(), KINDS.len() + 1);
     }
 
     #[test]

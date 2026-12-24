@@ -48,7 +48,7 @@ fn mdo(class: &str, n: u32, parts: &[(&str, u32, &str)]) -> String {
     let id = uuid(n);
     let mut out = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mdclass:{class} \
-         xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{id}\"><name>Имя</name>"
+         xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{id}\"><name>{NAME}</name>"
     );
     for (element, n, name) in parts {
         let id = uuid(*n);

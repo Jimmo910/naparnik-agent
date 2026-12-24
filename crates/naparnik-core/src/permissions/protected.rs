@@ -11,6 +11,29 @@ pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
     resolve_links(path, cwd, |_| {})
 }
 
+/// [`resolve_path`] for the file the OS opens when a tool is given `path`.
+pub(crate) fn resolve_opened(path: &Path, cwd: &Path) -> PathBuf {
+    resolve_path(&opened(path, cfg!(windows)), cwd)
+}
+
+/// `path` with every name as the OS takes it: on Windows (`windows`) `X.xml.`, `X.xml ` and the
+/// stream `X.xml::$DATA` are the file `X.xml`. A resolved path keeps such a name as it is typed.
+fn opened(path: &Path, windows: bool) -> PathBuf {
+    if !windows {
+        return path.to_owned();
+    }
+    let names = path.components().map(|component| {
+        let Component::Normal(typed) = component else {
+            return component.as_os_str();
+        };
+        let file = typed.to_str().and_then(|name| name.split(':').next());
+        let name = file.map(|name| super::os_name(name, true));
+        name.filter(|name| !name.is_empty())
+            .map_or(typed, std::ffi::OsStr::new)
+    });
+    names.collect()
+}
+
 /// [`resolve_path`], telling `link` every path it replaces by another one (a link, another
 /// spelling of the name), as it was before.
 fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBuf {

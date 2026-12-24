@@ -58,7 +58,7 @@ fn container(text: &str) -> Option<Support> {
             tokens.number()?;
             tokens.number()?;
         }
-        left -= tokens.vendor(&mut rules, left)?;
+        left -= tokens.vendor(&mut rules, left, closed)?;
     }
     // Without the brace the file is cut; anything but numbers is more than was counted.
     while !tokens.ended {
@@ -116,10 +116,13 @@ impl<'a> Tokens<'a> {
         }
     }
 
-    /// The fields of a vendor before the number of its records.
-    fn header(&mut self) -> Option<()> {
+    /// The fields of a vendor before the number of its records. One that is closed in a
+    /// configuration that is not contradicts it.
+    fn header(&mut self, closed: bool) -> Option<()> {
         uuid(self.take()?)?;
-        self.flag()?;
+        if self.flag()? && !closed {
+            return None;
+        }
         uuid(self.take()?)?;
         for _ in 0..3 {
             // `take` finds the end of what starts with a quote.
@@ -128,11 +131,12 @@ impl<'a> Tokens<'a> {
         Some(())
     }
 
-    /// Reads a vendor with at most `limit` records; returns how many it has.
-    fn vendor(&mut self, rules: &mut HashMap<u128, Rule>, limit: u32) -> Option<u32> {
-        self.header()?;
+    /// Reads a vendor with at most `limit` records; returns how many it has. There is always one,
+    /// of the configuration.
+    fn vendor(&mut self, rules: &mut HashMap<u128, Rule>, limit: u32, closed: bool) -> Option<u32> {
+        self.header(closed)?;
         let count: u32 = self.take()?.parse().ok()?;
-        if count > limit {
+        if count == 0 || count > limit {
             return None;
         }
         for _ in 0..count {

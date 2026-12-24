@@ -51,28 +51,91 @@ fn id_of(attributes: &[(String, String)]) -> Option<u128> {
     uuid(id)
 }
 
-/// The class and the uuid of the object the file at `path` describes. Its start is enough.
-pub(super) fn described(path: &Path, format: DumpFormat) -> Option<(String, Option<u128>)> {
+/// An object by the start of the file that describes it.
+pub(super) struct Described {
+    pub(super) class: String,
+    pub(super) uuid: Option<u128>,
+    /// The description was not read to it if there is none.
+    name: Option<String>,
+}
+
+impl Described {
+    /// The object belongs in the directory `dir`: another one's description may have got there.
+    pub(super) fn is_named_as(&self, dir: &Path) -> bool {
+        self.name.as_deref().map(key) == Some(key(&last(dir)))
+    }
+
+    /// The object is of the kind `dir`, a directory of one, is for.
+    pub(super) fn is_of_kind(&self, dir: &Path) -> bool {
+        dir.parent()
+            .is_some_and(|dir| is_of(&self.class, &last(dir)))
+    }
+}
+
+/// The last name of `path`.
+fn last(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// The object the file at `path` describes.
+pub(super) fn described(path: &Path, format: DumpFormat) -> Option<Described> {
     let bytes = head(path, HEAD_BYTES)?;
     let source = String::from_utf8_lossy(&bytes);
-    let mut found = None;
-    // After an error nothing was found.
+    let mut found: Option<Described> = None;
+    // An error ends the walk, as the end of the head does: what was found before it stays.
     let _ = scan_strict(&source, |node| {
-        let XmlNode::Start { path, attributes } = node else {
-            return ControlFlow::Break(());
-        };
-        match (format, path) {
-            (DumpFormat::Configurator, [root]) if root == "MetaDataObject" => {
-                return ControlFlow::Continue(());
+        match (format, node) {
+            (DumpFormat::Configurator, XmlNode::Start { path: [root], .. }) => {
+                if root != "MetaDataObject" {
+                    return ControlFlow::Break(());
+                }
             }
-            (DumpFormat::Configurator, [_, class]) | (DumpFormat::Edt, [class]) => {
-                found = Some((class.clone(), id_of(attributes)));
+            (
+                DumpFormat::Configurator,
+                XmlNode::Start {
+                    path: [_, class],
+                    attributes,
+                },
+            )
+            | (
+                DumpFormat::Edt,
+                XmlNode::Start {
+                    path: [class],
+                    attributes,
+                },
+            ) => {
+                if found.is_some() {
+                    return ControlFlow::Break(());
+                }
+                found = Some(Described {
+                    class: class.clone(),
+                    uuid: id_of(attributes),
+                    name: None,
+                });
+            }
+            (_, XmlNode::End { path, text }) if is_name(format, path) => {
+                if let Some(found) = &mut found {
+                    found.name = Some(text.trim().to_owned());
+                }
+                return ControlFlow::Break(());
             }
             _ => {}
         }
-        ControlFlow::Break(())
+        ControlFlow::Continue(())
     });
     found
+}
+
+/// `path` is the name of the described object itself.
+fn is_name(format: DumpFormat, path: &[String]) -> bool {
+    match (format, path) {
+        (DumpFormat::Configurator, [_, _, properties, name]) => {
+            properties == "Properties" && name == "Name"
+        }
+        (DumpFormat::Edt, [_, name]) => name == "name",
+        _ => false,
+    }
 }
 
 /// The text of the description at `path`; `None` if there is none, or it is too long or no UTF-8.
@@ -90,7 +153,6 @@ pub(super) fn child(owner: &Path, dir: &Path, format: DumpFormat) -> Child {
     let Some(source) = read_whole(owner) else {
         return Child::Unread;
     };
-    let last = |dir: &Path| dir.file_name().unwrap_or_default().display().to_string();
     let mut search = Search {
         format,
         collection: dir.parent().map(last).unwrap_or_default(),
@@ -176,23 +238,24 @@ pub(super) fn locked_parts(path: &Path, rules: &HashMap<u128, Rule>) -> Parts {
     let Some(source) = read_whole(path) else {
         return Parts::Unread;
     };
-    let mut parts = Parts::Free;
+    let part = |id: &str| match uuid(id) {
+        None => Some(Parts::Unread),
+        Some(id) => (rules.get(&id) == Some(&Rule::Locked)).then_some(Parts::Locked),
+    };
+    let mut found = None;
     let walked = scan_strict(&source, |node| {
-        let XmlNode::Start { attributes, .. } = node else {
-            return ControlFlow::Continue(());
-        };
-        for (_, id) in attributes.iter().filter(|(name, _)| name == "uuid") {
-            parts = match uuid(id) {
-                None => Parts::Unread,
-                Some(id) if rules.get(&id) == Some(&Rule::Locked) => Parts::Locked,
-                Some(_) => continue,
-            };
-            return ControlFlow::Break(());
+        if let XmlNode::Start { attributes, .. } = node {
+            let mut ids = attributes.iter().filter(|(name, _)| name == "uuid");
+            found = ids.find_map(|(_, id)| part(id));
         }
-        ControlFlow::Continue(())
+        if found.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     });
     if walked.is_err() {
         return Parts::Unread;
     }
-    parts
+    found.unwrap_or(Parts::Free)
 }

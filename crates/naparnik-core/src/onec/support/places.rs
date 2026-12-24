@@ -41,6 +41,7 @@ pub const METADATA_DIRS: &[&str] = &[
     "HTTPServices",
     "InformationRegisters",
     "IntegrationServices",
+    "Interfaces",
     "Languages",
     "PaletteColors",
     "Reports",
@@ -110,6 +111,46 @@ pub(super) fn object_dirs(file: &Path, root: &Path, format: DumpFormat) -> Vec<P
         dirs.push(dir.clone());
     }
     dirs
+}
+
+/// `file` has the place of the description of an object or of a file that belongs to one. Nothing
+/// else lies in the directories of a dump, but in the root of a repository a directory of the
+/// project may be called like one of them: `tasks/2026/plan.md`, `Reports/Sales/readme.md`.
+pub(super) fn is_of_object(file: &Path, root: &Path, format: DumpFormat) -> bool {
+    const PARTS: [&str; 9] = [
+        "Commands",
+        "Cubes",
+        "DimensionTables",
+        "Forms",
+        "Functions",
+        "Recalculations",
+        "Subsystems",
+        "Tables",
+        "Templates",
+    ];
+    let inside = file.strip_prefix(root).unwrap_or(Path::new(""));
+    let parts: Vec<&OsStr> = inside.iter().collect();
+    let [_, _, rest @ ..] = parts.as_slice() else {
+        return false;
+    };
+    if format == DumpFormat::Edt {
+        return !rest.is_empty();
+    }
+    let (pairs, single) = rest.as_chunks::<2>();
+    let ext = pairs.iter().any(|[dir, _]| is_named(Some(dir), EXT));
+    let described = pairs.last().is_none_or(|[collection, _]| {
+        let mut known = PARTS.iter();
+        known.any(|part| is_named(Some(collection), part))
+    });
+    ext || (described && single.is_empty() && is_named(file.extension(), "xml"))
+}
+
+/// The directory `dir` of an object is in a collection written as the dump writes it.
+pub(super) fn is_in_collection(dir: &Path) -> bool {
+    let collection = dir.parent().and_then(Path::file_name);
+    METADATA_DIRS
+        .iter()
+        .any(|dir| collection == Some(OsStr::new(dir)))
 }
 
 /// Where the object with the directory `dir` is described, if it has a file of its own.

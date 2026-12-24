@@ -49,18 +49,22 @@ fn file_with_tail(vendors: &[String], numbers: usize) -> String {
     format!("\u{feff}{{6,0,{},{blocks}{tail}}}", vendors.len())
 }
 
+/// In a description: the name of its object, which [`put`] takes from the path.
+const NAME: &str = "@name@";
+
 fn describing(class: &str, n: u32) -> String {
     let id = uuid(n);
     format!(
         "\u{feff}<?xml version=\"1.0\"?><MetaDataObject xmlns=\"urn:x\"><{class} uuid=\"{id}\">\
-         <Properties/></{class}></MetaDataObject>"
+         <Properties><Name>{NAME}</Name></Properties></{class}></MetaDataObject>"
     )
 }
 
 fn put(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
+    let name = path.file_stem().unwrap().to_str().unwrap();
+    fs::write(&path, text.replace(NAME, name)).unwrap();
 }
 
 /// A dump with a catalog, its form and a common module.
@@ -200,7 +204,16 @@ fn nothing_else_is_taken_for_rules() {
     let bare = file_with_tail(&[vendor(0, &[(0, CATALOG)])], 0);
     let closed = good.replacen("{6,0,", "{6,1,", 1);
     assert_eq!(parse(&closed), Support::Closed);
+    // The flag of the vendor in a closed configuration, and one that contradicts the first.
+    let flags = [0, 1].map(|flag| format!("{},{flag},{}", uuid(99), uuid(99)));
+    let closed_twice = closed.replacen(&flags[0], &flags[1], 1);
+    assert_eq!(parse(&closed_twice), Support::Closed);
+    let contradiction = good.replacen(&flags[0], &flags[1], 1);
+    assert_ne!(contradiction, good);
+    let no_records = format!("{{6,0,1,{},\"1\",\"V\",\"N\",0,0,1}}", flags[0]);
     let broken = [
+        contradiction,
+        no_records,
         String::new(),
         "\u{feff}".to_owned(),
         "\u{feff} \r\n".to_owned(),
@@ -570,6 +583,76 @@ fn an_object_that_is_not_described_is_asked_about() {
         put(&root, file, &text);
         for path in [file, module] {
             assert_asked(&root, path, name, unknown);
+        }
+    }
+}
+
+#[test]
+fn a_description_of_another_object_does_not_unlock_this_one() {
+    let (_tmp, root) = place();
+    dump(
+        &root,
+        Some(&file(&[vendor(1, &[(0, CATALOG), (1, MODULE)])])),
+    );
+    let unknown = ObjectSupport::Undescribed;
+    let xml = "Catalogs/Товары.xml";
+    let module = "Catalogs/Товары/Ext/ObjectModule.bsl";
+    for (class, n, name) in [
+        // The vendor's editable one, one that is not his, one of another kind.
+        ("Catalog", MODULE, "Другой"),
+        ("Catalog", 50, "Другой"),
+        ("Document", 50, "Товары"),
+        ("Catalog", MODULE, ""),
+    ] {
+        let text = describing(class, n).replace(NAME, name);
+        put(&root, xml, &text);
+        for path in [xml, module] {
+            assert_asked(&root, path, "Catalogs/Товары", unknown);
+        }
+    }
+    put(
+        &root,
+        xml,
+        &describing("Catalog", 50).replace(NAME, "товары"),
+    );
+    assert!(locked(&SupportLock::default(), &root, module).is_empty());
+}
+
+/// The dump is the root of a repository that has more in it.
+#[test]
+fn other_directories_of_the_project_are_not_asked_about() {
+    let rules = file(&[vendor(0, &[(0, CATALOG)])]);
+    let closed = rules.replacen("{6,0,", "{6,1,", 1);
+    for support in [rules.as_str(), closed.as_str(), "{8,0,1}"] {
+        let (_tmp, root) = place();
+        dump(&root, Some(support));
+        put(&root, "reports/old.xml", "<testsuites/>");
+        let lock = SupportLock::default();
+        for free in [
+            "tasks/plan.md",
+            "tasks/2026/plan.md",
+            "tasks/2026/12/24/plan.md",
+            "reports/allure/index.html",
+            "reports/allure/data/results.xml",
+            "reports/old.xml",
+            "reports/new.xml",
+            "documents/spec/templates/letter.md",
+            "Reports/Sales/readme.md",
+            "Documents/readme.md",
+            "src/catalogs.rs",
+            "readme.md",
+        ] {
+            let found = locked(&lock, &root, free);
+            assert!(found.is_empty(), "{free}: {found:?}, {support}");
+        }
+        // What only a dump has is asked about.
+        for path in [
+            "Reports/Sales/Ext/ObjectModule.bsl",
+            "Reports/Sales/Forms/Main/Ext/Form/Module.bsl",
+            "Reports/Sales/Forms/Main.xml",
+            "Interfaces/Main/Ext/Interface.xml",
+        ] {
+            assert_eq!(locked(&lock, &root, path).len(), 1, "{path}, {support}");
         }
     }
 }
