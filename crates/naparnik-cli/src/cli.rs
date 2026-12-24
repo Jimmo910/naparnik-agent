@@ -1,9 +1,11 @@
 //! Command-line arguments.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use naparnik_core::config::PermissionMode;
+use naparnik_core::proxy::ProxyChoice;
 use naparnik_tools::worktree::named::is_name;
 
 use crate::text;
@@ -43,6 +45,10 @@ pub struct Cli {
     // The key from the pipe of the restart (`keypipe.rs`); not an argument.
     #[arg(skip)]
     pub piped_key: crate::keypipe::PipedKey,
+
+    // The proxy chosen at the start (`proxy.rs`); not an argument.
+    #[arg(skip)]
+    pub proxy: Arc<ProxyChoice>,
 
     // This run already holds the lock of its copy (`--worktree`); not an argument.
     #[arg(skip)]
@@ -112,6 +118,21 @@ impl Cli {
     /// Whether the command works on the project in a session of its own (`acp`: in several).
     pub fn has_session(&self) -> bool {
         self.session_args().is_some() || matches!(self.command, Some(Command::Acp))
+    }
+
+    /// Whether the command may send requests.
+    pub fn uses_network(&self) -> bool {
+        !matches!(
+            self.command,
+            Some(
+                Command::Logout
+                    | Command::Doctor { offline: true }
+                    | Command::Sessions { action: None, .. }
+                    | Command::Sandbox(_)
+                    | Command::ProjectInfo
+                    | Command::Completions { .. }
+            )
+        )
     }
 
     /// What clap cannot say: the session options mean the same before the subcommand as after it

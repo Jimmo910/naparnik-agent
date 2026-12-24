@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use naparnik_core::proxy::ProxyChoice;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH};
 use reqwest::redirect::Policy;
-use reqwest::{Client, Method, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, Method, Proxy, StatusCode, Url};
 use rmcp::transport::OAuthAddressPolicy;
 use rmcp::transport::auth::{
     OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRequest,
@@ -55,6 +56,8 @@ pub(super) fn is_client_refused(error: &str) -> bool {
 /// Talks to the addresses the metadata of a server names: only over `https` (`http` on this computer),
 /// never to this computer or a link-local address on the word of another one, and without following
 /// redirects. A server in the same private network is allowed: that is where company servers are.
+/// Behind a proxy it is the proxy that finds the address of a name, so a name is not checked there; an
+/// address in place of a name is.
 ///
 /// It sees every secret of a sign-in on its way and remembers it for the texts. An answer that is an
 /// error gets to `rmcp`, and so into its errors and its log, without them.
@@ -67,13 +70,18 @@ pub(super) struct GuardedHttp {
 }
 
 impl GuardedHttp {
-    pub(super) fn new(base: &Url, secrets: Secrets) -> Result<Self, String> {
+    pub(super) fn new(
+        base: &Url,
+        secrets: Secrets,
+        proxy: &Arc<ProxyChoice>,
+    ) -> Result<Self, String> {
         install_tls_provider();
         let policy = OAuthAddressPolicy::new(base).allowing_private_addresses();
         let client = Client::builder()
             .timeout(REQUEST_LIMIT)
             .redirect(Policy::none())
-            .dns_resolver(Arc::new(FilteredNames(policy)))
+            .dns_resolver(Arc::new(FilteredNames(policy)));
+        let client = through(proxy, client)
             .build()
             .map_err(|e| format!("{}: {e}", text::SIGN_IN_FAILED))?;
         Ok(Self {
@@ -263,11 +271,23 @@ impl Resolve for FilteredNames {
     }
 }
 
-/// The client for the MCP requests that carry a token. Like the one `rmcp` makes itself, it follows
+/// `builder` with the proxy settings of the system, if there are any; without them the client reads the
+/// proxy variables itself.
+fn through(proxy: &Arc<ProxyChoice>, builder: ClientBuilder) -> ClientBuilder {
+    if !proxy.system().is_set() {
+        return builder;
+    }
+    let proxy = Arc::clone(proxy);
+    builder.proxy(Proxy::custom(move |url| {
+        proxy.for_url(url).map(str::to_owned)
+    }))
+}
+
+/// The client for the MCP requests, with a token or without. Like the one `rmcp` makes itself, it follows
 /// only redirects that keep the request and stay at the origin. `reqwest` takes the token itself out of
 /// a request to another origin; this policy keeps the rest at home too: the arguments of the call, the
 /// session id and the headers of the settings, which may be keys.
-pub(super) fn mcp_client() -> Result<Client, String> {
+pub(crate) fn mcp_client(proxy: &Arc<ProxyChoice>) -> Result<Client, String> {
     install_tls_provider();
     let same_origin = Policy::custom(|attempt| {
         let keeps_body = matches!(
@@ -283,9 +303,10 @@ pub(super) fn mcp_client() -> Result<Client, String> {
             attempt.follow()
         }
     });
-    Client::builder()
+    let client = Client::builder()
         .pool_max_idle_per_host(0)
-        .redirect(same_origin)
+        .redirect(same_origin);
+    through(proxy, client)
         .build()
         .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))
 }
@@ -296,10 +317,65 @@ mod tests {
 
     const REMOTE: &str = "https://example.com/mcp";
 
+    fn guarded(base: &str, proxy: ProxyChoice) -> GuardedHttp {
+        let base = Url::parse(base).unwrap();
+        GuardedHttp::new(&base, Secrets::default(), &Arc::new(proxy)).unwrap()
+    }
+
+    /// The requests of a sign-in and those of the server take the system's proxy, but not to the hosts
+    /// it excepts.
+    #[tokio::test]
+    async fn the_proxy_of_the_system_is_used() {
+        use naparnik_core::proxy::{SystemProxy, WindowsValues};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let values = WindowsValues {
+            enabled: true,
+            server: listener.local_addr().unwrap().to_string(),
+            bypass: "*.invalid".to_owned(),
+            ..WindowsValues::default()
+        };
+        let env = std::collections::HashMap::<String, String>::new();
+        let proxy = ProxyChoice::new(&env, || SystemProxy::of_windows(&values));
+        // The first line of each request; the proxy lets none through.
+        let heard = async {
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut start = vec![0; 1024];
+                let read = stream.read(&mut start).await.unwrap();
+                let start = String::from_utf8_lossy(&start[..read]).into_owned();
+                lines.push(start.lines().next().unwrap_or_default().to_owned());
+                let answer = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                stream.write_all(answer).await.unwrap();
+            }
+            lines
+        };
+        let http = guarded(REMOTE, proxy.clone());
+        let client = mcp_client(&Arc::new(proxy)).unwrap();
+        let asked = async {
+            let request = http::Request::get("https://example.org/token");
+            assert!(http.send(request.body(Vec::new()).unwrap()).await.is_err());
+            let answer = client.get("http://example.com/mcp").send().await;
+            assert_eq!(answer.unwrap().status(), StatusCode::FORBIDDEN);
+            assert!(client.get("https://server.invalid/").send().await.is_err());
+        };
+        let both = async { tokio::join!(heard, asked) };
+        let limit = Duration::from_secs(20);
+        let (lines, ()) = tokio::time::timeout(limit, both).await.unwrap();
+        assert_eq!(
+            lines,
+            [
+                "CONNECT example.org:443 HTTP/1.1",
+                "GET http://example.com/mcp HTTP/1.1"
+            ]
+        );
+    }
+
     #[test]
     fn requests_go_only_to_safe_addresses() {
-        let http =
-            |base: &str| GuardedHttp::new(&Url::parse(base).unwrap(), Secrets::default()).unwrap();
+        let http = |base: &str| guarded(base, ProxyChoice::default());
         let allows = |http: &GuardedHttp, url: &str| http.allows(&Url::parse(url).unwrap());
         let remote = http(REMOTE);
         for good in ["https://example.org/token", "https://10.0.0.5/token"] {
@@ -322,7 +398,7 @@ mod tests {
     /// An error of the server gets on without what we sent; an unknown client is noted.
     #[test]
     fn an_error_answer_quotes_no_secret() {
-        let http = GuardedHttp::new(&Url::parse(REMOTE).unwrap(), Secrets::default()).unwrap();
+        let http = guarded(REMOTE, ProxyChoice::default());
         let request = |form: &'static str| {
             let request = http.client.post("https://example.com/token");
             let request = request.basic_auth("client", Some("fake-basic"));

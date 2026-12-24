@@ -53,6 +53,7 @@ fn options(root: &Path) -> McpStartOptions {
         trusted_files: FilePins::new(),
         sandbox: Arc::new(CommandSandbox::off()),
         hidden_env: Vec::new(),
+        proxy: Arc::default(),
     }
 }
 

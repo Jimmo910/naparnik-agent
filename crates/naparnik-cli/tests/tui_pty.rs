@@ -60,6 +60,8 @@ impl Sandbox {
             path(&root.join("home").join(".config")),
         );
         env.insert("NAPARNIK_BASE_URL".into(), base_url.into());
+        // Keeps the proxy settings of this computer out.
+        env.insert("HTTPS_PROXY".into(), "".into());
         if key {
             env.insert("NAPARNIK_API_KEY".into(), FAKE_KEY.into());
         }

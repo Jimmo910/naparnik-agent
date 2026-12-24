@@ -80,6 +80,8 @@ impl Sandbox {
             // A fixed local time zone (POSIX rule: UTC+7, no tz database needed): times shown
             // in local time do not depend on the host.
             .env("TZ", TZ_PLUS7)
+            // A proxy variable, also an empty one, keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::null());
         if let Some(url) = base_url {
             cmd.env("NAPARNIK_BASE_URL", url);
@@ -535,14 +537,17 @@ fn login_refuses_a_bad_key_and_saves_an_unchecked_one() {
 #[test]
 fn a_network_error_names_the_proxy_without_its_password() {
     let sb = Sandbox::new();
-    // Nothing listens there, and `HTTPS_PROXY` does not act on `http`, so nothing leaves. A fixed
+    // Nothing listens there, and `NO_PROXY` keeps the requests from the proxy, so nothing leaves. A fixed
     // port below the range the system hands out: a port that was bound and released can go to the
     // mock server of a test running beside this one, and `login` would ask that server.
     let url = "http://127.0.0.1:9";
     let behind_proxy = || {
         let mut command = sb.command(Some(url), false);
         let proxy = "http://proxy-user-name:proxy-secret-word@proxy.example.com:3128";
-        command.env("HTTPS_PROXY", proxy);
+        command
+            .env("HTTPS_PROXY", proxy)
+            .env("HTTP_PROXY", proxy)
+            .env("NO_PROXY", "127.0.0.1");
         command
     };
     let login = run_with_stdin(behind_proxy(), &["login"], FAKE_KEY);
@@ -560,6 +565,8 @@ fn a_network_error_names_the_proxy_without_its_password() {
 
     let doctor = run(behind_proxy(), &["doctor"]);
     assert_eq!(doctor.code, Some(1), "{}", doctor.stdout);
+    // The server here is on `http`.
+    let named = "HTTP_PROXY=http://proxy.example.com:3128 (напрямую, по NO_PROXY: 127.0.0.1)";
     assert!(doctor.stdout.contains(named), "{}", doctor.stdout);
     for text in [&login.stdout, &login.stderr, &doctor.stdout, &doctor.stderr] {
         assert!(!text.contains("proxy-secret-word"), "{text}");

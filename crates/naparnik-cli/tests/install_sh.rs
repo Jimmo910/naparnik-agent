@@ -676,6 +676,8 @@ fn updates_over_a_running_program() {
             .arg("login")
             .env_clear()
             .env("HOME", &home)
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -743,6 +745,8 @@ fn save_key(home: &Path, envs: &[(&str, &str)]) {
         // `login` asks the server about the key: a closed port here, so the key is saved
         // unchecked and nothing leaves this computer.
         .env("NAPARNIK_BASE_URL", "http://127.0.0.1:9")
+        // Keeps the proxy settings of this computer out.
+        .env("HTTPS_PROXY", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

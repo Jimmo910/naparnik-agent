@@ -110,7 +110,8 @@ impl Server {
                 client.serve(transport).await
             }
             None => {
-                let transport = StreamableHttpClientTransport::from_config(config);
+                let http = oauth::mcp_client(&self.context.proxy)?;
+                let transport = StreamableHttpClientTransport::with_client(http, config);
                 client.serve(transport).await
             }
         };
@@ -158,7 +159,8 @@ impl Server {
         if records.mark(&address).is_some() {
             return Ok(());
         }
-        match oauth::is_offered(&address, challenge, &self.secrets).await {
+        let proxy = &self.context.proxy;
+        match oauth::is_offered(&address, challenge, &self.secrets, proxy).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(text::NOT_LET_IN_NO_OAUTH.to_owned()),
             Err(why) => Err(format!("{}: {why}", text::NOT_LET_IN_UNKNOWN)),
@@ -174,7 +176,7 @@ impl Server {
         else {
             return Ok(None);
         };
-        oauth::signed_in(&address, records, &self.secrets).await
+        oauth::signed_in(&address, records, &self.secrets, &self.context.proxy).await
     }
 
     /// Signs the user in at `address`, which is this server's; what is sent and received for it is masked
@@ -192,7 +194,8 @@ impl Server {
             return Err(text::SIGN_IN_ONLY_HTTP.to_owned());
         };
         let id = oauth_client_id.as_deref();
-        let end = oauth::sign_in(address, id, records, &self.secrets, opened).await;
+        let proxy = &self.context.proxy;
+        let end = oauth::sign_in(address, id, records, &self.secrets, proxy, opened).await;
         end.map_err(|why| self.clean(&why))
     }
 
@@ -387,6 +390,7 @@ mod tests {
             trusted_files: FilePins::new(),
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
+            proxy: Arc::default(),
         };
         McpManager::prepare(&McpServers::from([(name, config)]), options, Some(sign_ins))
     }

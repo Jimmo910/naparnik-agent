@@ -3,7 +3,7 @@
 //! with the path guard ([`permissions`]), the environment preamble ([`preamble`]), files with secrets ([`private_file`]), Naparnik's server tools as shown to the user
 //! ([`server_tools`]), what MCP servers offer besides tools ([`server_offers`]), 1C project detection ([`onec`]), the Windows program lookup ([`winpath`]), the slash commands of the
 //! interactive front ends ([`slash`]), the `/loop` scheduler ([`loops`]), background commands ([`background`]), the `.workmate` directories of the EDT
-//! Naparnik plugin ([`workmate`]), the `/context` report ([`context_report`]), the copies of a project for `--worktree` ([`copies`]), the model's questions to the user ([`user_question`]), the hooks ([`hooks`]), the rule files of a running session ([`rules`]), how much a turn took of the key's limits ([`limit_growth`]) and the turn loop ([`engine`])
+//! Naparnik plugin ([`workmate`]), the `/context` report ([`context_report`]), the copies of a project for `--worktree` ([`copies`]), the model's questions to the user ([`user_question`]), the hooks ([`hooks`]), the rule files of a running session ([`rules`]), how much a turn took of the key's limits ([`limit_growth`]), the proxy of the system ([`proxy`]) and the turn loop ([`engine`])
 //! (`docs/ARCHITECTURE.md` §3.2).
 
 pub mod backend;
@@ -26,6 +26,7 @@ pub mod preamble;
 pub mod private_file;
 mod prompts;
 pub mod protocol;
+pub mod proxy;
 pub mod queue;
 pub mod refusal;
 pub mod rewind;

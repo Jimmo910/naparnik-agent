@@ -144,6 +144,7 @@ fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions
         env: Arc::new(SystemEnv),
         trusted_files: ctx.config.trusted_files.clone(),
         hidden_env: naparnik_tools::command::hidden_variables(&sandbox),
+        proxy: Arc::clone(&ctx.proxy),
         sandbox,
     }
 }

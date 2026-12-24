@@ -70,6 +70,8 @@ fn naparnik(tmp: &tempfile::TempDir, server: &MockServer) -> Command {
         .env("HOME", dir("home"))
         .env("NAPARNIK_API_KEY", "fake-key-background")
         .env("NAPARNIK_BASE_URL", server.url())
+        // Keeps the proxy settings of this computer out.
+        .env("HTTPS_PROXY", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

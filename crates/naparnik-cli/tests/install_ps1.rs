@@ -148,6 +148,8 @@ impl Setup {
             .env("NAPARNIK_CONFIG_DIR", self.tmp.path().join("config"))
             .env("NAPARNIK_DATA_DIR", self.tmp.path().join("data"))
             .env("NAPARNIK_WORKMATE_HOME", self.tmp.path().join("home"))
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

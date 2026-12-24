@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::assembler::{MessageAssembler, StreamEvent};
+use crate::base_url;
 use crate::error::{ApiError, BuildError, TimeoutKind};
 use crate::key::ApiKey;
 use crate::sse::{DecodeError, SseDecoder};
@@ -39,6 +40,9 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> 
 
 /// The pause used between retries; replaceable so tests do not wait.
 pub type SleepFn = Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// The proxy for an address, asked for every connection; `None`: directly.
+pub type ProxyFn = Arc<dyn Fn(&Url) -> Option<String> + Send + Sync>;
 
 /// When and how often to repeat a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +87,7 @@ pub struct ClientBuilder {
     retry: RetryPolicy,
     sleep: SleepFn,
     resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
+    proxy: Option<ProxyFn>,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -113,6 +118,7 @@ impl ClientBuilder {
             retry: RetryPolicy::default(),
             sleep: Arc::new(|d| Box::pin(tokio::time::sleep(d))),
             resolver: None,
+            proxy: None,
         }
     }
 
@@ -164,6 +170,12 @@ impl ClientBuilder {
         self
     }
 
+    /// Chooses the proxy instead of the proxy variables, which act without this.
+    pub fn proxy(mut self, choose: ProxyFn) -> Self {
+        self.proxy = Some(choose);
+        self
+    }
+
     /// Replaces the pause between retries (tests pass one that returns at once).
     pub fn sleep_fn(mut self, sleep: SleepFn) -> Self {
         self.sleep = sleep;
@@ -171,7 +183,7 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<Client, BuildError> {
-        let base = parse_base_url(&self.base_url)?;
+        let base = base_url::parse(&self.base_url)?;
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, auth_header(&self.key)?);
         let mut http = reqwest::Client::builder()
@@ -180,6 +192,9 @@ impl ClientBuilder {
             .connect_timeout(self.connect_timeout);
         if let Some(resolver) = self.resolver {
             http = http.dns_resolver2(resolver);
+        }
+        if let Some(choose) = self.proxy {
+            http = http.proxy(reqwest::Proxy::custom(move |url| choose(url)));
         }
         let http = http.build().map_err(|e| BuildError::Http {
             message: error_chain(&e),
@@ -194,35 +209,6 @@ impl ClientBuilder {
             retry: self.retry,
             sleep: self.sleep,
         })
-    }
-}
-
-fn parse_base_url(raw: &str) -> Result<Url, BuildError> {
-    let bad = |reason: String| BuildError::InvalidBaseUrl {
-        url: raw.to_owned(),
-        reason,
-    };
-    let mut url = Url::parse(raw.trim()).map_err(|e| bad(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
-        return Err(bad(text::BUILD_BAD_URL_SCHEME.to_owned()));
-    }
-    if url.scheme() == "http" && !is_loopback(&url) {
-        return Err(bad(text::BUILD_HTTP_NOT_LOCAL.to_owned()));
-    }
-    // The client adds `/public/v1` itself; accept an address copied with it.
-    let path = url.path().trim_end_matches('/').to_owned();
-    if let Some(prefix) = path.strip_suffix("/public/v1") {
-        url.set_path(if prefix.is_empty() { "/" } else { prefix });
-    }
-    Ok(url)
-}
-
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
     }
 }
 

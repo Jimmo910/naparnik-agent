@@ -90,7 +90,9 @@ fn print_settings(ctx: &Context, offline: bool) {
     );
     if !offline {
         println!("{}: {}", text::DOCTOR_SERVER, settings.base_url);
-        println!("{}", proxy::line(&ctx.env()));
+        for line in proxy::doctor_lines(&ctx.env(), &ctx.proxy, &settings.base_url) {
+            println!("{line}");
+        }
     }
     // The mode a session starts in without `--mode`: confirmations off imply full-auto.
     let confirmations = session::confirmations(false, settings.skip_all_confirmations);

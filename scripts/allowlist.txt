@@ -18,7 +18,7 @@ file crates/naparnik-core/src/engine.rs 1208
 file crates/naparnik-cli/src/commands/repl.rs 590
 file crates/naparnik-core/src/danger.rs 847
 file crates/naparnik-tools/src/onec/mod.rs 597
-file crates/naparnik-api/src/client.rs 639
+file crates/naparnik-api/src/client.rs 621
 file crates/naparnik-core/src/config/mod.rs 543
 file crates/naparnik-testkit/src/backend.rs 514
 file crates/naparnik-testkit/src/mock.rs 507

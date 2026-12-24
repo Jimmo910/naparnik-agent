@@ -381,6 +381,7 @@ mod tests {
             trusted_files: FilePins::new(),
             sandbox: Arc::clone(&sandbox),
             hidden_env: Vec::new(),
+            proxy: Arc::default(),
             roots: None,
             records: None,
             tools: naparnik_core::tool::WeakSharedTools::default(),

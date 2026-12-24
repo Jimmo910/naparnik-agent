@@ -59,6 +59,7 @@ async fn start_in(config: McpServerConfig, env: &[(&str, &str)], trusted: bool) 
             trusted_files: FilePins::new(),
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
+            proxy: Arc::default(),
         },
     )
     .await
@@ -264,6 +265,7 @@ async fn a_slow_server_does_not_hold_up_the_news_of_the_roots() {
             trusted_files: FilePins::new(),
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
+            proxy: Arc::default(),
         },
     )
     .await;

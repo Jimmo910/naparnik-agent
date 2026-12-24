@@ -53,7 +53,7 @@ pub fn describe_error(kind: ErrorKind, e: &str) -> String {
         ErrorKind::NotFound => format!("{} ({e})", text::NOT_FOUND_HINT),
         ErrorKind::Conflict => format!("{} ({e})", text::CONFLICT_HINT),
         ErrorKind::Network | ErrorKind::Timeout => {
-            let proxy = proxy::line(&SystemEnv);
+            let proxy = proxy::advice(&SystemEnv);
             format!("{e}. {}. {proxy}", text::NETWORK_HINT)
         }
         _ => e.to_owned(),
