@@ -688,6 +688,7 @@ impl State {
         self.title_by_user = resume.title_by_user;
         self.preamble_due = true;
         self.refresh_note = Some(model_text::RESUMED_NOTE);
+        self.rules_resumed();
         self.config.read_tracker.clear();
     }
 

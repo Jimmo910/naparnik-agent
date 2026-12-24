@@ -3,6 +3,16 @@
 use naparnik_core::protocol::Decision;
 
 use super::{Answer, parse_approval};
+use crate::text;
+
+/// The prompt of the next line after `typed`.
+pub(super) fn prompt_after(typed: &str) -> &'static str {
+    if typed.is_empty() {
+        text::REPL_PROMPT
+    } else {
+        text::REPL_CONTINUATION
+    }
+}
 
 /// Adds `line` to `acc`; `true` if it ends with `\` and the input goes on on the next line.
 pub fn continue_line(acc: &mut String, line: &str) -> bool {

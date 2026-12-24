@@ -279,6 +279,9 @@ pub const APPROVAL_COMMENT: &str = "Комментарий для модели (
 pub const ASKED_PROMPT: &str = "Номер ответа: ";
 /// An answer that came with the question: it was typed before the question could be read.
 pub const ANSWER_TOO_SOON: &str = "Ответ введён раньше, чем появился вопрос. Ответьте ещё раз.";
+/// An answer right after a line that was none.
+pub const ANSWER_AFTER_TEXT: &str =
+    "Перед ответом пришла другая строка, он мог быть концом вставки. Ответьте ещё раз.";
 /// Lines typed while a turn runs.
 pub const QUEUED: &str = "в очереди:";
 pub const QUEUE_SENT: &str = "передано модели:";

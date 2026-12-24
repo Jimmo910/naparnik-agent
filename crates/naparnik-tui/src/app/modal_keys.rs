@@ -89,7 +89,53 @@ impl App {
                 trust.select_leave();
             }
             self.approval_key(key, at, burst, fx);
-        } else if self.trust.is_some() {
+        } else if !burst && self.may_answer(key) {
+            self.held = Some((key, at));
+        } else {
+            return self.window_key(key, at, burst, fx);
+        }
+        true
+    }
+
+    /// The key would answer a question of a window (the approval has a rule of its own): pasted
+    /// text that the terminal types as keys may begin with it, so it waits in `held` first.
+    fn may_answer(&self, key: KeyEvent) -> bool {
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let asks_enter = self.trust.is_some() || self.rewind.is_open();
+        let asks_letter = self.resume.as_ref().is_some_and(|list| list.deleting);
+        match key.code {
+            KeyCode::Enter => asks_enter,
+            KeyCode::Char(_) => asks_letter && !chord,
+            _ => false,
+        }
+    }
+
+    /// Gives the key held back to its window once no other key followed it at once.
+    fn send_held(&mut self, now: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
+        let Some((_, at)) = self.held else {
+            return;
+        };
+        let typed = take_answer(&mut self.held, now, burst);
+        // The question may be gone or under an approval by now.
+        if let Some(key) = typed
+            && self.approval.is_none()
+            && self.may_answer(key)
+        {
+            self.window_key(key, at, false, fx);
+        }
+    }
+
+    /// Gives the key to the window that is open, but for the approval; `false`: none is.
+    fn window_key(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        burst: bool,
+        fx: &mut Vec<AppEffect>,
+    ) -> bool {
+        if self.trust.is_some() {
             self.trust_key(key, burst, fx);
         } else if self.resume.is_some() {
             self.resume_key(key, burst, fx);
@@ -124,6 +170,7 @@ impl App {
     }
 
     pub(super) fn send_pending(&mut self, now: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
+        self.send_held(now, burst, fx);
         let Some(approval) = &mut self.approval else {
             return;
         };

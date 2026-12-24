@@ -261,10 +261,12 @@ impl Repl {
                 Read::Interrupted | Read::Due => return Ok(Answered::Interrupted),
             };
             let decision = typed_decision(&line, kind, always, agent);
-            match self.reply(&line, decision, now().saturating_duration_since(asked)) {
+            let after = now().saturating_duration_since(asked);
+            match self.term.reply(&line, decision, after) {
                 Reply::Answer(decision) => break decision,
                 Reply::Message => self.typed_in_turn(&line)?,
                 Reply::TooSoon => eprintln!("{}", text::ANSWER_TOO_SOON),
+                Reply::EndOfPaste => eprintln!("{}", text::ANSWER_AFTER_TEXT),
                 Reply::Again => {}
             }
             asked = now();

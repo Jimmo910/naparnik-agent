@@ -19,7 +19,8 @@
 //! where Enter in the input field is a line break and nothing answers a dialog; the approval
 //! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
 //! after it was first seen, so keys in flight when it opened are dropped (not given to the input
-//! field either); an answer is sent once no key follows it within [`BURST_GAP`].
+//! field either); an answer is sent once no key follows it within [`BURST_GAP`], and so are the
+//! answers to the deletion question of `/resume`, to `/trust` and to `/rewind`.
 
 mod appearance;
 mod approval;
@@ -226,6 +227,9 @@ pub struct App {
     quit_armed: Option<Option<Instant>>,
     /// When the last key was read (for bursts).
     last_key: Option<Instant>,
+    /// A key that would answer the question of a window and when it was read: given to the window
+    /// once no key follows it within [`BURST_GAP`].
+    held: Option<(KeyEvent, Instant)>,
     loops: loops::Loops,
     queue: queue::Queue,
     background: naparnik_core::background::Background,
@@ -281,6 +285,7 @@ impl App {
             last_tick: None,
             quit_armed: None,
             last_key: None,
+            held: None,
             loops: loops::Loops::default(),
             queue: queue::Queue::default(),
             background: Default::default(),

@@ -5,7 +5,7 @@ the `pyte` terminal emulator (which answers cursor position queries, `ESC[6n`, a
 Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which starts the scripted
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
-     "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "field"}
+     "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -29,8 +29,10 @@ Scenarios:
   the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and
   on, the second time typed while the program is stopped for 0.5 s, as on a loaded machine; Ctrl+D or
   SIGTERM ends with the mouse reporting off before the main screen is back.
-- line-queue: the line dialogue (`TERM=dumb`): a line typed while the answer streams and one typed at
-  the approval question wait for the model, only `y` answers the question.
+- line-queue: the line dialogue (`TERM=dumb`): a line typed while the answer streams and one pasted at
+  the approval question wait for the model; the `y` that ends the paste and is sent with the next
+  Enter does not answer the question, a typed one does.
+- line-trust: the same paste at the trust question of the line dialogue.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
   terminal in raw mode, the screen is drawn again with its text and the terminal is in cooked mode
@@ -666,11 +668,44 @@ def mouse_off(cfg):
         raise
 
 
+def paste_with_y(tui, line, taken):
+    """Pastes `line` and `y` without a line break after it at an open question of the line dialogue,
+    then presses Enter: the `y` must not answer. `taken`: what shows that `line` was read."""
+    # An answer right after the question would not count anyway.
+    tui.pump(0.8)
+    tui.keys(f"{line}\ry".encode())
+    if taken:
+        tui.wait_for(taken, 5)
+    tui.pump(0.8)
+    tui.enter()
+    tui.wait_for("мог быть концом вставки", 5)
+    tui.pump(0.8)
+
+
+def line_trust(cfg):
+    cfg["env"]["TERM"] = "dumb"
+    tui = Tui(cfg, 100, 40)
+    try:
+        tui.wait_for("[q] Выйти", 20)
+        paste_with_y(tui, "первая строка", None)
+        tui.type("n\r")
+        tui.wait_for("/help", 20)
+        tui.type("/quit\r")
+        code = tui.wait_exit(10)
+        check(code == 0, f"exit code {code}, expected 0")
+        return {"screen": tui.text(), "exit_code": code}
+    except Failure:
+        tui.show("failure")
+        tui.kill()
+        raise
+
+
 def line_queue(cfg):
     cfg["env"]["TERM"] = "dumb"
     tui = Tui(cfg, 100, 40)
     try:
         tui.wait_for("[q] Выйти", 20)
+        tui.pump(0.8)
         tui.type("n\r")
         tui.wait_for("/help", 20)
         tui.type("Проверь сборку\r")
@@ -678,11 +713,7 @@ def line_queue(cfg):
         tui.type("только без тестов\r")
         tui.wait_for("в очереди: только без тестов", 5)
         tui.wait_for("Разрешить?", 20)
-        tui.pump(0.8)
-        tui.type("и коротко ответь\r")
-        tui.wait_for("в очереди: и коротко ответь", 5)
-        # An answer right after the prompt was repeated would not count.
-        tui.pump(0.8)
+        paste_with_y(tui, "и коротко ответь", "в очереди: и коротко ответь")
         tui.type("y\r")
         tui.wait_for("передано модели: и коротко ответь", 20)
         tui.wait_for("Учтено.", 20)
@@ -758,7 +789,8 @@ def main():
         cfg = json.load(f)
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
-                 "mouse-off": mouse_off, "line-queue": line_queue, "field": field}
+                 "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
+                 "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
     except Failure as e:
