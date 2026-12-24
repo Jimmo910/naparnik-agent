@@ -20,6 +20,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpResponseLimits,
 };
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use super::Address;
 use super::renewal::{Renewal, Step};
@@ -42,6 +43,8 @@ pub(crate) struct SignedInClient {
     records: Records,
     address: Address,
     renewal: Renewal,
+    /// [`Self::until`].
+    closed: CancellationToken,
 }
 
 /// The sign-in of a connection.
@@ -97,7 +100,15 @@ impl SignedInClient {
             records,
             address,
             renewal,
+            closed: CancellationToken::new(),
         }
+    }
+
+    /// For the connection that ends with `closed`: no message is sent after that. `rmcp` itself does not look
+    /// at it before the handshake is over, so a start that was given up would go on when its token comes.
+    pub(crate) fn until(mut self, closed: CancellationToken) -> Self {
+        self.closed = closed;
+        self
     }
 
     /// The token for a request, or the one to go on with after the server has refused the token `refused`
@@ -223,7 +234,7 @@ impl StreamableHttpClient for SignedInClient {
         headers: Headers,
         limits: StreamableHttpResponseLimits,
     ) -> Answer<StreamableHttpPostResponse> {
-        self.request(|token| {
+        let answer = self.request(|token| {
             self.http.post_message_with_response_limits(
                 Arc::clone(&uri),
                 message.clone(),
@@ -232,10 +243,15 @@ impl StreamableHttpClient for SignedInClient {
                 headers.clone(),
                 limits,
             )
-        })
-        .await
+        });
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(StreamableHttpError::TransportChannelClosed),
+            answer = answer => answer,
+        }
     }
 
+    /// Sent when the connection is closed already.
     async fn delete_session(
         &self,
         uri: Arc<str>,

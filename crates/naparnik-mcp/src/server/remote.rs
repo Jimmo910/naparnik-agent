@@ -11,9 +11,10 @@ use naparnik_core::config::{EnvTemplate, McpTransport};
 use rmcp::service::{ClientInitializeError, ServiceError, ServiceExt as _};
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::{
-    StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpClientTransportConfig, StreamableHttpClientWorker, StreamableHttpError,
 };
-use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
+use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, WorkerTransport};
+use tokio_util::sync::CancellationToken;
 
 use super::stream::Streams;
 use super::{Conn, Live, McpServerState, Server, install_tls_provider};
@@ -125,8 +126,13 @@ impl Server {
         self.set_tried_sign_in(mark.filter(|_| with_sign_in));
         let served = match signed_in {
             Some(signed_in) => {
-                let transport = StreamableHttpClientTransport::with_client(signed_in, config);
-                client.serve(transport).await
+                // Given up, the start drops the transport, which cancels this.
+                let closed = CancellationToken::new();
+                let signed_in = signed_in.until(closed.clone());
+                let worker = StreamableHttpClientWorker::new(signed_in, config);
+                client
+                    .serve(WorkerTransport::spawn_with_ct(worker, closed))
+                    .await
             }
             None => {
                 let http = oauth::mcp_client(&self.context.proxy)?;
