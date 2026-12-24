@@ -7,7 +7,7 @@ use naparnik_core::protocol::Op;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::lines::{truncate, wrap_all, wrap_hanging};
+use super::lines::{truncate_keeping_end, wrap_all, wrap_hanging};
 use super::startup::Startup;
 use super::tools::history_indentation;
 use super::{App, AppEffect};
@@ -22,6 +22,8 @@ pub(super) use select::Mouse;
 pub struct LayoutHistoryLine {
     pub line: Line<'static>,
     pub continuation: u16,
+    /// One row cut to the width, not wrapped: a call line, whose last span (its result mark)
+    /// is kept.
     pub truncate: bool,
 }
 
@@ -82,7 +84,7 @@ impl Transcript {
     fn add_rows(&mut self, block: usize, opts: RenderOptions) {
         let rows = match &self.blocks[block] {
             Block::Plain(line) if self.truncated.contains(&block) => {
-                vec![truncate(line.clone(), self.width)]
+                vec![truncate_keeping_end(line.clone(), self.width)]
             }
             Block::Plain(line) => {
                 let continuation = self.hanging.get(&block).copied().unwrap_or_default();

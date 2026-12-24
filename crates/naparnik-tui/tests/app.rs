@@ -397,6 +397,43 @@ fn grouped_history_line() {
     );
 }
 
+/// A call line too long for the window is cut before its result mark, which stays: in the
+/// history of the inline screen, and on the full screen at a wide and a narrow window.
+#[test]
+fn a_long_call_line_keeps_its_result_mark() {
+    let command = format!("Get-Content '{}'", "x".repeat(200));
+    let expected = |width: u16, tail: &str| {
+        let kept = usize::from(width) - tail.width() - 1;
+        let line = format!("● run_command {command}");
+        let head: String = line.chars().take(kept).collect();
+        format!("{head}…{tail}")
+    };
+    for (status, tail) in [
+        (CallStatus::Rejected, " ✗ отклонено"),
+        (CallStatus::Ok, " ✓"),
+    ] {
+        for width in [40, 120] {
+            let mut inline = app(width);
+            ev(&mut inline, Event::TurnStarted);
+            ev(&mut inline, started("c1", "run_command", &command));
+            let fx = inline.handle(AppInput::Engine(finished("c1", status, "нет")));
+            assert_eq!(history(&fx)[0], expected(width, tail));
+        }
+        // The full screen keeps the whole line and cuts it anew at every width.
+        let mut full = app(120);
+        full.set_adaptive_screen(true);
+        full.handle(AppInput::Engine(Event::TurnStarted));
+        full.handle(AppInput::Engine(started("c1", "run_command", &command)));
+        full.handle(AppInput::Engine(finished("c1", status, "нет")));
+        for width in [120, 40] {
+            full.handle(AppInput::Resize(width, 20));
+            let shown = screen(&full, width, 20);
+            let row = expected(width, tail);
+            assert!(shown.lines().any(|line| line == row), "{row}\n{shown}");
+        }
+    }
+}
+
 #[test]
 fn an_edit_shows_its_diff_capped_at_40_lines() {
     let mut app = app(60);
