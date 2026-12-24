@@ -3,8 +3,14 @@
 
 #![cfg(test)]
 
-use naparnik_core::session::{journal_path, read_journal};
+use naparnik_core::protocol::{CallStatus, Event, Op, ToolKind};
+use naparnik_core::rewind;
+use naparnik_core::session::{
+    Journal, JournalSink as _, JournalWriter, SessionMeta, StoppedAt, journal_path, read_journal,
+};
+use naparnik_core::user_question::UserQuestion;
 
+use super::super::sessions::{MAX_HISTORY, replay};
 use super::*;
 
 impl Client {
@@ -119,6 +125,133 @@ async fn an_answer_cut_by_the_network_has_one_note_in_the_history() {
     })
     .await;
     server.verify();
+}
+
+/// A session written record by record.
+struct Written {
+    place: Place,
+    journal: JournalWriter,
+}
+
+impl Written {
+    fn new() -> Self {
+        let place = Place::new();
+        let (cwd, base) = (place.project(), "https://example.invalid".to_owned());
+        let meta = SessionMeta::new(cwd.clone(), cwd, base);
+        let journal = JournalWriter::create(&place.data(), &meta).unwrap();
+        Self { place, journal }
+    }
+
+    fn event(&mut self, event: &Event) {
+        self.journal.event(event).unwrap();
+    }
+
+    fn turn(&mut self, message: &str) {
+        self.event(&Event::TurnStarted);
+        self.event(&Event::UserMessage {
+            text: message.into(),
+        });
+    }
+
+    fn cut(&mut self, text: &str) {
+        let place = StoppedAt::default();
+        self.journal.cut_answer(text, &place).unwrap();
+    }
+
+    fn network_error(&mut self) {
+        self.event(&Event::Error {
+            kind: naparnik_api::ErrorKind::Network,
+            message: "сбой".into(),
+        });
+    }
+
+    fn read(&self) -> Journal {
+        read_journal(self.journal.path().unwrap()).unwrap()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let updates = replay(&self.read(), &self.place.project(), MAX_HISTORY);
+        updates.iter().map(|u| text_of(u).to_owned()).collect()
+    }
+}
+
+const STOPPED: &str = "\n\n> Прервано.";
+
+#[test]
+fn every_cut_turn_has_its_note_wherever_its_record_stands() {
+    let mut session = Written::new();
+    session.turn("раз");
+    session.cut("Нача");
+    // The last record of the journal.
+    let first = ["раз", "Нача", STOPPED];
+    assert_eq!(session.texts(), first);
+    session.network_error();
+    session.turn("два");
+    // Nothing of the answer was shown.
+    session.cut("");
+    session.event(&Event::TurnInterrupted);
+    let both = ["раз", "Нача", STOPPED, "два", STOPPED];
+    assert_eq!(session.texts(), both);
+
+    let back = rewind::Request {
+        message: 1,
+        to: Some(rewind::Place {
+            conversation: CONVERSATION.into(),
+            parent: None,
+            preamble: false,
+        }),
+        files: Vec::new(),
+    };
+    session.journal.op(&Op::Rewind(Box::new(back))).unwrap();
+    assert_eq!(session.texts(), first);
+}
+
+#[test]
+fn a_refused_plan_has_no_note() {
+    let mut session = Written::new();
+    session.turn("план");
+    session.event(&Event::ToolCallStarted {
+        call_id: "c1".into(),
+        name: "present_plan".into(),
+        summary: String::new(),
+        kind: ToolKind::Client,
+    });
+    let plan = "1. Шаг".to_owned();
+    session.event(&Event::Question {
+        request_id: 1,
+        call_id: Some("c1".into()),
+        question: UserQuestion::Plan { plan },
+    });
+    session.event(&Event::ToolCallFinished {
+        call_id: "c1".into(),
+        status: CallStatus::Rejected,
+        output_preview: "План не утверждён".into(),
+        missing: false,
+    });
+    session.event(&Event::TurnInterrupted);
+    // The message and the call.
+    assert_eq!(session.texts(), ["план", ""]);
+}
+
+/// Taken from the saved conversation after a cut: the terminal says the same when it goes on.
+#[test]
+fn an_answer_that_may_be_cut_has_a_note_of_its_own() {
+    let mut session = Written::new();
+    session.turn("раз");
+    session.event(&Event::AssistantMessage {
+        uuid: "a1".into(),
+        text: "Ответ".into(),
+        tool_calls: Vec::new(),
+        perhaps_cut: true,
+    });
+    session.network_error();
+    let note = "\n\n> Связь оборвалась, ответ может быть неполным.";
+    assert_eq!(session.texts(), ["раз", "Ответ", note]);
+    let recap = crate::history::recap_text(&session.read());
+    assert!(
+        recap.ends_with("Напарник: Ответ (может быть неполным)\n"),
+        "{recap}"
+    );
 }
 
 #[tokio::test]

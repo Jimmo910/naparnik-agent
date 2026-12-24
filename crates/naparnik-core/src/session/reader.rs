@@ -1,4 +1,4 @@
-//! Reading journals back: one journal, summaries for front ends, recap, retention.
+//! Reading journals back: one journal, summaries for front ends, retention.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -24,9 +24,6 @@ pub const SUMMARY_HEAD_BYTES: u64 = 256 * 1024;
 /// ... and at most this many from its end (the last state line).
 pub const SUMMARY_TAIL_BYTES: u64 = 1024 * 1024;
 
-/// How many user messages [`recap`] returns.
-pub const RECAP_USER_MESSAGES: usize = 3;
-
 /// A journal that cannot be used at all (a bad middle line is only a [`JournalWarning`]).
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -49,8 +46,8 @@ pub struct JournalWarning {
 
 /// An op, event, `/rewind`, diagnostics or cut answer line of a journal. Nothing is restored from the
 /// diagnostics: they are what the service reported about a message. A cut answer is what was shown of
-/// one the user stopped or the network cut: for the user only, the model knows what the service has
-/// kept.
+/// one the user stopped, or the network or an error of the service cut: for the user only, the model
+/// knows what the service has kept.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalRecord {
     Op {
@@ -122,17 +119,6 @@ impl JournalSummary {
             .and_then(|s| s.title.as_deref())
             .filter(|t| !t.trim().is_empty())
     }
-}
-
-/// The end of a session shown on resume.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Recap {
-    /// The last [`RECAP_USER_MESSAGES`] user messages, oldest first (uncut).
-    pub user_messages: Vec<String>,
-    /// The text of the last assistant message with text (uncut).
-    pub assistant_text: Option<String>,
-    /// That message was stopped or cut: its text is what was shown of it.
-    pub answer_cut: bool,
 }
 
 pub(super) enum Line {

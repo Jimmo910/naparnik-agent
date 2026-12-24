@@ -113,6 +113,7 @@ impl State {
                     uuid: answer.uuid,
                     text: answer.text,
                     tool_calls: Vec::new(),
+                    perhaps_cut: false,
                 });
                 if calls {
                     self.show_warning(text::NO_TOOLS);

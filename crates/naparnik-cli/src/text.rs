@@ -389,8 +389,6 @@ pub const SESSION_LONG_START: &str = "(первое сообщение слиш�
 pub const RECAP_TITLE: &str = "Продолжение сессии";
 pub const RECAP_USER: &str = "Вы:";
 pub const RECAP_ASSISTANT: &str = "Напарник:";
-/// After the text of an answer the user stopped or the network cut.
-pub const RECAP_CUT: &str = " (прервано)";
 pub const RECAP_EMPTY: &str = "(сообщений нет)";
 /// "ходов: N" in a line of the TUI's `/resume` list.
 pub const RESUME_TURNS: &str = "ходов:";

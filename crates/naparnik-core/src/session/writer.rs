@@ -103,7 +103,7 @@ struct DiagnosticsLine<'a> {
     diagnostics: &'a Diagnostics,
 }
 
-/// Where in the conversation the user stopped an answer or the network cut it.
+/// Where in the conversation an answer was stopped by the user or cut by the network or an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppedAt {
     /// The last message the program knew then: the next one is sent under it.
@@ -118,7 +118,7 @@ pub struct StoppedAt {
     pub accepted: Vec<String>,
 }
 
-/// An answer the user stopped or the network cut: what was shown of it, and its place.
+/// An answer that was stopped or cut: what was shown of it, and its place.
 #[derive(Serialize, Deserialize)]
 pub(super) struct CutAnswer {
     pub(super) text: String,

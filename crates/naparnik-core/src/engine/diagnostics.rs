@@ -11,7 +11,8 @@
 //! stopped while the service ran a server tool, the tail is the result of that call, right under the
 //! message with the call. In doubt the user is warned, and so when the next answer is stopped too or
 //! fails: nothing more is asked of the service then. An answer that the network has cut counts as
-//! stopped if it could not be taken from the conversation ([`super::recover`]).
+//! stopped if it could not be taken from the conversation ([`super::recover`]), and so does one that
+//! had begun and ended with an error of the service.
 
 mod text;
 
@@ -40,7 +41,7 @@ pub(super) struct Reported {
     ignored: bool,
     /// The calls answered or dropped last: a report on them comes when they are not pending any more.
     calls: Vec<ToolCall>,
-    /// The user stopped the last answer, or the network cut it; forgotten after the next message has
+    /// The last answer was stopped or cut; forgotten after the next message has
     /// been answered.
     pub(super) stopped: Option<StoppedAt>,
     /// The message went behind this one, perhaps the stopped answer.

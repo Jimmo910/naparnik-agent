@@ -119,6 +119,7 @@ async fn a_saved_answer_is_shown_as_perhaps_cut() {
             uuid: "a1".into(),
             text: "Готово.".into(),
             tool_calls: Vec::new(),
+            perhaps_cut: true,
         }));
         assert_eq!(streamed(&events), shown);
         assert_eq!(notices(&events), 1, "{events:?}");

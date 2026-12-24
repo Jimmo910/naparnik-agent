@@ -16,7 +16,8 @@ use naparnik_core::engine::{Engine, EngineConfig, ResumeState};
 use naparnik_core::protocol::{Event, Op, Risk};
 use naparnik_core::rewind::{Place, Request};
 use naparnik_core::session::{
-    JournalRecord, JournalWriter, SessionMeta, StoppedAt, list_journal_files, read_journal,
+    AnswerEnd, JournalRecord, JournalWriter, SessionMeta, StoppedAt, list_journal_files,
+    read_journal, recap,
 };
 use naparnik_testkit::{BackendCall, ScriptedBackend, ScriptedStream, SseBuilder};
 use serde_json::{Value, json};
@@ -809,7 +810,63 @@ fn cut_texts(data: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The answer is taken from the conversation after the cut: nothing is left of the stop.
+/// The end of the last answer in the only journal under `data`, as the recap has it.
+fn answer_end(data: &Path) -> AnswerEnd {
+    recap(&read_journal(&list_journal_files(data)[0].path).unwrap()).answer_end
+}
+
+/// An error packet behind the first words: what was shown is kept, and the next message goes behind
+/// what the service kept without a warning.
+#[tokio::test]
+async fn an_answer_that_ends_with_an_error_is_kept_as_cut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (user, assistant) = (id("u1"), id("a1"));
+    let failed = SseBuilder::new()
+        .user_echo(&user, None)
+        .assistant_start(&assistant, &user)
+        .text(&assistant, "Нача")
+        .error("llm", "модель недоступна");
+    let script = ScriptedBackend::new();
+    script.expect_create("conv-1").expect_send(failed);
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    fail_the_turn(&mut h).await;
+    h.finish().await;
+    assert_eq!(cut_texts(tmp.path()), ["Нача"]);
+    assert_eq!(answer_end(tmp.path()), AnswerEnd::Cut);
+    let state = state_left(tmp.path());
+    let place = StoppedAt {
+        leaf: Some(user),
+        answer: Some(assistant),
+        accepted: Vec::new(),
+    };
+    assert_eq!(state.stopped, Some(place));
+    let events = first_after_resume(state, "a1", Vec::new()).await;
+    assert_eq!(warnings(&events), Vec::<&str>::new());
+}
+
+/// An error packet before the answer begins, and one behind a whole answer: nothing was cut.
+#[tokio::test]
+async fn an_error_outside_an_answer_cuts_nothing() {
+    let echo = SseBuilder::new().user_echo(&id("u1"), None);
+    for stream in [echo, answer(None, json!(null), "u1", "a1")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = ScriptedBackend::new();
+        script
+            .expect_create("conv-1")
+            .expect_send(stream.error("llm", "модель недоступна"));
+        let mut h = start(script, tmp.path()).await;
+        h.input("раз");
+        fail_the_turn(&mut h).await;
+        h.finish().await;
+        assert_eq!(cut_texts(tmp.path()), Vec::<String>::new());
+        assert_eq!(answer_end(tmp.path()), AnswerEnd::Whole);
+        assert_eq!(state_left(tmp.path()).stopped, None);
+    }
+}
+
+/// The answer is taken from the conversation after the cut: nothing is left of the stop, and the
+/// journal says that the answer may be cut.
 #[tokio::test]
 async fn a_recovered_answer_leaves_no_place_of_a_stop() {
     let tmp = tempfile::tempdir().unwrap();
@@ -827,6 +884,7 @@ async fn a_recovered_answer_leaves_no_place_of_a_stop() {
     fail_the_turn(&mut h).await;
     h.finish().await;
     assert_eq!(cut_texts(tmp.path()), Vec::<String>::new());
+    assert_eq!(answer_end(tmp.path()), AnswerEnd::PerhapsCut);
     let state = state_left(tmp.path());
     assert_eq!(state.leaf_uuid, Some(id("a1")));
     assert_eq!(state.stopped, None);

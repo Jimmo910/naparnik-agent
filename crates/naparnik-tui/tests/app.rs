@@ -208,6 +208,7 @@ fn message(text: &str, calls: &[(&str, &str)]) -> Event {
                 arguments: "{}".into(),
             })
             .collect(),
+        perhaps_cut: false,
     }
 }
 

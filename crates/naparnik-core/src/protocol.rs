@@ -253,6 +253,10 @@ pub enum Event {
         uuid: String,
         text: String,
         tool_calls: Vec<ToolCallInfo>,
+        /// Taken from the saved conversation after a cut, and nothing tells whether it is whole. Not
+        /// written when false (and absent from older journals).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        perhaps_cut: bool,
     },
     ToolCallStarted {
         call_id: String,
@@ -529,8 +533,18 @@ mod tests {
                     name: "read_file".into(),
                     arguments: "{}".into(),
                 }],
+                perhaps_cut: false,
             },
             r#"{"type":"assistant_message","uuid":"a1","text":"t","tool_calls":[{"id":"c1","name":"read_file","arguments":"{}"}]}"#,
+        );
+        same(
+            Event::AssistantMessage {
+                uuid: "a1".into(),
+                text: "t".into(),
+                tool_calls: Vec::new(),
+                perhaps_cut: true,
+            },
+            r#"{"type":"assistant_message","uuid":"a1","text":"t","tool_calls":[],"perhaps_cut":true}"#,
         );
         same(
             Event::ToolCallStarted {

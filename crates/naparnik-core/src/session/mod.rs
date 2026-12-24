@@ -26,7 +26,7 @@ mod writer;
 pub use archive::{
     ARCHIVE_EXT, RESTORED_EXT, archive, archive_path, is_archived, restored_path, unarchive,
 };
-pub use branch::recap;
+pub use branch::{AnswerEnd, RECAP_USER_MESSAGES, Recap, recap};
 pub use export::{last_answer, last_code_block, markdown};
 pub use fork::{conversation_in_use, fork_journal};
 pub use id::{
@@ -36,9 +36,9 @@ pub use id::{
 pub use lock::{LOCK_EXT, LockError, LockInfo, SessionLock, lock_path};
 pub use reader::{
     Journal, JournalError, JournalFile, JournalRecord, JournalSummary, JournalWarning,
-    RECAP_USER_MESSAGES, Recap, SUMMARY_HEAD_BYTES, SUMMARY_TAIL_BYTES, expired_sessions,
-    find_session, latest_for_project, list_archived_sessions, list_journal_files, list_sessions,
-    read_journal, remove_journal_files, same_base_url, summarize,
+    SUMMARY_HEAD_BYTES, SUMMARY_TAIL_BYTES, expired_sessions, find_session, latest_for_project,
+    list_archived_sessions, list_journal_files, list_sessions, read_journal, remove_journal_files,
+    same_base_url, summarize,
 };
 pub use time::{format_compact, format_rfc3339};
 pub use writer::{
@@ -92,8 +92,8 @@ pub trait JournalSink: Send {
     fn diagnostics(&mut self, _diagnostics: &Diagnostics) -> std::io::Result<()> {
         Ok(())
     }
-    /// The user stopped an answer or the network cut it: `text` is what was shown of it, maybe
-    /// nothing. A sink may ignore it.
+    /// The user stopped an answer, or the network or an error of the service cut it: `text` is what
+    /// was shown of it, maybe nothing. A sink may ignore it.
     fn cut_answer(&mut self, _text: &str, _place: &StoppedAt) -> std::io::Result<()> {
         Ok(())
     }

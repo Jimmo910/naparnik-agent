@@ -1,8 +1,44 @@
 //! What is left of a session after the rewinds of its conversation ([`crate::rewind`]).
 
-use super::reader::{Journal, JournalRecord, RECAP_USER_MESSAGES, Recap};
+use super::reader::{Journal, JournalRecord};
+use super::text;
 use crate::prompts::shown;
 use crate::protocol::{Event, Op};
+
+/// How many user messages [`recap`] returns.
+pub const RECAP_USER_MESSAGES: usize = 3;
+
+/// The end of a session shown on resume.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Recap {
+    /// The last [`RECAP_USER_MESSAGES`] user messages, oldest first (uncut).
+    pub user_messages: Vec<String>,
+    /// The text of the last assistant message with text (uncut).
+    pub assistant_text: Option<String>,
+    pub answer_end: AnswerEnd,
+}
+
+/// Whether an answer of the model in a journal is whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnswerEnd {
+    #[default]
+    Whole,
+    /// Taken from the saved conversation after a cut ([`Event::AssistantMessage`]).
+    PerhapsCut,
+    /// Stopped or cut: the text is what was shown of it ([`JournalRecord::CutAnswer`]).
+    Cut,
+}
+
+impl AnswerEnd {
+    /// What the recap says behind the text; nothing of a whole answer.
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Whole => "",
+            Self::PerhapsCut => text::RECAP_PERHAPS_CUT,
+            Self::Cut => text::RECAP_CUT,
+        }
+    }
+}
 
 impl Journal {
     /// The records of the branch that is left after the rewinds of the conversation
@@ -86,19 +122,28 @@ pub fn recap(journal: &Journal) -> Recap {
     Recap {
         user_messages: users[skip..].iter().map(|s| (*s).to_owned()).collect(),
         assistant_text: answer.map(|(text, _)| text.to_owned()),
-        answer_cut: answer.is_some_and(|(_, cut)| cut),
+        answer_end: answer.map(|(_, end)| end).unwrap_or_default(),
     }
 }
 
-/// The text of an answer of the model, if the record has one, and whether it was stopped or cut.
-fn answer(record: &JournalRecord) -> Option<(&str, bool)> {
-    let (text, cut) = match record {
+/// The text of an answer of the model, if the record has one, and how it ended.
+fn answer(record: &JournalRecord) -> Option<(&str, AnswerEnd)> {
+    let (text, end) = match record {
+        JournalRecord::Event {
+            event:
+                Event::AssistantMessage {
+                    text,
+                    perhaps_cut: true,
+                    ..
+                },
+            ..
+        } => (text.as_str(), AnswerEnd::PerhapsCut),
         JournalRecord::Event {
             event: Event::AssistantMessage { text, .. },
             ..
-        } => (text.as_str(), false),
-        JournalRecord::CutAnswer { text, .. } => (text.as_str(), true),
+        } => (text.as_str(), AnswerEnd::Whole),
+        JournalRecord::CutAnswer { text, .. } => (text.as_str(), AnswerEnd::Cut),
         _ => return None,
     };
-    (!text.trim().is_empty()).then_some((text, cut))
+    (!text.trim().is_empty()).then_some((text, end))
 }

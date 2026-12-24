@@ -473,6 +473,7 @@ mod tests {
             uuid: "a".into(),
             text: text.into(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }
     }
 

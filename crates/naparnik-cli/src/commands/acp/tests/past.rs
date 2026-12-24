@@ -25,6 +25,7 @@ fn answer(text: &str, tool_calls: Vec<ToolCallInfo>) -> Event {
         uuid: "a".into(),
         text: text.into(),
         tool_calls,
+        perhaps_cut: false,
     }
 }
 
