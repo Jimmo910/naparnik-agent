@@ -797,6 +797,41 @@ async fn a_resumed_session_remembers_the_stopped_answer() {
     assert_eq!(warnings(&events), Vec::<&str>::new());
 }
 
+/// The shown texts of the answers that the only journal under `data` has as stopped or cut.
+fn cut_texts(data: &Path) -> Vec<String> {
+    let journal = read_journal(&list_journal_files(data)[0].path).unwrap();
+    let records = journal.records.into_iter();
+    records
+        .filter_map(|r| match r {
+            JournalRecord::CutAnswer { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The answer is taken from the conversation after the cut: nothing is left of the stop.
+#[tokio::test]
+async fn a_recovered_answer_leaves_no_place_of_a_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let whole = ConversationMessage {
+        content: json!({"content": "Начало и конец."}),
+        ..saved("a1", Some("u1"), "assistant")
+    };
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(begun(None, "u1", "a1").cut_after(3))
+        .expect_saved(vec![saved("u1", None, "user"), whole]);
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    fail_the_turn(&mut h).await;
+    h.finish().await;
+    assert_eq!(cut_texts(tmp.path()), Vec::<String>::new());
+    let state = state_left(tmp.path());
+    assert_eq!(state.leaf_uuid, Some(id("a1")));
+    assert_eq!(state.stopped, None);
+}
+
 /// The program was closed after a cut whose look failed: the journal has the place too.
 #[tokio::test]
 async fn a_resumed_session_remembers_the_answer_cut_by_the_network() {
@@ -810,6 +845,7 @@ async fn a_resumed_session_remembers_the_answer_cut_by_the_network() {
     h.input("раз");
     fail_the_turn(&mut h).await;
     h.finish().await;
+    assert_eq!(cut_texts(tmp.path()), ["Нача"]);
     let state = state_left(tmp.path());
     let place = StoppedAt {
         leaf: Some(id("u1")),

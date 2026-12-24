@@ -93,14 +93,13 @@ pub(super) fn replay(journal: &Journal, cwd: &Path, limit: usize) -> Vec<Value> 
         updates: Vec::new(),
         calls: HashMap::new(),
         before_turn: 0,
+        noted: false,
         open_plan: None,
     };
     for record in journal.branch() {
         match record {
             JournalRecord::Event { event, .. } => replay.event(event),
-            JournalRecord::CutAnswer { text, .. } if !text.trim().is_empty() => {
-                replay.say(AGENT, text);
-            }
+            JournalRecord::CutAnswer { text, .. } => replay.cut_answer(text),
             JournalRecord::Op {
                 op: Op::NewConversation,
                 ..
@@ -118,6 +117,8 @@ struct Replay {
     calls: HashMap<String, usize>,
     /// How many updates there were before the turn.
     before_turn: usize,
+    /// The turn has its note of a stop.
+    noted: bool,
     /// The call whose plan the user has not approved or sent back.
     open_plan: Option<String>,
 }
@@ -128,9 +129,11 @@ impl Replay {
         match event {
             Event::TurnStarted => {
                 self.before_turn = self.updates.len();
+                self.noted = false;
                 self.open_plan = None;
             }
-            Event::TurnInterrupted => self.stopped(),
+            // Leaving a plan stops the turn too: the call says so.
+            Event::TurnInterrupted if self.open_plan.is_none() => self.mark_stopped(),
             Event::Question {
                 call_id: Some(call_id),
                 ..
@@ -166,11 +169,20 @@ impl Replay {
         }
     }
 
-    /// The user stopped the turn. Leaving a plan stops it too: the call says so. Nothing is said of a
-    /// turn that shows nothing: it was stopped before its message was sent. The line breaks are for a
-    /// client that does not keep two messages in a row apart.
-    fn stopped(&mut self) {
-        if self.open_plan.is_none() && self.updates.len() > self.before_turn {
+    /// What was shown of an answer that was stopped or cut, with the note: whatever ends the turn.
+    fn cut_answer(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.say(AGENT, text);
+        }
+        self.mark_stopped();
+    }
+
+    /// The note of a stop, one a turn. Nothing is said of a turn that shows nothing: it was stopped
+    /// before its message was sent. The line breaks are for a client that does not keep two
+    /// messages in a row apart.
+    fn mark_stopped(&mut self) {
+        if !self.noted && self.updates.len() > self.before_turn {
+            self.noted = true;
             self.say(AGENT, &format!("\n\n> {}", text::STOPPED));
         }
     }
