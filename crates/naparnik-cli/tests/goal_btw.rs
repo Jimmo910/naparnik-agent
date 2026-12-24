@@ -44,6 +44,8 @@ impl Home {
             .env("HOME", self.dir("home"))
             .env("NAPARNIK_API_KEY", "fake-key-goal")
             .env("NAPARNIK_BASE_URL", server.url())
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .arg("--no-tui");
         cmd
     }

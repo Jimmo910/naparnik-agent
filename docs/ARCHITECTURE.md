@@ -62,11 +62,11 @@ naparnik-agent/
     naparnik-cli/             исполняемый файл `naparnik`: разбор аргументов, exec, простой REPL
     naparnik-tui/             интерфейс на ratatui
     naparnik-mcp/             клиент MCP: внешние серверы (stdio, streamable HTTP) и их инструменты
-    naparnik-winsandbox/      вызовы Windows для песочницы команд и раскладок клавиатуры; единственный крейт с `unsafe`
+    naparnik-winsandbox/      вызовы Windows для песочницы команд, раскладок клавиатуры и настроек прокси; единственный крейт с `unsafe`
   docs/
 ```
 
-Зависимости между крейтами: `cli -> tui -> core -> api`; `tools -> core`; `tools -> winsandbox` и `tui -> winsandbox` (только Windows); `mcp -> core`;
+Зависимости между крейтами: `cli -> tui -> core -> api`; `tools -> core`; `tools -> winsandbox`, `tui -> winsandbox` и `cli -> winsandbox` (только Windows); `mcp -> core`;
 `cli -> tools`; `cli -> mcp`; `testkit` - только dev-зависимость. `core` не знает ни про терминал, ни
 про конкретные инструменты, ни про MCP: инструменты MCP приходят в реестр как обычные `Tool`.
 
@@ -859,9 +859,28 @@ macOS и `/proc/<pid>/environ` на Linux): `main` после разбора а�
 `naparnik-cli::errors::describe_error`. Построчный диалог, `exec` и ACP зовут её при показе
 `Event::Error`; TUI о CLI не знает, поэтому получает её через `App::set_event_wording`: каждое событие
 движка (и `/btw`, и после `/resume`) проходит `errors::with_advice`, и совет оказывается в тексте.
-Совет об ошибке сети и `doctor` называют прокси из среды (`naparnik-cli::proxy`): те переменные, по
+Совет об ошибке сети называет прокси из среды (`naparnik-cli::proxy::advice`): те переменные, по
 которым reqwest выбирает его сам для `https` (`HTTPS_PROXY`, иначе `ALL_PROXY`, и `NO_PROXY`), без имени
-и пароля.
+и пароля. О системном прокси совет не знает и отсылает к `doctor`.
+
+**Прокси** (`naparnik-core::proxy`). Выбор (`ProxyChoice`) делает `main` один раз при запуске, до первого
+запроса; командам без сети (`uses_network`) он не нужен.
+
+- Задана любая переменная `HTTPS_PROXY`, `ALL_PROXY`, `HTTP_PROXY` (и строчными буквами, и пустая) - системные
+  настройки не читаются, переменные разбирает сам reqwest.
+- Иначе `naparnik-cli/src/proxy/system.rs` читает настройки: в Windows - реестр
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`, через `naparnik_winsandbox::user_text` и
+  `user_number`), в macOS - вывод `/usr/sbin/scutil --proxy` (не дольше 2 с, с пустой средой). Разбор - чистые
+  функции `SystemProxy::of_windows` и `SystemProxy::of_macos`. PAC и WPAD только отмечаются (`automatic`), SOCKS
+  и адрес с ошибкой - тоже (`unusable`): `doctor` о них говорит.
+- Адрес прокси для запроса даёт одна функция, `ProxyChoice::for_url`: через `reqwest::Proxy::custom` её
+  спрашивают клиент API (`ClientBuilder::proxy`, reqwest 0.12) и клиенты MCP (`oauth::requests::through`, reqwest 0.13).
+  Мимо системного прокси идут этот компьютер, узлы из `NO_PROXY` и исключения системы (`Bypass`: имена, `*`,
+  `<local>`, сети, порт).
+- На 407 программа не отвечает, сохранённых паролей прокси не ищет. Адрес API - `https`, поэтому прокси получает
+  `CONNECT` без ключа.
+- Узел системного прокси называет строка при запуске (`proxy::start_line`, stderr и начало ленты TUI), источник и
+  исключения - `doctor`. `Debug` и все сообщения печатают адрес без имени и пароля (`proxy::without_user`).
 
 **Сессии** (`naparnik-core::session`, запись - движок, чтение и очистка - интерфейсы).
 

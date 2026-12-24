@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use naparnik_core::proxy::ProxyChoice;
 use reqwest::Url;
 use rmcp::transport::AuthorizationManager;
 use rmcp::transport::auth::{AuthorizationMetadata, AuthorizationRequest, AuthorizationSession};
@@ -54,12 +55,14 @@ pub(crate) async fn sign_in(
     configured_id: Option<&str>,
     records: &Records,
     secrets: &Secrets,
+    proxy: &Arc<ProxyChoice>,
     mut opened: impl FnMut(&str) + Send,
 ) -> Result<(), String> {
     let sign_in = SignIn {
         address,
         records,
         secrets,
+        proxy,
     };
     let known = match configured_id {
         Some(id) => Some(Client {
@@ -83,6 +86,7 @@ struct SignIn<'a> {
     address: &'a Address,
     records: &'a Records,
     secrets: &'a Secrets,
+    proxy: &'a Arc<ProxyChoice>,
 }
 
 impl SignIn<'_> {
@@ -103,7 +107,8 @@ impl SignIn<'_> {
         known: Option<Client>,
         opened: &mut (impl FnMut(&str) + Send),
     ) -> Result<(), Failure> {
-        let http = Arc::new(GuardedHttp::new(&self.address.0, self.secrets.clone())?);
+        let http = GuardedHttp::new(&self.address.0, self.secrets.clone(), self.proxy)?;
+        let http = Arc::new(http);
         let client_refused = http.client_refused();
         let mut manager = manager(self.address, http, self.secrets).await?;
         let found = manager.resolve_metadata().await;

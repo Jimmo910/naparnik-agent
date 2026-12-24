@@ -30,7 +30,7 @@ pub(super) async fn enter(ctx: &Context) -> anyhow::Result<bool> {
 
 /// Writes `key` unless the server refuses it (`false`).
 pub(super) async fn save(ctx: &Context, key: &ApiKey) -> anyhow::Result<bool> {
-    let check = check::ask(&ctx.config.settings.base_url, key.clone()).await;
+    let check = check::ask(&ctx.config.settings.base_url, key.clone(), &ctx.proxy).await;
     if matches!(check, Check::Refused(_)) {
         check.report();
         return Ok(false);

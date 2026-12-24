@@ -1,12 +1,15 @@
 //! Whether the server takes a new key, asked before it is saved: the budget request of `doctor`
 //! (authorised, changes nothing), sent once and waited for briefly.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use naparnik_api::{ApiKey, ClientBuilder, ErrorKind, RetryPolicy};
 use naparnik_core::display::sanitize;
+use naparnik_core::proxy::ProxyChoice;
 
 use crate::errors::describe_api_error;
+use crate::proxy::through;
 use crate::text as common;
 
 mod text;
@@ -23,20 +26,19 @@ pub(super) enum Check {
     Unchecked(String),
 }
 
-pub(super) async fn ask(base_url: &str, key: ApiKey) -> Check {
+pub(super) async fn ask(base_url: &str, key: ApiKey, proxy: &Arc<ProxyChoice>) -> Check {
     let once = RetryPolicy {
         network_retries: 0,
         server_error_retries: 0,
         rate_limit_attempts: 1,
         ..RetryPolicy::default()
     };
-    let client = ClientBuilder::new(key)
+    let builder = ClientBuilder::new(key)
         .base_url(base_url)
         .connect_timeout(CONNECT_WAIT)
         .request_timeout(ANSWER_WAIT)
-        .retry_policy(once)
-        .build();
-    let client = match client {
+        .retry_policy(once);
+    let client = match through(builder, proxy).build() {
         Ok(client) => client,
         Err(e) => return Check::Unchecked(e.to_string()),
     };

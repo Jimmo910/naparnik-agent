@@ -51,6 +51,7 @@ use std::sync::Arc;
 
 use naparnik_core::config::{EnvSource, FilePins, McpServerConfig, McpServers, McpSource};
 use naparnik_core::display::sanitize;
+use naparnik_core::proxy::ProxyChoice;
 use naparnik_core::sandbox::{BackgroundWatch, CommandSandbox, CommandWatch};
 use naparnik_core::tool::{SharedTools, Tool, shortened_names};
 
@@ -97,6 +98,8 @@ pub struct McpStartOptions {
     pub sandbox: Arc<CommandSandbox>,
     /// The variables of this process that [`Self::sandbox`] hides from its processes.
     pub hidden_env: Vec<String>,
+    /// The proxy of the servers over HTTP.
+    pub proxy: Arc<ProxyChoice>,
 }
 
 /// One server for `naparnik mcp list`, `/mcp` and `doctor`. No secret in any field.
@@ -419,6 +422,7 @@ fn not_started(
         trusted_files: options.trusted_files,
         sandbox: options.sandbox,
         hidden_env: options.hidden_env,
+        proxy: options.proxy,
         roots,
         records,
         tools: tools.downgrade(),

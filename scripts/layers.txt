@@ -30,7 +30,7 @@
 
 naparnik-api      0 noUnsafe noterm noexec
 # The command sandbox of Windows needs calls no safe crate offers (restricted token, access lists, process start under
-# that token), and the terminal UI asks what the keys of the keyboard layouts type. They are all here, so that the ban on unsafe holds everywhere else.
+# that token), the terminal UI asks what the keys of the keyboard layouts type, and the program reads the proxy settings. They are all here, so that the ban on unsafe holds everywhere else.
 naparnik-winsandbox 0 unsafeFfi noterm nonet
 naparnik-core     1 noUnsafe noterm nonet noexec
 naparnik-tools    2 noUnsafe noterm nonet

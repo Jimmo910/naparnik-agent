@@ -831,6 +831,73 @@ async fn slow_request_times_out() {
 }
 
 #[tokio::test]
+async fn requests_go_through_the_chosen_proxy() {
+    let proxy = MockServer::start();
+    proxy.expect_request(
+        Expectation::post(&path("/conversations"))
+            .respond(MockResponse::json(200, &json!({"uuid": C}))),
+    );
+    let through = proxy.url().replace("://", "://user:word@");
+    let (builder, _) = builder(&proxy);
+    let client = builder
+        .base_url(format!("http://{}", closed_port_addr()))
+        .proxy(Arc::new(move |url| {
+            (url.scheme() == "http").then(|| through.clone())
+        }))
+        .build()
+        .unwrap();
+    let params = ConversationParams::default();
+    assert_eq!(client.create_conversation(&params).await.unwrap().uuid, C);
+    let request = &proxy.received()[0];
+    // `user:word`.
+    let expected = Some("Basic dXNlcjp3b3Jk");
+    assert_eq!(request.header("proxy-authorization"), expected);
+}
+
+/// A proxy that asks for a password is told the address of the server and nothing else.
+#[tokio::test]
+async fn a_proxy_that_refuses_does_not_get_the_key() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let through = format!("http://{}", listener.local_addr().unwrap());
+    let (heard, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut part = [0_u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut part) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                    _ => break,
+                }
+            }
+            let answer = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                          Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n";
+            let _ = stream.write_all(answer.as_bytes());
+            if heard.send(String::from_utf8(request).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let client = ClientBuilder::new(ApiKey::parse(FAKE_KEY).unwrap())
+        .base_url("https://api.example.com")
+        .sleep_fn(Arc::new(|_| Box::pin(async {})))
+        .proxy(Arc::new(move |_| Some(through.clone())))
+        .build()
+        .unwrap();
+    let error = client.budget().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Network, "{error}");
+    let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    let start = "CONNECT api.example.com:443 HTTP/1.1\r\n";
+    assert!(request.starts_with(start), "{request}");
+    let request = request.to_ascii_lowercase();
+    assert!(!request.contains("authorization"), "{request}");
+    assert!(!request.contains(FAKE_KEY), "{request}");
+}
+
+#[tokio::test]
 async fn connection_refused_is_a_network_error() {
     let sleeps: Sleeps = Arc::default();
     let recorded = Arc::clone(&sleeps);

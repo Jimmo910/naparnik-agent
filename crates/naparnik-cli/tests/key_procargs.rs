@@ -155,6 +155,8 @@ impl Dirs {
                 self.tmp.path().join("home").join(".config"),
             )
             .env("NAPARNIK_BASE_URL", base_url)
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .env("NAPARNIK_API_KEY", FAKE_KEY)
             .env(canary_name, canary_value)
             .stdin(Stdio::null())

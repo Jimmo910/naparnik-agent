@@ -80,6 +80,8 @@ impl Sandbox {
             // A fixed local time zone (POSIX rule: UTC+7, no tz database needed): times shown
             // in local time do not depend on the host.
             .env("TZ", TZ_PLUS7)
+            // A proxy variable, also an empty one, keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::null());
         if let Some(url) = base_url {
             cmd.env("NAPARNIK_BASE_URL", url);

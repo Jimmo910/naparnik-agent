@@ -68,6 +68,8 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
             .env("NAPARNIK_BASE_URL", base_url)
             .env("NAPARNIK_API_KEY", FAKE_KEY)
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::null());
         cmd
     }

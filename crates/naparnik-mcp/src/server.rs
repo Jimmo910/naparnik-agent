@@ -15,6 +15,7 @@ use naparnik_core::backend::workspace_ring_provider;
 use naparnik_core::config::{
     EnvSource, EnvTemplate, FilePins, McpServerConfig, McpTransport, SecretValue,
 };
+use naparnik_core::proxy::ProxyChoice;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
@@ -45,6 +46,7 @@ pub const MAX_RESTARTS: usize = 3;
 pub(crate) struct StartContext {
     pub(crate) project_root: PathBuf,
     pub(crate) env: Arc<dyn EnvSource + Send + Sync>,
+    pub(crate) proxy: Arc<ProxyChoice>,
     /// [`crate::McpStartOptions::trusted_files`].
     pub(crate) trusted_files: FilePins,
     /// [`crate::McpStartOptions::sandbox`].
@@ -636,6 +638,7 @@ mod tests {
             trusted_files: FilePins::new(),
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
+            proxy: Arc::default(),
             roots: None,
             records: None,
             tools: WeakSharedTools::default(),

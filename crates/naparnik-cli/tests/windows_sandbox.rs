@@ -1104,6 +1104,8 @@ fn doctor_says_what_is_not_restricted() {
             .env("NAPARNIK_CONFIG_DIR", &config)
             .env("NAPARNIK_DATA_DIR", &s.data)
             .env("NAPARNIK_WORKMATE_HOME", s.base.join("home"))
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .env("NAPARNIK_BASE_URL", "http://127.0.0.1:9");
         String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned()
     };

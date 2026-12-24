@@ -81,6 +81,8 @@ impl Place {
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("NAPARNIK_BASE_URL", self.server.url())
             .env("NAPARNIK_API_KEY", "fake-key-worktree")
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::null())
             .arg("exec")
             .args(args)

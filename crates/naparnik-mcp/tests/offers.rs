@@ -73,6 +73,7 @@ async fn start_with(
         trusted_files: FilePins::new(),
         sandbox: Arc::new(CommandSandbox::off()),
         hidden_env: Vec::new(),
+        proxy: Arc::default(),
     };
     McpManager::start(&[(name, config)].into_iter().collect(), options).await
 }

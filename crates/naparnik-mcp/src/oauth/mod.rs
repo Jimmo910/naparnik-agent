@@ -13,6 +13,7 @@ mod store;
 use std::error::Error as _;
 use std::sync::Arc;
 
+use naparnik_core::proxy::ProxyChoice;
 use reqwest::Url;
 use rmcp::transport::auth::{AuthClient, AuthError, OAuthClientConfig};
 use rmcp::transport::{AuthorizationManager, WWWAuthenticateParams};
@@ -22,6 +23,7 @@ use crate::secrets::Secrets;
 use crate::text;
 pub(crate) use attempt::sign_in;
 use requests::GuardedHttp;
+pub(crate) use requests::mcp_client;
 use store::RecordStore;
 pub(crate) use store::Records;
 
@@ -118,12 +120,13 @@ pub(crate) async fn is_offered(
     address: &Address,
     challenge: Option<&str>,
     secrets: &Secrets,
+    proxy: &Arc<ProxyChoice>,
 ) -> Result<bool, String> {
     let named = |challenge| WWWAuthenticateParams::parse(challenge, &address.0);
     if challenge.is_some_and(|challenge| named(challenge).resource_metadata_url.is_some()) {
         return Ok(true);
     }
-    let http = GuardedHttp::new(&address.0, secrets.clone())?;
+    let http = GuardedHttp::new(&address.0, secrets.clone(), proxy)?;
     let manager = manager(address, Arc::new(http), secrets).await?;
     let found = manager.resolve_metadata().await;
     let found = found.map_err(|e| describe(&e, secrets))?;
@@ -136,11 +139,12 @@ pub(crate) async fn signed_in(
     address: &Address,
     records: &Records,
     secrets: &Secrets,
+    proxy: &Arc<ProxyChoice>,
 ) -> Result<Option<AuthClient<reqwest::Client>>, String> {
     let Some(record) = records.load(address)? else {
         return Ok(None);
     };
-    let http = Arc::new(GuardedHttp::new(&address.0, secrets.clone())?);
+    let http = Arc::new(GuardedHttp::new(&address.0, secrets.clone(), proxy)?);
     let store = RecordStore {
         records: records.clone(),
         address: address.clone(),
@@ -159,7 +163,7 @@ pub(crate) async fn signed_in(
         let configured = manager.configure_client(config);
         configured.map_err(|e| failed(&e, secrets))?;
     }
-    let client = requests::mcp_client()?;
+    let client = mcp_client(proxy)?;
     Ok(Some(AuthClient::new(client, manager)))
 }
 

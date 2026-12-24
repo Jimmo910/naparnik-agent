@@ -43,6 +43,7 @@ pub fn prepare_all(configs: Vec<McpServerConfig>, dir: &Path) -> McpManager {
         trusted_files: FilePins::new(),
         sandbox: Arc::new(CommandSandbox::off()),
         hidden_env: Vec::new(),
+        proxy: Arc::default(),
     };
     McpManager::prepare(&servers, options, Some(dir.join("mcp-auth")))
 }

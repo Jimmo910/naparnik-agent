@@ -1,17 +1,19 @@
 //! What every command needs: directories, settings, the key and the client.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::bail;
 use naparnik_api::{Client, ClientBuilder};
 use naparnik_core::config::{
     self, Dirs, FoundKey, LoadOptions, LoadedConfig, SettingsLayer, SystemEnv, WorkmateLayer,
 };
+use naparnik_core::proxy::ProxyChoice;
 use naparnik_core::session::SessionLock;
 
 use crate::cli::Cli;
 use crate::keypipe::{PipedKey, ProgramEnv};
-use crate::text;
+use crate::{proxy, text};
 
 pub struct Context {
     pub dirs: Dirs,
@@ -24,6 +26,8 @@ pub struct Context {
     trust_project: bool,
     /// `--add-dir`, absolute: added to the project of every session of this run.
     pub(crate) add_dirs: Vec<PathBuf>,
+    /// Chosen at the start of the program.
+    pub(crate) proxy: Arc<ProxyChoice>,
     /// The key from the pipe of the restart (`keypipe.rs`).
     piped_key: PipedKey,
     /// For a session in a copy of `--worktree`.
@@ -54,6 +58,7 @@ impl Context {
             workmate_workspace: None,
             trust_project: false,
             add_dirs: Vec::new(),
+            proxy: Arc::default(),
             piped_key: PipedKey::fixture(key),
             _copy: None,
             key_reads: Default::default(),
@@ -95,12 +100,19 @@ impl Context {
             workmate_workspace: cli.workmate_workspace.clone(),
             trust_project,
             add_dirs,
+            proxy: Arc::clone(&cli.proxy),
             piped_key: cli.piped_key.clone(),
             #[cfg(test)]
             key_reads: Default::default(),
         };
         if !matches!(cli.command, None | Some(crate::cli::Command::Resume { .. })) {
             ctx.print_warnings();
+        }
+        // Before the first request goes there; `doctor` says more itself.
+        if !matches!(cli.command, Some(crate::cli::Command::Doctor { .. }))
+            && let Some(line) = proxy::start_line(&ctx.proxy)
+        {
+            eprintln!("{line}");
         }
         Ok(ctx)
     }
@@ -152,8 +164,8 @@ impl Context {
     }
 
     pub fn client_with(&self, found: FoundKey) -> anyhow::Result<Client> {
-        ClientBuilder::new(found.key)
-            .base_url(self.config.settings.base_url.clone())
+        let builder = ClientBuilder::new(found.key).base_url(self.config.settings.base_url.clone());
+        proxy::through(builder, &self.proxy)
             .build()
             .map_err(anyhow::Error::from)
     }

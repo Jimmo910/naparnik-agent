@@ -186,7 +186,8 @@ fn drive(
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conpty/conpty-smoke.ps1");
     let log = File::create(work.join("driver.log"))?;
     let mut command = Command::new(powershell);
-    command.env_clear();
+    // The variable keeps the proxy settings of this computer out.
+    command.env_clear().env("HTTPS_PROXY", "");
     // A GitHub runner keeps PowerShell's list of module commands at the last one: without it every `echo`
     // of the user reads hundreds of modules, about 20 s.
     for key in [
