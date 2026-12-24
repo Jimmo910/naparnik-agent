@@ -62,35 +62,50 @@ pub(super) async fn in_time<T>(
     }
 }
 
-/// Reads the PDF `path` off the async threads until `time` is over.
+/// Why there is no text of a PDF.
+#[derive(Debug)]
+enum Failed {
+    /// No document could be made of the file.
+    Damaged,
+    Said(ToolOutput),
+}
+
+impl From<ToolOutput> for Failed {
+    fn from(said: ToolOutput) -> Self {
+        Self::Said(said)
+    }
+}
+
+/// Reads the PDF `path` off the async threads until `time` is over. `None`: the file is damaged so
+/// that no document could be made of it ([`damaged`] says so).
 pub(super) async fn read(
     ctx: &ToolContext,
-    path: String,
+    path: &str,
     asked: Asked,
     time: Pin<&mut Sleep>,
-) -> ToolOutput {
+) -> Option<ToolOutput> {
     let stop = ctx.cancel.child_token();
     // However this call ends, the thread is told to stop.
     let _told = stop.clone().drop_guard();
-    let (job, named) = (ctx.clone(), path.clone());
-    let work = tokio::task::spawn_blocking(move || match file(&job, &named, asked, &stop) {
-        Ok(text) => ToolOutput::ok(text),
-        Err(failed) => failed,
-    });
-    match in_time(&ctx.cancel, time, work).await {
-        Ok(done) => done.unwrap_or_else(|_| damaged(&path)),
+    let (job, named) = (ctx.clone(), path.to_owned());
+    let work = tokio::task::spawn_blocking(move || file(&job, &named, asked, &stop));
+    Some(match in_time(&ctx.cancel, time, work).await {
+        Ok(Ok(Ok(text))) => ToolOutput::ok(text),
+        Ok(Ok(Err(Failed::Said(said)))) => said,
+        // The library panicked, or it found no document.
+        Ok(Err(_) | Ok(Err(Failed::Damaged))) => return None,
         Err(Ended::Interrupted) => interrupted(),
         Err(Ended::TimeOver) => {
-            ToolOutput::timeout(model_text::pdf_timed_out(&path, TIMEOUT.as_secs()))
+            ToolOutput::timeout(model_text::pdf_timed_out(path, TIMEOUT.as_secs()))
         }
-    }
+    })
 }
 
 pub(super) fn interrupted() -> ToolOutput {
     ToolOutput::error(model_text::CANCELLED)
 }
 
-fn damaged(path: &str) -> ToolOutput {
+pub(super) fn damaged(path: &str) -> ToolOutput {
     ToolOutput::error(model_text::pdf_damaged(path)).with_display(text::pdf_damaged(path))
 }
 
@@ -103,7 +118,7 @@ fn file(
     path: &str,
     asked: Asked,
     stop: &CancellationToken,
-) -> Result<String, ToolOutput> {
+) -> Result<String, Failed> {
     let abs = ctx.resolve(Path::new(path));
     let (bytes, _) = read_bytes(&abs, path, MAX_PDF_BYTES, model_text::pdf_too_large)
         .map_err(ToolOutput::error)?;
@@ -112,25 +127,26 @@ fn file(
     let ids = page_ids(&doc, stop).map_err(|Cancelled| interrupted())?;
     // A page that is only named stands in for one that was lost.
     if !ids.iter().any(|id| doc.get_dictionary(*id).is_ok()) {
-        return Err(damaged(path));
+        return Err(Failed::Damaged);
     }
-    show(&doc, &ids, path, asked, ctx.limits.max_output_chars, stop)
+    let shown = show(&doc, &ids, path, asked, ctx.limits.max_output_chars, stop)?;
+    Ok(shown)
 }
 
-fn load(bytes: &[u8], path: &str) -> Result<Document, ToolOutput> {
+fn load(bytes: &[u8], path: &str) -> Result<Document, Failed> {
     let options = LoadOptions::with_max_decompressed_size(MAX_STREAM_BYTES);
     let doc = Document::load_mem_with_options(bytes, options).map_err(|e| match e {
         Error::Decompress(DecompressError::MemoryLimitExceeded { .. }) => {
-            ToolOutput::error(model_text::pdf_unpacks_too_big(path))
+            ToolOutput::error(model_text::pdf_unpacks_too_big(path)).into()
         }
         Error::InvalidPassword | Error::Decryption(_) | Error::UnsupportedSecurityHandler(_) => {
-            encrypted(path)
+            encrypted(path).into()
         }
-        _ => damaged(path),
+        _ => Failed::Damaged,
     })?;
     // A file that opens without a password is decrypted by now and says no more about it.
     if doc.trailer.has(b"Encrypt") {
-        return Err(encrypted(path));
+        return Err(encrypted(path).into());
     }
     Ok(doc)
 }
