@@ -80,7 +80,6 @@ enum Codes {
 
 pub(super) struct Font {
     codes: Codes,
-    two_bytes: bool,
     /// By the first code of a range: its last code and the width of each.
     widths: BTreeMap<u16, (u16, f32)>,
     usual: f32,
@@ -138,7 +137,6 @@ impl Font {
         };
         let mut font = Self {
             codes,
-            two_bytes: true,
             widths: BTreeMap::new(),
             usual: USUAL_WIDE,
         };
@@ -160,7 +158,6 @@ impl Font {
         let mut font = Self {
             widths: widths.collect(),
             codes: Codes::OneByte(signs),
-            two_bytes: false,
             usual: 0.0,
         };
         font.read_simple(doc, dict);
@@ -186,18 +183,13 @@ impl Font {
                     add(out, signs[usize::from(code)].as_deref());
                 }
             }
-            Codes::Table { table, two_bytes } => {
-                let mut rest = bytes;
-                while !rest.is_empty() && !ends(out) {
-                    let length = if *two_bytes {
-                        2
-                    } else {
-                        table.code_length(rest)
-                    };
-                    let (code, after) = rest.split_at(length.min(rest.len()));
+            Codes::Table { table, .. } => {
+                for code in self.split(bytes) {
+                    if ends(out) {
+                        return;
+                    }
                     let sign = cmap::code(code).and_then(|code| table.get(code));
                     add(out, sign.as_deref());
-                    rest = after;
                 }
             }
             Codes::Utf16 => {
@@ -218,31 +210,53 @@ impl Font {
         }
     }
 
+    /// The codes of a string, for its text and for its width.
+    fn split<'b>(&'b self, bytes: &'b [u8]) -> impl Iterator<Item = &'b [u8]> {
+        let mut rest = bytes;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let length = match &self.codes {
+                Codes::OneByte(_) => 1,
+                Codes::Table {
+                    table,
+                    two_bytes: false,
+                } => table.code_length(rest),
+                Codes::Table { .. } | Codes::Utf16 | Codes::Unknown => 2,
+            };
+            let (code, after) = rest.split_at(length.min(rest.len()));
+            rest = after;
+            Some(code)
+        })
+    }
+
     /// Until the `stop`, like [`Font::decode`].
     pub(super) fn room(&self, bytes: &[u8], stop: &CancellationToken) -> Room {
-        let step = if self.two_bytes { 2 } else { 1 };
         let mut room = Room {
             width: 0.0,
             glyphs: 0,
             spaces: 0,
         };
-        for code in bytes.chunks(step) {
+        for code in self.split(bytes) {
             if stop.is_cancelled() {
                 break;
             }
-            let code = code.iter().fold(0, |all, &b| (all << 8) | u16::from(b));
             room.width += self.width(code) / 1000.0;
             room.glyphs += 1;
-            room.spaces += usize::from(!self.two_bytes && code == 32);
+            room.spaces += usize::from(code == b" ");
         }
         room
     }
 
-    fn width(&self, code: u16) -> f32 {
-        match self.widths.range(..=code).next_back() {
-            Some((_, &(last, width))) if code <= last => width,
-            _ => self.usual,
-        }
+    /// The widths are kept by codes of at most two bytes.
+    fn width(&self, code: &[u8]) -> f32 {
+        let known = cmap::code(code).and_then(|(_, code)| {
+            let code = u16::try_from(code).ok()?;
+            let (_, &(last, width)) = self.widths.range(..=code).next_back()?;
+            (code <= last).then_some(width)
+        });
+        known.unwrap_or(self.usual)
     }
 
     /// The widths of the codes from `first` on, one after another.
@@ -360,6 +374,26 @@ mod tests {
         let table = doc.add_object(table);
         let dict = dictionary! { "Subtype" => kind, "ToUnicode" => table };
         Font::new(&doc, &dict, &CancellationToken::new())
+    }
+
+    /// The text and the width have the same codes: one-byte, two-byte, one byte left over.
+    #[test]
+    fn the_width_is_that_of_the_codes_of_the_text() {
+        let table = "begincodespacerange <00> <7F> <8000> <FFFF> endcodespacerange \
+             beginbfchar <41> <0041> <20> <0020> <8041> <0042> endbfchar";
+        let go = CancellationToken::new();
+        let font = font("Type0", table);
+        for (bytes, shown, glyphs, spaces) in [
+            (b"AA A".as_slice(), "AA A", 4, 1),
+            (b"A\x80\x41 ", "AB ", 3, 1),
+            (b"A\x80", "A\u{FFFD}", 2, 0),
+        ] {
+            let mut text = String::new();
+            font.decode(bytes, &mut text, 100, &go);
+            let room = font.room(bytes, &go);
+            assert_eq!((text.as_str(), room.glyphs), (shown, glyphs), "{bytes:?}");
+            assert_eq!((room.width, room.spaces), (glyphs as f32, spaces));
+        }
     }
 
     /// What a string of a million codes gives when the reading is stopped before it.

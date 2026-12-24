@@ -47,12 +47,16 @@ fn look(file: &mut (impl Read + Seek)) -> io::Result<Kind> {
     if is_picture(&head[..head.len().min(PICTURE_HEAD)]) {
         return Ok(Kind::Picture);
     }
-    let is_pdf = match pdf_header(&head) {
-        Some(Header::First) => has_nul(file)? || names_table(file)?,
-        // A program that writes PDF files has their header and their end in its text.
-        Some(Header::Later) => has_nul(file)?,
-        None => false,
+    let Some(header) = pdf_header(&head) else {
+        return Ok(Kind::Text);
     };
+    file.rewind()?;
+    let start = at_most(file, PDF_HEAD)?;
+    // A whole PDF has a NUL byte or its objects and the place of their table, mostly all of them; a
+    // part of one mostly the first. A program that writes PDF files has their header and their end
+    // in its text.
+    let is_pdf = start.contains(&0)
+        || matches!(header, Header::First) && has_object(&start) && ends_like_pdf(file)?;
     Ok(if is_pdf { Kind::Pdf } else { Kind::Text })
 }
 
@@ -109,24 +113,42 @@ fn pdf_header(head: &[u8]) -> Option<Header> {
     })
 }
 
-/// Whether a file with the header of a PDF is no text. A whole PDF has a NUL byte or the place of
-/// its table ([`names_table`]), mostly both, a part of one mostly the first.
-fn has_nul(file: &mut (impl Read + Seek)) -> io::Result<bool> {
-    file.rewind()?;
-    Ok(at_most(file, PDF_HEAD)?.contains(&0))
+/// Whether an object begins in `bytes`: `12 0 obj`.
+fn has_object(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b" obj";
+    let numbered = |at: usize| {
+        let before = &bytes[..at];
+        let digits = before.iter().rev().take_while(|b| b.is_ascii_digit());
+        let digits = digits.count();
+        digits > 0
+            && matches!(before[..at - digits], [.., number, blank]
+                if number.is_ascii_digit() && blank.is_ascii_whitespace())
+    };
+    let mut parts = bytes.windows(KEY.len()).enumerate();
+    parts.any(|(at, part)| part == KEY && numbered(at))
 }
 
-/// Whether the end of the file says where the table of its objects is: `startxref` and a number.
-fn names_table(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+/// Whether the file ends as a PDF does. Other bytes after the end are common, zeros among them.
+fn ends_like_pdf(file: &mut (impl Read + Seek)) -> io::Result<bool> {
     const KEY: &[u8] = b"startxref";
     let size = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(size.saturating_sub(PDF_TAIL)))?;
     let tail = at_most(file, PDF_TAIL)?;
-    let at = tail.windows(KEY.len()).rposition(|part| part == KEY);
-    Ok(at.is_some_and(|at| {
-        let number = tail[at + KEY.len()..].trim_ascii_start();
-        number.first().is_some_and(u8::is_ascii_digit)
-    }))
+    let mut parts = tail.windows(KEY.len()).enumerate();
+    let named = parts.any(|(at, part)| {
+        let line_begins = at == 0 || matches!(tail[at - 1], b'\r' | b'\n');
+        part == KEY && line_begins && names_table(&tail[at + KEY.len()..])
+    });
+    Ok(named || tail.contains(&0))
+}
+
+/// Whether a `startxref` that `rest` follows says where the table of the objects is: a number, and
+/// after it the mark of the end or nothing.
+fn names_table(rest: &[u8]) -> bool {
+    let rest = rest.trim_ascii_start();
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let after = rest[digits..].trim_ascii_start();
+    digits > 0 && (after.is_empty() || after.starts_with(b"%%EOF"))
 }
 
 #[cfg(test)]
@@ -172,6 +194,11 @@ mod tests {
             b"%PDF-format examples",
             b"%PDF-1.7 is the first line of a file, and startxref is near its end",
             b"print(\"%PDF-1.4\")\nprint(\"startxref\")\nprint(\"startxref 0\")",
+            b"%PDF-1.7 is the header.\nThe writer emits startxref 123 here.",
+            b"%PDF-1.7 is the header, 1 0 obj an object.\nIt emits startxref 123 %%EOF at the end.",
+            b"%PDF-1.7 is the header, 1 0 obj an object.\nstartxref 123 is the place of the table",
+            b"%PDF-1.7 is the header. Any obj may follow. The end:\nstartxref\n123\n%%EOF\n",
+            b"%PDF-1.7 is the header, 1 0 obj an object. The end:\nstartxref\n(a number)\n%%EOF\n",
             &far,
         ] {
             assert_eq!(kind(text), Kind::Text, "{text:?}");
@@ -181,7 +208,26 @@ mod tests {
     #[test]
     fn a_pdf_is_told_by_what_follows_its_header() {
         let far = [b"%PDF-1.4\n".as_slice(), &[b'a'; 9000], b"\0"].concat();
+        let whole = b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n".as_slice();
+        let zeros = [whole, &[b'\n'; 70_000], &[0; 4096]].concat();
+        // The first part of a linearised file ends with a table of its own, the place of which is 0.
+        let linearised = [
+            b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n12 0 obj\n<</Linearized 1/L 90000>>\nendobj\n"
+                .as_slice(),
+            b"startxref\r\n0\r\n%%EOF\r\n",
+            &[b' '; 80_000],
+            b"\r\n1 0 obj\r\nendobj\r\nstartxref\r\n116\r\n%%EOF\r\n",
+        ]
+        .concat();
         for pdf in [
+            zeros.as_slice(),
+            &linearised,
+            // Other bytes after the end, or no mark of the end.
+            b"%PDF-1.4\r1 0 obj\rendobj\rstartxref\r9\r%%EOF\r<!-- sent by a server -->\r",
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\nthe word startxref after the end",
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n",
+            // The end of an old version, then that of the new one.
+            b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n1 0 obj\nendobj\nstartxref\n50\n%%EOF",
             b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n".as_slice(),
             b"%PDF-1.7\n\0 the rest is lost",
             b"\xEF\xBB\xBF\r\n%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n",

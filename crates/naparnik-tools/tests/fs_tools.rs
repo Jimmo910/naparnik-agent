@@ -198,6 +198,63 @@ async fn read_with_offset_limit_and_line_numbers() {
     );
 }
 
+/// The line that says where to read on counts too, and it is there only when it is needed.
+#[tokio::test]
+async fn a_read_keeps_to_the_size_of_an_answer() {
+    let (_dir, mut ctx) = setup();
+    let wide = format!("{}\n", "x".repeat(1996)).repeat(16);
+    write(&ctx, "wide.txt", wide);
+    let part = ok(&ReadFile, &ctx, json!({"path": "wide.txt", "limit": 15})).await;
+    assert!(part.chars().count() <= 30_000, "{}", part.chars().count());
+    assert!(part.ends_with("lines 1-14 of 16 shown; to read on, pass offset=15"));
+
+    // Read to the end in parts of any size: each line once.
+    let body: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+    write(&ctx, "a.txt", &body);
+    let whole = ok(&ReadFile, &ctx, json!({"path": "a.txt"})).await;
+    let size = whole.chars().count();
+    for most in (80..size).step_by(7) {
+        ctx.limits.max_output_chars = most;
+        let (mut lines, mut offset) = (Vec::new(), 1);
+        while offset <= 40 {
+            let out = ok(&ReadFile, &ctx, json!({"path": "a.txt", "offset": offset})).await;
+            assert!(out.chars().count() <= most, "{most}: {out}");
+            let (shown, next) = out.rsplit_once("\n… lines ").unwrap_or((&out, "=41"));
+            lines.extend(shown.lines().map(str::to_owned));
+            offset = next.rsplit_once('=').unwrap().1.parse().unwrap();
+        }
+        assert_eq!(lines.join("\n"), whole, "{most}");
+    }
+    ctx.limits.max_output_chars = size;
+    assert_eq!(ok(&ReadFile, &ctx, json!({"path": "a.txt"})).await, whole);
+}
+
+#[tokio::test]
+async fn a_line_longer_than_an_answer_is_cut() {
+    let (_dir, mut ctx) = setup();
+    write(&ctx, "a.txt", format!("{}\nb\n", "ж".repeat(500)));
+    ctx.limits.max_output_chars = 200;
+    let out = ok(&ReadFile, &ctx, json!({"path": "a.txt"})).await;
+    assert_eq!(out.chars().count(), 200);
+    assert!(out.starts_with("1\tжжж"), "{out}");
+    assert!(
+        out.ends_with(
+            "ж… [line cut, 500 characters in all]\n\
+             … lines 1-1 of 2 shown; to read on, pass offset=2"
+        ),
+        "{out}"
+    );
+    for most in 0..500 {
+        ctx.limits.max_output_chars = most;
+        for (offset, end, least) in [(1, "offset=2", 10), (2, "b", 3)] {
+            let out = ok(&ReadFile, &ctx, json!({"path": "a.txt", "offset": offset})).await;
+            assert!(out.chars().count() <= most, "{most}: {out}");
+            // The place to read on is named as a whole or not at all.
+            assert_eq!(out.ends_with(end), most >= least, "{most}: {out}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn long_lines_are_cut() {
     let (_dir, ctx) = setup();

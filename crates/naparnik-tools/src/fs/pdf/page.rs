@@ -5,7 +5,10 @@ use lopdf::content::{Content, Operation};
 use lopdf::{DecompressError, Dictionary, Document, Error, Object, ObjectId, Stream};
 use tokio_util::sync::CancellationToken;
 
-use super::font::{Fonts, UNKNOWN, number};
+use super::cmap::is_control;
+use super::font::{Font, Fonts, UNKNOWN, number};
+use super::marked;
+use super::matrix::Matrix;
 
 /// What one drawing, of a page or of a form, may unpack to. One operation may hold all of it, and
 /// a byte of a drawing may become 200 bytes of objects (`[0]` is an array with room for four), so
@@ -13,6 +16,9 @@ use super::font::{Fonts, UNKNOWN, number};
 const MAX_DRAWING_BYTES: usize = 4 * 1024 * 1024;
 /// The same for all drawings of a page together: a form counts each time it is drawn.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
+/// What the replacement texts of a page take in the file together, also those of no use: one that
+/// has a name counts each time it is named.
+const MAX_REPLACED_BYTES: usize = 4 * 1024 * 1024;
 /// Most operations carried out for one page.
 const MAX_OPERATIONS: usize = 2_000_000;
 /// Most text kept of one page, in bytes: far more than is shown.
@@ -60,31 +66,6 @@ pub(super) struct Page {
     pub(super) missing: Option<Missing>,
 }
 
-/// A place and a direction: `[a b c d e f]` of the format.
-#[derive(Debug, Clone, Copy)]
-struct Matrix([f32; 6]);
-
-impl Matrix {
-    const SAME: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-
-    fn shift(x: f32, y: f32) -> Self {
-        Self([1.0, 0.0, 0.0, 1.0, x, y])
-    }
-
-    /// `self` first, then `then`.
-    fn then(self, then: Self) -> Self {
-        let ([a, b, c, d, e, f], m) = (self.0, then.0);
-        Self([
-            a * m[0] + b * m[2],
-            a * m[1] + b * m[3],
-            c * m[0] + d * m[2],
-            c * m[1] + d * m[3],
-            e * m[0] + f * m[2] + m[4],
-            e * m[1] + f * m[3] + m[5],
-        ])
-    }
-}
-
 /// What `q` saves and `Q` brings back.
 #[derive(Clone)]
 struct State<'a> {
@@ -119,6 +100,12 @@ struct Pen {
     size: f32,
 }
 
+/// The marked part being drawn that has a text of its own: its signs are not read.
+struct Replaced {
+    /// Until it is written, at the place of the first string of the part.
+    text: Option<String>,
+}
+
 /// Reads the pages of one document; the fonts are kept from page to page.
 pub(super) struct Pages<'a> {
     doc: &'a Document,
@@ -128,8 +115,10 @@ pub(super) struct Pages<'a> {
     forms: Vec<*const Stream>,
     page: Page,
     bytes_left: usize,
+    replaced_left: usize,
     operations_left: usize,
     pen: Option<Pen>,
+    replaced: Option<Replaced>,
     /// The text matrix and that of the start of the line.
     text: Matrix,
     line: Matrix,
@@ -144,8 +133,10 @@ impl<'a> Pages<'a> {
             forms: Vec::new(),
             page: Page::default(),
             bytes_left: 0,
+            replaced_left: 0,
             operations_left: 0,
             pen: None,
+            replaced: None,
             text: Matrix::SAME,
             line: Matrix::SAME,
         }
@@ -156,7 +147,9 @@ impl<'a> Pages<'a> {
         self.page = Page::default();
         self.forms.clear();
         self.pen = None;
+        self.replaced = None;
         self.bytes_left = MAX_PAGE_BYTES;
+        self.replaced_left = MAX_REPLACED_BYTES;
         self.operations_left = MAX_OPERATIONS;
         if self.doc.get_dictionary(id).is_err() {
             // The library names a page of the list also when there is no such object.
@@ -219,7 +212,7 @@ impl<'a> Pages<'a> {
         self.bytes_left = left.ok_or(Stop::TooBig)?;
         content.push(b'\n');
         content.extend_from_slice(END.as_bytes());
-        let (mut saved, mut ended) = (Vec::new(), false);
+        let (mut saved, mut ended, mut open) = (Vec::new(), false, 0);
         for operation in Content::decode_iter(&content) {
             self.spend()?;
             let Ok(operation) = operation else {
@@ -230,10 +223,12 @@ impl<'a> Pages<'a> {
                 "q" if saved.len() < MAX_SAVED => saved.push(state.clone()),
                 "Q" => state = saved.pop().unwrap_or(state),
                 "Tf" => {
-                    let font = named(self.doc, resources, b"Font", &operation);
+                    let font = named(self.doc, resources, b"Font", operation.operands.first());
                     state.font = font.and_then(|font| font.as_dict().ok());
                     state.size = argument(&operation, 1);
                 }
+                "gs" => self.set_graphics(&operation, resources, &mut state),
+                "BMC" | "BDC" | "EMC" => self.mark(&operation, resources, &mut open)?,
                 "Do" => {
                     let form = self.form(&operation, resources);
                     // Its other operands may be big, and the form has operations of its own.
@@ -249,10 +244,82 @@ impl<'a> Pages<'a> {
                 }
             }
         }
-        if !ended {
+        if open > 0 {
+            self.end_replaced();
+        }
+        // A replaced part without an end took the rest of the drawing with it.
+        if !ended || open > 0 {
             self.page.missing = Some(Missing::Damaged);
         }
         Ok(())
+    }
+
+    /// `gs`: of all that the named graphics state sets only the font is of use here. One that
+    /// cannot be found is no font: the last one would give the wrong characters.
+    fn set_graphics(
+        &self,
+        operation: &Operation,
+        resources: Option<&'a Dictionary>,
+        state: &mut State<'a>,
+    ) {
+        let doc = self.doc;
+        let graphics = named(doc, resources, b"ExtGState", operation.operands.first());
+        let font = graphics.and_then(|graphics| graphics.as_dict().ok()?.get(b"Font").ok());
+        let Some(font) = font.filter(|font| !font.is_null()) else {
+            return;
+        };
+        let font = doc.dereference(font).and_then(|(_, font)| font.as_array());
+        let font = font.map(Vec::as_slice).unwrap_or_default();
+        let dict = font.first().and_then(|dict| doc.dereference(dict).ok());
+        state.font = dict.and_then(|(_, dict)| dict.as_dict().ok());
+        let size = font.get(1).and_then(|size| number(doc, size));
+        state.size = size.unwrap_or(0.0);
+    }
+
+    /// The operations around the marked parts of a drawing. `open` counts the parts that are open
+    /// from one with a replacement text on; the outermost such text stands for all inside it.
+    fn mark(
+        &mut self,
+        operation: &Operation,
+        resources: Option<&'a Dictionary>,
+        open: &mut usize,
+    ) -> Result<(), Stop> {
+        let ends = operation.operator == "EMC";
+        if *open > 0 {
+            *open = if ends { *open - 1 } else { *open + 1 };
+            if *open == 0 {
+                self.end_replaced();
+            }
+            return Ok(());
+        }
+        // A form may be drawn inside such a part.
+        if operation.operator != "BDC" || self.replaced.is_some() {
+            return Ok(());
+        }
+        if let Some(text) = marked::actual_text(self.doc, resources, operation) {
+            let left = self.replaced_left.checked_sub(marked::size(text));
+            self.replaced_left = left.ok_or(Stop::TooBig)?;
+            if let Some(text) = marked::decoded(text) {
+                self.replaced = Some(Replaced { text: Some(text) });
+                *open = 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of a replaced part. One without strings, a picture of a letter, has no known place:
+    /// its text stands apart from the last one.
+    fn end_replaced(&mut self) {
+        let text = self.replaced.take().and_then(|replaced| replaced.text);
+        let Some(text) = text.filter(|text| self.has_room(text)) else {
+            return;
+        };
+        let out = &mut self.page.text;
+        let apart = out.is_empty() || out.ends_with(char::is_whitespace);
+        if !apart && !text.is_empty() && !text.starts_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        self.write(&text);
     }
 
     /// Counts an operation; the turn may be interrupted between any two.
@@ -271,7 +338,7 @@ impl<'a> Pages<'a> {
         operation: &Operation,
         resources: Option<&'a Dictionary>,
     ) -> Option<&'a Stream> {
-        let form = named(self.doc, resources, b"XObject", operation);
+        let form = named(self.doc, resources, b"XObject", operation.operands.first());
         let Some(form) = form.and_then(|form| form.as_stream().ok()) else {
             self.page.missing = Some(Missing::Damaged);
             return None;
@@ -300,7 +367,7 @@ impl<'a> Pages<'a> {
         let mut inner = state.clone();
         let matrix = form.dict.get_deref(b"Matrix", doc);
         if let Ok(matrix) = matrix.and_then(Object::as_array) {
-            inner.place = matrix_of(doc, matrix).then(state.place);
+            inner.place = Matrix::of(doc, matrix).then(state.place);
         }
         let own = form.dict.get_deref(b"Resources", doc);
         let own = own.and_then(Object::as_dict).ok();
@@ -314,9 +381,9 @@ impl<'a> Pages<'a> {
     fn set(&mut self, operation: &Operation, state: &mut State) -> bool {
         let first = argument(operation, 0);
         match operation.operator.as_str() {
-            "cm" => state.place = matrix_of(self.doc, &operation.operands).then(state.place),
+            "cm" => state.place = Matrix::of(self.doc, &operation.operands).then(state.place),
             "BT" => self.start_line(Matrix::SAME),
-            "Tm" => self.start_line(matrix_of(self.doc, &operation.operands)),
+            "Tm" => self.start_line(Matrix::of(self.doc, &operation.operands)),
             "Td" => self.next_line(first, argument(operation, 1)),
             "TD" => {
                 state.leading = -argument(operation, 1);
@@ -384,24 +451,26 @@ impl<'a> Pages<'a> {
     }
 
     fn show(&mut self, bytes: &[u8], state: &State) {
-        let (doc, stop) = (self.doc, self.stop);
-        let font = state.font.map(|dict| self.fonts.get(doc, dict, stop));
-        let mut text = String::new();
-        match &font {
-            Some(font) => font.decode(bytes, &mut text, MAX_PAGE_TEXT, stop),
-            None if bytes.is_empty() => {}
-            None => text.push(UNKNOWN),
-        }
-        if self.page.text.len() + text.len() > MAX_PAGE_TEXT {
-            // The next operation finds that the page is too big.
-            self.operations_left = 0;
+        // An empty string is at no place: the moves around it are one.
+        if bytes.is_empty() {
             return;
         }
+        let (doc, stop) = (self.doc, self.stop);
+        let font = state.font.map(|dict| self.fonts.get(doc, dict, stop));
+        let text = match &mut self.replaced {
+            Some(replaced) => replaced.text.take(),
+            None => Some(decoded(font.as_deref(), bytes, stop)),
+        };
         let start = self.text.then(state.place).0;
         let size = (state.size * start[2].hypot(start[3])).abs();
-        if !self.goes_on_unknown(&text) {
-            self.separate(start, size, &text);
-            self.write(&text);
+        if let Some(text) = text {
+            if !self.has_room(&text) {
+                return;
+            }
+            if !self.goes_on_unknown(&text) {
+                self.separate(start, size, &text);
+                self.write(&text);
+            }
         }
         if let Some(font) = &font {
             let room = font.room(bytes, stop);
@@ -416,6 +485,15 @@ impl<'a> Pages<'a> {
         });
     }
 
+    /// The page may take `text` too; if not, the next operation finds that the page is too big.
+    fn has_room(&mut self, text: &str) -> bool {
+        let fits = self.page.text.len() + text.len() <= MAX_PAGE_TEXT;
+        if !fits {
+            self.operations_left = 0;
+        }
+        fits
+    }
+
     /// `text` only goes on with characters that are not known, as a whole page in a font without
     /// a table does: one sign stands for all of them.
     fn goes_on_unknown(&self, text: &str) -> bool {
@@ -425,7 +503,8 @@ impl<'a> Pages<'a> {
     }
 
     fn write(&mut self, text: &str) {
-        for c in text.chars().filter(|c| !c.is_control()) {
+        let text = text.replace("\r\n", "\n");
+        for c in text.chars().filter(|c| !is_control(*c)) {
             match plain(c) {
                 Some(plain) => self.page.text.push_str(plain),
                 None => self.page.text.push(c),
@@ -461,17 +540,33 @@ impl<'a> Pages<'a> {
             let blank = |c: char| c != '\n' && c.is_whitespace();
             out.truncate(out.trim_end_matches(blank).len());
         }
-        let spaced = gap != '\n' && next.starts_with(char::is_whitespace);
+        let spaced = if gap == '\n' {
+            next.starts_with(['\r', '\n'])
+        } else {
+            next.starts_with(char::is_whitespace)
+        };
         if !out.is_empty() && !out.ends_with(char::is_whitespace) && !spaced {
             out.push(gap);
         }
     }
 }
 
+/// The characters of a string; without a font they are not known.
+fn decoded(font: Option<&Font>, bytes: &[u8], stop: &CancellationToken) -> String {
+    let Some(font) = font else {
+        return UNKNOWN.to_string();
+    };
+    let mut text = String::new();
+    font.decode(bytes, &mut text, MAX_PAGE_TEXT, stop);
+    text
+}
+
 /// What is written for a sign: the letters of one that joins them in print (a name copied with
-/// the sign would not be found), a space for a line break of its own kind.
+/// the sign would not be found), the usual line break for the old one, a space for one of its own
+/// kind.
 fn plain(c: char) -> Option<&'static str> {
     Some(match c {
+        '\r' => "\n",
         '\u{FB00}' => "ff",
         '\u{FB01}' => "fi",
         '\u{FB02}' => "fl",
@@ -482,14 +577,14 @@ fn plain(c: char) -> Option<&'static str> {
     })
 }
 
-/// The object that the first operand names in the part `kind` of the resources.
-fn named<'a>(
+/// The object that an operand names in the part `kind` of the resources.
+pub(super) fn named<'a>(
     doc: &'a Document,
     resources: Option<&'a Dictionary>,
     kind: &[u8],
-    operation: &Operation,
+    operand: Option<&Object>,
 ) -> Option<&'a Object> {
-    let name = operation.operands.first()?.as_name().ok()?;
+    let name = operand?.as_name().ok()?;
     let part = resources?.get_deref(kind, doc).ok()?;
     part.as_dict().ok()?.get_deref(name, doc).ok()
 }
@@ -498,15 +593,4 @@ fn named<'a>(
 fn argument(operation: &Operation, index: usize) -> f32 {
     let operand = operation.operands.get(index);
     operand.and_then(|o| o.as_float().ok()).unwrap_or(0.0)
-}
-
-/// Six numbers; anything else changes nothing.
-fn matrix_of(doc: &Document, numbers: &[Object]) -> Matrix {
-    let mut matrix = Matrix::SAME;
-    if numbers.len() == matrix.0.len() {
-        for (place, object) in matrix.0.iter_mut().zip(numbers) {
-            *place = number(doc, object).unwrap_or(0.0);
-        }
-    }
-    matrix
 }

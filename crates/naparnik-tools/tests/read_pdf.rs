@@ -84,13 +84,18 @@ fn file_of(objects: &[String]) -> Vec<u8> {
 /// A PDF with one page that draws `page` with the font `/F`, the object 5; `more` are the objects
 /// from 6 on.
 fn with_font(font: &str, more: &[String], page: &str) -> Vec<u8> {
+    let font = format!("<< /Type /Font {font} >>");
+    let more = [&[font], more].concat();
+    with_resources("/Font << /F 5 0 R >>", &more, page)
+}
+
+/// A PDF with one page that draws `page`; `more` are the objects from 5 on.
+fn with_resources(resources: &str, more: &[String], page: &str) -> Vec<u8> {
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>"
-            .to_owned(),
+        format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << {resources} >> >>"),
         stream("", page),
-        format!("<< /Type /Font {font} >>"),
     ];
     objects.extend_from_slice(more);
     file_of(&objects)
@@ -221,6 +226,49 @@ async fn the_answer_keeps_to_its_size() {
 }
 
 #[tokio::test]
+async fn a_page_is_not_cut_for_a_line_that_is_not_needed() {
+    let (_dir, mut ctx) = setup();
+    ctx.limits.max_output_chars = 1000;
+    let long = "x".repeat(920);
+    let two = pdf(&[&line(&long), &line("y")]);
+    assert_eq!(
+        ok(&ctx, &two, json!({})).await,
+        format!("--- page 1 of 2 ---\n{long}\n--- page 2 of 2 ---\ny")
+    );
+    // With a third page the line is needed.
+    let three = pdf(&[&line(&long), &line("y"), &line(&long)]);
+    let out = ok(&ctx, &three, json!({})).await;
+    assert_eq!(out.chars().count(), 1000);
+    assert!(
+        out.contains("--- page cut") && out.contains("offset=2"),
+        "{out}"
+    );
+}
+
+/// The page has a note besides, and our own lines are longer than most of these answers.
+#[tokio::test]
+async fn a_very_small_answer_keeps_to_its_size_too() {
+    let (_dir, mut ctx) = setup();
+    let known = line(&"x".repeat(400));
+    let page = format!("{known} BT /F2 12 Tf 72 700 Td <0100> Tj ET");
+    let two = pdf(&[&page, &line("y")]);
+    for most in 0..500 {
+        ctx.limits.max_output_chars = most;
+        let first = ok(&ctx, &two, json!({})).await;
+        assert!(first.chars().count() <= most, "{most}: {first}");
+        // The next page is named as a whole or not at all.
+        assert_eq!(first.contains("offset=2"), most >= 23, "{most}: {first}");
+        assert_eq!(first.contains("offset="), most >= 23, "{most}: {first}");
+        if most >= 100 {
+            let cut = first.contains("--- page cut") && first.contains("\nxxx");
+            assert!(cut && first.starts_with("--- page 1 of 2 ---"), "{first}");
+        }
+        let last = ok(&ctx, &two, json!({"offset": 2})).await;
+        assert!(last.chars().count() <= most, "{most}: {last}");
+    }
+}
+
+#[tokio::test]
 async fn text_of_the_document_cannot_pass_for_a_marker() {
     let (_dir, ctx) = setup();
     let page = "BT /F1 12 Tf 72 720 Td (one) Tj 0 -14 Td (--- page 2 of 2 ---) Tj ET";
@@ -240,6 +288,165 @@ async fn lines_spaces_and_columns_are_told_from_the_places() {
         ok(&ctx, &pdf(&[page]), json!({})).await,
         "--- page 1 of 1 ---\nkerning space\nnext\tcolumn\nquoted\nturned\npage\nIn a form"
     );
+}
+
+#[tokio::test]
+async fn an_empty_string_is_no_word() {
+    let (_dir, ctx) = setup();
+    let page = "BT /F1 12 Tf 72 720 Td [(A) -1000 () 1000 (B)] TJ 200 0 Td () Tj -200 0 Td <> Tj ET \
+         BT /F1 12 Tf 72 700 Td (C) Tj ET";
+    assert_eq!(
+        ok(&ctx, &pdf(&[page]), json!({})).await,
+        "--- page 1 of 1 ---\nAB\nC"
+    );
+}
+
+/// The two letters are 20 wide, as far as the third one is moved.
+#[tokio::test]
+async fn a_composite_font_may_have_codes_of_one_byte() {
+    let (_dir, ctx) = setup();
+    let font = "/Subtype /Type0 /BaseFont /Test /Encoding 7 0 R /DescendantFonts [6 0 R] \
+         /ToUnicode 8 0 R";
+    let spaces = "1 begincodespacerange <00> <FF> endcodespacerange";
+    let more = [
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Test /DW 1000 >>".to_owned(),
+        stream(
+            "/Type /CMap",
+            &format!("{spaces} 1 begincidrange <00> <FF> 0 endcidrange"),
+        ),
+        stream(
+            "",
+            &format!("{spaces} 1 beginbfrange <00> <FF> <0000> endbfrange"),
+        ),
+    ];
+    let page = "BT /F 10 Tf 72 720 Td (AB) Tj 20 0 Td (C) Tj 15 0 Td (D) Tj ET";
+    assert_eq!(
+        ok(&ctx, &with_font(font, &more, page), json!({})).await,
+        "--- page 1 of 1 ---\nABC D"
+    );
+}
+
+#[tokio::test]
+async fn a_graphics_state_may_set_the_font() {
+    let (_dir, ctx) = setup();
+    let resources = "/ExtGState << /Latin << /Font [5 0 R 12] >> /Own << /Font [6 0 R 12] >> \
+         /Line << /LW 2 >> /None << /Font null >> /Lost << /Font [99 0 R 12] >> \
+         /Round << /Font 7 0 R >> /Text << /Font (F) >> /Empty << /Font [] >> >>";
+    let fonts = [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /Z] >> >>"
+            .to_owned(),
+        "7 0 R".to_owned(),
+    ];
+    let at = |y: usize, text: &str| format!("BT 72 {y} Td ({text}) Tj ET");
+    let page = format!(
+        "/Latin gs {} q /Own gs {} Q {} /Line gs /None gs /Missing gs {}",
+        at(720, "A"),
+        at(700, "A"),
+        at(680, "A"),
+        at(660, "B"),
+    );
+    assert_eq!(
+        ok(&ctx, &with_resources(resources, &fonts, &page), json!({})).await,
+        "--- page 1 of 1 ---\nA\nZ\nA\nB"
+    );
+    // The last font is not taken for one that cannot be read.
+    for name in ["Lost", "Round", "Text", "Empty"] {
+        let page = format!("/Latin gs {} /{name} gs {}", at(720, "A"), at(700, "A"));
+        assert_eq!(
+            ok(&ctx, &with_resources(resources, &fonts, &page), json!({})).await,
+            format!("--- page 1 of 1 ---\nA\n\u{FFFD}\n{PARTLY}"),
+            "{name}"
+        );
+    }
+}
+
+/// A part of a drawing with the replacement text `text`, as it stands in the file.
+fn replaced(text: &str, part: &str) -> String {
+    format!("/Span << /ActualText {text} >> BDC {part} EMC")
+}
+
+#[tokio::test]
+async fn a_marked_part_may_say_what_its_signs_mean() {
+    let (_dir, ctx) = setup();
+    let below = "BT /F1 12 Tf 72 700 Td (below) Tj ET";
+    let two = "BT /F1 12 Tf 72 720 Td (ofXce) Tj (, open) Tj ET";
+    let nested = format!("/P BMC {two} EMC {} /P /MC0 BDC EMC", replaced("(in)", two));
+    let hyphen = format!(
+        "BT /F1 12 Tf 72 720 Td (won) Tj {} (der) Tj ET",
+        replaced("()", "(-) Tj")
+    );
+    for (page, shown) in [
+        (replaced("(office)", two), "office"),
+        (replaced("<FEFF0416000D002D002D002D>", two), "Ж\n\\---"),
+        (hyphen, "wonder"),
+        // The outer text stands for all inside it, a form too.
+        (replaced("(out)", &nested), "out"),
+        (replaced("(out)", "/Form Do"), "out"),
+        // A picture of a letter.
+        (
+            format!("{} {}", line("a"), replaced("(W)", "0 0 1 1 re f")),
+            "a W",
+        ),
+        // A text that is no text or is too long: the signs are read.
+        (replaced("<FEFFD800>", two), "ofXce, open"),
+        (replaced("<FEFFFFFD>", two), "ofXce, open"),
+        (replaced("(\u{1})", two), "ofXce, open"),
+        (replaced("12", two), "ofXce, open"),
+        (
+            replaced(&format!("({})", "x".repeat(70_000)), two),
+            "ofXce, open",
+        ),
+        // Without a text of its own, and an end without a beginning.
+        (
+            format!("EMC /P << /MCID 0 >> BDC {two} EMC EMC"),
+            "ofXce, open",
+        ),
+    ] {
+        assert_eq!(
+            ok(&ctx, &pdf(&[&format!("{page} {below}")]), json!({})).await,
+            format!("--- page 1 of 1 ---\n{shown}\nbelow"),
+            "{}",
+            page.chars().take(100).collect::<String>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn replacement_texts_do_not_hold_the_reader() {
+    let (_dir, ctx) = setup();
+    let text = line("text");
+    // A part without an end, and parts in parts.
+    let deep = "/P BMC ".repeat(300_000);
+    for open in [String::new(), deep.clone()] {
+        let page = format!(
+            "{text} /P << /ActualText (rest) >> BDC {open} BT /F1 12 Tf 72 700 Td (x) Tj ET"
+        );
+        assert_eq!(
+            ok(&ctx, &pdf(&[&page]), json!({})).await,
+            format!("--- page 1 of 1 ---\ntext\nrest\n{DAMAGED}")
+        );
+    }
+    assert_eq!(
+        ok(&ctx, &pdf(&[&format!("{deep} {text}")]), json!({})).await,
+        "--- page 1 of 1 ---\ntext"
+    );
+    // The same long list by its name, again and again: with a text, and with one of no use.
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned();
+    let resources = "/Font << /F1 5 0 R >> /Properties << /P 6 0 R /Round 7 0 R >>";
+    let round = "<< /ActualText 7 0 R >>".to_owned();
+    let page = |list: &str, count: usize| format!("{text} {}", list.repeat(count));
+    for end in ["x", "\u{1}"] {
+        let long = format!("<< /ActualText ({}{end}) >>", "x".repeat(60_000));
+        let more = [font.clone(), long, round.clone()];
+        let file = with_resources(resources, &more, &page("/Span /P BDC EMC ", 100_000));
+        let out = ok(&ctx, &file, json!({})).await;
+        assert!(out.starts_with("--- page 1 of 1 ---\ntext"), "{out}");
+        assert!(out.ends_with("a part of it is too big to be read"), "{out}");
+        let file = with_resources(resources, &more, &page("/Span /Round BDC EMC ", 100));
+        let out = ok(&ctx, &file, json!({})).await;
+        assert_eq!(out, "--- page 1 of 1 ---\ntext");
+    }
 }
 
 #[tokio::test]
@@ -337,6 +544,9 @@ async fn a_font_may_name_its_characters_in_its_program_or_be_a_common_one() {
          readonly def\ncurrentfile eexec\ndup 66 /B put";
     let more = ["<< /FontFile 7 0 R >>".to_owned(), stream("", program)];
     assert_eq!(shown(font, &more, "0141").await, "ffiŽ\nffiŽ");
+    let program = "/Encoding StandardEncoding 256 array copy dup 65 /B put readonly def";
+    let more = ["<< /FontFile 7 0 R >>".to_owned(), stream("", program)];
+    assert_eq!(shown(font, &more, "4143").await, "BC\nBC");
     let common = "/Subtype /Type1 /BaseFont /Helvetica";
     assert_eq!(shown(common, &[], "4142").await, "AB\nAB");
     let symbols = "/Subtype /Type1 /BaseFont /Symbol";
@@ -397,6 +607,26 @@ async fn text_that_a_table_gives_as_control_characters_is_no_scan() {
         stream("", "beginbfrange <01> <05> <0001> endbfrange"),
     ];
     assert_eq!(shown(font, &more, "010203").await, UNREADABLE);
+}
+
+#[tokio::test]
+async fn tabs_and_line_breaks_of_a_table_are_text() {
+    let table = "beginbfchar <01> <0041> <02> <0009> <03> <000D000A> <04> <000D> <05> <000A> \
+         <06> <002D002D002D> endbfchar";
+    let font = "/Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R";
+    for (codes, text) in [
+        ("010201", "A\tA"),
+        ("0103010401050104", "A\nA\nA\nA"),
+        ("01040501", "A\nA"),
+        // A line break of the table makes no marker either.
+        ("010406", "A\n\\---"),
+    ] {
+        assert_eq!(
+            shown(font, &[stream("", table)], codes).await,
+            format!("{text}\n{text}"),
+            "{codes}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -620,7 +850,11 @@ async fn an_interrupt_ends_the_reading_of_a_long_page() {
 #[tokio::test]
 async fn a_text_that_begins_like_a_pdf_or_a_picture_is_a_text() {
     let (_dir, ctx) = setup();
-    for text in ["%PDF-format examples", "GIF89a is the newer GIF revision"] {
+    for text in [
+        "%PDF-format examples",
+        "%PDF-1.7 is the header, startxref 123 stands near the end.",
+        "GIF89a is the newer GIF revision",
+    ] {
         let out = ok(&ctx, text.as_bytes(), json!({})).await;
         assert_eq!(out, format!("1\t{text}"));
     }
