@@ -20,6 +20,7 @@ pub(crate) const EXPORT_SESSION: &str = "Сессия";
 pub(crate) const EXPORT_NEW: &str = "Начат новый диалог.";
 pub(crate) const EXPORT_USER: &str = "Вы";
 pub(crate) const EXPORT_ASSISTANT: &str = "Напарник";
+pub(crate) const EXPORT_CUT_ANSWER: &str = "Напарник (ответ прерван)";
 
 /// The preview line of a `RenameChat` refused after `/rename`.
 pub(crate) const TITLE_KEPT: &str = "сессию назвали вы: название не меняется";

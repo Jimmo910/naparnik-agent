@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
-use naparnik_core::protocol::{Event, Op};
+use naparnik_core::protocol::{CallStatus, Event, Op};
 use naparnik_core::session::{
     Journal, JournalRecord, JournalSummary, find_session, format_rfc3339, list_sessions, shown,
 };
@@ -90,10 +90,15 @@ pub(super) fn replay(journal: &Journal, cwd: &Path, limit: usize) -> Vec<Value> 
         view: View::new(cwd.to_path_buf()),
         updates: Vec::new(),
         calls: HashMap::new(),
+        before_turn: 0,
+        open_plan: None,
     };
     for record in journal.branch() {
         match record {
             JournalRecord::Event { event, .. } => replay.event(event),
+            JournalRecord::CutAnswer { text, .. } if !text.trim().is_empty() => {
+                replay.say(AGENT, text);
+            }
             JournalRecord::Op {
                 op: Op::NewConversation,
                 ..
@@ -109,12 +114,30 @@ struct Replay {
     updates: Vec<Value>,
     /// Where the update of a call is, by its id.
     calls: HashMap<String, usize>,
+    /// How many updates there were before the turn.
+    before_turn: usize,
+    /// The call whose plan the user has not approved or sent back.
+    open_plan: Option<String>,
 }
 
 impl Replay {
     fn event(&mut self, event: &Event) {
         let update = self.view.update(event);
         match event {
+            Event::TurnStarted => {
+                self.before_turn = self.updates.len();
+                self.open_plan = None;
+            }
+            Event::TurnInterrupted => self.stopped(),
+            Event::Question {
+                call_id: Some(call_id),
+                ..
+            } => {
+                if let Some(update) = update {
+                    self.finished(call_id, &update);
+                    self.open_plan = Some(call_id.clone());
+                }
+            }
             Event::UserMessage { text } => self.say(USER, &said(text)),
             Event::AssistantMessage { text, .. } if !text.trim().is_empty() => {
                 self.say(AGENT, text);
@@ -124,12 +147,29 @@ impl Replay {
                     self.call(call_id, update);
                 }
             }
-            Event::ToolCallFinished { call_id, .. } | Event::ServerToolResult { call_id, .. } => {
+            Event::ToolCallFinished {
+                call_id, status, ..
+            }
+            | Event::ServerToolResult {
+                call_id, status, ..
+            } => {
+                if *status == CallStatus::Ok {
+                    self.open_plan.take_if(|plan| plan == call_id);
+                }
                 if let Some(update) = update {
                     self.finished(call_id, &update);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The user stopped the turn. Leaving a plan stops it too: the call says so. Nothing is said of a
+    /// turn that shows nothing: it was stopped before its message was sent. The line breaks are for a
+    /// client that does not keep two messages in a row apart.
+    fn stopped(&mut self) {
+        if self.open_plan.is_none() && self.updates.len() > self.before_turn {
+            self.say(AGENT, &format!("\n\n> {}", text::STOPPED));
         }
     }
 

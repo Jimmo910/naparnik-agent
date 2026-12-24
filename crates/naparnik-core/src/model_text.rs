@@ -417,6 +417,8 @@ pub(crate) fn plan_note(explanation: Option<&str>, items: &[crate::protocol::Pla
 
 // ---- Results of refused and closed calls (`refusal.rs`, `engine.rs`).
 pub(crate) const INTERRUPTED: &str = "Interrupted by the user";
+pub(crate) const PLAN_LEFT: &str =
+    "The user did not approve the plan and stopped the turn. The mode is still plan";
 pub(crate) const NON_INTERACTIVE: &str =
     "Run without a user interface: the action is not allowed by the permission mode";
 pub(crate) const AGENT_FINISHING: &str = "The call was not run: the user asked you to finish. \

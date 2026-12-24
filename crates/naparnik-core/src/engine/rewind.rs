@@ -29,6 +29,7 @@ impl State {
         self.title_by_user = false;
         self.user_context.clear();
         self.forget_rules();
+        self.reported.stopped = None;
     }
 
     fn mark(&self, mark: &Mark) {

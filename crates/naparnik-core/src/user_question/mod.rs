@@ -6,7 +6,7 @@
 //! that they are the same everywhere. The model's words are data: a front end shows them marked
 //! as the model's ([`BAR`]) under a title of the program.
 
-mod text;
+pub(crate) mod text;
 
 use serde::{Deserialize, Serialize};
 

@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use naparnik_core::display::{self, sanitize};
 use naparnik_core::protocol::{CallStatus, Event, PlanItem, PlanStatus, ToolCallInfo, ToolKind};
 use naparnik_core::server_tools;
+use naparnik_core::user_question::UserQuestion;
 use serde_json::{Value, json};
 
 use super::text as screen;
 
 const EDIT: &str = "edit";
 const EXECUTE: &str = "execute";
+const PRESENT_PLAN: &str = "present_plan";
 
 /// What the client was told about a call.
 #[derive(Debug, Default)]
@@ -21,6 +23,8 @@ pub(super) struct Call {
     pub(super) kind: &'static str,
     /// The file the call names.
     pub(super) path: Option<PathBuf>,
+    /// The plan the call presents: it stays above the result.
+    pub(super) plan: Option<String>,
 }
 
 /// The state between events of one session.
@@ -77,6 +81,8 @@ impl View {
                 self.streamed = true;
                 Some(message(text))
             }
+            // Late reasoning: a client would start a new block in the middle of the text.
+            Event::ReasoningDelta { .. } if self.streamed => None,
             Event::ReasoningDelta { text } => {
                 let content = json!({"type": "text", "text": text});
                 Some(json!({"sessionUpdate": "agent_thought_chunk", "content": content}))
@@ -112,6 +118,11 @@ impl View {
                 self.streamed = false;
                 None
             }
+            Event::Question {
+                call_id: Some(call_id),
+                question: UserQuestion::Plan { plan },
+                ..
+            } => self.presented(call_id, plan),
             Event::PlanUpdated { items, .. } => Some(plan(items)),
             Event::Usage {
                 context_tokens,
@@ -142,6 +153,7 @@ impl View {
             title: title(name, summary, kind),
             kind: tool_kind(name),
             path: arguments["path"].as_str().map(|path| self.cwd.join(path)),
+            plan: None,
         };
         let mut update = json!({
             "sessionUpdate": "tool_call", "toolCallId": call_id, "title": call.title,
@@ -156,6 +168,15 @@ impl View {
         }
         self.calls.insert(call_id.to_owned(), call);
         update
+    }
+
+    /// The call shows its plan from now on.
+    fn presented(&mut self, call_id: &str, plan: &str) -> Option<Value> {
+        let call = self.calls.get_mut(call_id)?;
+        call.plan = Some(plan.to_owned());
+        Some(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": call_id, "content": call.content(""),
+        }))
     }
 
     /// `None` for a call the client never heard of: after a cancel or a refusal the engine also
@@ -177,8 +198,14 @@ impl View {
 }
 
 impl Call {
-    /// What the call gives or would change: the diffs of an edit, any other text as it is.
+    /// The plan the call presents and [`Self::output`].
     pub(super) fn content(&self, text: &str) -> Vec<Value> {
+        let plan = self.plan.iter().map(|plan| block(&sanitize(plan)));
+        plan.chain(self.output(text)).collect()
+    }
+
+    /// What the call gives or would change: the diffs of an edit, any other text as it is.
+    fn output(&self, text: &str) -> Vec<Value> {
         if text.trim().is_empty() {
             return Vec::new();
         }
@@ -205,7 +232,9 @@ impl Call {
 }
 
 fn title(name: &str, summary: &str, kind: ToolKind) -> String {
-    let title = if kind == ToolKind::Server && summary.is_empty() {
+    let title = if name == PRESENT_PLAN {
+        screen::PLAN.to_owned()
+    } else if kind == ToolKind::Server && summary.is_empty() {
         server_tools::display_name(name).to_owned()
     } else if summary.is_empty() {
         name.to_owned()
@@ -226,7 +255,7 @@ fn tool_kind(name: &str) -> &'static str {
         "edit_file" | "write_file" | "apply_agent_patch" => EDIT,
         "run_command" => EXECUTE,
         "update_plan" | "run_agent" => "think",
-        "present_plan" => "switch_mode",
+        PRESENT_PLAN => "switch_mode",
         _ => "other",
     }
 }

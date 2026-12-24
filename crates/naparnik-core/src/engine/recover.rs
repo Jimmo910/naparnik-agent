@@ -21,6 +21,8 @@ pub(super) struct Sent {
     arrived: Option<String>,
     /// The text of the answer that has begun and is not finished: the user has seen it.
     shown: String,
+    /// The uuid of that answer.
+    begun: Option<String>,
 }
 
 impl Sent {
@@ -29,7 +31,16 @@ impl Sent {
             message: message.clone(),
             arrived: None,
             shown: String::new(),
+            begun: None,
         }
+    }
+
+    pub(super) fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    pub(super) fn begun(&self) -> Option<&String> {
+        self.begun.as_ref()
     }
 
     pub(super) fn note(&mut self, event: &StreamEvent) {
@@ -40,7 +51,9 @@ impl Sent {
             StreamEvent::AssistantMessage(answer) => {
                 self.arrived = Some(answer.uuid.clone());
                 self.shown.clear();
+                self.begun = None;
             }
+            StreamEvent::AssistantStarted { uuid, .. } => self.begun = Some(uuid.clone()),
             StreamEvent::TextDelta { text, .. } => self.shown.push_str(text),
             _ => {}
         }
@@ -114,9 +127,8 @@ impl State {
         }
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
-        let saved = self
-            .race(async move { backend.get_conversation(&conversation).await })
-            .await?;
+        let saved = async move { backend.get_conversation(&conversation).await };
+        let saved = self.race_answer(saved, &sent).await?;
         let Some(events) = saved.ok().and_then(|saved| sent.missed_events(&saved)) else {
             return Err(error.into());
         };

@@ -1,14 +1,24 @@
 //! What the service reports about a message it stored ([`Diagnostics`]): every report goes to the
 //! journal, two kinds are also a warning for the user, each once per turn. The state of the
 //! conversation does not depend on it: the next message goes where it would go anyway.
+//!
+//! One report is expected and gives no warning: the first message after an answer the user stopped
+//! went behind what the service kept of that very answer. That is so when the service names the
+//! uuid it announced for the answer. For any other uuid the conversation is looked at once: only an
+//! answer of the model right under our message is the stopped one. The answer to a `/btw` or to a
+//! message of a fork or of another client stands under a message of its own. In doubt the user is
+//! warned.
 
 mod text;
 
 use std::mem::replace;
+use std::sync::Arc;
 
-use naparnik_api::{Diagnostics, ToolCall};
+use naparnik_api::{ConversationMessage, Diagnostics, OutgoingMessage, ToolCall};
 
-use super::{Pending, State};
+use super::recover::Sent;
+use super::{BUDGET_TIMEOUT, Pending, State, Stop};
+use crate::session::StoppedAt;
 
 /// The warnings given in this turn, and the calls a report may name.
 #[derive(Debug, Default)]
@@ -17,6 +27,28 @@ pub(super) struct Reported {
     ignored: bool,
     /// The calls answered or dropped last: a report on them comes when they are not pending any more.
     calls: Vec<ToolCall>,
+    /// The user stopped the last answer; forgotten after the next message has been answered.
+    pub(super) stopped: Option<StoppedAt>,
+    /// The message went behind this one, perhaps the stopped answer.
+    unsure: Option<Moved>,
+}
+
+/// A message sent under `anchor` went behind `tail`.
+#[derive(Debug)]
+struct Moved {
+    anchor: String,
+    tail: String,
+}
+
+impl Moved {
+    /// The tail is an answer of the model to the anchor.
+    fn behind_answer(&self, saved: &[ConversationMessage]) -> bool {
+        saved.iter().any(|m| {
+            m.uuid == self.tail
+                && m.role == "assistant"
+                && m.parent_uuid.as_ref() == Some(&self.anchor)
+        })
+    }
 }
 
 impl Reported {
@@ -29,6 +61,27 @@ impl Reported {
         if let Some(pending) = pending {
             self.calls = pending.calls;
         }
+    }
+
+    /// Whether a moved message is certainly not behind the stopped answer. If it may be, that is
+    /// left in [`Self::unsure`].
+    fn is_foreign(&mut self, report: &Diagnostics) -> bool {
+        let Some(stopped) = &self.stopped else {
+            return true;
+        };
+        let (Some(anchor), Some(tail)) = (&report.anchor, &report.branch_tail) else {
+            return true;
+        };
+        if stopped.leaf.as_ref() != Some(anchor) {
+            return true;
+        }
+        if stopped.answer.as_ref() != Some(tail) {
+            self.unsure = Some(Moved {
+                anchor: anchor.clone(),
+                tail: tail.clone(),
+            });
+        }
+        false
     }
 
     /// The names of the tools the calls `ids` are of, without repeats; `None` when a call is not
@@ -48,13 +101,81 @@ impl Reported {
 impl State {
     pub(super) fn on_diagnostics(&mut self, diagnostics: &Diagnostics) {
         self.journal_write(|sink| sink.diagnostics(diagnostics));
-        if diagnostics.reanchored && !replace(&mut self.reported.reanchored, true) {
-            self.warn(text::REANCHORED.to_owned());
+        if diagnostics.reanchored && self.reported.is_foreign(diagnostics) {
+            self.warn_moved();
         }
         let ignored = &diagnostics.ignored_tool_call_ids;
         if !ignored.is_empty() && !replace(&mut self.reported.ignored, true) {
             let names = self.reported.names(ignored);
             self.warn(text::calls_ignored(ignored.len(), names.as_deref()));
         }
+    }
+
+    fn warn_moved(&mut self) {
+        if !replace(&mut self.reported.reanchored, true) {
+            self.warn(text::REANCHORED.to_owned());
+        }
+    }
+
+    /// [`State::send_and_read`], and what is still to be found out about the place of the message.
+    /// That waits for the end of the answer, so that it does not hold the answer up.
+    pub(super) async fn exchange(
+        &mut self,
+        conversation: &str,
+        message: OutgoingMessage,
+        interruptible: bool,
+    ) -> Result<(), Stop> {
+        let result = self
+            .send_and_read(conversation, message, interruptible)
+            .await;
+        let unsure = self.reported.unsure.take();
+        if result.is_ok() {
+            self.reported.stopped = None;
+        }
+        match unsure {
+            // Not when calls are closed: they stand under an answer, never under a message that
+            // could have one.
+            Some(moved) if result.is_ok() && interruptible => {
+                self.look_behind(conversation, &moved).await
+            }
+            Some(_) => {
+                self.warn_moved();
+                result
+            }
+            None => result,
+        }
+    }
+
+    /// Warns unless the conversation on the server shows that the message went behind the stopped
+    /// answer.
+    async fn look_behind(&mut self, conversation: &str, moved: &Moved) -> Result<(), Stop> {
+        let backend = Arc::clone(&self.backend);
+        let conversation = conversation.to_owned();
+        let saved = async move { backend.get_conversation(&conversation).await };
+        let saved = self.race(tokio::time::timeout(BUDGET_TIMEOUT, saved)).await;
+        let expected = matches!(&saved, Ok(Ok(Ok(saved))) if moved.behind_answer(saved));
+        if !expected {
+            self.warn_moved();
+        }
+        saved.map(drop)
+    }
+
+    /// [`State::race`] for a part of the answer to `sent`. When it is stopped, the text shown so far
+    /// goes to the journal: no message with it will come.
+    pub(super) async fn race_answer<F: Future>(
+        &mut self,
+        part: F,
+        sent: &Sent,
+    ) -> Result<F::Output, Stop> {
+        let part = self.race(part).await;
+        if part.is_err() {
+            let place = StoppedAt {
+                leaf: self.leaf.clone(),
+                answer: sent.begun().cloned(),
+            };
+            self.journal_write(|sink| sink.cut_answer(sent.shown(), &place));
+            self.reported.stopped = Some(place);
+        }
+        part
     }
 }

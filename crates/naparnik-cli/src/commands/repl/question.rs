@@ -128,7 +128,7 @@ pub(in crate::commands) fn request_text(
 }
 
 /// The first letter in upper case (a line of its own).
-fn capitalize(line: &str) -> String {
+pub(in crate::commands) fn capitalize(line: &str) -> String {
     let mut chars = line.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()

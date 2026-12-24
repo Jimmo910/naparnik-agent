@@ -32,6 +32,9 @@ pub fn markdown(journal: &Journal) -> String {
                 op: Op::NewConversation,
                 ..
             } => (Some(format!("---\n\n{}", text::EXPORT_NEW)), false),
+            JournalRecord::CutAnswer { text: shown, .. } if !shown.trim().is_empty() => {
+                (Some(said(text::EXPORT_CUT_ANSWER, shown)), false)
+            }
             _ => (None, false),
         };
         let Some(block) = block else {

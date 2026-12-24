@@ -90,6 +90,7 @@ impl State {
             let content = match done {
                 Some(done) if done.status != ToolStatus::Accepted => done,
                 _ => {
+                    let note = self.host.closing_note(&call.id, note);
                     self.emit(Event::ToolCallFinished {
                         call_id: call.id.clone(),
                         status: CallStatus::Rejected,

@@ -14,7 +14,7 @@
 #   model-ru <path> <word,word,...> <reason...>   Cyrillic words allowed in a model_text.rs (texts sent to the model)
 
 # ---- c. files over 500 production lines
-file crates/naparnik-core/src/engine.rs 1195
+file crates/naparnik-core/src/engine.rs 1103
 file crates/naparnik-cli/src/commands/repl.rs 590
 file crates/naparnik-core/src/danger.rs 847
 file crates/naparnik-tools/src/onec/mod.rs 597

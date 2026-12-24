@@ -3,6 +3,7 @@
 mod past;
 mod slash;
 mod start;
+mod stopped;
 
 use std::io::{BufRead as _, BufReader, PipeWriter, Write as _};
 use std::path::{Path, PathBuf};
