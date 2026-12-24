@@ -393,6 +393,43 @@ fn powershell(shell: &Path, envs: &[(&str, &OsStr)], code: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
 }
 
+/// Defines the functions of `install.ps1` (nothing else of it runs), then asks for the hint about a
+/// busy file while `Get-Process` lists invented processes, some with a path that cannot be taken
+/// apart.
+const BUSY_HINT: &str = r"
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile($env:NK_SCRIPT, [ref]$null, [ref]$null)
+$isFunction = { param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($found in $tree.FindAll($isFunction, $true)) {
+    . ([scriptblock]::Create($found.Extent.Text))
+}
+function New-Listed($Id, $Path) { [pscustomobject]@{ Id = $Id; Path = $Path; StartTime = Get-Date } }
+function Get-Process {
+    New-Listed 1001 'C:\a<b|c'
+    New-Listed 1002 '   '
+    New-Listed 1003 ''
+    New-Listed 1004 $null
+    New-Listed 1005 'C:\invented other\naparnik.exe'
+    New-Listed 4242 'C:\invented dir\naparnik.exe'
+}
+$dir = 'C:\invented dir'
+Get-BusyHint
+";
+
+/// A process whose path cannot be taken apart does not end the hint: the one that runs from the
+/// install directory is still named, and only it.
+#[test]
+fn a_process_with_an_odd_path_does_not_spoil_the_hint() {
+    let script = script_path();
+    for shell in powershells() {
+        let hint = powershell(&shell, &[("NK_SCRIPT", script.as_os_str())], BUSY_HINT);
+        assert!(hint.contains(" 4242 ("), "{hint}");
+        for other in 1001..=1005 {
+            assert!(!hint.contains(&format!(" {other} (")), "{hint}");
+        }
+    }
+}
+
 /// The kind, length and hash of the user's real PATH: enough to see a change, never the value.
 const REAL_PATH: &str = "
 $key = Get-Item -LiteralPath 'HKCU:\\Environment'
