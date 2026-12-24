@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
-use naparnik_tools::worktree::{self, Patch, Worktree};
+use naparnik_tools::worktree::{self, Litter, Patch, Worktree};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -48,6 +48,8 @@ pub(super) struct Record {
     pub(super) files: Vec<String>,
     /// [`Patch::submodules`].
     pub(super) submodules: Vec<String>,
+    /// [`Patch::litter`].
+    pub(super) litter: Litter,
 }
 
 impl Store {
@@ -117,6 +119,7 @@ impl Store {
             top: top.to_path_buf(),
             files: patch.files.iter().map(|file| file.path.clone()).collect(),
             submodules: patch.submodules.clone(),
+            litter: patch.litter.clone(),
         };
         self.write(&record)?;
         Ok(record)
@@ -130,6 +133,7 @@ impl Store {
             "top": top,
             "files": record.files,
             "submodules": record.submodules,
+            "litter": {"files": record.litter.files, "places": record.litter.places},
         });
         fs::write(record.patch.with_extension("json"), value.to_string())
     }
@@ -141,6 +145,7 @@ impl Store {
             top: record.top.clone(),
             files: record.files.clone(),
             submodules: record.submodules.clone(),
+            litter: record.litter.clone(),
             partial: record.partial,
             applied: true,
         })
@@ -168,6 +173,11 @@ fn load(dir: &Path, agent: &str) -> Option<Record> {
         let names = list.as_array()?.iter();
         names.map(|name| name.as_str().map(str::to_owned)).collect()
     };
+    let litter = &value["litter"];
+    let litter = Litter {
+        files: litter["files"].as_u64().unwrap_or_default() as usize,
+        places: names(&litter["places"]).unwrap_or_default(),
+    };
     Some(Record {
         agent: agent.to_owned(),
         patch,
@@ -175,8 +185,9 @@ fn load(dir: &Path, agent: &str) -> Option<Record> {
         applied: value["applied"].as_bool()?,
         top: value["top"].as_str()?.into(),
         files: names(&value["files"])?,
-        // An older record has no such list.
+        // An older record has neither.
         submodules: names(&value["submodules"]).unwrap_or_default(),
+        litter,
     })
 }
 

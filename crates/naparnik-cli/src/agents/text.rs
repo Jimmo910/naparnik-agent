@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use naparnik_core::permissions::shown_root;
-use naparnik_tools::worktree::Error;
+use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
 use super::runner::Ran;
@@ -131,6 +131,19 @@ pub(super) fn submodules(names: &[String]) -> String {
 /// The warning about the work of an interrupted agent.
 pub(super) fn stopped_with_submodules(title: &str, names: &[String]) -> String {
     format!("агент \"{title}\" остановлен; {}", submodules(names))
+}
+
+pub(super) fn litter(litter: &Litter) -> String {
+    format!(
+        "побочные файлы программ в патч не взяты, файлов: {} ({})",
+        litter.files,
+        list(&litter.places)
+    )
+}
+
+/// The notice about the by-products of an interrupted agent.
+pub(super) fn stopped_with_litter(title: &str, left_out: &Litter) -> String {
+    format!("агент \"{title}\" остановлен; {}", litter(left_out))
 }
 
 pub(super) fn overlap(agent: &str, files: &[String]) -> String {

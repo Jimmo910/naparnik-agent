@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use naparnik_core::permissions::shown_root;
+use naparnik_tools::worktree::Litter;
 
 use super::list;
 use super::runner::Ran;
@@ -87,8 +88,9 @@ pub(super) const CODE_INSTRUCTION: &str = "You are a code agent: the main agent 
      with the user's uncommitted changes of tracked files; ignored and untracked files are not in \
      it. Work only there: the original project is closed to you. When you finish, the program \
      makes a patch of every changed file that git does not ignore, so do not commit and leave no \
-     temporary files. Changes of git submodules are not in the patch: do not make them. Run the \
-     project's tests when the task allows it.\n\
+     temporary files. New by-products of tools (__pycache__, node_modules and the like) are left \
+     out of the patch: no need to delete them. Changes of git submodules are not in the patch: do \
+     not make them. Run the project's tests when the task allows it.\n\
      Your last message is returned to the main agent: say what you changed, what you checked and \
      what is left. The program itself adds the changed files and the exit codes of your commands.";
 
@@ -189,6 +191,15 @@ pub(super) fn submodules(names: &[String]) -> String {
         "WARNING: changes of submodules are NOT moved into the project, no patch has them: {}. \
          Tell the user: they have to be made in the project itself",
         list(names)
+    )
+}
+
+pub(super) fn litter(litter: &Litter) -> String {
+    format!(
+        "New by-products of tools are left out of the patch, files: {} ({}). If the project needs \
+         one of them, it has to be made in the project itself",
+        litter.files,
+        list(&litter.places)
     )
 }
 

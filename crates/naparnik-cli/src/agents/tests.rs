@@ -27,6 +27,7 @@ use super::*;
 mod code;
 mod elsewhere;
 mod files;
+mod litter;
 mod outputs;
 mod questions;
 mod reads;
