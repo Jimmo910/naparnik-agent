@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
-use naparnik_core::label_files;
+use naparnik_core::named_files;
 use naparnik_core::protocol::{CallStatus, Event, Op};
 use naparnik_core::session::{
     Journal, JournalRecord, JournalSummary, find_session, format_rfc3339, list_sessions, shown,
@@ -65,7 +65,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// of before does not tell the instructions of a skill from the user's own words.
 fn said(message: &str) -> String {
     let typed = shown(message);
-    let own = label_files(typed, text::attachment);
+    let own = named_files(typed);
     if typed.len() == message.len() && own.chars().count() > history::RECAP_USER_CHARS {
         return history::one_line(&own, history::RECAP_USER_CHARS);
     }

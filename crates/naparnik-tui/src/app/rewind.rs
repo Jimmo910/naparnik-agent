@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
+use naparnik_core::named_files;
 use naparnik_core::rewind::{Choice, Offer};
 use ratatui::text::{Line, Span};
 
@@ -68,7 +69,8 @@ impl Step {
         match self {
             Self::Messages(_) => text::REWIND_TITLE.to_owned(),
             Self::What(offer, _) => {
-                let words: Vec<&str> = offer.point.text.split_whitespace().collect();
+                let message = named_files(&offer.point.text);
+                let words: Vec<&str> = message.split_whitespace().collect();
                 format!("{} {}", text::REWIND_TO, sanitize(&words.join(" ")))
             }
             Self::Conflicts(offer, _) => offer.conflict_lines().join("\n"),
