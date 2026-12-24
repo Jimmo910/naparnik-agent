@@ -1,7 +1,5 @@
 //! What the user reads about vendor support.
 
-use std::path::Path;
-
 use super::{LockedObject, ObjectSupport, by_state};
 
 /// The question about an edit of `objects`, also what is shown after a "no".
@@ -57,21 +55,18 @@ pub(crate) fn vendor_lock_refused(objects: &[LockedObject]) -> String {
     out
 }
 
-pub(crate) fn support_unknown(file: &Path) -> String {
+pub(crate) fn support_unknown(file: &str) -> String {
     format!(
-        "не удалось прочитать файл поддержки {}: неизвестно, какие объекты на замке. Программа \
-         спросит перед правкой любого объекта конфигурации, а в exec такую правку отклонит",
-        file.display()
+        "не удалось прочитать файл поддержки {file}: неизвестно, какие объекты на замке. Программа \
+         спросит перед правкой любого объекта конфигурации, а в exec такую правку отклонит"
     )
 }
 
-pub(crate) fn two_support_files(one: &Path, other: &Path) -> String {
+pub(crate) fn two_support_files(one: &str, other: &str) -> String {
     format!(
-        "в одном каталоге файлы поддержки двух форматов, Конфигуратора и EDT: {} и {}. Программа \
-         проверяет правки по обоим и спрашивает, если хотя бы один не разрешает правку. Удалите \
-         лишний файл, если он остался от прежней выгрузки",
-        one.display(),
-        other.display()
+        "в одном каталоге файлы поддержки двух форматов, Конфигуратора и EDT: {one} и {other}. \
+         Программа проверяет правки по обоим и спрашивает, если хотя бы один не разрешает правку. \
+         Удалите лишний файл, если он остался от прежней выгрузки"
     )
 }
 

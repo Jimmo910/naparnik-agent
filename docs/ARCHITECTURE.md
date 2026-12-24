@@ -1232,6 +1232,8 @@ LoadOptions)` читает `commands/*.md` и `skills/*/SKILL.md` (с `tools/*.j
   `DenyReason::VendorLock`. Отказ при `Unknown`, `Undescribed`, `PartsLocked` и `SupportFile` называет
   выход: обычный диалог или `support = "off"`. Согласие хранится по пути выгрузки от проекта (у копии агента он тот же) и `uuid` объекта; `SupportLock` один на сессию и её агентов
   (`EngineConfig::support`, `ToolContext::support`). `run_command` и инструменты MCP не проверяются.
+  Пути в вопросах, отказах и предупреждениях - от корня проекта; выгрузка вне проекта названа полным путём через
+  `permissions::shown_root` (в Windows без приставки `\\?\`).
 
 **Слэш-команды и `/loop` (`slash.rs`, `loops/`).** `slash.rs` - один разбор `/команд` для построчного
 диалога и TUI (текст -> `slash::Command` с аргументами) и таблица команд для `/help` и подсказок;

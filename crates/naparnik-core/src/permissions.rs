@@ -2398,4 +2398,17 @@ mod tests {
             PathVerdict::Outside
         );
     }
+
+    #[test]
+    fn the_verbatim_prefix_is_taken_off() {
+        for (raw, shown) in [
+            (r"\\?\C:\a\b", r"C:\a\b"),
+            (r"\\?\UNC\server\share\x", r"\\server\share\x"),
+            (r"C:\a\b", r"C:\a\b"),
+            (r"\\server\share\x", r"\\server\share\x"),
+            ("/a/b", "/a/b"),
+        ] {
+            assert_eq!(strip_verbatim(raw), shown, "{raw}");
+        }
+    }
 }
