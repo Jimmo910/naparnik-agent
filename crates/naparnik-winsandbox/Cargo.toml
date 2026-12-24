@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Windows calls of the command sandbox, of the keyboard layouts and of the proxy settings behind a safe interface; empty on other systems"
+description = "Windows calls of the command sandbox, of the keyboard layouts, the console window, the clipboard and the proxy settings behind a safe interface; empty on other systems"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

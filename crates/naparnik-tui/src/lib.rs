@@ -6,6 +6,7 @@ pub mod app;
 pub mod host;
 pub mod input;
 pub mod markdown;
+mod marks;
 pub mod notify;
 pub mod stall;
 pub mod terminal;

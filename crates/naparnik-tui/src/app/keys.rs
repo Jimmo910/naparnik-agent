@@ -39,6 +39,11 @@ impl App {
         }
     }
 
+    /// `key` is the key of an action.
+    pub(crate) fn has_action(&self, key: KeyEvent) -> bool {
+        chord_of(key).is_some_and(|chord| self.keys.action_of(chord).is_some())
+    }
+
     /// Nothing for the action of a moved key to do. The key is consumed then: turned into the
     /// default one it would reach the input field, which takes Ctrl+B and Ctrl+Home/End as its
     /// own.

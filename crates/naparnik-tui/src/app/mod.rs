@@ -189,6 +189,8 @@ pub struct App {
     width: u16,
     height: u16,
     theme: Theme,
+    /// The terminal's font lacks some of the marks (`crate::marks`).
+    old_font: bool,
     /// The parts of the status line.
     status_parts: StatusParts,
     /// The `/theme` list while it is open.
@@ -259,6 +261,7 @@ impl App {
                 no_color: options.no_color,
                 ..Theme::default()
             },
+            old_font: false,
             status_parts: StatusParts::default(),
             themes: None,
             config: None,

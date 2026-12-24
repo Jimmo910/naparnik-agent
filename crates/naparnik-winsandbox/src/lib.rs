@@ -11,10 +11,14 @@
 //! - [`protect_this_process`]: other processes of the user cannot read our memory any more.
 //! - [`plain_characters`]: what the keys of the keyboard type; for the terminal UI, not the sandbox (it is here
 //!   because of `unsafe`).
+//! - [`in_console_window`], [`clipboard_text`]: whether the console draws its own window, and the text of the
+//!   clipboard; for the terminal UI, here for the same reason.
 //! - [`user_text`], [`user_number`], [`user_bytes`]: values of the user's registry; for the proxy settings, here for the same reason.
 
 #[cfg(any(windows, test))]
 mod acl;
+#[cfg(windows)]
+mod console;
 #[cfg(windows)]
 mod files;
 #[cfg(windows)]
@@ -32,6 +36,8 @@ mod token;
 
 #[cfg(windows)]
 pub use acl::Rule;
+#[cfg(windows)]
+pub use console::{clipboard_text, in_console_window};
 #[cfg(windows)]
 pub use files::{
     Volume, apply, can_change, close_if_open, hold, is_about_label, is_open, is_set, remove, sddl,

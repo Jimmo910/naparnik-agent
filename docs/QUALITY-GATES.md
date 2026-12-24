@@ -103,7 +103,7 @@ git-guard и его тесты, тесты `scripts/sonar.sh`, сверка сп
 dev-зависимость cargo допускает). Строки `ban`: `tools`, `mcp`, `tui` не зависят от `naparnik-api` напрямую
 (только через ядро; в тестах можно); `anyhow` - только в программе (`ban lib anyhow`). Флаги на сегодня:
 `noUnsafe` у всех, кроме `naparnik-winsandbox` (`unsafeFfi`: ограниченный токен, списки доступа, запуск
-процесса под этим токеном, раскладки клавиатуры и реестр безопасных обёрток не имеют); `noterm` у api, core, tools, mcp, testkit, winsandbox;
+процесса под этим токеном, раскладки клавиатуры, окно консоли, буфер обмена и реестр безопасных обёрток не имеют); `noterm` у api, core, tools, mcp, testkit, winsandbox;
 `nonet` у core, tools, tui, winsandbox; `noexec` у api, core, tui; `pure-ui:src/app` у tui.
 
 Как добавить исключение: строку в `scripts/allowlist.txt` (формат - в шапке файла) с числом, которое
