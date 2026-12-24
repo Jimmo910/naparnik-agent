@@ -6,7 +6,7 @@ use naparnik_core::protocol::{Event, Op};
 use naparnik_core::rewind::{FileChange, FilePlan, FileState, Place, Point, Request};
 
 use super::*;
-use crate::app::{AppInput, AppOptions};
+use crate::app::{AppInput, AppOptions, BURST_GAP};
 use crate::host::HostReply;
 
 struct Screen {
@@ -27,10 +27,19 @@ impl Screen {
         Self { app, now }
     }
 
-    fn key_after(&mut self, code: KeyCode, pause: Duration) -> Vec<AppEffect> {
+    /// The key alone: another one may follow it at once.
+    fn key_only(&mut self, code: KeyCode, pause: Duration) -> Vec<AppEffect> {
         self.now += pause;
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         self.app.handle(AppInput::Key(key, self.now))
+    }
+
+    /// The key and the tick that finds no other one after it.
+    fn key_after(&mut self, code: KeyCode, pause: Duration) -> Vec<AppEffect> {
+        let mut effects = self.key_only(code, pause);
+        let tick = AppInput::Tick(self.now + BURST_GAP);
+        effects.extend(self.app.handle(tick));
+        effects
     }
 
     fn key(&mut self, code: KeyCode) -> Vec<AppEffect> {
@@ -201,6 +210,23 @@ fn enter_after_a_paste_answers_nothing_about_the_files() {
         let effects = s.key(KeyCode::Enter);
         assert_eq!(sent(&effects).unwrap().files.len(), 1);
     }
+}
+
+/// The line break that begins a paste typed as keys is not the Enter of an answer.
+#[test]
+fn a_paste_that_begins_with_a_line_break_chooses_nothing() {
+    let mut s = Screen::new();
+    s.reply(offer(vec![change("mine.txt")]));
+    s.key(KeyCode::End);
+    s.key(KeyCode::Enter);
+    s.key(KeyCode::Down);
+    assert!(s.shown().contains("› Вернуть и их"), "{}", s.shown());
+    assert_eq!(sent(&s.key_only(KeyCode::Enter, ANSWER_DELAY)), None);
+    let next = s.key_after(KeyCode::Char('y'), Duration::from_millis(1));
+    assert_eq!(sent(&next), None);
+    let shown = s.shown();
+    assert!(shown.contains("› Оставить эти файлы"), "{shown}");
+    assert!(shown.contains(text::TEXT_REFUSED), "{shown}");
 }
 
 #[test]

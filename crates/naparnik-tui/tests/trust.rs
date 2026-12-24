@@ -109,6 +109,28 @@ fn the_command_asks_for_the_question_and_the_arrows_answer_it() {
     }
 }
 
+/// The line break that begins a paste typed as keys is not the Enter of an answer.
+#[test]
+fn a_paste_that_begins_with_a_line_break_does_not_trust() {
+    let mut ui = Ui::new(60, 20);
+    ui.ask("Доверять настройкам?", None);
+    ui.key(KeyCode::Down);
+    assert!(ui.sees("› Да, доверять"));
+    for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Enter] {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        ui.at += Duration::from_millis(1);
+        let fx = ui.app.handle(AppInput::Key(key, ui.at));
+        assert!(requests(&fx).is_empty(), "{code:?}");
+    }
+    ui.at += Duration::from_secs(1);
+    let fx = ui.app.handle(AppInput::Tick(ui.at));
+    assert!(requests(&fx).is_empty() && ui.sees("› Да, доверять"));
+    assert_eq!(
+        requests(&ui.key(KeyCode::Enter)),
+        [&HostRequest::TrustAnswer(true)]
+    );
+}
+
 #[test]
 fn the_text_forms_of_the_command_stay() {
     let mut ui = Ui::new(60, 20);

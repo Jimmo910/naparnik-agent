@@ -1836,18 +1836,17 @@ fn a_session_is_deleted_or_archived_from_the_resume_list() {
         KeyCode::Down,
         KeyCode::Char('n'),
     ] {
-        assert!(key(&mut app, code).is_empty(), "{code:?}");
+        assert!(screen(&app, 60, 12).contains("Удалить сессию"), "{code:?}");
+        assert!(answer(&mut app, code).is_empty(), "{code:?}");
     }
     assert!(!screen(&app, 60, 12).contains("Удалить сессию"));
     key(&mut app, KeyCode::Delete);
     assert!(key(&mut app, KeyCode::Esc).is_empty());
     assert!(app.resume.is_some());
-    // A pasted `y` does not answer.
     key(&mut app, KeyCode::Delete);
-    assert!(burst(&mut app, &[KeyCode::Char('y')], BURST_GAP / 4).is_empty());
     // "н" is on the key of "y".
     assert_eq!(
-        key(&mut app, KeyCode::Char('н')),
+        answer(&mut app, KeyCode::Char('н')),
         ["host DeleteSession(\"/data/s2.jsonl\")"]
     );
     assert_eq!(app.resume.as_ref().unwrap().entries.len(), 3);
@@ -1872,6 +1871,40 @@ fn a_session_is_deleted_or_archived_from_the_resume_list() {
     assert!(!shown.contains("Удалить сессию"), "{shown}");
 }
 
+/// Text pasted at the question about a deletion answers neither yes nor no, whatever it begins with
+/// and however the terminal passes it on; a typed `y` still answers.
+#[test]
+fn a_paste_does_not_answer_the_question_about_a_deletion() {
+    for text in ["yes", "y\n", "начни", "\ny", "next", "тесты"] {
+        for typed in [true, false] {
+            let mut app = app(60);
+            submit(&mut app, "/resume");
+            reply(&mut app, HostReply::ResumeList(entries(3)));
+            key(&mut app, KeyCode::Delete);
+            let mut fx = if typed {
+                let code = |c| match c {
+                    '\n' => KeyCode::Enter,
+                    c => KeyCode::Char(c),
+                };
+                let codes: Vec<KeyCode> = text.chars().map(code).collect();
+                advance(TYPING);
+                burst(&mut app, &codes, BURST_GAP / 4)
+            } else {
+                show(&app.handle(AppInput::Paste(text.into())))
+            };
+            advance(TYPING);
+            fx.extend(show(&tick_now(&mut app)));
+            assert!(fx.is_empty(), "{text:?}: {fx:?}");
+            let shown = screen(&app, 60, 12);
+            assert!(shown.contains("Удалить сессию 1?"), "{text:?}: {shown}");
+            assert_eq!(
+                answer(&mut app, KeyCode::Char('y')),
+                ["host DeleteSession(\"/data/s1.jsonl\")"]
+            );
+        }
+    }
+}
+
 /// The host's answer that the session of `entries` number `n` is gone.
 fn gone(n: usize) -> HostReply {
     HostReply::SessionGone {
@@ -1886,7 +1919,7 @@ fn removing_first() -> App {
     submit(&mut app, "/resume");
     reply(&mut app, HostReply::ResumeList(entries(3)));
     key(&mut app, KeyCode::Delete);
-    key(&mut app, KeyCode::Char('y'));
+    answer(&mut app, KeyCode::Char('y'));
     assert!(app.removal_pending());
     app
 }
@@ -1927,7 +1960,7 @@ fn the_highlight_stays_on_its_session_when_a_row_above_goes() {
     reply(&mut app, gone(1));
     key(&mut app, KeyCode::Delete);
     assert_eq!(
-        key(&mut app, KeyCode::Char('y')),
+        answer(&mut app, KeyCode::Char('y')),
         ["host DeleteSession(\"/data/s2.jsonl\")"]
     );
 }
