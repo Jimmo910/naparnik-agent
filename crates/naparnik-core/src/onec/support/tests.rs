@@ -1,5 +1,6 @@
 use super::parse::parse;
 use super::*;
+use crate::permissions::shown_root;
 
 #[cfg(test)]
 mod edt;
@@ -493,6 +494,26 @@ fn a_problem_is_told_once() {
     assert!(lock.check(&root, &[module]).warnings.is_empty());
     let state = lock.object(&root.join("Catalogs/Товары.xml"));
     assert_eq!(state, Some(ObjectSupport::Unknown));
+}
+
+#[test]
+fn a_warning_names_the_support_file_like_the_objects() {
+    let (_tmp, root) = place();
+    dump(&root, Some(""));
+    let module = [root.join("Catalogs/Товары/Ext/ObjectModule.bsl")];
+    let warnings = |project: &Path| SupportLock::default().check(project, &module).warnings;
+    let inside = warnings(&root).join("\n");
+    let start = "не удалось прочитать файл поддержки Ext/ParentConfigurations.bin: ";
+    assert!(inside.starts_with(start), "{inside}");
+    // A dump outside the project is named by its whole path, without what Windows adds to it.
+    let (_other, project) = place();
+    let outside = warnings(&project).join("\n");
+    let whole = format!(" {}/Ext/ParentConfigurations.bin: ", shown_root(&root));
+    assert!(outside.contains(&whole), "{outside}");
+    assert!(!outside.contains(r"\\?\"), "{outside}");
+    let asked = SupportLock::default().check(&project, &module).locked;
+    let name = format!("{}/Catalogs/Товары", shown_root(&root));
+    assert_eq!(asked[0].name, name);
 }
 
 /// Checks that the one object asked about for `path` is `name` in `state`.

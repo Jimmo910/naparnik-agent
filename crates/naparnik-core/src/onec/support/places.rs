@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::{CONFIGURATION_XML, DumpFormat, display_path, label};
 use crate::names::file_key;
+use crate::permissions::shown_root;
 
 pub(super) const EXT: &str = "Ext";
 
@@ -249,7 +250,7 @@ pub(super) fn full_name(dump: &Path, name: &str) -> String {
         return name.to_owned();
     }
     let dump = if dump.is_absolute() {
-        label(&dump.display().to_string(), usize::MAX)
+        label(&shown_root(dump), usize::MAX)
     } else {
         display_path(dump)
     };

@@ -213,7 +213,7 @@ impl SupportLock {
         warnings: &mut Vec<String>,
     ) -> Option<LockedObject> {
         let dumps = self.dumps_of(file);
-        warnings.extend(self.warn_once(&dumps));
+        warnings.extend(self.warn_once(&dumps, project));
         let mut found = states(file, &dumps);
         found.retain(|(_, state, dump, support)| {
             let new = *state == ObjectSupport::Undescribed && is_of_new(file, files, dump, support);
@@ -245,8 +245,8 @@ impl SupportLock {
     }
 
     /// What is wrong with the support files of `dumps`, each problem once in a session.
-    fn warn_once(&self, dumps: &[(Dump<'_>, Arc<Support>)]) -> Vec<String> {
-        let file = |dump: &Dump<'_>| support_file(dump.root, dump.format);
+    fn warn_once(&self, dumps: &[(Dump<'_>, Arc<Support>)], project: &Path) -> Vec<String> {
+        let file = |dump: &Dump<'_>| shown_support_file(dump, project);
         let mut warnings = Vec::new();
         let mut memory = self.memory();
         let unread = dumps.iter().find(|(_, known)| **known == Support::Unknown);
@@ -354,6 +354,13 @@ fn support_file(root: &Path, format: DumpFormat) -> PathBuf {
         DumpFormat::Configurator => root.join(EXT).join(SUPPORT_FILE),
         DumpFormat::Edt => edt::support_file(root),
     }
+}
+
+/// The support file of `dump` as a message names it: by its place from `project`, like the objects.
+fn shown_support_file(dump: &Dump<'_>, project: &Path) -> String {
+    let file = support_file(dump.root, dump.format);
+    let inside = file.strip_prefix(dump.root).unwrap_or(&file);
+    full_name(&relative(dump.root, project), &display_path(inside))
 }
 
 fn read(path: &Path) -> Support {
