@@ -4,7 +4,7 @@
 //! `memo://blob`, `memo://picture` and `memo://report.pdf` (bytes), `memo://hostile` (its name has
 //! control characters), one whose address has them, and `memo://extra/<n>`. The template
 //! `memo://note/{id}` gives `note <id>`. Not listed: `memo://error` ([`long_error`]) and
-//! [`SLOW_RESOURCE`]. A page of a list has [`PAGE`] items.
+//! [`SLOW_RESOURCE`]. A page of a list has [`PAGE`] items, if the script does not say otherwise.
 //!
 //! Prompts: `review <file> [focus]` (a message of the user, one of the assistant and an embedded
 //! resource), `picture`, `huge` ([`BIG_CHARS`] characters), `error` ([`long_error`]),
@@ -58,15 +58,16 @@ pub(super) fn prompts(extra: usize) -> Vec<Prompt> {
     all
 }
 
-/// The page `request` asks for and the cursor of the next one.
+/// The page of `size` items `request` asks for and the cursor of the next one.
 pub(super) fn page<T>(
     all: Vec<T>,
     request: Option<PaginatedRequestParams>,
+    size: usize,
 ) -> (Vec<T>, Option<String>) {
     let cursor = request.and_then(|params| params.cursor);
     let start: usize = cursor.and_then(|at| at.parse().ok()).unwrap_or(0);
-    let next = (start + PAGE < all.len()).then(|| (start + PAGE).to_string());
-    (all.into_iter().skip(start).take(PAGE).collect(), next)
+    let next = (start + size < all.len()).then(|| (start + size).to_string());
+    (all.into_iter().skip(start).take(size).collect(), next)
 }
 
 pub(super) fn templates(_extra: usize) -> Vec<ResourceTemplate> {

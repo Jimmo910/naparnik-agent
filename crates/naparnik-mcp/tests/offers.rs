@@ -13,7 +13,7 @@ use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::server_offers::PromptText;
 use naparnik_core::tool::{MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutcome, ToolOutput};
-use naparnik_core::workmate::Invocation;
+use naparnik_core::workmate::{Catalog, Invocation};
 use naparnik_mcp::{
     MAX_ARGUMENTS, MAX_PROMPTS, MAX_RESOURCES, McpManager, McpServerState, McpStartOptions,
 };
@@ -50,9 +50,17 @@ async fn start_with(
     tool_timeout: Duration,
     headers: BTreeMap<String, EnvTemplate>,
 ) -> McpManager {
-    let name = McpServerName::try_from("demo".to_owned()).unwrap();
-    let config = McpServerConfig {
-        name: name.clone(),
+    start_server(server(site, tool_timeout, headers)).await
+}
+
+/// The settings of the server `demo` at the address of `site`.
+fn server(
+    site: &McpHttpServer,
+    tool_timeout: Duration,
+    headers: BTreeMap<String, EnvTemplate>,
+) -> McpServerConfig {
+    McpServerConfig {
+        name: McpServerName::try_from("demo".to_owned()).unwrap(),
         source: McpSource::User,
         transport: McpTransport::Http {
             url: site.url.clone(),
@@ -64,7 +72,10 @@ async fn start_with(
         tool_timeout,
         tools_allow: None,
         tools_deny: Vec::new(),
-    };
+    }
+}
+
+async fn start_server(config: McpServerConfig) -> McpManager {
     let options = McpStartOptions {
         project_root: std::env::temp_dir(),
         project_trusted: false,
@@ -75,8 +86,37 @@ async fn start_with(
         hidden_env: Vec::new(),
         proxy: Arc::default(),
     };
-    McpManager::start(&[(name, config)].into_iter().collect(), options).await
+    let servers = [(config.name.clone(), config)].into_iter().collect();
+    McpManager::start(&servers, options).await
 }
+
+/// Whether the lists of resources and of prompts are still being read.
+fn reading(manager: &McpManager) -> (bool, bool) {
+    let reading = manager.status()[0].reading;
+    (reading.resources, reading.prompts)
+}
+
+/// Until the lists are read, which a start does not wait for if they take long; what is wrong with them.
+async fn notes_of_lists(manager: &McpManager) -> String {
+    manager.lists_read().await;
+    assert_eq!(reading(manager), (false, false));
+    manager.status()[0].notes.join("\n")
+}
+
+/// More resources and prompts than a start waits for: fifteen seconds of pages.
+async fn slow_site(quick_prompts: bool) -> McpHttpServer {
+    let script = McpScript {
+        offers: Some(SLOW_EXTRA),
+        page_size: Some(2),
+        page_delay: Duration::from_millis(1500),
+        quick_prompts,
+        ..McpScript::default()
+    };
+    McpHttpServer::scripted(script).await.unwrap()
+}
+
+/// Ten pages of two with the others.
+const SLOW_EXTRA: usize = 13;
 
 fn ctx() -> ToolContext {
     ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
@@ -293,6 +333,128 @@ async fn an_incomplete_list_is_kept_and_named() {
     let log = site.log.lines();
     let pages = |list: &str| log.iter().filter(|line| *line == list).count();
     assert_eq!((pages("list resources"), pages("list prompts")), (2, 1));
+}
+
+/// Ten pages that come in time each, but not within the time of one page all together. The start does not
+/// wait for all of them: the rest is read while the server is used. Until then a list is not empty but
+/// unknown: a prompt and the list for the model wait for it.
+#[tokio::test]
+async fn a_long_list_of_slow_pages_is_read_whole() {
+    let site = slow_site(false).await;
+    let manager = start(&site).await;
+    assert_eq!(reading(&manager), (true, true));
+    assert!(manager.resources()[0].reading);
+    let output = read(&resource_tool(&manager).unwrap(), "memo://readme").await;
+    assert_eq!(output.status, ToolOutcome::Ok, "{}", output.text);
+
+    let catalog = Catalog::default().with_offers(manager.offers());
+    assert!(catalog.has_prompt("demo:Review") && catalog.has_prompt("demo:other"));
+    assert!(!catalog.has_prompt("other:review") && !catalog.has_prompt("review"));
+    let tool = resource_tool(&manager).unwrap();
+    let ctx = ctx();
+    let (review, other, listed) = tokio::join!(
+        prompt(&manager, "demo:Review", "a.rs"),
+        prompt(&manager, "demo:other", ""),
+        tool.run(json!({"server": "demo"}), &ctx),
+    );
+    assert_eq!(review.unwrap().first_line, "Review a.rs, focus: -");
+    assert!(other.unwrap_err().contains("нет такого запроса"));
+    assert!(
+        listed.text.contains("\nmemo://readme | "),
+        "{}",
+        listed.text
+    );
+    assert!(!listed.text.contains("still"), "{}", listed.text);
+
+    let notes = notes_of_lists(&manager).await;
+    assert!(!notes.contains("неполный"), "{notes}");
+    let status = &manager.status()[0];
+    assert!(!status.more_resources && !status.more_prompts);
+    assert_eq!(status.resource_count, RESOURCES + SLOW_EXTRA);
+    assert_eq!(status.prompt_count, PROMPTS + SLOW_EXTRA);
+    assert_eq!(status.tool_count, 11);
+    assert!(!catalog.has_prompt("demo:other"));
+}
+
+/// Slow resources hold up no prompts. Whoever waits for a list does so as long as a call may take, and
+/// is told then that the list is not complete, not that it is empty.
+#[tokio::test]
+async fn a_list_that_is_still_being_read_is_not_taken_for_an_empty_one() {
+    let (quick, slow) = (slow_site(true).await, slow_site(false).await);
+    let second = Duration::from_secs(1);
+    let (quick, slow) = tokio::join!(start_within(&quick, second), start_within(&slow, second));
+    assert_eq!(reading(&quick), (true, false));
+    assert_eq!(quick.status()[0].prompt_count, PROMPTS + SLOW_EXTRA);
+
+    let tool = resource_tool(&slow).unwrap();
+    let ctx = ctx();
+    let (refused, listed) = tokio::join!(
+        prompt(&slow, "demo:review", "a.rs"),
+        tool.run(json!({"server": "demo"}), &ctx),
+    );
+    let refused = refused.unwrap_err();
+    assert!(
+        refused.contains("список запросов ещё читается"),
+        "{refused}"
+    );
+    assert!(
+        listed.text.contains("still sending this list"),
+        "{}",
+        listed.text
+    );
+    assert!(!listed.text.contains("none listed"), "{}", listed.text);
+}
+
+/// A page that does not come ends the list. What came before it is kept, of the tools too.
+#[tokio::test]
+async fn a_page_that_does_not_come_leaves_the_ones_before_it() {
+    let script = McpScript {
+        offers: Some(0),
+        lists: OfferLists::StalledLater,
+        tool_lists: OfferLists::StalledLater,
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let mut config = server(&site, Duration::from_secs(30), BTreeMap::new());
+    config.startup_timeout = Duration::from_secs(4);
+    let manager = start_server(config).await;
+    let notes = notes_of_lists(&manager).await;
+    let status = &manager.status()[0];
+    assert_eq!(status.state, McpServerState::Running);
+    assert_eq!((status.tool_count, status.resource_count), (11, RESOURCES));
+    assert_eq!(status.prompt_count, PROMPTS);
+    assert!(status.more_resources && status.more_prompts);
+    for part in [
+        "список инструментов неполный: ",
+        "список ресурсов неполный: сервер не ответил за 5 с",
+        "список шаблонов адресов неполный: ",
+        "список запросов неполный: сервер не ответил за 5 с",
+    ] {
+        assert!(notes.contains(part), "{notes}");
+    }
+}
+
+/// A server that gives the same page again and again: each entry counts once, and the reading ends.
+#[tokio::test]
+async fn a_list_that_repeats_itself_counts_once() {
+    let script = McpScript {
+        offers: Some(0),
+        lists: OfferLists::Repeating,
+        tool_lists: OfferLists::Repeating,
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let manager = start(&site).await;
+    let notes = notes_of_lists(&manager).await;
+    let status = &manager.status()[0];
+    assert_eq!((status.tool_count, status.resource_count), (11, RESOURCES));
+    assert_eq!(status.prompt_count, PROMPTS);
+    assert_eq!(notes.matches("не закончил его за 100 страниц").count(), 4);
+    assert!(!notes.contains("слишком много"), "{notes}");
+    assert!(notes.contains("недопустимым адресом: 1 "), "{notes}");
+    let log = site.log.lines();
+    let pages = log.iter().filter(|line| *line == "list resources");
+    assert_eq!(pages.count(), 100);
 }
 
 /// A server for documents only: it says nothing of tools and does not know the request for them.

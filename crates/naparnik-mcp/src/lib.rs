@@ -102,6 +102,13 @@ pub struct McpStartOptions {
     pub proxy: Arc<ProxyChoice>,
 }
 
+/// The lists of a server that are still being read: their counts are those of the connection before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reading {
+    pub resources: bool,
+    pub prompts: bool,
+}
+
 /// One server for `naparnik mcp list`, `/mcp` and `doctor`. No secret in any field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerStatus {
@@ -122,6 +129,7 @@ pub struct McpServerStatus {
     /// Prompts offered as commands; `more_prompts`: it has others too.
     pub prompt_count: usize,
     pub more_prompts: bool,
+    pub reading: Reading,
     /// What the user should know about these lists as they were last read: cut, incomplete, a prompt
     /// left out.
     pub notes: Vec<String>,
@@ -273,8 +281,9 @@ impl McpManager {
     }
 
     /// Starts the enabled servers in parallel; returns when each has started or failed (at most the
-    /// longest `startup_timeout`) and has listed its resources and prompts (up to 10 s more). Never
-    /// fails: problems become [`McpManager::warnings`].
+    /// longest `startup_timeout`) and has listed its resources and prompts, up to 10 s more: longer lists
+    /// are read in the background ([`Self::lists_read`]). Never fails: problems become
+    /// [`McpManager::warnings`].
     pub async fn start_servers(&mut self) {
         let mut warnings = Vec::new();
         for (index, result) in start_all(&self.servers).await {
@@ -341,11 +350,15 @@ impl McpManager {
                 let own = self.tools.of(server.name());
                 let offered = server.offered();
                 McpServerStatus {
-                    resource_count: offered.resources.len(),
-                    more_resources: offered.cut,
-                    prompt_count: offered.prompts.len(),
-                    more_prompts: offered.more_prompts,
-                    notes: offered.notes.clone(),
+                    resource_count: offered.resources.items.len(),
+                    more_resources: offered.resources.cut,
+                    prompt_count: offered.prompts.items.len(),
+                    more_prompts: offered.prompts.cut,
+                    reading: Reading {
+                        resources: offered.resources.reading,
+                        prompts: offered.prompts.reading,
+                    },
+                    notes: offered.notes(),
                     name: server.name().to_owned(),
                     source: server.config.source,
                     transport: server.config.transport.kind(),

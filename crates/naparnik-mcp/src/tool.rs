@@ -155,7 +155,11 @@ impl McpTool {
         if self.server.lost_sign_in(&error, connection).await {
             return Err(NotSignedIn);
         }
-        if let Some((model, screen)) = self.server.why_lost().await {
+        let known = match self.server.why_not_renewed(&error) {
+            Some(texts) => Some(texts),
+            None => self.server.why_lost().await,
+        };
+        if let Some((model, screen)) = known {
             return Ok(ToolOutput::error(model).with_display(screen));
         }
         Ok(ToolOutput::error(format!(

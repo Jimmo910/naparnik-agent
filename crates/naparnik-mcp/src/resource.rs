@@ -86,7 +86,8 @@ impl Server {
 /// The list of a server's resources for the model.
 fn list_for_model(server: &str, offered: &Offered) -> String {
     let mut out = model_text::resources_of(server);
-    for resource in offered.resources.iter().take(MAX_LISTED) {
+    let resources = &offered.resources;
+    for resource in resources.items.iter().take(MAX_LISTED) {
         let kind = if resource.template { "template " } else { "" };
         out.push_str(&format!("\n{kind}{}", sanitize(&resource.address)));
         let about = [resource.name.as_str(), resource.mime.as_str()];
@@ -94,8 +95,10 @@ fn list_for_model(server: &str, offered: &Offered) -> String {
             out.push_str(&format!(" | {part}"));
         }
     }
-    let more = offered.resources.len() > MAX_LISTED || offered.cut;
-    let note = if offered.resources.is_empty() {
+    let more = resources.items.len() > MAX_LISTED || resources.cut;
+    let note = if resources.reading {
+        Some(model_text::STILL_READ)
+    } else if resources.items.is_empty() {
         Some(model_text::NONE_LISTED)
     } else {
         more.then_some(model_text::MORE_RESOURCES)
@@ -108,7 +111,8 @@ fn list_for_model(server: &str, offered: &Offered) -> String {
 }
 
 /// `read_mcp_resource(server, address?)`: one tool for all servers, offered while one of them
-/// declares resources. Without an address it lists them, which asks nothing of the server. A reading
+/// declares resources. Without an address it lists them, which asks nothing of the server: a list that is
+/// still being read is waited for as long as a call may take. A reading
 /// is a call to the server ([`server_call_name`]): the modes treat it as one of the server's tools,
 /// and rules and hooks for all of them (`mcp__<server>__*`) are for its resources too.
 pub(crate) struct ResourceTool(Offers);
@@ -155,6 +159,14 @@ impl ResourceTool {
         };
         let max = ctx.limits.max_output_chars;
         let Some(address) = asked(args).address else {
+            let read = |now: &Offered| !now.resources.reading;
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    return ToolOutput::error(model_text::LIST_CANCELLED);
+                }
+                _ = server.lists_until(read, server.call_deadline()) => {}
+            }
             let list = list_for_model(server.name(), &server.offered());
             return ToolOutput::ok(truncate_middle(&list, max));
         };
@@ -219,7 +231,7 @@ impl Tool for ResourceTool {
         address.map(|_| server_call_name(server, MCP_RESOURCE_TOOL))
     }
 
-    /// As every request to a server ([`crate::McpTool`]); the list is here already.
+    /// As every request to a server ([`crate::McpTool`]); the list asks for nothing.
     fn risk(&self, args: &Value, _ctx: &ToolContext) -> Risk {
         match asked(args).address {
             Some(_) => Risk::Network,
@@ -258,7 +270,7 @@ fn word(rest: &str) -> Option<(&str, bool)> {
 /// The address a word without quotes names. The end of a sentence is not part of it, unless the
 /// server has such a resource.
 fn meant<'a>(offered: &Offered, word: &'a str) -> &'a str {
-    if offered.resources.iter().any(|r| r.address == word) {
+    if offered.resources.items.iter().any(|r| r.address == word) {
         return word;
     }
     word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"'])
@@ -353,7 +365,7 @@ async fn attach(server: &Arc<Server>, address: &str, max_chars: usize, out: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offers::Resource;
+    use crate::offers::{Resource, Taken};
 
     /// The end of a sentence is no part of an address, unless it is in quotes or the server has it so;
     /// quotes that are not closed on their line name nothing.
@@ -366,7 +378,10 @@ mod tests {
             template: false,
         };
         let offered = Arc::new(Offered {
-            resources: vec![resource],
+            resources: Taken {
+                items: vec![resource],
+                ..Taken::default()
+            },
             ..Offered::default()
         });
         let server = |name: &str| (name == "its").then(|| Arc::clone(&offered));

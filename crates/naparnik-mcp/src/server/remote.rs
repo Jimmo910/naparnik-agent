@@ -9,6 +9,7 @@ use http::header::AUTHORIZATION;
 use http::{HeaderName, HeaderValue};
 use naparnik_core::config::{EnvTemplate, McpTransport};
 use rmcp::service::{ClientInitializeError, ServiceError, ServiceExt as _};
+use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
@@ -31,13 +32,7 @@ struct Refusal {
 impl Refusal {
     /// 401, or 403 for a sign-in with too few rights, as the answer to the first request.
     fn at_start(error: &ClientInitializeError) -> Option<Self> {
-        let bare = match error {
-            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
-                return Self::at_start(fallback);
-            }
-            ClientInitializeError::TransportError { error, .. } => is_bare_401(error),
-            _ => false,
-        };
+        let bare = of_transport(error).is_some_and(is_bare_401);
         let challenge = error.auth_challenge().map(str::to_owned);
         let refused = bare || challenge.is_some() || error.is_authorization_required();
         refused.then_some(Self { challenge })
@@ -53,18 +48,39 @@ impl Refusal {
     }
 }
 
-fn is_bare_401(error: &DynamicTransportError) -> bool {
-    let mut source: Option<&(dyn Error + 'static)> = Some(error.error.as_ref());
-    while let Some(current) = source {
-        if let Some(StreamableHttpError::UnexpectedServerResponse(answer)) =
-            current.downcast_ref::<StreamableHttpError<reqwest::Error>>()
-        {
-            // The rest is what the server wrote.
-            return answer.starts_with(BARE_401);
-        }
-        source = current.source();
+/// The error of the transport that ended the first request.
+fn of_transport(error: &ClientInitializeError) -> Option<&DynamicTransportError> {
+    match error {
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => of_transport(fallback),
+        ClientInitializeError::TransportError { error, .. } => Some(error),
+        _ => None,
     }
-    false
+}
+
+/// `error` and what it comes from.
+fn chain(error: &DynamicTransportError) -> impl Iterator<Item = &(dyn Error + 'static)> {
+    let first: &(dyn Error + 'static) = error.error.as_ref();
+    std::iter::successors(Some(first), |&error| error.source())
+}
+
+fn is_bare_401(error: &DynamicTransportError) -> bool {
+    let answer = chain(error).find_map(|error| match error.downcast_ref() {
+        Some(StreamableHttpError::<reqwest::Error>::UnexpectedServerResponse(answer)) => {
+            Some(answer)
+        }
+        _ => None,
+    });
+    // The rest is what the server wrote.
+    answer.is_some_and(|answer| answer.starts_with(BARE_401))
+}
+
+/// The token could not be refreshed, which may pass. (A refusal is a 401 or
+/// [`AuthError::AuthorizationRequired`].)
+fn is_not_renewed(error: &DynamicTransportError) -> bool {
+    let failed = |error: &(dyn Error + 'static)| {
+        matches!(error.downcast_ref(), Some(AuthError::TokenRefreshFailed(_)))
+    };
+    chain(error).any(failed)
 }
 
 impl Server {
@@ -117,6 +133,9 @@ impl Server {
         };
         match served {
             Ok(service) => Ok(self.live(service, with_sign_in)),
+            Err(error) if of_transport(&error).is_some_and(is_not_renewed) => {
+                Err(self.renewal_failed())
+            }
             Err(error) => {
                 let refusal = Refusal::at_start(&error);
                 let error = format!("{}: {}", text::CONNECT_FAILED, self.said(&error));
@@ -126,10 +145,46 @@ impl Server {
     }
 
     /// Why the tools could not be listed.
-    pub(super) async fn not_listed(&self, error: &ServiceError) -> Problem {
+    pub(crate) async fn not_listed(&self, error: &ServiceError) -> Problem {
+        if let Some(problem) = self.not_renewed(error) {
+            return problem;
+        }
         let refusal = Refusal::later(error);
         let error = format!("{}: {}", text::LIST_FAILED, self.said(error));
         self.refused(refusal, error).await
+    }
+
+    fn renewal_failed(&self) -> Problem {
+        Problem::not_renewed(self.name(), &self.renewal.failed_refresh())
+    }
+
+    /// `error` of a request that was not sent, because the sign-in could not be renewed for now.
+    pub(crate) fn not_renewed(&self, error: &ServiceError) -> Option<Problem> {
+        let failed = matches!(error, ServiceError::TransportSend(error) if is_not_renewed(error));
+        failed.then(|| self.renewal_failed())
+    }
+
+    /// `problem`, that the sign-in could not be renewed for now, for a call: `(model, screen)`.
+    pub(super) fn not_renewed_texts(&self, problem: Problem) -> (String, String) {
+        let screen = format!("{} {}: {}", text::SERVER, self.name(), problem.screen);
+        (problem.model, screen)
+    }
+
+    /// Why a call could not be made that ended with `error`, if the reason is the sign-in, which could not
+    /// be renewed for now. The connection stays, and the next call tries once more.
+    pub(crate) fn why_not_renewed(&self, error: &ServiceError) -> Option<(String, String)> {
+        let problem = self.not_renewed(error)?;
+        Some(self.not_renewed_texts(problem))
+    }
+
+    /// No connection for now, because the sign-in could not be checked or renewed: the next call or `/mcp`
+    /// connects, once each. A server that has not been connected yet has offered nothing to call, so the new
+    /// state names `/mcp`; it in words.
+    pub(super) fn connect_later(&self, conn: &mut Conn, problem: &Problem) -> String {
+        *conn = Conn::Due;
+        let why = text::connect_again(&self.clean(&problem.screen));
+        self.set_state(McpServerState::Failed(why.clone()));
+        why
     }
 
     /// The problem behind `error`: a sign-in is missing only if one can help.
@@ -170,13 +225,18 @@ impl Server {
     async fn stored_sign_in(
         &self,
         url: &str,
-    ) -> Result<Option<rmcp::transport::auth::AuthClient<reqwest::Client>>, String> {
+    ) -> Result<Option<rmcp::transport::auth::AuthClient<reqwest::Client>>, Problem> {
         let (Some(records), Ok(address), false) =
             (&self.context.records, Address::of(url), self.has_own_key())
         else {
             return Ok(None);
         };
-        oauth::signed_in(&address, records, &self.secrets, &self.context.proxy).await
+        let (secrets, proxy) = (&self.secrets, &self.context.proxy);
+        let signed_in = oauth::signed_in(&address, records, secrets, proxy, &self.renewal).await;
+        signed_in.map_err(|why| match self.renewal.failure() {
+            Some(failure) => Problem::not_renewed(self.name(), &failure),
+            None => why.into(),
+        })
     }
 
     /// Signs the user in at `address`, which is this server's; what is sent and received for it is masked

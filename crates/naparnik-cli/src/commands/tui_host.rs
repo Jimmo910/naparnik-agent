@@ -109,6 +109,15 @@ async fn prompt_text(commands: &Catalog, call: &Invocation) -> Result<PromptText
     }
 }
 
+/// Tells the app when the servers have sent all of their lists: it completes what is in them.
+pub(super) async fn tell_of_lists(
+    mcp: &naparnik_mcp::McpManager,
+    replies: &UnboundedSender<HostReply>,
+) {
+    mcp.lists_read().await;
+    let _ = replies.send(HostReply::OffersChanged);
+}
+
 fn rewind_entry(point: &naparnik_core::rewind::Point) -> RewindEntry {
     RewindEntry {
         message: point.message,
@@ -222,6 +231,7 @@ impl Host {
         self.mcp_lists.spawn(async move {
             let list = crate::mcp::session_text(&mcp, &commands).await;
             let _ = replies.send(HostReply::Text(list.trim_end().to_owned()));
+            tell_of_lists(&mcp, &replies).await;
         });
     }
 

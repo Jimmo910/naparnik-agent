@@ -56,8 +56,8 @@ pub async fn run(ctx: &Context) -> anyhow::Result<u8> {
         println!("{}: {}", text::DOCTOR_REACHABLE, text::DOCTOR_SKIPPED);
     }
     let mcp = mcp.await?;
+    print!("{}", crate::mcp::whole_text(&mcp).await);
     let statuses = mcp.status();
-    print!("{}", crate::mcp::manager_text(&mcp));
     ok &= !crate::mcp::has_failures(&statuses);
     mcp.shutdown().await;
     Ok(verdict(ok, text::DOCTOR_ALL_GOOD))
