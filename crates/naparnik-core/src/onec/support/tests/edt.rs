@@ -48,7 +48,7 @@ fn mdo(class: &str, n: u32, parts: &[(&str, u32, &str)]) -> String {
     let id = uuid(n);
     let mut out = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mdclass:{class} \
-         xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{id}\"><name>Имя</name>"
+         xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{id}\"><name>{NAME}</name>"
     );
     for (element, n, name) in parts {
         let id = uuid(*n);
@@ -192,6 +192,16 @@ fn an_unknown_distr_is_not_guessed() {
         good.replace(&uuid(CATALOG), "x"),
         good.replace("<supportLanguages/>", &deep),
         good.replace("<supportLanguages/>", "<supportLanguages>"),
+        // What cannot be read may be a lock.
+        good.replace(
+            "<supportLanguages/>",
+            &format!("<items userId={}/>", uuid(FORM)),
+        ),
+        good.replace("<supportLanguages/>", "<items userId/>"),
+        good.replace("<supportLanguages/>", "<<<<<<< HEAD\n<supportLanguages/>"),
+        good.replace(" userMode=", " userMode=\"Cancelled\" userMode="),
+        good.replace("userMode=\"Changes", "userMode=\"&x;Changes"),
+        format!("{good}x"),
         support(" fileState=\"Strange\"", &[]),
         format!("{good}{good}"),
     ];
@@ -254,6 +264,37 @@ fn a_file_belongs_to_the_nearest_object_with_a_rule() {
 }
 
 #[test]
+fn a_locked_part_is_asked_about_in_the_mdo() {
+    const LANGUAGE: u32 = 21;
+    // The attribute, the form, the template and the command of the catalog.
+    for part in [20, FORM, TEMPLATE, COMMAND] {
+        let (_tmp, root) = place();
+        let rules: &[(u32, &str)] = &[
+            (CONFIGURATION, ALLOWED),
+            (LANGUAGE, USED),
+            (CATALOG, ALLOWED),
+            (part, USED),
+        ];
+        project(&root, Some(&support("", &[rules])));
+        let languages = [("languages", LANGUAGE, "Русский")];
+        let configuration = mdo("Configuration", CONFIGURATION, &languages);
+        put(&root, "src/Configuration/Configuration.mdo", &configuration);
+        let lock = SupportLock::default();
+        let description = root.join("src/Catalogs/Товары/Товары.mdo");
+        let checked = lock.check(&root, &[description]);
+        let [object] = checked.locked.as_slice() else {
+            unreachable!("{part}: {checked:?}")
+        };
+        assert_eq!(object.name, "src/Catalogs/Товары");
+        assert_eq!(object.state, ObjectSupport::PartsLocked);
+        assert!(locked(&lock, &root, MODULE_OF_CATALOG).is_empty());
+        // Every new object is added there: the languages in it are no reason to ask.
+        let of_configuration = locked(&lock, &root, "src/Configuration/Configuration.mdo");
+        assert!(of_configuration.is_empty());
+    }
+}
+
+#[test]
 fn the_distr_is_read_before_the_bin() {
     let bin = file(&[vendor(0, &[(0, CATALOG)])]);
     let distr = support("", &[&[(CATALOG, ALLOWED)]]);
@@ -277,7 +318,7 @@ fn a_closed_project_is_locked_with_its_new_objects() {
     }
     let checked = lock.check(&root, &[root.join(MODULE_OF_CATALOG)]);
     assert_eq!(checked.locked.len(), 1);
-    assert!(checked.locked[0].closed);
+    assert_eq!(checked.locked[0].state, ObjectSupport::Closed);
     lock.agree(&checked.locked);
     assert!(locked(&lock, &root, MODULE_OF_CATALOG).is_empty());
     let form = locked(&lock, &root, &format!("{FORM_DIR}/Module.bsl"));
@@ -349,16 +390,204 @@ fn a_problem_of_a_project_is_told_once() {
     let lock = SupportLock::default();
     let module = root.join(MODULE_OF_CATALOG);
     let first = lock.check(&root, std::slice::from_ref(&module));
-    assert!(first.locked.is_empty());
+    assert_eq!(first.locked.len(), 1);
+    assert_eq!(first.locked[0].state, ObjectSupport::Unknown);
     assert_eq!(first.warnings.len(), 1);
     assert!(first.warnings[0].contains("Configuration.distr"));
     assert!(lock.check(&root, &[module]).warnings.is_empty());
+}
 
-    project(&root, Some(&support("", &[&[]])));
-    let new = |name: &str| root.join("src/Catalogs/Новый").join(name);
-    assert!(lock.check(&root, &[new("Новый.mdo")]).warnings.is_empty());
-    let noted = lock.check(&root, &[new("ObjectModule.bsl")]);
-    assert_eq!(noted.warnings.len(), 1, "{:?}", noted.warnings);
+#[test]
+fn an_object_of_a_project_that_is_not_described_is_asked_about() {
+    let (_tmp, root) = place();
+    let rules: &[(u32, &str)] = &[(CONFIGURATION, ALLOWED), (CATALOG, USED)];
+    project(&root, Some(&support("", &[rules])));
+    let unknown = ObjectSupport::Undescribed;
+    let new = "src/Catalogs/Новый";
+    let description = format!("{new}/Новый.mdo");
+    assert!(locked(&SupportLock::default(), &root, &description).is_empty());
+    assert_asked(&root, &format!("{new}/ObjectModule.bsl"), new, unknown);
+    // The configuration names it.
+    let configuration = "src/Configuration/Configuration.mdo";
+    let text = mdo("Configuration", CONFIGURATION, &[]);
+    let named = "</name><catalogs>Catalog.Новый</catalogs>";
+    put(&root, configuration, &text.replacen("</name>", named, 1));
+    assert_asked(&root, &description, new, unknown);
+    // The description of the configuration itself.
+    for broken in [
+        "",
+        "x",
+        &text[..text.len() - 1],
+        &text.replace("uuid", "id"),
+    ] {
+        put(&root, configuration, broken);
+        assert_asked(&root, configuration, "src/Configuration", unknown);
+    }
+    let old = root.join("old.mdo");
+    fs::rename(root.join(configuration), old).unwrap();
+    for path in [configuration, "src/Configuration/SessionModule.bsl"] {
+        assert_asked(&root, path, "src/Configuration", unknown);
+    }
+}
+
+#[test]
+fn a_part_of_a_project_is_found_by_the_file_of_its_owner() {
+    const STRAY: u32 = 50;
+    let (_tmp, root) = place();
+    let rules: &[(u32, &str)] = &[
+        (CATALOG, ALLOWED),
+        (FORM, USED),
+        (TEMPLATE, USED),
+        (COMMAND, USED),
+        (STRAY, ALLOWED),
+    ];
+    project(&root, Some(&support("", &[rules])));
+    let catalog = "src/Catalogs/Товары/Товары.mdo";
+    let good = fs::read_to_string(root.join(catalog)).unwrap();
+    let parts = ["Forms/Форма", "Templates/Макет", "Commands/Команда"];
+    for part in parts {
+        let dir = format!("src/Catalogs/Товары/{part}");
+        let module = format!("{dir}/Module.bsl");
+        let name = part.rsplit('/').next().unwrap();
+        let stray = mdo("Command", STRAY, &[]);
+        put(&root, &format!("{dir}/{name}.mdo"), &stray);
+        assert_asked(&root, &module, &dir, ObjectSupport::Locked);
+        // The file of the owner is cut before the part, or has a mark of a conflict there.
+        let at = good.find("<forms").unwrap();
+        let unknown = ObjectSupport::Undescribed;
+        for broken in [
+            good[..at].to_owned(),
+            format!("{}<<<<<<< HEAD\n{}", &good[..at], &good[at..]),
+        ] {
+            put(&root, catalog, &broken);
+            assert_asked(&root, &module, &dir, unknown);
+            assert_asked(&root, catalog, "src/Catalogs/Товары", unknown);
+        }
+        // The same name written in another way.
+        let (composed, decomposed) = ("Мойка", "Мои\u{306}ка");
+        let renamed = good.replace(&format!("<name>{name}<"), &format!("<name>{composed}<"));
+        put(&root, catalog, &renamed);
+        let dir = dir.replace(name, decomposed);
+        let module = format!("{dir}/Module.bsl");
+        assert_asked(&root, &module, &dir, ObjectSupport::Locked);
+        put(&root, catalog, &good);
+    }
+    // Files of a form that are in deeper directories are the form's.
+    let deep = "src/Catalogs/Товары/Forms/Форма/Attributes/Список/ExtInfo/ListSettings.dcss";
+    let form = "src/Catalogs/Товары/Forms/Форма";
+    assert_asked(&root, deep, form, ObjectSupport::Locked);
+}
+
+/// One directory with the support files of both formats: each of them has a say.
+#[test]
+fn a_support_file_left_from_the_other_format_unlocks_nothing() {
+    let editable = file(&[vendor(1, &[(1, CATALOG), (1, FORM), (1, MODULE)])]);
+    let locks = file(&[vendor(1, &[(1, CATALOG), (0, MODULE)])]);
+    let rules: &[(u32, &str)] = &[
+        (CONFIGURATION, ALLOWED),
+        (CATALOG, USED),
+        (FORM, USED),
+        (MODULE, ALLOWED),
+    ];
+    let of_catalog = ["Товары.mdo", "ObjectModule.bsl", "Help/ru.html"];
+    let module = "src/CommonModules/Configuration/Module.bsl";
+    let of_module = "src/CommonModules/Configuration";
+    for left in [editable.as_str(), locks.as_str(), "x"] {
+        let (_tmp, root) = place();
+        project(&root, Some(&support("", &[rules])));
+        put(&root, "src/Ext/ParentConfigurations.bin", left);
+        // A description of the other format, which could take the project for its dump.
+        put(
+            &root,
+            "src/Configuration.xml",
+            &describing("Configuration", CONFIGURATION),
+        );
+        let locked_as = ObjectSupport::Locked;
+        for name in of_catalog {
+            let path = format!("src/Catalogs/Товары/{name}");
+            assert_asked(&root, &path, "src/Catalogs/Товары", locked_as);
+        }
+        let form = format!("{FORM_DIR}/Module.bsl");
+        assert_asked(&root, &form, FORM_DIR, locked_as);
+        assert_asked(&root, DISTR, DISTR, ObjectSupport::SupportFile);
+        let state = SupportLock::default().object(&root.join(MODULE_OF_CATALOG));
+        assert_eq!(state, Some(locked_as));
+        // Editable by the file of the project alone.
+        if left == editable {
+            assert!(locked(&SupportLock::default(), &root, module).is_empty());
+        } else if left == locks {
+            assert_asked(&root, module, of_module, locked_as);
+        } else {
+            assert_asked(&root, module, of_module, ObjectSupport::Unknown);
+        }
+        let lock = SupportLock::default();
+        let files = [root.join(module)];
+        let warnings = lock.check(&root, &files).warnings;
+        let of_two = warnings
+            .iter()
+            .filter(|text| text.contains("двух форматов"));
+        assert_eq!(of_two.count(), 1, "{warnings:?}");
+        assert!(lock.check(&root, &files).warnings.is_empty());
+    }
+
+    // The other way round: a dump of the Configurator with a file of a project.
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let all: &[(u32, &str)] = &[(CONFIGURATION, ALLOWED), (CATALOG, ALLOWED)];
+    let left = support("", &[all]);
+    put(&root, "Configuration/Configuration.distr", &left);
+    for path in [
+        "Catalogs/Товары.xml",
+        "Catalogs/Товары/Ext/ObjectModule.bsl",
+    ] {
+        assert_asked(&root, path, "Catalogs/Товары", ObjectSupport::Locked);
+    }
+}
+
+/// The directory of the project is called like one of a dump that is the root of the repository.
+#[test]
+fn a_project_among_the_directories_of_a_dump_keeps_its_locks() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(1, CATALOG)])])));
+    let rules: &[(u32, &str)] = &[(CONFIGURATION, ALLOWED), (CATALOG, USED), (MODULE, ALLOWED)];
+    project(&root.join("Tasks/edt"), Some(&support("", &[rules])));
+    let module = format!("Tasks/edt/{MODULE_OF_CATALOG}");
+    let name = "Tasks/edt/src/Catalogs/Товары";
+    assert_asked(&root, &module, name, ObjectSupport::Locked);
+    let free = "Tasks/edt/src/CommonModules/Configuration/Module.bsl";
+    let checked = SupportLock::default().check(&root, &[root.join(free)]);
+    assert!(checked.locked.is_empty() && checked.warnings.is_empty());
+}
+
+#[test]
+fn a_vendor_without_objects_is_not_understood() {
+    let good = support("", &[&[(CATALOG, USED)]]);
+    for text in [
+        support("", &[&[]]),
+        support("", &[&[(CATALOG, USED)], &[]]),
+        good.replace("<items ", "<objects "),
+        good.replace(" userId=", " id="),
+    ] {
+        assert_eq!(distr::parse(&text), Support::Unknown, "{text}");
+    }
+    let closed = support(DISTRIBUTIVE, &[&[]]);
+    assert_eq!(distr::parse(&closed), Support::Closed);
+}
+
+#[test]
+fn a_distr_that_cannot_be_opened_is_not_a_missing_one() {
+    let (_tmp, root) = place();
+    project(&root, None);
+    fs::create_dir_all(root.join(DISTR)).unwrap();
+    let name = "src/Catalogs/Товары";
+    assert_asked(&root, MODULE_OF_CATALOG, name, ObjectSupport::Unknown);
+    #[cfg(unix)]
+    {
+        let (_tmp, root) = place();
+        project(&root, None);
+        std::os::unix::fs::symlink("nowhere", root.join(DISTR)).unwrap();
+        assert_asked(&root, MODULE_OF_CATALOG, name, ObjectSupport::Unknown);
+    }
 }
 
 #[test]

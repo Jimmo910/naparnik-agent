@@ -8,22 +8,31 @@ use super::*;
 const CONFIGURATION: &str = "00000000-0000-4000-8000-000000000001";
 const CATALOG: &str = "00000000-0000-4000-8000-000000000002";
 
+const EDITABLE: &str = "00000000-0000-4000-8000-000000000003";
+
 /// A module of the locked object of [`locked_dump`].
 pub(super) const MODULE: &str = "Catalogs/Goods/Ext/ObjectModule.bsl";
+/// A module of its editable one.
+const EDITABLE_MODULE: &str = "Catalogs/Stores/Ext/ObjectModule.bsl";
 
-/// Commits a dump whose catalog `Goods` is locked to the repository at `root`.
+/// Commits a dump whose catalog `Goods` is locked and `Stores` editable to the repository at `root`.
 pub(super) fn locked_dump(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("Ext")).unwrap();
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
-    for (name, class, id) in [
-        ("Configuration.xml", "Configuration", CONFIGURATION),
-        ("Catalogs/Goods.xml", "Catalog", CATALOG),
+    for (dir, name, class, id) in [
+        ("", "Configuration", "Configuration", CONFIGURATION),
+        ("Catalogs", "Goods", "Catalog", CATALOG),
+        ("Catalogs", "Stores", "Catalog", EDITABLE),
     ] {
-        let text = format!("<MetaDataObject><{class} uuid=\"{id}\"/></MetaDataObject>");
-        std::fs::write(root.join(name), text).unwrap();
+        let text = format!(
+            "<MetaDataObject><{class} uuid=\"{id}\"><Properties><Name>{name}</Name></Properties>\
+             </{class}></MetaDataObject>"
+        );
+        std::fs::write(root.join(dir).join(format!("{name}.xml")), text).unwrap();
     }
     let support = format!(
-        "{{6,0,1,{CATALOG},0,{CATALOG},\"1\",\"V\",\"N\",2,1,0,{CONFIGURATION},0,0,{CATALOG}}}"
+        "{{6,0,1,{CATALOG},0,{CATALOG},\"1\",\"V\",\"N\",3,1,0,{CONFIGURATION},0,0,{CATALOG},\
+         1,0,{EDITABLE},0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}}"
     );
     std::fs::write(root.join("Ext/ParentConfigurations.bin"), support).unwrap();
     git(root, &["add", "Ext", "Catalogs", "Configuration.xml"]);
@@ -46,7 +55,12 @@ async fn an_agent_asks_about_a_locked_object_and_its_patch_does_not_ask_again() 
         ),
         (
             "task-1",
-            vec![calls(vec![write("w1", MODULE, "x\n")]), say("Сделал.")],
+            vec![
+                // Nobody is asked about the editable one: the one question is about the other.
+                calls(vec![write("w1", EDITABLE_MODULE, "y\n")]),
+                calls(vec![write("w2", MODULE, "x\n")]),
+                say("Сделал."),
+            ],
         ),
     ]);
     // Neither full-auto nor the consent to agents without questions covers it.
@@ -56,9 +70,12 @@ async fn an_agent_asks_about_a_locked_object_and_its_patch_does_not_ask_again() 
     };
     let mut session = Session::start_in(tmp, fake, &options);
     let asked = session.asked(Decision::Allow).await;
-    assert!(asked.reason.contains("Catalogs/Goods"), "{}", asked.reason);
+    let why = "объект на поддержке поставщика и на замке: Catalogs/Goods.";
+    assert!(asked.reason.contains(why), "{}", asked.reason);
     assert_eq!(asked.risk, Some(Risk::Edit));
     assert_eq!(questions(&session.turn().await), 0);
-    let written = std::fs::read_to_string(session.root().join(MODULE)).unwrap();
-    assert_eq!(written, "x\n");
+    for (module, text) in [(MODULE, "x\n"), (EDITABLE_MODULE, "y\n")] {
+        let written = std::fs::read_to_string(session.root().join(module)).unwrap();
+        assert_eq!(written, text);
+    }
 }

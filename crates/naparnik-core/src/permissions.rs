@@ -96,7 +96,7 @@ mod call;
 mod confirmations;
 mod metadata;
 mod mode;
-mod protected;
+pub(crate) mod protected;
 mod roots;
 use metadata::{is_meta_path, settings_path};
 mod secret_names;

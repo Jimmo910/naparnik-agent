@@ -6,6 +6,25 @@ use std::fs;
 use super::*;
 use crate::permissions::PathVerdict::{self, Inside, Outside, ProjectMeta, Secret};
 
+/// Windows opens the same file for them.
+#[test]
+fn a_name_is_taken_as_the_os_takes_it() {
+    for typed in [
+        "Catalogs/X.xml",
+        "Catalogs/X.xml.",
+        "Catalogs/X.xml. .",
+        "Catalogs./X.xml ",
+        "Catalogs/X.xml::$DATA",
+        "./Catalogs/X.xml.:x",
+    ] {
+        let found = opened(Path::new(typed), true);
+        let found = found.strip_prefix(".").unwrap_or(&found);
+        assert_eq!(found, Path::new("Catalogs/X.xml"), "{typed}");
+        assert_eq!(opened(Path::new(typed), false), Path::new(typed));
+    }
+    assert_eq!(opened(Path::new("../a/..."), true), Path::new("../a/..."));
+}
+
 struct Place {
     _tmp: tempfile::TempDir,
     base: PathBuf,

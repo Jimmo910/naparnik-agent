@@ -1,4 +1,4 @@
-//! A tolerant reader of `Configuration.distr` of 1C:EDT, an XML of the vendor support. The names
+//! A reader of `Configuration.distr` of 1C:EDT, an XML of the vendor support. The names
 //! of its elements come from the public collection of schemas
 //! <https://github.com/yellow-hammer/namespace-forest> and from public sample files
 //! (docs/ARCHITECTURE.md, `onec::support`):
@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
-use super::super::xml::{XmlNode, scan};
+use super::super::xml::{XmlNode, scan_strict};
 use super::parse::{MAX_RECORDS, Rule, Support, add_rule, uuid};
 
 const ROOT: &str = "DistributionSupport";
@@ -24,7 +24,8 @@ const MAX_DEPTH: usize = 16;
 pub(super) fn parse(text: &str) -> Support {
     let mut reading = Reading::default();
     let mut known = true;
-    let walked = scan(text, |node| {
+    // An attribute or an element that cannot be read may be a lock; a cut file is an error too.
+    let walked = scan_strict(text, |node| {
         known = reading.step(node).is_some();
         if known {
             ControlFlow::Continue(())
@@ -32,8 +33,7 @@ pub(super) fn parse(text: &str) -> Support {
             ControlFlow::Break(())
         }
     });
-    // Without the end of the root element the file is cut.
-    if walked.is_err() || !known || !reading.ended {
+    if walked.is_err() || !known {
         return Support::Unknown;
     }
     if !reading.on_support {
@@ -50,7 +50,6 @@ struct Reading {
     closed: bool,
     /// There is a vendor.
     on_support: bool,
-    ended: bool,
     records: u32,
     rules: HashMap<u128, Rule>,
     /// Of the vendor being read.
@@ -62,6 +61,8 @@ struct Reading {
 struct Delivery {
     /// An item has `used="true"`.
     marked: bool,
+    /// The items about an object of this configuration.
+    objects: u32,
     /// The items without `used`.
     unmarked: Vec<(u128, Rule)>,
 }
@@ -80,10 +81,7 @@ impl Reading {
     fn step(&mut self, node: XmlNode<'_>) -> Option<()> {
         let (path, attributes) = match node {
             XmlNode::Start { path, attributes } => (path, attributes),
-            XmlNode::End { path, .. } => {
-                self.end(path);
-                return Some(());
-            }
+            XmlNode::End { path, .. } => return self.end(path),
         };
         match path {
             [root] => self.root(root, attributes),
@@ -96,18 +94,23 @@ impl Reading {
         }
     }
 
-    fn end(&mut self, path: &[String]) {
-        self.ended = path.len() == 1;
+    fn end(&mut self, path: &[String]) -> Option<()> {
         if let [_, vendor] = path
             && vendor == VENDOR
         {
-            std::mem::take(&mut self.delivery).close(&mut self.rules);
+            let delivery = std::mem::take(&mut self.delivery);
+            // A vendor of nothing: his objects may be written in a way not known here.
+            if delivery.objects == 0 && !self.closed {
+                return None;
+            }
+            delivery.close(&mut self.rules);
         }
+        Some(())
     }
 
     fn root(&mut self, name: &str, attributes: &[(String, String)]) -> Option<()> {
         let version = value(attributes, "version").unwrap_or(FORMAT);
-        if self.ended || name != ROOT || version != FORMAT {
+        if name != ROOT || version != FORMAT {
             return None;
         }
         self.closed = match value(attributes, "fileState") {
@@ -141,6 +144,7 @@ impl Reading {
             return Some(());
         };
         let object = uuid(object)?;
+        self.delivery.objects += 1;
         match used {
             None => self.delivery.unmarked.push((object, rule)),
             Some(true) => add_rule(&mut self.rules, object, rule),

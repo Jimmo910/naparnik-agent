@@ -7,6 +7,8 @@ use std::sync::Arc;
 use super::{State, Stop};
 use crate::config::SupportMode;
 use crate::onec::support::LockedObject;
+use crate::onec::support::text::vendor_lock;
+use crate::permissions::protected::resolve_opened;
 use crate::permissions::{PolicyDecision, resolve_path};
 use crate::refusal::{DenyReason, Note};
 
@@ -23,7 +25,8 @@ impl State {
         let project = self.config.project_root.clone();
         let files = files.to_vec();
         let check = tokio::task::spawn_blocking(move || {
-            let files: Vec<PathBuf> = files.iter().map(|file| resolve_path(file, &cwd)).collect();
+            let files = files.iter().map(|file| resolve_opened(file, &cwd));
+            let files: Vec<PathBuf> = files.collect();
             support.check(&resolve_path(&project, &cwd), &files)
         });
         let checked = self.race(check).await?.unwrap_or_default();
@@ -42,16 +45,16 @@ impl State {
         if locked.is_empty() {
             return decision;
         }
-        let lock = DenyReason::VendorLock(locked.to_vec());
         let other = match decision {
             PolicyDecision::Deny { .. } => return decision,
             PolicyDecision::Ask { reason, .. } => reason,
             PolicyDecision::Allow => None,
         };
         if self.config.non_interactive || self.config.support.mode() == SupportMode::Deny {
-            return PolicyDecision::Deny { reason: lock };
+            let reason = DenyReason::VendorLock(locked.to_vec());
+            return PolicyDecision::Deny { reason };
         }
-        let reasons = [Some(lock.screen()), other];
+        let reasons = [Some(vendor_lock(locked)), other];
         let reasons: Vec<String> = reasons.into_iter().flatten().collect();
         PolicyDecision::ask(Some(reasons.join("; ")))
     }
@@ -63,9 +66,9 @@ pub(super) fn refused_texts(comment: Option<String>, locked: &[LockedObject]) ->
     if locked.is_empty() {
         return Note::user_comment(comment);
     }
-    let (model, screen) = DenyReason::VendorLock(locked.to_vec()).texts();
+    let model = DenyReason::VendorLock(locked.to_vec()).model();
     match comment.filter(|c| !c.trim().is_empty()) {
         Some(comment) => (format!("{comment}\n{model}"), comment),
-        None => (model, screen),
+        None => (model, vendor_lock(locked)),
     }
 }

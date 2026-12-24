@@ -180,8 +180,12 @@ mod tests {
         let known = naparnik_core::onec::support::METADATA_DIRS;
         for kind in KINDS {
             assert!(known.contains(&kind.dir), "{}", kind.dir);
+            let class = naparnik_core::onec::support::class_of(kind.dir);
+            assert_eq!(class, kind.english);
         }
-        assert_eq!(known.len(), KINDS.len());
+        // The interfaces of ordinary applications, which the tools do not show.
+        assert!(known.contains(&"Interfaces"));
+        assert_eq!(known.len(), KINDS.len() + 1);
     }
 
     #[test]

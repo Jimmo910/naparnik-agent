@@ -1,8 +1,12 @@
-//! A tolerant reader of `ParentConfigurations.bin`, which the Configurator and old versions of
-//! 1C:EDT write. 1C does not document the format; the reader is written from the public description
+//! A reader of `ParentConfigurations.bin`, which the Configurator and old versions of 1C:EDT write.
+//! 1C does not document the format; the reader is written from the public description
 //! <https://github.com/Nikolay-Shirokov/cc-1c-skills/blob/main/docs/1c-support-state-spec.md>:
-//! text in one pair of braces, `{6,closed,vendors,<vendor>,0,0,<vendor>...}`, where a vendor is
-//! `id,closed,id,"version","vendor","name",count` and `count` records `rule,0,uuid[,uuid]`.
+//! text in one pair of braces, `{6,closed,vendors,<vendor>,0,0,<vendor>...,<tail>}`, where a vendor
+//! is `id,closed,id,"version","vendor","name",count` and `count` records `rule,0,uuid[,uuid]`. The
+//! tail is plain numbers of an unknown meaning, more of them with more vendors.
+//!
+//! The whole file is read before anything is answered: one that departs from this anywhere, or is
+//! cut, is [`Support::Unknown`], whatever its start says.
 
 use std::collections::HashMap;
 
@@ -11,8 +15,6 @@ pub(super) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Records of all vendors together.
 pub(super) const MAX_RECORDS: u32 = 2_000_000;
 const FORMAT: &str = "6";
-/// The fields of a vendor before the number of its records.
-const VENDOR_FIELDS: usize = 6;
 
 /// The rule of one object; with several vendors the first in this order wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,9 +38,6 @@ pub(super) enum Support {
 
 pub(super) fn parse(text: &str) -> Support {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
-    if text.is_empty() {
-        return Support::Absent;
-    }
     container(text).unwrap_or(Support::Unknown)
 }
 
@@ -50,34 +49,31 @@ fn container(text: &str) -> Option<Support> {
     if tokens.take()? != FORMAT {
         return None;
     }
-    let closed = match tokens.take()? {
-        "0" => false,
-        "1" => true,
-        _ => return None,
-    };
+    let closed = tokens.flag()?;
     let vendors: u32 = tokens.take()?.parse().ok()?;
-    if vendors == 0 {
-        while !tokens.ended {
-            tokens.take()?;
-        }
-        return Some(Support::Absent);
-    }
-    if closed {
-        return Some(Support::Closed);
-    }
     let mut rules = HashMap::new();
     let mut left = MAX_RECORDS;
     for vendor in 0..vendors {
         if vendor > 0 {
-            tokens.skip(2)?;
+            tokens.number()?;
+            tokens.number()?;
         }
-        left -= tokens.vendor(&mut rules, left)?;
+        left -= tokens.vendor(&mut rules, left, closed)?;
     }
-    // Without the brace the file is cut, or it has more than was counted.
-    tokens.ended.then_some(Support::Rules(rules))
+    // Without the brace the file is cut; anything but numbers is more than was counted.
+    while !tokens.ended {
+        tokens.number()?;
+    }
+    match (vendors, closed) {
+        (0, false) => Some(Support::Absent),
+        // Closed by nobody.
+        (0, true) => None,
+        (_, true) => Some(Support::Closed),
+        (_, false) => Some(Support::Rules(rules)),
+    }
 }
 
-/// The values between the commas; nothing is left after the closing brace.
+/// The values between the commas; nothing may follow the closing brace.
 #[derive(Clone, Copy)]
 struct Tokens<'a> {
     rest: &'a str,
@@ -97,7 +93,7 @@ impl<'a> Tokens<'a> {
         let tail = tail.trim_start();
         self.rest = match tail.strip_prefix(',') {
             Some(next) => next,
-            None if tail.starts_with('}') => {
+            None if tail == "}" => {
                 self.ended = true;
                 ""
             }
@@ -106,18 +102,41 @@ impl<'a> Tokens<'a> {
         Some(token.trim_end())
     }
 
-    fn skip(&mut self, count: usize) -> Option<()> {
-        for _ in 0..count {
-            self.take()?;
+    fn number(&mut self) -> Option<()> {
+        let token = self.take()?;
+        let number = !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit());
+        number.then_some(())
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.take()? {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The fields of a vendor before the number of its records. One that is closed in a
+    /// configuration that is not contradicts it.
+    fn header(&mut self, closed: bool) -> Option<()> {
+        uuid(self.take()?)?;
+        if self.flag()? && !closed {
+            return None;
+        }
+        uuid(self.take()?)?;
+        for _ in 0..3 {
+            // `take` finds the end of what starts with a quote.
+            self.take()?.strip_prefix('"')?;
         }
         Some(())
     }
 
-    /// Reads a vendor with at most `limit` records; returns how many it has.
-    fn vendor(&mut self, rules: &mut HashMap<u128, Rule>, limit: u32) -> Option<u32> {
-        self.skip(VENDOR_FIELDS)?;
+    /// Reads a vendor with at most `limit` records; returns how many it has. There is always one,
+    /// of the configuration.
+    fn vendor(&mut self, rules: &mut HashMap<u128, Rule>, limit: u32, closed: bool) -> Option<u32> {
+        self.header(closed)?;
         let count: u32 = self.take()?.parse().ok()?;
-        if count > limit {
+        if count == 0 || count > limit {
             return None;
         }
         for _ in 0..count {
@@ -127,7 +146,7 @@ impl<'a> Tokens<'a> {
                 "2" => Rule::Removed,
                 _ => return None,
             };
-            self.skip(1)?;
+            self.number()?;
             let object = uuid(self.take()?)?;
             self.skip_uuid()?;
             add_rule(rules, object, rule);
@@ -165,12 +184,20 @@ fn string_end(text: &str) -> Option<usize> {
     }
 }
 
+/// The digits of `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
 pub(super) fn uuid(text: &str) -> Option<u128> {
-    let mut value: u128 = 0;
-    let mut digits = 0;
-    for symbol in text.chars().filter(|symbol| *symbol != '-') {
-        value = (value << 4) | u128::from(symbol.to_digit(16)?);
-        digits += 1;
+    const HYPHENS: [usize; 4] = [8, 13, 18, 23];
+    if text.len() != 36 {
+        return None;
     }
-    (text.len() == 36 && digits == 32).then_some(value)
+    let mut value: u128 = 0;
+    for (at, symbol) in text.char_indices() {
+        if HYPHENS.contains(&at) != (symbol == '-') {
+            return None;
+        }
+        if symbol != '-' {
+            value = (value << 4) | u128::from(symbol.to_digit(16)?);
+        }
+    }
+    Some(value)
 }
