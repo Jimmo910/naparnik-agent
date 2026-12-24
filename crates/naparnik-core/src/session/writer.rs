@@ -16,6 +16,11 @@ use crate::rewind::Mark;
 
 /// The journal format version written in the header.
 pub const JOURNAL_VERSION: u32 = 1;
+/// The journal keeps at most this many bytes of an answer the user stopped, its beginning. Even with
+/// every character escaped the line is shorter than
+/// [`SUMMARY_TAIL_BYTES`](super::SUMMARY_TAIL_BYTES): no state line follows it, and the lists of
+/// sessions must still find the one before.
+pub const CUT_ANSWER_BYTES: usize = 128 * 1024;
 /// `type` of the header line.
 pub(crate) const META_TYPE: &str = "session_meta";
 /// `type` of a state line.
@@ -90,6 +95,18 @@ struct MarkLine<'a> {
 struct DiagnosticsLine<'a> {
     ts: &'a str,
     diagnostics: &'a Diagnostics,
+}
+
+/// An answer the user stopped: what was shown of it.
+#[derive(Serialize, Deserialize)]
+pub(super) struct CutAnswer {
+    pub(super) text: String,
+}
+
+#[derive(Serialize)]
+struct CutAnswerLine<'a> {
+    ts: &'a str,
+    cut_answer: CutAnswer,
 }
 
 /// Writes a session journal: one `write` and one `flush` per line, nothing is ever rewritten.
@@ -238,6 +255,18 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
         self.write_line(&DiagnosticsLine {
             ts: &ts,
             diagnostics,
+        })
+    }
+
+    fn cut_answer(&mut self, text: &str) -> io::Result<()> {
+        let ts = self.now();
+        let mut kept = text[..text.floor_char_boundary(CUT_ANSWER_BYTES)].to_owned();
+        if kept.len() < text.len() {
+            kept.push('…');
+        }
+        self.write_line(&CutAnswerLine {
+            ts: &ts,
+            cut_answer: CutAnswer { text: kept },
         })
     }
 

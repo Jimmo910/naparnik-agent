@@ -317,6 +317,7 @@ async fn a_conversation_started_after_a_resume_has_no_title() {
         title: Some("Старое".into()),
         extra_dirs: Vec::new(),
         title_by_user: false,
+        answer_stopped: false,
     });
     let tools = registry(Vec::new());
     let engine = naparnik_core::engine::Engine::spawn(

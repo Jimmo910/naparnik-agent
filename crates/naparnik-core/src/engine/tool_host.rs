@@ -140,6 +140,8 @@ pub(super) struct HostSide {
     /// The questions waiting for the screen, in arrival order.
     waiting: VecDeque<Asked>,
     shown: Option<Shown>,
+    /// The call whose plan waited for approval when the questions were refused last.
+    left_plan: Option<String>,
     /// For the calls running now; replaced once used.
     finish: CancellationToken,
     /// The questions of this turn answered with a plain "yes".
@@ -161,6 +163,7 @@ impl HostSide {
             asked,
             waiting: VecDeque::new(),
             shown: None,
+            left_plan: None,
             finish: CancellationToken::new(),
             agreed: Vec::new(),
             only_reads: false,
@@ -206,7 +209,18 @@ impl HostSide {
     pub(super) fn reset(&mut self) {
         (self.asked_tx, self.asked) = mpsc::unbounded_channel();
         self.waiting.clear();
-        self.shown = None;
+        let plan = self.shown.take().filter(|shown| shown.plan);
+        self.left_plan = plan.map(|shown| shown.call_id);
+    }
+
+    /// Why the call `call_id` is closed when its turn is, for `note`: an interrupt at the question
+    /// about a plan is the user's answer to it.
+    pub(super) fn closing_note(&self, call_id: &str, note: Note) -> Note {
+        if note == Note::Interrupted && self.left_plan.as_deref() == Some(call_id) {
+            Note::PlanLeft
+        } else {
+            note
+        }
     }
 
     /// The call ended: its question leaves the screen.

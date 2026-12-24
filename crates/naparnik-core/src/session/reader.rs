@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::SessionState;
 use super::archive::{is_archived, keeps, remove_marks};
 use super::id::{id_of_journal, journal_path, sessions_dir};
-use super::writer::{JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta};
+use super::writer::{CutAnswer, JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta};
 use crate::prompts::shown;
 use crate::protocol::{Event, Op};
 use crate::rewind::{BACKUPS_EXT, Mark};
@@ -46,14 +46,16 @@ pub struct JournalWarning {
     pub message: String,
 }
 
-/// An op, event, `/rewind` or diagnostics line of a journal. Nothing is restored from the
-/// diagnostics: they are what the service reported about a message.
+/// An op, event, `/rewind`, diagnostics or cut answer line of a journal. Nothing is restored from the
+/// diagnostics: they are what the service reported about a message. A cut answer is what was shown of
+/// one the user stopped: for the user only, the model knows what the service has kept.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalRecord {
     Op { ts: String, op: Op },
     Event { ts: String, event: Event },
     Mark { ts: String, mark: Mark },
     Diagnostics { ts: String, report: Diagnostics },
+    CutAnswer { ts: String, text: String },
 }
 
 /// A journal read back.
@@ -61,7 +63,7 @@ pub enum JournalRecord {
 pub struct Journal {
     pub path: PathBuf,
     pub meta: SessionMeta,
-    /// Op, event, `/rewind` and diagnostics lines in file order.
+    /// Every line but the header and the states, in file order.
     pub records: Vec<JournalRecord>,
     /// The last state line (what resume continues from).
     pub last_state: Option<SessionState>,
@@ -107,6 +109,8 @@ pub struct Recap {
     pub user_messages: Vec<String>,
     /// The text of the last assistant message with text (uncut).
     pub assistant_text: Option<String>,
+    /// The user stopped that message: its text is what was shown of it.
+    pub answer_cut: bool,
 }
 
 enum Line {
@@ -206,6 +210,9 @@ fn parse_line(raw: &[u8]) -> Result<Line, String> {
     } else if let Some(report) = map.remove("diagnostics") {
         let report = serde_json::from_value(report).map_err(|e| e.to_string())?;
         Ok(Line::Record(JournalRecord::Diagnostics { ts, report }))
+    } else if let Some(cut) = map.remove("cut_answer") {
+        let CutAnswer { text } = serde_json::from_value(cut).map_err(|e| e.to_string())?;
+        Ok(Line::Record(JournalRecord::CutAnswer { ts, text }))
     } else {
         Err("neither \"event\" nor \"op\"".to_owned())
     }

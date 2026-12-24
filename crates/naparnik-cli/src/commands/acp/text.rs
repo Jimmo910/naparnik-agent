@@ -20,6 +20,10 @@ pub(super) const BAD_CURSOR: &str =
     "cursor: список сессий отдаётся целиком, продолжения у него нет";
 pub(super) const HISTORY_CUT: &str = "Беседа длинная, её начало здесь не показано.";
 pub(super) const NEW_CONVERSATION: &str = "Начат новый диалог.";
+/// The end of a turn the user stopped, in the history.
+pub(super) const STOPPED: &str = "Прервано.";
+/// The title of a call that presents a plan.
+pub(super) const PLAN: &str = "План от модели";
 pub(super) const NO_ATTACHMENTS: &str =
     "Эта команда не принимает вложения: отправьте её отдельным сообщением.";
 /// What a `.workmate` command or a skill takes.

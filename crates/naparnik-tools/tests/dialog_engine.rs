@@ -281,10 +281,19 @@ async fn an_interrupt_leaves_the_question_and_the_mode() {
     let mut session = Session::start(script, &root, PermissionMode::Plan, None);
     session.question().await;
     session.engine.ops.send(Op::Interrupt).unwrap();
+    // The user answered the question: nobody interrupted the call.
+    let closed = session
+        .until(|e| matches!(e, Event::ToolCallFinished { .. }))
+        .await;
+    let Event::ToolCallFinished { output_preview, .. } = closed else {
+        unreachable!("until gives the end of the call");
+    };
+    assert_eq!(output_preview, "План не утверждён, ход остановлен");
     session.until(|e| matches!(e, Event::TurnInterrupted)).await;
     assert_eq!(session.mode(), PermissionMode::Plan);
-    let (status, _) = result(&session.sent()[1]);
+    let (status, text) = result(&session.sent()[1]);
     assert_eq!(status, ToolStatus::Rejected);
+    assert!(text.contains("did not approve the plan"), "{text}");
     session.stop().await;
 }
 

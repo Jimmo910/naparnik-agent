@@ -6,15 +6,17 @@
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry};
 use naparnik_api::Diagnostics;
 use naparnik_core::config::PermissionMode;
-use naparnik_core::protocol::{Event, Risk};
+use naparnik_core::engine::{Engine, ResumeState};
+use naparnik_core::protocol::{Event, Op, Risk};
 use naparnik_core::session::{
     JournalRecord, JournalWriter, SessionMeta, list_journal_files, read_journal,
 };
-use naparnik_testkit::{ScriptedBackend, SseBuilder};
+use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
 use serde_json::{Value, json};
 
 const CALL: (&str, &str, &str) = ("c1", "read_file", r#"{"path":"a.txt"}"#);
@@ -115,6 +117,110 @@ async fn a_moved_message_is_one_warning_and_a_journal_record() {
         ..Diagnostics::default()
     };
     assert_eq!(journaled(tmp.path()), [expected]);
+}
+
+/// An answer that begins and goes on for ever.
+fn endless(parent: Option<&str>, user: &str, assistant: &str) -> ScriptedStream {
+    let begin = SseBuilder::new()
+        .user_echo(user, parent)
+        .assistant_start(assistant, user)
+        .text(assistant, "Нача");
+    ScriptedStream::sse(begin).hang()
+}
+
+/// The service keeps something of the stopped answer, here `x1`, and puts the message behind it.
+fn behind_the_stopped(anchor: &str) -> Value {
+    json!({"reanchored": true, "anchor": anchor, "branch_tail": "x1"})
+}
+
+async fn stop_the_answer(h: &mut Harness) {
+    h.until(|e| matches!(e, Event::TextDelta { .. })).await;
+    h.send(Op::Interrupt);
+    assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+}
+
+#[tokio::test]
+async fn a_message_behind_a_stopped_answer_is_no_warning_but_a_later_move_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(endless(None, "u1", "a1"))
+        .expect_send(answer(Some("x1"), behind_the_stopped("u1"), "u2", "a2"))
+        .expect_send(answer(Some("x1"), behind_the_stopped("a2"), "u3", "a3"));
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    stop_the_answer(&mut h).await;
+
+    h.input("два");
+    let events = h.turn().await;
+    assert!(completed(&events), "{events:?}");
+    assert_eq!(warnings(&events), Vec::<&str>::new());
+
+    // The conversation goes on from the new place, and nothing was stopped there.
+    h.input("три");
+    assert_eq!(warnings(&h.turn().await).len(), 1);
+    let parents: Vec<_> = h.sent().into_iter().map(|m| m.parent_uuid).collect();
+    assert_eq!(parents, [None, Some("u1".into()), Some("a2".into())]);
+    h.finish().await;
+    assert_eq!(journaled(tmp.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn after_a_stopped_answer_another_place_is_still_a_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(endless(None, "u1", "a1"))
+        .expect_send(answer(Some("x1"), behind_the_stopped("a0"), "u2", "a2"));
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    stop_the_answer(&mut h).await;
+    h.input("два");
+    assert_eq!(warnings(&h.turn().await).len(), 1);
+    h.finish().await;
+}
+
+/// The program was closed after the stop: the resumed session knows of it from the journal.
+#[tokio::test]
+async fn a_resumed_session_remembers_the_stopped_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(answer(None, json!(null), "u1", "a1"))
+        .expect_send(endless(Some("a1"), "u2", "a2"));
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    h.turn().await;
+    h.input("два");
+    stop_the_answer(&mut h).await;
+    h.finish().await;
+    let journal = read_journal(&list_journal_files(tmp.path())[0].path).unwrap();
+    let state = ResumeState::from_journal(&journal).unwrap();
+    assert_eq!(state.leaf_uuid.as_deref(), Some("u2"));
+
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send(answer(Some("x1"), behind_the_stopped("u2"), "u3", "a3"))
+        .always_budget(Ok(budget()));
+    let mut config = config();
+    config.resume = Some(state);
+    let ask = policy(PermissionMode::Ask);
+    let tools = registry(Vec::new());
+    let mut engine = Engine::spawn(script.shared(), tools, ask, config);
+    let text = "три".to_owned();
+    engine.ops.send(Op::UserInput { text }).unwrap();
+    let mut events = Vec::new();
+    while !completed(&events) {
+        let wait = Duration::from_secs(10);
+        let event = tokio::time::timeout(wait, engine.events.recv()).await;
+        events.push(event.unwrap().unwrap());
+    }
+    assert_eq!(warnings(&events), Vec::<&str>::new());
+    script.verify();
 }
 
 #[tokio::test]

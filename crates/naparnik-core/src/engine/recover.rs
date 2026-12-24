@@ -32,6 +32,10 @@ impl Sent {
         }
     }
 
+    pub(super) fn shown(&self) -> &str {
+        &self.shown
+    }
+
     pub(super) fn note(&mut self, event: &StreamEvent) {
         match event {
             StreamEvent::Echo { uuid, .. } | StreamEvent::ToolMessage { uuid, .. } => {
@@ -114,9 +118,8 @@ impl State {
         }
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
-        let saved = self
-            .race(async move { backend.get_conversation(&conversation).await })
-            .await?;
+        let saved = async move { backend.get_conversation(&conversation).await };
+        let saved = self.race_answer(saved, &sent).await?;
         let Some(events) = saved.ok().and_then(|saved| sent.missed_events(&saved)) else {
             return Err(error.into());
         };

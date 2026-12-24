@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::text;
 use super::view::{Call, View, block, call_status};
-use crate::commands::repl::question::{call_danger, offers_always, request_text};
+use crate::commands::repl::question::{call_danger, capitalize, offers_always, request_text};
 
 const ONCE: &str = "allow_once";
 const ALWAYS: &str = "allow_always";
@@ -224,7 +224,8 @@ fn user_question(request_id: u64, call_id: Option<&str>, question: &UserQuestion
         });
     }
     choices.push(Choice {
-        name: question.leave().to_owned(),
+        // The terminal puts the key in front of it.
+        name: capitalize(question.leave()),
         kind: REJECT,
         op: refusal.clone(),
     });
@@ -326,6 +327,8 @@ mod tests {
         };
         let asked = user_question(7, Some("c1"), &plan);
         assert_eq!(kinds(&asked), [ONCE, ONCE, REJECT]);
+        let leave = "Остаться в режиме plan и остановиться";
+        assert_eq!(asked.choices[2].name, leave);
         let mode = PermissionMode::AutoEdit;
         let approved = Decision::ApprovePlan { mode };
         assert_eq!(decided(&asked, Some(&select(1))), approved);

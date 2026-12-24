@@ -60,6 +60,7 @@ mod hooks;
 mod live_rules;
 mod recover;
 mod results;
+mod resume;
 mod rewind;
 mod server_calls;
 mod steer;
@@ -94,15 +95,16 @@ use crate::queue::MessageQueue;
 use crate::refusal::Note;
 use crate::rules::Rules;
 use crate::sandbox::CommandSandbox;
-use crate::session::{self, JournalRecord, JournalSink, PendingCall, SessionState};
+use crate::session::{JournalSink, PendingCall, SessionState};
 use crate::tool::{ReadTracker, Tool, ToolLimits, ToolRegistry};
-use crate::{model_text, server_tools, text};
+use crate::{server_tools, text};
 
 mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
 use client_call::{Edit, Planned};
+pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
 pub use tool_host::{ToolHost, ToolQuestion};
 
@@ -140,84 +142,6 @@ pub enum PreambleSource {
         facts: Box<PreambleFacts>,
         files: Vec<InstructionFile>,
     },
-}
-
-/// Where a resumed session continues (from the last state line of its journal).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResumeState {
-    pub conversation_uuid: String,
-    /// The parent of the next message.
-    pub leaf_uuid: Option<String>,
-    /// Unanswered calls of the leaf: closed with `rejected` + `no_generate` before the first
-    /// new input.
-    pub pending_calls: Vec<PendingCall>,
-    /// As saved; a resume makes the preamble due anyway (the files must be read again).
-    pub preamble_due: bool,
-    /// `(context_tokens, max_context)` of the conversation's last [`Event::Usage`] (none after
-    /// a later compaction): the between-turns compaction check works for the first input.
-    pub last_usage: Option<(u64, u64)>,
-    /// The session title from `RenameChat` or `/rename`, kept in the state lines written after
-    /// the resume.
-    pub title: Option<String>,
-    /// Directories that were added to the project: the first message asks about them.
-    pub extra_dirs: Vec<PathBuf>,
-    /// The user gave the title (`/rename`): `RenameChat` must not change it.
-    pub title_by_user: bool,
-}
-
-impl ResumeState {
-    /// From a journal state line; `None` if the session had no conversation yet. The mode of
-    /// the state is applied by the front end (it builds the policy).
-    pub fn from_state(state: &SessionState) -> Option<Self> {
-        Some(Self {
-            conversation_uuid: state.conversation_uuid.clone()?,
-            leaf_uuid: state.leaf_uuid.clone(),
-            pending_calls: state.pending_calls.clone(),
-            preamble_due: state.preamble_due,
-            last_usage: None,
-            title: state.title.clone(),
-            extra_dirs: state.extra_dirs.clone(),
-            title_by_user: false,
-        })
-    }
-
-    /// From a journal: its last state line (see [`ResumeState::from_state`]) and the last
-    /// [`Event::Usage`] of the conversation, unless a compaction, a new conversation or
-    /// [`Op::NewConversation`] came after it.
-    pub fn from_journal(journal: &session::Journal) -> Option<Self> {
-        let mut resume = Self::from_state(journal.last_state.as_ref()?)?;
-        let last = journal
-            .records
-            .iter()
-            .rev()
-            .find_map(|record| match record {
-                JournalRecord::Event {
-                    event:
-                        Event::Usage {
-                            context_tokens,
-                            max_context,
-                            ..
-                        },
-                    ..
-                } => Some(Some((*context_tokens, *max_context))),
-                JournalRecord::Event {
-                    event: Event::Compacted { .. } | Event::ConversationStarted { .. },
-                    ..
-                }
-                | JournalRecord::Op {
-                    op: Op::NewConversation,
-                    ..
-                } => Some(None),
-                JournalRecord::Op {
-                    op: Op::Rewind(request),
-                    ..
-                } if request.to.is_some() => Some(None),
-                _ => None,
-            });
-        resume.last_usage = last.flatten();
-        resume.title_by_user = title::renamed_by_user(&journal.records);
-        Some(resume)
-    }
 }
 
 /// Settings of one engine.
@@ -262,7 +186,7 @@ pub struct EngineConfig {
     /// ([`Backend::get_conversation`]); if it is gone, `SessionStarted` has no conversation and
     /// [`Event::ResumeFailed`] follows. Otherwise the next message goes under the saved leaf,
     /// the saved pending calls are closed first, the preamble is due with
-    /// [`model_text::RESUMED_NOTE`], and the read tracker is emptied.
+    /// [`crate::model_text::RESUMED_NOTE`], and the read tracker is emptied.
     pub resume: Option<ResumeState>,
     /// Automatic compaction (`[compact]` of the settings).
     pub compact: CompactSettings,
@@ -659,46 +583,6 @@ impl State {
         }
     }
 
-    /// Asks the server whether the conversation of a resume still exists. An interrupt or a
-    /// shutdown gives the check up (`Ok`: the conversation is kept; the next send will tell).
-    async fn check_resume(&mut self, conversation: &str) -> Result<(), ApiError> {
-        let backend = Arc::clone(&self.backend);
-        let conversation = conversation.to_owned();
-        self.race(async move { backend.get_conversation(&conversation).await.map(drop) })
-            .await
-            .unwrap_or(Ok(()))
-    }
-
-    fn apply_resume(&mut self, resume: ResumeState) {
-        self.pending = match &resume.leaf_uuid {
-            Some(leaf) if !resume.pending_calls.is_empty() => Some(Pending {
-                parent: leaf.clone(),
-                calls: resume
-                    .pending_calls
-                    .into_iter()
-                    .map(|c| ToolCall {
-                        id: c.id,
-                        name: c.name,
-                        arguments: String::new(),
-                    })
-                    .collect(),
-                done: HashMap::new(),
-                restored: true,
-            }),
-            _ => None,
-        };
-        self.conversation = Some(resume.conversation_uuid);
-        self.leaf = resume.leaf_uuid;
-        self.last_usage = resume.last_usage;
-        self.title = resume.title;
-        self.dirs.restore = resume.extra_dirs;
-        self.title_by_user = resume.title_by_user;
-        self.preamble_due = true;
-        self.refresh_note = Some(model_text::RESUMED_NOTE);
-        self.rules_resumed();
-        self.config.read_tracker.clear();
-    }
-
     fn emit(&self, event: Event) {
         self.journal_write(|sink| sink.event(&event));
         self.sync_state();
@@ -1046,7 +930,7 @@ impl State {
             message,
         );
         let mut stream = if interruptible {
-            self.race(send).await??
+            self.race_answer(send, &sent).await??
         } else {
             send.await?
         };
@@ -1064,12 +948,13 @@ impl State {
         self.sync_state();
         loop {
             let item = if interruptible {
-                self.race(stream.next()).await?
+                self.race_answer(stream.next(), &sent).await?
             } else {
                 stream.next().await
             };
             match item {
                 None => {
+                    self.reported.stopped = None;
                     self.sync_state();
                     return Ok(());
                 }

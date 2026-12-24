@@ -40,7 +40,9 @@ pub use reader::{
     read_journal, remove_journal_files, same_base_url, summarize,
 };
 pub use time::{format_compact, format_rfc3339};
-pub use writer::{JOURNAL_VERSION, JournalWriter, SessionMeta, create_private_dir};
+pub use writer::{
+    CUT_ANSWER_BYTES, JOURNAL_VERSION, JournalWriter, SessionMeta, create_private_dir,
+};
 
 pub use crate::prompts::shown;
 
@@ -87,6 +89,11 @@ pub trait JournalSink: Send {
     }
     /// What the service reported about a message; a sink may ignore it.
     fn diagnostics(&mut self, _diagnostics: &Diagnostics) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// The user stopped an answer: `text` is what was shown of it, maybe nothing. A sink may
+    /// ignore it.
+    fn cut_answer(&mut self, _text: &str) -> std::io::Result<()> {
         Ok(())
     }
     /// The engine state after a change.

@@ -8,6 +8,8 @@ pub(super) const PLAN_ROWS: [&str; 3] = [
 ];
 pub(super) const PLAN_FIELD: &str = "Что изменить:";
 pub(super) const PLAN_LEAVE: &str = "остаться в режиме plan и остановиться";
+/// The result of the call after that.
+pub(crate) const PLAN_LEFT: &str = "План не утверждён, ход остановлен";
 
 pub(super) const CHOICE_TITLE: &str = "Вопрос от модели (не запрос разрешения):";
 pub(super) const OWN_ANSWER: &str = "Свой ответ";

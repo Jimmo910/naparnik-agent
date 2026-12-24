@@ -82,15 +82,23 @@ impl Journal {
 pub fn recap(journal: &Journal) -> Recap {
     let users = journal.user_messages();
     let skip = users.len().saturating_sub(RECAP_USER_MESSAGES);
-    let assistant_text = journal.branch().into_iter().rev().find_map(|r| match r {
+    let answer = journal.branch().into_iter().rev().find_map(answer);
+    Recap {
+        user_messages: users[skip..].iter().map(|s| (*s).to_owned()).collect(),
+        assistant_text: answer.map(|(text, _)| text.to_owned()),
+        answer_cut: answer.is_some_and(|(_, cut)| cut),
+    }
+}
+
+/// The text of an answer of the model, if the record has one, and whether the user stopped it.
+fn answer(record: &JournalRecord) -> Option<(&str, bool)> {
+    let (text, cut) = match record {
         JournalRecord::Event {
             event: Event::AssistantMessage { text, .. },
             ..
-        } if !text.trim().is_empty() => Some(text.clone()),
-        _ => None,
-    });
-    Recap {
-        user_messages: users[skip..].iter().map(|s| (*s).to_owned()).collect(),
-        assistant_text,
-    }
+        } => (text.as_str(), false),
+        JournalRecord::CutAnswer { text, .. } => (text.as_str(), true),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some((text, cut))
 }

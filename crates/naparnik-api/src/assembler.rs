@@ -336,16 +336,18 @@ impl MessageAssembler {
 
     fn apply_delta(&mut self, uuid: &str, delta: &PacketContent, events: &mut Vec<StreamEvent>) {
         let partial = self.partial_for(uuid);
-        if let Some(text) = delta.content.as_deref().filter(|t| !t.is_empty()) {
-            partial.text.push_str(text);
-            events.push(StreamEvent::TextDelta {
+        // The model thinks before it speaks: a packet with both has the end of the reasoning and the
+        // beginning of the text.
+        if let Some(text) = delta.reasoning_content.as_deref().filter(|t| !t.is_empty()) {
+            partial.reasoning.push_str(text);
+            events.push(StreamEvent::ReasoningDelta {
                 uuid: uuid.to_owned(),
                 text: text.to_owned(),
             });
         }
-        if let Some(text) = delta.reasoning_content.as_deref().filter(|t| !t.is_empty()) {
-            partial.reasoning.push_str(text);
-            events.push(StreamEvent::ReasoningDelta {
+        if let Some(text) = delta.content.as_deref().filter(|t| !t.is_empty()) {
+            partial.text.push_str(text);
+            events.push(StreamEvent::TextDelta {
                 uuid: uuid.to_owned(),
                 text: text.to_owned(),
             });
@@ -527,6 +529,14 @@ mod tests {
         assert_eq!(m.finish_reason, Some(FinishReason::Stop));
         assert_eq!(m.max_context_length, Some(384000));
         assert_eq!(m.usage.as_ref().unwrap().total_tokens, Some(13));
+    }
+
+    #[test]
+    fn reasoning_comes_before_the_text_of_its_packet() {
+        let both = json!({"content": "Да", "reasoning_content": "думаю"});
+        let events = feed_all(&[start("a", "u"), delta("a", both)]);
+        assert!(matches!(events[1], StreamEvent::ReasoningDelta { .. }));
+        assert!(matches!(events[2], StreamEvent::TextDelta { .. }));
     }
 
     #[test]
