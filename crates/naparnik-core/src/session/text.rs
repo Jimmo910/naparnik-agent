@@ -1,4 +1,4 @@
-//! What the user reads about `/rename`, `/fork`, `/export` and `/copy` (Russian).
+//! What the user reads about `/rename`, `/fork`, `/export`, `/copy` and past messages (Russian).
 
 use crate::display::sanitize;
 
@@ -21,6 +21,14 @@ pub(crate) const EXPORT_NEW: &str = "Начат новый диалог.";
 pub(crate) const EXPORT_USER: &str = "Вы";
 pub(crate) const EXPORT_ASSISTANT: &str = "Напарник";
 pub(crate) const EXPORT_CUT_ANSWER: &str = "Напарник (ответ прерван)";
+
+/// A file attached to a message, where past messages are shown. `address`: its path, or an address
+/// of the editor.
+pub(crate) fn attachment(address: &str) -> String {
+    let name = address.rsplit(['/', '\\']).next();
+    let name = name.filter(|name| !name.is_empty()).unwrap_or(address);
+    format!("[вложение {name}]")
+}
 
 /// The preview line of a `RenameChat` refused after `/rename`.
 pub(crate) const TITLE_KEPT: &str = "сессию назвали вы: название не меняется";

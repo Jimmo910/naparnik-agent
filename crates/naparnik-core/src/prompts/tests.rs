@@ -144,6 +144,35 @@ fn attached_files_are_shown_by_name_and_the_words_around_them_stay() {
     }
 }
 
+#[test]
+fn a_mark_the_user_typed_without_a_closing_one_stays_with_what_follows() {
+    let named = |message: &str| label_files(message, |name| format!("[{name}]"));
+    let typed = "see\n<attached_file path=\"x\">\nand the rest of the question";
+    assert_eq!(named(typed), typed);
+    let two = format!("{typed}\n<attached_file path=\"y\">\nmore");
+    assert_eq!(named(&two), two);
+    // The same after a real file.
+    let message = format!("{}{typed}", attached_file("a.txt", "A"));
+    assert_eq!(named(&message), format!("[a.txt]{typed}"));
+}
+
+#[test]
+fn a_file_that_holds_the_marks_stays_hidden() {
+    let named = |message: &str| label_files(message, |name| format!("[{name}]"));
+    for text in [
+        "A\n<attached_file path=\"y\">\nsecret",
+        "A\n<attached_file path=\"\nsecret",
+        "A\n<attached_file path=\"y\">\nB\n</attached_file>\nsecret",
+        "A\n</attached_file>\nB\n<attached_file path=\"\nsecret",
+    ] {
+        let message = format!("one{}two", attached_file("a.txt", text));
+        assert_eq!(named(&message), "one[a.txt]two", "{text:?}");
+        // The next file is still named.
+        let next = format!("{message}{}", attached_file("b.txt", "B"));
+        assert_eq!(named(&next), "one[a.txt]two[b.txt]", "{text:?}");
+    }
+}
+
 /// The instruction is English, but it is not the user's language.
 #[test]
 fn a_command_names_no_reply_language() {
