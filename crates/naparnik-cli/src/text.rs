@@ -24,6 +24,10 @@ pub const ARG_SANDBOX_CLEAN: &str = "Только этот каталог (по 
 pub const CMD_PROJECT_INFO: &str = "Показать признаки проекта 1С в текущем каталоге";
 pub const CMD_ACP: &str =
     "Сервер Agent Client Protocol (stdin/stdout) для редакторов, например Zed";
+pub const CMD_COMPLETIONS: &str =
+    "Напечатать скрипт автодополнения команд и параметров для оболочки (как подключить - в README)";
+pub const VALUE_SHELL: &str = "ОБОЛОЧКА";
+pub const ARG_COMPLETIONS_SHELL: &str = "Оболочка, для которой нужен скрипт";
 pub const PROJECT_INFO_DUMP: &str = "1С: найдены признаки выгрузки Конфигуратора";
 pub const PROJECT_INFO_EDT: &str = "1С: найдены признаки проекта EDT";
 pub const PROJECT_INFO_MIXED: &str = "1С: найдены признаки и выгрузки Конфигуратора, и проекта EDT";

@@ -2,6 +2,7 @@
 
 mod acp;
 pub mod budget;
+mod completions;
 mod config_list;
 mod diff;
 mod doctor;
@@ -94,5 +95,6 @@ async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
         }
         Some(Command::ProjectInfo) => project_info::run(),
         Some(Command::Acp) => acp::run(cli).await,
+        Some(Command::Completions { shell }) => completions::run(*shell),
     }
 }

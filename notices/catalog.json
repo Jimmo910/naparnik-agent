@@ -380,6 +380,15 @@
     "license": "MIT OR Apache-2.0",
     "source": "https://static.crates.io/crates/clap_builder/clap_builder-4.6.10.crate"
   },
+  "clap_complete@4.6.12": {
+    "checksum": "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848",
+    "files": {
+      "LICENSE-APACHE": "249fdb6694467dd615b259f7ddde07be3f8ae5a72cecebb0e24f6629af4215fe",
+      "LICENSE-MIT": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"
+    },
+    "license": "MIT OR Apache-2.0",
+    "source": "https://static.crates.io/crates/clap_complete/clap_complete-4.6.12.crate"
+  },
   "clap_lex@1.1.2": {
     "checksum": "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79",
     "files": {
