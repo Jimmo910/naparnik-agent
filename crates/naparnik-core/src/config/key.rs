@@ -4,7 +4,6 @@
 //! (written by `naparnik login`, mode 0600 on Unix) -> (later) the OS keychain.
 
 use std::fmt;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use naparnik_api::{ApiKey, KeyError};
@@ -163,24 +162,7 @@ fn permission_warning(_path: &Path) -> Option<String> {
 
 /// Saves the key (one line). On Unix the file gets mode 0600, also when it already existed.
 pub fn write_key_file(path: &Path, key: &ApiKey) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    writeln!(file, "{}", key.expose_secret())?;
-    file.sync_all()
+    crate::private_file::write(path, format!("{}\n", key.expose_secret()).as_bytes())
 }
 
 /// Removes the saved key file (`naparnik logout`). `Ok(false)` if there was none.

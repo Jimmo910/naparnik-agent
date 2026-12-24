@@ -8,6 +8,42 @@ pub const MCP_DEFINITIONS: &str = "Описания инструментов MCP
 pub const MCP_DEFINITIONS_TOO_BIG: &str = "Внимание: описания инструментов MCP больше";
 pub const MCP_DEFINITIONS_TOO_BIG_HINT: &str = "символов. Они уходят в каждый запрос и занимают \
      контекст; оставьте нужные через tools_allow / tools_deny.";
+/// The address of a sign-in. `opened`: a browser was started with it.
+pub fn sign_in_address(server: &str, address: &str, opened: bool) -> String {
+    let what = if opened {
+        "Открываю в браузере страницу входа на сервер"
+    } else {
+        "Откройте в браузере страницу входа на сервер"
+    };
+    format!(
+        "{what} {server}:\n{address}\nПосле входа браузер вернётся на адрес 127.0.0.1 этого \
+         компьютера. На другом компьютере страницу можно открыть, только если этот адрес ведёт сюда \
+         (например, через проброс порта ssh -L)."
+    )
+}
+pub const SIGN_IN_WAITS: &str = "Жду ответа из браузера до 5 минут. Отменить: Ctrl+C.";
+pub const SIGN_IN_CANCELLED: &str = "вход отменён";
+pub fn signed_in(server: &str, tools: usize) -> String {
+    format!("Вход на сервер {server} выполнен, инструментов: {tools}")
+}
+/// The server did not start after it.
+pub fn signed_in_not_connected(server: &str, why: &str) -> String {
+    format!("Вы вошли на сервер {server}, вход сохранён, но подключиться не удалось: {why}")
+}
+/// Before the address, when it is the second one of a sign-in.
+pub const SIGN_IN_AGAIN: &str = "Сервер больше не знает прежнюю регистрацию naparnik. Программа \
+     зарегистрировалась заново, войдите ещё раз.";
+/// In a running session.
+pub const SIGNED_IN_SESSION: &str = "Модель получит их со следующим сообщением.";
+pub fn signed_out(server: &str) -> String {
+    format!(
+        "Вход на сервер {server} удалён с этого компьютера. Сам сервер об этом не знает: если нужно, \
+         отзовите доступ в его настройках."
+    )
+}
+pub fn not_signed_in(server: &str) -> String {
+    format!("Сохранённого входа на сервер {server} нет")
+}
 /// While the session waits for its MCP servers.
 pub fn mcp_starting(names: &str) -> String {
     format!("Запускаю серверы MCP: {names}…")

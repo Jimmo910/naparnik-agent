@@ -170,7 +170,7 @@ impl App {
     /// Esc the field left to the app while nothing runs: on an empty field the second press
     /// within [`DOUBLE_PRESS`] opens the list.
     pub(super) fn idle_esc(&mut self, at: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
-        if burst || !self.input.is_empty() {
+        if burst || !self.input.is_empty() || self.stop_sign_in(fx) {
             self.rewind.disarm();
             return;
         }

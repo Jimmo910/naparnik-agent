@@ -34,6 +34,7 @@ mod history;
 mod keys;
 pub(crate) mod lines;
 mod loops;
+mod mcp;
 mod modal_keys;
 mod pictures;
 mod plan;
@@ -216,6 +217,8 @@ pub struct App {
     trust: Option<trust::TrustDialog>,
     /// `/resume N`: the number to pick when the list arrives.
     resume_pick: Option<String>,
+    /// `/mcp login` waits for the browser.
+    signing_in: bool,
     /// The server conversation (for `/status`).
     conversation: Option<String>,
     pub status: StatusInfo,
@@ -269,6 +272,7 @@ impl App {
             fork_mode: None,
             trust: None,
             resume_pick: None,
+            signing_in: false,
             conversation: None,
             status: StatusInfo {
                 mode: options.mode,

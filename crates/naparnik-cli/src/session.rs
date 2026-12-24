@@ -75,7 +75,7 @@ pub enum Source {
 pub struct Session {
     pub handle: EngineHandle,
     pub client: Arc<Client>,
-    /// Names of the client tools offered to the model.
+    /// Names of the client tools offered to the model from the start.
     pub tools: Vec<String>,
     pub session_id: String,
     /// The journal file; `None` when none is written.
@@ -122,6 +122,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The names of all client tools offered to the model now.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.context.tool_names(&self.tools)
+    }
+
     /// The end of an interactive session whose engine was told to stop: stops its background
     /// commands, waits for its agents to clean up, then stops the MCP servers.
     pub async fn close(&self) {
@@ -344,7 +349,7 @@ pub fn start_retention(ctx: &Context, session: &Session) -> crate::retention::Re
 }
 
 /// The MCP servers of the session (waiting for those still starting; their start warnings go to
-/// `warnings`) with their tools added to `registry` (a tool that does not fit: one warning).
+/// `warnings`); `registry` offers from now on what they offer at the time.
 async fn attach_mcp(
     starting: Result<Arc<McpManager>, tokio::task::JoinHandle<Arc<McpManager>>>,
     registry: &mut ToolRegistry,
@@ -359,11 +364,7 @@ async fn attach_mcp(
             manager
         }
     };
-    for tool in mcp.tools() {
-        if let Err(e) = registry.register(tool) {
-            warnings.push(format!("{}: {e}", text::MCP_TOOL_SKIPPED));
-        }
-    }
+    registry.share(mcp.shared_tools());
     Ok(mcp)
 }
 

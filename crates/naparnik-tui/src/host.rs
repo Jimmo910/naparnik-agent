@@ -25,6 +25,13 @@ pub enum HostRequest {
     Tools,
     /// `/mcp`: the MCP servers, their state and tool counts.
     Mcp,
+    /// `/mcp login <server>`: sign in through the browser; answered with a text that has the address
+    /// and, when it is over, with [`HostReply::SignInEnded`]. Other requests go on meanwhile.
+    McpLogin(String),
+    /// Give the running sign-in up.
+    McpLoginStop,
+    /// `/mcp logout <server>`: forget the sign-in; answered with a text.
+    McpLogout(String),
     /// `/hooks`: the hooks, where they are from and whether they run.
     Hooks,
     /// `/theme`: write the chosen theme into the user settings; answered with a text.
@@ -121,6 +128,8 @@ pub enum HostReply {
     Text(String),
     /// An error message to print.
     Error(String),
+    /// The end of a [`HostRequest::McpLogin`]: what to say about it.
+    SignInEnded(Result<String, String>),
     /// The trust question to show and the answer saved for these settings, if any.
     Trust {
         question: String,

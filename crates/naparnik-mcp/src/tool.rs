@@ -103,45 +103,70 @@ impl McpTool {
             Value::Null => None,
             _ => return ToolOutput::error(model_text::ARGS_NOT_OBJECT),
         };
-        let peer = match self.server.peer().await {
-            Ok(peer) => peer,
-            Err((model, screen)) => return ToolOutput::error(model).with_display(screen),
-        };
         let mut params = CallToolRequestParams::new(self.remote.clone());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
+        let mut output = self.call_once(params.clone(), ctx).await;
+        if output.is_err() {
+            // The server did not take the call. The next connection is with the sign-in stored now, if it
+            // is a new one; else the error says what the user can do.
+            output = self.call_once(params, ctx).await;
+        }
+        output.unwrap_or_else(|NotSignedIn| self.down())
+    }
+
+    fn down(&self) -> ToolOutput {
+        let (model, screen) = self.server.down_texts();
+        ToolOutput::error(model).with_display(screen)
+    }
+
+    async fn call_once(
+        &self,
+        params: CallToolRequestParams,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, NotSignedIn> {
+        let (peer, connection) = match self.server.peer().await {
+            Ok(peer) => peer,
+            Err((model, screen)) => return Ok(ToolOutput::error(model).with_display(screen)),
+        };
         let timeout = self.server.config.tool_timeout;
         // Leaving the call future early (timeout, cancel) makes rmcp send
         // `notifications/cancelled` for the request.
         let result = tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => return ToolOutput::error(model_text::CALL_CANCELLED),
+            () = ctx.cancel.cancelled() => {
+                return Ok(ToolOutput::error(model_text::CALL_CANCELLED));
+            }
             () = tokio::time::sleep(timeout) => {
-                return ToolOutput::timeout(model_text::call_timeout(
+                return Ok(ToolOutput::timeout(model_text::call_timeout(
                     self.server.name(),
                     timeout.as_secs(),
-                ));
+                )));
             }
             result = peer.call_tool(params) => result,
         };
-        match result {
-            Ok(result) => to_output(&result, ctx.limits.max_output_chars),
-            Err(error) => {
-                if self.server.check_crashed().await {
-                    let (model, screen) = self.server.down_texts();
-                    return ToolOutput::error(model).with_display(screen);
-                }
-                ToolOutput::error(self.server.clean(&format!(
-                    "{} {}: {}: {error}",
-                    model_text::SERVER,
-                    self.server.name(),
-                    model_text::CALL_FAILED
-                )))
-            }
+        let error = match result {
+            Ok(result) => return Ok(to_output(&result, ctx.limits.max_output_chars)),
+            Err(error) => error,
+        };
+        if self.server.lost_sign_in(&error, connection).await {
+            return Err(NotSignedIn);
         }
+        if self.server.check_crashed().await {
+            return Ok(self.down());
+        }
+        Ok(ToolOutput::error(self.server.clean(&format!(
+            "{} {}: {}: {error}",
+            model_text::SERVER,
+            self.server.name(),
+            model_text::CALL_FAILED
+        ))))
     }
 }
+
+/// The server wants a sign-in: it did not take the call.
+struct NotSignedIn;
 
 #[async_trait]
 impl Tool for McpTool {

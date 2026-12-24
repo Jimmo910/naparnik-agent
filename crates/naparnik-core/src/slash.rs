@@ -11,6 +11,9 @@ use crate::session::text as sessions;
 use crate::text;
 use crate::workmate::{Catalog, Invocation};
 
+mod mcp;
+pub use mcp::McpCommand;
+
 /// A line of the user (after the front end joined its continuation lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -32,8 +35,8 @@ pub enum Command {
     /// The optional instruction for the summary.
     Compact(String),
     Tools,
-    /// `/mcp`: the MCP servers, their state and tool counts.
-    Mcp,
+    /// `/mcp [login|logout <server>]`; `None`: an unknown argument.
+    Mcp(Option<McpCommand>),
     /// `/hooks`: the hooks, where they are from and whether they run.
     Hooks,
     /// The session number, if given (`/resume 2`); empty: pick from the list.
@@ -101,7 +104,7 @@ impl Command {
             Self::Budget => "/budget",
             Self::Compact(_) => "/compact",
             Self::Tools => "/tools",
-            Self::Mcp => "/mcp",
+            Self::Mcp(_) => "/mcp",
             Self::Hooks => "/hooks",
             Self::Resume(_) => "/resume",
             Self::Rewind => "/rewind",
@@ -239,6 +242,8 @@ pub const CONTEXT_USAGE: &str = text::CONTEXT_USAGE;
 pub const STATUS_USAGE: &str = text::STATUS_USAGE;
 /// The same for `/agents`.
 pub const AGENTS_USAGE: &str = text::AGENTS_USAGE;
+/// The same for `/mcp`.
+pub const MCP_USAGE: &str = mcp::text::USAGE;
 /// The same for `/diff`.
 pub const DIFF_USAGE: &str = text::DIFF_USAGE;
 /// The same for `/copy`.
@@ -315,7 +320,7 @@ pub const COMMANDS: [CommandHelp; 37] = [
     help("/budget", "", text::CMD_BUDGET),
     help("/compact", text::CMD_COMPACT_ARGS, text::CMD_COMPACT),
     help("/tools", "", text::CMD_TOOLS),
-    help("/mcp", "", text::CMD_MCP),
+    help("/mcp", mcp::text::ARGS, mcp::text::ABOUT),
     help("/hooks", "", text::CMD_HOOKS),
     help("/mouse", "", text::CMD_MOUSE),
     help("/theme", ThemeName::COMMAND_ARGS, ThemeName::COMMAND_ABOUT),
@@ -403,7 +408,7 @@ fn builtin(name: &str, arg: &str, workmate: &Catalog) -> Option<Command> {
         "budget" => Command::Budget,
         "compact" => Command::Compact(arg.to_owned()),
         "tools" => Command::Tools,
-        "mcp" => Command::Mcp,
+        "mcp" => Command::Mcp(McpCommand::parse(arg)),
         "hooks" => Command::Hooks,
         "resume" => Command::Resume(arg.to_owned()),
         "rewind" => Command::Rewind,
@@ -508,7 +513,18 @@ mod tests {
     #[test]
     fn commands_of_the_session_and_the_project_are_parsed() {
         assert_eq!(cmd("/tools"), Command::Tools);
-        assert_eq!(cmd("/mcp"), Command::Mcp);
+        assert_eq!(cmd("/mcp"), Command::Mcp(Some(McpCommand::Show)));
+        assert_eq!(
+            cmd("/mcp login  demo "),
+            Command::Mcp(Some(McpCommand::Login("demo".into())))
+        );
+        assert_eq!(
+            cmd("/mcp logout demo"),
+            Command::Mcp(Some(McpCommand::Logout("demo".into())))
+        );
+        for bad in ["/mcp login", "/mcp demo", "/mcp login a b"] {
+            assert_eq!(cmd(bad), Command::Mcp(None), "{bad}");
+        }
         assert_eq!(cmd("/hooks"), Command::Hooks);
         assert_eq!(cmd("/resume"), Command::Resume(String::new()));
         assert_eq!(cmd("/resume 3"), Command::Resume("3".into()));

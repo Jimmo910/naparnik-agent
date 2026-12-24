@@ -29,6 +29,7 @@ fn http_server(name: &str, url: &str, headers: &[(&str, &str)]) -> McpServerConf
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), EnvTemplate::new(*v)))
                 .collect::<BTreeMap<_, _>>(),
+            oauth_client_id: None,
         },
         enabled: true,
         startup_timeout: Duration::from_secs(10),

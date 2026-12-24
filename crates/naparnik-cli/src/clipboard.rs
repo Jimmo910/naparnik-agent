@@ -20,7 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// 100 000 bytes, base64 makes 4 of 3).
 const TERMINAL_LIMIT: usize = 74_000;
 /// Where Linux and the BSDs keep programs.
-const UNIX_DIRS: [&str; 4] = [
+pub(crate) const UNIX_DIRS: [&str; 4] = [
     "/usr/bin",
     "/usr/local/bin",
     "/bin",
@@ -31,13 +31,13 @@ const WINDOWS_SCRIPT: &str = "$in = New-Object IO.StreamReader([Console]::OpenSt
      [Text.Encoding]::UTF8); Set-Clipboard -Value $in.ReadToEnd()";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum System {
+pub(crate) enum System {
     Mac,
     Windows,
     Other,
 }
 
-const HERE: System = if cfg!(target_os = "macos") {
+pub(crate) const HERE: System = if cfg!(target_os = "macos") {
     System::Mac
 } else if cfg!(windows) {
     System::Windows
@@ -52,13 +52,13 @@ struct Way {
     args: &'static [&'static str],
 }
 
-fn set(env: &dyn EnvSource, name: &str) -> bool {
+pub(crate) fn is_set(env: &dyn EnvSource, name: &str) -> bool {
     env.var(name).is_some_and(|value| !value.is_empty())
 }
 
 /// The programs to try, in order; none in a remote session.
 fn ways(system: System, env: &dyn EnvSource, exists: &dyn Fn(&Path) -> bool) -> Vec<Way> {
-    if set(env, "SSH_CONNECTION") || set(env, "SSH_TTY") {
+    if is_set(env, "SSH_CONNECTION") || is_set(env, "SSH_TTY") {
         return Vec::new();
     }
     let candidates: Vec<Way> = match system {
@@ -86,7 +86,7 @@ fn ways(system: System, env: &dyn EnvSource, exists: &dyn Fn(&Path) -> bool) -> 
             ];
             [("WAYLAND_DISPLAY", wayland), ("DISPLAY", x11)]
                 .into_iter()
-                .filter(|(display, _)| set(env, display))
+                .filter(|(display, _)| is_set(env, display))
                 .flat_map(|(_, programs)| programs)
                 .flat_map(|(name, args)| {
                     UNIX_DIRS.iter().map(move |dir| Way {

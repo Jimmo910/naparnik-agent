@@ -5,7 +5,7 @@ use naparnik_core::context_report::LastUsage;
 use naparnik_core::display::sanitize;
 use naparnik_core::names::nfc;
 use naparnik_core::protocol::{Event, Op};
-use naparnik_core::slash::{self, COMMANDS, Command, Input, View, parse_input_with};
+use naparnik_core::slash::{self, COMMANDS, Command, Input, McpCommand, View, parse_input_with};
 use naparnik_core::workmate::{Catalog, Invocation, Level, clip};
 use naparnik_tui::host::StatusSnapshot;
 use serde_json::{Value, json};
@@ -195,9 +195,15 @@ impl Live {
             Command::Memory(words) => session.rules.remember(words).unwrap_or_else(|why| why),
             Command::Tools => {
                 let server = &self.ctx.config.settings.server_tools.auto_accept;
-                tui_host::tools_text(&session.tools, server)
+                tui_host::tools_text(&session.tool_names(), server)
             }
-            Command::Mcp => crate::mcp::manager_text(&session.mcp),
+            Command::Mcp(Some(McpCommand::Show)) => crate::mcp::session_text(&session.mcp).await,
+            Command::Mcp(Some(McpCommand::Login(server))) => text::sign_in(server),
+            Command::Mcp(Some(McpCommand::Logout(server))) => {
+                let end = crate::mcp::logout(&session.mcp, server).await;
+                end.unwrap_or_else(|why| why)
+            }
+            Command::Mcp(None) => slash::MCP_USAGE.to_owned(),
             Command::Hooks => crate::hooks::status_text(&session.hooks),
             Command::Export(file) => self.export(file).await,
             Command::Research(_) => slash::RESEARCH_USAGE.to_owned(),

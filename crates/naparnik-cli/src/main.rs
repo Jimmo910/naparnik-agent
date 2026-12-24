@@ -8,6 +8,7 @@
 )]
 
 mod agents;
+mod browser;
 mod cli;
 mod clipboard;
 mod commands;

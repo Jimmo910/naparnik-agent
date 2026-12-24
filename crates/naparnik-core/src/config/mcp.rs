@@ -204,6 +204,8 @@ pub enum McpTransport {
         url: String,
         /// Sent with every request (values expanded at start).
         headers: BTreeMap<String, EnvTemplate>,
+        /// The client id for the sign-in (OAuth), for a server that registers no clients itself.
+        oauth_client_id: Option<String>,
     },
 }
 
@@ -375,6 +377,7 @@ struct RawServer {
     sandbox: Option<bool>,
     url: Option<String>,
     headers: Option<BTreeMap<String, EnvTemplate>>,
+    oauth_client_id: Option<String>,
     enabled: Option<bool>,
     startup_timeout_sec: Option<u64>,
     tool_timeout_sec: Option<u64>,
@@ -386,6 +389,9 @@ impl RawServer {
     fn stdio(&mut self, command: String) -> Result<McpTransport, String> {
         if self.headers.is_some() {
             return Err(text::MCP_HEADERS_WITHOUT_URL.to_owned());
+        }
+        if self.oauth_client_id.is_some() {
+            return Err(text::MCP_ID_WITHOUT_URL.to_owned());
         }
         if command.trim().is_empty() {
             return Err(text::MCP_EMPTY_COMMAND.to_owned());
@@ -419,6 +425,10 @@ impl RawServer {
         Ok(McpTransport::Http {
             url,
             headers: self.headers.take().unwrap_or_default(),
+            oauth_client_id: self
+                .oauth_client_id
+                .take()
+                .filter(|id| !id.trim().is_empty()),
         })
     }
 }
@@ -591,6 +601,19 @@ mod tests {
         ] {
             assert!(toml::from_str::<McpServerLayer>(toml).is_ok(), "{toml}");
         }
+    }
+
+    #[test]
+    fn the_client_id_of_the_sign_in_belongs_to_a_url() {
+        let toml = "url = \"https://example.com/mcp\"\noauth_client_id = \"demo\"";
+        let layer: McpServerLayer = toml::from_str(toml).unwrap();
+        assert!(matches!(
+            &layer.transport,
+            McpTransport::Http { oauth_client_id: Some(id), .. } if id == "demo"
+        ));
+        let toml = "command = \"x\"\noauth_client_id = \"demo\"";
+        let e = toml::from_str::<McpServerLayer>(toml).unwrap_err();
+        assert!(e.message().contains(text::MCP_ID_WITHOUT_URL), "{e}");
     }
 
     /// They would act on the program of the sandbox, which starts outside of it.

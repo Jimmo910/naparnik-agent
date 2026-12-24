@@ -205,6 +205,7 @@ async fn run_terminal(
                     Ok(None) => {}
                     Err(e) => break Err(e),
                 }
+                app.host_replaced();
                 app.status.mode = session.mode;
                 app.status.context_percent = None;
                 // The loops of the old session end with it.

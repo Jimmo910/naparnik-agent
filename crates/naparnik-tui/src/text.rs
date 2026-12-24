@@ -264,6 +264,8 @@ fn lines_word(n: usize) -> &'static str {
 pub(crate) const SEARCH_LABEL: &str = "Поиск в истории:";
 pub(crate) const SEARCH_FAILED: &str = "не найдено";
 pub(crate) const SEARCH_KEYS: &str = "Ctrl+R - раньше, Enter - взять, Esc - отмена";
+/// `/mcp login` while another one waits for the browser.
+pub(crate) const SIGN_IN_RUNS: &str = "вход уже идёт: закончите его в браузере или отмените (Esc)";
 /// Ctrl+G while a turn runs.
 pub(crate) const EDITOR_BUSY: &str = "редактор сейчас открыть нельзя: дождитесь конца ответа";
 /// `!` without a command.

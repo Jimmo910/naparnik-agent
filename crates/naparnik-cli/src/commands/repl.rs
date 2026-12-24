@@ -55,6 +55,7 @@ mod background;
 mod changes;
 mod context;
 mod loops;
+mod mcp;
 mod memory;
 pub(super) mod question;
 mod rewind;
@@ -543,7 +544,7 @@ impl Repl {
             Command::Tools => self.tools(),
             Command::Memory(words) => self.memory(&words),
             Command::AddDir(dir) => self.add_dir(dir).await?,
-            Command::Mcp => print!("{}", crate::mcp::manager_text(&self.session.mcp)),
+            Command::Mcp(command) => self.mcp(command).await,
             Command::Hooks => println!("{}", crate::hooks::status_text(&self.session.hooks)),
             Command::Resume(number) => self.resume(&number).await?,
             Command::Rewind => self.rewind().await?,

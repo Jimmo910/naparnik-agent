@@ -22,6 +22,9 @@ impl App {
             self.input.discard();
             return;
         }
+        if !busy && self.stop_sign_in(fx) {
+            return;
+        }
         let now = self.last_tick;
         let within = |first: Option<Instant>| match (first, now) {
             (Some(first), Some(now)) => now.saturating_duration_since(first) <= DOUBLE_PRESS,

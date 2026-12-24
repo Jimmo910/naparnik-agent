@@ -77,7 +77,7 @@ impl App {
             }
             Command::Budget => fx.push(AppEffect::Host(HostRequest::Budget)),
             Command::Tools => fx.push(AppEffect::Host(HostRequest::Tools)),
-            Command::Mcp => fx.push(AppEffect::Host(HostRequest::Mcp)),
+            Command::Mcp(command) => self.mcp_command(command, fx),
             Command::Hooks => fx.push(AppEffect::Host(HostRequest::Hooks)),
             Command::Rewind => fx.push(AppEffect::Host(HostRequest::RewindList)),
             Command::Sessions => fx.push(AppEffect::Host(HostRequest::Sessions)),

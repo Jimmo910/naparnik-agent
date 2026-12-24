@@ -1,27 +1,29 @@
 //! One configured server: starting it (child process or HTTP), its state, restarts after a crash
 //! (at most [`MAX_RESTARTS`] per session), and stopping it with its whole process tree.
 
-use std::collections::{BTreeMap, HashMap};
+mod remote;
+
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use http::{HeaderName, HeaderValue};
 use naparnik_core::backend::workspace_ring_provider;
 use naparnik_core::config::{
     EnvSource, EnvTemplate, FilePins, McpServerConfig, McpTransport, SecretValue,
 };
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
+use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use tokio::sync::Mutex;
 
 use crate::launch::{self, Problem};
+use crate::oauth::Records;
 use crate::roots::{self, Client, Roots};
+use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
 use crate::{model_text, text};
 
@@ -35,10 +37,6 @@ const ROOTS_NOTICE_LIMIT: Duration = Duration::from_secs(5);
 const MAX_LIST_PAGES: usize = 100;
 /// Restarts of one server after crashes, per session; then it stays down.
 pub const MAX_RESTARTS: usize = 3;
-/// Values (of `${VAR}` references and whole `env` / header values) shorter than this are not
-/// masked in error texts: masking `"1"` would garble every number. In the end of stderr some
-/// shorter ones are ([`stderr::is_short_secret`]).
-pub(crate) const MIN_SECRET_CHARS: usize = 6;
 
 /// What every server of a session shares.
 pub(crate) struct StartContext {
@@ -52,6 +50,10 @@ pub(crate) struct StartContext {
     pub(crate) hidden_env: Vec<String>,
     /// `None` in a project that is not trusted: no server gets roots.
     pub(crate) roots: Option<Arc<Roots>>,
+    /// Where the sign-ins to servers lie; `None`: none are used.
+    pub(crate) records: Option<Records>,
+    /// Where the tools go; the manager has them.
+    pub(crate) tools: WeakSharedTools,
 }
 
 /// A started child process; on drop the whole tree is killed (process group / job object).
@@ -88,6 +90,8 @@ struct ChildSlot {
 /// A running connection.
 pub(crate) struct Live {
     service: RunningService<RoleClient, Client>,
+    /// Tells it from the connections before and after it.
+    id: usize,
 }
 
 impl Live {
@@ -100,7 +104,7 @@ impl Live {
     }
 
     async fn stop(self) {
-        let Self { mut service } = self;
+        let Self { mut service, .. } = self;
         // Closing the service closes the transport: stdin of the child, or the HTTP session.
         let _ = tokio::time::timeout(EXIT_GRACE, service.close()).await;
     }
@@ -117,6 +121,10 @@ pub enum McpServerState {
     /// file changed since the trust: not started.
     TrustChanged,
     Running,
+    /// The server (its name) wants the user to sign in, and nobody has or the sign-in is over.
+    NeedsSignIn(String),
+    /// Its connection was closed for a new one, which was given up; the next call or `/mcp` connects.
+    Disconnected,
     /// Did not start (or could not be restarted); the text names no secret.
     Failed(String),
     /// The process exited or the connection closed; the next call restarts it (at most
@@ -134,6 +142,8 @@ impl McpServerState {
             Self::Untrusted => text::STATE_UNTRUSTED.to_owned(),
             Self::TrustChanged => text::STATE_TRUST_CHANGED.to_owned(),
             Self::Running => text::STATE_RUNNING.to_owned(),
+            Self::NeedsSignIn(server) => text::needs_sign_in(server),
+            Self::Disconnected => text::STATE_DISCONNECTED.to_owned(),
             Self::Failed(error) => format!("{}: {error}", text::STATE_FAILED),
             Self::Crashed => text::STATE_CRASHED.to_owned(),
             Self::Stopped => text::STATE_STOPPED.to_owned(),
@@ -142,8 +152,11 @@ impl McpServerState {
 }
 
 enum Conn {
-    /// Never started (disabled, untrusted, or failed at start).
+    /// Never started (disabled, untrusted, or failed at start), or waiting for a sign-in.
     Idle,
+    /// There is a sign-in no connection has been made with yet. The next call or `/mcp` connects, however
+    /// the attempts before it ended, until the server takes the sign-in or refuses it.
+    Due,
     Live(Live),
     /// Crashed; `restart_left` is whether the next call may restart it.
     Down {
@@ -164,12 +177,15 @@ pub(crate) struct Server {
     stderr: StdMutex<Option<Stderr>>,
     /// Restarts so far (each attempt counts, also a failed one).
     restarts: AtomicUsize,
+    /// Connections so far, for [`Live::id`].
+    connections: AtomicUsize,
+    /// The stored sign-in the server was last asked with ([`Records::mark`]).
+    sign_in_tried: StdMutex<Option<String>>,
     state: StdMutex<McpServerState>,
     pid: StdMutex<Option<u32>>,
-    /// Values of `${VAR}` references and whole expanded `env` / header values (at least
-    /// [`MIN_SECRET_CHARS`] long), removed from every error text, longest first; and the short
-    /// ones removed only from the end of stderr.
-    secrets: StdMutex<Vec<String>>,
+    /// Values of `${VAR}` references, whole expanded `env` / header values and the tokens of a
+    /// sign-in, removed from every error text.
+    secrets: Secrets,
 }
 
 impl Server {
@@ -188,9 +204,11 @@ impl Server {
             child: StdMutex::new(ChildSlot::default()),
             stderr: StdMutex::new(None),
             restarts: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+            sign_in_tried: StdMutex::new(None),
             state: StdMutex::new(McpServerState::Stopped),
             pid: StdMutex::new(None),
-            secrets: StdMutex::new(Vec::new()),
+            secrets: Secrets::default(),
         }
     }
 
@@ -209,18 +227,25 @@ impl Server {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
+    /// Its settings or the trust in the project do not let it start.
+    pub(crate) fn held_back(&self) -> bool {
+        matches!(
+            self.state(),
+            McpServerState::Disabled | McpServerState::Untrusted | McpServerState::TrustChanged
+        )
+    }
+
+    pub(crate) fn records(&self) -> Option<&Records> {
+        self.context.records.as_ref()
+    }
+
     pub(crate) fn pid(&self) -> Option<u32> {
         *self.pid.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `message` with every remembered secret value replaced by `***`.
     pub(crate) fn redact(&self, message: &str) -> String {
-        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out = message.to_owned();
-        for secret in secrets.iter().filter(|s| !stderr::is_short_secret(s)) {
-            out = out.replace(secret.as_str(), "***");
-        }
-        out
+        self.secrets.redact(message)
     }
 
     /// `message` for a state, a warning or a tool result: secrets masked, control characters
@@ -229,8 +254,7 @@ impl Server {
         sanitize(&self.redact(message)).into_owned()
     }
 
-    /// Remembers the value of every `${VAR}` of `template` and the whole `value` (those of at
-    /// least [`MIN_SECRET_CHARS`] characters).
+    /// Remembers the value of every `${VAR}` of `template` and the whole `value`.
     fn remember_secrets(&self, template: &EnvTemplate, value: &SecretValue) {
         let env = self.context.env.as_ref();
         let mut values: Vec<String> = template
@@ -239,22 +263,7 @@ impl Server {
             .filter_map(|name| env.var(name))
             .collect();
         values.push(value.expose().to_owned());
-        self.remember(values);
-    }
-
-    /// Masks each of `values` from now on (those of at least [`MIN_SECRET_CHARS`] characters; the
-    /// short ones of [`stderr::is_short_secret`] only in the end of stderr).
-    fn remember(&self, values: Vec<String>) {
-        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        for value in values {
-            let masked =
-                value.chars().count() >= MIN_SECRET_CHARS || stderr::is_short_secret(&value);
-            if masked && !secrets.contains(&value) {
-                secrets.push(value);
-            }
-        }
-        // Longest first: a whole value goes before the variable inside it.
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.secrets.remember(values);
     }
 
     /// Keeps the guard of a just started child; refuses (and kills it) after `kill_now`.
@@ -293,19 +302,46 @@ impl Server {
         };
         let (written, cut) = stderr.end().await;
         let masked = self.redact(&written);
-        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        stderr::shown(&masked, cut, &secrets)
+        stderr::shown(&masked, cut, &self.secrets.list())
     }
 
-    /// Starts the server within its startup timeout and lists its tools.
-    pub(crate) async fn start(&self) -> Result<Vec<rmcp::model::Tool>, String> {
+    /// Starts the server within its startup timeout and offers its tools. The warnings are about the
+    /// tools left out.
+    pub(crate) async fn start(self: &Arc<Self>) -> Result<Vec<String>, String> {
         let mut conn = self.conn.lock().await;
+        self.start_on(&mut conn).await
+    }
+
+    /// The new connection is there: its tools take the place of the ones before.
+    fn went_live(
+        self: &Arc<Self>,
+        conn: &mut Conn,
+        live: Live,
+        remote: &[rmcp::model::Tool],
+    ) -> Vec<String> {
+        *conn = Conn::Live(live);
+        self.set_state(McpServerState::Running);
+        let (tools, warnings) = crate::offer(self, remote);
+        if let Some(shared) = self.context.tools.upgrade() {
+            shared.replace(self.name(), tools);
+        }
+        warnings
+    }
+
+    fn sign_in_needed(&self, conn: &mut Conn) {
+        *conn = Conn::Idle;
+        self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+    }
+
+    /// [`Self::start`] on the connection `conn`, which stays as it is while this runs and when it is
+    /// dropped or fails.
+    async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
         let started = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         let result = match started {
-            Ok(Ok((live, tools))) => {
-                *conn = Conn::Live(live);
-                self.set_state(McpServerState::Running);
-                return Ok(tools);
+            Ok(Ok((live, tools))) => return Ok(self.went_live(conn, live, &tools)),
+            Ok(Err(error)) if error.sign_in => {
+                self.sign_in_needed(conn);
+                return Err(text::needs_sign_in(self.name()));
             }
             Ok(Err(error)) => error.screen,
             Err(_) => text::start_timeout(self.config.startup_timeout.as_secs()),
@@ -323,29 +359,37 @@ impl Server {
         Err(error)
     }
 
-    /// The connection to call on: the live one, or a restart after a crash (at most
-    /// [`MAX_RESTARTS`] per session).
+    /// The connection to call on, with its [`Live::id`]: the live one, a restart after a crash (at most
+    /// [`MAX_RESTARTS`] per session), or a new one when somebody has signed in meanwhile.
     /// The error is `(model, screen)`: the call's result and its display.
-    pub(crate) async fn peer(&self) -> Result<Peer<RoleClient>, (String, String)> {
+    pub(crate) async fn peer(
+        self: &Arc<Self>,
+    ) -> Result<(Peer<RoleClient>, usize), (String, String)> {
         let mut conn = self.conn.lock().await;
         if let Conn::Live(live) = &*conn {
             if !live.is_closed() {
-                return Ok(live.peer());
+                return Ok((live.peer(), live.id));
             }
             self.mark_down(&mut conn);
         }
         match &*conn {
-            Conn::Down { restart_left: true } => {}
+            Conn::Down { restart_left: true } => {
+                self.restarts.fetch_add(1, Ordering::Relaxed);
+            }
+            Conn::Due => {}
+            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
             _ => return Err(self.down_texts()),
         }
-        self.restarts.fetch_add(1, Ordering::Relaxed);
         let restarted = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         match restarted {
-            Ok(Ok((live, _tools))) => {
-                let peer = live.peer();
-                *conn = Conn::Live(live);
-                self.set_state(McpServerState::Running);
+            Ok(Ok((live, tools))) => {
+                let peer = (live.peer(), live.id);
+                self.went_live(&mut conn, live, &tools);
                 Ok(peer)
+            }
+            Ok(Err(error)) if error.sign_in => {
+                self.sign_in_needed(&mut conn);
+                Err((error.model, error.screen))
             }
             Ok(Err(error)) => Err(self
                 .restart_failed(&mut conn, &error.screen, &error.model)
@@ -364,9 +408,11 @@ impl Server {
         state_error: &str,
         model_error: &str,
     ) -> (String, String) {
-        *conn = Conn::Down {
-            restart_left: false,
-        };
+        if !matches!(conn, Conn::Due) {
+            *conn = Conn::Down {
+                restart_left: false,
+            };
+        }
         self.kill_child();
         let state_error = self.clean(state_error);
         // Before the wait: an interrupted call drops it, and the server stays down all the same.
@@ -414,7 +460,7 @@ impl Server {
                 self.mark_down(&mut conn);
                 true
             }
-            Conn::Down { .. } => true,
+            Conn::Down { .. } | Conn::Due => true,
             _ => false,
         }
     }
@@ -439,6 +485,10 @@ impl Server {
     /// Why a call cannot be made: down, and after the last restart also that it stays down;
     /// `(model, screen)`.
     pub(crate) fn down_texts(&self) -> (String, String) {
+        if matches!(self.state(), McpServerState::NeedsSignIn(_)) {
+            let problem = Problem::sign_in(self.name());
+            return (problem.model, problem.screen);
+        }
         let mut model = format!(
             "{} {}: {}",
             model_text::SERVER,
@@ -472,7 +522,7 @@ impl Server {
         }
         if matches!(
             self.state(),
-            McpServerState::Running | McpServerState::Crashed
+            McpServerState::Running | McpServerState::Crashed | McpServerState::Disconnected
         ) {
             self.set_state(McpServerState::Stopped);
         }
@@ -529,7 +579,8 @@ impl Server {
                 sandbox,
             } => {
                 let expanded = self.expand_env(env)?;
-                self.remember(stderr::proxy_secrets(self.context.env.as_ref()));
+                self.secrets
+                    .remember(stderr::proxy_secrets(self.context.env.as_ref()));
                 let cwd = match cwd {
                     Some(dir) => self.context.project_root.join(dir),
                     None => self.context.project_root.clone(),
@@ -552,42 +603,21 @@ impl Server {
                     .serve((stdout, stdin))
                     .await
                     .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
-                Live { service }
+                self.live(service)
             }
-            McpTransport::Http { url, headers } => {
-                let mut map = HashMap::with_capacity(headers.len());
-                for (name, template) in headers {
-                    let value = template
-                        .expand(self.context.env.as_ref())
-                        .map_err(|e| e.to_string())?;
-                    self.remember_secrets(template, &value);
-                    let header = HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_| format!("{}: {name}", text::BAD_HEADER))?;
-                    let mut header_value = HeaderValue::from_str(value.expose())
-                        .map_err(|_| format!("{}: {name}", text::BAD_HEADER))?;
-                    header_value.set_sensitive(true);
-                    map.insert(header, header_value);
-                }
-                install_tls_provider();
-                let config =
-                    StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(map);
-                let transport = StreamableHttpClientTransport::from_config(config);
-                let service = self
-                    .client
-                    .clone()
-                    .serve(transport)
-                    .await
-                    .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
-                Live { service }
-            }
+            McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
         };
-        let tools = live
-            .service
-            .peer()
-            .list_all_tools_with_max_pages(MAX_LIST_PAGES)
-            .await
-            .map_err(|e| format!("{}: {e}", text::LIST_FAILED))?;
-        Ok((live, tools.items))
+        let peer = live.service.peer();
+        let listed = peer.list_all_tools_with_max_pages(MAX_LIST_PAGES).await;
+        match listed {
+            Ok(tools) => Ok((live, tools.items)),
+            Err(error) => Err(self.not_listed(&error).await),
+        }
+    }
+
+    fn live(&self, service: RunningService<RoleClient, Client>) -> Live {
+        let id = self.connections.fetch_add(1, Ordering::Relaxed);
+        Live { service, id }
     }
 }
 
@@ -602,12 +632,14 @@ fn restart_limit_text() -> String {
 
 /// reqwest 0.13 (inside rmcp) is built without a crypto provider; use ring, as the rest of the
 /// program does. Installing twice is harmless (the first one stays).
-fn install_tls_provider() {
+pub(crate) fn install_tls_provider() {
     let _ = workspace_ring_provider().install_default();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use naparnik_core::config::{McpServerName, McpSource};
 
@@ -619,6 +651,8 @@ mod tests {
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
             roots: None,
+            records: None,
+            tools: WeakSharedTools::default(),
         })
     }
 
@@ -632,6 +666,7 @@ mod tests {
                 transport: McpTransport::Http {
                     url: url.to_owned(),
                     headers: BTreeMap::new(),
+                    oauth_client_id: None,
                 },
                 enabled: true,
                 startup_timeout: Duration::from_secs(1),
@@ -661,6 +696,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "http://127.0.0.1:1/mcp".to_owned(),
                 headers: BTreeMap::new(),
+                oauth_client_id: None,
             },
             enabled: true,
             startup_timeout: Duration::from_secs(1),
@@ -693,6 +729,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "http://127.0.0.1:1/mcp".to_owned(),
                 headers,
+                oauth_client_id: None,
             },
             enabled: true,
             startup_timeout: Duration::from_secs(5),
@@ -704,7 +741,7 @@ mod tests {
             ("T".to_owned(), "tok-123456".to_owned()),
             ("ONE".to_owned(), "1".to_owned()),
         ]);
-        let server = Server::new(config, context(&env));
+        let server = Arc::new(Server::new(config, context(&env)));
         assert!(server.start().await.is_err());
         assert_eq!(
             server.redact("got tok-123456 for 1 item"),

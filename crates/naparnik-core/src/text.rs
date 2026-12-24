@@ -369,6 +369,7 @@ pub(crate) const MCP_RESERVED_NAME: &str = "имя занято встроенн
 pub(crate) const MCP_ONE_TRANSPORT: &str =
     "у сервера MCP должно быть задано ровно одно из: command (процесс) или url (HTTP)";
 pub(crate) const MCP_HEADERS_WITHOUT_URL: &str = "headers задаются только для сервера с url";
+pub(crate) const MCP_ID_WITHOUT_URL: &str = "oauth_client_id задаётся только для сервера с url";
 pub(crate) const MCP_PROCESS_FIELDS_WITH_URL: &str =
     "args, env и cwd задаются только для сервера с command";
 pub(crate) const MCP_SANDBOX_WITH_URL: &str = "sandbox задаётся только для сервера с command: \
@@ -600,7 +601,6 @@ pub(crate) const CMD_BUDGET: &str = "лимиты ключа";
 pub(crate) const CMD_COMPACT_ARGS: &str = "[указание]";
 pub(crate) const CMD_COMPACT: &str = "сжать диалог на сервере";
 pub(crate) const CMD_TOOLS: &str = "инструменты агента";
-pub(crate) const CMD_MCP: &str = "серверы MCP: состояние и число инструментов";
 pub(crate) const CMD_HOOKS: &str = "хуки: откуда они и работают ли";
 pub(crate) const CMD_PS_ARGS: &str = "[stop <номер|all>]";
 pub(crate) const CMD_PS: &str = "фоновые команды модели; /ps stop <номер|all> - остановить";

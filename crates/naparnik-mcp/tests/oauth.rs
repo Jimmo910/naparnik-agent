@@ -1,0 +1,758 @@
+//! Signing in to an MCP server (OAuth) against the scripted server; the browser is a hook that opens
+//! the address and goes where it is sent.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod sign_in;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use naparnik_core::config::{EnvTemplate, McpSource, McpTransport};
+use naparnik_core::tool::{ToolOutcome, ToolRegistry};
+use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn};
+use naparnik_testkit::mcp::McpScript;
+use naparnik_testkit::oauth::{
+    Answers, Challenge, Metadata, OAuthMcpServer, OAuthScript, Registration, answer_of_the_user,
+    browse, get,
+};
+use serde_json::json;
+use sign_in::{call, echo, prepare, prepare_all, server, sign_in, sign_in_with, start};
+
+fn error_of(result: Result<SignedIn, SignInError>) -> String {
+    match result.expect_err("the sign-in went through") {
+        SignInError::Failed(why) => why,
+        SignInError::Cancelled => "cancelled".to_owned(),
+    }
+}
+
+async fn site() -> OAuthMcpServer {
+    OAuthMcpServer::start(OAuthScript::default()).await.unwrap()
+}
+
+fn state(manager: &McpManager) -> McpServerState {
+    manager.status()[0].state.clone()
+}
+
+fn needs_sign_in() -> McpServerState {
+    McpServerState::NeedsSignIn("demo".to_owned())
+}
+
+/// The stored sign-ins, by file name.
+fn stored(dir: &Path) -> BTreeMap<String, String> {
+    let Ok(files) = std::fs::read_dir(dir.join("mcp-auth")) else {
+        return BTreeMap::new();
+    };
+    files
+        .map(|file| file.unwrap())
+        .filter(|file| file.path().extension().is_some_and(|e| e == "json"))
+        .map(|file| {
+            let content = std::fs::read_to_string(file.path()).unwrap();
+            (file.file_name().into_string().unwrap(), content)
+        })
+        .collect()
+}
+
+fn count(server: &OAuthMcpServer, line: &str) -> usize {
+    server.log.lines().iter().filter(|l| *l == line).count()
+}
+
+#[tokio::test]
+async fn a_401_at_the_start_leads_to_a_sign_in_and_a_working_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&manager), needs_sign_in());
+    assert!(manager.tools().is_empty());
+    let shown = state(&manager).describe();
+    assert!(shown.contains("/mcp login demo"), "{shown}");
+    assert_eq!(count(&site, "register"), 0, "nothing starts by itself");
+
+    let signed_in = sign_in(&manager).await.unwrap();
+    assert!(signed_in.warnings.is_empty(), "{:?}", signed_in.warnings);
+    assert_eq!(signed_in.connected, Ok(11));
+    assert_eq!(state(&manager), McpServerState::Running);
+    let out = echo(&manager).await;
+    assert_eq!((out.status, out.text.as_str()), (ToolOutcome::Ok, "привет"));
+    manager.shutdown().await;
+
+    // The next session signs in to nothing: the stored tokens do.
+    let next = start(server("other-name", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&next), McpServerState::Running);
+    assert_eq!(count(&site, "register"), 1);
+    next.shutdown().await;
+}
+
+/// The program is registered once: a sign-in in another session leaves the connections of this one
+/// working, also after the tokens it took over are over.
+#[tokio::test]
+async fn one_client_serves_every_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let one = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&one).await.unwrap();
+    let other = start(server("demo", &site.url, None), tmp.path()).await;
+    // Neither a sign-in the user refuses nor one that goes well needs a new client.
+    site.script(|script| script.refuse = true);
+    assert!(error_of(sign_in(&other).await).contains("access_denied"));
+    site.script(|script| script.refuse = false);
+    sign_in(&other).await.unwrap();
+    assert_eq!(count(&site, "register"), 1);
+    assert_eq!(count(&site, "authorize fake-client-1"), 3);
+    for _ in 0..2 {
+        site.expire_access();
+        assert_eq!(echo(&one).await.status, ToolOutcome::Ok);
+        assert_eq!(echo(&other).await.status, ToolOutcome::Ok);
+    }
+    assert_eq!(state(&one), McpServerState::Running);
+}
+
+/// A server that has lost its clients: the sign-in registers a new one and goes through the browser once
+/// more, and a session with the old client takes the new sign-in from the disk.
+#[tokio::test]
+async fn a_client_the_server_has_forgotten_is_registered_anew() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let one = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&one).await.unwrap();
+    let other = start(server("demo", &site.url, None), tmp.path()).await;
+    site.forget_clients();
+    sign_in(&other).await.unwrap();
+    assert_eq!(count(&site, "register"), 2);
+    assert_eq!(count(&site, "authorize fake-client-1"), 2);
+    assert_eq!(count(&site, "authorize fake-client-2"), 1);
+    site.expire_access();
+    assert_eq!(echo(&one).await.status, ToolOutcome::Ok);
+    assert_eq!(state(&one), McpServerState::Running);
+
+    // The refresh finds it out: the next sign-in does not try the old client in the browser.
+    site.forget_clients();
+    site.expire_access();
+    let out = echo(&one).await;
+    assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+    assert_eq!(state(&one), needs_sign_in());
+    sign_in(&one).await.unwrap();
+    assert_eq!(count(&site, "authorize fake-client-2"), 1);
+    assert_eq!(count(&site, "authorize fake-client-3"), 1);
+}
+
+/// The server refuses the client only when it is given the code, and the user gives up the second page:
+/// the next sign-in does not begin with that client again.
+#[tokio::test]
+async fn a_client_refused_at_the_exchange_is_not_tried_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    site.forget_clients();
+    let (second_page, seen) = tokio::sync::oneshot::channel();
+    let mut second_page = Some(second_page);
+    let mut pages = 0;
+    let opened = |address: &str| {
+        pages += 1;
+        if pages == 1 {
+            let address = address.to_owned();
+            drop(tokio::spawn(async move { browse(&address).await }));
+        } else if let Some(second_page) = second_page.take() {
+            let _ = second_page.send(());
+        }
+    };
+    let cancel = async { drop(seen.await) };
+    let end = manager.sign_in("demo", opened, cancel).await;
+    assert_eq!(end.unwrap_err(), SignInError::Cancelled);
+    assert_eq!(count(&site, "authorize fake-client-1"), 2);
+
+    sign_in(&manager).await.unwrap();
+    assert_eq!(count(&site, "authorize fake-client-1"), 2);
+}
+
+/// The way from the terminal into a running session: with the next call, or `/mcp` when the session has
+/// no tool of the server yet.
+#[tokio::test]
+async fn a_sign_in_made_elsewhere_is_picked_up_from_the_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    let terminal = || prepare(server("demo", &site.url, None), tmp.path());
+    session.pick_up_sign_ins().await;
+    assert_eq!(state(&session), needs_sign_in());
+    sign_in(&terminal()).await.unwrap();
+    session.pick_up_sign_ins().await;
+    assert_eq!(state(&session), McpServerState::Running);
+    assert_eq!(session.tools().len(), 11);
+
+    site.revoke();
+    let out = echo(&session).await;
+    assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+    sign_in(&terminal()).await.unwrap();
+    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    assert_eq!(state(&session), McpServerState::Running);
+    assert_eq!(count(&site, "authorize fake-client-1"), 2);
+}
+
+/// A session whose server refused its old sign-in, while the user has made a new one in a terminal, and
+/// the server is `answers` from now on.
+async fn with_a_new_sign_in(site: &OAuthMcpServer, dir: &Path, answers: Answers) -> McpManager {
+    let mut config = server("demo", &site.url, None);
+    config.startup_timeout = Duration::from_secs(3);
+    let session = start(config.clone(), dir).await;
+    sign_in(&session).await.unwrap();
+    site.revoke();
+    assert_eq!(echo(&session).await.status, ToolOutcome::Error);
+    assert_eq!(state(&session), needs_sign_in());
+    sign_in(&prepare(config, dir)).await.unwrap();
+    site.script(|script| script.answers = answers);
+    session
+}
+
+/// The first connection with a sign-in made elsewhere is interrupted: the sign-in is not lost, the next
+/// call or `/mcp` connects.
+#[tokio::test]
+async fn an_interrupted_pick_up_is_made_again() {
+    for (interrupted, again) in [("call", "/mcp"), ("/mcp", "call"), ("/mcp", "/mcp")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = site().await;
+        let session = with_a_new_sign_in(&site, tmp.path(), Answers::Stalled).await;
+        let attempt = async |by: &str| match by {
+            "call" => drop(echo(&session).await),
+            _ => session.pick_up_sign_ins().await,
+        };
+        let asked = site.log.lines().len();
+        tokio::select! {
+            () = attempt(interrupted) => panic!("the server is silent"),
+            () = async {
+                while site.log.lines().len() == asked {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert_eq!(state(&session), McpServerState::Disconnected);
+        site.script(|script| script.answers = Answers::Normally);
+        attempt(again).await;
+        assert_eq!(state(&session), McpServerState::Running, "{again}");
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    }
+}
+
+/// The same when it times out or the server fails for a while, also several times.
+#[tokio::test]
+async fn a_failed_pick_up_is_made_again() {
+    let broken = Answers::Broken(503, "busy".to_owned());
+    for (answers, again) in [
+        (Answers::Stalled, "call"),
+        (Answers::Stalled, "/mcp"),
+        (broken.clone(), "call"),
+        (broken, "/mcp"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = site().await;
+        let session = with_a_new_sign_in(&site, tmp.path(), answers).await;
+        let failed = || matches!(state(&session), McpServerState::Failed(_));
+        session.pick_up_sign_ins().await;
+        assert!(failed(), "{:?}", state(&session));
+        assert_eq!(echo(&session).await.status, ToolOutcome::Error);
+        assert!(failed(), "{:?}", state(&session));
+        site.script(|script| script.answers = Answers::Normally);
+        if again == "/mcp" {
+            session.pick_up_sign_ins().await;
+            assert_eq!(state(&session), McpServerState::Running);
+        }
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok, "{again}");
+        assert_eq!(state(&session), McpServerState::Running);
+    }
+}
+
+#[tokio::test]
+async fn the_servers_of_one_address_share_the_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let both = ["another", "demo"].map(|name| server(name, &site.url, None));
+    let mut manager = prepare_all(both.into(), tmp.path());
+    manager.start_servers().await;
+    let states = |manager: &McpManager| -> Vec<_> {
+        let running = |s: naparnik_mcp::McpServerStatus| s.state == McpServerState::Running;
+        manager.status().into_iter().map(running).collect()
+    };
+    assert_eq!(states(&manager), [false, false]);
+    sign_in(&manager).await.unwrap();
+    assert_eq!(states(&manager), [true, true]);
+    assert_eq!(manager.tools().len(), 22);
+    assert_eq!(manager.sign_out("another").await, Ok(true));
+    assert_eq!(states(&manager), [false, false]);
+}
+
+/// What the model is offered and what `/mcp` counts is what the server said last.
+#[tokio::test]
+async fn a_sign_in_replaces_the_tools_as_a_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let offers = |tools: &[(&str, &str)]| {
+        let tool = |(name, kind): &(&str, &str)| {
+            let schema = json!({"type": "object", "title": kind});
+            let schema = Arc::new(schema.as_object().unwrap().clone());
+            rmcp::model::Tool::new((*name).to_owned(), "d", schema)
+        };
+        let tools = McpScript {
+            tools: Some(tools.iter().map(tool).collect()),
+            ..McpScript::default()
+        };
+        site.script(|script| script.tools = tools);
+    };
+    offers(&[("a", "old"), ("b", "old")]);
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let mut registry = ToolRegistry::new();
+    registry.share(manager.shared_tools());
+    let of_the_engine = registry.clone();
+    let agree = |names: &[&str]| {
+        assert_eq!(of_the_engine.names(), names);
+        assert_eq!(manager.status()[0].tool_count, names.len());
+    };
+    sign_in(&manager).await.unwrap();
+    agree(&["mcp__demo__a", "mcp__demo__b"]);
+
+    offers(&[("b", "new"), ("c", "new")]);
+    assert_eq!(sign_in(&manager).await.unwrap().connected, Ok(2));
+    agree(&["mcp__demo__b", "mcp__demo__c"]);
+    let changed = of_the_engine.get("mcp__demo__b").unwrap().spec();
+    assert_eq!(changed.parameters["title"], "new");
+
+    offers(&[]);
+    assert_eq!(sign_in(&manager).await.unwrap().connected, Ok(0));
+    agree(&[]);
+}
+
+#[tokio::test]
+async fn an_expired_token_is_refreshed_without_the_user() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        registration: Registration::WithSecret,
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    // The server says it is over.
+    site.expire_access();
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    assert_eq!(count(&site, "token refresh_token"), 1);
+    manager.shutdown().await;
+
+    // The clock says it: these are over at once.
+    site.script(|script| script.expires_in = 0);
+    site.expire_access();
+    let next = start(server("demo", &site.url, None), tmp.path()).await;
+    let before = count(&site, "token refresh_token");
+    assert_eq!(echo(&next).await.status, ToolOutcome::Ok);
+    assert!(count(&site, "token refresh_token") > before);
+    next.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rejected_refresh_asks_for_a_sign_in_and_removes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    let before = stored(tmp.path());
+    assert_eq!(before.len(), 1);
+    site.revoke();
+    let out = echo(&manager).await;
+    assert_eq!(out.status, ToolOutcome::Error);
+    assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+    assert_eq!(state(&manager), needs_sign_in());
+    assert_eq!(stored(tmp.path()), before);
+    let again = echo(&manager).await;
+    assert!(again.text.contains("/mcp login demo"), "{}", again.text);
+
+    let next = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&next), needs_sign_in());
+    assert_eq!(stored(tmp.path()), before);
+
+    sign_in(&manager).await.unwrap();
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    // The same from a server that does not say how to sign in.
+    site.script(|script| script.challenge = Challenge::Missing);
+    site.revoke();
+    let out = echo(&manager).await;
+    assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+    assert_eq!(state(&manager), needs_sign_in());
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_user_may_say_no() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        refuse: true,
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let error = error_of(sign_in(&manager).await);
+    assert!(error.contains("access_denied"), "{error}");
+    assert!(!error.contains('\u{1b}'), "{error:?}");
+    assert_eq!(state(&manager), needs_sign_in());
+    assert!(stored(tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_foreign_state_does_not_finish_the_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let pages = Arc::new(Mutex::new(Vec::new()));
+    let signed_in = sign_in_with(&manager, |address| {
+        let seen = Arc::clone(&pages);
+        async move {
+            let good = answer_of_the_user(&address).await.unwrap();
+            let (base, _) = good.split_once('?').unwrap();
+            for foreign in ["?code=evil&state=foreign", "?code=evil", ""] {
+                let page = get(&format!("{base}{foreign}")).await.unwrap();
+                seen.lock().unwrap().push(page);
+            }
+            get(&good).await.unwrap();
+        }
+    });
+    assert!(signed_in.await.is_ok());
+    let pages = pages.lock().unwrap();
+    assert_eq!(pages.len(), 3);
+    assert!(pages.iter().all(|page| page.starts_with("HTTP/1.1 400")));
+    assert_eq!(count(&site, "token authorization_code"), 1);
+}
+
+/// A redirect to another origin is not followed at all. That the token does not go there `reqwest` sees
+/// to itself; the call and the keys in the other headers of the settings stay by our own policy.
+#[tokio::test]
+async fn a_redirect_to_another_origin_gets_no_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (site, other) = (site().await, site().await);
+    let mut config = server("demo", &site.url, None);
+    if let McpTransport::Http { headers, .. } = &mut config.transport {
+        headers.insert("X-Api-Key".to_owned(), EnvTemplate::new("fake-key"));
+    }
+    let manager = start(config.clone(), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    let elsewhere = other.url.clone();
+    site.script(|script| script.answers = Answers::MovedTo(elsewhere));
+    let out = echo(&manager).await;
+    assert_eq!(out.status, ToolOutcome::Error, "{}", out.text);
+    let next = start(config, tmp.path()).await;
+    assert!(matches!(state(&next), McpServerState::Failed(_)));
+    let sent = site.log.lines();
+    assert!(sent.iter().any(|l| l.starts_with("mcp Bearer fake-access")));
+    assert_eq!(other.log.lines(), Vec::<String>::new());
+}
+
+/// The tokens go only to `https` addresses or this computer.
+#[tokio::test]
+async fn an_unsafe_address_of_the_authorization_server_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        token_endpoint: Some("http://example.com/token".to_owned()),
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let error = error_of(sign_in(&manager).await);
+    assert!(error.contains("http://example.com/token"), "{error}");
+    assert_eq!(count(&site, "register"), 0);
+}
+
+/// Without metadata `login` refuses, and what is stored stays: the server may only be broken.
+#[tokio::test]
+async fn a_server_without_oauth_is_refused_and_erases_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    let before = stored(tmp.path());
+    site.script(|script| script.metadata = Metadata::Missing);
+    let error = error_of(sign_in(&manager).await);
+    assert!(error.contains("не поддерживает вход"), "{error}");
+    let next = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&next), needs_sign_in());
+    assert_eq!(stored(tmp.path()), before);
+
+    site.script(|script| script.metadata = Metadata::Published);
+    let healed = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&healed), McpServerState::Running);
+    // The server has not refused the stored sign-in: the session that could not use it tries it again.
+    next.pick_up_sign_ins().await;
+    assert_eq!(state(&next), McpServerState::Running);
+}
+
+/// "Needs sign-in" is said only where a sign-in can help; else the server has failed, and why is said.
+#[tokio::test]
+async fn a_401_needs_a_sign_in_only_if_there_is_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let started = async |url: &str| state(&start(server("demo", url, None), tmp.path()).await);
+    let failed = |state: McpServerState| match state {
+        McpServerState::Failed(why) => why,
+        state => panic!("{state:?}"),
+    };
+    // The metadata say it when the answer does not.
+    for challenge in [Challenge::Missing, Challenge::Plain] {
+        site.script(|script| script.challenge = challenge);
+        assert_eq!(started(&site.url).await, needs_sign_in(), "{challenge:?}");
+    }
+    let with_password = site.url.replace("http://", "http://user:fake-password@");
+    let why = failed(started(&with_password).await);
+    assert!(why.contains("имя и пароль"), "{why}");
+
+    for challenge in [Challenge::Missing, Challenge::Plain] {
+        site.script(|script| {
+            script.metadata = Metadata::Missing;
+            script.challenge = challenge;
+        });
+        let why = failed(started(&site.url).await);
+        assert!(why.contains("headers"), "{challenge:?}: {why}");
+    }
+    // A failure on the way to the metadata is not taken for their absence.
+    site.script(|script| script.metadata = Metadata::Failing);
+    let why = failed(started(&site.url).await);
+    assert!(why.contains("не удалось") && why.contains("503"), "{why}");
+    assert!(!why.contains("headers"), "{why}");
+    // Another error that quotes the words.
+    let quoted = Answers::Broken(400, "the proxy says HTTP 401".to_owned());
+    site.script(|script| {
+        script.metadata = Metadata::Published;
+        script.answers = quoted;
+    });
+    let why = failed(started(&site.url).await);
+    assert!(why.contains("the proxy says"), "{why}");
+}
+
+#[tokio::test]
+async fn servers_with_one_name_do_not_share_a_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (own, foreign) = (site().await, site().await);
+    let manager = start(server("demo", &own.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    let project = start(server("demo", &foreign.url, None), tmp.path()).await;
+    assert_eq!(state(&project), needs_sign_in());
+    let sent = foreign.log.lines();
+    assert!(sent.iter().all(|line| line == "mcp none"), "{sent:?}");
+    sign_in(&project).await.unwrap();
+    assert_eq!(stored(tmp.path()).len(), 2);
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    assert_eq!(echo(&project).await.status, ToolOutcome::Ok);
+}
+
+#[tokio::test]
+async fn a_server_that_registers_nobody_needs_a_client_id_in_the_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        registration: Registration::None,
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let error = error_of(sign_in(&manager).await);
+    assert!(error.contains("oauth_client_id"), "{error}");
+
+    let manager = start(server("demo", &site.url, Some("own-id")), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    assert_eq!(count(&site, "authorize own-id"), 1);
+    site.expire_access();
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+}
+
+#[tokio::test]
+async fn logout_forgets_the_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(manager.sign_out("demo").await, Ok(false));
+    sign_in(&manager).await.unwrap();
+    let mut tools = manager.tools().into_iter();
+    let echo_tool = tools.find(|t| t.spec().name == "mcp__demo__echo").unwrap();
+    assert_eq!(manager.sign_out("demo").await, Ok(true));
+    assert!(stored(tmp.path()).is_empty());
+    assert_eq!(state(&manager), needs_sign_in());
+    let out = call(&echo_tool).await;
+    assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+    // The tool of the running session works again after the next sign-in.
+    sign_in(&manager).await.unwrap();
+    assert_eq!(call(&echo_tool).await.status, ToolOutcome::Ok);
+
+    // A sign-in can be removed from a server that may not start, too.
+    let mut off = server("demo", &site.url, None);
+    off.enabled = false;
+    assert_eq!(prepare(off, tmp.path()).sign_out("demo").await, Ok(true));
+    assert!(stored(tmp.path()).is_empty());
+}
+
+/// The last word of the user counts: a logout ends the sign-in that waits for the browser. A second
+/// sign-in meanwhile does not begin.
+#[tokio::test]
+async fn a_logout_ends_a_sign_in_under_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = Arc::new(start(server("demo", &site.url, None), tmp.path()).await);
+    let (tell, address) = tokio::sync::oneshot::channel();
+    let pending = Arc::clone(&manager);
+    let login = tokio::spawn(async move {
+        let mut tell = Some(tell);
+        let opened = |address: &str| {
+            let _ = tell.take().unwrap().send(address.to_owned());
+        };
+        let end = pending.sign_in("demo", opened, std::future::pending());
+        end.await
+    });
+    let address = address.await.unwrap();
+    let second = error_of(sign_in(&manager).await);
+    assert!(second.contains("уже идёт"), "{second}");
+    assert_eq!(manager.sign_out("demo").await, Ok(false));
+    assert!(error_of(login.await.unwrap()).contains("logout"));
+    let back = answer_of_the_user(&address).await.unwrap();
+    assert!(get(&back).await.is_err());
+    assert!(stored(tmp.path()).is_empty());
+    sign_in(&manager).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sign_in_that_is_given_up_stores_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let given_up = async || {
+        let (tell, address) = tokio::sync::oneshot::channel();
+        let mut tell = Some(tell);
+        let opened = |address: &str| drop(tell.take().unwrap().send(address.to_owned()));
+        let (mark, marked) = tokio::sync::oneshot::channel();
+        let cancel = async { drop(mark.send(address.await.unwrap())) };
+        let end = manager.sign_in("demo", opened, cancel).await;
+        assert_eq!(end.unwrap_err(), SignInError::Cancelled);
+        // The listener is gone with it.
+        let back = answer_of_the_user(&marked.await.unwrap()).await.unwrap();
+        assert!(get(&back).await.is_err());
+    };
+    given_up().await;
+    assert!(stored(tmp.path()).is_empty());
+    assert_eq!(count(&site, "token authorization_code"), 0);
+
+    // The connection there is stays. The server may have refused the client in the browser, so the next
+    // sign-in is with a new one.
+    sign_in(&manager).await.unwrap();
+    let registered = count(&site, "register");
+    given_up().await;
+    assert_eq!(count(&site, "register"), registered);
+    assert_eq!(state(&manager), McpServerState::Running);
+    site.expire_access();
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    sign_in(&manager).await.unwrap();
+    assert_eq!(count(&site, "register"), registered + 1);
+}
+
+/// Given up while the server is connected again: the sign-in is stored, the state is true, and the next
+/// call or `/mcp` connects.
+#[tokio::test]
+async fn a_reconnection_that_is_given_up_leaves_a_true_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    let answers = |answers: Answers| site.script(|script| script.answers = answers);
+    // From the way through the browser on the server is silent.
+    let browser = |address: &str| {
+        answers(Answers::Stalled);
+        let address = address.to_owned();
+        drop(tokio::spawn(async move { browse(&address).await }));
+    };
+    let exchanged = async |times: usize, then: Duration| {
+        while count(&site, "token authorization_code") < times {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(then).await;
+    };
+
+    // While the old connection is closed; the caller hears of it.
+    let cancel = exchanged(2, Duration::from_millis(100));
+    let end = manager.sign_in("demo", browser, cancel).await.unwrap();
+    assert!(end.connected.unwrap_err().contains("прервано"));
+    assert_eq!(state(&manager), McpServerState::Disconnected);
+    answers(Answers::Normally);
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    assert_eq!(state(&manager), McpServerState::Running);
+
+    // While the new one starts; the future is dropped.
+    tokio::select! {
+        end = manager.sign_in("demo", browser, std::future::pending()) => panic!("{end:?}"),
+        () = exchanged(3, Duration::from_secs(3)) => {}
+    }
+    assert_eq!(state(&manager), McpServerState::Disconnected);
+    answers(Answers::Normally);
+    manager.pick_up_sign_ins().await;
+    assert_eq!(state(&manager), McpServerState::Running);
+}
+
+/// The user is signed in, the server does not start: that is said, no tools are promised, and the next
+/// call tries again.
+#[tokio::test]
+async fn a_server_that_does_not_start_after_the_sign_in_is_said_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    let broken = McpScript {
+        list_error: Some("no tools today".to_owned()),
+        ..McpScript::default()
+    };
+    site.script(|script| script.tools = broken);
+    let why = sign_in(&manager).await.unwrap().connected.unwrap_err();
+    assert!(why.contains("no tools today"), "{why}");
+    assert!(matches!(state(&manager), McpServerState::Failed(_)));
+    site.script(|script| script.tools = McpScript::default());
+    assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    assert_eq!(state(&manager), McpServerState::Running);
+}
+
+/// A server that quotes what it was sent does not get it onto the screen.
+#[tokio::test]
+async fn the_error_of_a_sign_in_quotes_no_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        registration: Registration::WithSecret,
+        quoting: true,
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    let error = error_of(sign_in(&manager).await);
+    assert!(error.contains("***"), "{error}");
+    let secrets = site.secrets();
+    assert!(secrets.len() >= 3, "{secrets:?}");
+    for secret in secrets {
+        assert!(!error.contains(&secret), "{secret}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn who_cannot_be_signed_in_to_is_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plain = prepare(server("demo", "http://example.com/mcp", None), tmp.path());
+    assert!(error_of(sign_in(&plain).await).contains("https"));
+    let mut off = server("demo", "https://example.com/mcp", None);
+    off.enabled = false;
+    let off = prepare(off, tmp.path());
+    assert!(error_of(sign_in(&off).await).contains("enabled = false"));
+    let mut of_project = server("demo", "https://example.com/mcp", None);
+    of_project.source = McpSource::Project;
+    let of_project = prepare(of_project, tmp.path());
+    assert!(error_of(sign_in(&of_project).await).contains("нет доверия"));
+
+    let site = site().await;
+    let mut keyed = server("demo", &site.url, None);
+    if let McpTransport::Http { headers, .. } = &mut keyed.transport {
+        let key = EnvTemplate::new("Bearer wrong-key");
+        headers.insert("authorization".to_owned(), key);
+    }
+    let keyed = start(keyed, tmp.path()).await;
+    let shown = state(&keyed).describe();
+    assert!(shown.contains("отклонил ключ"), "{shown}");
+    assert!(error_of(sign_in(&keyed).await).contains("Authorization"));
+    let unknown = keyed.sign_in("nobody", |_| (), std::future::pending());
+    assert!(error_of(unknown.await).contains("нет сервера"));
+}

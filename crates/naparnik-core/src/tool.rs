@@ -2,9 +2,9 @@
 //!
 //! `naparnik-core` knows the contract only; the built-in tools live in `naparnik-tools`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -411,15 +411,64 @@ pub enum RegistryError {
     Duplicate(String),
 }
 
-/// The client tools of a session, in registration order.
+/// The client tools of a session, in registration order; the [`SharedTools`] have their place among
+/// them ([`ToolRegistry::share`]).
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    shared: SharedTools,
+    /// How many of `tools` go before the shared ones.
+    shared_at: usize,
 }
 
 impl std::fmt::Debug for ToolRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.names()).finish()
+    }
+}
+
+/// By server.
+type Tools = BTreeMap<String, Vec<Arc<dyn Tool>>>;
+
+/// The tools of the MCP servers, by server. They change while a session runs: each time a server has
+/// said what it offers, its tools are replaced as a whole. A handle to one collection: whoever has a
+/// clone (the servers, every clone of a [`ToolRegistry`]) sees the same tools.
+#[derive(Clone, Default)]
+pub struct SharedTools(Arc<Mutex<Tools>>);
+
+/// [`SharedTools`] for a tool's own server, which must not keep its tools alive.
+#[derive(Clone, Default)]
+pub struct WeakSharedTools(Weak<Mutex<Tools>>);
+
+impl WeakSharedTools {
+    pub fn upgrade(&self) -> Option<SharedTools> {
+        self.0.upgrade().map(SharedTools)
+    }
+}
+
+impl SharedTools {
+    fn servers(&self) -> MutexGuard<'_, Tools> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `tools` are all that `server` offers now; one with an invalid name is left out.
+    pub fn replace(&self, server: &str, mut tools: Vec<Arc<dyn Tool>>) {
+        tools.retain(|tool| is_valid_tool_name(&tool.spec().name));
+        self.servers().insert(server.to_owned(), tools);
+    }
+
+    /// The tools of `server`.
+    pub fn of(&self, server: &str) -> Vec<Arc<dyn Tool>> {
+        self.servers().get(server).cloned().unwrap_or_default()
+    }
+
+    /// The tools of all servers, in the order of the servers' names.
+    pub fn list(&self) -> Vec<Arc<dyn Tool>> {
+        self.servers().values().flatten().cloned().collect()
+    }
+
+    pub fn downgrade(&self) -> WeakSharedTools {
+        WeakSharedTools(Arc::downgrade(&self.0))
     }
 }
 
@@ -458,22 +507,47 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// Drops the tools whose name `keep` does not take.
+    /// From now on this registry and its clones also offer the tools `shared` has at the time, after
+    /// the tools registered so far.
+    pub fn share(&mut self, shared: SharedTools) {
+        self.shared = shared;
+        self.shared_at = self.tools.len();
+    }
+
+    /// The registered tools and the shared ones; of two with one name the registered one.
+    fn all(&self) -> Vec<Arc<dyn Tool>> {
+        let mut shared = self.shared.list();
+        shared.retain(|tool| {
+            let name = tool.spec().name;
+            !self.tools.iter().any(|t| t.spec().name == name)
+        });
+        let mut all = self.tools.clone();
+        all.splice(self.shared_at..self.shared_at, shared);
+        all
+    }
+
+    /// Drops the tools whose name `keep` does not take. This registry then has the tools it has now
+    /// and no more: it leaves the [`SharedTools`], which stay as they are for the others.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        self.tools.retain(|tool| keep(&tool.spec().name));
+        let mut kept = self.all();
+        kept.retain(|tool| keep(&tool.spec().name));
+        *self = Self {
+            tools: kept,
+            ..Self::default()
+        };
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.iter().find(|t| t.spec().name == name).cloned()
+        self.all().into_iter().find(|t| t.spec().name == name)
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.tools.iter().map(|t| t.spec().name).collect()
+        self.all().iter().map(|t| t.spec().name).collect()
     }
 
     /// Tells every tool the mode of the session ([`Tool::mode_changed`]).
     pub(crate) fn mode_changed(&self, mode: PermissionMode) {
-        for tool in &self.tools {
+        for tool in self.all() {
             tool.mode_changed(mode);
         }
     }
@@ -482,7 +556,7 @@ impl ToolRegistry {
     /// each by its [`Tool::current_spec`], a name too long for the API shortened.
     pub async fn current_tools(&self) -> Vec<ClientTool> {
         let mut tools = Vec::new();
-        for tool in self.tools.iter().filter(|t| t.offered()) {
+        for tool in self.all().into_iter().filter(|t| t.offered()) {
             tools.push(tool.current_spec().await.into());
         }
         self.with_request_names(tools)
@@ -490,12 +564,13 @@ impl ToolRegistry {
 
     /// [`Self::current_tools`] by their [`Tool::spec`]: no look at the project.
     pub fn client_tools(&self) -> Vec<ClientTool> {
-        let offered = self.tools.iter().filter(|t| t.offered());
+        let all = self.all();
+        let offered = all.iter().filter(|t| t.offered());
         self.with_request_names(offered.map(|t| t.spec().into()).collect())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.all().is_empty()
     }
 }
 
@@ -593,6 +668,69 @@ mod tests {
         let tools = r.client_tools();
         assert_eq!(tools[0].name, "read_file");
         assert_eq!(tools[0].parameters, json!({"type": "object"}));
+    }
+
+    fn named(names: &[&'static str]) -> Vec<Arc<dyn Tool>> {
+        let tool = |name: &&'static str| Arc::new(Named(name)) as Arc<dyn Tool>;
+        names.iter().map(tool).collect()
+    }
+
+    /// What a server offers now is what every clone of the registry has, at the place of the servers:
+    /// a tool that is gone is gone, an empty list empties.
+    #[test]
+    fn the_tools_of_a_server_are_replaced_as_a_whole_in_every_clone() {
+        let shared = SharedTools::default();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Named("read_file"))).unwrap();
+        registry.share(shared.clone());
+        registry.register(Arc::new(Named("skill"))).unwrap();
+        let of_the_engine = registry.clone();
+        shared.replace(
+            "b",
+            named(&["mcp__b__one", "mcp__b__two", "read_file", "no name"]),
+        );
+        shared.replace("a", named(&["mcp__a__one"]));
+        assert_eq!(
+            of_the_engine.names(),
+            [
+                "read_file",
+                "mcp__a__one",
+                "mcp__b__one",
+                "mcp__b__two",
+                "skill"
+            ]
+        );
+        assert_eq!(of_the_engine.client_tools().len(), 5);
+
+        shared.replace("b", named(&["mcp__b__two", "mcp__b__three"]));
+        assert!(of_the_engine.get("mcp__b__one").is_none());
+        assert!(of_the_engine.get("mcp__b__three").is_some());
+        shared.replace("b", Vec::new());
+        assert_eq!(of_the_engine.names(), ["read_file", "mcp__a__one", "skill"]);
+        assert!(shared.of("b").is_empty());
+    }
+
+    /// A clone that was filtered has what the filter took, also when a server comes later; the
+    /// original is as it was.
+    #[test]
+    fn a_filtered_clone_gets_no_shared_tool_the_filter_did_not_take() {
+        let shared = SharedTools::default();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Named("read_file"))).unwrap();
+        registry.share(shared.clone());
+        shared.replace("a", named(&["mcp__a__one", "mcp__a__two"]));
+
+        let mut filtered = registry.clone();
+        filtered.retain(|name| name == "mcp__a__two");
+        let mut none = registry.clone();
+        none.retain(|_| false);
+        shared.replace("b", named(&["mcp__b__one"]));
+        assert_eq!(filtered.names(), ["mcp__a__two"]);
+        assert!(none.is_empty() && none.get("mcp__a__one").is_none());
+        assert_eq!(
+            registry.names(),
+            ["read_file", "mcp__a__one", "mcp__a__two", "mcp__b__one"]
+        );
     }
 
     #[test]
