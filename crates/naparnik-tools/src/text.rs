@@ -101,6 +101,24 @@ pub(crate) fn dir_not_found(path: &str) -> String {
     format!("каталога нет: {path}")
 }
 
+// The screen form of a refusal to read a picture or a PDF.
+
+pub(crate) fn picture(path: &str) -> String {
+    format!("{path} - картинка, а сервис картинки не принимает: модель её не увидит")
+}
+
+pub(crate) fn pdf_damaged(path: &str) -> String {
+    format!("PDF повреждён, прочитать его нельзя: {path}")
+}
+
+pub(crate) fn pdf_encrypted(path: &str) -> String {
+    format!("PDF защищён паролем, прочитать его нельзя: {path}")
+}
+
+pub(crate) fn pdf_no_text(path: &str) -> String {
+    format!("в PDF нет текста (похоже на скан), картинки не распознаются: {path}")
+}
+
 // ---- Background commands ------------------------------------------------------------------------
 
 /// In the question about a command.

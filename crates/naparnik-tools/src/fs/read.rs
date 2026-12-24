@@ -10,13 +10,14 @@ use naparnik_core::tool::{PathAccess, ReadRecord, Tool, ToolContext, ToolOutput,
 use serde_json::{Value, json};
 
 use super::encoding::{Binary, Decoded, decode};
+use super::kind::{self, Kind};
 use super::{
     MAX_LINE_CHARS, MAX_PATHS, MAX_READ_LINES, args, blocking, cut_line, missing_dir, missing_file,
-    read_access, split_lines, summary_of,
+    pdf, read_access, split_lines, summary_of,
 };
-use crate::model_text;
+use crate::{model_text, text};
 
-/// `read_file(path, offset?, limit?)`.
+/// `read_file(path, offset?, limit?)`; of a PDF both count pages ([`pdf`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadFile;
 
@@ -63,12 +64,22 @@ impl Tool for ReadFile {
             Ok(p) => p,
             Err(e) => return ToolOutput::error(e),
         };
-        let ctx = ctx.clone();
-        blocking(move || match read_file(&ctx, &path, offset, limit) {
-            Ok(text) => ToolOutput::ok(text),
-            Err(failed) => failed,
-        })
-        .await
+        let abs = ctx.resolve(Path::new(&path));
+        let kind = tokio::task::spawn_blocking(move || kind::of(&abs)).await;
+        match kind {
+            Ok(Kind::Pdf) => pdf::read(ctx, path, pdf::Asked { offset, limit }).await,
+            Ok(Kind::Picture) => {
+                ToolOutput::error(model_text::picture(&path)).with_display(text::picture(&path))
+            }
+            Ok(Kind::Text) | Err(_) => {
+                let ctx = ctx.clone();
+                blocking(move || match read_file(&ctx, &path, offset, limit) {
+                    Ok(text) => ToolOutput::ok(text),
+                    Err(failed) => failed,
+                })
+                .await
+            }
+        }
     }
 }
 
@@ -157,22 +168,37 @@ fn decode_file(
     max: u64,
 ) -> Result<(Decoded, fs::Metadata), String> {
     check_readable(before, path, max)?;
+    let (bytes, meta) = read_bytes(abs, path, max, model_text::too_large)?;
+    let decoded = decode(&bytes).map_err(|Binary| model_text::binary(path))?;
+    Ok((decoded, meta))
+}
+
+/// The bytes of the regular file `abs`, at most `max`; `too_large` words the refusal (the path,
+/// the size, the limit).
+pub(super) fn read_bytes(
+    abs: &Path,
+    path: &str,
+    max: u64,
+    too_large: fn(&str, u64, u64) -> String,
+) -> Result<(Vec<u8>, fs::Metadata), String> {
     let mut file = fs::File::open(abs).map_err(|e| model_text::io_failed(path, &e))?;
     let meta = file
         .metadata()
         .map_err(|e| model_text::io_failed(path, &e))?;
-    // The path may have been swapped between the two looks.
-    check_readable(&meta, path, max)?;
+    // The path may have been swapped since it was looked at.
+    check_readable(&meta, path, u64::MAX)?;
+    if meta.len() > max {
+        return Err(too_large(path, meta.len(), max));
+    }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| model_text::io_failed(path, &e))?;
     if bytes.len() as u64 > max {
-        return Err(model_text::too_large(path, bytes.len() as u64, max));
+        return Err(too_large(path, bytes.len() as u64, max));
     }
-    let decoded = decode(&bytes).map_err(|Binary| model_text::binary(path))?;
-    Ok((decoded, meta))
+    Ok((bytes, meta))
 }
 
 /// The text of `abs` like [`read_decoded`], but at most the first `head` bytes of it (cut at

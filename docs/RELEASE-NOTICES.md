@@ -168,6 +168,10 @@ Cargo и компиляторами. Проверяются точный сос�
   лицензий. Тексты [из каталога x86_64](https://github.com/retep998/winapi-rs/tree/0.3.9/x86_64)
   совпали с LICENSE-MIT и LICENSE-APACHE зафиксированного winapi 0.3.9.
   Для `jiff-tzdb` 1.0.0 добавлен LICENSE из [tzdata 2026f](https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz).
+- В дистрибутиве `alloc-stdlib` 0.2.4 нет текста лицензии. LICENSE
+  [его репозитория](https://github.com/dropbox/rust-alloc-no-stdlib/tree/ae42d22078b98549e987d2f03d12df7b984fde47)
+  на коммите этой версии совпал с LICENSE пакета `alloc-no-stdlib` 2.0.4. В `brotli-decompressor` учтён и заголовок
+  таблицы из `src/context.rs`: она взята у Google под MIT.
 - Для Rust взяты тексты из поставки и раздел in-tree files из `COPYRIGHT-library.html`
   (удалена HTML-разметка, нормализованы пробелы по краям строк). Десять внешних библиотек
   из sysroot сверены с [library/Cargo.lock](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/Cargo.lock)

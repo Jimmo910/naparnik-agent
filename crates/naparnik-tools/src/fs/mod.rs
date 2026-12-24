@@ -6,6 +6,8 @@ pub(crate) mod args;
 mod edit;
 pub(crate) mod encoding;
 mod grep_page;
+mod kind;
+mod pdf;
 pub(crate) mod read;
 mod search;
 
@@ -27,6 +29,10 @@ pub use search::{Glob, Grep};
 pub const MAX_LINE_CHARS: usize = 2000;
 /// Most lines `read_file` returns per call.
 pub const MAX_READ_LINES: usize = 2000;
+/// Largest PDF `read_file` opens, in bytes: more than a text, a PDF carries its pictures and fonts.
+pub const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
+/// Most pages of a PDF `read_file` returns per call.
+pub const MAX_PDF_PAGES: usize = 20;
 /// Most paths `glob` (and entries `list_dir`) return.
 pub const MAX_PATHS: usize = 1000;
 /// Most lines of one page of `grep` (the line that names the next `offset` not counted).

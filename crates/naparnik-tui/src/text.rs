@@ -240,6 +240,12 @@ pub(crate) const ASKED_FIELD_KEYS: &str = "Enter - отправить; Esc - н�
 pub(crate) fn paste_label(number: u32, lines: usize) -> String {
     format!("[вставка {number}, {lines} {}]", lines_word(lines))
 }
+/// After a picture was dropped on the window or named with `@`.
+pub(crate) const PICTURE_NOT_ACCEPTED: &str = "Сервис не принимает картинки: модель получит только \
+     путь к файлу. Опишите словами, что на картинке";
+/// After an empty paste.
+pub(crate) const PASTE_WITHOUT_TEXT: &str = "В буфере обмена нет текста. Если там картинка, \
+     вставить её нельзя: сервис картинки не принимает";
 
 /// "ещё N строк" with the right plural form.
 pub(crate) fn more_lines(n: usize) -> String {

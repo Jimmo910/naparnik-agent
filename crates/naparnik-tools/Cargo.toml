@@ -12,6 +12,7 @@ cap-std.workspace = true
 encoding_rs.workspace = true
 globset.workspace = true
 ignore.workspace = true
+lopdf.workspace = true
 naparnik-core.workspace = true
 process-wrap.workspace = true
 regex.workspace = true
