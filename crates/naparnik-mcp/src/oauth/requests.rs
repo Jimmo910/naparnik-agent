@@ -56,6 +56,8 @@ pub(super) fn is_client_refused(error: &str) -> bool {
 /// Talks to the addresses the metadata of a server names: only over `https` (`http` on this computer),
 /// never to this computer or a link-local address on the word of another one, and without following
 /// redirects. A server in the same private network is allowed: that is where company servers are.
+/// Behind a proxy it is the proxy that finds the address of a name, so a name is not checked there; an
+/// address in place of a name is.
 ///
 /// It sees every secret of a sign-in on its way and remembers it for the texts. An answer that is an
 /// error gets to `rmcp`, and so into its errors and its log, without them.
@@ -277,9 +279,7 @@ fn through(proxy: &Arc<ProxyChoice>, builder: ClientBuilder) -> ClientBuilder {
     }
     let proxy = Arc::clone(proxy);
     builder.proxy(Proxy::custom(move |url| {
-        let (host, port) = (url.host_str()?, url.port_or_known_default());
-        let address = proxy.for_url(url.scheme(), host, port);
-        address.map(str::to_owned)
+        proxy.for_url(url).map(str::to_owned)
     }))
 }
 
@@ -334,7 +334,7 @@ mod tests {
             enabled: true,
             server: listener.local_addr().unwrap().to_string(),
             bypass: "*.invalid".to_owned(),
-            automatic: false,
+            ..WindowsValues::default()
         };
         let env = std::collections::HashMap::<String, String>::new();
         let proxy = ProxyChoice::new(&env, || SystemProxy::of_windows(&values));

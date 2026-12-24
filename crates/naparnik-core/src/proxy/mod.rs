@@ -2,19 +2,21 @@
 //! proxy variables themselves; when none is set, both ask [`ProxyChoice::for_url`], which knows the
 //! settings of the system. The choice is made once, at the start of the program.
 //!
-//! Never through the system's proxy: this computer (`localhost`, loopback addresses), the hosts of
-//! `NO_PROXY` and those the system excepts.
+//! Never through the system's proxy: this computer (`localhost`, what is below it, loopback
+//! addresses), link-local addresses, the hosts of `NO_PROXY` and those the system excepts.
 
-use std::net::IpAddr;
+use url::Url;
 
 use crate::config::EnvSource;
 use crate::display::sanitize;
 
 mod bypass;
 mod system;
+mod target;
 
-pub use bypass::Bypass;
+pub use bypass::{Bypass, variables_except};
 pub use system::{SystemProxy, WindowsValues};
+use target::Target;
 
 /// The variables that name a proxy, as the HTTP clients read them.
 const VARIABLES: [&str; 6] = [
@@ -69,24 +71,31 @@ impl ProxyChoice {
         &self.direct
     }
 
-    /// The system's proxy for an address with this scheme, host and port; `None`: not through it.
-    pub fn for_url(&self, scheme: &str, host: &str, port: Option<u16>) -> Option<&str> {
-        let proxy = match scheme {
+    /// The system's proxy for this address; `None`: not through it.
+    pub fn for_url(&self, url: &Url) -> Option<&str> {
+        let proxy = match url.scheme() {
             "http" => self.system.http.as_deref(),
             "https" => self.system.https.as_deref(),
             _ => None,
         }?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let past = is_this_computer(host)
-            || self.direct.has(host, port)
-            || self.system.bypass.has(host, port);
-        (!past).then_some(proxy)
+        (!self.excepts(url)).then_some(proxy)
     }
-}
 
-fn is_this_computer(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    /// [`Self::for_url`] for an address of the settings; `None` also for what is not an address.
+    pub fn for_address(&self, address: &str) -> Option<&str> {
+        self.for_url(&Url::parse(address.trim()).ok()?)
+    }
+
+    /// Whether this address goes past the system's proxy, whatever that is.
+    pub fn excepts_address(&self, address: &str) -> bool {
+        Url::parse(address.trim()).is_ok_and(|url| self.excepts(&url))
+    }
+
+    fn excepts(&self, url: &Url) -> bool {
+        Target::of(url).is_none_or(|target| {
+            target.is_near() || self.direct.has(&target) || self.system.bypass.has(&target)
+        })
+    }
 }
 
 /// The address of a proxy without the user name, the password and whatever follows the host.
@@ -125,7 +134,7 @@ mod tests {
                 enabled: true,
                 server: "https=proxy.example.com:3128".to_owned(),
                 bypass: "*.corp.example;<local>".to_owned(),
-                automatic: false,
+                ..WindowsValues::default()
             })
         })
     }
@@ -134,20 +143,51 @@ mod tests {
     fn the_system_is_used_when_no_variable_is_set() {
         let choice = choice(&[("PATH", "/bin")]);
         assert_eq!(choice.variable(), None);
-        let at = |scheme: &str, host: &str| choice.for_url(scheme, host, Some(443));
-        assert_eq!(at("https", "example.com"), Some(PROXY));
-        assert_eq!(at("https", "[2001:db8::1]"), Some(PROXY));
-        for (scheme, host) in [
-            // No proxy for this scheme.
-            ("http", "example.com"),
-            ("ftp", "example.com"),
-            ("https", "git.corp.example"),
-            ("https", "intranet"),
-            ("https", "LocalHost"),
-            ("https", "127.0.0.2"),
-            ("https", "[::1]"),
+        for address in [
+            "https://example.com",
+            "https://[2001:db8::1]/mcp",
+            "https://notlocalhost.example/",
+            "https://169.253.0.1/",
         ] {
-            assert_eq!(at(scheme, host), None, "{scheme} {host}");
+            assert_eq!(choice.for_address(address), Some(PROXY), "{address}");
+            assert!(!choice.excepts_address(address), "{address}");
+        }
+        for address in [
+            // No proxy for this scheme.
+            "http://example.com",
+            "ftp://example.com",
+            "https://git.corp.example",
+            "https://intranet",
+            "not an address",
+        ] {
+            assert_eq!(choice.for_address(address), None, "{address}");
+        }
+    }
+
+    /// Every way to write this computer and the addresses of the link.
+    #[test]
+    fn what_is_near_never_goes_through_the_proxy_of_the_system() {
+        let choice = choice(&[]);
+        for host in [
+            "LocalHost",
+            "localhost.",
+            "tracker.localhost",
+            "a.b.LOCALHOST.",
+            "127.0.0.2",
+            "127.1",
+            "0x7f000001",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:2]",
+            "169.254.169.254",
+            "[::ffff:169.254.1.1]",
+            "[fe80::1]",
+            "[febf::1]",
+        ] {
+            let address = format!("https://{host}:8443/mcp");
+            assert_eq!(choice.for_address(&address), None, "{address}");
+            assert!(choice.excepts_address(&address), "{address}");
         }
     }
 
@@ -159,7 +199,7 @@ mod tests {
                 let choice = ProxyChoice::new(&env, || panic!("the system was asked"));
                 assert_eq!(choice.variable(), Some(name));
                 assert!(!choice.system().is_set());
-                assert_eq!(choice.for_url("https", "example.com", None), None);
+                assert_eq!(choice.for_address("https://example.com"), None);
             }
         }
     }
@@ -167,10 +207,11 @@ mod tests {
     #[test]
     fn no_proxy_holds_for_the_proxy_of_the_system() {
         let choice = choice(&[("no_proxy", "example.com")]);
-        assert_eq!(choice.for_url("https", "api.example.com", None), None);
-        assert_eq!(choice.for_url("https", "example.org", None), Some(PROXY));
+        assert_eq!(choice.for_address("https://api.example.com"), None);
+        assert_eq!(choice.for_address("https://api.example.com./"), None);
+        assert_eq!(choice.for_address("https://example.org"), Some(PROXY));
         let all = self::choice(&[("NO_PROXY", "*")]);
-        assert_eq!(all.for_url("https", "example.org", None), None);
+        assert_eq!(all.for_address("https://example.org"), None);
     }
 
     #[test]

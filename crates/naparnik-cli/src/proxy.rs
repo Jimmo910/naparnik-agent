@@ -6,7 +6,7 @@ use std::sync::Arc;
 use naparnik_api::ClientBuilder;
 use naparnik_core::config::{EnvSource, SystemEnv};
 use naparnik_core::display::sanitize;
-use naparnik_core::proxy::{Bypass, ProxyChoice, SystemProxy, without_user};
+use naparnik_core::proxy::{Bypass, ProxyChoice, SystemProxy, variables_except, without_user};
 
 use crate::cli::Cli;
 
@@ -33,50 +33,72 @@ pub fn through(builder: ClientBuilder, choice: &Arc<ProxyChoice>) -> ClientBuild
         return builder;
     }
     let choice = Arc::clone(choice);
-    builder.proxy(Arc::new(move |url| {
-        let (host, port) = (url.host_str()?, url.port_or_known_default());
-        let address = choice.for_url(url.scheme(), host, port);
-        address.map(str::to_owned)
-    }))
+    builder.proxy(Arc::new(move |url| choice.for_url(url).map(str::to_owned)))
 }
 
-/// For the start: the hosts of the system's proxy, which the user has not named to the program.
-pub fn start_line(choice: &ProxyChoice) -> Option<String> {
-    let system = choice.system();
-    let mut hosts: Vec<String> = Vec::new();
-    for address in [&system.https, &system.http].into_iter().flatten() {
+/// For the start: the host of the system's proxy that the requests to `server`, the address of the API,
+/// go through, or why the settings of the system give none for it. Nothing when it has none, or when
+/// `server` is past it anyway.
+pub fn start_line(choice: &ProxyChoice, server: &str) -> Option<String> {
+    if let Some(address) = choice.for_address(server) {
         let shown = without_user(address);
         let host = shown.split_once("://").map_or(&*shown, |(_, host)| host);
-        if !hosts.iter().any(|known| known == host) {
-            hosts.push(host.to_owned());
-        }
+        return Some(text::system_at_start(host));
     }
-    (!hosts.is_empty()).then(|| text::system_at_start(&hosts.join(", ")))
+    if choice.excepts_address(server) {
+        return None;
+    }
+    let system = choice.system();
+    let unusable = || system.unusable.then(|| text::UNUSABLE.to_owned());
+    unread_line(system).or_else(unusable)
 }
 
-/// For `doctor`: the proxy, where it is from and which hosts go past it.
-pub fn doctor_lines(env: &dyn EnvSource, choice: &ProxyChoice) -> Vec<String> {
-    if let Some(line) = variable_line(env) {
-        return vec![line];
+/// For `doctor`: the proxy, where it is from, which hosts go past it and whether `server`, the address
+/// of the API, does.
+pub fn doctor_lines(env: &dyn EnvSource, choice: &ProxyChoice, server: &str) -> Vec<String> {
+    if let Some(proxy) = variable(env) {
+        let past = named(env, NO_PROXY).is_some_and(|(_, hosts)| variables_except(&hosts, server));
+        return proxy_lines(&proxy, !past);
     }
     if let Some(name) = choice.variable() {
         return vec![text::variable_without_https(name)];
     }
     let system = choice.system();
-    let mut lines = vec![if system.is_set() {
-        system_line(system, choice.direct())
+    let mut lines = if let Some(line) = unread_line(system) {
+        vec![line]
+    } else if system.is_set() {
+        let proxy = system_proxy(system, choice.direct());
+        proxy_lines(&proxy, choice.for_address(server).is_some())
     } else if system::IS_READ {
-        text::PROXY_NONE_IN_SYSTEM.to_owned()
+        vec![text::PROXY_NONE_IN_SYSTEM.to_owned()]
     } else {
-        text::PROXY_NONE.to_owned()
-    }];
-    if system.automatic {
-        lines.push(text::AUTOMATIC_NOT_USED.to_owned());
-    }
-    if system.unusable {
-        lines.push(text::UNUSABLE.to_owned());
-    }
+        vec![text::PROXY_NONE.to_owned()]
+    };
+    let notes = [
+        (system.script, text::SCRIPT_NOT_USED),
+        (system.detection, text::DETECTION_NOT_USED),
+        (system.unusable, text::UNUSABLE),
+    ];
+    let notes = notes.into_iter().filter(|(is_on, _)| *is_on);
+    lines.extend(notes.map(|(_, note)| note.to_owned()));
     lines
+}
+
+/// `proxy` as the one of the server, or as that of the other addresses only.
+fn proxy_lines(proxy: &str, is_for_server: bool) -> Vec<String> {
+    if is_for_server {
+        vec![text::proxy(proxy)]
+    } else {
+        vec![
+            text::SERVER_DIRECTLY.to_owned(),
+            text::proxy_of_others(proxy),
+        ]
+    }
+}
+
+fn unread_line(system: &SystemProxy) -> Option<String> {
+    let why = system.unread.as_deref()?;
+    Some(text::system_unread(&sanitize(why)))
 }
 
 /// For a network error, which does not know what was chosen at the start.
@@ -86,21 +108,23 @@ pub fn advice(env: &dyn EnvSource) -> String {
             .variable()
             .is_some()
     };
-    match variable_line(env) {
-        Some(line) => line,
+    match variable(env) {
+        Some(proxy) => text::proxy(&proxy),
         None if system::IS_READ && !is_set() => text::SEE_DOCTOR.to_owned(),
         None => text::PROXY_NONE.to_owned(),
     }
 }
 
+const NO_PROXY: [&str; 2] = ["NO_PROXY", "no_proxy"];
+
 /// What the client does with the server's address (`https`) by the variables: it takes
 /// `HTTPS_PROXY`, else `ALL_PROXY`, the upper-case name first, and goes past it to the hosts of
 /// `NO_PROXY`.
-fn variable_line(env: &dyn EnvSource) -> Option<String> {
+fn variable(env: &dyn EnvSource) -> Option<String> {
     let (name, address) = named(env, ["HTTPS_PROXY", "https_proxy"])
         .or_else(|| named(env, ["ALL_PROXY", "all_proxy"]))?;
-    let shown = text::proxy_set(name, &without_user(&address));
-    Some(match named(env, ["NO_PROXY", "no_proxy"]) {
+    let shown = text::variable(name, &without_user(&address));
+    Some(match named(env, NO_PROXY) {
         Some((name, hosts)) => shown + &text::proxy_exceptions(name, &sanitize(&hosts)),
         None => shown,
     })
@@ -115,7 +139,7 @@ fn named(env: &dyn EnvSource, names: [&'static str; 2]) -> Option<(&'static str,
     found.filter(|(_, value)| !value.is_empty())
 }
 
-fn system_line(system: &SystemProxy, direct: &Bypass) -> String {
+fn system_proxy(system: &SystemProxy, direct: &Bypass) -> String {
     let [https, http] = [&system.https, &system.http].map(|address| match address {
         Some(address) => without_user(address),
         None => text::DIRECTLY.to_owned(),
@@ -126,7 +150,7 @@ fn system_line(system: &SystemProxy, direct: &Bypass) -> String {
         text::two_proxies(&https, &http)
     };
     let past = [direct, &system.bypass];
-    text::system_proxy(&address, &past.map(short_list))
+    text::system(&address, &past.map(short_list))
 }
 
 /// The first hosts of the list and how many more there are.
@@ -140,13 +164,80 @@ fn short_list(list: &Bypass) -> String {
     }
 }
 
+/// The proxy of a system for the tests of the program: it listens on this computer.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::HashMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use naparnik_core::proxy::{ProxyChoice, SystemProxy, WindowsValues};
+
+    /// Refuses the one request it takes.
+    pub(crate) struct RefusingProxy {
+        address: SocketAddr,
+        heard: JoinHandle<String>,
+    }
+
+    impl RefusingProxy {
+        pub(crate) fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            Self {
+                address: listener.local_addr().unwrap(),
+                heard: std::thread::spawn(move || refuse(&listener)),
+            }
+        }
+
+        /// What the program chooses on a computer whose settings name this proxy.
+        pub(crate) fn choice(&self) -> Arc<ProxyChoice> {
+            let values = WindowsValues {
+                enabled: true,
+                server: self.address.to_string(),
+                ..WindowsValues::default()
+            };
+            let env = HashMap::<String, String>::new();
+            let choice = ProxyChoice::new(&env, || SystemProxy::of_windows(&values));
+            Arc::new(choice)
+        }
+
+        /// The first line of the request; the test fails when there was none.
+        pub(crate) fn first_line(self) -> String {
+            // Ends the wait for a request that did not come; otherwise nobody takes it.
+            let _ = TcpStream::connect(self.address);
+            self.heard.join().unwrap()
+        }
+    }
+
+    fn refuse(listener: &TcpListener) -> String {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut part = [0_u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut part).unwrap();
+            assert_ne!(read, 0, "no request came to the proxy");
+            request.extend_from_slice(&part[..read]);
+        }
+        let answer = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        stream.write_all(answer).unwrap();
+        let request = String::from_utf8(request).unwrap();
+        request.lines().next().unwrap().to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
+    use naparnik_api::{ApiKey, RetryPolicy};
     use naparnik_core::proxy::WindowsValues;
+    use naparnik_testkit::{Expectation, MockResponse, MockServer};
 
     use super::*;
+
+    /// The address of the API in these tests.
+    const SERVER: &str = "https://api.example.com";
 
     fn env(vars: &[(&str, &str)]) -> HashMap<String, String> {
         vars.iter()
@@ -155,7 +246,7 @@ mod tests {
     }
 
     fn shown(vars: &[(&str, &str)]) -> String {
-        variable_line(&env(vars)).unwrap_or_default()
+        variable(&env(vars)).unwrap_or_default()
     }
 
     #[test]
@@ -168,34 +259,32 @@ mod tests {
             ("ALL_PROXY", "socks5://all.example.com:1080"),
             ("https_proxy", "http://tls.example.com:3128"),
         ];
-        assert_eq!(
-            shown(&both),
-            "Прокси: https_proxy=http://tls.example.com:3128"
-        );
-        assert_eq!(
-            shown(&both[..1]),
-            "Прокси: ALL_PROXY=socks5://all.example.com:1080"
-        );
+        assert_eq!(shown(&both), "https_proxy=http://tls.example.com:3128");
+        assert_eq!(shown(&both[..1]), "ALL_PROXY=socks5://all.example.com:1080");
         assert_eq!(
             shown(&[
                 ("HTTPS_PROXY", "proxy.example.com:3128"),
                 ("NO_PROXY", "localhost")
             ]),
-            "Прокси: HTTPS_PROXY=proxy.example.com:3128 (напрямую, по NO_PROXY: localhost)"
+            "HTTPS_PROXY=proxy.example.com:3128 (напрямую, по NO_PROXY: localhost)"
         );
     }
 
     /// The choice with these variables on a computer with these settings, and what `doctor` says.
     fn doctor(vars: &[(&str, &str)], server: &str, bypass: &str) -> (ProxyChoice, Vec<String>) {
-        let env = env(vars);
         let values = WindowsValues {
             enabled: !server.is_empty(),
             server: server.to_owned(),
             bypass: bypass.to_owned(),
-            automatic: server.is_empty(),
+            ..WindowsValues::default()
         };
-        let choice = ProxyChoice::new(&env, || SystemProxy::of_windows(&values));
-        let lines = doctor_lines(&env, &choice);
+        doctor_with(vars, &SystemProxy::of_windows(&values))
+    }
+
+    fn doctor_with(vars: &[(&str, &str)], system: &SystemProxy) -> (ProxyChoice, Vec<String>) {
+        let env = env(vars);
+        let choice = ProxyChoice::new(&env, || system.clone());
+        let lines = doctor_lines(&env, &choice, SERVER);
         (choice, lines)
     }
 
@@ -213,26 +302,90 @@ mod tests {
             ]
         );
         assert_eq!(
-            start_line(&choice).unwrap(),
+            start_line(&choice, SERVER).unwrap(),
             "Прокси из системных настроек: proxy.example.com:3128 (подробнее: naparnik doctor)"
         );
-        let (choice, lines) = doctor(&[], "http=web.example.com:80;socks=s:1", "");
+    }
+
+    /// The proxy is there, but the requests to the API do not go through it.
+    #[test]
+    fn a_proxy_the_server_is_not_behind_is_not_named_as_its_own() {
+        let proxy = "proxy.example.com:3128";
+        for (vars, server, bypass) in [
+            (&[("NO_PROXY", "*")][..], proxy, ""),
+            (&[("no_proxy", "example.com")], proxy, ""),
+            (&[], proxy, "<local>;*.example.com"),
+            (&[], "http=proxy.example.com:3128", ""),
+        ] {
+            let (choice, lines) = doctor(vars, server, bypass);
+            assert_eq!(start_line(&choice, SERVER), None, "{vars:?} {bypass}");
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[0], text::SERVER_DIRECTLY);
+            assert!(lines[1].starts_with("Прокси для других адресов: "));
+            assert!(lines[1].contains(proxy), "{lines:?}");
+        }
+        let variable = ("HTTPS_PROXY", "http://v.example.com:1");
+        let (_, lines) = doctor(&[variable, ("NO_PROXY", "api.example.com")], "", "");
         assert_eq!(
             lines,
-            ["Прокси: https - напрямую, http - http://web.example.com:80 (из системных настроек)"]
+            [
+                text::SERVER_DIRECTLY,
+                "Прокси для других адресов: HTTPS_PROXY=http://v.example.com:1 (напрямую, по NO_PROXY: \
+                 api.example.com)"
+            ]
         );
-        assert!(start_line(&choice).unwrap().contains("web.example.com:80"));
+        let (_, lines) = doctor(&[variable, ("NO_PROXY", "example.org")], "", "");
+        assert_eq!(lines.len(), 1, "{lines:?}");
     }
 
     #[test]
     fn doctor_says_what_is_not_used() {
-        let (choice, lines) = doctor(&[], "", "");
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].starts_with("Прокси не задан"), "{lines:?}");
-        assert_eq!(lines[1], text::AUTOMATIC_NOT_USED);
-        assert_eq!(start_line(&choice), None);
-        let (_, lines) = doctor(&[], "socks=s.example.com:1080", "");
-        assert_eq!(lines[1..], [text::UNUSABLE]);
+        let automatic = |script, detection| SystemProxy {
+            script,
+            detection,
+            ..SystemProxy::default()
+        };
+        let notes = [text::SCRIPT_NOT_USED, text::DETECTION_NOT_USED];
+        for (system, expected) in [
+            (automatic(true, false), &notes[..1]),
+            (automatic(false, true), &notes[1..]),
+            (automatic(true, true), &notes[..]),
+        ] {
+            let (choice, lines) = doctor_with(&[], &system);
+            assert!(lines[0].starts_with("Прокси не задан"), "{lines:?}");
+            assert_eq!(lines[1..], *expected);
+            assert_eq!(start_line(&choice, SERVER), None);
+        }
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_be_used_is_named_by_doctor_and_at_the_start() {
+        for server in [
+            "socks=s.example.com:1080",
+            "proxy.example.com:+3128",
+            "http=web.example.com:80;socks=s.example.com:1",
+        ] {
+            let (choice, lines) = doctor(&[], server, "");
+            assert_eq!(lines.last().unwrap(), text::UNUSABLE, "{server}");
+            let start = start_line(&choice, SERVER);
+            assert_eq!(start.as_deref(), Some(text::UNUSABLE), "{server}");
+            let (choice, _) = doctor(&[("NO_PROXY", "*")], server, "");
+            assert_eq!(start_line(&choice, SERVER), None, "{server}");
+        }
+    }
+
+    #[test]
+    fn settings_that_could_not_be_read_are_not_taken_for_none() {
+        let system = SystemProxy::unread("реестр: нет доступа".to_owned());
+        let (choice, lines) = doctor_with(&[], &system);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let start = "Системные настройки прокси прочитать не удалось (реестр: нет доступа), запросы идут \
+                     напрямую.";
+        assert!(lines[0].starts_with(start), "{lines:?}");
+        assert_eq!(start_line(&choice, SERVER).as_ref(), lines.first());
+        // Asked for by the user: nothing to warn of.
+        let (choice, _) = doctor_with(&[("NO_PROXY", "*")], &system);
+        assert_eq!(start_line(&choice, SERVER), None);
     }
 
     #[test]
@@ -240,7 +393,7 @@ mod tests {
         let system = "system.example.com:3128";
         let (choice, lines) = doctor(&[("HTTPS_PROXY", "http://v.example.com:1")], system, "");
         assert_eq!(lines, ["Прокси: HTTPS_PROXY=http://v.example.com:1"]);
-        assert_eq!(start_line(&choice), None);
+        assert_eq!(start_line(&choice, SERVER), None);
         for vars in [
             ("HTTP_PROXY", "http://v.example.com:1"),
             ("HTTPS_PROXY", ""),
@@ -260,5 +413,30 @@ mod tests {
         assert_eq!(advice(&env(&[("HTTPS_PROXY", "")])), text::PROXY_NONE);
         let none = advice(&env(&[]));
         assert_eq!(none.contains("naparnik doctor"), system::IS_READ, "{none}");
+    }
+
+    /// The client of the API takes the proxy of the choice, and goes past it to this computer.
+    #[tokio::test]
+    async fn the_client_goes_through_the_proxy_of_the_choice() {
+        let proxy = testing::RefusingProxy::start();
+        let choice = proxy.choice();
+        let client = |server: &str| {
+            let once = RetryPolicy {
+                network_retries: 0,
+                ..RetryPolicy::default()
+            };
+            let builder = ClientBuilder::new(ApiKey::parse("fake-key-proxy").unwrap());
+            let builder = builder.base_url(server).retry_policy(once);
+            through(builder, &choice).build().unwrap()
+        };
+        // The proxy hears one request only: were this one to go there, the next would not be it.
+        let near = MockServer::start();
+        let budget = Expectation::get("/public/v1/budget");
+        near.expect_request(budget.respond(MockResponse::empty(404)));
+        assert!(client(&near.url()).budget().await.is_err());
+        near.verify();
+        assert!(client(SERVER).budget().await.is_err());
+        let first = proxy.first_line();
+        assert_eq!(first, "CONNECT api.example.com:443 HTTP/1.1");
     }
 }

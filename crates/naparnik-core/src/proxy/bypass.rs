@@ -2,6 +2,10 @@
 
 use std::net::IpAddr;
 
+use url::{Host, Url};
+
+use super::target::{Place, Target, plain_name};
+
 /// A list of hosts, as it was written and as it is compared.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bypass {
@@ -11,6 +15,8 @@ pub struct Bypass {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
+    /// `https://host` is about `https` only.
+    scheme: Option<String>,
     host: Hosts,
     port: Option<u16>,
 }
@@ -19,11 +25,11 @@ struct Rule {
 enum Hosts {
     /// Names without a dot (`<local>`).
     Plain,
-    /// The name with `*` for any characters.
+    /// The name, or the address as text, with `*` for any characters.
     Pattern(String),
     /// The name and what is below it.
     Domain(String),
-    /// Addresses with the same first bits.
+    /// Addresses with the same first bits; one address has all of them.
     Network(IpAddr, u8),
 }
 
@@ -54,68 +60,123 @@ impl Bypass {
         &self.shown
     }
 
-    /// `host` without the brackets of an IPv6 address.
-    pub(super) fn has(&self, host: &str, port: Option<u16>) -> bool {
-        let host = host.to_ascii_lowercase();
-        self.rules
-            .iter()
-            .any(|rule| (rule.port.is_none() || rule.port == port) && rule.host.has(&host))
+    pub(super) fn has(&self, target: &Target<'_>) -> bool {
+        self.rules.iter().any(|rule| rule.has(target))
+    }
+}
+
+/// Whether the HTTP client goes to `address` past the proxy of the variables. It reads `NO_PROXY`
+/// itself and more plainly than [`Bypass`]: names and addresses as they are written, no ports, and `*`
+/// alone for every name.
+pub fn variables_except(no_proxy: &str, address: &str) -> bool {
+    let Ok(url) = Url::parse(address.trim()) else {
+        return false;
+    };
+    let mut entries = no_proxy
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty());
+    let (ip, name) = match url.host() {
+        Some(Host::Domain(name)) => (None, name),
+        Some(Host::Ipv4(ip)) => (Some(IpAddr::from(ip)), ""),
+        Some(Host::Ipv6(ip)) => (Some(IpAddr::from(ip)), ""),
+        None => return false,
+    };
+    match ip {
+        Some(ip) => entries.any(|entry| {
+            entry.parse() == Ok(ip) || network(entry).is_some_and(|network| network.has_address(ip))
+        }),
+        None => entries.any(|entry| {
+            let domain = entry.to_ascii_lowercase();
+            let domain = domain.strip_prefix('.').unwrap_or(&domain);
+            entry == "*" || is_below(domain, name)
+        }),
     }
 }
 
 impl Rule {
     fn parse(entry: &str, domains: bool) -> Option<Self> {
-        let entry = entry.to_ascii_lowercase();
-        if entry == "<local>" {
-            return Some(Hosts::Plain.into());
+        if entry.eq_ignore_ascii_case("<local>") {
+            return Some(Self {
+                scheme: None,
+                host: Hosts::Plain,
+                port: None,
+            });
         }
         // `<-loopback>` and the like: nothing to go past the proxy.
         if entry.is_empty() || entry.starts_with('<') {
             return None;
         }
-        let entry = entry.split_once("://").map_or(&*entry, |(_, rest)| rest);
-        if let Some(network) = network(entry) {
-            return Some(network.into());
-        }
-        let (host, port) = split_port(entry);
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let host = if domains && host != "*" {
-            Hosts::Domain(host.trim_start_matches("*.").trim_matches('.').to_owned())
-        } else if host.starts_with('.') {
-            Hosts::Pattern(format!("*{host}"))
-        } else {
-            Hosts::Pattern(host.to_owned())
+        let (scheme, entry) = match entry.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+            None => (None, entry),
         };
-        Some(Self { host, port })
+        let scheme = scheme.filter(|scheme| scheme != "*");
+        let (host, port) = match network(entry) {
+            Some(network) => (network, None),
+            None => {
+                let place = entry.trim_end_matches('/');
+                let (host, port) = split_port(place);
+                (Hosts::parse(host, domains), port)
+            }
+        };
+        Some(Self { scheme, host, port })
     }
-}
 
-impl From<Hosts> for Rule {
-    fn from(host: Hosts) -> Self {
-        Self { host, port: None }
+    fn has(&self, target: &Target<'_>) -> bool {
+        let is_scheme = |scheme: &String| scheme == target.scheme;
+        self.scheme.as_ref().is_none_or(is_scheme)
+            && (self.port.is_none() || self.port == target.port)
+            && self.host.has(&target.place)
     }
 }
 
 impl Hosts {
-    fn has(&self, host: &str) -> bool {
-        let address = host.parse::<IpAddr>().ok();
-        match self {
-            Self::Plain => address.is_none() && !host.contains('.'),
-            Self::Pattern(pattern) => fits(pattern, host),
-            Self::Domain(domain) => host
-                .strip_suffix(domain.as_str())
-                .is_some_and(|before| before.is_empty() || before.ends_with('.')),
-            Self::Network(network, bits) => {
-                address.is_some_and(|address| same_bits(*network, address, *bits))
-            }
+    /// `host`: a name or an address, that of IPv6 with brackets or without.
+    fn parse(host: &str, domains: bool) -> Self {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            let ip = ip.to_canonical();
+            Self::Network(ip, longest(ip))
+        } else if domains && host != "*" {
+            let name = host.trim_start_matches("*.").trim_start_matches('.');
+            Self::Domain(plain_name(name))
+        } else if host.starts_with('.') {
+            Self::Pattern(plain_name(&format!("*{host}")))
+        } else {
+            Self::Pattern(plain_name(bare))
         }
     }
+
+    fn has(&self, place: &Place) -> bool {
+        match (self, place) {
+            (Self::Plain, Place::Name(name)) => !name.contains('.'),
+            (Self::Pattern(pattern), Place::Name(name)) => fits(pattern, name),
+            (Self::Pattern(pattern), Place::Address(ip)) => fits(pattern, &ip.to_string()),
+            (Self::Domain(domain), Place::Name(name)) => is_below(domain, name),
+            (Self::Network(..), Place::Address(ip)) => self.has_address(*ip),
+            (Self::Plain | Self::Domain(_), Place::Address(_))
+            | (Self::Network(..), Place::Name(_)) => false,
+        }
+    }
+
+    fn has_address(&self, ip: IpAddr) -> bool {
+        matches!(self, Self::Network(network, bits) if same_bits(*network, ip, *bits))
+    }
+}
+
+/// Whether `name` is `domain` or below it.
+fn is_below(domain: &str, name: &str) -> bool {
+    name.strip_suffix(domain)
+        .is_some_and(|before| before.is_empty() || before.ends_with('.'))
 }
 
 /// The host and the port of `text`; the host is the whole of it when there is no port.
 pub(super) fn split_port(text: &str) -> (&str, Option<u16>) {
     if let Some((host, port)) = text.rsplit_once(':')
         && (host.ends_with(']') || !host.contains(':'))
+        // `parse` would take a "+" too.
+        && port.bytes().all(|b| b.is_ascii_digit())
         && let Ok(port) = port.parse()
     {
         return (host, Some(port));
@@ -134,8 +195,20 @@ fn network(entry: &str) -> Option<Hosts> {
         address.to_owned() + &".0".repeat(missing)
     };
     let address: IpAddr = address.parse().ok()?;
-    let longest = if address.is_ipv4() { 32 } else { 128 };
-    (bits <= longest).then_some(Hosts::Network(address, bits))
+    if bits > longest(address) {
+        return None;
+    }
+    // The IPv4 addresses inside IPv6 are after its first 96 bits.
+    let inner = address.to_canonical();
+    match bits.checked_sub(96) {
+        Some(bits) if inner.is_ipv4() && address.is_ipv6() => Some(Hosts::Network(inner, bits)),
+        _ => Some(Hosts::Network(address, bits)),
+    }
+}
+
+/// How many bits an address of this kind has.
+fn longest(address: IpAddr) -> u8 {
+    if address.is_ipv4() { 32 } else { 128 }
 }
 
 fn same_bits(network: IpAddr, address: IpAddr, bits: u8) -> bool {
@@ -174,6 +247,20 @@ fn fits(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn has(list: &Bypass, address: &str) -> bool {
+        let url = Url::parse(address).unwrap();
+        list.has(&Target::of(&url).unwrap())
+    }
+
+    /// Whether `https://<host>/` is in the list of a system with this one entry, and in `NO_PROXY`.
+    fn both(entry: &str, host: &str) -> [bool; 2] {
+        let address = format!("https://{host}/");
+        [
+            has(&Bypass::of_system([entry].into_iter()), &address),
+            has(&Bypass::of_variable(entry), &address),
+        ]
+    }
+
     #[test]
     fn a_pattern_has_any_characters_for_a_star() {
         for (pattern, text) in [
@@ -208,15 +295,15 @@ mod tests {
             "10.200.0.1",
             "192.0.2.7",
         ] {
-            assert!(list.has(host, Some(443)), "{host}");
+            assert!(has(&list, &format!("https://{host}")), "{host}");
         }
         for host in ["notexample.com", "example.net", "11.0.0.1", "192.0.2.70"] {
-            assert!(!list.has(host, Some(443)), "{host}");
+            assert!(!has(&list, &format!("https://{host}")), "{host}");
         }
-        assert!(list.has("h", Some(8080)) && !list.has("h", Some(443)));
+        assert!(has(&list, "https://h:8080") && !has(&list, "https://h"));
         assert_eq!(list.entries().len(), 5);
         let all = Bypass::of_variable("*");
-        assert!(all.has("example.com", None) && all.has("192.0.2.1", None));
+        assert!(has(&all, "https://example.com") && has(&all, "http://192.0.2.1"));
     }
 
     #[test]
@@ -226,10 +313,10 @@ mod tests {
             "*.corp.example",
             "192.168.*",
             "169.254/16",
-            "https://secure.example.org:8443",
             "<local>",
             "<-loopback>",
             "fd00::/8",
+            "::ffff:10.0.0.0/104",
         ];
         let list = Bypass::of_system(entries.into_iter());
         for host in [
@@ -238,20 +325,112 @@ mod tests {
             "192.168.3.4",
             "169.254.9.9",
             "intranet",
-            "fd12::1",
+            "[fd12::1]",
+            "10.1.2.3",
         ] {
-            assert!(list.has(host, Some(443)), "{host}");
+            assert!(has(&list, &format!("https://{host}")), "{host}");
         }
         for host in [
             "a.example.com",
             "corp.example",
             "169.255.0.1",
-            "secure.example.org",
-            "fe80::1",
+            "[fe80::1]",
+            "11.1.2.3",
         ] {
-            assert!(!list.has(host, Some(443)), "{host}");
+            assert!(!has(&list, &format!("https://{host}")), "{host}");
         }
-        assert!(list.has("secure.example.org", Some(8443)));
         assert!(!list.entries().contains(&"<-loopback>".to_owned()));
+    }
+
+    #[test]
+    fn a_name_is_the_same_with_the_dot_of_the_root_and_in_any_case() {
+        for (entry, host) in [
+            ("api.example.org", "api.example.org."),
+            ("API.Example.org.", "api.example.org"),
+            ("*.example.org.", "api.EXAMPLE.org"),
+            (".example.org", "api.example.org."),
+        ] {
+            assert_eq!(both(entry, host), [true; 2], "{entry} {host}");
+        }
+    }
+
+    #[test]
+    fn a_russian_name_is_the_same_as_its_punycode() {
+        // `xn--e1afmkfd.xn--p1ai` is "пример.рф".
+        for (entry, host) in [
+            ("Пример.рф", "xn--e1afmkfd.xn--p1ai"),
+            ("xn--e1afmkfd.xn--p1ai", "пример.рф"),
+            ("*.пример.рф", "git.пример.рф"),
+            ("*.XN--E1AFMKFD.xn--p1ai", "git.пример.рф"),
+        ] {
+            assert_eq!(both(entry, host), [true; 2], "{entry} {host}");
+        }
+        assert_eq!(both("*мер.рф", "пример.рф"), [true, false]);
+        assert_eq!(both("*.пример.рф", "другой.рф"), [false; 2]);
+    }
+
+    #[test]
+    fn an_address_is_the_same_however_it_is_written() {
+        for (entry, host) in [
+            ("2001:0db8:0:0:0:0:0:1", "[2001:db8::1]"),
+            ("[2001:DB8::0:1]", "[2001:db8::1]"),
+            ("[2001:0db8:0:0:0:0:0:1]:443", "[2001:db8::1]"),
+            ("::ffff:192.0.2.7", "192.0.2.7"),
+            ("192.0.2.7", "[::ffff:192.0.2.7]"),
+            ("192.0.2.7:443", "192.0.2.7"),
+        ] {
+            assert_eq!(both(entry, host), [true; 2], "{entry} {host}");
+        }
+        for (entry, host) in [
+            ("[2001:db8::1]:8443", "[2001:db8::1]"),
+            ("2001:db8::1", "[2001:db8::2]"),
+            ("192.0.2.7", "192.0.2.70"),
+        ] {
+            assert_eq!(both(entry, host), [false; 2], "{entry} {host}");
+        }
+    }
+
+    #[test]
+    fn an_entry_with_a_scheme_is_about_that_scheme() {
+        let entries = [
+            "https://secure.example.org:8443",
+            "HTTP://plain.example.org/",
+            "https://10.0.0.0/8",
+            "*://any.example.org",
+        ];
+        let list = Bypass::of_system(entries.into_iter());
+        for (address, expected) in [
+            ("https://secure.example.org:8443", true),
+            ("http://secure.example.org:8443", false),
+            ("https://secure.example.org", false),
+            ("http://plain.example.org", true),
+            ("https://plain.example.org", false),
+            ("https://10.1.1.1", true),
+            ("http://10.1.1.1", false),
+            ("https://any.example.org", true),
+            ("http://any.example.org", true),
+        ] {
+            assert_eq!(has(&list, address), expected, "{address}");
+        }
+    }
+
+    /// The table is what the HTTP client does (hyper-util, `NoProxy::contains`).
+    #[test]
+    fn the_client_reads_no_proxy_more_plainly() {
+        for (list, address, expected) in [
+            ("example.org, .Example.com", "https://api.example.com", true),
+            ("example.com", "https://example.com", true),
+            ("*", "https://example.com", true),
+            ("example.com:443", "https://example.com", false),
+            ("*.example.com", "https://api.example.com", false),
+            ("ample.com,,", "https://example.com", false),
+            ("192.0.2.0/24", "https://192.0.2.7", true),
+            ("2001:db8:0::1", "https://[2001:db8::1]", true),
+            ("*", "https://192.0.2.7", false),
+            ("example.com", "not an address", false),
+        ] {
+            let found = variables_except(list, address);
+            assert_eq!(found, expected, "{list} {address}");
+        }
     }
 }

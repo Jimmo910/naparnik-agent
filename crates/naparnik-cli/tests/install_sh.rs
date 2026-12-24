@@ -676,6 +676,8 @@ fn updates_over_a_running_program() {
             .arg("login")
             .env_clear()
             .env("HOME", &home)
+            // Keeps the proxy settings of this computer out.
+            .env("HTTPS_PROXY", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -110,7 +110,7 @@ impl Context {
         }
         // Before the first request goes there; `doctor` says more itself.
         if !matches!(cli.command, Some(crate::cli::Command::Doctor { .. }))
-            && let Some(line) = proxy::start_line(&ctx.proxy)
+            && let Some(line) = proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url)
         {
             eprintln!("{line}");
         }
@@ -193,4 +193,21 @@ fn load_config(
         args,
         trust_project,
     })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::testing::RefusingProxy;
+
+    #[tokio::test]
+    async fn the_client_goes_through_the_proxy_of_the_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(dir.path(), "https://api.example.com", "fake-key").unwrap();
+        let proxy = RefusingProxy::start();
+        ctx.proxy = proxy.choice();
+        assert!(ctx.client().unwrap().budget().await.is_err());
+        let first = proxy.first_line();
+        assert_eq!(first, "CONNECT api.example.com:443 HTTP/1.1");
+    }
 }

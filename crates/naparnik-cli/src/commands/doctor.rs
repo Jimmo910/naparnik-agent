@@ -90,7 +90,7 @@ fn print_settings(ctx: &Context, offline: bool) {
     );
     if !offline {
         println!("{}: {}", text::DOCTOR_SERVER, settings.base_url);
-        for line in proxy::doctor_lines(&ctx.env(), &ctx.proxy) {
+        for line in proxy::doctor_lines(&ctx.env(), &ctx.proxy, &settings.base_url) {
             println!("{line}");
         }
     }

@@ -869,18 +869,33 @@ macOS и `/proc/<pid>/environ` на Linux): `main` после разбора а�
 - Задана любая переменная `HTTPS_PROXY`, `ALL_PROXY`, `HTTP_PROXY` (и строчными буквами, и пустая) - системные
   настройки не читаются, переменные разбирает сам reqwest.
 - Иначе `naparnik-cli/src/proxy/system.rs` читает настройки: в Windows - реестр
-  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`, через `naparnik_winsandbox::user_text` и
-  `user_number`), в macOS - вывод `/usr/sbin/scutil --proxy` (не дольше 2 с, с пустой средой). Разбор - чистые
-  функции `SystemProxy::of_windows` и `SystemProxy::of_macos`. PAC и WPAD только отмечаются (`automatic`), SOCKS
-  и адрес с ошибкой - тоже (`unusable`): `doctor` о них говорит.
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`, через `naparnik_winsandbox::user_text`,
+  `user_number` и `user_bytes`; нет значения - `None`, всё остальное - ошибка), в macOS - вывод
+  `/usr/sbin/scutil --proxy` с пустой средой. На вывод и завершение `scutil` вместе отведено около 2 с, на вывод -
+  1 МБ; не уложился - процесс снимается, код завершения не 0 - ошибка. Разбор - чистые функции
+  `SystemProxy::of_windows` и `SystemProxy::of_macos`.
+- Настройки, которые не прочитались, не считаются пустыми: причина остаётся в `SystemProxy::unread`, программа
+  идёт напрямую и говорит об этом при запуске и в `doctor`.
+- PAC (`script`) и WPAD (`detection`) только отмечаются: о них говорит `doctor`. Флаг WPAD в Windows - бит
+  `PROXY_TYPE_AUTO_DETECT` в значении `Connections\DefaultConnectionSettings`; формат значения Microsoft не описывает,
+  подключения VPN хранят такие же значения под своими именами, их программа не смотрит. SOCKS и адрес, который не
+  примет HTTP-клиент, отмечает `unusable`.
+- Отладочная сборка системные настройки не читает (`proxy/system.rs`, `is_allowed`), поэтому тесты не зависят от
+  прокси компьютера, даже если тест не задал переменную. Чтобы проверить чтение на такой сборке, задайте
+  `NAPARNIK_READ_SYSTEM_PROXY=1`.
 - Адрес прокси для запроса даёт одна функция, `ProxyChoice::for_url`: через `reqwest::Proxy::custom` её
   спрашивают клиент API (`ClientBuilder::proxy`, reqwest 0.12) и клиенты MCP (`oauth::requests::through`, reqwest 0.13).
-  Мимо системного прокси идут этот компьютер, узлы из `NO_PROXY` и исключения системы (`Bypass`: имена, `*`,
-  `<local>`, сети, порт).
+  Мимо системного прокси идут этот компьютер (`localhost`, `*.localhost`, loopback), адреса локального соединения,
+  узлы из `NO_PROXY` и исключения системы (`Bypass`: имена, `*`, `<local>`, сети, протокол, порт). Узел запроса и
+  правило сравниваются в одном виде (`proxy/target.rs`): без точки корня, строчными буквами, punycode раскрыт в
+  Unicode, адрес сравнивается числом, IPv4 внутри IPv6 - это IPv4.
+- Прокси из переменных `Bypass` не касается: `NO_PROXY` там читает сам HTTP-клиент. Для `doctor` его правила
+  повторяет `proxy::variables_except`.
 - На 407 программа не отвечает, сохранённых паролей прокси не ищет. Адрес API - `https`, поэтому прокси получает
   `CONNECT` без ключа.
-- Узел системного прокси называет строка при запуске (`proxy::start_line`, stderr и начало ленты TUI), источник и
-  исключения - `doctor`. `Debug` и все сообщения печатают адрес без имени и пароля (`proxy::without_user`).
+- Узел системного прокси называет строка при запуске (`proxy::start_line`, stderr и начало ленты TUI), но только
+  если через него идут запросы к `base_url`. Источник, исключения и прокси для других адресов показывает `doctor`.
+  `Debug` и все сообщения печатают адрес без имени и пароля (`proxy::without_user`).
 
 **Сессии** (`naparnik-core::session`, запись - движок, чтение и очистка - интерфейсы).
 

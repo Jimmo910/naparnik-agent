@@ -1861,6 +1861,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "unicode-normalization",
+ "url",
 ]
 
 [[package]]

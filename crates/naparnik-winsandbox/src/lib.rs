@@ -11,7 +11,7 @@
 //! - [`protect_this_process`]: other processes of the user cannot read our memory any more.
 //! - [`plain_characters`]: what the keys of the keyboard type; for the terminal UI, not the sandbox (it is here
 //!   because of `unsafe`).
-//! - [`user_text`], [`user_number`]: values of the user's registry; for the proxy settings, here for the same reason.
+//! - [`user_text`], [`user_number`], [`user_bytes`]: values of the user's registry; for the proxy settings, here for the same reason.
 
 #[cfg(any(windows, test))]
 mod acl;
@@ -44,7 +44,7 @@ pub use process::{is_running, run};
 #[cfg(windows)]
 pub use protect::protect_this_process;
 #[cfg(windows)]
-pub use registry::{user_number, user_text};
+pub use registry::{user_bytes, user_number, user_text};
 
 /// `text` as the zero-terminated UTF-16 the calls take; a zero inside is refused.
 #[cfg(windows)]

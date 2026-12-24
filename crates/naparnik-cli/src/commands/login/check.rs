@@ -66,3 +66,19 @@ impl Check {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::testing::RefusingProxy;
+
+    #[tokio::test]
+    async fn the_key_is_checked_through_the_proxy_of_the_system() {
+        let proxy = RefusingProxy::start();
+        let key = ApiKey::parse("fake-key-check").unwrap();
+        let check = ask("https://api.example.com", key, &proxy.choice()).await;
+        assert!(matches!(check, Check::Unchecked(_)));
+        let first = proxy.first_line();
+        assert_eq!(first, "CONNECT api.example.com:443 HTTP/1.1");
+    }
+}

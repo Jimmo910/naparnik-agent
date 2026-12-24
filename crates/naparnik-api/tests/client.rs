@@ -860,25 +860,28 @@ async fn a_proxy_that_refuses_does_not_get_the_key() {
     use std::io::{Read as _, Write as _};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let through = format!("http://{}", listener.local_addr().unwrap());
-    let (heard, requests) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
+    let address = listener.local_addr().unwrap();
+    let through = format!("http://{address}");
+    // Every request up to a connection that sends nothing.
+    let proxy = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut part = [0_u8; 1024];
             while !request.ends_with(b"\r\n\r\n") {
-                match stream.read(&mut part) {
-                    Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
-                    _ => break,
+                match stream.read(&mut part).unwrap() {
+                    0 => break,
+                    n => request.extend_from_slice(&part[..n]),
                 }
+            }
+            if request.is_empty() {
+                return requests;
             }
             let answer = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                           Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n";
-            let _ = stream.write_all(answer.as_bytes());
-            if heard.send(String::from_utf8(request).unwrap()).is_err() {
-                break;
-            }
+            stream.write_all(answer.as_bytes()).unwrap();
+            requests.push(String::from_utf8(request).unwrap());
         }
     });
     let client = ClientBuilder::new(ApiKey::parse(FAKE_KEY).unwrap())
@@ -889,12 +892,17 @@ async fn a_proxy_that_refuses_does_not_get_the_key() {
         .unwrap();
     let error = client.budget().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Network, "{error}");
-    let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
-    let start = "CONNECT api.example.com:443 HTTP/1.1\r\n";
-    assert!(request.starts_with(start), "{request}");
-    let request = request.to_ascii_lowercase();
-    assert!(!request.contains("authorization"), "{request}");
-    assert!(!request.contains(FAKE_KEY), "{request}");
+    drop(std::net::TcpStream::connect(address).unwrap());
+    let requests = proxy.join().unwrap();
+    // The request and its one repetition after a network failure.
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    for request in requests {
+        let start = "CONNECT api.example.com:443 HTTP/1.1\r\n";
+        assert!(request.starts_with(start), "{request}");
+        assert!(!request.contains(FAKE_KEY), "{request}");
+        let request = request.to_ascii_lowercase();
+        assert!(!request.contains("authorization"), "{request}");
+    }
 }
 
 #[tokio::test]

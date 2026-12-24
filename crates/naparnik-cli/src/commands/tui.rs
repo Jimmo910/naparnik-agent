@@ -95,7 +95,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         &crate::copy::place(&ctx),
     );
     super::look::apply(&ctx, &mut app);
-    if let Some(line) = crate::proxy::start_line(&ctx.proxy) {
+    if let Some(line) = crate::proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url) {
         app.append_transcript_text(&line);
     }
     if let Some(recap) = recap {
