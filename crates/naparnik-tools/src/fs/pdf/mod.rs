@@ -270,19 +270,59 @@ impl Entry {
 }
 
 /// `text` with a backslash before each line that could be taken for one of ours: the marker of a
-/// page and every note begin with `---`.
+/// page and every note begin with `---`. The text itself stays as it is: some languages need signs
+/// that are not seen.
 fn escaped(text: &str) -> String {
-    let ours = |line: &str| {
-        // Signs without a width may stand before it.
-        let seen = line.trim_start_matches(|c: char| !c.is_ascii_graphic() && !c.is_alphanumeric());
-        seen.starts_with(model_text::PDF_OURS)
-    };
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
-        if ours(line) {
+        if looks_like_ours(line) {
             out.push('\\');
         }
         out.push_str(line);
     }
     out
+}
+
+/// The line begins with three dashes of any kind, whatever is not seen before and between them.
+fn looks_like_ours(line: &str) -> bool {
+    let blank = |c: &char| !is_dash(*c) && !c.is_ascii_graphic() && !c.is_alphanumeric();
+    let mut seen = line.chars().filter(|&c| !is_unseen(c)).skip_while(blank);
+    model_text::PDF_OURS
+        .chars()
+        .all(|_| seen.next().is_some_and(is_dash))
+}
+
+/// The hyphen and what looks like it: dashes, minus signs, lines of a frame.
+const DASHES: &str = "-\u{2D7}\u{2010}\u{2011}\u{2012}\u{2013}\u{2014}\u{2015}\u{2043}\u{207B}\
+     \u{2212}\u{2500}\u{2501}\u{2E3A}\u{2E3B}\u{FE58}\u{FE63}\u{FF0D}";
+
+fn is_dash(c: char) -> bool {
+    DASHES.contains(c)
+}
+
+/// The characters that Unicode tells programs not to show (`Default_Ignorable_Code_Point`), and
+/// the empty sign of Braille.
+fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}' | '\u{34F}'
+            | '\u{61C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }

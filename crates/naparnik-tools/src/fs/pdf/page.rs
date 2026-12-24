@@ -1,27 +1,22 @@
 //! The text of one page. A page is a list of drawing operations: a string is shown at a place with
 //! a font. Lines and spaces are not in the file, they are told from the places.
 
-use std::collections::HashMap;
-use std::rc::Rc;
-
 use lopdf::content::{Content, Operation};
 use lopdf::{DecompressError, Dictionary, Document, Error, Object, ObjectId, Stream};
 use tokio_util::sync::CancellationToken;
 
-use super::font::{Font, UNKNOWN, number};
+use super::font::{Fonts, UNKNOWN, number};
 
 /// What one drawing, of a page or of a form, may unpack to. One operation may hold all of it, and
 /// a byte of a drawing may become 200 bytes of objects (`[0]` is an array with room for four), so
 /// this is 0.8 GB at worst. A page full of text has some hundred kilobytes.
-pub(super) const MAX_DRAWING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DRAWING_BYTES: usize = 4 * 1024 * 1024;
 /// The same for all drawings of a page together: a form counts each time it is drawn.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Most operations carried out for one page.
 const MAX_OPERATIONS: usize = 2_000_000;
 /// Most text kept of one page, in bytes: far more than is shown.
 const MAX_PAGE_TEXT: usize = 1024 * 1024;
-/// Most fonts kept at a time.
-const MAX_FONTS: usize = 32;
 /// How deep forms may use other forms.
 const MAX_FORMS: usize = 8;
 /// Most graphics states saved at a time.
@@ -92,9 +87,10 @@ impl Matrix {
 
 /// What `q` saves and `Q` brings back.
 #[derive(Clone)]
-struct State {
+struct State<'a> {
     place: Matrix,
-    font: Option<Rc<Font>>,
+    /// Not the font itself: hundreds of saved states would keep as many fonts in memory.
+    font: Option<&'a Dictionary>,
     size: f32,
     letter_gap: f32,
     word_gap: f32,
@@ -102,7 +98,7 @@ struct State {
     leading: f32,
 }
 
-impl State {
+impl State<'_> {
     fn new() -> Self {
         Self {
             place: Matrix::SAME,
@@ -127,8 +123,7 @@ struct Pen {
 pub(super) struct Pages<'a> {
     doc: &'a Document,
     stop: &'a CancellationToken,
-    /// By the address of the font's dictionary, which lives as long as the document.
-    fonts: HashMap<*const Dictionary, Rc<Font>>,
+    fonts: Fonts,
     /// The forms being drawn, one inside another: a form that names itself is not drawn again.
     forms: Vec<*const Stream>,
     page: Page,
@@ -145,7 +140,7 @@ impl<'a> Pages<'a> {
         Self {
             doc,
             stop,
-            fonts: HashMap::new(),
+            fonts: Fonts::default(),
             forms: Vec::new(),
             page: Page::default(),
             bytes_left: 0,
@@ -163,6 +158,10 @@ impl<'a> Pages<'a> {
         self.pen = None;
         self.bytes_left = MAX_PAGE_BYTES;
         self.operations_left = MAX_OPERATIONS;
+        if self.doc.get_dictionary(id).is_err() {
+            // The library names a page of the list also when there is no such object.
+            self.page.missing = Some(Missing::Damaged);
+        }
         let drawn = self
             .content(id)
             .and_then(|content| self.draw(content, self.resources(id), State::new()));
@@ -214,7 +213,7 @@ impl<'a> Pages<'a> {
         &mut self,
         mut content: Vec<u8>,
         resources: Option<&'a Dictionary>,
-        mut state: State,
+        mut state: State<'a>,
     ) -> Result<(), Stop> {
         let left = self.bytes_left.checked_sub(content.len());
         self.bytes_left = left.ok_or(Stop::TooBig)?;
@@ -230,7 +229,11 @@ impl<'a> Pages<'a> {
             match operation.operator.as_str() {
                 "q" if saved.len() < MAX_SAVED => saved.push(state.clone()),
                 "Q" => state = saved.pop().unwrap_or(state),
-                "Tf" => self.set_font(&operation, resources, &mut state),
+                "Tf" => {
+                    let font = named(self.doc, resources, b"Font", &operation);
+                    state.font = font.and_then(|font| font.as_dict().ok());
+                    state.size = argument(&operation, 1);
+                }
                 "Do" => {
                     let form = self.form(&operation, resources);
                     // Its other operands may be big, and the form has operations of its own.
@@ -261,14 +264,25 @@ impl<'a> Pages<'a> {
         Ok(())
     }
 
-    /// The form `Do` draws: it is not a picture and is not being drawn already.
-    fn form(&self, operation: &Operation, resources: Option<&'a Dictionary>) -> Option<&'a Stream> {
-        let form = named(self.doc, resources, b"XObject", operation)?;
-        let form = form.as_stream().ok()?;
+    /// The form `Do` draws: it is not a picture and is not being drawn already. The page says so
+    /// when the form is lost or stands too deep in others.
+    fn form(
+        &mut self,
+        operation: &Operation,
+        resources: Option<&'a Dictionary>,
+    ) -> Option<&'a Stream> {
+        let form = named(self.doc, resources, b"XObject", operation);
+        let Some(form) = form.and_then(|form| form.as_stream().ok()) else {
+            self.page.missing = Some(Missing::Damaged);
+            return None;
+        };
         let kind = form.dict.get(b"Subtype").and_then(Object::as_name);
         let may_draw = kind.is_ok_and(|kind| kind == b"Form")
-            && self.forms.len() < MAX_FORMS
             && !self.forms.contains(&std::ptr::from_ref(form));
+        if may_draw && self.forms.len() >= MAX_FORMS {
+            self.page.missing = Some(Missing::TooBig);
+            return None;
+        }
         may_draw.then_some(form)
     }
 
@@ -277,7 +291,7 @@ impl<'a> Pages<'a> {
         &mut self,
         form: &'a Stream,
         resources: Option<&'a Dictionary>,
-        state: &State,
+        state: &State<'a>,
     ) -> Result<(), Stop> {
         let doc = self.doc;
         let Some(content) = self.unpack(Ok(form), MAX_DRAWING_BYTES) else {
@@ -294,27 +308,6 @@ impl<'a> Pages<'a> {
         self.draw(content, own.or(resources), inner)?;
         self.forms.pop();
         Ok(())
-    }
-
-    fn set_font(
-        &mut self,
-        operation: &Operation,
-        resources: Option<&'a Dictionary>,
-        state: &mut State,
-    ) {
-        let doc = self.doc;
-        state.size = argument(operation, 1);
-        let dict = named(doc, resources, b"Font", operation).and_then(|o| o.as_dict().ok());
-        if self.fonts.len() >= MAX_FONTS {
-            self.fonts.clear();
-        }
-        state.font = dict.map(|dict| {
-            let font = self
-                .fonts
-                .entry(std::ptr::from_ref(dict))
-                .or_insert_with(|| Rc::new(Font::new(doc, dict)));
-            Rc::clone(font)
-        });
     }
 
     /// The operations that set how and where the next string goes; `false`: it is none of them.
@@ -391,9 +384,11 @@ impl<'a> Pages<'a> {
     }
 
     fn show(&mut self, bytes: &[u8], state: &State) {
+        let (doc, stop) = (self.doc, self.stop);
+        let font = state.font.map(|dict| self.fonts.get(doc, dict, stop));
         let mut text = String::new();
-        match &state.font {
-            Some(font) => font.decode(bytes, &mut text, MAX_PAGE_TEXT),
+        match &font {
+            Some(font) => font.decode(bytes, &mut text, MAX_PAGE_TEXT, stop),
             None if bytes.is_empty() => {}
             None => text.push(UNKNOWN),
         }
@@ -408,8 +403,8 @@ impl<'a> Pages<'a> {
             self.separate(start, size, &text);
             self.write(&text);
         }
-        if let Some(font) = &state.font {
-            let room = font.room(bytes);
+        if let Some(font) = &font {
+            let room = font.room(bytes, stop);
             let gaps = room.glyphs as f32 * state.letter_gap + room.spaces as f32 * state.word_gap;
             self.advance((room.width * state.size + gaps) * state.stretch);
         }
@@ -462,7 +457,9 @@ impl<'a> Pages<'a> {
         };
         let out = &mut self.page.text;
         if gap == '\n' {
-            out.truncate(out.trim_end_matches([' ', '\t']).len());
+            // A no-break space at the end of a line too.
+            let blank = |c: char| c != '\n' && c.is_whitespace();
+            out.truncate(out.trim_end_matches(blank).len());
         }
         let spaced = gap != '\n' && next.starts_with(char::is_whitespace);
         if !out.is_empty() && !out.ends_with(char::is_whitespace) && !spaced {

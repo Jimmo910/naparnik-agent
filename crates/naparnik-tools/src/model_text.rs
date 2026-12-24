@@ -155,7 +155,7 @@ pub(crate) fn read_timed_out(path: &str, secs: u64) -> String {
 }
 
 /// Each line below that stands among the pages of a PDF begins with this, and no line of the
-/// document does.
+/// document does, nor with something that looks the same.
 pub(crate) const PDF_OURS: &str = "---";
 
 pub(crate) const PDF_PAGE_EMPTY: &str = "--- no text on this page";

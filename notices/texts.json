@@ -4940,6 +4940,15 @@
     "\n",
     "at your option.\n"
   ],
+  "4d425ef947339a6c9970ebbe9e3b77ee46b1dfe7f5e1255b29123d6ef2871522": [
+    "This file and the 14 PostScript(R) AFM files it accompanies may be used, copied, \n",
+    "and distributed for any purpose and without charge, with or without modification, \n",
+    "provided that all copyright notices are retained; that the AFM files are not \n",
+    "distributed without this file; that all modifications to this file or any of \n",
+    "the AFM files are prominently noted in the modified file(s); and that this \n",
+    "paragraph is not modified. Adobe Systems has no responsibility or obligation \n",
+    "to support the use of the AFM files.\n"
+  ],
   "4d47757225a7127c4e254ebe801cd15d7f9e1dcf41d38522eb7fea7b737402b3": [
     "// Copyright 2018-2025 Brian Smith.\n",
     "//\n",
@@ -7232,6 +7241,9 @@
     "OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR\n",
     "IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER\n",
     "DEALINGS IN THE SOFTWARE.\n"
+  ],
+  "70b5af81443bebbb5b3b5f26b81b8a42471ebb3beffbc1734daaa66da515e328": [
+    "Notice Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.Times is a trademark of Linotype-Hell AG and/or its subsidiaries.\n"
   ],
   "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9": [
     "Copyright (c) 2022-2026 The RustCrypto Project Developers\n",
@@ -15299,6 +15311,42 @@
     "See the License for the specific language governing permissions and\n",
     "limitations under the License.\n"
   ],
+  "cdb6b2a4e60de61211f8759676ea2251ed3a42d0d3d7b4e83eaccf4af1c15472": [
+    "# -----------------------------------------------------------\n",
+    "# Copyright 2002-2019 Adobe (http://www.adobe.com/).\n",
+    "#\n",
+    "# Redistribution and use in source and binary forms, with or\n",
+    "# without modification, are permitted provided that the\n",
+    "# following conditions are met:\n",
+    "#\n",
+    "# Redistributions of source code must retain the above\n",
+    "# copyright notice, this list of conditions and the following\n",
+    "# disclaimer.\n",
+    "#\n",
+    "# Redistributions in binary form must reproduce the above\n",
+    "# copyright notice, this list of conditions and the following\n",
+    "# disclaimer in the documentation and/or other materials\n",
+    "# provided with the distribution.\n",
+    "#\n",
+    "# Neither the name of Adobe nor the names of its contributors\n",
+    "# may be used to endorse or promote products derived from this\n",
+    "# software without specific prior written permission.\n",
+    "#\n",
+    "# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND\n",
+    "# CONTRIBUTORS \"AS IS\" AND ANY EXPRESS OR IMPLIED WARRANTIES,\n",
+    "# INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF\n",
+    "# MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE\n",
+    "# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR\n",
+    "# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,\n",
+    "# SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT\n",
+    "# NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;\n",
+    "# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)\n",
+    "# HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN\n",
+    "# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR\n",
+    "# OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS\n",
+    "# SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.\n",
+    "# -----------------------------------------------------------\n"
+  ],
   "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b": [
     "Copyright (c) 2015-2018 The winapi-rs Developers\n",
     "\n",
@@ -18697,6 +18745,9 @@
     "OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR\n",
     "IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER\n",
     "DEALINGS IN THE SOFTWARE.\n"
+  ],
+  "feebeb90762d7a3a9d60bf5a6feb8e2d68741c89b3e9c23ea2eeaaa3a40f4eac": [
+    "Notice Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.  All Rights Reserved.Helvetica is a trademark of Linotype-Hell AG and/or its subsidiaries.\n"
   ],
   "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2": [
     "Copyright (c) 2016 Amanieu d'Antras\n",

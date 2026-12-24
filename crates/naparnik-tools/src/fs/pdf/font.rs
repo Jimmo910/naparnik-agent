@@ -1,9 +1,11 @@
 //! A font of a PDF as far as text needs it: which characters its codes stand for, and how wide
 //! they are (a gap between two pieces of text is a space only when it is wider than the text).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use lopdf::{Dictionary, Document, Object};
+use tokio_util::sync::CancellationToken;
 
 use super::cmap::{self, CharMap};
 use super::signs::{self, Signs};
@@ -16,9 +18,51 @@ const MAX_CMAP_BYTES: usize = 1024 * 1024;
 /// Most widths read for one font: twice the codes there are. The list may name the same long
 /// array again and again.
 const MAX_WIDTHS: usize = 1 << 17;
+/// About what one width takes in the map.
+const WIDTH_BYTES: usize = 32;
+/// Most fonts kept at a time.
+const MAX_FONTS: usize = 32;
+/// About the most memory the kept fonts take together; the largest single one takes some 10 MB.
+const MAX_FONTS_BYTES: usize = 64 * 1024 * 1024;
 /// The width of a character the font says nothing about, in thousandths of the font size, for a
 /// font with two-byte codes (the default of the format).
 const USUAL_WIDE: f32 = 1000.0;
+
+/// The fonts of a call that were read already. Nothing else holds a font for longer than one
+/// string, so these limits are those of all fonts.
+#[derive(Default)]
+pub(super) struct Fonts {
+    /// By the address of the font's dictionary, which lives as long as the document.
+    kept: HashMap<*const Dictionary, Rc<Font>>,
+    size: usize,
+}
+
+impl Fonts {
+    pub(super) fn get(
+        &mut self,
+        doc: &Document,
+        dict: &Dictionary,
+        stop: &CancellationToken,
+    ) -> Rc<Font> {
+        let key = std::ptr::from_ref(dict);
+        if let Some(font) = self.kept.get(&key) {
+            return Rc::clone(font);
+        }
+        let font = Rc::new(Font::new(doc, dict, stop));
+        self.keep(key, &font, font.size());
+        font
+    }
+
+    /// Without room for one more all others go: they can be read again.
+    fn keep(&mut self, key: *const Dictionary, font: &Rc<Font>, size: usize) {
+        if self.kept.len() >= MAX_FONTS || self.size + size > MAX_FONTS_BYTES {
+            self.kept.clear();
+            self.size = 0;
+        }
+        self.kept.insert(key, Rc::clone(font));
+        self.size += size;
+    }
+}
 
 /// What the codes stand for.
 enum Codes {
@@ -51,21 +95,37 @@ pub(super) struct Room {
 }
 
 impl Font {
-    pub(super) fn new(doc: &Document, dict: &Dictionary) -> Self {
+    /// After the `stop` only a part of it is read, and nobody asks for more.
+    pub(super) fn new(doc: &Document, dict: &Dictionary, stop: &CancellationToken) -> Self {
         let table = dict.get_deref(b"ToUnicode", doc);
         let table = table
             .and_then(Object::as_stream)
             .and_then(|table| table.get_plain_content_with_limit(MAX_CMAP_BYTES))
             .ok()
-            .and_then(|table| CharMap::read(&table));
+            .and_then(|table| CharMap::read(&table, stop));
         if is_kind(dict, b"Type0") {
-            Self::wide(doc, dict, table)
+            Self::wide(doc, dict, table, stop)
         } else {
-            Self::simple(doc, dict, table.as_ref())
+            Self::simple(doc, dict, table.as_ref(), stop)
         }
     }
 
-    fn wide(doc: &Document, dict: &Dictionary, table: Option<CharMap>) -> Self {
+    /// About how many bytes of memory it takes.
+    fn size(&self) -> usize {
+        let codes = match &self.codes {
+            Codes::OneByte(signs) => signs::size(signs),
+            Codes::Table { table, .. } => table.size(),
+            Codes::Utf16 | Codes::Unknown => 0,
+        };
+        codes + self.widths.len() * WIDTH_BYTES
+    }
+
+    fn wide(
+        doc: &Document,
+        dict: &Dictionary,
+        table: Option<CharMap>,
+        stop: &CancellationToken,
+    ) -> Self {
         let encoding = dict.get_deref(b"Encoding", doc).and_then(Object::as_name);
         let encoding = encoding.unwrap_or_default();
         let codes = match table {
@@ -82,13 +142,18 @@ impl Font {
             widths: BTreeMap::new(),
             usual: USUAL_WIDE,
         };
-        font.read_wide(doc, dict);
+        font.read_wide(doc, dict, stop);
         font
     }
 
-    fn simple(doc: &Document, dict: &Dictionary, table: Option<&CharMap>) -> Self {
-        let signs = signs::of(doc, dict, table);
-        let base = name(dict, b"BaseFont").unwrap_or_default();
+    fn simple(
+        doc: &Document,
+        dict: &Dictionary,
+        table: Option<&CharMap>,
+        stop: &CancellationToken,
+    ) -> Self {
+        let signs = signs::of(doc, dict, table, stop);
+        let base = signs::base_font(dict);
         let usual = |sign: &Option<String>| signs::usual_width(base, sign.as_deref());
         let usual = signs.iter().map(usual);
         let widths = (0..).zip(usual).map(|(code, width)| (code, (code, width)));
@@ -102,12 +167,20 @@ impl Font {
         font
     }
 
-    /// Adds the characters of `bytes` to `out`, until there are `most` bytes of them.
-    pub(super) fn decode(&self, bytes: &[u8], out: &mut String, most: usize) {
+    /// Adds the characters of `bytes` to `out`, until there are `most` bytes of them or the
+    /// `stop` comes: one string may be a whole drawing.
+    pub(super) fn decode(
+        &self,
+        bytes: &[u8],
+        out: &mut String,
+        most: usize,
+        stop: &CancellationToken,
+    ) {
+        let ends = |out: &String| out.len() >= most || stop.is_cancelled();
         match &self.codes {
             Codes::OneByte(signs) => {
                 for &code in bytes {
-                    if out.len() >= most {
+                    if ends(out) {
                         return;
                     }
                     add(out, signs[usize::from(code)].as_deref());
@@ -115,7 +188,7 @@ impl Font {
             }
             Codes::Table { table, two_bytes } => {
                 let mut rest = bytes;
-                while !rest.is_empty() && out.len() < most {
+                while !rest.is_empty() && !ends(out) {
                     let length = if *two_bytes {
                         2
                     } else {
@@ -133,6 +206,9 @@ impl Font {
                     _ => UNKNOWN as u16,
                 });
                 for sign in char::decode_utf16(units) {
+                    if ends(out) {
+                        return;
+                    }
                     let sign = sign.ok().map(String::from);
                     add(out, sign.as_deref());
                 }
@@ -142,7 +218,8 @@ impl Font {
         }
     }
 
-    pub(super) fn room(&self, bytes: &[u8]) -> Room {
+    /// Until the `stop`, like [`Font::decode`].
+    pub(super) fn room(&self, bytes: &[u8], stop: &CancellationToken) -> Room {
         let step = if self.two_bytes { 2 } else { 1 };
         let mut room = Room {
             width: 0.0,
@@ -150,6 +227,9 @@ impl Font {
             spaces: 0,
         };
         for code in bytes.chunks(step) {
+            if stop.is_cancelled() {
+                break;
+            }
             let code = code.iter().fold(0, |all, &b| (all << 8) | u16::from(b));
             room.width += self.width(code) / 1000.0;
             room.glyphs += 1;
@@ -186,7 +266,7 @@ impl Font {
 
     /// `/W` and `/DW` of the font behind one with two-byte codes. `/W` mixes two forms:
     /// `first [w1 w2 ...]` and `first last w`.
-    fn read_wide(&mut self, doc: &Document, dict: &Dictionary) {
+    fn read_wide(&mut self, doc: &Document, dict: &Dictionary, stop: &CancellationToken) {
         let behind = dict
             .get_deref(b"DescendantFonts", doc)
             .and_then(Object::as_array)
@@ -203,7 +283,8 @@ impl Font {
             return;
         };
         let mut left = MAX_WIDTHS;
-        let mut rest = list.iter().filter_map(|o| doc.dereference(o).ok());
+        let list = list.iter().take_while(|_| !stop.is_cancelled());
+        let mut rest = list.filter_map(|o| doc.dereference(o).ok());
         while let (Some((_, first)), Some((_, second))) = (rest.next(), rest.next()) {
             let Some(first) = code(first).filter(|_| left > 0) else {
                 return;
@@ -265,4 +346,62 @@ fn code(object: &Object) -> Option<u16> {
 
 pub(super) fn number(doc: &Document, object: &Object) -> Option<f32> {
     doc.dereference(object).ok()?.1.as_float().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use lopdf::{Stream, dictionary};
+
+    use super::*;
+
+    fn font(kind: &str, table: &str) -> Font {
+        let mut doc = Document::new();
+        let table = Stream::new(dictionary! {}, table.as_bytes().to_vec());
+        let table = doc.add_object(table);
+        let dict = dictionary! { "Subtype" => kind, "ToUnicode" => table };
+        Font::new(&doc, &dict, &CancellationToken::new())
+    }
+
+    /// What a string of a million codes gives when the reading is stopped before it.
+    #[test]
+    fn a_long_string_is_not_read_after_the_stop() {
+        let bytes = vec![1; 1_000_000];
+        let (go, stop) = (CancellationToken::new(), CancellationToken::new());
+        stop.cancel();
+        let table = "beginbfchar <01> <0041> <0101> <0041> endbfchar";
+        for font in [font("Type0", table), font("Type1", table)] {
+            let mut text = String::new();
+            font.decode(&bytes, &mut text, 100, &go);
+            assert_eq!(text.len(), 100);
+            assert!(font.room(&bytes, &go).glyphs >= 500_000);
+            text.clear();
+            font.decode(&bytes, &mut text, 100, &stop);
+            assert_eq!(text, "");
+            assert_eq!(font.room(&bytes, &stop).glyphs, 0);
+        }
+    }
+
+    #[test]
+    fn one_entry_for_every_code_does_not_make_a_big_font() {
+        let text = "0041".repeat(256);
+        let table = format!("beginbfrange <00> <FF> <{text}> endbfrange");
+        let size = font("Type1", &table).size();
+        assert!((65_536..300_000).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn the_kept_fonts_have_a_largest_size_and_number() {
+        let font = Rc::new(font("Type0", ""));
+        let dicts = vec![Dictionary::new(); MAX_FONTS + 1];
+        let mut fonts = Fonts::default();
+        for (dict, kept) in dicts.iter().zip([1, 2, 1]) {
+            fonts.keep(dict, &font, 30 << 20);
+            assert_eq!((fonts.kept.len(), fonts.size), (kept, kept * (30 << 20)));
+        }
+        let mut fonts = Fonts::default();
+        for dict in &dicts {
+            fonts.keep(dict, &font, 1);
+        }
+        assert_eq!(fonts.kept.len(), 1);
+    }
 }

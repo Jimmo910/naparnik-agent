@@ -362,6 +362,50 @@ async fn the_lists_of_a_font_do_not_hold_the_reader() {
     assert_eq!(shown(wide, &more, "00410042").await, "AB\nAB");
 }
 
+/// One entry of a table gives hundreds of kilobytes to each code of its range: with one-byte codes
+/// that is far over 100 MB for a font, with two-byte ones each code of a string takes long.
+#[tokio::test]
+async fn a_long_entry_of_a_character_table_is_not_used() {
+    let long = "4141".repeat(200_000);
+    let table = stream("", &format!("beginbfrange <00> <FF> <{long}> endbfrange"));
+    let font = "/Subtype /TrueType /BaseFont /Test /FontDescriptor 6 0 R /ToUnicode 8 0 R";
+    let more = [
+        "<< /Type /FontDescriptor /Flags 4 /FontFile2 7 0 R >>".to_owned(),
+        stream("", "a font"),
+        table,
+    ];
+    assert_eq!(shown(font, &more, "010203").await, UNREADABLE);
+    let wide = "/Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /DescendantFonts [6 0 R] \
+         /ToUnicode 7 0 R";
+    let more = [
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Test >>".to_owned(),
+        stream(
+            "",
+            &format!("beginbfrange <0000> <FFFF> <FFFD{long}> endbfrange"),
+        ),
+    ];
+    let codes = "0041".repeat(100_000);
+    assert_eq!(shown(wide, &more, &codes).await, UNREADABLE);
+}
+
+#[tokio::test]
+async fn text_that_a_table_gives_as_control_characters_is_no_scan() {
+    let font = "/Subtype /TrueType /BaseFont /Test /FontDescriptor 6 0 R /ToUnicode 8 0 R";
+    let more = [
+        "<< /Type /FontDescriptor /Flags 4 /FontFile2 7 0 R >>".to_owned(),
+        stream("", "a font"),
+        stream("", "beginbfrange <01> <05> <0001> endbfrange"),
+    ];
+    assert_eq!(shown(font, &more, "010203").await, UNREADABLE);
+}
+
+#[tokio::test]
+async fn a_line_that_ends_in_a_no_break_space_ends() {
+    let table = "beginbfchar <01> <0041> <02> <00A0> endbfchar";
+    let font = "/Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R";
+    assert_eq!(shown(font, &[stream("", table)], "0102").await, "A\nA");
+}
+
 #[tokio::test]
 async fn words_stay_apart_in_a_common_font_without_widths() {
     let (_dir, ctx) = setup();
@@ -371,11 +415,58 @@ async fn words_stay_apart_in_a_common_font_without_widths() {
     assert!(out.ends_with("\nlittle word"), "{out}");
 }
 
+const DAMAGED: &str = "--- this page is incomplete: a part of it is damaged and could not be read";
+
+#[tokio::test]
+async fn a_page_that_is_not_in_the_file_is_not_said_to_be_empty() {
+    let (_dir, ctx) = setup();
+    // The object 9 is not there, the object 5 is no page.
+    for lost in [9, 5] {
+        let file = file_of(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            format!("<< /Type /Pages /Count 2 /Kids [3 0 R {lost} 0 R] >>"),
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 6 0 R >> >> >>"
+                .to_owned(),
+            stream("", &line("text")),
+            "(a string)".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ]);
+        assert_eq!(
+            ok(&ctx, &file, json!({})).await,
+            format!("--- page 1 of 2 ---\ntext\n--- page 2 of 2 ---\n{DAMAGED}"),
+            "{lost}"
+        );
+        assert_eq!(
+            ok(&ctx, &file, json!({"offset": 2})).await,
+            format!("--- page 2 of 2 ---\n{DAMAGED}"),
+            "{lost}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_form_that_is_not_in_the_file_is_said_to_be_missing() {
+    let (_dir, ctx) = setup();
+    let page = format!("{} /Lost Do", line("text"));
+    assert_eq!(
+        ok(&ctx, &pdf(&[&page]), json!({})).await,
+        format!("--- page 1 of 1 ---\ntext\n{DAMAGED}")
+    );
+}
+
+#[tokio::test]
+async fn a_pdf_may_have_other_bytes_before_its_header() {
+    let (_dir, ctx) = setup();
+    for before in [b"\xEF\xBB\xBF\n".as_slice(), b"from a printer \0\n"] {
+        let file = [before, &pdf(&[&line("text")])].concat();
+        let out = ok(&ctx, &file, json!({})).await;
+        assert_eq!(out, "--- page 1 of 1 ---\ntext");
+    }
+}
+
 #[tokio::test]
 async fn a_damaged_page_keeps_what_was_read_and_says_so() {
     let (_dir, ctx) = setup();
-    const DAMAGED: &str =
-        "--- this page is incomplete: a part of it is damaged and could not be read";
     let before = line("before");
     let stray = format!("{before} ) {}", line("lost"));
     let unfinished = format!("{before} [(lost) 12");

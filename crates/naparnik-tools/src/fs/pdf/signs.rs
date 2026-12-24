@@ -3,6 +3,7 @@
 //! unknown, and the other codes of the font are still read.
 
 use lopdf::{Dictionary, Document, Encoding, Object, Stream, dictionary};
+use tokio_util::sync::CancellationToken;
 
 use super::cmap::{CharMap, Token, Tokens};
 use super::font::{is_kind, name};
@@ -28,9 +29,15 @@ const MAX_NAME: usize = 100;
 /// The flag of a font with signs of its own instead of Latin letters.
 const SYMBOLIC: i64 = 4;
 
-/// The signs of the font `dict`: from its table of characters, else from its encoding.
-pub(super) fn of(doc: &Document, dict: &Dictionary, table: Option<&CharMap>) -> Signs {
-    let mut signs = encoded(doc, dict);
+/// The signs of the font `dict`: from its table of characters, else from its encoding. After the
+/// `stop` the lists of the file are not read on.
+pub(super) fn of(
+    doc: &Document,
+    dict: &Dictionary,
+    table: Option<&CharMap>,
+    stop: &CancellationToken,
+) -> Signs {
+    let mut signs = encoded(doc, dict, stop);
     if let Some(table) = table {
         for (code, sign) in (0..).zip(&mut signs) {
             // Many programs write the one-byte codes of these fonts with two bytes in the table.
@@ -42,26 +49,38 @@ pub(super) fn of(doc: &Document, dict: &Dictionary, table: Option<&CharMap>) -> 
     signs
 }
 
+/// About how many bytes of memory they take.
+pub(super) fn size(signs: &Signs) -> usize {
+    let texts = signs.iter().flatten().map(String::len);
+    size_of_val(signs.as_slice()) + texts.sum::<usize>()
+}
+
+/// The name of the font, without its end when it is too long for a name.
+pub(super) fn base_font(dict: &Dictionary) -> &[u8] {
+    let base = name(dict, b"BaseFont").unwrap_or_default();
+    &base[..base.len().min(MAX_NAME)]
+}
+
 fn unknown() -> Signs {
     vec![None; 256]
 }
 
-fn encoded(doc: &Document, dict: &Dictionary) -> Signs {
+fn encoded(doc: &Document, dict: &Dictionary, stop: &CancellationToken) -> Signs {
     match dict.get_deref(b"Encoding", doc) {
         Ok(Object::Name(encoding)) => named(doc, encoding),
         Ok(Object::Dictionary(encoding)) => {
             let base = encoding.get_deref(b"BaseEncoding", doc);
             let mut signs = match base.and_then(Object::as_name) {
                 Ok(base) => named(doc, base),
-                Err(_) => built_in(doc, dict),
+                Err(_) => built_in(doc, dict, stop),
             };
             let changes = encoding.get_deref(b"Differences", doc);
             if let Ok(changes) = changes.and_then(Object::as_array) {
-                change(doc, &mut signs, changes);
+                change(doc, &mut signs, changes, stop);
             }
             signs
         }
-        _ => built_in(doc, dict),
+        _ => built_in(doc, dict, stop),
     }
 }
 
@@ -88,9 +107,12 @@ fn named(doc: &Document, encoding: &[u8]) -> Signs {
 }
 
 /// `/Differences`: `code /name /name ...`, the names for the codes from this one on.
-fn change(doc: &Document, signs: &mut Signs, changes: &[Object]) {
+fn change(doc: &Document, signs: &mut Signs, changes: &[Object], stop: &CancellationToken) {
     let mut code = 0;
     for change in changes.iter().take(MAX_CHANGES) {
+        if stop.is_cancelled() {
+            return;
+        }
         match doc.dereference(change) {
             Ok((_, Object::Integer(at))) => code = usize::try_from(*at).unwrap_or(usize::MAX),
             Ok((_, Object::Name(name))) => {
@@ -107,19 +129,19 @@ fn change(doc: &Document, signs: &mut Signs, changes: &[Object]) {
 /// The signs of a font that names no encoding: those of its program, which can be read only in
 /// the oldest format of fonts; a font that is not in the file is one with Latin letters, unless it
 /// is known not to be.
-fn built_in(doc: &Document, dict: &Dictionary) -> Signs {
+fn built_in(doc: &Document, dict: &Dictionary, stop: &CancellationToken) -> Signs {
     let descriptor = dict.get_deref(b"FontDescriptor", doc);
     let descriptor = descriptor.and_then(Object::as_dict).ok();
     let part = |key: &[u8]| descriptor?.get_deref(key, doc).ok();
     if let Some(program) = part(b"FontFile").and_then(|program| program.as_stream().ok()) {
-        return of_program(doc, program);
+        return of_program(doc, program, stop);
     }
     let flags = part(b"Flags").and_then(|flags| flags.as_i64().ok());
     let latin = !is_kind(dict, b"Type3")
         && part(b"FontFile2").is_none()
         && part(b"FontFile3").is_none()
         && flags.unwrap_or(0) & SYMBOLIC == 0
-        && !has_own_signs(name(dict, b"BaseFont").unwrap_or_default());
+        && !has_own_signs(base_font(dict));
     if latin {
         named(doc, STANDARD)
     } else {
@@ -141,12 +163,12 @@ fn has(text: &[u8], part: &[u8]) -> bool {
 
 /// The encoding in the readable part of a Type 1 font: `/Encoding StandardEncoding def` or
 /// `/Encoding 256 array ... dup 65 /A put ... def`.
-fn of_program(doc: &Document, program: &Stream) -> Signs {
+fn of_program(doc: &Document, program: &Stream, stop: &CancellationToken) -> Signs {
     let mut signs = unknown();
     let Ok(program) = program.get_plain_content_with_limit(MAX_FONT_BYTES) else {
         return signs;
     };
-    let mut words = Tokens(&program);
+    let mut words = Tokens::new(&program, stop);
     let start = words.find(|word| matches!(word, Token::Word(b"/Encoding" | b"eexec")));
     if start != Some(Token::Word(b"/Encoding")) {
         return signs;
@@ -186,7 +208,8 @@ fn glyph(doc: &Document, name: &[u8]) -> Option<String> {
     one(name).or_else(|| name.split('_').map(one).collect())
 }
 
-/// By the list of names in the library, which it shows only through a font.
+/// By the list of names in the library, which it shows only through a font. Most of it is the
+/// Adobe Glyph List, whose licence is among the notices of a release.
 fn listed(doc: &Document, name: &str) -> Option<String> {
     let name = Object::Name(name.as_bytes().to_vec());
     let font = dictionary! {
@@ -236,7 +259,9 @@ pub(super) fn usual_width(font: &[u8], sign: Option<&str>) -> f32 {
     f32::from(width.unwrap_or(500))
 }
 
-/// The widths of the characters from the space to `~`.
+/// The widths of the characters from the space to `~`: those (`WX`) of `Helvetica.afm` and
+/// `Times-Roman.afm`, which Adobe published for the standard fonts of PDF. Their notice is among
+/// the notices of a release.
 const HELVETICA: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
     556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
@@ -275,6 +300,30 @@ mod tests {
         ] {
             assert_eq!(glyph(&doc, name.as_bytes()).as_deref(), sign, "{name}");
         }
+    }
+
+    #[test]
+    fn the_lists_are_not_read_after_the_stop() {
+        let mut doc = Document::new();
+        let program = b"/Encoding 256 array dup 1 /A put def".to_vec();
+        let program = doc.add_object(Stream::new(dictionary! {}, program));
+        let changes = vec![Object::Integer(2), Object::Name(b"B".to_vec())];
+        let dict = dictionary! {
+            "FontDescriptor" => dictionary! { "FontFile" => program },
+            "Encoding" => dictionary! { "Differences" => changes },
+        };
+        let stop = CancellationToken::new();
+        let known = |stop| of(&doc, &dict, None, stop).into_iter().flatten().count();
+        assert_eq!(known(&stop), 2);
+        stop.cancel();
+        assert_eq!(known(&stop), 0);
+    }
+
+    #[test]
+    fn a_name_of_a_font_has_a_longest_length() {
+        let name = [vec![b'a'; MAX_NAME], b"Courier".to_vec()].concat();
+        let dict = dictionary! { "BaseFont" => Object::Name(name) };
+        assert_eq!(base_font(&dict), [b'a'; MAX_NAME]);
     }
 
     #[test]

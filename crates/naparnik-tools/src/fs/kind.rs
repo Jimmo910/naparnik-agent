@@ -6,9 +6,13 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// How much of the start of a file is looked at.
-const HEAD: u64 = 32;
-/// The same for a file that begins like a PDF: its streams have NUL bytes, a text has none.
+/// How much of the start of a file is looked at: other bytes may stand before the header of a PDF.
+const HEAD: u64 = 1024;
+/// Where a picture has its first NUL byte at the latest: a JPEG that begins with a description in
+/// XML has it after the address of the format.
+const PICTURE_HEAD: usize = 64;
+/// How much of a file with the header of a PDF is looked at: its streams have NUL bytes, a text
+/// has none.
 const PDF_HEAD: u64 = 64 * 1024;
 /// How much of the end of such a file is searched for the place of its table of objects.
 const PDF_TAIL: u64 = 2048;
@@ -40,13 +44,16 @@ pub(super) fn of(abs: &Path) -> Kind {
 
 fn look(file: &mut (impl Read + Seek)) -> io::Result<Kind> {
     let head = at_most(file, HEAD)?;
-    Ok(if is_picture(&head) {
-        Kind::Picture
-    } else if begins_like_pdf(&head) && is_pdf(file)? {
-        Kind::Pdf
-    } else {
-        Kind::Text
-    })
+    if is_picture(&head[..head.len().min(PICTURE_HEAD)]) {
+        return Ok(Kind::Picture);
+    }
+    let is_pdf = match pdf_header(&head) {
+        Some(Header::First) => has_nul(file)? || names_table(file)?,
+        // A program that writes PDF files has their header and their end in its text.
+        Some(Header::Later) => has_nul(file)?,
+        None => false,
+    };
+    Ok(if is_pdf { Kind::Pdf } else { Kind::Text })
 }
 
 fn at_most(file: &mut impl Read, most: u64) -> io::Result<Vec<u8>> {
@@ -79,33 +86,47 @@ fn is_bmp(head: &[u8]) -> bool {
         )
 }
 
-/// `%PDF-1.7`.
-fn begins_like_pdf(head: &[u8]) -> bool {
-    head.starts_with(b"%PDF-")
-        && matches!(head.get(5..8), Some([major, b'.', minor])
-            if major.is_ascii_digit() && minor.is_ascii_digit())
+/// Where the header of a PDF stands.
+enum Header {
+    /// At the start, or after a byte order mark and blanks.
+    First,
+    Later,
 }
 
-/// Whether a file that begins like a PDF is one: it is not a text, or its end says where the
-/// table of its objects is. A whole PDF has both or the second, a part of one mostly the first.
-fn is_pdf(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+/// Looks for `%PDF-1.7`.
+fn pdf_header(head: &[u8]) -> Option<Header> {
+    let is_header = |part: &[u8]| {
+        matches!(part, [b'%', b'P', b'D', b'F', b'-', major, b'.', minor]
+            if major.is_ascii_digit() && minor.is_ascii_digit())
+    };
+    let at = head.windows(8).position(is_header)?;
+    let before = &head[..at];
+    let before = before.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(before);
+    Some(if before.trim_ascii().is_empty() {
+        Header::First
+    } else {
+        Header::Later
+    })
+}
+
+/// Whether a file with the header of a PDF is no text. A whole PDF has a NUL byte or the place of
+/// its table ([`names_table`]), mostly both, a part of one mostly the first.
+fn has_nul(file: &mut (impl Read + Seek)) -> io::Result<bool> {
     file.rewind()?;
-    if at_most(file, PDF_HEAD)?.contains(&0) {
-        return Ok(true);
-    }
+    Ok(at_most(file, PDF_HEAD)?.contains(&0))
+}
+
+/// Whether the end of the file says where the table of its objects is: `startxref` and a number.
+fn names_table(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    const KEY: &[u8] = b"startxref";
     let size = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(size.saturating_sub(PDF_TAIL)))?;
-    Ok(names_table(&at_most(file, PDF_TAIL)?))
-}
-
-/// `startxref` and a number after it.
-fn names_table(tail: &[u8]) -> bool {
-    const KEY: &[u8] = b"startxref";
+    let tail = at_most(file, PDF_TAIL)?;
     let at = tail.windows(KEY.len()).rposition(|part| part == KEY);
-    at.is_some_and(|at| {
+    Ok(at.is_some_and(|at| {
         let number = tail[at + KEY.len()..].trim_ascii_start();
         number.first().is_some_and(u8::is_ascii_digit)
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -124,6 +145,7 @@ mod tests {
         for picture in [
             b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(),
             b"\xFF\xD8\xFF\xE0\0\x10JFIF",
+            b"\xFF\xD8\xFF\xE1\x12\x34http://ns.adobe.com/xap/1.0/\0<x:xmpmeta",
             b"GIF87a\x01\0\x01\0\x80\0\0",
             b"GIF89a\x20\x03\x58\x02\xF7\0\0",
             b"RIFF\x24\0\0\0WEBPVP8 ",
@@ -135,6 +157,7 @@ mod tests {
 
     #[test]
     fn a_text_may_begin_like_another_format() {
+        let far = [[b' '; 1024].as_slice(), b"%PDF-1.4 \0"].concat();
         for text in [
             b"".as_slice(),
             b"%PDF",
@@ -148,6 +171,8 @@ mod tests {
             b"text about %PDF-1.7",
             b"%PDF-format examples",
             b"%PDF-1.7 is the first line of a file, and startxref is near its end",
+            b"print(\"%PDF-1.4\")\nprint(\"startxref\")\nprint(\"startxref 0\")",
+            &far,
         ] {
             assert_eq!(kind(text), Kind::Text, "{text:?}");
         }
@@ -159,6 +184,8 @@ mod tests {
         for pdf in [
             b"%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n".as_slice(),
             b"%PDF-1.7\n\0 the rest is lost",
+            b"\xEF\xBB\xBF\r\n%PDF-1.4\n1 0 obj\nendobj\nstartxref\n9\n%%EOF\n",
+            b"X-Header: from a printer\n%PDF-1.7\n\0 the rest",
             &far,
         ] {
             assert_eq!(kind(pdf), Kind::Pdf, "{} bytes", pdf.len());

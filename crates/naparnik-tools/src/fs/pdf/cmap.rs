@@ -4,8 +4,17 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use tokio_util::sync::CancellationToken;
+
 /// Most entries kept: a font with two-byte codes has no more codes.
 const MAX_ENTRIES: usize = 1 << 16;
+/// The longest text of one code, in UTF-16 units, as in the format. A longer one is not kept: a
+/// range would give a copy of it to each of its codes.
+const MAX_UNITS: usize = 256;
+/// Most units kept in one table: two for each code there may be.
+const MAX_TABLE_UNITS: usize = 2 * MAX_ENTRIES;
+/// About what an entry takes besides its units, with the free places of the maps.
+const ENTRY_BYTES: usize = 128;
 /// Most ranges of valid codes kept: they are searched for every code.
 const MAX_CODE_SPACES: usize = 64;
 
@@ -21,13 +30,15 @@ pub(super) struct CharMap {
     ranges: BTreeMap<Code, (u32, Vec<u16>)>,
     /// The first and the last code: each byte of a code is between theirs.
     spaces: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How many units were kept.
+    units: usize,
 }
 
 impl CharMap {
-    /// `None`: `table` has no characters.
-    pub(super) fn read(table: &[u8]) -> Option<Self> {
+    /// `None`: `table` has no characters. After the `stop` the rest of it is not read.
+    pub(super) fn read(table: &[u8], stop: &CancellationToken) -> Option<Self> {
         let mut map = Self::default();
-        let mut tokens = Tokens(table);
+        let mut tokens = Tokens::new(table, stop);
         while let Some(token) = tokens.next() {
             match token {
                 Token::Word(b"begincodespacerange") => map.read_spaces(&mut tokens),
@@ -57,7 +68,13 @@ impl CharMap {
         };
         // Programs write these for a sign they do not know either.
         let known = String::from_utf16(&units).ok()?;
-        (!known.contains(['\0', '\u{FFFD}'])).then_some(known)
+        let nothing = |c: char| c == '\u{FFFD}' || c.is_control() && !"\t\r\n".contains(c);
+        (!known.contains(nothing)).then_some(known)
+    }
+
+    /// About how many bytes of memory it takes.
+    pub(super) fn size(&self) -> usize {
+        self.entries() * ENTRY_BYTES + self.units * size_of::<u16>()
     }
 
     /// How many bytes the code at the start of `bytes` has.
@@ -114,9 +131,9 @@ impl CharMap {
             match tokens.next() {
                 Some(Token::Hex(characters)) => {
                     if let (Some(first), Some(last)) = (first, last)
-                        && self.entries() < MAX_ENTRIES
+                        && let Some(units) = self.units_of(&characters)
                     {
-                        self.ranges.insert(first, (last.1, units(&characters)));
+                        self.ranges.insert(first, (last.1, units));
                     }
                 }
                 Some(Token::Open) => self.read_list(first, last, tokens),
@@ -136,9 +153,24 @@ impl CharMap {
     }
 
     fn keep(&mut self, at: Option<Code>, characters: &[u8]) {
-        if let Some(at) = at.filter(|_| self.entries() < MAX_ENTRIES) {
-            self.chars.insert(at, units(characters));
+        if let Some(at) = at
+            && let Some(units) = self.units_of(characters)
+        {
+            self.chars.insert(at, units);
         }
+    }
+
+    /// The units of an entry; `None`: it is too long, or the table is full.
+    fn units_of(&mut self, characters: &[u8]) -> Option<Vec<u16>> {
+        let count = characters.len().div_ceil(2);
+        let fits = count <= MAX_UNITS
+            && self.units + count <= MAX_TABLE_UNITS
+            && self.entries() < MAX_ENTRIES;
+        if !fits {
+            return None;
+        }
+        self.units += count;
+        Some(units(characters))
     }
 }
 
@@ -168,18 +200,21 @@ pub(super) enum Token<'a> {
     Word(&'a [u8]),
 }
 
-/// The pieces of the rest of a program.
-pub(super) struct Tokens<'a>(pub(super) &'a [u8]);
+/// The pieces of the rest of a program; there are no more after the stop.
+pub(super) struct Tokens<'a> {
+    rest: &'a [u8],
+    stop: &'a CancellationToken,
+}
 
 impl<'a> Iterator for Tokens<'a> {
     type Item = Token<'a>;
 
     fn next(&mut self) -> Option<Token<'a>> {
-        loop {
-            let first = *self.0.first()?;
+        while !self.stop.is_cancelled() {
+            let first = *self.rest.first()?;
             match first {
                 b'%' => _ = self.up_to(|b| matches!(b, b'\r' | b'\n')),
-                b'<' if self.0.get(1) != Some(&b'<') => {
+                b'<' if self.rest.get(1) != Some(&b'<') => {
                     self.drop_byte();
                     let digits = self.up_to(|b| b == b'>');
                     self.drop_byte();
@@ -199,26 +234,31 @@ impl<'a> Iterator for Tokens<'a> {
                 }
                 b if ends_word(b) && b != b'/' => self.drop_byte(),
                 _ => {
-                    let rest = self.0;
+                    let rest = self.rest;
                     self.drop_byte();
                     let more = self.up_to(ends_word).len();
                     return Some(Token::Word(&rest[..=more]));
                 }
             }
         }
+        None
     }
 }
 
 impl<'a> Tokens<'a> {
+    pub(super) fn new(rest: &'a [u8], stop: &'a CancellationToken) -> Self {
+        Self { rest, stop }
+    }
+
     fn drop_byte(&mut self) {
-        self.0 = self.0.get(1..).unwrap_or_default();
+        self.rest = self.rest.get(1..).unwrap_or_default();
     }
 
     /// What stands before the first byte that is an `end`.
     fn up_to(&mut self, end: impl Fn(u8) -> bool) -> &'a [u8] {
-        let length = self.0.iter().position(|&b| end(b));
-        let (taken, rest) = self.0.split_at(length.unwrap_or(self.0.len()));
-        self.0 = rest;
+        let length = self.rest.iter().position(|&b| end(b));
+        let (taken, rest) = self.rest.split_at(length.unwrap_or(self.rest.len()));
+        self.rest = rest;
         taken
     }
 }
@@ -242,9 +282,13 @@ fn hex(digits: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn read(table: &[u8]) -> Option<CharMap> {
+        CharMap::read(table, &CancellationToken::new())
+    }
+
     #[test]
     fn single_codes_ranges_and_lists() {
-        let map = CharMap::read(
+        let map = read(
             b"1 begincodespacerange <00> <7F> <8000> <FFFF> endcodespacerange\n\
               2 beginbfchar <01> <00660069> <02>/space <03><FFFD> endbfchar % <04> <0041>\n\
               2 beginbfrange <8000> <8002> <0410> <8010> <8012> [<0041> <0042>] endbfrange",
@@ -264,14 +308,59 @@ mod tests {
     #[test]
     fn a_table_without_characters_is_none() {
         for table in ["", "begincmap endcmap", "beginbfchar <01", "\u{1}\u{2}"] {
-            assert!(CharMap::read(table.as_bytes()).is_none(), "{table}");
+            assert!(read(table.as_bytes()).is_none(), "{table}");
         }
+    }
+
+    #[test]
+    fn a_control_character_is_no_text() {
+        let map = read(b"beginbfrange <01> <03> <0008> endbfrange").unwrap();
+        assert_eq!(map.get((1, 1)), None);
+        assert_eq!(map.get((1, 2)).as_deref(), Some("\t"));
+    }
+
+    /// An entry of so many units, for each code of its range.
+    fn long(units: usize) -> String {
+        format!("<00> <FF> <{}> ", "0041".repeat(units))
+    }
+
+    #[test]
+    fn the_text_of_a_code_has_a_longest_length() {
+        let whole = read(format!("beginbfrange {}endbfrange", long(256)).as_bytes()).unwrap();
+        assert_eq!(whole.get((1, 0)).unwrap().len(), 256);
+        let longer = "0041".repeat(257);
+        for table in [
+            format!("beginbfrange {}endbfrange", long(257)),
+            format!("beginbfrange <00> <FF> [<{longer}>] endbfrange"),
+            format!("beginbfchar <00> <{longer}> endbfchar"),
+        ] {
+            assert!(read(table.as_bytes()).is_none(), "{}", &table[..30]);
+        }
+    }
+
+    #[test]
+    fn a_table_has_a_largest_size() {
+        let text = "0041".repeat(256);
+        let entries: String = (0..600).map(|n| format!("<{n:04X}> <{text}>")).collect();
+        let map = read(format!("beginbfchar {entries} endbfchar").as_bytes()).unwrap();
+        assert_eq!((map.entries(), map.units), (512, 131_072));
+        assert!(map.get((2, 511)).is_some() && map.get((2, 512)).is_none());
+        assert!(map.size() < 400_000, "{}", map.size());
+    }
+
+    #[test]
+    fn a_table_is_not_read_after_the_stop() {
+        let stop = CancellationToken::new();
+        let table = b"beginbfchar <01> <0041> endbfchar";
+        assert!(CharMap::read(table, &stop).is_some());
+        stop.cancel();
+        assert!(CharMap::read(table, &stop).is_none());
     }
 
     /// Two ranges over all codes of four bytes, one with too short a list.
     #[test]
     fn a_range_costs_the_same_whatever_its_length() {
-        let map = CharMap::read(
+        let map = read(
             b"beginbfrange <00000000> <FFFFFFFF> [<0041> <0042>] \
               <00000002> <FFFFFFFF> <0041> endbfrange",
         )

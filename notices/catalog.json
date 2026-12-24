@@ -1,4 +1,22 @@
 {
+  "Adobe-Core14-AFM@1997": {
+    "files": {
+      "Helvetica.afm / Notice": "feebeb90762d7a3a9d60bf5a6feb8e2d68741c89b3e9c23ea2eeaaa3a40f4eac",
+      "Times-Roman.afm / Notice": "70b5af81443bebbb5b3b5f26b81b8a42471ebb3beffbc1734daaa66da515e328",
+      "readme.txt / Adobe terms": "4d425ef947339a6c9970ebbe9e3b77ee46b1dfe7f5e1255b29123d6ef2871522"
+    },
+    "license": "APAFML",
+    "note": "Only the widths of the ASCII characters of Helvetica and Times-Roman, in naparnik-tools; the AFM files are not distributed.",
+    "source": "https://github.com/matplotlib/matplotlib/tree/8d64f03a1f501ba0019279bf2f8db3930d1fe33f/lib/matplotlib/mpl-data/fonts/pdfcorefonts"
+  },
+  "Adobe-Glyph-List@2.0": {
+    "files": {
+      "glyphlist.txt / header": "cdb6b2a4e60de61211f8759676ea2251ed3a42d0d3d7b4e83eaccf4af1c15472"
+    },
+    "license": "BSD-3-Clause",
+    "note": "Names of glyphs in lopdf 0.48.0 (src/encodings/glyphnames.rs), changed and extended there.",
+    "source": "https://github.com/adobe-type-tools/agl-aglfn/blob/0276763a3cdf204a1badc283d90f5bc7ac13130d/glyphlist.txt"
+  },
   "GCC-runtime@12.2.0": {
     "files": {
       "COPYING.RUNTIME": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
