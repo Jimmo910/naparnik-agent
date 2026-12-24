@@ -4,18 +4,17 @@
 //! The dump of a file is found from the file up (the nearest `Configuration.xml` of a
 //! configuration), so copies of the project and added directories need nothing special. Where a
 //! dump on support keeps its objects there is no other dump: a `Configuration.xml` written there,
-//! by whatever means, does not take them out of it. The
-//! object is found the same way: `Catalogs/X/Forms/F/Ext/Form/Module.bsl` belongs to
-//! `Catalogs/X/Forms/F.xml`, then to `Catalogs/X.xml`; the nearest one with a rule decides.
-//! A command has no file of its own: `Catalogs/X/Commands/C` is described in `Catalogs/X.xml`, like
-//! the attributes and the tabular sections (`parts.rs`).
-//! What is different in the sources of an EDT project is in `edt.rs`.
+//! by whatever means, does not take them out of it. How the object of a file is found is in
+//! `owners.rs`, what its description says in `parts.rs`, what is different in the sources of an EDT
+//! project in `edt.rs`.
 //!
-//! A support file that is there but cannot be read does not switch the guard off: nobody knows what
-//! is locked, so an edit of any object is asked about.
+//! An edit passes without a question only if it is known that it may: a support file or a
+//! description that is there but cannot be read, or contradicts itself, does not switch the guard
+//! off.
 
 mod distr;
 mod edt;
+mod owners;
 mod parse;
 mod parts;
 mod places;
@@ -24,28 +23,24 @@ pub(crate) mod text;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read as _};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use super::xml::{XmlNode, scan};
-use super::{CONFIGURATION_XML, DumpFormat, OnecRoot, RootKind, display_path, label};
+use super::{DumpFormat, OnecRoot, RootKind, display_path, label};
 use crate::config::SupportMode;
 use crate::model_text;
+use owners::{is_of_new, state_of};
 use parse::{Rule, Support};
 pub use places::METADATA_DIRS;
-use places::{EXT, full_name, in_metadata, is_named, is_of_configuration, own_dir, relative};
+use places::{
+    EXT, configuration_file, full_name, in_metadata, is_named, is_of_configuration, own_dir,
+    relative,
+};
 
 const SUPPORT_FILE: &str = "ParentConfigurations.bin";
 /// A support file counts as a locked object of its own: an edit of it could unlock all others.
-const SUPPORT_FILE_IDS: [(&str, u128); 2] = [(SUPPORT_FILE, 0), (edt::DISTR, 1)];
-/// A closed configuration whose own uuid is not known.
-const CONFIGURATION_ID: u128 = u128::MAX;
-/// Kept next to a configuration, these are no part of it.
-const EXTERNAL: [&str; 2] = ["ExternalDataProcessor", "ExternalReport"];
-/// The uuid of an object is at the start of its file.
-const HEAD_BYTES: u64 = 64 * 1024;
+const SUPPORT_FILES: [&str; 2] = [SUPPORT_FILE, edt::DISTR];
 
 /// The support of one object of a configuration on support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +56,9 @@ pub enum ObjectSupport {
     Own,
     /// The support file cannot be read.
     Unknown,
+    /// The support file is read, but not what describes the object: it is missing, damaged or too
+    /// long.
+    Undescribed,
 }
 
 impl ObjectSupport {
@@ -68,7 +66,7 @@ impl ObjectSupport {
     fn guarded(self) -> bool {
         matches!(
             self,
-            Self::Locked | Self::Closed | Self::PartsLocked | Self::Unknown
+            Self::Locked | Self::Closed | Self::PartsLocked | Self::Unknown | Self::Undescribed
         )
     }
 
@@ -81,6 +79,7 @@ impl ObjectSupport {
             Self::Removed => model_text::SUPPORT_REMOVED,
             Self::Own => model_text::SUPPORT_OWN,
             Self::Unknown => model_text::SUPPORT_UNKNOWN,
+            Self::Undescribed => model_text::SUPPORT_UNDESCRIBED,
         }
     }
 }
@@ -88,7 +87,7 @@ impl ObjectSupport {
 /// An object an edit may not change without a question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedObject {
-    /// Its dump as seen from the project, and its uuid.
+    /// Its dump as seen from the project, and what it is there.
     key: ObjectKey,
     /// Its place in the project without the extension: `Catalogs/X`, `src/cf/Catalogs/X`.
     pub name: String,
@@ -113,13 +112,21 @@ pub(crate) fn unsure(objects: &[LockedObject]) -> bool {
     objects.iter().any(|object| {
         matches!(
             object.state,
-            ObjectSupport::Unknown | ObjectSupport::PartsLocked
+            ObjectSupport::Unknown | ObjectSupport::Undescribed | ObjectSupport::PartsLocked
         )
     })
 }
 
 /// The same for a copy of the project; another dump with the same objects has other keys.
-type ObjectKey = (PathBuf, u128);
+type ObjectKey = (PathBuf, ObjectId);
+
+/// How a "yes" about an object is remembered.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ObjectId {
+    Uuid(u128),
+    /// By its place in the dump: a support file, or an object whose uuid is not known.
+    Named(String),
+}
 
 /// What [`SupportLock::check`] found.
 #[derive(Debug, Default)]
@@ -143,7 +150,6 @@ struct Memory {
     /// The objects the user let change.
     agreed: HashSet<ObjectKey>,
     warned: bool,
-    noted: bool,
 }
 
 /// The size and the time of a support file.
@@ -154,20 +160,8 @@ struct Dump<'a> {
     /// The directory with `Catalogs` and the others.
     root: &'a Path,
     format: DumpFormat,
+    /// The uuid of the configuration, if its description can be read.
     configuration: Option<u128>,
-}
-
-/// An object found by the file that describes it.
-struct Described {
-    class: String,
-    id: Option<u128>,
-    name: String,
-}
-
-/// The object a file belongs to.
-struct Owner {
-    id: u128,
-    name: String,
 }
 
 impl SupportLock {
@@ -205,48 +199,19 @@ impl SupportLock {
                 out.warnings.extend(self.warn_once(&dump));
             }
             let place = relative(dump.root, project);
-            self.look(file, &dump, &place, &support, &mut out);
+            let Some(object) = guarded_object(file, &dump, &place, &support) else {
+                continue;
+            };
+            if object.state == ObjectSupport::Undescribed && is_of_new(file, files, &dump, &support)
+            {
+                continue;
+            }
+            let known = out.locked.iter().any(|other| other.key == object.key);
+            if !known && !self.memory().agreed.contains(&object.key) {
+                out.locked.push(object);
+            }
         }
         out
-    }
-
-    /// `place`: the dump as seen from the project.
-    fn look(
-        &self,
-        file: &Path,
-        dump: &Dump<'_>,
-        place: &Path,
-        support: &Support,
-        out: &mut Checked,
-    ) {
-        let object = if let Some((name, id)) = known_support_file(file, dump) {
-            LockedObject {
-                key: (place.to_owned(), id),
-                name: full_name(place, &format!("{}/{name}", own_dir(dump.format))),
-                state: whole(support).unwrap_or(ObjectSupport::Locked),
-            }
-        } else {
-            let owners = owners(file, dump, support);
-            let Some((owner, state)) = decide(&owners, support) else {
-                if of_an_object(file, dump) {
-                    out.warnings.extend(self.note_once(file));
-                }
-                return;
-            };
-            let state = with_parts(state, file, dump, support);
-            if !state.guarded() {
-                return;
-            }
-            LockedObject {
-                key: (place.to_owned(), owner.id),
-                name: full_name(place, &owner.name),
-                state,
-            }
-        };
-        let known = out.locked.iter().any(|other| other.key == object.key);
-        if !known && !self.memory().agreed.contains(&object.key) {
-            out.locked.push(object);
-        }
     }
 
     /// The user let these objects change: no more questions about them in this session.
@@ -260,11 +225,6 @@ impl SupportLock {
         first.then(|| text::support_unknown(&support_file(dump.root, dump.format)))
     }
 
-    fn note_once(&self, file: &Path) -> Option<String> {
-        let first = !std::mem::replace(&mut self.memory().noted, true);
-        first.then(|| text::support_no_owner(file))
-    }
-
     /// The support of the object described by or owning `file`; `None`: its configuration is not on
     /// support, or it is no object of a dump. Reads files.
     pub fn object(&self, file: &Path) -> Option<ObjectSupport> {
@@ -274,9 +234,7 @@ impl SupportLock {
             Support::Absent => None,
             Support::Unknown => Some(ObjectSupport::Unknown),
             Support::Closed | Support::Rules(_) => {
-                let owners = owners(file, &dump, &support);
-                let (_, state) = decide(&owners, &support)?;
-                Some(with_parts(state, file, &dump, &support))
+                state_of(file, &dump, &support).map(|(_, state)| state)
             }
         }
     }
@@ -335,7 +293,9 @@ impl SupportLock {
         let path = support_file(root, format);
         let stamp = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => (meta.len(), meta.modified().ok()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Arc::new(Support::Absent),
+            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(&path) => {
+                return Arc::new(Support::Absent);
+            }
             _ => return Arc::new(Support::Unknown),
         };
         let mut memory = self.memory();
@@ -381,41 +341,37 @@ fn head(path: &Path, limit: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The class and the uuid of the object a Configurator file describes.
-fn described(path: &Path) -> Option<(String, Option<u128>)> {
-    let bytes = head(path, HEAD_BYTES)?;
-    let source = String::from_utf8_lossy(&bytes);
-    let mut found = None;
-    // A head cut inside the file ends in an error: what was read is used.
-    let _ = scan(&source, |node| {
-        let XmlNode::Start { path, attributes } = node else {
-            return ControlFlow::Break(());
-        };
-        match path {
-            [root] if root == "MetaDataObject" => return ControlFlow::Continue(()),
-            [_, class] => found = Some((class.clone(), parts::id_of(attributes))),
-            _ => {}
+/// Something is at `path`, readable or not: also a directory, or a link that leads nowhere, there
+/// or in place of the directory above.
+fn occupied(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let above = path.parent();
+            above.is_some_and(|dir| dir.is_symlink() && !dir.exists())
         }
-        ControlFlow::Break(())
-    });
-    found
+        Err(e) => e.kind() != ErrorKind::NotADirectory,
+    }
 }
 
 fn dumps_at(root: &Path) -> impl Iterator<Item = Dump<'_>> {
-    [dump_at(root), edt::dump_at(root)].into_iter().flatten()
+    let formats = [DumpFormat::Configurator, DumpFormat::Edt];
+    formats
+        .into_iter()
+        .filter_map(move |format| dump_at(root, format))
 }
 
-/// The dump of the Configurator with its root at `root`. A module may be called `Configuration`
-/// too, so the content of the file decides; a broken or missing one does not take the support away.
-fn dump_at(root: &Path) -> Option<Dump<'_>> {
-    let found = described(&root.join(CONFIGURATION_XML));
+/// The dump with its root at `root`. A module may be called `Configuration` too, so the content of
+/// the file decides; a broken or missing one does not take the support away.
+fn dump_at(root: &Path, format: DumpFormat) -> Option<Dump<'_>> {
+    let found = parts::described(&configuration_file(root, format), format);
     let found = found.filter(|(class, _)| class == "Configuration");
-    if found.is_none() && !root.join(EXT).join(SUPPORT_FILE).is_file() {
+    if found.is_none() && !occupied(&support_file(root, format)) {
         return None;
     }
     Some(Dump {
         root,
-        format: DumpFormat::Configurator,
+        format,
         configuration: found.and_then(|(_, id)| id),
     })
 }
@@ -428,30 +384,38 @@ fn title(root: &OnecRoot) -> String {
     display_path(&root.path)
 }
 
-/// The name and the key of `file` if it is a support file of `dump`, also one not written yet.
-fn known_support_file(file: &Path, dump: &Dump<'_>) -> Option<(&'static str, u128)> {
+/// The name of `file` if it is a support file of `dump`, also one not written yet.
+fn known_support_file(file: &Path, dump: &Dump<'_>) -> Option<&'static str> {
     let own = is_of_configuration(file, dump.root, dump.format)
         && file.parent().and_then(Path::parent) == Some(dump.root);
     if !own {
         return None;
     }
-    let mut known = SUPPORT_FILE_IDS.into_iter();
-    known.find(|(name, _)| is_named(file.file_name(), name))
+    let mut known = SUPPORT_FILES.into_iter();
+    known.find(|name| is_named(file.file_name(), name))
 }
 
-/// `file` looks like a part of a metadata object: `Catalogs/X/Ext/...`, or it describes one. In an
-/// EDT project that is everything in `Catalogs/X` but the description, which may be a new one.
-fn of_an_object(file: &Path, dump: &Dump<'_>) -> bool {
-    if !in_metadata(file, dump.root, dump.format) {
-        return false;
-    }
-    let inside = file.strip_prefix(dump.root).unwrap_or(file);
-    match dump.format {
-        DumpFormat::Configurator => {
-            inside.iter().any(|part| is_named(Some(part), EXT)) || described(file).is_some()
-        }
-        DumpFormat::Edt => inside.iter().count() > 2 && !is_named(file.extension(), "mdo"),
-    }
+/// The object of `dump` an edit of `file` is asked about. `place`: the dump as seen from the
+/// project.
+fn guarded_object(
+    file: &Path,
+    dump: &Dump<'_>,
+    place: &Path,
+    support: &Support,
+) -> Option<LockedObject> {
+    let (id, name, state) = if let Some(name) = known_support_file(file, dump) {
+        let id = ObjectId::Named(name.to_owned());
+        let state = whole(support).unwrap_or(ObjectSupport::Locked);
+        (id, format!("{}/{name}", own_dir(dump.format)), state)
+    } else {
+        let (owner, state) = state_of(file, dump, support)?;
+        (owner.id(), owner.name, state)
+    };
+    state.guarded().then(|| LockedObject {
+        key: (place.to_owned(), id),
+        name: full_name(place, &name),
+        state,
+    })
 }
 
 /// The support of every object, if it is the same for all of them.
@@ -460,121 +424,6 @@ fn whole(support: &Support) -> Option<ObjectSupport> {
         Support::Closed => Some(ObjectSupport::Closed),
         Support::Unknown => Some(ObjectSupport::Unknown),
         Support::Absent | Support::Rules(_) => None,
-    }
-}
-
-/// The objects `file` belongs to, the nearest first. A new object of a configuration that is closed
-/// or has an unreadable support file belongs to the configuration.
-fn owners(file: &Path, dump: &Dump<'_>, support: &Support) -> Vec<Owner> {
-    let mut owners = described_owners(file, dump);
-    let metadata = in_metadata(file, dump.root, dump.format);
-    if owners.is_empty() && whole(support).is_some() && metadata {
-        let id = dump.configuration.unwrap_or(CONFIGURATION_ID);
-        owners.push(configuration(id));
-    }
-    owners
-}
-
-/// The owners of `file` found by the files that describe them.
-fn described_owners(file: &Path, dump: &Dump<'_>) -> Vec<Owner> {
-    if is_of_configuration(file, dump.root, dump.format) {
-        return dump.configuration.into_iter().map(configuration).collect();
-    }
-    let found = match dump.format {
-        DumpFormat::Configurator => objects(file, dump.root),
-        DumpFormat::Edt => edt::objects(file, dump.root),
-    };
-    let external = found
-        .iter()
-        .any(|object| EXTERNAL.contains(&object.class.as_str()));
-    if external && !in_metadata(file, dump.root, dump.format) {
-        return Vec::new();
-    }
-    found
-        .into_iter()
-        .filter_map(|object| {
-            Some(Owner {
-                id: object.id?,
-                name: object.name,
-            })
-        })
-        .collect()
-}
-
-/// The object `file` of a Configurator dump describes and those it is in the directories of, the
-/// nearest first.
-fn objects(file: &Path, root: &Path) -> Vec<Described> {
-    let above = file.ancestors().skip(1);
-    let inside = above.take_while(|dir| *dir != root);
-    let inside = inside.map(|dir| {
-        let path = parts::beside(dir);
-        let found = described(&path).or_else(|| parts::command(dir));
-        (path, found)
-    });
-    std::iter::once((file.to_owned(), described(file)))
-        .chain(inside)
-        .filter_map(|(path, found)| {
-            let (class, id) = found?;
-            let name = path.strip_prefix(root).ok()?.with_extension("");
-            let name = display_path(&name);
-            Some(Described { class, id, name })
-        })
-        .collect()
-}
-
-fn configuration(id: u128) -> Owner {
-    Owner {
-        id,
-        name: "Configuration".to_owned(),
-    }
-}
-
-/// The object that decides about an edit and its support; `None` without an owner.
-fn decide<'a>(owners: &'a [Owner], support: &Support) -> Option<(&'a Owner, ObjectSupport)> {
-    let nearest = owners.first()?;
-    if let Some(state) = whole(support) {
-        return Some((nearest, state));
-    }
-    let Support::Rules(rules) = support else {
-        return None;
-    };
-    let ruled = owners.iter().find_map(|owner| {
-        let state = match rules.get(&owner.id)? {
-            Rule::Locked => ObjectSupport::Locked,
-            Rule::Editable => ObjectSupport::Editable,
-            Rule::Removed => ObjectSupport::Removed,
-        };
-        Some((owner, state))
-    });
-    Some(ruled.unwrap_or((nearest, ObjectSupport::Own)))
-}
-
-/// `state` of the object `file` belongs to, or [`ObjectSupport::PartsLocked`] if `file` describes
-/// the object and something locked in it: which of them an edit touches is not known.
-fn with_parts(
-    state: ObjectSupport,
-    file: &Path,
-    dump: &Dump<'_>,
-    support: &Support,
-) -> ObjectSupport {
-    let Support::Rules(rules) = support else {
-        return state;
-    };
-    if !state.guarded() && describes_parts(file, dump) && parts::any_locked(file, rules) {
-        return ObjectSupport::PartsLocked;
-    }
-    state
-}
-
-/// `file` describes an object. The configuration itself is left out: in an EDT project its file
-/// has the languages, which a dump of the Configurator keeps apart, and gets every new object.
-fn describes_parts(file: &Path, dump: &Dump<'_>) -> bool {
-    if is_of_configuration(file, dump.root, dump.format) {
-        return false;
-    }
-    match dump.format {
-        DumpFormat::Configurator => described(file).is_some(),
-        DumpFormat::Edt => is_named(file.extension(), "mdo"),
     }
 }
 

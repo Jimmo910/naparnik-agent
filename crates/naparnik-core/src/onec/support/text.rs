@@ -27,9 +27,13 @@ fn vendor_lock_state(state: ObjectSupport, several: bool) -> &'static str {
         ObjectSupport::Unknown => {
             "файл поддержки поставщика не удалось прочитать, на замке ли объект, неизвестно"
         }
+        ObjectSupport::Undescribed => {
+            "описание объекта не найдено, повреждено или длиннее 16 МиБ, на замке ли объект или \
+             его части, неизвестно"
+        }
         ObjectSupport::PartsLocked => {
-            "в файле объекта описаны и его части на замке (реквизиты, табличные части, команды), \
-             затронет ли их правка, неизвестно"
+            "в файле объекта описано и то, что на замке (например, реквизит, форма или команда), \
+             затронет ли это правка, неизвестно"
         }
         _ if several => "объекты на поддержке поставщика и на замке",
         _ => "объект на поддержке поставщика и на замке",
@@ -57,14 +61,6 @@ pub(crate) fn support_unknown(file: &Path) -> String {
     )
 }
 
-pub(crate) fn support_no_owner(file: &Path) -> String {
-    format!(
-        "не удалось определить, к какому объекту конфигурации относится {}: поддержка поставщика \
-         для него не проверена",
-        file.display()
-    )
-}
-
 pub(crate) const SUPPORT_ABSENT: &str = "конфигурация не на поддержке";
 pub(crate) const SUPPORT_CLOSED: &str =
     "на поддержке, возможность изменения конфигурации выключена";
@@ -87,7 +83,7 @@ mod tests {
 
     fn object(name: &str, state: ObjectSupport) -> LockedObject {
         LockedObject {
-            key: (std::path::PathBuf::new(), 1),
+            key: (std::path::PathBuf::new(), super::super::ObjectId::Uuid(1)),
             name: name.to_owned(),
             state,
         }
@@ -109,7 +105,8 @@ mod tests {
         let locked = object("Catalogs/A", ObjectSupport::Locked);
         for (state, what) in [
             (ObjectSupport::Unknown, "не удалось прочитать"),
-            (ObjectSupport::PartsLocked, "части на замке"),
+            (ObjectSupport::Undescribed, "описание объекта не найдено"),
+            (ObjectSupport::PartsLocked, "то, что на замке"),
         ] {
             let objects = [locked.clone(), object("Catalogs/B", state)];
             let asked = vendor_lock(&objects);

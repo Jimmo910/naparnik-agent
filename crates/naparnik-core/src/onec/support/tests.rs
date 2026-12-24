@@ -155,14 +155,69 @@ fn the_numbers_after_the_records_are_skipped() {
 }
 
 #[test]
+fn a_vendor_that_is_counted_but_missing_is_not_read_from_the_numbers() {
+    let one = [vendor(1, &[(0, CATALOG)])];
+    for numbers in [8, 9, 15, 25, 35] {
+        for flag in ["0", "1"] {
+            let text = file_with_tail(&one, numbers);
+            let text = text.replacen("{6,0,1,", &format!("{{6,{flag},2,"), 1);
+            assert_eq!(parse(&text), Support::Unknown, "{text}");
+        }
+    }
+    // The separator and every field of the second vendor.
+    let two = [vendor(1, &[(0, CATALOG)]), vendor(1, &[(1, FORM)])];
+    let good = file(&two);
+    assert!(matches!(parse(&good), Support::Rules(_)));
+    let id = uuid(99);
+    let second =
+        format!(",0,0,{id},0,{id},\"1.0\",\"Фирма \"\"Ромашка\"\", {{тест}}\",\"Демо\",2,");
+    let at = good.rfind(&second).unwrap();
+    for (from, to) in [
+        (",0,0,".to_owned(), ",x,0,"),
+        (",0,0,".to_owned(), ",0,,"),
+        (id.clone(), "0"),
+        (
+            format!("{id},0,"),
+            "00000000-0000-4000-8000-000000000063,7,",
+        ),
+        (format!("{id},\"1.0\""), "0,\"1.0\""),
+        ("\"1.0\"".to_owned(), "1.0"),
+        ("\"Демо\"".to_owned(), "Демо"),
+    ] {
+        let broken = second.replacen(&from, to, 1);
+        assert_ne!(broken, second, "{from}");
+        let text = format!("{}{broken}{}", &good[..at], &good[at + second.len()..]);
+        assert_eq!(parse(&text), Support::Unknown, "{text}");
+    }
+}
+
+#[test]
 fn nothing_else_is_taken_for_rules() {
-    for empty in ["", "\u{feff}", " \r\n", "\u{feff}{6,0,0}", "{6,0,0,0,0,0}"] {
+    for empty in ["\u{feff}{6,0,0}", "{6,0,0}\r\n", "{6,0,0,0,0,0}"] {
         assert_eq!(parse(empty), Support::Absent, "{empty:?}");
     }
     let good = file(&[vendor(0, &[(0, CATALOG)])]);
     let bare = file_with_tail(&[vendor(0, &[(0, CATALOG)])], 0);
-    assert_eq!(parse(&good.replacen("{6,0,", "{6,1,", 1)), Support::Closed);
+    let closed = good.replacen("{6,0,", "{6,1,", 1);
+    assert_eq!(parse(&closed), Support::Closed);
     let broken = [
+        String::new(),
+        "\u{feff}".to_owned(),
+        "\u{feff} \r\n".to_owned(),
+        // Vendors that are not counted.
+        good.replacen("{6,0,1,", "{6,0,0,", 1),
+        closed.replacen("{6,1,1,", "{6,1,0,", 1),
+        "{6,0,0,x}".to_owned(),
+        "{6,0,0,}".to_owned(),
+        "{6,0,0,\"1\"}".to_owned(),
+        "{6,1,0}".to_owned(),
+        "{6,1,1,".to_owned(),
+        "{6,1,1,x}".to_owned(),
+        "{6,1,1}".to_owned(),
+        closed.replace("\"Демо\",2,", "\"Демо\",3,"),
+        closed.replace('}', ",x}"),
+        // Digits and hyphens in other places.
+        good.replace(&uuid(CATALOG), "000000000000-4000-8000-0000-00000002"),
         "x".to_owned(),
         "{".to_owned(),
         "{6".to_owned(),
@@ -184,8 +239,8 @@ fn nothing_else_is_taken_for_rules() {
         assert_eq!(parse(&text), Support::Unknown, "{text}");
     }
     // Cut anywhere, it is refused and never panics.
-    for text in [good, bare] {
-        for (end, _) in text.char_indices().skip(2) {
+    for text in [good, bare, closed] {
+        for (end, _) in text.char_indices() {
             assert_eq!(parse(&text[..end]), Support::Unknown, "{end}");
         }
     }
@@ -275,7 +330,8 @@ fn a_closed_configuration_is_locked_as_a_whole() {
 #[test]
 fn an_external_processor_next_to_a_closed_configuration_is_free() {
     let (_tmp, root) = place();
-    dump(&root, Some("{6,1,1,x}"));
+    let closed = file(&[vendor(1, &[])]).replacen("{6,0,", "{6,1,", 1);
+    dump(&root, Some(&closed));
     for (n, class) in [(7, "ExternalDataProcessor"), (8, "ExternalReport")] {
         put(&root, &format!("tools/{class}.xml"), &describing(class, n));
         let form = format!("tools/{class}/Forms/Форма.xml");
@@ -346,7 +402,7 @@ fn no_question_without_support_or_with_the_check_off() {
     let (_tmp, root) = place();
     let lock = SupportLock::default();
     let module = "Catalogs/Товары/Ext/ObjectModule.bsl";
-    for support in [None, Some(""), Some("\u{feff}{6,0,0,0,0,0}")] {
+    for support in [None, Some("\u{feff}{6,0,0,0,0,0}")] {
         dump(&root, support);
         let checked = lock.check(&root, &[root.join(module)]);
         assert!(checked.locked.is_empty() && checked.warnings.is_empty());
@@ -369,7 +425,17 @@ fn an_unreadable_support_file_opens_nothing() {
     let good = file(&[vendor(1, &[(1, CATALOG), (1, FORM)])]);
     let garbage = good.replace('}', ",x}");
     let cut = &good[..good.len() - 1];
-    for support in ["{8,0,1}", garbage.as_str(), cut] {
+    let uncounted = good.replacen("{6,0,1,", "{6,0,0,", 1);
+    for support in [
+        "",
+        "\u{feff}",
+        " \r\n",
+        "{8,0,1}",
+        "{6,1,1,",
+        garbage.as_str(),
+        cut,
+        uncounted.as_str(),
+    ] {
         let (_tmp, root) = place();
         dump(&root, Some(support));
         let lock = SupportLock::default();
@@ -416,20 +482,167 @@ fn a_problem_is_told_once() {
     assert!(lock.check(&root, &[module]).warnings.is_empty());
     let state = lock.object(&root.join("Catalogs/Товары.xml"));
     assert_eq!(state, Some(ObjectSupport::Unknown));
+}
 
-    dump(&root, Some(&file(&[vendor(0, &[])])));
-    // Not where a dump keeps its objects: the one warning is kept for those.
-    let unrelated = lock.check(&root, &[root.join("docs/ext/readme.md")]);
-    assert!(unrelated.warnings.is_empty());
-    let lost = |name: &str| {
-        root.join("Catalogs")
-            .join(name)
-            .join("Ext/ObjectModule.bsl")
+/// Checks that the one object asked about for `path` is `name` in `state`.
+#[track_caller]
+fn assert_asked(root: &Path, path: &str, name: &str, state: ObjectSupport) {
+    let checked = SupportLock::default().check(root, &[root.join(path)]);
+    let [object] = checked.locked.as_slice() else {
+        unreachable!("{path}: {checked:?}")
     };
-    let noted = lock.check(&root, &[lost("Нет"), lost("Тоже")]);
-    assert!(noted.locked.is_empty());
-    assert_eq!(noted.warnings.len(), 1, "{:?}", noted.warnings);
-    assert!(lock.check(&root, &[lost("Нет")]).warnings.is_empty());
+    assert_eq!(
+        (object.name.as_str(), object.state),
+        (name, state),
+        "{path}"
+    );
+}
+
+#[test]
+fn an_object_that_is_not_described_is_asked_about() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let lock = SupportLock::default();
+    let unknown = ObjectSupport::Undescribed;
+    for name in ["Нет", "Тоже"] {
+        let path = format!("Catalogs/{name}/Ext/ObjectModule.bsl");
+        let name = format!("Catalogs/{name}");
+        assert_asked(&root, &path, &name, unknown);
+        // Once for each of them, whatever was answered about another one.
+        let checked = lock.check(&root, &[root.join(&path)]);
+        assert_eq!(checked.locked.len(), 1);
+        assert!(checked.warnings.is_empty());
+        assert_eq!(locked(&lock, &root, &path), [name]);
+        lock.agree(&checked.locked);
+        assert!(locked(&lock, &root, &path).is_empty());
+    }
+    for free in [
+        "docs/ext/readme.md",
+        "Catalogs/readme.md",
+        // A new object, which the configuration does not name.
+        "Catalogs/Новый.xml",
+    ] {
+        assert!(locked(&lock, &root, free).is_empty(), "{free}");
+    }
+
+    // A patch that brings the new object whole.
+    let whole = [
+        "Catalogs/Новый/Ext/ObjectModule.bsl",
+        "Catalogs/Новый/Forms/Форма/Ext/Form.xml",
+        "Catalogs/Новый.xml",
+    ];
+    let files = whole.map(|path| root.join(path));
+    assert!(lock.check(&root, &files).locked.is_empty());
+    assert_eq!(lock.check(&root, &files[..2]).locked.len(), 2);
+
+    // The description of the locked catalog is lost: the configuration still names it, however
+    // the name is written.
+    let configuration = |children: &str| {
+        let id = uuid(CONFIGURATION);
+        let text = format!(
+            "<MetaDataObject><Configuration uuid=\"{id}\"><ChildObjects>{children}</ChildObjects>\
+             </Configuration></MetaDataObject>"
+        );
+        put(&root, "Configuration.xml", &text);
+    };
+    let (file, name) = ("Catalogs/Мойка.xml", "Catalogs/Мойка");
+    let module = "Catalogs/Мойка/Ext/ObjectModule.bsl";
+    configuration("<Document>Мойка</Document>");
+    assert!(locked(&lock, &root, file).is_empty());
+    for known in ["Мойка", "мойка", "Мои\u{306}ка"] {
+        configuration(&format!("<Catalog>{known}</Catalog>"));
+        assert_asked(&root, file, name, unknown);
+        // Also with other files of it in one patch.
+        let files = [module, file].map(|path| root.join(path));
+        let checked = SupportLock::default().check(&root, &files);
+        assert_eq!(checked.locked.len(), 1);
+    }
+    // Nor is it known what a damaged description of the configuration would name.
+    configuration("<Catalog>Другой</Catalog><x>");
+    assert_asked(&root, file, name, unknown);
+    // A description without a uuid that can be read.
+    for id in [
+        "",
+        "uuid=\"x\"",
+        "uuid=00000000-0000-4000-8000-000000000002",
+    ] {
+        let text = format!("<MetaDataObject><Catalog {id}></Catalog></MetaDataObject>");
+        put(&root, file, &text);
+        for path in [file, module] {
+            assert_asked(&root, path, name, unknown);
+        }
+    }
+}
+
+#[test]
+fn the_description_of_the_configuration_is_guarded_when_it_is_lost() {
+    let rules = file(&[vendor(1, &[(1, CATALOG)])]);
+    let closed = rules.replacen("{6,0,", "{6,1,", 1);
+    for (support, state) in [
+        (rules.as_str(), ObjectSupport::Undescribed),
+        (closed.as_str(), ObjectSupport::Closed),
+        ("{8,0,1}", ObjectSupport::Unknown),
+    ] {
+        let (_tmp, root) = place();
+        dump(&root, Some(support));
+        let description = root.join("Configuration.xml");
+        let broken = [
+            None,
+            Some(""),
+            Some("<MetaDataObject><Configuration/></MetaDataObject>"),
+            Some("<<<<<<< HEAD\n<MetaDataObject>"),
+        ];
+        for text in broken {
+            match text {
+                None => fs::rename(&description, root.join("old.xml")).unwrap(),
+                Some(text) => fs::write(&description, text).unwrap(),
+            }
+            for path in ["Configuration.xml", "Ext/SessionModule.bsl"] {
+                assert_asked(&root, path, "Configuration", state);
+            }
+        }
+    }
+}
+
+/// What is in the place of the support file and cannot be read is not a missing one, also when the
+/// description of the configuration is broken too.
+#[test]
+fn a_support_file_that_cannot_be_opened_is_not_a_missing_one() {
+    let bin = Path::new("Ext/ParentConfigurations.bin");
+    let check = |root: &Path| {
+        for configuration in [describing("Configuration", CONFIGURATION), "x".to_owned()] {
+            put(root, "Configuration.xml", &configuration);
+            let module = "Catalogs/Товары/Ext/ObjectModule.bsl";
+            assert_asked(root, module, "Catalogs/Товары", ObjectSupport::Unknown);
+        }
+    };
+    let (_tmp, root) = place();
+    dump(&root, None);
+    fs::create_dir_all(root.join(bin)).unwrap();
+    check(&root);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let (_tmp, root) = place();
+        dump(&root, None);
+        // First the directory, then the file.
+        symlink("nowhere", root.join("Ext")).unwrap();
+        check(&root);
+        fs::rename(root.join("Ext"), root.join("old")).unwrap();
+        fs::create_dir(root.join("Ext")).unwrap();
+        symlink("nowhere", root.join(bin)).unwrap();
+        check(&root);
+
+        let (_tmp, root) = place();
+        dump(&root, Some(&file(&[vendor(1, &[(1, CATALOG)])])));
+        let closed = fs::Permissions::from_mode(0o000);
+        fs::set_permissions(root.join(bin), closed).unwrap();
+        // The superuser reads it all the same.
+        if fs::File::open(root.join(bin)).is_err() {
+            check(&root);
+        }
+    }
 }
 
 /// The file system ignores the case of names there.

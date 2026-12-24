@@ -192,6 +192,16 @@ fn an_unknown_distr_is_not_guessed() {
         good.replace(&uuid(CATALOG), "x"),
         good.replace("<supportLanguages/>", &deep),
         good.replace("<supportLanguages/>", "<supportLanguages>"),
+        // What cannot be read may be a lock.
+        good.replace(
+            "<supportLanguages/>",
+            &format!("<items userId={}/>", uuid(FORM)),
+        ),
+        good.replace("<supportLanguages/>", "<items userId/>"),
+        good.replace("<supportLanguages/>", "<<<<<<< HEAD\n<supportLanguages/>"),
+        good.replace(" userMode=", " userMode=\"Cancelled\" userMode="),
+        good.replace("userMode=\"Changes", "userMode=\"&x;Changes"),
+        format!("{good}x"),
         support(" fileState=\"Strange\"", &[]),
         format!("{good}{good}"),
     ];
@@ -385,12 +395,103 @@ fn a_problem_of_a_project_is_told_once() {
     assert_eq!(first.warnings.len(), 1);
     assert!(first.warnings[0].contains("Configuration.distr"));
     assert!(lock.check(&root, &[module]).warnings.is_empty());
+}
 
-    project(&root, Some(&support("", &[&[]])));
-    let new = |name: &str| root.join("src/Catalogs/Новый").join(name);
-    assert!(lock.check(&root, &[new("Новый.mdo")]).warnings.is_empty());
-    let noted = lock.check(&root, &[new("ObjectModule.bsl")]);
-    assert_eq!(noted.warnings.len(), 1, "{:?}", noted.warnings);
+#[test]
+fn an_object_of_a_project_that_is_not_described_is_asked_about() {
+    let (_tmp, root) = place();
+    let rules: &[(u32, &str)] = &[(CONFIGURATION, ALLOWED), (CATALOG, USED)];
+    project(&root, Some(&support("", &[rules])));
+    let unknown = ObjectSupport::Undescribed;
+    let new = "src/Catalogs/Новый";
+    let description = format!("{new}/Новый.mdo");
+    assert!(locked(&SupportLock::default(), &root, &description).is_empty());
+    assert_asked(&root, &format!("{new}/ObjectModule.bsl"), new, unknown);
+    // The configuration names it.
+    let configuration = "src/Configuration/Configuration.mdo";
+    let text = mdo("Configuration", CONFIGURATION, &[]);
+    let named = "</name><catalogs>Catalog.Новый</catalogs>";
+    put(&root, configuration, &text.replacen("</name>", named, 1));
+    assert_asked(&root, &description, new, unknown);
+    // The description of the configuration itself.
+    for broken in [
+        "",
+        "x",
+        &text[..text.len() - 1],
+        &text.replace("uuid", "id"),
+    ] {
+        put(&root, configuration, broken);
+        assert_asked(&root, configuration, "src/Configuration", unknown);
+    }
+    let old = root.join("old.mdo");
+    fs::rename(root.join(configuration), old).unwrap();
+    for path in [configuration, "src/Configuration/SessionModule.bsl"] {
+        assert_asked(&root, path, "src/Configuration", unknown);
+    }
+}
+
+#[test]
+fn a_part_of_a_project_is_found_by_the_file_of_its_owner() {
+    const STRAY: u32 = 50;
+    let (_tmp, root) = place();
+    let rules: &[(u32, &str)] = &[
+        (CATALOG, ALLOWED),
+        (FORM, USED),
+        (TEMPLATE, USED),
+        (COMMAND, USED),
+        (STRAY, ALLOWED),
+    ];
+    project(&root, Some(&support("", &[rules])));
+    let catalog = "src/Catalogs/Товары/Товары.mdo";
+    let good = fs::read_to_string(root.join(catalog)).unwrap();
+    let parts = ["Forms/Форма", "Templates/Макет", "Commands/Команда"];
+    for part in parts {
+        let dir = format!("src/Catalogs/Товары/{part}");
+        let module = format!("{dir}/Module.bsl");
+        let name = part.rsplit('/').next().unwrap();
+        let stray = mdo("Command", STRAY, &[]);
+        put(&root, &format!("{dir}/{name}.mdo"), &stray);
+        assert_asked(&root, &module, &dir, ObjectSupport::Locked);
+        // The file of the owner is cut before the part, or has a mark of a conflict there.
+        let at = good.find("<forms").unwrap();
+        let unknown = ObjectSupport::Undescribed;
+        for broken in [
+            good[..at].to_owned(),
+            format!("{}<<<<<<< HEAD\n{}", &good[..at], &good[at..]),
+        ] {
+            put(&root, catalog, &broken);
+            assert_asked(&root, &module, &dir, unknown);
+            assert_asked(&root, catalog, "src/Catalogs/Товары", unknown);
+        }
+        // The same name written in another way.
+        let (composed, decomposed) = ("Мойка", "Мои\u{306}ка");
+        let renamed = good.replace(&format!("<name>{name}<"), &format!("<name>{composed}<"));
+        put(&root, catalog, &renamed);
+        let dir = dir.replace(name, decomposed);
+        let module = format!("{dir}/Module.bsl");
+        assert_asked(&root, &module, &dir, ObjectSupport::Locked);
+        put(&root, catalog, &good);
+    }
+    // Files of a form that are in deeper directories are the form's.
+    let deep = "src/Catalogs/Товары/Forms/Форма/Attributes/Список/ExtInfo/ListSettings.dcss";
+    let form = "src/Catalogs/Товары/Forms/Форма";
+    assert_asked(&root, deep, form, ObjectSupport::Locked);
+}
+
+#[test]
+fn a_distr_that_cannot_be_opened_is_not_a_missing_one() {
+    let (_tmp, root) = place();
+    project(&root, None);
+    fs::create_dir_all(root.join(DISTR)).unwrap();
+    let name = "src/Catalogs/Товары";
+    assert_asked(&root, MODULE_OF_CATALOG, name, ObjectSupport::Unknown);
+    #[cfg(unix)]
+    {
+        let (_tmp, root) = place();
+        project(&root, None);
+        std::os::unix::fs::symlink("nowhere", root.join(DISTR)).unwrap();
+        assert_asked(&root, MODULE_OF_CATALOG, name, ObjectSupport::Unknown);
+    }
 }
 
 #[test]

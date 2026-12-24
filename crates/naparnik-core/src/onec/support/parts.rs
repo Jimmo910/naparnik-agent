@@ -1,86 +1,198 @@
-//! What is described inside the file of an object and has a rule of its own: attributes, tabular
-//! sections, commands, in an EDT project also forms and templates. The file may hold anything: a
-//! limited part of it is read, in one pass that keeps only the path of the present element.
+//! What the description of an object says: its uuid, the objects in it and what is locked there
+//! (attributes, tabular sections, commands, in an EDT project also forms and templates).
+//!
+//! The file may hold anything. A limited part of it is read, in one pass that keeps only the path
+//! of the present element, and an answer that depends on the whole file is given only when it was
+//! read to the end of its document element without an error: a cut, a mark of a git conflict or a
+//! broken attribute may hide a lock.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::super::xml::{XmlNode, scan};
-use super::head;
+use super::super::DumpFormat;
+use super::super::xml::{XmlNode, scan_strict};
 use super::parse::{Rule, uuid};
-use super::places::is_named;
+use super::{head, occupied};
+use crate::names::key;
 
-/// No more of a description is searched.
+/// A longer description is not read whole.
 pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// The uuid of an object is at the start of its file.
+const HEAD_BYTES: u64 = 64 * 1024;
 
-/// The file of a Configurator dump that describes the object with the directory `dir`.
-pub(super) fn beside(dir: &Path) -> PathBuf {
-    let mut name = dir.as_os_str().to_owned();
-    name.push(".xml");
-    PathBuf::from(name)
+/// What a description says about an object by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Child {
+    /// It is not in the description, which was read whole.
+    Missing,
+    /// It is there; without a uuid if it is only named, or described twice.
+    Found(Option<u128>),
+    /// The description is missing or was not read whole.
+    Unread,
 }
 
-pub(super) fn id_of(attributes: &[(String, String)]) -> Option<u128> {
-    let id = attributes.iter().find(|(name, _)| name == "uuid");
-    id.and_then(|(_, id)| uuid(id))
+/// What a description has that is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Parts {
+    Free,
+    Locked,
+    /// Nothing was found, but the description was not read whole.
+    Unread,
 }
 
-/// The class and the uuid of the command with the directory `Catalogs/X/Commands/C` of a
-/// Configurator dump: it is described in `Catalogs/X.xml`.
-pub(super) fn command(dir: &Path) -> Option<(String, Option<u128>)> {
-    const CLASS: &str = "Command";
-    let collection = dir.parent()?;
-    if !is_named(collection.file_name(), "Commands") {
+/// The one uuid of an element.
+fn id_of(attributes: &[(String, String)]) -> Option<u128> {
+    let mut ids = attributes.iter().filter(|(name, _)| name == "uuid");
+    let (_, id) = ids.next()?;
+    if ids.next().is_some() {
         return None;
     }
-    let name = dir.file_name()?.to_str()?.to_lowercase();
-    let bytes = head(&beside(collection.parent()?), MAX_BYTES)?;
+    uuid(id)
+}
+
+/// The class and the uuid of the object the file at `path` describes. Its start is enough.
+pub(super) fn described(path: &Path, format: DumpFormat) -> Option<(String, Option<u128>)> {
+    let bytes = head(path, HEAD_BYTES)?;
     let source = String::from_utf8_lossy(&bytes);
-    let mut id = None;
     let mut found = None;
-    // What was read of a broken or a cut file is used.
-    let _ = scan(&source, |node| {
-        match node {
-            XmlNode::Start {
-                path: [_, _, _, class],
-                attributes,
-            } if class == CLASS => id = id_of(attributes),
-            XmlNode::End {
-                path: [_, _, _, class, _, field],
-                text,
-            } if class == CLASS && field == "Name" && text.trim().to_lowercase() == name => {
-                found = Some((CLASS.to_owned(), id));
-                return ControlFlow::Break(());
+    // After an error nothing was found.
+    let _ = scan_strict(&source, |node| {
+        let XmlNode::Start { path, attributes } = node else {
+            return ControlFlow::Break(());
+        };
+        match (format, path) {
+            (DumpFormat::Configurator, [root]) if root == "MetaDataObject" => {
+                return ControlFlow::Continue(());
+            }
+            (DumpFormat::Configurator, [_, class]) | (DumpFormat::Edt, [class]) => {
+                found = Some((class.clone(), id_of(attributes)));
             }
             _ => {}
         }
-        ControlFlow::Continue(())
+        ControlFlow::Break(())
     });
     found
 }
 
-/// Whether `rules` lock something described in the file at `path`. A file too long to be read
-/// whole may hide such a part, so it counts as one that has it.
-pub(super) fn any_locked(path: &Path, rules: &HashMap<u128, Rule>) -> bool {
-    let Some(bytes) = head(path, MAX_BYTES + 1) else {
-        return false;
-    };
+/// The text of the description at `path`; `None` if there is none, or it is too long or no UTF-8.
+fn read_whole(path: &Path) -> Option<String> {
+    let bytes = head(path, MAX_BYTES + 1)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return true;
+        return None;
     }
-    let source = String::from_utf8_lossy(&bytes);
-    let mut found = false;
-    let _ = scan(&source, |node| {
-        if let XmlNode::Start { attributes, .. } = node {
-            let rule = id_of(attributes).and_then(|id| rules.get(&id));
-            found = rule == Some(&Rule::Locked);
-        }
-        if found {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    String::from_utf8(bytes).ok()
+}
+
+/// Looks in the description at `owner`, of an object or of the configuration, for the object with
+/// the directory `dir`.
+pub(super) fn child(owner: &Path, dir: &Path, format: DumpFormat) -> Child {
+    let Some(source) = read_whole(owner) else {
+        return Child::Unread;
+    };
+    let last = |dir: &Path| dir.file_name().unwrap_or_default().display().to_string();
+    let mut search = Search {
+        format,
+        collection: dir.parent().map(last).unwrap_or_default(),
+        name: key(&last(dir)),
+        id: None,
+        found: None,
+    };
+    let walked = scan_strict(&source, |node| {
+        search.step(node);
+        ControlFlow::Continue(())
     });
-    found
+    match (walked, search.found) {
+        (Err(_), _) => Child::Unread,
+        (Ok(()), Some(id)) => Child::Found(id),
+        (Ok(()), None) => Child::Missing,
+    }
+}
+
+struct Search {
+    format: DumpFormat,
+    collection: String,
+    /// The [`key`] of the name.
+    name: String,
+    /// Of the present element of the collection.
+    id: Option<u128>,
+    found: Option<Option<u128>>,
+}
+
+impl Search {
+    fn step(&mut self, node: XmlNode<'_>) {
+        let (XmlNode::Start { path, .. } | XmlNode::End { path, .. }) = node;
+        let Some(below) = self.below(path) else {
+            return;
+        };
+        match (node, below) {
+            (XmlNode::Start { attributes, .. }, []) => self.id = id_of(attributes),
+            // Only named: `<Form>F</Form>`, `<catalogs>Catalog.X</catalogs>`.
+            (XmlNode::End { text, .. }, []) => {
+                self.named(text.rsplit('.').next().unwrap_or(text));
+            }
+            (XmlNode::End { text, .. }, [field]) if field == "name" => self.named(text),
+            (XmlNode::End { text, .. }, [_, field]) if field == "Name" => self.named(text),
+            _ => {}
+        }
+    }
+
+    /// The rest of `path` below an element of the collection.
+    fn below<'a>(&self, path: &'a [String]) -> Option<&'a [String]> {
+        let (element, below) = match (self.format, path) {
+            (DumpFormat::Configurator, [_, _, list, element, below @ ..])
+                if list == "ChildObjects" =>
+            {
+                (element, below)
+            }
+            (DumpFormat::Edt, [_, element, below @ ..]) => (element, below),
+            _ => return None,
+        };
+        is_of(element, &self.collection).then_some(below)
+    }
+
+    fn named(&mut self, name: &str) {
+        if key(name.trim()) == self.name {
+            let first = self.found.is_none();
+            self.found = Some(self.id.filter(|_| first));
+        }
+    }
+}
+
+/// `element` may be one of `collection`: `Catalog` of `Catalogs`, `ChartOfAccounts` of
+/// `ChartsOfAccounts`. The start is compared: a wrong match is one question more, a missed one
+/// would be a lock overlooked.
+fn is_of(element: &str, collection: &str) -> bool {
+    let same = element.bytes().zip(collection.bytes());
+    let same = same.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
+    same >= element.len().min(5)
+}
+
+/// Whether `rules` lock something described in the file at `path`; a new file has nothing.
+pub(super) fn locked_parts(path: &Path, rules: &HashMap<u128, Rule>) -> Parts {
+    if !occupied(path) {
+        return Parts::Free;
+    }
+    let Some(source) = read_whole(path) else {
+        return Parts::Unread;
+    };
+    let mut parts = Parts::Free;
+    let walked = scan_strict(&source, |node| {
+        let XmlNode::Start { attributes, .. } = node else {
+            return ControlFlow::Continue(());
+        };
+        for (_, id) in attributes.iter().filter(|(name, _)| name == "uuid") {
+            parts = match uuid(id) {
+                None => Parts::Unread,
+                Some(id) if rules.get(&id) == Some(&Rule::Locked) => Parts::Locked,
+                Some(_) => continue,
+            };
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    if walked.is_err() {
+        return Parts::Unread;
+    }
+    parts
 }

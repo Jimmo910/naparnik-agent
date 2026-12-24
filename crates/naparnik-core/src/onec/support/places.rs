@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use super::super::{DumpFormat, display_path, label};
+use super::super::{CONFIGURATION_XML, DumpFormat, display_path, label};
 
 pub(super) const EXT: &str = "Ext";
 
@@ -85,6 +85,74 @@ pub(super) fn is_of_configuration(path: &Path, root: &Path, format: DumpFormat) 
 pub(super) fn in_metadata(path: &Path, root: &Path, format: DumpFormat) -> bool {
     let first = first(path, root);
     is_of_configuration(path, root, format) || METADATA_DIRS.iter().any(|dir| is_named(first, dir))
+}
+
+/// The directories of the objects `file` belongs to by its place, the outermost first: pairs of a
+/// collection and a name, `Catalogs/X/Forms/F`. The file `Catalogs/X.xml` of a Configurator dump
+/// lies beside the directory of its object and belongs to it, `Ext` has the files of an object.
+pub(super) fn object_dirs(file: &Path, root: &Path, format: DumpFormat) -> Vec<PathBuf> {
+    let configurator = format == DumpFormat::Configurator;
+    let inside = if configurator && is_named(file.extension(), "xml") {
+        file.with_extension("")
+    } else {
+        // The last part is the file, not an object.
+        file.parent().unwrap_or(file).to_owned()
+    };
+    let inside = inside.strip_prefix(root).unwrap_or(Path::new(""));
+    let parts: Vec<&OsStr> = inside.iter().collect();
+    let mut dir = root.to_owned();
+    let mut dirs = Vec::new();
+    for [collection, name] in parts.as_chunks::<2>().0 {
+        if configurator && is_named(Some(collection), EXT) {
+            break;
+        }
+        dir.extend([collection, name]);
+        dirs.push(dir.clone());
+    }
+    dirs
+}
+
+/// Where the object with the directory `dir` is described, if it has a file of its own.
+pub(super) fn description(dir: &Path, format: DumpFormat) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_owned();
+    match format {
+        DumpFormat::Configurator => {
+            name.push(".xml");
+            dir.with_file_name(name)
+        }
+        DumpFormat::Edt => {
+            name.push(".mdo");
+            dir.join(name)
+        }
+    }
+}
+
+/// Where the configuration is described.
+pub(super) fn configuration_file(root: &Path, format: DumpFormat) -> PathBuf {
+    match format {
+        DumpFormat::Configurator => root.join(CONFIGURATION_XML),
+        DumpFormat::Edt => description(&root.join(own_dir(format)), format),
+    }
+}
+
+/// `file` is a part of the configuration itself, not of an object of it.
+pub(super) fn is_configuration(file: &Path, root: &Path, format: DumpFormat) -> bool {
+    let description = format == DumpFormat::Configurator
+        && file.parent() == Some(root)
+        && is_named(file.file_name(), CONFIGURATION_XML);
+    description || is_of_configuration(file, root, format)
+}
+
+/// Whether an object with the directory `dir` inside another object is described in the file of
+/// that one and has none of its own. So are the commands of an object everywhere: only a common
+/// command has a file, `CommonCommands/C.xml` or `CommonCommands/C/C.mdo`.
+pub(super) fn is_embedded(dir: &Path, format: DumpFormat) -> bool {
+    let kinds: &[&str] = match format {
+        DumpFormat::Configurator => &["Commands"],
+        DumpFormat::Edt => &["Commands", "Forms", "Recalculations", "Templates"],
+    };
+    let collection = dir.parent().and_then(Path::file_name);
+    kinds.iter().any(|kind| is_named(collection, kind))
 }
 
 /// The dump at `root` as seen from `project`: the same for a copy of the project.

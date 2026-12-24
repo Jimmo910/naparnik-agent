@@ -562,3 +562,32 @@ fn xml_scan_reports_paths_texts_and_errors() {
     });
     assert!(!text.contains("BOOM"), "{text}");
 }
+
+#[test]
+fn a_strict_xml_scan_overlooks_nothing() {
+    let strict = |text: &str| xml::scan_strict(text, |_| ControlFlow::Continue(()));
+    for good in [
+        "\u{feff}<?xml version=\"1.0\"?>\n<!-- x -->\n<a b=\"1 &amp; 2\"><c/>&lt;<![CDATA[<]]></a>\r\n",
+        "<a/>",
+    ] {
+        assert_eq!(strict(good), Ok(()), "{good}");
+    }
+    // The other walk lets these pass.
+    for bad in [
+        "",
+        "x",
+        "<a>",
+        "<a><b></b>",
+        "<a/><b/>",
+        "<a/>x",
+        "x<a/>",
+        "<a b/>",
+        "<a b=c/>",
+        "<a b=\"1\" b=\"2\"/>",
+        "<a b=\"&x;\"/>",
+        "<a>&x;</a>",
+    ] {
+        assert!(strict(bad).is_err(), "{bad}");
+        assert!(xml::scan(bad, |_| ControlFlow::Continue(())).is_ok());
+    }
+}

@@ -402,11 +402,37 @@ async fn exec_follows_the_rule_of_a_command() {
 }
 
 #[tokio::test]
+async fn exec_refuses_what_it_is_not_sure_about() {
+    let (_tmp, root) = dump();
+    let [_, module] = with_commands(&root);
+    let editable = "Catalogs/Склады.xml";
+    let before = fs::read_to_string(root.join(editable)).unwrap();
+    let cut = before.replace("</MetaDataObject>", "");
+    let parts = "also describes parts of it that are on vendor support and locked";
+    let unknown = "is missing, damaged or longer than 16 MiB";
+    let lost = "Catalogs/Нет/Ext/ObjectModule.bsl";
+    for (text, path, why, name) in [
+        (&before, editable, parts, "Catalogs/Склады."),
+        (&cut, module, unknown, "Catalogs/Склады/Commands/Печать."),
+        (&before, lost, unknown, "Catalogs/Нет."),
+    ] {
+        fs::write(root.join(editable), text).unwrap();
+        let (questions, results) = write(&root, &exec(), &[path], &Decision::Allow).await;
+        assert!(questions.is_empty(), "{questions:?}");
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+        for part in [why, name, "interactive session"] {
+            assert!(results[0].1.contains(part), "{part}: {results:?}");
+        }
+        assert_eq!(&fs::read_to_string(root.join(editable)).unwrap(), text);
+    }
+}
+
+#[tokio::test]
 async fn an_unreadable_support_file_opens_nothing() {
     let good = support(&[&[(1, CONFIGURATION), (1, LOCKED), (1, EDITABLE)]]);
     let cut = &good[..good.len() - 1];
     let garbage = format!("{cut},x}}");
-    for text in [cut, garbage.as_str()] {
+    for text in [cut, garbage.as_str(), "", "{6,0,0,x}"] {
         let (_tmp, root) = dump();
         fs::write(root.join(SUPPORT_FILE), text).unwrap();
         let (questions, results) = write(&root, &exec(), &[LOCKED_FILE], &Decision::Allow).await;
