@@ -8,8 +8,13 @@ use naparnik_core::session::{journal_path, read_journal};
 use super::*;
 
 impl Client {
-    /// Closes the session and loads it again: the updates of its history.
-    async fn reopened(&mut self, session: &str) -> Vec<Value> {
+    /// Closes the session and loads it again: the updates of its history. The engine asks for the
+    /// conversation after the reply to the load, and a client that leaves gives that up: this waits
+    /// until the server has got the request. It is expected only from here on, so that an earlier
+    /// one fails the test.
+    async fn reopened(&mut self, server: &MockServer, session: &str) -> Vec<Value> {
+        expect_check(server);
+        let before = server.received().len();
         self.request(20, "session/close", &json!({"sessionId": session}));
         assert_eq!(self.reply().await["result"], json!({}));
         self.updates.clear();
@@ -18,6 +23,9 @@ impl Client {
         self.request(21, "session/load", &params);
         let reply = self.reply().await;
         assert!(reply["result"].is_object(), "{reply}");
+        while server.received().len() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         std::mem::take(&mut self.updates)
     }
 }
@@ -26,7 +34,7 @@ impl Client {
 fn expect_check(server: &MockServer) {
     let conversation = format!("/public/v1/conversations/{CONVERSATION}");
     let found = MockResponse::json(200, &json!({"uuid": CONVERSATION}));
-    server.expect_any_order(Expectation::get(&conversation).respond(found));
+    server.expect_request(Expectation::get(&conversation).respond(found));
 }
 
 fn text_of(update: &Value) -> &str {
@@ -52,7 +60,6 @@ async fn a_stopped_answer_stays_in_the_history_and_the_next_message_has_no_warni
             .respond(MockResponse::sse(next.into_bytes())),
     );
     expect_budget(&server);
-    expect_check(&server);
     connect(&place, place.load(&server.url()), async |mut client| {
         let session = client.started().await;
         client.say(3, &session, "рассказ");
@@ -73,7 +80,7 @@ async fn a_stopped_answer_stays_in_the_history_and_the_next_message_has_no_warni
         assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
         assert_eq!(client.shown(), "5");
 
-        let history = client.reopened(&session).await;
+        let history = client.reopened(&server, &session).await;
         let texts: Vec<&str> = history.iter().map(text_of).collect();
         assert_eq!(texts, ["рассказ", "Начал", "\n\n> Прервано.", "2+3", "5"]);
     })
@@ -131,7 +138,6 @@ async fn a_plan_that_was_left_is_shown_whole_and_not_as_interrupted() {
             .json_body_contains(json!({"parent_uuid": "a1", "role": "tool"}))
             .respond(MockResponse::sse(echo.into_bytes())),
     );
-    expect_check(&server);
     connect(&place, place.load(&server.url()), async |mut client| {
         let session = client.started().await;
         let mode = json!({"sessionId": session, "modeId": "plan"});
@@ -149,7 +155,7 @@ async fn a_plan_that_was_left_is_shown_whole_and_not_as_interrupted() {
         assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
         let done = client.updates("tool_call_update").pop().unwrap().clone();
 
-        let history = client.reopened(&session).await;
+        let history = client.reopened(&server, &session).await;
         assert_eq!(history.len(), 2, "{history:?}");
         assert_eq!(history[1]["title"], "План от модели");
         for call in [&done, &history[1]] {
