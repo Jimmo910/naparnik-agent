@@ -17,11 +17,12 @@ use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
-use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
+use rmcp::service::{Peer, RoleClient, RunningService, ServiceError, ServiceExt};
 use tokio::sync::Mutex;
 
 use crate::launch::{self, Problem};
 use crate::oauth::Records;
+use crate::offers::{self, Offered};
 use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
@@ -33,8 +34,8 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How long a server has to take the news of changed roots, the wait for its connection included.
 const ROOTS_NOTICE_LIMIT: Duration = Duration::from_secs(5);
-/// Upper bound of `tools/list` pages.
-const MAX_LIST_PAGES: usize = 100;
+/// Upper bound of the pages of a list.
+pub(crate) const MAX_LIST_PAGES: usize = 100;
 /// Restarts of one server after crashes, per session; then it stays down.
 pub const MAX_RESTARTS: usize = 3;
 
@@ -182,6 +183,8 @@ pub(crate) struct Server {
     /// The stored sign-in the server was last asked with ([`Records::mark`]).
     sign_in_tried: StdMutex<Option<String>>,
     state: StdMutex<McpServerState>,
+    /// Its resources and prompts as of the last connection.
+    pub(crate) offered: StdMutex<Arc<Offered>>,
     pid: StdMutex<Option<u32>>,
     /// Values of `${VAR}` references, whole expanded `env` / header values and the tokens of a
     /// sign-in, removed from every error text.
@@ -207,6 +210,7 @@ impl Server {
             connections: AtomicUsize::new(0),
             sign_in_tried: StdMutex::new(None),
             state: StdMutex::new(McpServerState::Stopped),
+            offered: StdMutex::default(),
             pid: StdMutex::new(None),
             secrets: Secrets::default(),
         }
@@ -312,19 +316,22 @@ impl Server {
         self.start_on(&mut conn).await
     }
 
-    /// The new connection is there: its tools take the place of the ones before.
-    fn went_live(
+    /// The new connection is there: its tools, resources and prompts take the place of the ones before.
+    async fn went_live(
         self: &Arc<Self>,
         conn: &mut Conn,
         live: Live,
         remote: &[rmcp::model::Tool],
     ) -> Vec<String> {
+        let peer = live.peer();
         *conn = Conn::Live(live);
         self.set_state(McpServerState::Running);
-        let (tools, warnings) = crate::offer(self, remote);
+        let (tools, mut warnings) = crate::offer(self, remote);
         if let Some(shared) = self.context.tools.upgrade() {
             shared.replace(self.name(), tools);
         }
+        // Last: whoever gives this up has a working server without its new lists.
+        warnings.extend(self.read_offers(&peer).await);
         warnings
     }
 
@@ -338,7 +345,7 @@ impl Server {
     async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
         let started = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         let result = match started {
-            Ok(Ok((live, tools))) => return Ok(self.went_live(conn, live, &tools)),
+            Ok(Ok((live, tools))) => return Ok(self.went_live(conn, live, &tools).await),
             Ok(Err(error)) if error.sign_in => {
                 self.sign_in_needed(conn);
                 return Err(text::needs_sign_in(self.name()));
@@ -384,7 +391,7 @@ impl Server {
         match restarted {
             Ok(Ok((live, tools))) => {
                 let peer = (live.peer(), live.id);
-                self.went_live(&mut conn, live, &tools);
+                self.went_live(&mut conn, live, &tools).await;
                 Ok(peer)
             }
             Ok(Err(error)) if error.sign_in => {
@@ -611,6 +618,8 @@ impl Server {
         let listed = peer.list_all_tools_with_max_pages(MAX_LIST_PAGES).await;
         match listed {
             Ok(tools) => Ok((live, tools.items)),
+            // It may serve resources and prompts only.
+            Err(ServiceError::McpError(_)) if !offers::has_tools(peer) => Ok((live, Vec::new())),
             Err(error) => Err(self.not_listed(&error).await),
         }
     }

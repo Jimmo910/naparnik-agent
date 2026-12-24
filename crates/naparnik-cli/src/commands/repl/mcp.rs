@@ -1,4 +1,4 @@
-//! `/mcp` in the line dialogue: the list, the sign-in through the browser (Ctrl+C gives it up) and out.
+//! `/mcp` in the line dialogue: the lists, the sign-in through the browser (Ctrl+C gives it up) and out.
 
 use naparnik_core::slash::{MCP_USAGE, McpCommand};
 
@@ -11,8 +11,12 @@ impl Repl {
         let end = match command {
             None => Ok(MCP_USAGE.to_owned()),
             Some(McpCommand::Show) => {
-                let list = mcp::session_text(&self.session.mcp).await;
+                let session = &self.session;
+                let list = mcp::session_text(&session.mcp, &session.workmate).await;
                 Ok(list.trim_end().to_owned())
+            }
+            Some(McpCommand::Resources(server)) => {
+                mcp::resources_text(&self.session.mcp, server.as_deref())
             }
             Some(McpCommand::Login(server)) => {
                 let way = mcp::Way {

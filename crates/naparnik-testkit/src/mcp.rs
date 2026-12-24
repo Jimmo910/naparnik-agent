@@ -9,13 +9,18 @@
 //! `described` (a 1500-character description and a fixed schema), `roots` (the roots capability
 //! the client declared and, with it, the URIs of `roots/list`, one per line).
 //!
+//! With [`McpScript::offers`] it also has resources and prompts ([`offers`]).
+//!
 //! [`McpScript`] changes the tool list (more tools, a huge schema, names that collide after
 //! sanitizing) or makes `tools/list` fail; the stdio server reads it from its environment.
 //!
 //! What happened is written to a log, one line per event: `start` (the stdio server process
-//! started), `call <tool>`, `cancelled <tool>`, `notification cancelled`,
+//! started), `call <tool>`, `cancelled <tool>`, `list resources`, `list prompts`, `read <address>`,
+//! `prompt <name>`, `notification cancelled`,
 //! `notification roots/list_changed`, and for HTTP `header authorization: <value>`. The stdio
 //! server appends to the file named by [`LOG_ENV`]; the HTTP server keeps the lines in memory.
+
+pub mod offers;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -26,7 +31,9 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelledNotificationParam,
-    ContentBlock, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ContentBlock, GetPromptRequestParams, GetPromptResponse, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -46,6 +53,8 @@ pub const EXTRA_TOOLS_ENV: &str = "NAPARNIK_MCP_TEST_EXTRA_TOOLS";
 pub const SCHEMA_CHARS_ENV: &str = "NAPARNIK_MCP_TEST_SCHEMA_CHARS";
 /// Any value: three more tools `a.b`, `a/b` and `a_b` (one name after sanitizing).
 pub const DUPLICATES_ENV: &str = "NAPARNIK_MCP_TEST_DUPLICATES";
+/// Resources and prompts ([`offers`]) with this many extra ones of each.
+pub const OFFERS_ENV: &str = "NAPARNIK_MCP_TEST_OFFERS";
 
 /// Changes of the scripted server's behaviour (see the module docs).
 #[derive(Debug, Clone, Default)]
@@ -56,11 +65,13 @@ pub struct McpScript {
     pub duplicates: bool,
     /// Instead of [`ScriptedMcpServer::tool_list`].
     pub tools: Option<Vec<Tool>>,
+    /// The server has resources and prompts ([`offers`]), so many extra ones of each.
+    pub offers: Option<usize>,
 }
 
 impl McpScript {
-    /// From the variables [`LIST_ERROR_ENV`], [`EXTRA_TOOLS_ENV`], [`SCHEMA_CHARS_ENV`] and
-    /// [`DUPLICATES_ENV`] of this process.
+    /// From the variables [`LIST_ERROR_ENV`], [`EXTRA_TOOLS_ENV`], [`SCHEMA_CHARS_ENV`],
+    /// [`DUPLICATES_ENV`] and [`OFFERS_ENV`] of this process.
     pub fn from_env() -> Self {
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
         Self {
@@ -71,6 +82,7 @@ impl McpScript {
             schema_chars: number(SCHEMA_CHARS_ENV),
             duplicates: std::env::var_os(DUPLICATES_ENV).is_some(),
             tools: None,
+            offers: number(OFFERS_ENV),
         }
     }
 }
@@ -132,6 +144,12 @@ impl ScriptedMcpServer {
 
     pub fn with_script(log: McpLog, script: McpScript) -> Self {
         Self { log, script }
+    }
+
+    /// The number of extra resources and prompts; an error without the capability.
+    fn extra_offers(&self) -> Result<usize, ErrorData> {
+        let refused = || ErrorData::invalid_request("not offered", None);
+        self.script.offers.ok_or_else(refused)
     }
 
     /// [`Self::tool_list`] with the changes of the script.
@@ -224,7 +242,56 @@ fn text_result(text: impl Into<String>) -> CallToolResponse {
 
 impl ServerHandler for ScriptedMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let tools = ServerCapabilities::builder().enable_tools();
+        ServerConfig::new(match self.script.offers {
+            Some(_) => tools.enable_resources().enable_prompts().build(),
+            None => tools.build(),
+        })
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        self.log.push("list resources");
+        Ok(offers::list_resources(self.extra_offers()?, request))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.extra_offers()?;
+        Ok(offers::list_templates())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.log.push(&format!("read {}", request.uri));
+        offers::read(&request.uri).map(Into::into)
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        self.log.push("list prompts");
+        Ok(offers::list_prompts(self.extra_offers()?, request))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        self.log.push(&format!("prompt {}", request.name));
+        offers::prompt(&request).map(Into::into)
     }
 
     async fn list_tools(
@@ -328,13 +395,20 @@ pub struct McpHttpServer {
 
 impl McpHttpServer {
     pub async fn start() -> std::io::Result<Self> {
+        Self::scripted(McpScript::default()).await
+    }
+
+    pub async fn scripted(script: McpScript) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let log = McpLog::Memory(Arc::default());
         let server_log = log.clone();
         let service: StreamableHttpService<ScriptedMcpServer, LocalSessionManager> =
             StreamableHttpService::new(
-                move || Ok(ScriptedMcpServer::new(server_log.clone())),
+                move || {
+                    let (log, script) = (server_log.clone(), script.clone());
+                    Ok(ScriptedMcpServer::with_script(log, script))
+                },
                 Arc::new(LocalSessionManager::default()),
                 StreamableHttpServerConfig::default(),
             );

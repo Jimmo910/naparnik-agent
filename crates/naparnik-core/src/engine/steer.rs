@@ -64,18 +64,18 @@ impl State {
     }
 
     /// Sends the user's `input`, with the preamble and the notes that are due and `note` in front and
-    /// what the hooks add behind, and reads the answer.
+    /// the resources it names and what the hooks add behind, and reads the answer.
     pub(super) async fn send_user(
         &mut self,
         conversation: &str,
         input: &str,
         note: Option<&str>,
     ) -> Result<(), Stop> {
-        let added = self.message_hooks(input).await?;
+        let added = self.behind_message(input).await?;
         self.send_hooked(conversation, input, note, &added).await
     }
 
-    /// [`Self::send_user`] after the hooks: `added` is what they add.
+    /// [`Self::send_user`] after [`Self::behind_message`], which gave `added`.
     pub(super) async fn send_hooked(
         &mut self,
         conversation: &str,

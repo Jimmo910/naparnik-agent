@@ -36,7 +36,7 @@ impl State {
         };
         self.restore_dirs().await?;
         self.rewind_point(&conversation);
-        let added = self.message_hooks(input).await?;
+        let added = self.behind_message(input).await?;
         match self.send_hooked(&conversation, input, None, &added).await {
             Err(Stop::Api(e)) if replaceable && is_gone(&e) => {
                 conversation = self.replace_conversation().await?;

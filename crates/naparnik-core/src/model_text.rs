@@ -439,6 +439,13 @@ pub(crate) fn omitted(chars: usize) -> String {
     format!("[… {chars} characters omitted …]")
 }
 
+pub(crate) fn picture(what: &str) -> String {
+    format!(
+        "{what} is a picture: the service does not accept pictures, so its content cannot be seen; \
+         ask the user to describe it or to give the text"
+    )
+}
+
 // ---- 1C project (`onec`): the root lines and the 1C section of the preamble.
 pub(crate) const ONEC_KIND_CONFIGURATION: &str = "Configuration";
 pub(crate) const ONEC_KIND_EXTENSION: &str = "Extension";
@@ -480,6 +487,10 @@ pub(crate) fn research_request(question: &str) -> String {
 // ---- The commands that are an instruction (`prompts.rs`).
 /// Between the line the user typed and the instruction.
 pub(crate) const COMMAND_MARK: &str = "\n\n[naparnik command]\n";
+/// The marks around a file in the user's message ([`crate::attached_file`]); its name and `">` stand
+/// between.
+pub(crate) const FILE_OPEN: &str = "\n<attached_file path=\"";
+pub(crate) const FILE_CLOSE: &str = "\n</attached_file>\n";
 /// Between the task of `exec --output-schema` and the program's request with the schema.
 pub(crate) const SCHEMA_MARK: &str = "\n\n[naparnik output schema]\n";
 pub(crate) const COMMAND_LANGUAGE: &str = "Answer in the language the user has been writing in; \

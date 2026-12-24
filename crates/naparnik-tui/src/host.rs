@@ -11,8 +11,9 @@ use naparnik_core::config::{ConfigRow, PermissionMode, ThemeName};
 use naparnik_core::context_report::LastUsage;
 use naparnik_core::loops::LoopsView;
 use naparnik_core::rewind::Offer;
+use naparnik_core::server_offers::PromptText;
 use naparnik_core::slash::CopyWhat;
-use naparnik_core::workmate::Expansion;
+use naparnik_core::workmate::{Expansion, Invocation};
 
 use crate::input::FileIndex;
 
@@ -32,6 +33,11 @@ pub enum HostRequest {
     McpLoginStop,
     /// `/mcp logout <server>`: forget the sign-in; answered with a text.
     McpLogout(String),
+    /// `/mcp resources [server]`; answered with a text.
+    McpResources(Option<String>),
+    /// `/server:prompt args`: ask the MCP server for the text; answered with [`HostReply::Prompt`].
+    /// Other requests go on meanwhile.
+    Prompt(Invocation),
     /// `/hooks`: the hooks, where they are from and whether they run.
     Hooks,
     /// `/theme`: write the chosen theme into the user settings; answered with a text.
@@ -161,6 +167,11 @@ pub enum HostReply {
     SkillResults {
         results: Vec<String>,
         warnings: Vec<String>,
+    },
+    /// The end of the [`HostRequest::Prompt`] of this call: the text of the server, or an error.
+    Prompt {
+        call: Invocation,
+        end: Result<PromptText, String>,
     },
     /// The project's files for `@` completion ([`crate::input::scan_files`]); the host sends it
     /// unasked when the TUI starts.

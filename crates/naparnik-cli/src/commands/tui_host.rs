@@ -11,8 +11,10 @@ use std::time::Duration;
 use naparnik_api::Client;
 use naparnik_core::config::SystemEnv;
 use naparnik_core::permissions::PathGuard;
+use naparnik_core::server_offers::PromptText;
 use naparnik_core::session::list_sessions;
 use naparnik_core::slash::CopyWhat;
+use naparnik_core::workmate::{Catalog, ExpandError, Invocation};
 use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -68,6 +70,10 @@ pub(super) struct Host {
     sign_in: Option<oneshot::Sender<()>>,
     /// The lists of `/mcp` under way; they end with the host.
     mcp_lists: JoinSet<()>,
+    /// The prompt an MCP server is asked for; the next one ends it, and so does the host.
+    prompts: JoinSet<()>,
+    /// The commands of the session's files and servers.
+    commands: Arc<Catalog>,
     hooks: Arc<naparnik_tools::Hooks>,
     server_auto_accept: Vec<String>,
     data: PathBuf,
@@ -95,6 +101,14 @@ pub(super) struct Host {
     rules: Arc<naparnik_core::rules::Rules>,
 }
 
+/// The text of the server for the prompt `call`.
+async fn prompt_text(commands: &Catalog, call: &Invocation) -> Result<PromptText, String> {
+    match commands.offers() {
+        Some(offers) => offers.prompt(call).await,
+        None => Err(ExpandError::Unknown(call.name.clone()).to_string()),
+    }
+}
+
 fn rewind_entry(point: &naparnik_core::rewind::Point) -> RewindEntry {
     RewindEntry {
         message: point.message,
@@ -112,6 +126,8 @@ impl Host {
             mcp: Arc::clone(&session.mcp),
             sign_in: None,
             mcp_lists: JoinSet::new(),
+            prompts: JoinSet::new(),
+            commands: Arc::clone(&session.workmate),
             hooks: Arc::clone(&session.hooks),
             server_auto_accept: config.settings.server_tools.auto_accept.clone(),
             data: ctx.dirs.data.clone(),
@@ -168,6 +184,10 @@ impl Host {
                 self.start_mcp_list(replies.clone());
                 continue;
             }
+            if let HostRequest::Prompt(call) = request {
+                self.start_prompt(call, replies.clone());
+                continue;
+            }
             if let HostRequest::McpLogin(server) = request {
                 self.start_sign_in(server, replies.clone());
                 continue;
@@ -195,9 +215,20 @@ impl Host {
     fn start_mcp_list(&mut self, replies: UnboundedSender<HostReply>) {
         while self.mcp_lists.try_join_next().is_some() {}
         let mcp = Arc::clone(&self.mcp);
+        let commands = Arc::clone(&self.commands);
         self.mcp_lists.spawn(async move {
-            let list = crate::mcp::session_text(&mcp).await;
+            let list = crate::mcp::session_text(&mcp, &commands).await;
             let _ = replies.send(HostReply::Text(list.trim_end().to_owned()));
+        });
+    }
+
+    /// `/server:prompt`, on a task of its own: the server has the time of a tool call to answer.
+    fn start_prompt(&mut self, call: Invocation, replies: UnboundedSender<HostReply>) {
+        self.prompts.abort_all();
+        let commands = Arc::clone(&self.commands);
+        self.prompts.spawn(async move {
+            let end = prompt_text(&commands, &call).await;
+            let _ = replies.send(HostReply::Prompt { call, end });
         });
     }
 
@@ -232,6 +263,14 @@ impl Host {
             // These are served before this, on tasks of their own.
             HostRequest::Mcp | HostRequest::McpLogin(_) | HostRequest::McpLoginStop => {
                 HostReply::Text(crate::mcp::manager_text(&self.mcp))
+            }
+            HostRequest::Prompt(call) => {
+                let end = prompt_text(&self.commands, &call).await;
+                HostReply::Prompt { call, end }
+            }
+            HostRequest::McpResources(server) => {
+                let list = crate::mcp::resources_text(&self.mcp, server.as_deref());
+                list.map_or_else(HostReply::Error, HostReply::Text)
             }
             HostRequest::McpLogout(server) => {
                 let end = crate::mcp::logout(&self.mcp, &server).await;

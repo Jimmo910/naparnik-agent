@@ -55,7 +55,7 @@ pub(super) fn message(blocks: Vec<Block>, closed: impl Fn(&Path) -> bool) -> (St
                 refused.push(name);
             }
             Block::Resource { name, text, .. } => {
-                out.push_str(&model_text::attached(&name, &text));
+                out.push_str(&naparnik_core::attached_file(&name, &text));
             }
         }
     }

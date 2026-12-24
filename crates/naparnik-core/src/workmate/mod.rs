@@ -2,7 +2,8 @@
 //! plugin already have: rules (`WORKMATE.md`), slash commands (`commands/<name>.md`) and skills
 //! (`skills/<id>/SKILL.md`);
 //! naparnik's own addition: agents (`agents/<name>.md`, [`AgentFile`]). Beside them the catalog
-//! holds the skills in the open format Agent Skills from other directories (`agent_skills.rs`).
+//! holds the skills in the open format Agent Skills from other directories (`agent_skills.rs`) and
+//! knows the prompts of the MCP servers (`server_prompts.rs`), which are commands too.
 //!
 //! Three levels, each optional, read once at session start: the user's (`~/.workmate`), the
 //! workspace's (only when one is given) and the project's (`<project root>/.workmate`). For the
@@ -23,6 +24,7 @@ mod commands;
 mod files;
 mod header;
 mod model_text;
+mod server_prompts;
 mod skills;
 mod status;
 mod text;
@@ -41,6 +43,9 @@ mod tests_links;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::server_offers::ServerOffers;
 
 pub use agent_skills::{Source, project_open_skills};
 pub use agents::{AGENT_MAX_CHARS, AgentFile, AgentRole};
@@ -226,9 +231,11 @@ pub struct Catalog {
     tools: Vec<String>,
     cwd: PathBuf,
     project: PathBuf,
+    /// The prompts of the MCP servers ([`Catalog::with_offers`]).
+    offers: Option<Arc<dyn ServerOffers>>,
 }
 
-/// A workmate command or skill invoked by `/name args`.
+/// A workmate command or skill, or a prompt of an MCP server, invoked by `/name args`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     /// The name as typed (without the slash).

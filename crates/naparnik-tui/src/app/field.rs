@@ -22,7 +22,7 @@ impl App {
             self.input.discard();
             return;
         }
-        if !busy && self.stop_sign_in(fx) {
+        if !busy && (self.stop_sign_in(fx) || self.stop_prompt(fx)) {
             return;
         }
         let now = self.last_tick;

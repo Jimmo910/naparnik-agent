@@ -24,6 +24,8 @@ pub(super) struct Workmate {
     /// The expansion whose tools the host is running, with its call and the loop run it belongs
     /// to.
     pending: Option<(Invocation, Expansion, Option<Run>)>,
+    /// The prompt of an MCP server the host asks for (`server_prompts.rs`).
+    pub(super) asked: Option<(Invocation, Option<Run>)>,
 }
 
 /// The input field with the slash commands as completions (the built-in ones until
@@ -35,8 +37,8 @@ pub(super) fn input_field(width: u16) -> InputState {
     input
 }
 
-/// The built-in commands, then the `.workmate` commands and skills.
-fn command_infos(catalog: &Catalog) -> Vec<CommandInfo> {
+/// The built-in commands, then the `.workmate` commands and skills and the prompts of MCP servers.
+pub(super) fn command_infos(catalog: &Catalog) -> Vec<CommandInfo> {
     let mut infos: Vec<CommandInfo> = COMMANDS
         .iter()
         .map(|c| CommandInfo::new(c.name.trim_start_matches('/'), c.about))
@@ -55,17 +57,22 @@ fn command_infos(catalog: &Catalog) -> Vec<CommandInfo> {
             sanitize(&clip(skill.hint())),
         ));
     }
+    for prompt in catalog.prompts() {
+        let about = format!("{} {}", prompt.args, prompt.about);
+        infos.push(CommandInfo::new(prompt.name, about.trim()));
+    }
     infos
 }
 
 impl App {
     /// The `.workmate` catalog of the session: completions and `/name` lookups.
     pub fn set_workmate(&mut self, catalog: Arc<Catalog>) {
-        self.input.set_commands(command_infos(&catalog));
         self.workmate = Workmate {
             catalog,
             pending: None,
+            asked: None,
         };
+        self.refresh_offers();
     }
 
     /// The shared parser with the session's `.workmate` names.
@@ -81,6 +88,9 @@ impl App {
         run: Option<Run>,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
+        if self.workmate.catalog.has_prompt(&call.name) {
+            return self.prompt_call(call, run, fx);
+        }
         let expansion = match self.workmate.catalog.expand(call) {
             Ok(expansion) => expansion,
             Err(e) => {
@@ -105,9 +115,9 @@ impl App {
         true
     }
 
-    /// A skill whose tools the host is running: its message is still to come.
+    /// A skill whose tools the host is running, or a prompt of a server: its message is still to come.
     pub(super) fn is_workmate_pending(&self) -> bool {
-        self.workmate.pending.is_some()
+        self.workmate.pending.is_some() || self.workmate.asked.is_some()
     }
 
     /// The host ran the tools of the pending skill: its message goes now.
@@ -128,7 +138,7 @@ impl App {
 }
 
 /// The message of an expansion; a loop run wraps it ([`Run::message_with`]).
-fn send_message(text: &str, run: Option<&Run>, fx: &mut Vec<AppEffect>) {
+pub(super) fn send_message(text: &str, run: Option<&Run>, fx: &mut Vec<AppEffect>) {
     let text = run.map_or_else(|| text.to_owned(), |run| run.message_with(text));
     fx.push(AppEffect::SendOp(Op::UserInput { text }));
 }

@@ -78,7 +78,7 @@ impl App {
 
     /// Sends what waited: commands one after another, up to the message or the user's own command
     /// that starts a turn.
-    fn send_queued(&mut self, fx: &mut Vec<AppEffect>) {
+    pub(super) fn send_queued(&mut self, fx: &mut Vec<AppEffect>) {
         while let Some(entry) = self.queue.shared.take_next() {
             let text = entry.text().to_owned();
             // These leave the session or the place in it: what is behind them is the user's to send.

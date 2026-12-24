@@ -56,6 +56,68 @@ pub(crate) fn dir_not_visible(dir: &str) -> String {
 }
 pub(crate) const NO_PIPES: &str = "нет каналов stdin/stdout/stderr дочернего процесса";
 
+// Resources and prompts.
+pub(crate) const NO_RESOURCE_LIST: &str = "не удалось получить список ресурсов";
+pub(crate) const NO_PROMPT_LIST: &str = "не удалось получить список запросов";
+/// A mention of a resource of a server that has none.
+pub(crate) const NO_RESOURCES: &str =
+    "у этого сервера нет ресурсов или он не подключён (состояние покажет /mcp)";
+/// What the refusal of a picture in a prompt is about.
+pub(crate) const PROMPT_PART: &str = "часть запроса";
+pub(crate) const NO_SUCH_PROMPT: &str = "у сервера больше нет такого запроса";
+pub(crate) const EMPTY_PROMPT: &str = "сервер вернул пустой запрос, отправлять нечего";
+
+pub(crate) fn no_list_in(secs: u64) -> String {
+    format!("сервер не ответил за {secs} с")
+}
+pub(crate) fn resources_cut(resources: usize, templates: usize) -> String {
+    format!(
+        "ресурсов слишком много: взяты первые {resources} и первые {templates} шаблонов адресов; \
+         остальные доступны по адресу"
+    )
+}
+pub(crate) fn bad_addresses(count: usize) -> String {
+    format!(
+        "пропущено ресурсов с недопустимым адресом: {count} (адрес слишком длинный или с невидимыми \
+         символами)"
+    )
+}
+pub(crate) fn prompts_cut(most: usize) -> String {
+    format!("запросов слишком много, взяты первые {most}")
+}
+pub(crate) fn same_prompts(count: usize) -> String {
+    format!("пропущено запросов без имени или с именем, как у другого запроса: {count}")
+}
+pub(crate) fn no_answer(server: &str, secs: u64) -> String {
+    format!("{SERVER} {server} не ответил за {secs} с, запрос отменён")
+}
+/// A resource or a part of a prompt that is not text.
+pub(crate) fn binary(what: &str, mime: &str) -> String {
+    let mime = Some(mime).filter(|mime| !mime.is_empty());
+    let mime = mime.unwrap_or("тип не указан");
+    format!("{what} - не текст ({mime}), а модель получает только текст")
+}
+pub(crate) fn attached(what: &str, chars: usize, cut: bool) -> String {
+    let cut = if cut {
+        ", середина пропущена: он больше предела"
+    } else {
+        ""
+    };
+    format!("Ресурс {what} приложен к сообщению, символов: {chars}{cut}")
+}
+pub(crate) fn not_attached(what: &str, why: &str) -> String {
+    format!("ресурс {what} не приложен: {why}")
+}
+pub(crate) fn too_many_attached(most: usize, named: usize) -> String {
+    format!("в сообщении названо ресурсов: {named}, приложены первые {most}")
+}
+pub(crate) fn prompt_usage(usage: &str) -> String {
+    format!("аргументы не подходят. Использование: {usage}")
+}
+pub(crate) fn prompt_cut(most: usize) -> String {
+    format!("текст запроса больше {most} символов, середина пропущена")
+}
+
 // The sign-in to a server (`/mcp login`, `naparnik mcp login`).
 /// A server state.
 pub(crate) fn needs_sign_in(server: &str) -> String {

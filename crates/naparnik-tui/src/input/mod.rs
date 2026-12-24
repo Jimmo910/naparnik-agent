@@ -26,8 +26,8 @@
 //! Completion: while the first word of a field starting with `/` is typed, a popup lists the
 //! matching slash commands ([`InputState::set_commands`]); for a word starting with `@` it lists
 //! matching project files ([`InputState::set_files`], from [`scan_files`]; a line under them says
-//! when the list was cut at [`MAX_FILES`]). Matching is by subsequence, ignoring case. While a
-//! popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
+//! when the list was cut at [`MAX_FILES`]) and resources of MCP servers. Matching is by
+//! subsequence, ignoring case. While a popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
 //! for a command also sends, Esc closes the popup (until the text is edited again) and is not
 //! returned to the app.
 //!
@@ -55,6 +55,7 @@ mod render;
 mod search;
 
 use naparnik_core::config::Keymap;
+use naparnik_core::server_offers::ResourceHint;
 use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
@@ -204,7 +205,13 @@ impl InputState {
 
     /// [`Self::set_files`] with the list as scanned: a cut one is said in the popup.
     pub(crate) fn set_file_index(&mut self, index: FileIndex) {
-        self.files = Files::new(index);
+        self.files.set_index(index);
+        self.refresh_popup();
+    }
+
+    /// The resources of MCP servers offered for `@` beside the files.
+    pub(crate) fn set_resources(&mut self, resources: Vec<ResourceHint>) {
+        self.files.set_resources(resources);
         self.refresh_popup();
     }
 
@@ -334,6 +341,9 @@ impl InputState {
         self.edited();
         if enter && popup.kind == Kind::Command {
             return self.submit();
+        }
+        if item.unfinished {
+            return InputAction::Handled;
         }
         if self.editor.text()[self.editor.cursor()..].starts_with(char::is_whitespace) {
             self.editor.move_right();

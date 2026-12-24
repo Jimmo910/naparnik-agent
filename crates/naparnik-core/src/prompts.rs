@@ -48,6 +48,25 @@ pub fn repair_request(request: &str) -> String {
     format!("{}{}{request}", text::REPAIR_LINE, model_text::COMMAND_MARK)
 }
 
+/// The contents of a file that a front end puts into the user's message (an editor does it).
+pub fn attached_file(name: &str, text: &str) -> String {
+    let (open, close) = (model_text::FILE_OPEN, model_text::FILE_CLOSE);
+    format!("{open}{name}\">\n{text}{close}")
+}
+
+/// The words of `message` the user typed: without what the program or a server sends for a command,
+/// and without the attached files. What stands between two files is left out with them: a file may
+/// hold the marks itself.
+pub(crate) fn typed_words(message: &str) -> String {
+    let own = message.split(model_text::COMMAND_MARK).next();
+    let own = without_schema(own.unwrap_or_default());
+    let Some((before, rest)) = own.split_once(model_text::FILE_OPEN) else {
+        return own.to_owned();
+    };
+    let after = rest.rsplit_once(model_text::FILE_CLOSE);
+    format!("{before}\n{}", after.map_or("", |(_, after)| after))
+}
+
 /// The message without what [`schema_task`] put after the task.
 fn without_schema(message: &str) -> &str {
     message
@@ -66,6 +85,12 @@ fn name_of(line: &str) -> Option<&'static str> {
     NAMES.into_iter().find(|name| *name == word)
 }
 
+/// `/server:prompt args`: the text sent for it is the server's.
+fn is_server_prompt(line: &str) -> bool {
+    let word = line.split_whitespace().next();
+    word.is_some_and(|word| word.starts_with('/') && word.contains(':'))
+}
+
 /// The command of a command's message (`/review`).
 pub(crate) fn name(message: &str) -> Option<&'static str> {
     typed(message).and_then(name_of)
@@ -77,13 +102,14 @@ pub fn shown(message: &str) -> &str {
     typed(task).unwrap_or(task)
 }
 
-/// The words the reply language is told by: the message of an instruction and of a repair have
-/// none of the user's, and the schema of a task is not theirs either. The other commands send the
+/// The words the reply language is told by: the message of an instruction, of a repair and of a
+/// server's prompt have none of the user's, and the schema of a task is not theirs either. The other commands send the
 /// user's words inside their text.
 pub(crate) fn own_words(message: &str) -> &str {
     let task = without_schema(message);
     match task.split_once(model_text::COMMAND_MARK) {
         Some((typed, _)) if typed == text::REPAIR_LINE || name_of(typed).is_some() => "",
+        Some((typed, _)) if is_server_prompt(typed) => "",
         Some((typed, sent)) if typed.starts_with('/') => own_words(sent),
         _ => task,
     }

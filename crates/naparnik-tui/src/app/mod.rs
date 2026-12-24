@@ -43,6 +43,7 @@ mod removal;
 mod resume;
 mod rewind;
 mod scroll;
+mod server_prompts;
 mod session_commands;
 mod settings;
 mod startup;

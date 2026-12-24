@@ -28,7 +28,12 @@ impl App {
     pub(super) fn on_host(&mut self, reply: HostReply, fx: &mut Vec<AppEffect>) {
         self.host_answered();
         match reply {
-            HostReply::Text(t) => self.note_text(&t, fx),
+            HostReply::Text(t) => {
+                // `/mcp` may have connected a server.
+                self.refresh_offers();
+                self.note_text(&t, fx);
+            }
+            HostReply::Prompt { call, end } => self.prompt_answer(&call, end, fx),
             HostReply::Config(answer) => self.config_answer(answer, fx),
             HostReply::Trust { question, current } => {
                 self.trust = Some(TrustDialog::in_session(&question, current));

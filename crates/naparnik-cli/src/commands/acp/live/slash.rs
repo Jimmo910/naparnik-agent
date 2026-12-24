@@ -173,7 +173,7 @@ impl Live {
                 let text = self.with_attached(message.text, attached);
                 self.start_turn(Op::UserInput { text });
             }
-            Some(Err(e)) => self.finish_command(&e.to_string()),
+            Some(Err(why)) => self.finish_command(&why),
         }
     }
 
@@ -197,7 +197,13 @@ impl Live {
                 let server = &self.ctx.config.settings.server_tools.auto_accept;
                 tui_host::tools_text(&session.tool_names(), server)
             }
-            Command::Mcp(Some(McpCommand::Show)) => crate::mcp::session_text(&session.mcp).await,
+            Command::Mcp(Some(McpCommand::Show)) => {
+                crate::mcp::session_text(&session.mcp, &session.workmate).await
+            }
+            Command::Mcp(Some(McpCommand::Resources(server))) => {
+                let list = crate::mcp::resources_text(&session.mcp, server.as_deref());
+                list.unwrap_or_else(|why| why)
+            }
             Command::Mcp(Some(McpCommand::Login(server))) => text::sign_in(server),
             Command::Mcp(Some(McpCommand::Logout(server))) => {
                 let end = crate::mcp::logout(&session.mcp, server).await;
@@ -246,8 +252,11 @@ fn shown(level: Level, trusted: bool) -> bool {
     trusted || level != Level::Project
 }
 
-/// `/name` is a command or skill of `.workmate` the client was told of.
+/// `/name` is a command or skill of `.workmate` the client was told of, or a prompt of a server.
 fn callable(catalog: &Catalog, trusted: bool, name: &str) -> bool {
+    if catalog.has_prompt(name) {
+        return true;
+    }
     let key = |name: &str| nfc(name).to_lowercase();
     let command = catalog.commands().find(|c| key(&c.name) == key(name));
     let level = command.map(|command| command.level);
@@ -255,7 +264,7 @@ fn callable(catalog: &Catalog, trusted: bool, name: &str) -> bool {
     level.is_some_and(|level| shown(level, trusted))
 }
 
-/// `availableCommands`: the built-in ones, then commands and skills.
+/// `availableCommands`: the built-in ones, then commands and skills, then the prompts of servers.
 fn available(catalog: &Catalog, trusted: bool) -> Vec<Value> {
     let builtin = COMMANDS.iter().filter(|c| BUILTIN.contains(&c.name));
     let mut out: Vec<Value> = builtin
@@ -271,6 +280,8 @@ fn available(catalog: &Catalog, trusted: bool) -> Vec<Value> {
         let about = about.unwrap_or_else(|| skill.title());
         out.push(entry(&skill.id, about, text::ARGUMENTS));
     }
+    let prompts = catalog.prompts().into_iter();
+    out.extend(prompts.map(|prompt| entry(&prompt.name, &prompt.about, &prompt.args)));
     out
 }
 
@@ -332,6 +343,19 @@ mod tests {
             assert_eq!(callable(&catalog, trusted, "theirs"), trusted);
             assert_eq!(callable(&catalog, trusted, "skilled"), trusted);
         }
+    }
+
+    #[test]
+    fn prompts_of_servers_are_offered_also_without_trust() {
+        let offers = crate::mcp::stub::OnePrompt("demo:review");
+        let catalog = Catalog::default().with_offers(std::sync::Arc::new(offers));
+        let offered = available(&catalog, false);
+        let expected = json!({
+            "name": "demo:review", "description": "About", "input": {"hint": "<file>"}
+        });
+        assert_eq!(offered.last(), Some(&expected));
+        assert!(callable(&catalog, false, "demo:review"));
+        assert!(!callable(&catalog, false, "demo:other"));
     }
 
     #[test]

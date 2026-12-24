@@ -64,7 +64,11 @@ impl State {
                 return Err(Stop::Interrupted);
             }
         }
-        let content = self.compose(Some(model_text::BTW_NOTE), question);
+        let attached = self.read_attached(question).await?;
+        for event in attached.events {
+            self.show(event);
+        }
+        let content = self.compose(Some(model_text::BTW_NOTE), question) + &attached.text;
         let message = OutgoingMessage::user(Some(leaf), content, Vec::new());
         self.side_exchange(conversation, message).await?;
         self.show(Event::Notice {

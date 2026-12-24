@@ -1,0 +1,365 @@
+//! Reading resources: the tool [`ResourceTool`] for the model and the words `@server:address` in the
+//! user's message. An address goes to the server as it is; nothing is opened here for it, whatever
+//! its scheme. Only text is given: the service takes no pictures, and other bytes are of no use to
+//! the model.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use naparnik_core::display::sanitize;
+use naparnik_core::protocol::{Event, Risk};
+use naparnik_core::server_offers::Attached;
+use naparnik_core::tool::{
+    MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle,
+};
+use rmcp::model::{ReadResourceRequestParams, ResourceContents};
+use serde_json::{Value, json};
+
+use crate::offers::{Offered, Offers, line};
+use crate::request::Failure;
+use crate::server::Server;
+use crate::{model_text, text, tool_name};
+
+/// Resources listed for the model in one answer.
+const MAX_LISTED: usize = 200;
+/// Resources attached to one message.
+const MAX_ATTACHED: usize = 5;
+/// Longest address in a question and in a notice, in characters.
+const MAX_SHOWN_CHARS: usize = 200;
+/// The tool by whose name the policy decides the reading of a server's resources.
+const DECIDED_AS: &str = "read_resource";
+
+/// `server:address` for the screen.
+fn shown(server: &str, address: &str) -> String {
+    line(&format!("{server}:{address}"), MAX_SHOWN_CHARS)
+}
+
+/// The refusal of contents that are not text.
+pub(crate) fn not_text(what: &str, mime: Option<&str>) -> Failure {
+    let mime = mime.unwrap_or_default();
+    if mime.starts_with("image/") {
+        let refused = ToolOutput::picture(what);
+        let screen = refused.display.unwrap_or_default();
+        return (refused.text, screen).into();
+    }
+    let mime = line(mime, MAX_SHOWN_CHARS);
+    (model_text::binary(what, &mime), text::binary(what, &mime)).into()
+}
+
+/// The text of a resource; a part that is not text is named, unless there is nothing else.
+fn text_of(what: &str, contents: Vec<ResourceContents>) -> Result<String, Failure> {
+    let mut parts = Vec::with_capacity(contents.len());
+    let mut refused = None;
+    let mut has_text = false;
+    for content in contents {
+        match content {
+            ResourceContents::TextResourceContents { text, .. } => {
+                has_text = true;
+                parts.push(text);
+            }
+            ResourceContents::BlobResourceContents { mime_type, .. } => {
+                let why = not_text(what, mime_type.as_deref());
+                parts.push(format!("[{}]", why.model));
+                refused.get_or_insert(why);
+            }
+            _ => {}
+        }
+    }
+    match refused {
+        Some(refused) if !has_text => Err(refused),
+        _ => Ok(parts.join("\n")),
+    }
+}
+
+impl Server {
+    /// The text of the resource at `address`.
+    async fn read_resource(self: &Arc<Self>, address: &str) -> Result<String, Failure> {
+        let params = ReadResourceRequestParams::new(address);
+        let answer = self.request(|peer| {
+            let params = params.clone();
+            async move { peer.read_resource(params).await }
+        });
+        text_of(&shown(self.name(), address), answer.await?.contents)
+    }
+}
+
+/// The list of a server's resources for the model.
+fn list_for_model(server: &str, offered: &Offered) -> String {
+    let mut out = model_text::resources_of(server);
+    for resource in offered.resources.iter().take(MAX_LISTED) {
+        let kind = if resource.template { "template " } else { "" };
+        out.push_str(&format!("\n{kind}{}", sanitize(&resource.address)));
+        let about = [resource.name.as_str(), resource.mime.as_str()];
+        for part in about.into_iter().filter(|part| !part.is_empty()) {
+            out.push_str(&format!(" | {part}"));
+        }
+    }
+    let rest = offered.resources.len().saturating_sub(MAX_LISTED);
+    if rest > 0 || offered.cut {
+        out.push('\n');
+        out.push_str(model_text::MORE_RESOURCES);
+    }
+    out
+}
+
+/// `read_mcp_resource(server, address?)`: one tool for all servers, offered while one of them has
+/// resources. Without an address it lists them, which reads nothing. The policy decides a reading as
+/// a call of the server's own tool `mcp__<server>__read_resource`: a rule for the tools of the server
+/// (`mcp__<server>__*`) is one for its resources.
+pub(crate) struct ResourceTool(Offers);
+
+struct Asked<'a> {
+    server: &'a str,
+    address: Option<&'a str>,
+}
+
+fn asked(args: &Value) -> Asked<'_> {
+    let word = |name: &str| args.get(name).and_then(Value::as_str);
+    Asked {
+        server: word("server").unwrap_or_default(),
+        address: word("address").filter(|address| !address.trim().is_empty()),
+    }
+}
+
+impl ResourceTool {
+    pub(crate) fn new(servers: Vec<Arc<Server>>) -> Self {
+        Self(Offers(servers))
+    }
+
+    /// The names of the servers that have resources.
+    fn servers(&self) -> Vec<&str> {
+        let servers = self.0.0.iter();
+        servers
+            .filter(|server| !server.offered().resources.is_empty())
+            .map(|server| server.name())
+            .collect()
+    }
+
+    /// The server with resources a call names.
+    fn named(&self, args: &Value) -> Result<&Arc<Server>, ToolOutput> {
+        let known = self.servers();
+        let server = Some(asked(args).server).filter(|name| known.contains(name));
+        let server = server.and_then(|name| self.0.server(name));
+        server.ok_or_else(|| ToolOutput::error(model_text::no_such_server(&known)))
+    }
+
+    async fn read(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
+        let server = match self.named(args) {
+            Ok(server) => server,
+            Err(refusal) => return refusal,
+        };
+        let max = ctx.limits.max_output_chars;
+        let Some(address) = asked(args).address else {
+            let list = list_for_model(server.name(), &server.offered());
+            return ToolOutput::ok(truncate_middle(&list, max));
+        };
+        let read = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                return ToolOutput::error(model_text::CALL_CANCELLED);
+            }
+            read = server.read_resource(address) => read,
+        };
+        let mut output = match read {
+            Ok(text) => {
+                let text = truncate_middle(&text, max);
+                ToolOutput::ok(model_text::resource(server.name(), address, &text))
+            }
+            Err(why) => ToolOutput::error(why.model).with_display(why.screen),
+        };
+        if let Some(notice) = server.sandbox_notice() {
+            let message = notice.screen;
+            ctx.emit(Event::Warning { message });
+            output.text.push('\n');
+            output.text.push_str(&notice.model);
+        }
+        output
+    }
+}
+
+#[async_trait]
+impl Tool for ResourceTool {
+    fn spec(&self) -> ToolSpec {
+        let server = json!({"type": "string", "enum": self.servers()});
+        let address = json!({"type": "string", "description": model_text::RESOURCE_ADDRESS});
+        ToolSpec {
+            name: MCP_RESOURCE_TOOL.to_owned(),
+            description: model_text::RESOURCE_TOOL.to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"server": server, "address": address},
+                "required": ["server"]
+            }),
+        }
+    }
+
+    fn offered(&self) -> bool {
+        !self.servers().is_empty()
+    }
+
+    /// Nobody is asked about a server that has no resources.
+    async fn precheck(&self, args: &Value, _ctx: &ToolContext) -> Option<ToolOutput> {
+        self.named(args).err()
+    }
+
+    fn decided_as(&self, args: &Value) -> Option<String> {
+        let Asked { server, address } = asked(args);
+        address.map(|_| tool_name(server, DECIDED_AS))
+    }
+
+    /// As every request to a server ([`crate::McpTool`]); the list is here already.
+    fn risk(&self, args: &Value, _ctx: &ToolContext) -> Risk {
+        match asked(args).address {
+            Some(_) => Risk::Network,
+            None => Risk::ReadOnly,
+        }
+    }
+
+    fn summary(&self, args: &Value, _ctx: &ToolContext) -> String {
+        let Asked { server, address } = asked(args);
+        address.map_or_else(|| line(server, MAX_SHOWN_CHARS), |a| shown(server, a))
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        self.read(&args, ctx).await
+    }
+}
+
+/// The words of `text` that begin with `@` and name a server of `is_server`, as `(server, address)`:
+/// `@server:address`, or `@"server:address"` when the address has spaces.
+fn mentions(text: &str, is_server: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let before = text[..at].chars().next_back();
+        if !before.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[')) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let word = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => rest.split(char::is_whitespace).next(),
+        };
+        let mention = word.and_then(|word| word.split_once(':'));
+        let mention = mention.filter(|(server, address)| is_server(server) && !address.is_empty());
+        if let Some(mention) = mention
+            && !found.contains(&mention)
+        {
+            found.push(mention);
+        }
+    }
+    found
+}
+
+/// The address a word names. The end of a sentence is not part of it, unless the server has such a
+/// resource.
+fn meant<'a>(offered: &Offered, word: &'a str) -> &'a str {
+    if offered.resources.iter().any(|r| r.address == word) {
+        return word;
+    }
+    let trimmed = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+    if trimmed.is_empty() { word } else { trimmed }
+}
+
+impl Offers {
+    pub(crate) async fn attach_named(&self, text: &str, max_chars: usize) -> Attached {
+        let mut out = Attached::default();
+        let named = mentions(text, |name| self.server(name).is_some());
+        for (name, word) in named.iter().take(MAX_ATTACHED) {
+            if let Some(server) = self.server(name) {
+                attach(server, word, max_chars, &mut out).await;
+            }
+        }
+        if named.len() > MAX_ATTACHED {
+            let message = text::too_many_attached(MAX_ATTACHED, named.len());
+            out.events.push(Event::Warning { message });
+            out.text += &model_text::too_many_attached(MAX_ATTACHED);
+        }
+        out
+    }
+}
+
+/// Reads the resource a word of the user names; one that cannot be read is said to both.
+async fn attach(server: &Arc<Server>, word: &str, max_chars: usize, out: &mut Attached) {
+    let offered = server.offered();
+    let address = meant(&offered, word);
+    let what = shown(server.name(), address);
+    let read = if offered.resources.is_empty() {
+        let (model, screen) = (model_text::NO_RESOURCES, text::NO_RESOURCES);
+        Err((model.to_owned(), screen.to_owned()).into())
+    } else {
+        server.read_resource(address).await
+    };
+    let (text, event) = match read {
+        Ok(text) => {
+            let (all, given) = (text.chars().count(), truncate_middle(&text, max_chars));
+            let message = text::attached(&what, all, given != text);
+            (given, Event::Notice { message })
+        }
+        Err(why) => {
+            let message = text::not_attached(&what, &why.screen);
+            let note = model_text::not_attached(&why.model);
+            (note, Event::Warning { message })
+        }
+    };
+    out.events.push(event);
+    out.text.push('\n');
+    out.text
+        .push_str(&model_text::resource(server.name(), address, &text));
+    if let Some(notice) = server.sandbox_notice() {
+        let message = notice.screen;
+        out.events.push(Event::Warning { message });
+        out.text.push('\n');
+        out.text.push_str(&notice.model);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::offers::Resource;
+
+    #[test]
+    fn words_that_name_a_resource() {
+        let server = |name: &str| name == "its";
+        for (text, expected) in [
+            ("see @its:m://a and (@its:m://b)", vec!["m://a", "m://b)"]),
+            ("@\"its:file:///a b.md\", then", vec!["file:///a b.md"]),
+            ("@its:x @its:x", vec!["x"]),
+            ("mail@its:x @other:x @its: @its @src/its:1", vec![]),
+        ] {
+            let found = mentions(text, server);
+            let addresses: Vec<&str> = found.iter().map(|(_, address)| *address).collect();
+            assert_eq!(addresses, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_sentence_is_no_part_of_an_address() {
+        let resource = Resource {
+            address: "memo://b)".to_owned(),
+            name: String::new(),
+            mime: String::new(),
+            template: false,
+        };
+        let offered = Offered {
+            resources: vec![resource],
+            ..Offered::default()
+        };
+        assert_eq!(meant(&offered, "memo://b)"), "memo://b)");
+        assert_eq!(meant(&offered, "memo://a.md?)."), "memo://a.md");
+        assert_eq!(meant(&offered, "..."), "...");
+    }
+
+    #[test]
+    fn only_text_is_given() {
+        let blob = |mime: &str| ResourceContents::blob("AAAA", "u").with_mime_type(mime);
+        let picture = text_of("s:u", vec![blob("image/png")]).unwrap_err();
+        assert_eq!(picture.model, ToolOutput::picture("s:u").text);
+        let pdf = text_of("s:u", vec![blob("application/pdf")]).unwrap_err();
+        assert!(pdf.model.contains("application/pdf"), "{pdf:?}");
+        let both = vec![ResourceContents::text("one", "u"), blob("image/png")];
+        let both = text_of("s:u", both).unwrap();
+        assert!(both.starts_with("one\n[s:u is a picture"), "{both}");
+        assert_eq!(text_of("s:u", Vec::new()), Ok(String::new()));
+    }
+}

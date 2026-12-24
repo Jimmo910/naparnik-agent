@@ -101,11 +101,7 @@ pub(crate) fn dir_not_found(path: &str) -> String {
     format!("каталога нет: {path}")
 }
 
-// The screen form of a refusal to read a picture or a PDF.
-
-pub(crate) fn picture(path: &str) -> String {
-    format!("{path} - картинка, а сервис картинки не принимает: модель её не увидит")
-}
+// The screen form of a refusal to read a PDF.
 
 pub(crate) fn pdf_damaged(path: &str) -> String {
     format!("PDF повреждён, прочитать его нельзя: {path}")
