@@ -3,6 +3,7 @@
 use tokio::task::JoinHandle;
 
 use super::Repl;
+use crate::context::Context;
 use crate::session::Session;
 use crate::signals;
 
@@ -11,11 +12,18 @@ use crate::signals;
 pub(super) struct Watch(JoinHandle<()>);
 
 impl Watch {
-    pub(super) fn over(session: &Session) -> Self {
+    pub(super) fn over(session: &Session, ctx: &Context) -> Self {
         let background = session.background.clone();
+        let servers = std::sync::Arc::downgrade(&session.mcp);
+        let renewals = ctx.renewals.clone();
         Self(tokio::spawn(async move {
             let code = signals::terminated().await;
             background.close().await;
+            // `process::exit` runs no destructors.
+            if let Some(servers) = servers.upgrade() {
+                servers.kill_now();
+            }
+            crate::mcp::last_renewals(&renewals, signals::pressed(None)).await;
             std::process::exit(code);
         }))
     }

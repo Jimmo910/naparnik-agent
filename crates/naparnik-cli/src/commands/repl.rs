@@ -358,8 +358,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         Some(locked) => Source::Resume(Box::new(locked)),
         None => Source::New { journal: true },
     };
-    // Ctrl+C while the MCP servers start (as in `exec`): return normally, so that the runtime's
-    // shutdown drops the start and with it the children.
+    // Ctrl+C while the MCP servers start: as in `exec`.
     let session = tokio::select! {
         session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
         () = term.interrupts.next() => {
@@ -384,7 +383,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         trust: super::trust::TrustCommand::new(&ctx),
         loops: loops::scheduler(&ctx, &session),
         signals: signals::start(&ctx),
-        _watch: background::Watch::over(&session),
+        _watch: background::Watch::over(&session, &ctx),
         ctx,
         setup,
         session,

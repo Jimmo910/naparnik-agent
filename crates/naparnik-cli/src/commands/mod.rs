@@ -22,10 +22,14 @@ mod tui_host;
 
 mod project_info;
 
+use tokio::task::JoinError;
+
 use crate::cli::{Cli, Command, McpCommand, SandboxCommand, SessionArgs};
 use crate::context::Context;
 use crate::copy::SessionCopy;
-use crate::ui;
+use crate::errors::EXIT_INTERRUPTED;
+use crate::signals::Interrupts;
+use crate::{text, ui};
 
 /// The dialogue: the TUI on a real terminal, the line REPL otherwise ([`ui::wants_tui`]).
 async fn dialogue(cli: &Cli, args: &SessionArgs, start: repl::Start) -> anyhow::Result<u8> {
@@ -37,8 +41,9 @@ async fn dialogue(cli: &Cli, args: &SessionArgs, start: repl::Start) -> anyhow::
 }
 
 /// Runs the command (the dialogue without one), with `--worktree` in its copy of the project;
-/// returns the exit code.
-pub async fn run(mut cli: Cli) -> anyhow::Result<u8> {
+/// returns the exit code. `since` gets the presses of Ctrl+C since the command has ended, if the copy had
+/// to be looked at after that.
+pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result<u8> {
     // Before the copy: making it takes over Ctrl+C, and then nothing would end the wait for a
     // prompt from stdin.
     let task = match &cli.command {
@@ -46,20 +51,52 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<u8> {
         _ => String::new(),
     };
     let copy = SessionCopy::enter(&mut cli).await?;
-    let ended = run_command(cli, task).await;
+    // On the heap: the main thread has only 1 MB of stack on Windows.
+    let ended = Box::pin(run_command(cli, task)).await;
     if let Some(copy) = copy {
-        copy.leave().await;
+        copy.leave(since.insert(Interrupts::new()?).next()).await;
     }
     ended
 }
 
-async fn mcp(ctx: &Context, command: &McpCommand) -> anyhow::Result<u8> {
+/// Not in [`run_command`], as [`mcp`]: all of a dialogue runs above the frame of that on the main thread,
+/// whose stack is small on Windows.
+async fn doctor(cli: &Cli) -> anyhow::Result<u8> {
+    let ctx = Context::load(cli)?;
+    until_interrupted(async move { doctor::run(&ctx).await }).await
+}
+
+async fn mcp(cli: &Cli, command: &McpCommand) -> anyhow::Result<u8> {
+    let ctx = Context::load(cli)?;
     match command {
-        McpCommand::List => crate::mcp::list(ctx).await,
+        McpCommand::List => until_interrupted(async move { crate::mcp::list(&ctx).await }).await,
         McpCommand::Login { server, no_browser } => {
-            crate::mcp::run_login(ctx, server, !no_browser).await
+            crate::mcp::run_login(&ctx, server, !no_browser).await
         }
-        McpCommand::Logout { server } => Ok(crate::mcp::run_logout(ctx, server).await),
+        McpCommand::Logout { server } => Ok(crate::mcp::run_logout(&ctx, server).await),
+    }
+}
+
+/// Runs a command that starts the MCP servers only to show them. Ctrl+C ends it the way of the others,
+/// with the servers stopped, instead of the default action. It runs on a task of its own, so that
+/// Ctrl+C also ends it while it works without giving way.
+async fn until_interrupted(
+    command: impl Future<Output = anyhow::Result<u8>> + Send + 'static,
+) -> anyhow::Result<u8> {
+    let mut interrupts = Interrupts::new()?;
+    let mut running = tokio::spawn(command);
+    tokio::select! {
+        ended = &mut running => match ended.map_err(JoinError::try_into_panic) {
+            Ok(ended) => ended,
+            // For `main`, which knows the one of a closed pipe.
+            Err(Ok(panic)) => std::panic::resume_unwind(panic),
+            Err(Err(cancelled)) => Err(cancelled.into()),
+        },
+        () = interrupts.next() => {
+            running.abort();
+            eprintln!("\n{}", text::INTERRUPTED);
+            Ok(EXIT_INTERRUPTED)
+        }
     }
 }
 
@@ -87,9 +124,9 @@ async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
         Some(Command::Login) => login::login(&Context::load(&cli)?).await,
         Some(Command::Logout) => login::logout(&Context::load(&cli)?),
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
-        Some(Command::Doctor { offline: false }) => doctor::run(&Context::load(&cli)?).await,
+        Some(Command::Doctor { offline: false }) => Box::pin(doctor(&cli)).await,
         Some(Command::Exec(args)) => exec::run(&cli, args, task).await,
-        Some(Command::Mcp(command)) => mcp(&Context::load(&cli)?, command).await,
+        Some(Command::Mcp(command)) => Box::pin(mcp(&cli, command)).await,
         Some(Command::Sandbox(SandboxCommand::Clean { path })) => {
             sandbox::clean(&cli, path.as_deref())
         }

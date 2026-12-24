@@ -101,7 +101,7 @@ impl Turns {
                 }
                 () = interrupts.next() => {
                     if self.interrupted {
-                        exit_now(leave);
+                        exit_now(leave, interrupts).await;
                     }
                     self.interrupted = true;
                     let _ = session.handle.ops.send(Op::Interrupt);

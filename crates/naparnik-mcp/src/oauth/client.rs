@@ -30,6 +30,9 @@ type Answer<T> = Result<T, StreamableHttpError<reqwest::Error>>;
 /// The token to go on with; `None`: only a sign-in helps.
 type Token = Result<Option<String>, AuthError>;
 
+/// The end of an asking that has none of its own.
+const CUT_OFF: &str = "the request for a token was cut off";
+
 /// The client of one connection. The clones share the sign-in.
 #[derive(Clone)]
 pub(crate) struct SignedInClient {
@@ -114,6 +117,9 @@ impl SignedInClient {
         };
         sign_in.last = None;
         self.renewed_elsewhere().await;
+        // What those who wait get if the task panics. Only from here on: a request that is given up before has
+        // asked for nothing.
+        sign_in.last = Some(Err(AuthError::InternalError(CUT_OFF.to_owned())));
         let refused = refused.map(str::to_owned);
         let running = self.renewal.run();
         let asked = tokio::spawn(async move {
@@ -295,6 +301,7 @@ mod tests {
 
     use naparnik_core::proxy::ProxyChoice;
     use naparnik_testkit::oauth::{OAuthMcpServer, OAuthScript, Refresh, browse};
+    use rmcp::transport::auth::{CredentialStore, StoredCredentials};
     use rmcp::transport::streamable_http_client::AuthRequiredError;
     use tokio::sync::Barrier;
 
@@ -405,6 +412,53 @@ mod tests {
             assert!(client.request(call).await.is_ok(), "{status}");
             assert_eq!(signed.refreshes(), 2, "{status}");
         }
+    }
+
+    /// Counts how often the sign-in is asked for, and panics.
+    struct Panics(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl CredentialStore for Panics {
+        async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("invented");
+        }
+
+        async fn save(&self, _: StoredCredentials) -> Result<(), AuthError> {
+            Ok(())
+        }
+
+        async fn clear(&self) -> Result<(), AuthError> {
+            Ok(())
+        }
+    }
+
+    /// The task that asks for the token panics: whoever waits for it gets a failure too and does not ask in
+    /// turn; the next request asks again.
+    #[tokio::test]
+    async fn those_who_wait_share_a_panic() {
+        let signed = Signed::new().await;
+        let client = signed.client().await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let store = Panics(Arc::clone(&asked));
+        client
+            .sign_in
+            .lock()
+            .await
+            .manager
+            .set_credential_store(store);
+        // On this one thread all three have come before the task of the first one runs.
+        let ends = tokio::join!(
+            client.token(None, true),
+            client.token(None, true),
+            client.token(None, true)
+        );
+        for end in [ends.0, ends.1, ends.2] {
+            assert!(matches!(end, Err(AuthError::InternalError(_))), "{end:?}");
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(client.token(None, true).await.is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
     }
 
     /// The new token is refused too, because another program is just renewing it: the request waits for that

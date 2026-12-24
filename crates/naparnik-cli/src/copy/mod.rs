@@ -19,7 +19,7 @@ use naparnik_tools::worktree::{self, Error};
 use crate::agents;
 use crate::cli::Cli;
 use crate::context::Context;
-use crate::signals::Interrupts;
+use crate::signals;
 use crate::text as common;
 
 /// A copy with more files than this is warned about.
@@ -66,14 +66,6 @@ pub fn hold(dirs: &Dirs, root: &Path) -> anyhow::Result<Option<SessionLock>> {
         bail!("{}: {}", common::CWD_NOT_A_DIR, root.display());
     }
     Ok(Some(lock))
-}
-
-/// Ctrl+C from the first wait on.
-async fn interrupted() {
-    match Interrupts::new() {
-        Ok(mut interrupts) => interrupts.next().await,
-        Err(_) => std::future::pending().await,
-    }
 }
 
 /// Whether one of `places` is `root` or lies in it.
@@ -147,7 +139,9 @@ impl SessionCopy {
                 warn(&text::many_files(tree.tracked));
             }
         }
-        tree.make(interrupted()).await.map_err(|e| refused(&e))?;
+        tree.make(signals::pressed(None))
+            .await
+            .map_err(|e| refused(&e))?;
         Ok(Self {
             name,
             tree,
@@ -159,16 +153,22 @@ impl SessionCopy {
     }
 
     /// The end of the session: says what became of the copy.
-    pub async fn leave(self) {
-        eprintln!("{}", self.close().await);
+    pub async fn leave(self, interrupted: impl Future<Output = ()>) {
+        eprintln!("{}", self.end(interrupted).await);
     }
 
     /// Removes the copy if there is no work of its own and no ignored file in it, and no patch of an
-    /// agent is still to be put into it.
-    async fn close(&self) -> String {
+    /// agent is still to be put into it. `interrupted` while it is looked at leaves it as it is; a
+    /// removal that has begun is not cut off, which would leave half of it.
+    async fn end(&self, interrupted: impl Future<Output = ()>) -> String {
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let patches = agents::unapplied_from(&self.data, root);
-        match self.tree.left().await {
+        let left = tokio::select! {
+            biased;
+            () = interrupted => Err(Error::Cancelled),
+            left = self.tree.left() => left,
+        };
+        match left {
             Ok(left) if left.only_ignored() => {
                 let kept = text::kept_for_ignored(&self.name, root, branch, &left.ignored);
                 kept + &text::how_to_remove_ignored(&self.original, root, branch)

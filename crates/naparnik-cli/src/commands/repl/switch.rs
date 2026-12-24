@@ -27,7 +27,7 @@ impl Repl {
         drop(old.lock);
         self.mode = self.session.mode;
         self.loops = loops::scheduler(&self.ctx, &self.session);
-        self._watch = Watch::over(&self.session);
+        self._watch = Watch::over(&self.session, &self.ctx);
         self.conversation = None;
         self.status = None;
         eprint!("{recap}");

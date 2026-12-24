@@ -69,8 +69,8 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         None => Source::New { journal: true },
     };
     // Ctrl+C while the MCP servers start (the TUI is not up yet, so it is a signal): return
-    // normally as `exec` does, so that the runtime's shutdown drops the start and with it the
-    // children, instead of dying by the default action and leaving them behind.
+    // normally as `exec` does, instead of dying by the default action and leaving the children
+    // behind.
     let mut interrupts = Interrupts::new()?;
     let notice = crate::mcp::starting_text(&ctx);
     let start = session::start(&ctx, setup, source, session::Mcp::Start);

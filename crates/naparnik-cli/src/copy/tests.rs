@@ -63,6 +63,23 @@ impl Place {
     }
 }
 
+impl SessionCopy {
+    async fn close(&self) -> String {
+        self.end(std::future::pending()).await
+    }
+}
+
+/// Ctrl+C while the copy is looked at ends that at once, and the copy stays whole.
+#[tokio::test]
+async fn an_interrupted_look_keeps_the_copy() {
+    let place = Place::new();
+    let copy = place.open("fix").await.unwrap();
+    let line = copy.end(std::future::ready(())).await;
+    assert!(line.contains("не удалена: прервано"), "{line}");
+    assert!(copy.tree.root().join("a.txt").is_file());
+    assert!(copy.close().await.contains("удалены"));
+}
+
 #[tokio::test]
 async fn a_copy_in_use_is_refused_and_then_goes_on() {
     let place = Place::new();

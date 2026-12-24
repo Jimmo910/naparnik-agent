@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::launch::{self, Problem};
 use crate::lists::List;
-use crate::oauth::{Records, Renewal};
+use crate::oauth::{Records, Renewal, Renewals};
 use crate::offers::Offered;
 use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
@@ -53,6 +53,8 @@ pub(crate) struct StartContext {
     pub(crate) project_root: PathBuf,
     pub(crate) env: Arc<dyn EnvSource + Send + Sync>,
     pub(crate) proxy: Arc<ProxyChoice>,
+    /// [`crate::McpStartOptions::renewals`].
+    pub(crate) renewals: Renewals,
     /// [`crate::McpStartOptions::trusted_files`].
     pub(crate) trusted_files: FilePins,
     /// [`crate::McpStartOptions::sandbox`].
@@ -220,6 +222,7 @@ impl Server {
             roots: context.roots.clone().filter(|_| local),
             sandbox: sandboxed.then(|| Arc::clone(&context.sandbox)),
         };
+        let renewal = Renewal::among(context.renewals.clone());
         Self {
             config,
             context,
@@ -230,7 +233,7 @@ impl Server {
             restarts: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
             sign_in_tried: StdMutex::new(None),
-            renewal: Renewal::default(),
+            renewal,
             state: StdMutex::new(McpServerState::Stopped),
             offered: watch::Sender::default(),
             pid: StdMutex::new(None),
@@ -513,13 +516,13 @@ impl Server {
         self.restarts.load(Ordering::Relaxed) >= MAX_RESTARTS
     }
 
-    /// Closes the connection, lets a renewal of the sign-in end and stops the child's tree.
+    /// Closes the connection and stops the child's tree. A renewal of the sign-in goes on without them
+    /// ([`Renewals`]).
     pub(crate) async fn shutdown(&self) {
         let old = std::mem::replace(&mut *self.conn.lock().await, Conn::Stopped);
         if let Conn::Live(live) = old {
             live.stop().await;
         }
-        self.renewal.ended().await;
         let child = self
             .child
             .lock()
@@ -661,6 +664,7 @@ mod tests {
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
             proxy: Arc::default(),
+            renewals: Renewals::default(),
             roots: None,
             records: None,
             tools: WeakSharedTools::default(),

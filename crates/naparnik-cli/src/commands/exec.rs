@@ -37,7 +37,7 @@ use std::io::{IsTerminal as _, Read as _, Write as _};
 use anyhow::bail;
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{Event, Op};
-use naparnik_mcp::McpManager;
+use naparnik_mcp::{McpManager, Renewals};
 
 use self::structured::Structured;
 use self::turns::Turns;
@@ -114,8 +114,8 @@ pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8>
         prefetch_budget: true,
         yolo: args.yolo,
     };
-    // Ctrl+C while the MCP servers start: return normally, so that the runtime's shutdown drops
-    // the start and with it the children.
+    // Ctrl+C while the MCP servers start: return normally. The start ends as it is dropped, and
+    // with it the children (`mcp::Starting`); `main` waits for the renewals of sign-ins.
     let mut session = tokio::select! {
         session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
         () = interrupts.next() => {
@@ -123,12 +123,12 @@ pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8>
             return Ok(EXIT_INTERRUPTED);
         }
     };
-    let leave = Leave::of(&session);
+    let leave = Leave::of(&ctx, &session);
     let retention = session::start_retention(&ctx, &session);
     let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
     let started = tokio::select! {
         started = startup(&mut session, &mut out, &mut prompt) => started?,
-        () = interrupts.next() => exit_now(&leave),
+        () = interrupts.next() => exit_now(&leave, &mut interrupts).await,
     };
     if let Err(message) = started {
         out.error(&message);
@@ -179,7 +179,7 @@ async fn wind_down(
                     eprintln!("{note}");
                 }
             }
-            () = interrupts.next() => exit_now(leave),
+            () = interrupts.next() => exit_now(leave, interrupts).await,
         }
     }
     if session.journal_path.is_some() {
@@ -192,17 +192,17 @@ async fn wind_down(
         } else {
             tokio::select! {
                 () = journal_commands::delete_unshared(ctx, session, &conversation) => {}
-                () = interrupts.next() => exit_now(leave),
+                () = interrupts.next() => exit_now(leave, interrupts).await,
             }
         }
     }
     tokio::select! {
         () = retention.finish() => {}
-        () = interrupts.next() => exit_now(leave),
+        () = interrupts.next() => exit_now(leave, interrupts).await,
     }
     tokio::select! {
         () = leave.mcp.shutdown() => {}
-        () = interrupts.next() => exit_now(leave),
+        () = interrupts.next() => exit_now(leave, interrupts).await,
     }
 }
 
@@ -296,23 +296,26 @@ async fn wait_started(
     }
 }
 
-/// What the second Ctrl+C releases itself: `process::exit` runs no destructors.
+/// What [`exit_now`] releases itself: `process::exit` runs no destructors.
 struct Leave {
     mcp: std::sync::Arc<McpManager>,
     sandbox: std::sync::Arc<naparnik_core::sandbox::CommandSandbox>,
+    renewals: Renewals,
 }
 
 impl Leave {
-    fn of(session: &session::Session) -> Self {
+    fn of(ctx: &Context, session: &session::Session) -> Self {
         Self {
             mcp: std::sync::Arc::clone(&session.mcp),
             sandbox: std::sync::Arc::clone(&session.sandbox),
+            renewals: ctx.renewals.clone(),
         }
     }
 }
 
-/// The second Ctrl+C: leave without waiting for anything.
-fn exit_now(leave: &Leave) -> ! {
+/// A Ctrl+C that ends the run: leave without waiting for anything. Only the first press of the run
+/// lets a renewal of a sign-in end, until the next one.
+async fn exit_now(leave: &Leave, interrupts: &mut Interrupts) -> ! {
     // `process::exit` runs no destructors; the OS releases the session lock with the process,
     // the MCP servers' process trees are killed here and the sandbox's session directory is
     // removed.
@@ -320,6 +323,9 @@ fn exit_now(leave: &Leave) -> ! {
     leave.sandbox.close();
     let _ = std::io::stdout().flush();
     eprintln!("\n{}", text::INTERRUPTED);
+    if interrupts.presses() == 1 {
+        crate::mcp::last_renewals(&leave.renewals, interrupts.next()).await;
+    }
     std::process::exit(i32::from(EXIT_INTERRUPTED));
 }
 

@@ -21,10 +21,12 @@ use crate::errors::EXIT_OK;
 use crate::session;
 use crate::text as common;
 
+mod ending;
 mod offers;
 mod sign_in;
 mod text;
 
+pub use ending::{Starting, last_renewals};
 pub use offers::resources_text;
 #[cfg(test)]
 pub(crate) use offers::stub;
@@ -92,20 +94,17 @@ impl StartingServers {
     }
 }
 
-/// Starts the servers of the settings on the current runtime; the caller awaits the handle
+/// Starts the servers of the settings on the current runtime; the caller awaits the start
 /// (at most the longest `startup_timeout`). Servers of the project file start only in a trusted
 /// project.
-pub fn spawn(ctx: &Context) -> tokio::task::JoinHandle<McpManager> {
-    tokio::spawn(start_of(ctx))
+pub fn spawn(ctx: &Context) -> Starting<McpManager> {
+    Starting::of(start_of(ctx))
 }
 
 /// [`spawn`] for a session: the servers are also put into `reach` once they have started.
-pub fn spawn_into(
-    ctx: &Context,
-    reach: StartingServers,
-) -> tokio::task::JoinHandle<Arc<McpManager>> {
+pub fn spawn_into(ctx: &Context, reach: StartingServers) -> Starting<Arc<McpManager>> {
     let starting = start_of(ctx);
-    tokio::spawn(async move {
+    Starting::of(async move {
         let servers = Arc::new(starting.await);
         reach.put(&servers);
         servers
@@ -145,6 +144,7 @@ fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions
         trusted_files: ctx.config.trusted_files.clone(),
         hidden_env: naparnik_tools::command::hidden_variables(&sandbox),
         proxy: Arc::clone(&ctx.proxy),
+        renewals: ctx.renewals.clone(),
         sandbox,
     }
 }

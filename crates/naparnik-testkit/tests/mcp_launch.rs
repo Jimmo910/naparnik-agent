@@ -54,6 +54,7 @@ fn options(root: &Path) -> McpStartOptions {
         sandbox: Arc::new(CommandSandbox::off()),
         hidden_env: Vec::new(),
         proxy: Arc::default(),
+        renewals: naparnik_mcp::Renewals::default(),
     }
 }
 

@@ -28,6 +28,8 @@ pub struct Context {
     pub(crate) add_dirs: Vec<PathBuf>,
     /// Chosen at the start of the program.
     pub(crate) proxy: Arc<ProxyChoice>,
+    /// [`Cli::renewals`].
+    pub(crate) renewals: naparnik_mcp::Renewals,
     /// The key from the pipe of the restart (`keypipe.rs`).
     piped_key: PipedKey,
     /// For a session in a copy of `--worktree`.
@@ -59,6 +61,7 @@ impl Context {
             trust_project: false,
             add_dirs: Vec::new(),
             proxy: Arc::default(),
+            renewals: naparnik_mcp::Renewals::default(),
             piped_key: PipedKey::fixture(key),
             _copy: None,
             key_reads: Default::default(),
@@ -101,6 +104,7 @@ impl Context {
             trust_project,
             add_dirs,
             proxy: Arc::clone(&cli.proxy),
+            renewals: cli.renewals.clone(),
             piped_key: cli.piped_key.clone(),
             #[cfg(test)]
             key_reads: Default::default(),

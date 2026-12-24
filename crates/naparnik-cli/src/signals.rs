@@ -7,6 +7,7 @@ pub struct Interrupts {
     inner: tokio::signal::unix::Signal,
     #[cfg(windows)]
     inner: tokio::signal::windows::CtrlC,
+    presses: u32,
 }
 
 impl Interrupts {
@@ -16,7 +17,12 @@ impl Interrupts {
         let inner = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         #[cfg(windows)]
         let inner = tokio::signal::windows::ctrl_c()?;
-        Ok(Self { inner })
+        Ok(Self { inner, presses: 0 })
+    }
+
+    /// How many presses [`Self::next`] has given.
+    pub fn presses(&self) -> u32 {
+        self.presses
     }
 
     /// Waits for the next press. Never returns if the handler went away.
@@ -24,6 +30,17 @@ impl Interrupts {
         if self.inner.recv().await.is_none() {
             std::future::pending::<()>().await;
         }
+        self.presses += 1;
+    }
+}
+
+/// Whether Ctrl+C is or has been pressed: a press `since` has given counts too. Without `since`: from the
+/// first poll on.
+pub async fn pressed(since: Option<Interrupts>) {
+    match since.map_or_else(Interrupts::new, Ok) {
+        Ok(interrupts) if interrupts.presses() > 0 => {}
+        Ok(mut interrupts) => interrupts.next().await,
+        Err(_) => std::future::pending().await,
     }
 }
 

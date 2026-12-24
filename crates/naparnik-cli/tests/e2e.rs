@@ -1575,7 +1575,7 @@ mod interrupt {
     }
 
     /// SIGINT to the child we spawned (its own PID only).
-    fn interrupt(child: &Child) {
+    pub(super) fn interrupt(child: &Child) {
         let status = Command::new("kill")
             .args(["-INT", &child.id().to_string()])
             .status()
@@ -4529,7 +4529,7 @@ done
 
     /// The process is gone (a zombie counts as gone).
     #[cfg(unix)]
-    fn alive(pid: &str) -> bool {
+    pub(super) fn alive(pid: &str) -> bool {
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             return !stat
                 .rsplit_once(") ")

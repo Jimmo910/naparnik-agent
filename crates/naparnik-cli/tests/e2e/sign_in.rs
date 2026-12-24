@@ -4,9 +4,15 @@
 use std::io::{BufRead as _, BufReader};
 use std::process::Child;
 
+#[cfg(unix)]
+use naparnik_testkit::oauth::Refresh;
 use naparnik_testkit::oauth::{OAuthMcpServer, OAuthScript, browse};
 use tokio::runtime::Runtime;
 
+#[cfg(unix)]
+use super::interrupt::interrupt;
+#[cfg(unix)]
+use super::mcp::alive;
 use super::mcp::expect_echo_turn;
 use super::*;
 
@@ -68,6 +74,130 @@ fn rest_of(mut child: Child, mut output: impl std::io::Read, mut seen: String) -
         stdout: seen,
         stderr,
     }
+}
+
+/// The renewals the authorization server was asked for.
+#[cfg(unix)]
+fn renewals(site: &OAuthMcpServer) -> usize {
+    let lines = site.log.lines();
+    lines
+        .iter()
+        .filter(|line| *line == "token refresh_token")
+        .count()
+}
+
+/// The token is over; the next renewal replaces the tokens, but the answer with the new ones does not come.
+#[cfg(unix)]
+fn hold_back(site: &OAuthMcpServer) {
+    site.expire_access();
+    site.script(|script| script.refresh = Refresh::HeldBack);
+}
+
+/// Looks every 20 ms whether `done`, for half a minute.
+#[cfg(unix)]
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `naparnik mcp login t`.
+#[cfg(unix)]
+fn sign_in(sb: &Sandbox, rt: &Runtime) {
+    let program = sb.command(None, true);
+    let mut child = spawn(program, &["mcp", "login", "t", "--no-browser"]);
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let seen = sign_in_at(&mut output, rt);
+    let login = rest_of(child, output, seen);
+    assert_eq!(login.code, Some(0), "{}", login.stderr);
+}
+
+/// Ctrl+C while the servers start and one of them renews its sign-in: the new one is stored for the next
+/// start, and the process of the other server is gone.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_the_start_keeps_the_sign_in() {
+    let sb = Sandbox::new();
+    let (rt, site) = site(&sb);
+    sign_in(&sb, &rt);
+    let server = MockServer::start();
+    let settings = sb.config_dir().join("config.toml");
+    let signed_in = std::fs::read_to_string(&settings).unwrap();
+    for args in [&["exec", "q"][..], &["--no-tui"], &["mcp", "list"]] {
+        let pid_file = sb.tmp.path().join(format!("{}.pid", args.len()));
+        let pid_file = pid_file.with_extension(args[0]);
+        // Never answers: the start goes on until it is interrupted.
+        let hangs = format!(
+            "[mcp_servers.h]\ncommand = \"sh\"\n\
+             args = [\"-c\", \"echo $$ > '{}'; exec sleep 300\"]\n\
+             startup_timeout_sec = 60\n",
+            pid_file.display()
+        );
+        std::fs::write(&settings, format!("{signed_in}{hangs}")).unwrap();
+        let before = renewals(&site);
+        hold_back(&site);
+        let mut child = spawn(sb.command(Some(&server.url()), true), args);
+        // The answer to the question about the trust in the project, where it is asked.
+        let _ = child.stdin.as_mut().unwrap().write_all(b"n\n");
+        let mut pid = String::new();
+        wait_until("the servers did not start", || {
+            pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            pid.ends_with('\n') && renewals(&site) > before
+        });
+        interrupt(&child);
+        let mut errors = BufReader::new(child.stderr.take().unwrap());
+        let mut seen = String::new();
+        while !seen.contains("Прервано") {
+            assert_ne!(errors.read_line(&mut seen).unwrap(), 0, "{seen}");
+        }
+        site.script(|script| script.refresh = Refresh::Normally);
+        assert_eq!(child.wait().unwrap().code(), Some(130), "{args:?}: {seen}");
+        wait_until("the other server still runs", || !alive(pid.trim()));
+
+        std::fs::write(&settings, &signed_in).unwrap();
+        let next = run(sb.command(None, true), &["mcp", "list"]);
+        let shown = next.stdout;
+        assert!(shown.contains("работает"), "{args:?}: {shown}");
+        assert_eq!(renewals(&site), before + 1, "{args:?}");
+    }
+    assert!(!site.log.lines().contains(&"token given up".to_owned()));
+}
+
+/// The end of the dialogue closes the connection, which needs a new token that does not come: Ctrl+C ends
+/// the wait for it.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_wait_for_a_renewal() {
+    let sb = Sandbox::new();
+    let (rt, site) = site(&sb);
+    // Over by the clock at once: a DELETE that is only refused by the server renews nothing.
+    site.script(|script| script.expires_in = 0);
+    sign_in(&sb, &rt);
+    let server = MockServer::start();
+    let mut child = spawn(sb.command(Some(&server.url()), true), &["--no-tui"]);
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"n\n/mcp\n").unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut seen = String::new();
+    while !seen.contains("работает") {
+        assert_ne!(output.read_line(&mut seen).unwrap(), 0, "{seen}");
+    }
+    let before = renewals(&site);
+    hold_back(&site);
+    input.write_all(b"/quit\n").unwrap();
+    wait_until("no renewal", || renewals(&site) > before);
+    // While the servers are stopped a press does nothing; then the first one ends the program.
+    let mut code = None;
+    wait_until("the program did not end", || {
+        code = child.try_wait().unwrap();
+        if code.is_none() {
+            interrupt(&child);
+        }
+        code.is_some()
+    });
+    assert_eq!(code.unwrap().code(), Some(130));
 }
 
 fn assert_no_token(texts: &[&str]) {

@@ -25,6 +25,7 @@ use crate::secrets::Secrets;
 use crate::text;
 pub(crate) use attempt::sign_in;
 pub(crate) use client::SignedInClient;
+pub use renewal::Renewals;
 pub(crate) use renewal::{Failure, Renewal};
 use requests::GuardedHttp;
 pub(crate) use requests::mcp_client;

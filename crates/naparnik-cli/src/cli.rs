@@ -53,6 +53,10 @@ pub struct Cli {
     #[arg(skip)]
     pub proxy: Arc<ProxyChoice>,
 
+    // The renewals of MCP sign-ins the end of the program waits for (`mcp/ending.rs`); not an argument.
+    #[arg(skip)]
+    pub renewals: naparnik_mcp::Renewals,
+
     // This run already holds the lock of its copy (`--worktree`); not an argument.
     #[arg(skip)]
     pub copy_is_held: bool,

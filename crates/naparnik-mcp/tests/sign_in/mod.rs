@@ -9,7 +9,7 @@ use std::time::Duration;
 use naparnik_core::config::{FilePins, McpServerConfig, McpServerName, McpSource, McpTransport};
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput};
-use naparnik_mcp::{McpManager, McpStartOptions, SignInError, SignedIn};
+use naparnik_mcp::{McpManager, McpStartOptions, Renewals, SignInError, SignedIn};
 use naparnik_testkit::oauth::browse;
 use serde_json::json;
 
@@ -44,6 +44,7 @@ pub fn prepare_all(configs: Vec<McpServerConfig>, dir: &Path) -> McpManager {
         sandbox: Arc::new(CommandSandbox::off()),
         hidden_env: Vec::new(),
         proxy: Arc::default(),
+        renewals: Renewals::default(),
     };
     McpManager::prepare(&servers, options, Some(dir.join("mcp-auth")))
 }
