@@ -176,13 +176,13 @@ fn form_in(dir: &Path) -> Option<PathBuf> {
 
 fn has_name(path: &Path, name: &str) -> bool {
     path.file_name()
-        .and_then(|n| n.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|n| n.eq_ignore_ascii_case(name))
 }
 
 fn is_edt(path: &Path) -> bool {
     path.extension()
-        .and_then(|e| e.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("form"))
 }
 

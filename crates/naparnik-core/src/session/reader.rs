@@ -512,7 +512,7 @@ pub fn expired_sessions(data_dir: &Path, keep_days: u32, now: SystemTime) -> Vec
 pub fn remove_journal_files(paths: &[PathBuf]) -> Vec<(PathBuf, io::Error)> {
     let mut failed = Vec::new();
     for path in paths {
-        if path.extension().and_then(|e| e.to_str()) != Some(super::id::JOURNAL_EXT) {
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some(super::id::JOURNAL_EXT) {
             failed.push((
                 path.clone(),
                 io::Error::new(io::ErrorKind::InvalidInput, "not a journal file"),
@@ -555,7 +555,7 @@ fn remove_empty_layout_dirs(journal: &Path) {
     };
     let is_digits = |p: &Path, n: usize| {
         p.file_name()
-            .and_then(|s| s.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .is_some_and(|s| s.len() == n && s.bytes().all(|b| b.is_ascii_digit()))
     };
     let under_sessions = year

@@ -591,7 +591,7 @@ impl CommandSandbox {
     }
 
     /// What the sandbox is for, in a line.
-    pub const PURPOSE: &'static str = text::SANDBOX_PURPOSE;
+    pub const PURPOSE: &str = text::SANDBOX_PURPOSE;
 
     /// [`Self::status_line`] without its label.
     pub fn status(&self) -> String {

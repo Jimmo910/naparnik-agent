@@ -112,7 +112,7 @@ pub enum AgentQuestion {
 
 impl AgentQuestion {
     /// How [`Decision::FinishAgent`] reads in the front ends.
-    pub const FINISH_LABEL: &'static str = text::AGENT_FINISH;
+    pub const FINISH_LABEL: &str = text::AGENT_FINISH;
 
     /// What [`Decision::AllowAlways`] agrees to here; `None`: the usual rule for the call, if
     /// there is one.

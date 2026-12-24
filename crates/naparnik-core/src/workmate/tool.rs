@@ -17,7 +17,7 @@ pub struct SkillTool {
 }
 
 impl SkillTool {
-    pub const NAME: &'static str = "skill";
+    pub const NAME: &str = "skill";
 
     pub fn new(catalog: Arc<Catalog>) -> Self {
         Self { catalog }
