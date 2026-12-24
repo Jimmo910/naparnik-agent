@@ -53,6 +53,11 @@ The tests talk to mock servers only. They need no API key and never call the rea
   `model_text.rs`.
 - Straight double quotes `"..."` in prose, never guillemets.
 - A change of behaviour comes with the change of `README.md` and `docs/ARCHITECTURE.md`.
+- A pull request that changes what a user of the program sees or gets adds one new file
+  `changes/<section>-<short-name>.md`: what changed for the user, in plain Russian (`CONTRIBUTING.md`,
+  "Описание для выпуска"). The release notes are built from these files, and a release without the
+  section "Что изменилось" cannot be published. Do not edit or remove the files of past releases,
+  except to correct a text.
 
 ## Quality gates
 

@@ -12,7 +12,8 @@
   python3 -I scripts/release_pack.py finish VERSION COMMIT DIST
       DIST must hold the archives of all five targets and no other. Writes SHA256SUMS (format of `sha256sum`),
       RELEASE.txt (version, commit, date, rustc, result of each target) and NOTES.md (text of the GitHub release),
-      and prints the list of archives with sizes and sums.
+      and prints the list of archives with sizes and sums. NOTES.md starts with what changed since the previous
+      release (scripts/release_changes.py); a release without that section fails.
 """
 import datetime
 import gzip
@@ -119,8 +120,16 @@ def release_text(version, commit, dist):
     return "\n".join(lines) + "\n"
 
 
-def notes_text(version, commit, sums):
-    lines = [f"Сборки Naparnik Agent {version} из коммита {commit}.", "", "| Система | Архив |", "|---|---|"]
+def changes_text(commit):
+    """The section "Что изменилось" of the release; fails when nothing describes it."""
+    text = subprocess.run([sys.executable, "-I", ROOT / "scripts/release_changes.py", "text", commit], cwd=ROOT,
+                          stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
+    require(text.startswith("## Что изменилось\n\n### "), "no section on what changed")
+    return text
+
+
+def notes_text(version, commit, sums, changes):
+    lines = [changes, f"Сборки Naparnik Agent {version} из коммита {commit}.", "", "| Система | Архив |", "|---|---|"]
     lines += [f"| {system} | `{archive_name(version, target)}` |" for target, system in TARGETS.items()]
     lines += ["", f"Установка описана в [README]({REPOSITORY}#быстрый-старт) и в файле `QUICKSTART.txt` внутри архива. "
               "Сборки не подписаны.", "",
@@ -133,6 +142,7 @@ def finish(version, commit, dist):
     names = [archive_name(version, target) for target in TARGETS]
     found = sorted(path.name for path in dist.glob("naparnik-*"))
     require(found == sorted(names), f"expected the archives {sorted(names)}, found {found}")
+    changes = changes_text(commit)
     sums = ""
     for name in names:
         data = (dist / name).read_bytes()
@@ -141,7 +151,7 @@ def finish(version, commit, dist):
         print(f"{len(data):>10}  {digest}  {name}")
     (dist / "SHA256SUMS").write_text(sums, encoding="utf-8")
     (dist / "RELEASE.txt").write_text(release_text(version, commit, dist), encoding="utf-8")
-    (dist / "NOTES.md").write_text(notes_text(version, commit, sums), encoding="utf-8")
+    (dist / "NOTES.md").write_text(notes_text(version, commit, sums, changes), encoding="utf-8")
 
 
 def main(args):

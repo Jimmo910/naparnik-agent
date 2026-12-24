@@ -4,6 +4,7 @@
 #   started by hand, mode check            builds, packs, runs the programs, prints the list of archives and stops;
 #                                          the files stay with the run for 3 days: gh run download RUN_ID
 #   started by hand, mode publish          publishes and sets the tag itself; only for a commit of main
+# Every run needs a file in changes/ added since the previous release: its text opens the notes of the release.
 # Rules of this file: those of ci.yml. Only the job "publish" may write to the repository, and it runs in the
 # environment "release", where the owner of the repository can require an approval.
 # The archives go from job to job in caches. The job that saves one gives its key (with the number of the run and of
@@ -44,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          # Full history: the version is the number of commits.
+          # Full history with the tags: the version is the number of commits, what changed is counted from the last tag.
           fetch-depth: 0
           persist-credentials: false
       # Nothing is built or created for a commit that is not one of main, or for a tag of another version.
@@ -68,6 +69,9 @@ jobs:
             echo "commit=$(git rev-parse --short HEAD)"
             echo "mode=$MODE"
           } >> "$GITHUB_OUTPUT"
+      # Fails, in every mode, when no file of changes/ says what changed since the previous release.
+      - name: What changed (scripts/release_changes.py)
+        run: python3 -I scripts/release_changes.py text
 
   build:
     name: build (${{ matrix.system }})
@@ -221,6 +225,8 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          # Full history with the tags: the notes say what changed since the last one.
+          fetch-depth: 0
           persist-credentials: false
       - name: Archives of Linux and Windows
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
