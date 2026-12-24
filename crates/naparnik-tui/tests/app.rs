@@ -2527,10 +2527,11 @@ fn workmate_commands_and_skills_are_expanded_and_sent() {
     assert!(fx[0].starts_with("history |› /s"), "{fx:?}");
     assert!(!fx.iter().any(|l| l.contains("Sessions")), "{fx:?}");
     assert_eq!(fx[1], "history   Начало [Read] конец", "{fx:?}");
-    assert!(fx[2].starts_with("host SkillTools("), "{fx:?}");
+    assert!(fx[2].starts_with("host SkillTools {"), "{fx:?}");
     let _ = reply(
         &mut app,
         HostReply::SkillResults {
+            id: 1,
             results: vec!["<файл>".into()],
             warnings: Vec::new(),
         },
@@ -2538,11 +2539,12 @@ fn workmate_commands_and_skills_are_expanded_and_sent() {
     // With arguments.
     let fx = submit(&mut app, "/s сейчас");
     assert_eq!(fx[1], "history   Начало [Read] конец", "{fx:?}");
-    assert!(fx[2].starts_with("host SkillTools("), "{fx:?}");
+    assert!(fx[2].starts_with("host SkillTools {"), "{fx:?}");
     assert_eq!(fx.len(), 3, "{fx:?}");
     let fx = reply(
         &mut app,
         HostReply::SkillResults {
+            id: 2,
             results: vec!["<файл>".into()],
             warnings: vec!["предупреждение".into()],
         },

@@ -170,8 +170,10 @@ impl App {
     /// Esc the field left to the app while nothing runs: on an empty field the second press
     /// within [`DOUBLE_PRESS`] opens the list.
     pub(super) fn idle_esc(&mut self, at: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
-        let kept = burst || !self.input.is_empty();
-        if kept || self.stop_sign_in(fx) || self.stop_prompt(fx) {
+        // As in a turn, a draft does not keep the command from being stopped.
+        let stopped = !burst && self.stop_waiting(fx);
+        let kept = stopped || burst || !self.input.is_empty();
+        if kept || self.stop_sign_in(fx) {
             self.rewind.disarm();
             return;
         }
@@ -184,7 +186,7 @@ impl App {
     }
 
     pub(super) fn rewind_list(&mut self, entries: Vec<RewindEntry>, fx: &mut Vec<AppEffect>) {
-        if self.turn.is_some() {
+        if self.is_occupied() {
             self.note(text::BUSY, self.theme.dim(), fx);
         } else if entries.is_empty() {
             self.note(text::REWIND_NONE, self.theme.dim(), fx);
@@ -194,7 +196,7 @@ impl App {
     }
 
     pub(super) fn rewind_offer(&mut self, offer: Box<Offer>, fx: &mut Vec<AppEffect>) {
-        if self.turn.is_some() {
+        if self.is_occupied() {
             self.note(text::BUSY, self.theme.dim(), fx);
             return;
         }

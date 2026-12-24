@@ -12,11 +12,12 @@
 //! With [`McpScript::offers`] it also has resources and prompts ([`offers`]).
 //!
 //! [`McpScript`] changes the tool list (more tools, a huge schema, names that collide after
-//! sanitizing) or makes `tools/list` fail; the stdio server reads it from its environment.
+//! sanitizing, none) or makes `tools/list` or the lists of the offers fail; the stdio server reads
+//! some of it from its environment.
 //!
 //! What happened is written to a log, one line per event: `start` (the stdio server process
-//! started), `call <tool>`, `cancelled <tool>`, `list resources`, `list prompts`, `read <address>`,
-//! `prompt <name>`, `notification cancelled`,
+//! started), `call <tool>`, `cancelled <tool>`, `list resources`, `list templates`, `list prompts`,
+//! `read <address>`, `prompt <name>`, `cancelled read`, `cancelled prompt`, `notification cancelled`,
 //! `notification roots/list_changed`, and for HTTP `header authorization: <value>`. The stdio
 //! server appends to the file named by [`LOG_ENV`]; the HTTP server keeps the lines in memory.
 
@@ -32,8 +33,9 @@ use hyper_util::service::TowerToHyperService;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelledNotificationParam,
     ContentBlock, GetPromptRequestParams, GetPromptResponse, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsRequestMethod, ListToolsResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
+    ServerConfig, Tool,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -55,6 +57,9 @@ pub const SCHEMA_CHARS_ENV: &str = "NAPARNIK_MCP_TEST_SCHEMA_CHARS";
 pub const DUPLICATES_ENV: &str = "NAPARNIK_MCP_TEST_DUPLICATES";
 /// Resources and prompts ([`offers`]) with this many extra ones of each.
 pub const OFFERS_ENV: &str = "NAPARNIK_MCP_TEST_OFFERS";
+/// The stdio server that finds a line in its log (it was started before) waits so many seconds before it
+/// answers anything.
+pub const RESTART_DELAY_ENV: &str = "NAPARNIK_MCP_TEST_RESTART_DELAY";
 
 /// Changes of the scripted server's behaviour (see the module docs).
 #[derive(Debug, Clone, Default)]
@@ -67,11 +72,32 @@ pub struct McpScript {
     pub tools: Option<Vec<Tool>>,
     /// The server has resources and prompts ([`offers`]), so many extra ones of each.
     pub offers: Option<usize>,
+    /// What is wrong with their lists.
+    pub lists: OfferLists,
+    /// These prompts too.
+    pub prompts: Vec<rmcp::model::Prompt>,
+    /// The server has no tools and does not say that it has.
+    pub no_tools: bool,
+    /// [`RESTART_DELAY_ENV`].
+    pub restart_delay: Duration,
+}
+
+/// The lists of resources, templates and prompts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OfferLists {
+    #[default]
+    Whole,
+    /// The server says that it has resources and prompts, and lists none.
+    Empty,
+    /// Each page fails with [`offers::long_error`].
+    Broken,
+    /// The same, but the first page comes.
+    BrokenLater,
 }
 
 impl McpScript {
     /// From the variables [`LIST_ERROR_ENV`], [`EXTRA_TOOLS_ENV`], [`SCHEMA_CHARS_ENV`],
-    /// [`DUPLICATES_ENV`] and [`OFFERS_ENV`] of this process.
+    /// [`DUPLICATES_ENV`], [`OFFERS_ENV`] and [`RESTART_DELAY_ENV`] of this process.
     pub fn from_env() -> Self {
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
         Self {
@@ -81,8 +107,9 @@ impl McpScript {
             extra_tools: number(EXTRA_TOOLS_ENV).unwrap_or(0),
             schema_chars: number(SCHEMA_CHARS_ENV),
             duplicates: std::env::var_os(DUPLICATES_ENV).is_some(),
-            tools: None,
             offers: number(OFFERS_ENV),
+            restart_delay: Duration::from_secs(number(RESTART_DELAY_ENV).unwrap_or(0) as u64),
+            ..Self::default()
         }
     }
 }
@@ -146,10 +173,30 @@ impl ScriptedMcpServer {
         Self { log, script }
     }
 
-    /// The number of extra resources and prompts; an error without the capability.
-    fn extra_offers(&self) -> Result<usize, ErrorData> {
+    /// The page `request` asks for of a list of resources, templates or prompts, which `all` gives with
+    /// so many extra ones; an error without the capability and where the script wants one.
+    fn offer_page<T>(
+        &self,
+        list: &str,
+        request: Option<PaginatedRequestParams>,
+        all: impl FnOnce(usize) -> Vec<T>,
+    ) -> Result<(Vec<T>, Option<String>), ErrorData> {
+        self.log.push(&format!("list {list}"));
         let refused = || ErrorData::invalid_request("not offered", None);
-        self.script.offers.ok_or_else(refused)
+        let extra = self.script.offers.ok_or_else(refused)?;
+        let later = request.as_ref().is_some_and(|page| page.cursor.is_some());
+        match self.script.lists {
+            OfferLists::Empty => Ok((Vec::new(), None)),
+            OfferLists::Broken => Err(offers::long_error()),
+            OfferLists::BrokenLater if later => Err(offers::long_error()),
+            OfferLists::BrokenLater | OfferLists::Whole => Ok(offers::page(all(extra), request)),
+        }
+    }
+
+    /// Answers no request: until the client gives it up.
+    async fn never(&self, what: &str, context: &RequestContext<RoleServer>) {
+        context.ct.cancelled().await;
+        self.log.push(&format!("cancelled {what}"));
     }
 
     /// [`Self::tool_list`] with the changes of the script.
@@ -242,11 +289,12 @@ fn text_result(text: impl Into<String>) -> CallToolResponse {
 
 impl ServerHandler for ScriptedMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let tools = ServerCapabilities::builder().enable_tools();
-        ServerConfig::new(match self.script.offers {
-            Some(_) => tools.enable_resources().enable_prompts().build(),
-            None => tools.build(),
-        })
+        let offers = self.script.offers.is_some();
+        let mut capabilities = ServerCapabilities::default();
+        capabilities.tools = (!self.script.no_tools).then(Default::default);
+        capabilities.resources = offers.then(Default::default);
+        capabilities.prompts = offers.then(Default::default);
+        ServerConfig::new(capabilities)
     }
 
     async fn list_resources(
@@ -254,25 +302,30 @@ impl ServerHandler for ScriptedMcpServer {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        self.log.push("list resources");
-        Ok(offers::list_resources(self.extra_offers()?, request))
+        let (items, next) = self.offer_page("resources", request, offers::resources)?;
+        let mut result = ListResourcesResult::with_all_items(items);
+        result.next_cursor = next;
+        Ok(result)
     }
 
     async fn list_resource_templates(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        self.extra_offers()?;
-        Ok(offers::list_templates())
+        let (items, _) = self.offer_page("templates", request, offers::templates)?;
+        Ok(ListResourceTemplatesResult::with_all_items(items))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         self.log.push(&format!("read {}", request.uri));
+        if request.uri == offers::SLOW_RESOURCE {
+            self.never("read", &context).await;
+        }
         offers::read(&request.uri).map(Into::into)
     }
 
@@ -281,16 +334,25 @@ impl ServerHandler for ScriptedMcpServer {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        self.log.push("list prompts");
-        Ok(offers::list_prompts(self.extra_offers()?, request))
+        let all = |extra| {
+            let own = self.script.prompts.iter().cloned();
+            own.chain(offers::prompts(extra)).collect()
+        };
+        let (items, next) = self.offer_page("prompts", request, all)?;
+        let mut result = ListPromptsResult::with_all_items(items);
+        result.next_cursor = next;
+        Ok(result)
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
         self.log.push(&format!("prompt {}", request.name));
+        if request.name == offers::SLOW_PROMPT {
+            self.never("prompt", &context).await;
+        }
         offers::prompt(&request).map(Into::into)
     }
 
@@ -301,6 +363,9 @@ impl ServerHandler for ScriptedMcpServer {
     ) -> Result<ListToolsResult, ErrorData> {
         if let Some(message) = &self.script.list_error {
             return Err(ErrorData::internal_error(message.clone(), None));
+        }
+        if self.script.no_tools {
+            return Err(ErrorData::method_not_found::<ListToolsRequestMethod>());
         }
         Ok(ListToolsResult::with_all_items(self.tools()))
     }

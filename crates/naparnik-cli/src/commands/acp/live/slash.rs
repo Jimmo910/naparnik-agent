@@ -3,7 +3,7 @@
 
 use naparnik_core::context_report::LastUsage;
 use naparnik_core::display::sanitize;
-use naparnik_core::names::nfc;
+use naparnik_core::names::key;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::slash::{self, COMMANDS, Command, Input, McpCommand, View, parse_input_with};
 use naparnik_core::workmate::{Catalog, Invocation, Level, clip};
@@ -70,8 +70,18 @@ impl Known {
 }
 
 impl Live {
+    /// Tells the client the commands, unless it knows them. The files are read once a session, but the
+    /// prompts come and go with the MCP servers.
+    pub(super) fn tell_commands(&mut self) {
+        let commands = self.commands();
+        if self.told.as_ref() != Some(&commands) {
+            self.update(&commands);
+            self.told = Some(commands);
+        }
+    }
+
     /// The commands the client may offer. Those of a project without trust are left out.
-    pub(super) fn commands(&self) -> Value {
+    fn commands(&self) -> Value {
         let trusted = self.ctx.config.project_trusted;
         let commands = available(&self.session.workmate, trusted);
         json!({"sessionUpdate": "available_commands_update", "availableCommands": commands})
@@ -133,6 +143,10 @@ impl Live {
             }
             command => {
                 let answer = self.beside(commands, self.answer(&command)).await;
+                if matches!(command, Command::Mcp(_)) {
+                    // It may have connected a server.
+                    self.tell_commands();
+                }
                 match answer {
                     Some(answer) => self.finish_command(&answer),
                     None => self.end("cancelled"),
@@ -257,7 +271,6 @@ fn callable(catalog: &Catalog, trusted: bool, name: &str) -> bool {
     if catalog.has_prompt(name) {
         return true;
     }
-    let key = |name: &str| nfc(name).to_lowercase();
     let command = catalog.commands().find(|c| key(&c.name) == key(name));
     let level = command.map(|command| command.level);
     let level = level.or_else(|| catalog.skill(name).map(|skill| skill.level));

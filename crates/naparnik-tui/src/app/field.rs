@@ -12,17 +12,20 @@ use crate::text;
 
 impl App {
     /// Ctrl+C: interrupts a turn (a second press within [`DOUBLE_PRESS`] while the turn still
-    /// runs quits); when idle clears the field; on an empty idle field the second press within
-    /// [`DOUBLE_PRESS`] quits. A first press that can be followed by a quitting one shows a hint
-    /// in the status line.
+    /// runs quits); gives up a command whose message is being prepared; when idle clears the field;
+    /// on an empty idle field the second press within [`DOUBLE_PRESS`] quits. A first press that can
+    /// be followed by a quitting one shows a hint in the status line.
     pub(super) fn ctrl_c(&mut self, fx: &mut Vec<AppEffect>) {
         let busy = self.turn.is_some();
+        if !busy && self.stop_waiting(fx) {
+            return;
+        }
         if !busy && !self.input.is_empty() {
             self.quit_armed = None;
             self.input.discard();
             return;
         }
-        if !busy && (self.stop_sign_in(fx) || self.stop_prompt(fx)) {
+        if !busy && self.stop_sign_in(fx) {
             return;
         }
         let now = self.last_tick;

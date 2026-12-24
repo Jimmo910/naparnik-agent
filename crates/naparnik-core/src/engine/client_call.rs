@@ -88,7 +88,7 @@ impl State {
             self.finish(&call.id, ToolStatus::Error, text, shown);
             return Ok(None);
         }
-        if let Some(refusal) = self.client_hook_refusal(&decision, call, &args).await? {
+        if let Some(refusal) = self.client_hook_refusal(&decision, name, &args).await? {
             self.reject(&call.id, refusal, stats);
             return Ok(None);
         }
@@ -149,7 +149,7 @@ impl State {
             concurrent: (risk == Risk::ReadOnly && !writes) || tool.parallel(),
             unsandboxed,
             changes,
-            tool: self.hooked(&call.name, tool),
+            tool: self.hooked(name, tool),
         }))
     }
 

@@ -212,9 +212,9 @@ pub async fn session_text(manager: &McpManager, commands: &Catalog) -> String {
 }
 
 /// One line per server (name, transport, where it is defined, whether it runs in the sandbox, the
-/// names of the variables it gets, state, the number of tools, resources and prompts), under it the
-/// tools whose names the model gets shortened, then the total size of the tool definitions and a
-/// warning when it is above [`DEFINITIONS_WARN_CHARS`].
+/// names of the variables it gets, state, the number of tools, resources and prompts), under it what
+/// is wrong with its lists and the tools whose names the model gets shortened, then the total size of
+/// the tool definitions and a warning when it is above [`DEFINITIONS_WARN_CHARS`].
 pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
     if servers.is_empty() {
         return format!("{}\n", text::MCP_NONE);
@@ -242,6 +242,7 @@ pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
             server.tool_count,
             offers::counts(server)
         );
+        out.push_str(&offers::notes(server));
         for (name, short) in &server.shortened {
             let _ = writeln!(out, "    {} {name} -> {short}", text::MCP_SHORTENED);
         }
@@ -307,6 +308,8 @@ mod tests {
             resource_count: 0,
             more_resources: false,
             prompt_count: 0,
+            more_prompts: false,
+            notes: Vec::new(),
             definition_chars: 0,
             shortened: Vec::new(),
             pid: None,
@@ -440,8 +443,10 @@ mod tests {
         its.resource_count = 1000;
         its.more_resources = true;
         its.prompt_count = 2;
+        its.notes = vec!["список запросов неполный: нет ответа".to_owned()];
         let shown = status_text(&[its], 0);
-        let line = "инструментов: 1, ресурсов: 1000 (взяты не все), запросов: 2\n";
+        let line = "инструментов: 1, ресурсов: 1000 (взяты не все), запросов: 2\n    \
+                    список запросов неполный: нет ответа\nОписания";
         assert!(shown.contains(line), "{shown}");
     }
 

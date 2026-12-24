@@ -1,6 +1,6 @@
 //! Completion popups: slash commands while the first word of the field is typed, `@` file
-//! paths and resources of MCP servers for a word starting with `@` anywhere. Matching is by subsequence (`smr` finds
-//! `src/main.rs`), case-insensitive, best matches first.
+//! paths and resources of MCP servers for a word starting with `@` anywhere. Matching is by
+//! subsequence (`smr` finds `src/main.rs`), case-insensitive, best matches first.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -34,8 +34,11 @@ impl Files {
         self.cut = index.truncated;
     }
 
-    pub(crate) fn set_resources(&mut self, resources: Vec<ResourceHint>) {
+    /// `false`: they are the same as before.
+    pub(crate) fn set_resources(&mut self, resources: Vec<ResourceHint>) -> bool {
+        let changed = self.resources != resources;
         self.resources = resources;
+        changed
     }
 
     /// The resources matching `query`, at most `most`; `true`: the query names their server, so they

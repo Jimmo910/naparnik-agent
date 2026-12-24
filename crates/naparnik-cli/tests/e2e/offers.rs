@@ -79,14 +79,73 @@ fn a_dialogue_attaches_a_resource_and_calls_a_prompt() {
     for part in [
         "Ресурс t:memo://readme приложен",
         "Использование: /t:review <file> [focus]",
-        "ресурсов: 7, запросов: 4",
+        "ресурсов: 7, запросов: 6",
         "memo://readme - Readme (text/plain)",
     ] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
     assert!(!shown.contains('\x1b'), "{shown:?}");
+    // The message is kept as it was typed.
     let list = run(sb.command(Some(&server.url()), true), &["sessions"]);
-    assert!(!list.stdout.contains(README_TEXT), "{}", list.stdout);
+    assert_eq!(list.code, Some(0), "{}", list.stderr);
+    let typed = "Что в @t:memo://readme?";
+    assert!(list.stdout.contains(typed), "{}", list.stdout);
+    let journal = std::fs::read_to_string(&journals(&sb)[0]).unwrap();
+    let is_message = |line: &&str| line.contains("\"user_message\"");
+    let messages: Vec<&str> = journal.lines().filter(is_message).collect();
+    assert_eq!(messages.len(), 2, "{journal}");
+    assert!(!messages[0].contains(README_TEXT), "{}", messages[0]);
+}
+
+/// A prompt works as a skill does without a dialogue; without its argument nothing is sent.
+#[test]
+fn exec_sends_a_prompt_or_says_how_it_is_called() {
+    let sb = Sandbox::new();
+    let (_rt, site) = site(&sb, "");
+    let server = MockServer::start();
+    expect_budget(&server);
+    expect_create(&server);
+    expect_user_message(&server, SseBuilder::answer("u1", "a1", "ок").into_bytes());
+    expect_budget(&server);
+    let cmd = sb.command(Some(&server.url()), true);
+    let r = run(cmd, &["exec", "/t:review src/a.rs"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    server.verify();
+    let sent = user_texts(&server);
+    assert!(sent[0].contains("Review src/a.rs, focus: -"), "{sent:?}");
+    assert_eq!(asked(&site), ["prompt review"]);
+
+    let server = MockServer::start();
+    let r = run(
+        sb.command(Some(&server.url()), true),
+        &["exec", "/t:review"],
+    );
+    assert_ne!(r.code, Some(0));
+    let usage = "/t:review <file> [focus]";
+    assert!(r.stderr.contains(usage), "{}", r.stderr);
+    assert!(user_texts(&server).is_empty());
+    assert_eq!(asked(&site).len(), 1);
+}
+
+/// Each run of a loop asks the server anew.
+#[test]
+fn a_loop_repeats_a_prompt() {
+    let sb = Sandbox::new();
+    let (_rt, site) = site(&sb, "");
+    let server = MockServer::start();
+    expect_create(&server);
+    expect_user_message(&server, SseBuilder::answer("u1", "a1", "ок").into_bytes());
+    expect_budget(&server);
+    let r = run_with_stdin(
+        sb.command(Some(&server.url()), true),
+        &["--no-tui"],
+        "n\n/loop 5m /t:review src/a.rs\n/quit\n",
+    );
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    server.verify();
+    let sent = user_texts(&server);
+    assert!(sent[0].contains("Review src/a.rs, focus: -"), "{sent:?}");
+    assert_eq!(asked(&site), ["prompt review"]);
 }
 
 /// The model reads by the rules of the server's tools; its list needs none.

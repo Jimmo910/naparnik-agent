@@ -13,6 +13,7 @@ use naparnik_api::{ApiError, OutgoingMessage, StreamEvent};
 
 use super::{Gate, State, Stop, send_with_retry};
 use crate::model_text;
+use crate::prompts::typed_words;
 use crate::protocol::Event;
 
 impl State {
@@ -64,7 +65,7 @@ impl State {
                 return Err(Stop::Interrupted);
             }
         }
-        let attached = self.read_attached(question).await?;
+        let attached = self.read_attached(&typed_words(question)).await?;
         for event in attached.events {
             self.show(event);
         }

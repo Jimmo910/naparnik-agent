@@ -59,6 +59,10 @@ pub(crate) const NO_PIPES: &str = "нет каналов stdin/stdout/stderr д�
 // Resources and prompts.
 pub(crate) const NO_RESOURCE_LIST: &str = "не удалось получить список ресурсов";
 pub(crate) const NO_PROMPT_LIST: &str = "не удалось получить список запросов";
+// Some pages of a list came, a later one did not.
+pub(crate) const PART_OF_RESOURCES: &str = "список ресурсов неполный";
+pub(crate) const PART_OF_TEMPLATES: &str = "список шаблонов адресов неполный";
+pub(crate) const PART_OF_PROMPTS: &str = "список запросов неполный";
 /// A mention of a resource of a server that has none.
 pub(crate) const NO_RESOURCES: &str =
     "у этого сервера нет ресурсов или он не подключён (состояние покажет /mcp)";
@@ -85,6 +89,9 @@ pub(crate) fn bad_addresses(count: usize) -> String {
 pub(crate) fn prompts_cut(most: usize) -> String {
     format!("запросов слишком много, взяты первые {most}")
 }
+pub(crate) fn too_many_arguments(names: &str, most: usize) -> String {
+    format!("пропущены запросы, у которых больше {most} аргументов: {names}")
+}
 pub(crate) fn same_prompts(count: usize) -> String {
     format!("пропущено запросов без имени или с именем, как у другого запроса: {count}")
 }
@@ -108,11 +115,20 @@ pub(crate) fn attached(what: &str, chars: usize, cut: bool) -> String {
 pub(crate) fn not_attached(what: &str, why: &str) -> String {
     format!("ресурс {what} не приложен: {why}")
 }
+pub(crate) fn address_too_long(most: usize) -> String {
+    format!("адрес длиннее {most} символов, сервер не спрашивали")
+}
 pub(crate) fn too_many_attached(most: usize, named: usize) -> String {
     format!("в сообщении названо ресурсов: {named}, приложены первые {most}")
 }
-pub(crate) fn prompt_usage(usage: &str) -> String {
-    format!("аргументы не подходят. Использование: {usage}")
+/// `in_order`: no argument that can be left out stands before a required one.
+pub(crate) fn prompt_usage(usage: &str, in_order: bool) -> String {
+    let rule = if in_order {
+        ""
+    } else {
+        " (если слов меньше, чем аргументов, сначала заполняются обязательные <...>)"
+    };
+    format!("аргументы не подходят. Использование: {usage}{rule}")
 }
 pub(crate) fn prompt_cut(most: usize) -> String {
     format!("текст запроса больше {most} символов, середина пропущена")

@@ -1,6 +1,8 @@
 //! Texts of this crate that go to the model (English): the results of MCP tool calls that did not
-//! reach the server or failed there, and the marks around what a server wrote. Server states and start problems for the user are in
-//! `text.rs` (Russian).
+//! reach the server or failed there, and the marks around what a server wrote. Server states and start
+//! problems for the user are in `text.rs` (Russian).
+
+use crate::line::line;
 
 pub(crate) const SERVER: &str = "MCP server";
 pub(crate) const ARGS_NOT_OBJECT: &str = "the arguments of an MCP tool must be a JSON object";
@@ -26,6 +28,12 @@ pub(crate) const RESOURCE_ADDRESS: &str = "Address from the list, or one made fr
 pub(crate) const MORE_RESOURCES: &str =
     "(there are more resources than listed; one that is not listed can be read by its address)";
 pub(crate) const NO_RESOURCES: &str = "the server offers no resources or is not connected";
+pub(crate) const NONE_LISTED: &str = "(none listed; a resource can be read by its address)";
+/// An address the model made up.
+pub(crate) const BAD_ADDRESS: &str =
+    "the address is too long or has control characters; nothing was asked of the server";
+/// An address the user typed.
+pub(crate) const ADDRESS_TOO_LONG: &str = "the address is too long";
 
 pub(crate) fn resources_of(server: &str) -> String {
     format!("Resources of the {SERVER} {server} (address | name | type):")
@@ -42,15 +50,27 @@ pub(crate) fn binary(what: &str, mime: &str) -> String {
     format!("{what} is not text ({mime}): only text can be read")
 }
 
-/// What `server` wrote, between marks it cannot close itself.
+/// What `server` wrote, between marks it cannot close itself, however it spells their case.
 fn marked(mark: &str, attributes: &str, text: &str) -> String {
-    let text = text.replace(&format!("</{mark}"), &format!("<\\/{mark}"));
-    format!("<{mark} {attributes}>\n{text}\n</{mark}>")
+    // The marks are ASCII, so the places in the lower-case copy are those in the text.
+    let (lower, end) = (text.to_ascii_lowercase(), format!("</{mark}"));
+    let mut own = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, _) in lower.match_indices(&end) {
+        own.push_str(text.get(from..=at).unwrap_or_default());
+        own.push('\\');
+        from = at + 1;
+    }
+    own.push_str(text.get(from..).unwrap_or_default());
+    format!("<{mark} {attributes}>\n{own}\n</{mark}>")
 }
 
-/// A value between quotes.
+/// Longest value between quotes, in characters: that of an address.
+const MAX_QUOTED_CHARS: usize = 2000;
+
+/// A value of the server between quotes.
 fn quoted(value: &str) -> String {
-    value.replace('"', "%22").replace(['\n', '\r'], " ")
+    line(value, MAX_QUOTED_CHARS).replace('"', "%22")
 }
 
 /// The text of a resource, as the tool and the user's message give it.

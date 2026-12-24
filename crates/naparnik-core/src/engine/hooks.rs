@@ -92,17 +92,17 @@ impl State {
         Ok(refusal_texts(self.run_hooks(call).await?))
     }
 
-    /// [`Self::hook_refusal`] of a call unless the policy refuses it anyway.
+    /// [`Self::hook_refusal`] of a call unless the policy, which knows it as `name`, refuses it anyway.
     pub(super) async fn client_hook_refusal(
         &mut self,
         decision: &PolicyDecision,
-        call: &ToolCall,
+        name: &str,
         arguments: &Value,
     ) -> Result<Option<(String, String)>, Stop> {
         if matches!(decision, PolicyDecision::Deny { .. }) {
             return Ok(None);
         }
-        self.hook_refusal(&call.name, arguments).await
+        self.hook_refusal(name, arguments).await
     }
 
     /// [`Self::hook_refusal`] of a server call; arguments that are not JSON go as a string.
@@ -128,7 +128,7 @@ impl State {
         refusal_texts(hooks.run(call, &ctx).await)
     }
 
-    /// `tool` followed by the hooks after its calls, if there are any.
+    /// `tool` followed by the hooks after the call the policy knows as `name`, if there are any.
     pub(super) fn hooked(&self, name: &str, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
         let hooks = self.config.hooks.as_ref();
         match hooks.filter(|h| h.wants(HookEvent::AfterTool, Some(name))) {

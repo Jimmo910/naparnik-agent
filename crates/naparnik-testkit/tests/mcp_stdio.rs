@@ -575,6 +575,24 @@ async fn a_server_that_does_not_start_shows_the_end_of_its_stderr() {
     manager.shutdown().await;
 }
 
+/// A reading that has to restart the server has the time of one call for all of it.
+#[tokio::test]
+async fn a_restart_counts_to_the_time_of_a_reading() {
+    use naparnik_testkit::mcp::{OFFERS_ENV, RESTART_DELAY_ENV};
+    let f = Fixture::new();
+    let mut config = f.server("t", &[(OFFERS_ENV, "0"), (RESTART_DELAY_ENV, "6")]);
+    config.startup_timeout = Duration::from_secs(60);
+    config.tool_timeout = Duration::from_secs(2);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
+    let args = json!({"server": "t", "address": "memo://readme"});
+    let started = Instant::now();
+    let out = call(&manager, &f.ctx(), "read_mcp_resource", args).await;
+    assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    manager.shutdown().await;
+}
+
 /// A server that crashes on every call is started 1 + 3 times, then stays down with an
 /// error naming the limit.
 #[tokio::test]

@@ -10,14 +10,20 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use common::{Harness, budget, config, policy_with};
 use naparnik_api::{OutgoingContent, Role};
-use naparnik_core::config::{PermissionMode, PermissionRules};
-use naparnik_core::protocol::{CallStatus, Event, Risk};
+use naparnik_core::config::{HookEvent, PermissionMode, PermissionRules};
+use naparnik_core::engine::EngineConfig;
+use naparnik_core::hooks::{HookAnswer, HookCall, HookRunner};
+use naparnik_core::permissions::PermissionPolicy;
+use naparnik_core::protocol::{CallStatus, Decision, Event, Op, Risk};
 use naparnik_core::queue::Queued;
+use naparnik_core::sandbox::Refusal;
 use naparnik_core::server_offers::{
     Attached, PromptCommand, PromptText, ResourceHint, ServerOffers,
 };
 use naparnik_core::slash::{Command, parse_with};
-use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
+use naparnik_core::tool::{
+    Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec, known_names, server_call_name,
+};
 use naparnik_core::workmate::{Catalog, Invocation, help_lines};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use serde_json::{Value, json};
@@ -72,15 +78,15 @@ impl Tool for Reader {
     }
 
     fn decided_as(&self, args: &Value) -> Option<String> {
-        Some(format!("mcp__{}__read_resource", args["server"].as_str()?))
+        Some(server_call_name(args["server"].as_str()?, "reader"))
     }
 
     fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
         Risk::ReadOnly
     }
 
-    fn summary(&self, _: &Value, _: &ToolContext) -> String {
-        "address".to_owned()
+    fn summary(&self, args: &Value, _: &ToolContext) -> String {
+        format!("{}:address", args["server"].as_str().unwrap_or_default())
     }
 
     async fn run(&self, _: Value, _: &ToolContext) -> ToolOutput {
@@ -88,19 +94,62 @@ impl Tool for Reader {
     }
 }
 
-/// Plan mode, where a tool of a server needs one of the rules `allow`.
-async fn start(script: ScriptedBackend, offers: &Offers, allow: &[&str]) -> Harness {
+/// Hooks for the calls one of whose known names begins with `prefix` (`mcp__its__` stands for the
+/// pattern `mcp__its__*`). Keeps the names it was given.
+#[derive(Debug, Clone, Default)]
+struct Guard {
+    prefix: &'static str,
+    refuses: bool,
+    got: Arc<Mutex<Vec<(HookEvent, Value)>>>,
+}
+
+#[async_trait]
+impl HookRunner for Guard {
+    fn wants(&self, event: HookEvent, tool: Option<&str>) -> bool {
+        event.is_about_tool()
+            && tool.is_some_and(|tool| known_names(tool).any(|n| n.starts_with(self.prefix)))
+    }
+
+    async fn run(&self, call: HookCall, _: &ToolContext) -> HookAnswer {
+        let seen = (call.event, call.data["tool"].clone());
+        self.got.lock().unwrap().push(seen);
+        let refusal = Refusal {
+            model: "no".to_owned(),
+            screen: "no".to_owned(),
+        };
+        HookAnswer {
+            refusal: self.refuses.then_some(refusal),
+            texts: Vec::new(),
+        }
+    }
+}
+
+async fn start_with(
+    script: ScriptedBackend,
+    policy: PermissionPolicy,
+    change: impl FnOnce(&mut EngineConfig),
+) -> Harness {
     script.always_budget(Ok(budget()));
     let mut config = config();
-    config.offers = Some(Arc::new(offers.clone()));
+    change(&mut config);
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(Reader)).unwrap();
-    let rules = PermissionRules {
-        allow: allow.iter().map(|rule| (*rule).to_owned()).collect(),
+    Harness::start(script, tools, policy, config).await
+}
+
+fn rules(rules: &[&str]) -> Vec<String> {
+    rules.iter().map(|rule| (*rule).to_owned()).collect()
+}
+
+/// Plan mode, where a tool of a server needs one of the rules `allow`.
+async fn start(script: ScriptedBackend, offers: &Offers, allow: &[&str]) -> Harness {
+    let allow = PermissionRules {
+        allow: rules(allow),
         ..PermissionRules::default()
     };
-    let policy = policy_with(PermissionMode::Plan, rules);
-    Harness::start(script, tools, policy, config).await
+    let policy = policy_with(PermissionMode::Plan, allow);
+    let offers = Arc::new(offers.clone());
+    start_with(script, policy, |config| config.offers = Some(offers)).await
 }
 
 fn sent(h: &Harness) -> Vec<String> {
@@ -171,31 +220,159 @@ async fn a_message_within_a_turn_gets_its_resources() {
     h.finish().await;
 }
 
-/// In plan mode a tool of a server runs only with an `allow` rule: a rule for the tools of the
-/// server is one for its resources, and no other is.
+/// A command that waited with it hides nothing of what the user typed after it.
 #[tokio::test]
-async fn a_reading_is_decided_as_a_tool_of_its_server() {
-    for (server, expected) in [("its", CallStatus::Ok), ("other", CallStatus::Rejected)] {
-        let script = ScriptedBackend::new();
-        let status = if server == "its" { "ok" } else { "rejected" };
-        let done = SseBuilder::new()
-            .tool_message("t1", "a1", "c1", "reader", status, None)
-            .assistant_start("a2", "t1")
-            .assistant_final("a2", "t1", "Ок.", &[], "stop", None);
-        script
-            .expect_create("conv-1")
-            .expect_send(call(server))
-            .expect_send(done);
-        let mut h = start(script, &Offers::default(), &["mcp__its__*"]).await;
-        h.input("read");
-        let events = h.turn().await;
-        let status = events.iter().find_map(|event| match event {
-            Event::ToolCallFinished { status, .. } => Some(*status),
-            _ => None,
-        });
-        assert_eq!(status, Some(expected), "{server}");
-        h.finish().await;
+async fn a_message_behind_a_waiting_command_gets_its_resources() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(call("its"))
+        .expect_send(SseBuilder::new().tool_message("t1", "a1", "c1", "reader", "ok", None))
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+    let offers = Offers::default();
+    let mut h = start(script, &offers, &["mcp__its__*"]).await;
+    let command = Invocation {
+        name: "agents".to_owned(),
+        args: "run a x".to_owned(),
+    };
+    let command = command.message("Start one run_agent, not @srv:c");
+    for text in [command, "see @srv:b".to_owned()] {
+        h.engine.queue.push(Queued::Message(text));
     }
+    h.input("one");
+    h.turn().await;
+    let asked = offers.0.lock().unwrap().clone();
+    assert_eq!(asked, ["one", "/agents run a x\n\nsee @srv:b"]);
+    assert!(sent(&h)[1].ends_with("\n[resource 2]"));
+    h.finish().await;
+}
+
+/// The end of the model's reading from `server` under `policy`.
+async fn read(
+    server: &str,
+    policy: PermissionPolicy,
+    expected: CallStatus,
+    change: impl FnOnce(&mut EngineConfig),
+) -> Harness {
+    let script = ScriptedBackend::new();
+    let status = if expected == CallStatus::Ok {
+        "ok"
+    } else {
+        "rejected"
+    };
+    let done = SseBuilder::new()
+        .tool_message("t1", "a1", "c1", "reader", status, None)
+        .assistant_start("a2", "t1")
+        .assistant_final("a2", "t1", "Ок.", &[], "stop", None);
+    script
+        .expect_create("conv-1")
+        .expect_send(call(server))
+        .expect_send(done);
+    let mut h = start_with(script, policy, change).await;
+    h.input("read");
+    let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let ends = |e: &Event| matches!(e, Event::TurnCompleted { .. });
+    let mut events = h.until(|e| asks(e) || ends(e)).await;
+    if events.last().is_some_and(asks) {
+        h.send(Op::Approval {
+            request_id: Harness::request_id(&events),
+            decision: Decision::AllowAlways,
+        });
+        events.extend(h.turn().await);
+    }
+    let status = events.iter().find_map(|event| match event {
+        Event::ToolCallFinished { status, .. } => Some(*status),
+        _ => None,
+    });
+    assert_eq!(status, Some(expected), "{server}");
+    h
+}
+
+/// In plan mode a tool of a server runs only with an `allow` rule: a rule for all tools of the
+/// server is one for its resources, and one for some of them is not.
+#[tokio::test]
+async fn a_reading_in_plan_mode_needs_a_rule() {
+    use CallStatus::{Ok, Rejected};
+    for (server, rule, expected) in [
+        ("its", "mcp__its__*", Ok),
+        ("its", "reader", Ok),
+        ("its", "reader(its:*)", Ok),
+        ("other", "mcp__its__*", Rejected),
+        ("other", "reader(its:*)", Rejected),
+        ("its", "mcp__its__reader", Rejected),
+        ("its", "mcp__its__read*", Rejected),
+    ] {
+        let allow = PermissionRules {
+            allow: rules(&[rule]),
+            ..PermissionRules::default()
+        };
+        let policy = policy_with(PermissionMode::Plan, allow);
+        read(server, policy, expected, |_| {}).await.finish().await;
+    }
+}
+
+/// `deny` holds a reading back under the name of its tool and for all tools of the server.
+#[tokio::test]
+async fn a_reading_is_denied_by_the_name_of_its_tool_and_for_the_server() {
+    use CallStatus::{Ok, Rejected};
+    for (rule, expected) in [
+        ("reader", Rejected),
+        ("mcp__its__*", Rejected),
+        ("reader(*address)", Rejected),
+        ("mcp__other__*", Ok),
+    ] {
+        let deny = PermissionRules {
+            deny: rules(&[rule]),
+            ..PermissionRules::default()
+        };
+        let policy = policy_with(PermissionMode::FullAuto, deny);
+        read("its", policy, expected, |_| {}).await.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn hooks_for_the_tools_of_a_server_run_for_its_resources() {
+    let before = (HookEvent::BeforeTool, json!("reader"));
+    let after = (HookEvent::AfterTool, json!("reader"));
+    for (prefix, refuses, runs) in [
+        ("mcp__its__", true, vec![before.clone()]),
+        ("reader", false, vec![before, after]),
+        ("mcp__other__", true, vec![]),
+    ] {
+        let guard = Guard {
+            prefix,
+            refuses,
+            ..Guard::default()
+        };
+        let refused = refuses && !runs.is_empty();
+        let expected = if refused {
+            CallStatus::Rejected
+        } else {
+            CallStatus::Ok
+        };
+        let hooks: Arc<dyn HookRunner> = Arc::new(guard.clone());
+        let policy = policy_with(PermissionMode::FullAuto, PermissionRules::default());
+        let hook = |config: &mut EngineConfig| config.hooks = Some(hooks);
+        read("its", policy, expected, hook).await.finish().await;
+        assert_eq!(*guard.got.lock().unwrap(), runs, "{prefix}");
+    }
+}
+
+/// The rule of "always" is for the resources of that server only.
+#[tokio::test]
+async fn always_saves_a_rule_for_the_resources_of_the_server() {
+    let saved: Arc<Mutex<Vec<String>>> = Arc::default();
+    let kept = Arc::clone(&saved);
+    let persist = move |config: &mut EngineConfig| {
+        config.persist_rule = Some(Arc::new(move |rule: &str| {
+            kept.lock().unwrap().push(rule.to_owned());
+            Ok(String::new())
+        }));
+    };
+    let policy = policy_with(PermissionMode::Ask, PermissionRules::default());
+    let h = read("its", policy, CallStatus::Ok, persist).await;
+    assert_eq!(*saved.lock().unwrap(), ["reader(its:*)"]);
+    h.finish().await;
 }
 
 #[test]

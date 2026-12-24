@@ -1,14 +1,15 @@
 //! `/server:prompt arguments`: the messages a server returns for a prompt, as one text of the user's
 //! message, marked as the server's.
 
-use naparnik_core::names::nfc;
+use naparnik_core::names::key;
 use naparnik_core::server_offers::PromptText;
 use naparnik_core::tool::truncate_middle;
 use naparnik_core::workmate::Invocation;
 use rmcp::model::{ContentBlock, GetPromptRequestParams, PromptMessage, ResourceContents, Role};
 use serde_json::{Map, Value};
 
-use crate::offers::{Offers, Prompt, line};
+use crate::line::line;
+use crate::offers::{Offers, Prompt};
 use crate::request::Failure;
 use crate::resource::not_text;
 use crate::{model_text, text};
@@ -33,23 +34,35 @@ impl Prompt {
         shown.collect::<Vec<_>>().join(" ")
     }
 
-    /// The typed words by the order of the arguments; the last one takes the rest of the line.
+    /// The typed words by the order of the arguments; the last one takes the rest of the line. With
+    /// fewer words than arguments the required ones are filled first, then the others from the left.
     /// `None`: a required one is missing, or there is a word for none.
     fn arguments(&self, typed: &str) -> Option<Map<String, Value>> {
+        let words = typed.split_whitespace().count();
+        let required = self.arguments.iter().filter(|a| a.required).count();
+        // Words left for the arguments that can be left out.
+        let mut spare = words.checked_sub(required)?;
         let mut given = Map::new();
         let mut rest = typed.trim();
         for (at, argument) in self.arguments.iter().enumerate() {
+            if !argument.required {
+                if spare == 0 {
+                    continue;
+                }
+                spare -= 1;
+            }
             let last = at + 1 == self.arguments.len();
             let split = rest.split_once(char::is_whitespace).filter(|_| !last);
             let (word, after) = split.unwrap_or((rest, ""));
-            if !word.is_empty() {
-                given.insert(argument.name.clone(), Value::from(word));
-            } else if argument.required {
-                return None;
-            }
+            given.insert(argument.name.clone(), Value::from(word));
             rest = after.trim_start();
         }
         rest.is_empty().then_some(given)
+    }
+
+    /// Every argument that can be left out stands behind the required ones.
+    fn is_in_order(&self) -> bool {
+        self.arguments.is_sorted_by_key(|a| !a.required)
     }
 }
 
@@ -95,14 +108,12 @@ impl Offers {
         // Names of servers are in lower case.
         let server = self.server(&name.to_lowercase()).ok_or_else(unknown)?;
         let offered = server.offered();
-        // As the parser of commands compares names.
-        let key = |name: &str| nfc(name).to_lowercase();
         let mut prompts = offered.prompts.iter();
         let prompt = prompts.find(|prompt| key(&prompt.typed) == key(typed));
         let prompt = prompt.ok_or_else(unknown)?;
         let arguments = prompt.arguments(&call.args).ok_or_else(|| {
             let usage = format!("/{}:{} {}", server.name(), prompt.typed, prompt.usage());
-            text::prompt_usage(usage.trim_end())
+            text::prompt_usage(usage.trim_end(), prompt.is_in_order())
         })?;
         let params = GetPromptRequestParams::new(&prompt.name).with_arguments(arguments);
         let answer = server.request(|peer| {
@@ -162,6 +173,34 @@ mod tests {
         let none = prompt(&[]);
         assert_eq!(none.arguments("").map(|given| given.len()), Some(0));
         assert_eq!(none.arguments("more"), None);
+    }
+
+    /// What can be left out may stand before what cannot.
+    #[test]
+    fn the_required_arguments_are_filled_first() {
+        let odd = prompt(&[("style", false), ("file", true), ("depth", false)]);
+        assert_eq!(odd.usage(), "[style] <file> [depth]");
+        assert!(!odd.is_in_order() && prompt(&[("a", true), ("b", false)]).is_in_order());
+        let given = |typed: &str| odd.arguments(typed).map(Value::Object);
+        assert_eq!(given(" "), None);
+        for (typed, expected) in [
+            ("a.rs", serde_json::json!({"file": "a.rs"})),
+            (
+                "short a.rs",
+                serde_json::json!({"style": "short", "file": "a.rs"}),
+            ),
+            (
+                "short a.rs two  levels",
+                serde_json::json!({"style": "short", "file": "a.rs", "depth": "two  levels"}),
+            ),
+        ] {
+            assert_eq!(given(typed), Some(expected), "{typed}");
+        }
+        let last = prompt(&[("style", false), ("text", true)]);
+        let given = |typed: &str| last.arguments(typed).map(Value::Object);
+        assert_eq!(given("one"), Some(serde_json::json!({"text": "one"})));
+        let three = serde_json::json!({"style": "one", "text": "two three"});
+        assert_eq!(given("one two three"), Some(three));
     }
 
     #[test]

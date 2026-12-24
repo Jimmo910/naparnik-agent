@@ -14,6 +14,8 @@ pub const MCP_TEMPLATE: &str = "шаблон адреса";
 pub const MCP_NO_RESOURCES: &str = "У подключённых серверов MCP нет ресурсов.";
 pub const MCP_RESOURCES_HINT: &str = "Приложить ресурс к сообщению: @сервер:адрес";
 pub const MCP_RESOURCES_CUT: &str = "у сервера есть и другие ресурсы, они доступны по адресу";
+pub const MCP_NONE_LISTED: &str =
+    "в списке сервера ресурсов нет; если адрес известен, ресурс можно приложить по нему";
 pub fn more_resources(rest: usize) -> String {
     format!("и ещё {rest}; больше строк покажет /mcp resources <сервер>")
 }

@@ -129,10 +129,11 @@ fn workmate_file_and_skill_tool_same_bytes_stay_ordinary_turn_data() -> std::io:
     assert!(
         pending
             .iter()
-            .any(|e| matches!(e, AppEffect::Host(HostRequest::SkillTools(_))))
+            .any(|e| matches!(e, AppEffect::Host(HostRequest::SkillTools { id: 1, .. })))
     );
 
     let tool = editor.handle(AppInput::Host(HostReply::SkillResults {
+        id: 1,
         results: vec![REQUEST.to_owned()],
         warnings: Vec::new(),
     }));

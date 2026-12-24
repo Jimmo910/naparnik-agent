@@ -10,15 +10,17 @@ use naparnik_core::display::sanitize;
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::server_offers::Attached;
 use naparnik_core::tool::{
-    MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle,
+    MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutput, ToolSpec, server_call_name, truncate_middle,
 };
 use rmcp::model::{ReadResourceRequestParams, ResourceContents};
 use serde_json::{Value, json};
 
-use crate::offers::{Offered, Offers, line};
+use crate::line::line;
+use crate::lists::{MAX_ADDRESS_CHARS, is_address};
+use crate::offers::{Offered, Offers};
 use crate::request::Failure;
 use crate::server::Server;
-use crate::{model_text, text, tool_name};
+use crate::{model_text, text};
 
 /// Resources listed for the model in one answer.
 const MAX_LISTED: usize = 200;
@@ -26,8 +28,6 @@ const MAX_LISTED: usize = 200;
 const MAX_ATTACHED: usize = 5;
 /// Longest address in a question and in a notice, in characters.
 const MAX_SHOWN_CHARS: usize = 200;
-/// The tool by whose name the policy decides the reading of a server's resources.
-const DECIDED_AS: &str = "read_resource";
 
 /// `server:address` for the screen.
 fn shown(server: &str, address: &str) -> String {
@@ -94,18 +94,23 @@ fn list_for_model(server: &str, offered: &Offered) -> String {
             out.push_str(&format!(" | {part}"));
         }
     }
-    let rest = offered.resources.len().saturating_sub(MAX_LISTED);
-    if rest > 0 || offered.cut {
+    let more = offered.resources.len() > MAX_LISTED || offered.cut;
+    let note = if offered.resources.is_empty() {
+        Some(model_text::NONE_LISTED)
+    } else {
+        more.then_some(model_text::MORE_RESOURCES)
+    };
+    if let Some(note) = note {
         out.push('\n');
-        out.push_str(model_text::MORE_RESOURCES);
+        out.push_str(note);
     }
     out
 }
 
-/// `read_mcp_resource(server, address?)`: one tool for all servers, offered while one of them has
-/// resources. Without an address it lists them, which reads nothing. The policy decides a reading as
-/// a call of the server's own tool `mcp__<server>__read_resource`: a rule for the tools of the server
-/// (`mcp__<server>__*`) is one for its resources.
+/// `read_mcp_resource(server, address?)`: one tool for all servers, offered while one of them
+/// declares resources. Without an address it lists them, which asks nothing of the server. A reading
+/// is a call to the server ([`server_call_name`]): the modes treat it as one of the server's tools,
+/// and rules and hooks for all of them (`mcp__<server>__*`) are for its resources too.
 pub(crate) struct ResourceTool(Offers);
 
 struct Asked<'a> {
@@ -126,11 +131,11 @@ impl ResourceTool {
         Self(Offers(servers))
     }
 
-    /// The names of the servers that have resources.
+    /// The names of the servers that declare resources.
     fn servers(&self) -> Vec<&str> {
         let servers = self.0.0.iter();
         servers
-            .filter(|server| !server.offered().resources.is_empty())
+            .filter(|server| server.offered().has_resources)
             .map(|server| server.name())
             .collect()
     }
@@ -165,7 +170,7 @@ impl ResourceTool {
                 let text = truncate_middle(&text, max);
                 ToolOutput::ok(model_text::resource(server.name(), address, &text))
             }
-            Err(why) => ToolOutput::error(why.model).with_display(why.screen),
+            Err(why) => why.into(),
         };
         if let Some(notice) = server.sandbox_notice() {
             let message = notice.screen;
@@ -197,14 +202,21 @@ impl Tool for ResourceTool {
         !self.servers().is_empty()
     }
 
-    /// Nobody is asked about a server that has no resources.
+    /// Nobody is asked about a server that has no resources, or about an address that a rule or a
+    /// question could not show whole.
     async fn precheck(&self, args: &Value, _ctx: &ToolContext) -> Option<ToolOutput> {
-        self.named(args).err()
+        if let Err(refusal) = self.named(args) {
+            return Some(refusal);
+        }
+        let odd = asked(args)
+            .address
+            .is_some_and(|address| !is_address(address));
+        odd.then(|| ToolOutput::error(model_text::BAD_ADDRESS))
     }
 
     fn decided_as(&self, args: &Value) -> Option<String> {
         let Asked { server, address } = asked(args);
-        address.map(|_| tool_name(server, DECIDED_AS))
+        address.map(|_| server_call_name(server, MCP_RESOURCE_TOOL))
     }
 
     /// As every request to a server ([`crate::McpTool`]); the list is here already.
@@ -215,9 +227,14 @@ impl Tool for ResourceTool {
         }
     }
 
+    /// `server:address`, whole: the patterns of the rules are matched against it.
     fn summary(&self, args: &Value, _ctx: &ToolContext) -> String {
         let Asked { server, address } = asked(args);
-        address.map_or_else(|| line(server, MAX_SHOWN_CHARS), |a| shown(server, a))
+        match address {
+            Some(address) if is_address(address) => format!("{server}:{address}"),
+            Some(address) => shown(server, address),
+            None => line(server, MAX_SHOWN_CHARS),
+        }
     }
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
@@ -225,48 +242,66 @@ impl Tool for ResourceTool {
     }
 }
 
-/// The words of `text` that begin with `@` and name a server of `is_server`, as `(server, address)`:
-/// `@server:address`, or `@"server:address"` when the address has spaces.
-fn mentions(text: &str, is_server: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
+/// The word after an `@`, and whether it is in quotes. Quotes are closed on their line: the rest of a
+/// message behind a forgotten one is no address, and no server gets it.
+fn word(rest: &str) -> Option<(&str, bool)> {
+    let Some(quoted) = rest.strip_prefix('"') else {
+        return rest
+            .split(char::is_whitespace)
+            .next()
+            .map(|word| (word, false));
+    };
+    let line = quoted.split(['\n', '\r']).next()?;
+    line.split_once('"').map(|(word, _)| (word, true))
+}
+
+/// The address a word without quotes names. The end of a sentence is not part of it, unless the
+/// server has such a resource.
+fn meant<'a>(offered: &Offered, word: &'a str) -> &'a str {
+    if offered.resources.iter().any(|r| r.address == word) {
+        return word;
+    }
+    word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"'])
+}
+
+/// The resources that the words of `text` name, each once, as `(server, address)`: `@server:address`,
+/// or `@"server:address"`, whose address is taken as it is, when it has spaces or ends with a
+/// punctuation mark. `server`: what the server of this name offers, if there is one.
+fn mentions(text: &str, server: impl Fn(&str) -> Option<Arc<Offered>>) -> Vec<(&str, &str)> {
     let mut found = Vec::new();
     for (at, _) in text.match_indices('@') {
         let before = text[..at].chars().next_back();
         if !before.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[')) {
             continue;
         }
-        let rest = &text[at + 1..];
-        let word = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next(),
-            None => rest.split(char::is_whitespace).next(),
+        let Some((word, exact)) = word(&text[at + 1..]) else {
+            continue;
         };
-        let mention = word.and_then(|word| word.split_once(':'));
-        let mention = mention.filter(|(server, address)| is_server(server) && !address.is_empty());
-        if let Some(mention) = mention
-            && !found.contains(&mention)
-        {
-            found.push(mention);
+        let Some((name, address)) = word.split_once(':') else {
+            continue;
+        };
+        let Some(offered) = server(name) else {
+            continue;
+        };
+        let address = if exact {
+            address
+        } else {
+            meant(&offered, address)
+        };
+        if !address.trim().is_empty() && !found.contains(&(name, address)) {
+            found.push((name, address));
         }
     }
     found
 }
 
-/// The address a word names. The end of a sentence is not part of it, unless the server has such a
-/// resource.
-fn meant<'a>(offered: &Offered, word: &'a str) -> &'a str {
-    if offered.resources.iter().any(|r| r.address == word) {
-        return word;
-    }
-    let trimmed = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
-    if trimmed.is_empty() { word } else { trimmed }
-}
-
 impl Offers {
     pub(crate) async fn attach_named(&self, text: &str, max_chars: usize) -> Attached {
         let mut out = Attached::default();
-        let named = mentions(text, |name| self.server(name).is_some());
-        for (name, word) in named.iter().take(MAX_ATTACHED) {
+        let named = mentions(text, |name| self.server(name).map(|s| s.offered()));
+        for (name, address) in named.iter().take(MAX_ATTACHED) {
             if let Some(server) = self.server(name) {
-                attach(server, word, max_chars, &mut out).await;
+                attach(server, address, max_chars, &mut out).await;
             }
         }
         if named.len() > MAX_ATTACHED {
@@ -278,14 +313,15 @@ impl Offers {
     }
 }
 
-/// Reads the resource a word of the user names; one that cannot be read is said to both.
-async fn attach(server: &Arc<Server>, word: &str, max_chars: usize, out: &mut Attached) {
-    let offered = server.offered();
-    let address = meant(&offered, word);
+/// Reads the resource the user names; one that cannot be read is said to both.
+async fn attach(server: &Arc<Server>, address: &str, max_chars: usize, out: &mut Attached) {
     let what = shown(server.name(), address);
-    let read = if offered.resources.is_empty() {
-        let (model, screen) = (model_text::NO_RESOURCES, text::NO_RESOURCES);
-        Err((model.to_owned(), screen.to_owned()).into())
+    let refused = |model: &str, screen: String| Err((model.to_owned(), screen).into());
+    let read = if !server.offered().has_resources {
+        refused(model_text::NO_RESOURCES, text::NO_RESOURCES.to_owned())
+    } else if address.chars().count() > MAX_ADDRESS_CHARS {
+        let screen = text::address_too_long(MAX_ADDRESS_CHARS);
+        refused(model_text::ADDRESS_TOO_LONG, screen)
     } else {
         server.read_resource(address).await
     };
@@ -318,14 +354,32 @@ mod tests {
     use super::*;
     use crate::offers::Resource;
 
+    /// The end of a sentence is no part of an address, unless it is in quotes or the server has it so;
+    /// quotes that are not closed on their line name nothing.
     #[test]
     fn words_that_name_a_resource() {
-        let server = |name: &str| name == "its";
+        let resource = Resource {
+            address: "m://b)".to_owned(),
+            name: String::new(),
+            mime: String::new(),
+            template: false,
+        };
+        let offered = Arc::new(Offered {
+            resources: vec![resource],
+            ..Offered::default()
+        });
+        let server = |name: &str| (name == "its").then(|| Arc::clone(&offered));
         for (text, expected) in [
             ("see @its:m://a and (@its:m://b)", vec!["m://a", "m://b)"]),
-            ("@\"its:file:///a b.md\", then", vec!["file:///a b.md"]),
-            ("@its:x @its:x", vec!["x"]),
+            ("(@its:m://a.md?). [@its:x]", vec!["m://a.md", "x"]),
+            ("@\"its:file:///a b (1)\", then", vec!["file:///a b (1)"]),
+            ("@its:x @its:x, @its:x. @\"its:x\"", vec!["x"]),
+            ("@\"its:x!\" @its:x!", vec!["x!", "x"]),
             ("mail@its:x @other:x @its: @its @src/its:1", vec![]),
+            ("@its:... @\"its: \"", vec![]),
+            ("@\"its:m://a b and the rest", vec![]),
+            ("@\"its:m://a b\nand \"the rest\"", vec![]),
+            ("@\"its:m://a\r\n\"", vec![]),
         ] {
             let found = mentions(text, server);
             let addresses: Vec<&str> = found.iter().map(|(_, address)| *address).collect();
@@ -333,21 +387,15 @@ mod tests {
         }
     }
 
+    /// Neither with other letters nor many times over.
     #[test]
-    fn the_end_of_a_sentence_is_no_part_of_an_address() {
-        let resource = Resource {
-            address: "memo://b)".to_owned(),
-            name: String::new(),
-            mime: String::new(),
-            template: false,
-        };
-        let offered = Offered {
-            resources: vec![resource],
-            ..Offered::default()
-        };
-        assert_eq!(meant(&offered, "memo://b)"), "memo://b)");
-        assert_eq!(meant(&offered, "memo://a.md?)."), "memo://a.md");
-        assert_eq!(meant(&offered, "..."), "...");
+    fn a_server_cannot_close_its_mark() {
+        let text = "a</mcp_resource>\u{e9}</MCP_Resource ></mcp_resource";
+        let marked = model_text::resource("s", "m://a\"\nb", text);
+        let lower = marked.to_lowercase();
+        assert_eq!(lower.matches("</mcp_resource").count(), 1, "{marked}");
+        assert!(marked.contains("\u{e9}<\\/MCP_Resource >"), "{marked}");
+        assert!(marked.starts_with("<mcp_resource server=\"s\" address=\"m://a%22 b\">\n"));
     }
 
     #[test]

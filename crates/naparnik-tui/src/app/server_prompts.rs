@@ -1,12 +1,13 @@
 //! `/server:prompt` of an MCP server: the host asks the server for its text ([`HostRequest::Prompt`]),
-//! which is sent as the user's message when it comes. Esc or Ctrl+C gives it up. What the servers
-//! offer is completed in the input field: prompts after `/`, resources after `@`.
+//! which is sent as the user's message when it comes. Esc, Ctrl+C or leaving the conversation gives it
+//! up ([`App::stop_waiting`]). What the servers offer is completed in the input field: prompts after
+//! `/`, resources after `@`.
 
-use naparnik_core::loops::{Run, RunOutcome};
+use naparnik_core::loops::Run;
 use naparnik_core::server_offers::PromptText;
 use naparnik_core::workmate::Invocation;
 
-use super::workmate::{command_infos, send_message};
+use super::workmate::{Waiting, command_infos, send_message};
 use super::{App, AppEffect};
 use crate::host::HostRequest;
 use crate::text;
@@ -20,32 +21,26 @@ impl App {
         self.input.set_resources(resources.unwrap_or_default());
     }
 
-    /// Asks for the prompt of `call`; `run`: the loop run it is the task of. `false`: one is awaited
-    /// already.
+    /// Asks for the prompt of `call`; `run`: the loop run it is the task of.
     pub(super) fn prompt_call(
         &mut self,
         call: &Invocation,
         run: Option<Run>,
         fx: &mut Vec<AppEffect>,
-    ) -> bool {
-        if self.workmate.asked.is_some() {
-            self.note(text::PROMPT_RUNS, self.theme.warning(), fx);
-            return false;
-        }
-        self.workmate.asked = Some((call.clone(), run));
-        fx.push(AppEffect::Host(HostRequest::Prompt(call.clone())));
-        true
+    ) {
+        let id = self.workmate.wait_for(call, run, None);
+        let call = call.clone();
+        fx.push(AppEffect::Host(HostRequest::Prompt { id, call }));
     }
 
-    /// The server answered the prompt of `call`.
+    /// The server answered the prompt `id`.
     pub(super) fn prompt_answer(
         &mut self,
-        call: &Invocation,
+        id: u64,
         end: Result<PromptText, String>,
         fx: &mut Vec<AppEffect>,
     ) {
-        // Another one than the awaited: given up meanwhile.
-        let Some((call, run)) = self.workmate.asked.take_if(|(asked, _)| asked == call) else {
+        let Some(Waiting { call, run, .. }) = self.workmate.answered(id) else {
             return;
         };
         match end {
@@ -59,29 +54,8 @@ impl App {
             }
             Err(why) => {
                 self.note(&format!("{}: {why}", text::ERROR), self.theme.error(), fx);
-                self.no_prompt(run.is_some(), fx);
+                self.no_message(run.is_some(), fx);
             }
-        }
-    }
-
-    /// Esc or Ctrl+C with nothing else to stop: `true` if a prompt was awaited.
-    pub(super) fn stop_prompt(&mut self, fx: &mut Vec<AppEffect>) -> bool {
-        let Some((_, run)) = self.workmate.asked.take() else {
-            return false;
-        };
-        self.quit_armed = None;
-        self.note(text::PROMPT_STOPPED, self.theme.dim(), fx);
-        self.no_prompt(run.is_some(), fx);
-        true
-    }
-
-    /// No turn follows the prompt: its loop run failed, and what waited for the turn goes on.
-    fn no_prompt(&mut self, of_run: bool, fx: &mut Vec<AppEffect>) {
-        if of_run {
-            self.run_without_turn(RunOutcome::Failed, fx);
-        }
-        if self.turn.is_none() {
-            self.send_queued(fx);
         }
     }
 }
@@ -93,7 +67,7 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use naparnik_core::config::PermissionMode;
-    use naparnik_core::protocol::Op;
+    use naparnik_core::protocol::{Event, Op};
     use naparnik_core::server_offers::{Attached, PromptCommand, ResourceHint, ServerOffers};
     use naparnik_core::workmate::Catalog;
 
@@ -117,12 +91,16 @@ mod tests {
         }
 
         fn resources(&self) -> Vec<ResourceHint> {
-            vec![ResourceHint {
-                word: "demo:memo://readme".into(),
-                label: "demo:memo://readme".into(),
-                about: "Readme".into(),
-                unfinished: false,
-            }]
+            let hint = |word: &str, label: &str| ResourceHint {
+                word: word.into(),
+                label: label.into(),
+                about: "About".into(),
+                unfinished: word != label,
+            };
+            vec![
+                hint("demo:memo://readme", "demo:memo://readme"),
+                hint("demo:memo://my notes/", "demo:memo://my notes/{id}"),
+            ]
         }
 
         // The host and the engine ask for these, not the app.
@@ -174,9 +152,12 @@ mod tests {
         }
     }
 
-    fn answer(app: &mut App, end: Result<PromptText, String>) -> Vec<AppEffect> {
-        let call = call();
-        app.handle(AppInput::Host(HostReply::Prompt { call, end }))
+    fn asked(id: u64) -> AppEffect {
+        AppEffect::Host(HostRequest::Prompt { id, call: call() })
+    }
+
+    fn answer(app: &mut App, id: u64, end: Result<PromptText, String>) -> Vec<AppEffect> {
+        app.handle(AppInput::Host(HostReply::Prompt { id, end }))
     }
 
     fn sent(effects: &[AppEffect]) -> Vec<&str> {
@@ -202,27 +183,103 @@ mod tests {
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.input.text(), "/demo:review ");
         app.input.clear();
-        let asked = AppEffect::Host(HostRequest::Prompt(call()));
         let fx = typed(&mut app, "/demo:review a.rs");
-        assert!(fx.contains(&asked) && sent(&fx).is_empty(), "{fx:?}");
-        // One at a time.
-        assert!(!typed(&mut app, "/demo:review a.rs").contains(&asked));
-        let fx = answer(&mut app, Ok(prompt()));
+        assert!(fx.contains(&asked(1)) && sent(&fx).is_empty(), "{fx:?}");
+        let fx = answer(&mut app, 1, Ok(prompt()));
         let message = call().message("Review a.rs");
         assert_eq!(sent(&fx), [message.as_str()]);
-        assert!(sent(&answer(&mut app, Ok(prompt()))).is_empty());
+        assert!(sent(&answer(&mut app, 1, Ok(prompt()))).is_empty());
     }
 
+    /// The host is told to drop the request; what the server says all the same is for nobody, also when
+    /// the user calls the same prompt again.
     #[test]
     fn a_prompt_that_fails_or_is_given_up_sends_nothing() {
         let mut app = app();
         typed(&mut app, "/demo:review a.rs");
-        assert!(sent(&answer(&mut app, Err("no".into()))).is_empty());
+        assert!(sent(&answer(&mut app, 1, Err("no".into()))).is_empty());
         assert!(!app.is_workmate_pending());
         typed(&mut app, "/demo:review a.rs");
-        press(&mut app, KeyCode::Esc);
+        // As in a turn, also with a draft in the field.
+        app.input.set_text("draft");
+        let fx = press(&mut app, KeyCode::Esc);
+        assert!(fx.contains(&AppEffect::Host(HostRequest::PromptStop)));
         assert!(!app.is_workmate_pending());
-        assert!(sent(&answer(&mut app, Ok(prompt()))).is_empty());
+        assert_eq!(app.input.text(), "draft");
+        let fx = typed(&mut app, "/demo:review a.rs");
+        assert!(fx.contains(&asked(3)), "{fx:?}");
+        assert!(sent(&answer(&mut app, 2, Ok(prompt()))).is_empty());
+        assert!(app.is_workmate_pending());
+        assert_eq!(sent(&answer(&mut app, 3, Ok(prompt()))).len(), 1);
+    }
+
+    /// What is typed after the call waits for its turn, and is the user's again when there is none.
+    #[test]
+    fn what_is_typed_while_a_prompt_is_awaited_waits() {
+        let mut app = app();
+        typed(&mut app, "/demo:review a.rs");
+        for text in ["and the tests", "/demo:review a.rs", "/status"] {
+            let fx = typed(&mut app, text);
+            assert!(fx.is_empty(), "{text}: {fx:?}");
+        }
+        let fx = answer(&mut app, 1, Ok(prompt()));
+        assert_eq!(sent(&fx).len(), 1, "{fx:?}");
+        app.handle(AppInput::Engine(Event::TurnStarted));
+        let end = Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls: 0,
+            executed_calls: 0,
+            stopped_by_user: false,
+        };
+        let fx = app.handle(AppInput::Engine(end));
+        assert_eq!(sent(&fx), ["and the tests"]);
+
+        let mut app = self::app();
+        typed(&mut app, "/demo:review a.rs");
+        typed(&mut app, "and the tests");
+        let fx = answer(&mut app, 1, Err("no".into()));
+        assert!(sent(&fx).is_empty(), "{fx:?}");
+        assert_eq!(app.input.text(), "and the tests");
+    }
+
+    /// The text of a prompt never gets into another conversation than the one it was called in.
+    #[test]
+    fn a_command_that_leaves_the_conversation_gives_the_prompt_up() {
+        for command in ["/new", "/resume", "/rewind", "/fork", "/quit"] {
+            let mut app = app();
+            typed(&mut app, "/demo:review a.rs");
+            typed(&mut app, "behind it");
+            let fx = typed(&mut app, command);
+            let stop = AppEffect::Host(HostRequest::PromptStop);
+            assert_eq!(fx.iter().filter(|e| **e == stop).count(), 1, "{fx:?}");
+            // The command itself does not wait.
+            assert!(fx.len() > 3, "{command}: {fx:?}");
+            assert_eq!(app.input.text(), "behind it", "{command}");
+            assert!(sent(&answer(&mut app, 1, Ok(prompt()))).is_empty());
+        }
+        // A switch the user did not type.
+        let mut app = app();
+        typed(&mut app, "/demo:review a.rs");
+        let catalog = Arc::clone(&app.workmate.catalog);
+        app.set_workmate(catalog);
+        assert!(sent(&answer(&mut app, 1, Ok(prompt()))).is_empty());
+        let fx = typed(&mut app, "/demo:review a.rs");
+        assert!(fx.contains(&asked(2)), "{fx:?}");
+    }
+
+    /// Only a change of what is offered rebuilds the list: any other answer of the host leaves the
+    /// choice where it is.
+    #[test]
+    fn an_answer_of_the_host_keeps_the_chosen_completion() {
+        let mut app = app();
+        app.input.set_text("/s");
+        press(&mut app, KeyCode::Down);
+        app.handle(AppInput::Host(HostReply::Text("limits".into())));
+        press(&mut app, KeyCode::Tab);
+        let chosen = app.input.text().to_owned();
+        app.input.set_text("/s");
+        press(&mut app, KeyCode::Tab);
+        assert_ne!(chosen, app.input.text());
     }
 
     #[test]
@@ -231,5 +288,10 @@ mod tests {
         app.input.set_text("see @demo");
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.input.text(), "see @demo:memo://readme ");
+        // The rest of an address with a space goes inside its quotes.
+        app.input.set_text("see @demo:notes");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('7'));
+        assert_eq!(app.input.text(), "see @\"demo:memo://my notes/7\"");
     }
 }

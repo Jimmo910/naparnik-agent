@@ -25,8 +25,13 @@ async fn main() -> std::process::ExitCode {
         return fail_with(&why);
     }
     let log = std::env::var_os(LOG_ENV).map_or(McpLog::None, |path| McpLog::File(path.into()));
+    let script = McpScript::from_env();
+    let restarted = !log.lines().is_empty();
     log.push("start");
-    let Ok(running) = ScriptedMcpServer::with_script(log, McpScript::from_env())
+    if restarted {
+        tokio::time::sleep(script.restart_delay).await;
+    }
+    let Ok(running) = ScriptedMcpServer::with_script(log, script)
         .serve(rmcp::transport::stdio())
         .await
     else {

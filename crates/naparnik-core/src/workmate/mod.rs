@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::names::key;
 use crate::server_offers::ServerOffers;
 
 pub use agent_skills::{Source, project_open_skills};
@@ -593,9 +594,4 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
-}
-
-/// The key names are compared by: Unicode NFC ([`crate::names::nfc`]), lower case.
-fn key(name: &str) -> String {
-    crate::names::nfc(name).to_lowercase()
 }

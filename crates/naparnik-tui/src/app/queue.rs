@@ -1,6 +1,7 @@
-//! Enter while a turn runs: the text waits in the session's queue ([`naparnik_core::queue`]),
-//! shown above the input field. The engine takes messages from it within the turn; what is left
-//! goes when the turn has ended, and returns to the input field when the turn was stopped.
+//! Enter while a turn runs, or while the message of a command is being prepared (`workmate.rs`): the
+//! text waits in the session's queue ([`naparnik_core::queue`]), shown above the input field. The
+//! engine takes messages from it within the turn; what is left goes when the turn has ended, and
+//! returns to the input field when the turn (or the command) was stopped.
 
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
@@ -81,11 +82,8 @@ impl App {
     pub(super) fn send_queued(&mut self, fx: &mut Vec<AppEffect>) {
         while let Some(entry) = self.queue.shared.take_next() {
             let text = entry.text().to_owned();
-            // These leave the session or the place in it: what is behind them is the user's to send.
-            let leaves = matches!(
-                self.parse(&text),
-                Some(Command::Resume(_) | Command::Rewind | Command::Fork | Command::Quit)
-            );
+            // What is behind them is the user's to send.
+            let leaves = self.leaves_session(&text);
             self.submit_or_find(text, fx);
             if leaves {
                 self.return_queued(fx);
@@ -98,9 +96,17 @@ impl App {
         }
     }
 
+    /// `text` is a command that leaves the session or the place in it.
+    pub(super) fn leaves_session(&self, text: &str) -> bool {
+        matches!(
+            self.parse(text),
+            Some(Command::Resume(_) | Command::Rewind | Command::Fork | Command::Quit)
+        )
+    }
+
     /// Puts the waiting messages into the input field, in front of a draft. Commands do not mix
     /// with them (a command takes the whole text), so they are only named; one alone comes back.
-    fn return_queued(&mut self, fx: &mut Vec<AppEffect>) {
+    pub(super) fn return_queued(&mut self, fx: &mut Vec<AppEffect>) {
         let entries = self.queue.shared.take_all();
         let alone = entries.len() == 1 && self.input.is_empty();
         let (mut texts, mut dropped) = (Vec::new(), Vec::new());

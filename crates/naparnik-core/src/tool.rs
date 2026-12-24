@@ -23,8 +23,11 @@ use crate::refusal::Note;
 use crate::sandbox::CommandSandbox;
 
 mod request_names;
+mod server_calls;
 mod text;
 pub use request_names::{MAX_REQUEST_NAME_CHARS, request_names, shortened_names};
+pub(crate) use server_calls::server_call;
+pub use server_calls::{known_names, server_call_name};
 
 /// The marker of the program's restart without `NAPARNIK_API_KEY` (the key is in an
 /// inherited pipe, `naparnik-cli` `keypipe.rs`): the number of that pipe's descriptor. Not secret.
@@ -357,9 +360,9 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// The name the permission policy decides this call by, when it is not the tool's own: one tool
-    /// that speaks to every MCP server is decided as a tool of the server its arguments name.
-    /// Default: its own.
+    /// The name the permission policy and the hooks know this call by, when it is not the tool's own:
+    /// one tool that speaks to every MCP server gives [`server_call_name`] of the server its arguments
+    /// name, and the [`Tool::summary`] of the call then begins with `<server>:`. Default: its own.
     fn decided_as(&self, _args: &Value) -> Option<String> {
         None
     }

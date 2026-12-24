@@ -2,6 +2,7 @@
 //! (at most [`MAX_RESTARTS`] per session), and stopping it with its whole process tree.
 
 mod remote;
+mod texts;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,7 +14,6 @@ use naparnik_core::backend::workspace_ring_provider;
 use naparnik_core::config::{
     EnvSource, EnvTemplate, FilePins, McpServerConfig, McpTransport, SecretValue,
 };
-use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
@@ -22,11 +22,12 @@ use tokio::sync::Mutex;
 
 use crate::launch::{self, Problem};
 use crate::oauth::Records;
-use crate::offers::{self, Offered};
+use crate::offers::Offered;
 use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
-use crate::{model_text, text};
+use crate::{lists, model_text, text};
+use texts::restart_limit_text;
 
 /// How long a child may take to exit by itself after its stdin is closed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
@@ -247,17 +248,6 @@ impl Server {
         *self.pid.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `message` with every remembered secret value replaced by `***`.
-    pub(crate) fn redact(&self, message: &str) -> String {
-        self.secrets.redact(message)
-    }
-
-    /// `message` for a state, a warning or a tool result: secrets masked, control characters
-    /// (ESC, BEL, bidi, ...) of the server's own text escaped.
-    pub(crate) fn clean(&self, message: &str) -> String {
-        sanitize(&self.redact(message)).into_owned()
-    }
-
     /// Remembers the value of every `${VAR}` of `template` and the whole `value`.
     fn remember_secrets(&self, template: &EnvTemplate, value: &SecretValue) {
         let env = self.context.env.as_ref();
@@ -309,30 +299,45 @@ impl Server {
         stderr::shown(&masked, cut, &self.secrets.list())
     }
 
-    /// Starts the server within its startup timeout and offers its tools. The warnings are about the
-    /// tools left out.
+    /// Starts the server within its startup timeout, offers its tools and reads the lists of its
+    /// resources and prompts, which has a time of its own. The warnings are about the tools, resources
+    /// and prompts left out.
     pub(crate) async fn start(self: &Arc<Self>) -> Result<Vec<String>, String> {
         let mut conn = self.conn.lock().await;
         self.start_on(&mut conn).await
     }
 
-    /// The new connection is there: its tools, resources and prompts take the place of the ones before.
-    async fn went_live(
+    /// The new connection is there: its tools take the place of the ones before. Its resources and
+    /// prompts are still to be read ([`Self::read_offers`]).
+    fn went_live(
         self: &Arc<Self>,
         conn: &mut Conn,
         live: Live,
         remote: &[rmcp::model::Tool],
     ) -> Vec<String> {
-        let peer = live.peer();
         *conn = Conn::Live(live);
         self.set_state(McpServerState::Running);
-        let (tools, mut warnings) = crate::offer(self, remote);
+        let (tools, warnings) = crate::offer(self, remote);
         if let Some(shared) = self.context.tools.upgrade() {
             shared.replace(self.name(), tools);
         }
-        // Last: whoever gives this up has a working server without its new lists.
-        warnings.extend(self.read_offers(&peer).await);
         warnings
+    }
+
+    /// [`Self::read_offers`] of the connection `id` on a task of its own: a short time of its own bounds
+    /// it, and it ends with the connection.
+    fn start_lists(
+        self: &Arc<Self>,
+        peer: &Peer<RoleClient>,
+        id: usize,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
+        let (server, peer) = (Arc::clone(self), peer.clone());
+        tokio::spawn(async move { server.read_offers(&peer, id).await })
+    }
+
+    /// The connection `id` is the last one made.
+    pub(crate) fn is_last(&self, id: usize) -> bool {
+        self.connections.load(Ordering::Relaxed) == id + 1
     }
 
     fn sign_in_needed(&self, conn: &mut Conn) {
@@ -345,7 +350,14 @@ impl Server {
     async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
         let started = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         let result = match started {
-            Ok(Ok((live, tools))) => return Ok(self.went_live(conn, live, &tools).await),
+            Ok(Ok((live, tools))) => {
+                let (peer, id) = (live.peer(), live.id);
+                let mut warnings = self.went_live(conn, live, &tools);
+                // Whoever gives this up has a working server, and its lists come all the same.
+                let of_lists = self.start_lists(&peer, id).await;
+                warnings.extend(of_lists.unwrap_or_default());
+                return Ok(warnings);
+            }
             Ok(Err(error)) if error.sign_in => {
                 self.sign_in_needed(conn);
                 return Err(text::needs_sign_in(self.name()));
@@ -390,9 +402,11 @@ impl Server {
         let restarted = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         match restarted {
             Ok(Ok((live, tools))) => {
-                let peer = (live.peer(), live.id);
-                self.went_live(&mut conn, live, &tools).await;
-                Ok(peer)
+                let (peer, id) = (live.peer(), live.id);
+                self.went_live(&mut conn, live, &tools);
+                // The call does not wait for the lists; `/mcp` shows what is wrong with them.
+                drop(self.start_lists(&peer, id));
+                Ok((peer, id))
             }
             Ok(Err(error)) if error.sign_in => {
                 self.sign_in_needed(&mut conn);
@@ -487,29 +501,6 @@ impl Server {
 
     fn restarts_used_up(&self) -> bool {
         self.restarts.load(Ordering::Relaxed) >= MAX_RESTARTS
-    }
-
-    /// Why a call cannot be made: down, and after the last restart also that it stays down;
-    /// `(model, screen)`.
-    pub(crate) fn down_texts(&self) -> (String, String) {
-        if matches!(self.state(), McpServerState::NeedsSignIn(_)) {
-            let problem = Problem::sign_in(self.name());
-            return (problem.model, problem.screen);
-        }
-        let mut model = format!(
-            "{} {}: {}",
-            model_text::SERVER,
-            self.name(),
-            model_text::SERVER_DOWN
-        );
-        let mut screen = format!("{} {}: {}", text::SERVER, self.name(), text::SERVER_DOWN);
-        if self.restarts_used_up() {
-            model.push_str("; ");
-            model.push_str(&model_text::restart_limit(MAX_RESTARTS));
-            screen.push_str("; ");
-            screen.push_str(&restart_limit_text());
-        }
-        (model, screen)
     }
 
     /// Closes the connection and stops the child's tree.
@@ -609,7 +600,7 @@ impl Server {
                     .clone()
                     .serve((stdout, stdin))
                     .await
-                    .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
+                    .map_err(|e| format!("{}: {}", text::CONNECT_FAILED, self.said(&e)))?;
                 self.live(service)
             }
             McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
@@ -619,7 +610,7 @@ impl Server {
         match listed {
             Ok(tools) => Ok((live, tools.items)),
             // It may serve resources and prompts only.
-            Err(ServiceError::McpError(_)) if !offers::has_tools(peer) => Ok((live, Vec::new())),
+            Err(ServiceError::McpError(_)) if !lists::has_tools(peer) => Ok((live, Vec::new())),
             Err(error) => Err(self.not_listed(&error).await),
         }
     }
@@ -628,15 +619,6 @@ impl Server {
         let id = self.connections.fetch_add(1, Ordering::Relaxed);
         Live { service, id }
     }
-}
-
-/// The state text of a server that crashed after its last restart.
-fn restart_limit_text() -> String {
-    format!(
-        "{} {MAX_RESTARTS} {}",
-        text::RESTART_LIMIT,
-        text::RESTART_LIMIT_END
-    )
 }
 
 /// reqwest 0.13 (inside rmcp) is built without a crypto provider; use ring, as the rest of the

@@ -11,7 +11,11 @@
 //! ([`is_mcp_tool`], `mcp__<server>__<tool>`) the tool name may be `mcp__*` (all MCP tools) or
 //! have `*` after `mcp__<server>__` (`mcp__edt__get_*`, matching the whole name); `*` anywhere
 //! else in a tool name is refused (at config load), so such a rule never names a tool outside
-//! `mcp__` or of another server. The pattern is matched against a
+//! `mcp__` or of another server. A call that reaches a server without being one of its tools (the
+//! reading of a resource, [`crate::tool::server_call_name`]) is an MCP call for every step below: its
+//! tool names it (`read_mcp_resource`), and so do `mcp__*` and `mcp__<server>__*`, which take every
+//! tool of the server; no rule for some of the server's tools does. "Always" for it saves
+//! `<tool>(<server>:*)`, which names no tool of the server. The pattern is matched against a
 //! whole string: `*` matches any run of characters (including `/` and none at all), `?` exactly
 //! one character, `[*]` and `[?]` a literal `*` / `?`, every other character itself; a `/` in the
 //! pattern also matches `\`.
@@ -104,7 +108,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{PermissionMode, PermissionRules};
 use crate::protocol::Risk;
 use crate::refusal::DenyReason;
-use crate::tool::{MCP_TOOL_PREFIX, PathAccess, is_mcp_tool};
+use crate::tool::{MCP_TOOL_PREFIX, PathAccess, is_mcp_tool, known_names};
 use crate::{danger, text};
 
 pub(crate) use confirmations::skips_confirmations;
@@ -190,8 +194,13 @@ impl Rule {
     }
 
     /// The rule names `tool`: the same name, or for a name with `*` a tool of MCP whose whole
-    /// name matches it (case-sensitive).
+    /// name matches it (case-sensitive). A call to a server that is no tool of it has two names
+    /// ([`known_names`]).
     pub fn names_tool(&self, tool: &str) -> bool {
+        known_names(tool).any(|name| self.is_name(name))
+    }
+
+    fn is_name(&self, tool: &str) -> bool {
         if !self.tool.contains('*') {
             return self.tool == tool;
         }

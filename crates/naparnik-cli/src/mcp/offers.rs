@@ -25,7 +25,16 @@ pub(super) fn counts(server: &McpServerStatus) -> String {
     if server.prompt_count > 0 {
         let _ = write!(out, ", {} {}", text::MCP_PROMPTS, server.prompt_count);
     }
+    if server.more_prompts {
+        out.push_str(text::MCP_NOT_ALL);
+    }
     out
+}
+
+/// What is wrong with the lists of `server`, a line each.
+pub(super) fn notes(server: &McpServerStatus) -> String {
+    let notes = server.notes.iter();
+    notes.map(|note| format!("    {note}\n")).collect()
 }
 
 /// A line for each prompt that a command or a skill hides.
@@ -61,7 +70,9 @@ fn list(of: &ServerResources, most: usize) -> String {
     if rest > 0 {
         let _ = writeln!(out, "  {}", text::more_resources(rest));
     }
-    if of.cut {
+    if of.resources.is_empty() {
+        let _ = writeln!(out, "  {}", text::MCP_NONE_LISTED);
+    } else if of.cut {
         let _ = writeln!(out, "  {}", text::MCP_RESOURCES_CUT);
     }
     out
@@ -173,5 +184,10 @@ mod tests {
         let shown = list(&of, 1);
         assert!(shown.contains("ещё 1"), "{shown}");
         assert!(shown.ends_with(&format!("  {}\n", text::MCP_RESOURCES_CUT)));
+        of.resources.clear();
+        assert_eq!(
+            list(&of, 1),
+            format!("demo:\n  {}\n", text::MCP_NONE_LISTED)
+        );
     }
 }

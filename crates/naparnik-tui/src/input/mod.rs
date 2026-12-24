@@ -194,8 +194,11 @@ impl InputState {
 
     /// Slash commands offered while the first word starting with `/` is typed.
     pub fn set_commands(&mut self, commands: Vec<CommandInfo>) {
-        self.commands = commands;
-        self.refresh_popup();
+        // The same ones: an open list keeps its choice.
+        if self.commands != commands {
+            self.commands = commands;
+            self.refresh_popup();
+        }
     }
 
     /// Project files offered for `@` (relative, `/`-separated; see [`scan_files`]).
@@ -211,8 +214,9 @@ impl InputState {
 
     /// The resources of MCP servers offered for `@` beside the files.
     pub(crate) fn set_resources(&mut self, resources: Vec<ResourceHint>) {
-        self.files.set_resources(resources);
-        self.refresh_popup();
+        if self.files.set_resources(resources) {
+            self.refresh_popup();
+        }
     }
 
     /// A popup with something to choose or the history search is shown (Enter and Esc go to it).
@@ -343,6 +347,10 @@ impl InputState {
             return self.submit();
         }
         if item.unfinished {
+            // The rest of an address is typed before the quote that ends it.
+            if item.replacement.ends_with('"') {
+                self.editor.move_left();
+            }
             return InputAction::Handled;
         }
         if self.editor.text()[self.editor.cursor()..].starts_with(char::is_whitespace) {

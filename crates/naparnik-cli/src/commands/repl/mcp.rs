@@ -12,8 +12,15 @@ impl Repl {
             None => Ok(MCP_USAGE.to_owned()),
             Some(McpCommand::Show) => {
                 let session = &self.session;
-                let list = mcp::session_text(&session.mcp, &session.workmate).await;
-                Ok(list.trim_end().to_owned())
+                let list = mcp::session_text(&session.mcp, &session.workmate);
+                // It may connect a server first.
+                tokio::select! {
+                    list = list => Ok(list.trim_end().to_owned()),
+                    () = self.term.interrupts.next() => {
+                        eprintln!("{}", text::INTERRUPTED);
+                        return;
+                    }
+                }
             }
             Some(McpCommand::Resources(server)) => {
                 mcp::resources_text(&self.session.mcp, server.as_deref())
