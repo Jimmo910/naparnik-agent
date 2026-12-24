@@ -135,9 +135,10 @@ impl Drop for Clipboard {
 mod tests {
     use std::env;
     use std::fs;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
     use std::os::windows::process::CommandExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
     use super::*;
@@ -147,6 +148,7 @@ mod tests {
     const WINDOW_TEST: &str =
         "console::tests::the_window_of_the_console_is_told_from_a_hidden_console";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     fn system32() -> PathBuf {
         Path::new(&env::var_os("SystemRoot").unwrap()).join("System32")
@@ -166,8 +168,22 @@ mod tests {
         false
     }
 
-    /// What the child wrote to `file`; `None` when nothing came in time. The process that was started
-    /// may end before the child has answered: `conhost.exe` does not always wait for its program.
+    /// `conhost.exe` as a person starts it: without standard handles. With any of them it serves another
+    /// terminal through them, and where the input ends, as in CI, it closes the console at once, often
+    /// before its program has answered (`ConsoleArguments::InConptyMode`, `VtInputThread::_InputThread` in
+    /// <https://github.com/microsoft/terminal/tree/main/src/host>).
+    fn conhost() -> Command {
+        // SAFETY: null is no handle: nothing is owned, and the standard library passes it on as "none".
+        let none = || Stdio::from(unsafe { OwnedHandle::from_raw_handle(ptr::null_mut()) });
+        let mut command = Command::new(system32().join("conhost.exe"));
+        command.stdin(none()).stdout(none()).stderr(none());
+        // Without this flag Windows itself gives the new process the values of our handles.
+        command.creation_flags(DETACHED_PROCESS);
+        command
+    }
+
+    /// What the child wrote to `file`; `None` when nothing came in time. Does not count on the process
+    /// that was started to end after the child.
     fn answer_in(file: &Path) -> Option<String> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30) {
@@ -197,7 +213,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let this = env::current_exe().unwrap();
-        let mut own = Command::new(system32().join("conhost.exe"));
+        let mut own = conhost();
         own.arg(&this);
         let mut hidden = Command::new(&this);
         hidden.creation_flags(CREATE_NO_WINDOW);
@@ -207,9 +223,15 @@ mod tests {
         ] {
             let answer = dir.path().join(name);
             command.args([WINDOW_TEST, "--exact"]).env(ANSWER, &answer);
-            ends(command.spawn().unwrap());
+            let start = Instant::now();
+            let well = ends(command.spawn().unwrap());
+            let ran = start.elapsed();
             let got = answer_in(&answer);
-            assert_eq!(got.as_deref(), Some(want), "{name} (None: no answer)");
+            assert_eq!(
+                got.as_deref(),
+                Some(want),
+                "{name} (None: no answer); the started process ended well: {well}, after {ran:?}"
+            );
         }
     }
 
