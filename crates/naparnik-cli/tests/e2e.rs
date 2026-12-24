@@ -22,6 +22,8 @@ const VALIDATE: &str = "mcp__syntax-checker__validate";
 
 #[path = "e2e/cut_output.rs"]
 mod cut_output;
+#[path = "e2e/cut_stream.rs"]
+mod cut_stream;
 #[path = "e2e/offers.rs"]
 mod offers;
 #[path = "e2e/output_schema.rs"]

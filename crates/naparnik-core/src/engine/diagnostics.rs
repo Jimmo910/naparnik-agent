@@ -10,7 +10,8 @@
 //! message of a fork or of another client stands under a message of its own. When the turn was
 //! stopped while the service ran a server tool, the tail is the result of that call, right under the
 //! message with the call. In doubt the user is warned, and so when the next answer is stopped too or
-//! fails: nothing more is asked of the service then.
+//! fails: nothing more is asked of the service then. An answer that the network has cut counts as
+//! stopped if it could not be taken from the conversation ([`super::recover`]).
 
 mod text;
 
@@ -39,7 +40,8 @@ pub(super) struct Reported {
     ignored: bool,
     /// The calls answered or dropped last: a report on them comes when they are not pending any more.
     calls: Vec<ToolCall>,
-    /// The user stopped the last answer; forgotten after the next message has been answered.
+    /// The user stopped the last answer, or the network cut it; forgotten after the next message has
+    /// been answered.
     pub(super) stopped: Option<StoppedAt>,
     /// The message went behind this one, perhaps the stopped answer.
     unsure: Option<Moved>,
@@ -52,7 +54,7 @@ struct Moved {
     anchor: String,
     /// As the service names it ([`is_named`]).
     tail: String,
-    /// The server calls of the anchor that were running when the user stopped the turn.
+    /// The server calls of the anchor that were running when the turn was stopped.
     accepted: Vec<String>,
 }
 
@@ -202,14 +204,19 @@ impl State {
     ) -> Result<F::Output, Stop> {
         let part = self.race(part).await;
         if part.is_err() {
-            let place = StoppedAt {
-                leaf: self.leaf.clone(),
-                answer: sent.begun().cloned(),
-                accepted: sent.accepted_under(self.leaf.as_ref()),
-            };
-            self.journal_write(|sink| sink.cut_answer(sent.shown(), &place));
-            self.reported.stopped = Some(place);
+            self.remember_stop(sent);
         }
         part
+    }
+
+    /// The answer to `sent` ends here for the program, unfinished; the service may keep a part of it.
+    pub(super) fn remember_stop(&mut self, sent: &Sent) {
+        let place = StoppedAt {
+            leaf: self.leaf.clone(),
+            answer: sent.begun().cloned(),
+            accepted: sent.accepted_under(self.leaf.as_ref()),
+        };
+        self.journal_write(|sink| sink.cut_answer(sent.shown(), &place));
+        self.reported.stopped = Some(place);
     }
 }

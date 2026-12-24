@@ -32,7 +32,8 @@ pub struct ResumeState {
     pub extra_dirs: Vec<PathBuf>,
     /// The user gave the title (`/rename`): `RenameChat` must not change it.
     pub title_by_user: bool,
-    /// The user stopped the last answer under `leaf_uuid` and nothing was sent after it.
+    /// The last answer under `leaf_uuid` was stopped, by the user or by the network, and nothing was
+    /// sent after it.
     pub stopped: Option<StoppedAt>,
 }
 

@@ -48,7 +48,8 @@ pub struct JournalWarning {
 
 /// An op, event, `/rewind`, diagnostics or cut answer line of a journal. Nothing is restored from the
 /// diagnostics: they are what the service reported about a message. A cut answer is what was shown of
-/// one the user stopped: for the user only, the model knows what the service has kept.
+/// one the user stopped or the network cut: for the user only, the model knows what the service has
+/// kept.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalRecord {
     Op {
@@ -125,7 +126,7 @@ pub struct Recap {
     pub user_messages: Vec<String>,
     /// The text of the last assistant message with text (uncut).
     pub assistant_text: Option<String>,
-    /// The user stopped that message: its text is what was shown of it.
+    /// That message was stopped or cut: its text is what was shown of it.
     pub answer_cut: bool,
 }
 
