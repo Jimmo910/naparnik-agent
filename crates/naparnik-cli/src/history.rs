@@ -6,6 +6,7 @@ use anyhow::bail;
 use jiff::tz::TimeZone;
 use naparnik_core::config::{Dirs, SystemEnv};
 use naparnik_core::display::sanitize;
+use naparnik_core::named_files;
 use naparnik_core::session::{
     Journal, JournalSummary, SessionLock, find_session, latest_for_project, read_journal, recap,
     same_base_url,
@@ -104,9 +105,9 @@ pub fn one_line(text: &str, max: usize) -> String {
 
 /// What names a session in the lists: its title (`RenameChat`), else its first user message.
 pub fn heading(s: &JournalSummary) -> String {
-    s.title()
-        .or(s.first_user_message.as_deref())
-        .map(|m| one_line(m, FIRST_MESSAGE_CHARS))
+    let first = || s.first_user_message.as_deref().map(named_files);
+    let name = s.title().map(str::to_owned).or_else(first);
+    name.map(|m| one_line(&m, FIRST_MESSAGE_CHARS))
         .unwrap_or_default()
 }
 
@@ -246,7 +247,7 @@ pub fn recap_text(journal: &Journal) -> String {
         out.push_str(&format!(
             "  {} {}\n",
             text::RECAP_USER,
-            one_line(message, RECAP_USER_CHARS)
+            one_line(&named_files(message), RECAP_USER_CHARS)
         ));
     }
     if let Some(answer) = &recap.assistant_text {
@@ -420,6 +421,30 @@ mod tests {
         let last = out.lines().last().unwrap();
         assert!(last.starts_with("  Напарник: длинный ответ"), "{out}");
         assert!(last.ends_with("..."), "{out}");
+    }
+
+    #[test]
+    fn an_attached_file_is_named_in_the_lists_and_the_recap() {
+        use naparnik_core::session::{JournalSink, JournalWriter, list_sessions};
+
+        let data = tempfile::tempdir().unwrap();
+        let meta = SessionMeta::new("/p".into(), "/p".into(), "http://x".into());
+        let mut writer = JournalWriter::create(data.path(), &meta).unwrap();
+        let file = naparnik_core::attached_file("/p/garden.txt", "3 груши");
+        writer
+            .event(&Event::UserMessage {
+                text: format!("{file}Сколько груш?"),
+            })
+            .unwrap();
+        drop(writer);
+        let sessions = list_sessions(data.path());
+        let named = "[вложение garden.txt]Сколько груш?";
+        assert_eq!(heading(&sessions[0]), named);
+        let shown = table(&sessions);
+        assert!(shown.contains(named), "{shown}");
+        assert!(label(&sessions[0]).ends_with(named));
+        let out = recap_text(&read_journal(&sessions[0].path).unwrap());
+        assert!(out.contains(&format!("Вы: {named}\n")), "{out}");
     }
 
     /// The title `RenameChat` gave (kept in the journal's state line) names the session

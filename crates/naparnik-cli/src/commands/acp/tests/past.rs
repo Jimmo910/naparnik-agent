@@ -11,7 +11,7 @@ use naparnik_core::session::{
 };
 use naparnik_core::slash::{self, Command};
 
-use super::super::sessions::{MAX_HISTORY, replay};
+use super::super::sessions::{MAX_HISTORY, list, replay};
 use super::*;
 
 const UNKNOWN: &str = "20260101T000000Z-aaaaaa";
@@ -299,6 +299,10 @@ fn a_history_names_an_attached_file_and_keeps_the_question() {
             "Сравни [вложение garden.txt] и [вложение https://example.com/]",
         ]
     );
+    // The list of sessions names it by the same words.
+    let listed = list(&place.data(), None);
+    let title = &listed["sessions"][0]["title"];
+    assert_eq!(title, "[вложение garden.txt] Сколько груш в файле?");
 }
 
 #[tokio::test]
