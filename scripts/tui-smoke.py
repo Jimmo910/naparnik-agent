@@ -678,7 +678,7 @@ def paste_with_y(tui, line, taken):
         tui.wait_for(taken, 5)
     tui.pump(0.8)
     tui.enter()
-    tui.wait_for("конец вставки", 5)
+    tui.wait_for("мог быть концом вставки", 5)
     tui.pump(0.8)
 
 
