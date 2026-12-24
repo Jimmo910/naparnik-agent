@@ -11,7 +11,7 @@ use naparnik_core::queue::{MessageQueue, Queued, join};
 use naparnik_core::slash::{AgentsCommand, Command, Input, parse_input_with};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{Read, Repl, Terminal, continue_line};
+use super::{Read, Repl, Terminal, continue_line, now};
 use crate::status::StatusFacts;
 use crate::text;
 
@@ -61,13 +61,57 @@ impl Lines {
 }
 
 impl Terminal {
-    /// A question outside a turn: lines typed before it are dropped first.
+    /// A question outside a turn: lines typed before it are dropped first. Returns a line that may
+    /// be an answer ([`Self::reply`]) or an empty one.
     pub(super) async fn ask(&mut self, prompt: &str) -> Read {
         let dropped = self.lines.typeahead().len();
         if dropped > 0 {
             eprintln!("{} {dropped}", text::TYPEAHEAD_DROPPED);
+            self.paste_open = true;
         }
-        self.read_line(prompt).await
+        loop {
+            let asked = now();
+            let read = self.read_line(prompt).await;
+            let Read::Line(line) = &read else {
+                return read;
+            };
+            match self.refusal(line, now().saturating_duration_since(asked)) {
+                Some(why) => eprintln!("{why}"),
+                None => return read,
+            }
+        }
+    }
+
+    /// Why the line read `after` the question of [`Self::ask`] is no answer whatever it says.
+    fn refusal(&mut self, line: &str, after: Duration) -> Option<&'static str> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        match self.reply(line, Some(()), after) {
+            Reply::TooSoon => Some(text::ANSWER_TOO_SOON),
+            Reply::EndOfPaste => Some(text::ANSWER_AFTER_TEXT),
+            Reply::Answer(()) | Reply::Message | Reply::Again => None,
+        }
+    }
+
+    /// [`reply`] at a terminal; a line of piped input either answers or does not.
+    ///
+    /// The terminal gives no sign of a paste, and it hands over the last line of one only with the
+    /// next Enter. So the answer right after a line that was none may be the end of the same paste:
+    /// it is asked for once more. That Enter has emptied the terminal, the next line is typed.
+    pub(super) fn reply<A>(&mut self, line: &str, answer: Option<A>, after: Duration) -> Reply<A> {
+        if !self.lines.drop_typeahead {
+            return answer.map_or(Reply::Again, Reply::Answer);
+        }
+        let after_text = std::mem::take(&mut self.paste_open);
+        match reply(line, answer, after, !self.typed.is_empty()) {
+            Reply::Answer(_) if after_text => Reply::EndOfPaste,
+            Reply::Answer(answer) => Reply::Answer(answer),
+            other => {
+                self.paste_open = true;
+                other
+            }
+        }
     }
 }
 
@@ -79,6 +123,8 @@ pub(super) enum Reply<A> {
     Message,
     /// Too soon after the question to be its answer.
     TooSoon,
+    /// An answer, but it may be the end of a paste that began with the line before it.
+    EndOfPaste,
     /// Not an answer.
     Again,
 }
@@ -103,14 +149,6 @@ pub(super) fn reply<A>(
 }
 
 impl Repl {
-    /// [`reply`] at a terminal; a line of piped input either answers or does not.
-    pub(super) fn reply<A>(&self, line: &str, answer: Option<A>, after: Duration) -> Reply<A> {
-        if self.term.lines.drop_typeahead {
-            return reply(line, answer, after, !self.term.typed.is_empty());
-        }
-        answer.map_or(Reply::Again, Reply::Answer)
-    }
-
     /// Lines typed before a question of a turn go where they were meant to.
     pub(super) fn keep_typeahead(&mut self) -> anyhow::Result<()> {
         for line in self.term.lines.typeahead() {
@@ -121,6 +159,7 @@ impl Repl {
 
     /// A line typed while a turn runs.
     pub(super) fn typed_in_turn(&mut self, line: &str) -> anyhow::Result<()> {
+        self.term.paste_open = true;
         if continue_line(&mut self.term.typed, line) {
             return Ok(());
         }
@@ -255,6 +294,59 @@ mod tests {
                 "{line:?}"
             );
         }
+    }
+
+    fn terminal(drop_typeahead: bool) -> Terminal {
+        let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+        Terminal {
+            lines: Lines { rx, drop_typeahead },
+            interrupts: crate::signals::Interrupts::new().unwrap(),
+            presses: crate::commands::repl::IdlePresses::new(),
+            typed: String::new(),
+            paste_open: false,
+        }
+    }
+
+    /// The terminal hands over the last line of a paste with the next Enter, long after the rest.
+    #[tokio::test]
+    async fn the_end_of_a_paste_does_not_answer() {
+        let mut term = terminal(true);
+        let late = ANSWER_DELAY * 4;
+        let mut typed = |line: &str, after| {
+            let answer = (line == "y").then_some(());
+            term.reply(line, answer, after)
+        };
+        assert_eq!(typed("y", late), Reply::Answer(()));
+        for (first, taken) in [
+            ("не трогай тесты", Reply::Message),
+            ("тесты", Reply::Again),
+            ("", Reply::Again),
+        ] {
+            assert_eq!(typed(first, late), taken, "{first:?}");
+            assert_eq!(typed("y", late), Reply::EndOfPaste, "{first:?}");
+            assert_eq!(typed("y", late), Reply::Answer(()), "{first:?}");
+        }
+        assert_eq!(typed("y", Duration::ZERO), Reply::TooSoon);
+        assert_eq!(typed("y", late), Reply::EndOfPaste);
+        assert_eq!(typed("y", late), Reply::Answer(()));
+    }
+
+    /// The questions outside a turn: trust, `/resume`, `/rewind`.
+    #[tokio::test]
+    async fn a_question_outside_a_turn_refuses_the_end_of_a_paste_too() {
+        let mut term = terminal(true);
+        let late = ANSWER_DELAY;
+        let soon = Duration::ZERO;
+        assert_eq!(term.refusal("y", soon), Some(text::ANSWER_TOO_SOON));
+        assert_eq!(term.refusal("y", late), Some(text::ANSWER_AFTER_TEXT));
+        assert_eq!(term.refusal("y", late), None);
+        // An empty line cancels at once.
+        assert_eq!(term.refusal("", soon), None);
+        // Piped input is a script: its lines answer in order.
+        let mut piped = terminal(false);
+        piped.paste_open = true;
+        assert_eq!(piped.refusal("y", soon), None);
+        assert_eq!(piped.reply("y", Some(()), soon), Reply::Answer(()));
     }
 
     /// ` !cmd` is text by its first space; the parser trims it before it is queued.

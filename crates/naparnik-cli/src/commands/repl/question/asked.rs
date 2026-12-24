@@ -86,7 +86,8 @@ impl Repl {
                 other => return Ok(self.stop_asking(&other)),
             };
             let answer = typed(question, &line);
-            match self.reply(&line, answer, now().saturating_duration_since(asked)) {
+            let after = now().saturating_duration_since(asked);
+            match self.term.reply(&line, answer, after) {
                 Reply::Answer(Typed::Pick(Pick::Answer(decision))) => break decision,
                 Reply::Answer(Typed::Leave) => return Ok(leave(question, request_id)),
                 Reply::Answer(Typed::Pick(Pick::Text)) => {
@@ -101,6 +102,7 @@ impl Repl {
                 }
                 Reply::Message => self.typed_in_turn(&line)?,
                 Reply::TooSoon => eprintln!("{}", text::ANSWER_TOO_SOON),
+                Reply::EndOfPaste => eprintln!("{}", text::ANSWER_AFTER_TEXT),
                 Reply::Again => {}
             }
         };

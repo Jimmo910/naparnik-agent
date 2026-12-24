@@ -130,15 +130,6 @@ impl IdlePresses {
 /// How long a switch waits for the old engine to stop.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
-/// The prompt of the next line after `typed`.
-fn prompt_after(typed: &str) -> &'static str {
-    if typed.is_empty() {
-        text::REPL_PROMPT
-    } else {
-        text::REPL_CONTINUATION
-    }
-}
-
 /// An answer to `Разрешить? [y] да  [a] всегда  [n] нет`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -176,6 +167,8 @@ struct Terminal {
     presses: IdlePresses,
     /// The lines of an unfinished `\` continuation typed during a turn.
     typed: String,
+    /// The last line was not an answer: the terminal may still hold the end of the same paste.
+    paste_open: bool,
 }
 
 impl Terminal {
@@ -209,6 +202,7 @@ impl Terminal {
             interrupts: Interrupts::new()?,
             presses: IdlePresses::new(),
             typed: String::new(),
+            paste_open: false,
         })
     }
 
@@ -234,7 +228,7 @@ impl Terminal {
     /// One input with `\` continuations; [`Typed::Due`] at `due` if nothing was typed by then.
     async fn read_input(&mut self, due: Option<Instant>) -> Typed {
         let mut acc = std::mem::take(&mut self.typed);
-        let mut prompt = prompt_after(&acc);
+        let mut prompt = answers::prompt_after(&acc);
         loop {
             match self
                 .read_until(prompt, due.filter(|_| acc.is_empty()))
@@ -257,6 +251,7 @@ impl Terminal {
                 }
                 Read::Line(line) => {
                     self.presses.reset();
+                    self.paste_open = false;
                     if !continue_line(&mut acc, &line) {
                         return Typed::Input(acc);
                     }
@@ -430,6 +425,7 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
             super::trust::answer(ctx, yes)?;
             return Ok(true);
         }
+        term.paste_open = true;
     }
 }
 
@@ -721,6 +717,7 @@ mod tests {
             interrupts: crate::signals::Interrupts::new()?,
             presses: super::IdlePresses::new(),
             typed: String::new(),
+            paste_open: false,
         };
         assert!(matches!(term.read_approval_comment().await, Read::Line(line) if line == comment));
         Ok(())
