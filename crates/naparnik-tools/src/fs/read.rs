@@ -65,9 +65,18 @@ impl Tool for ReadFile {
             Err(e) => return ToolOutput::error(e),
         };
         let abs = ctx.resolve(Path::new(&path));
-        let kind = tokio::task::spawn_blocking(move || kind::of(&abs)).await;
+        let mut time = std::pin::pin!(tokio::time::sleep(pdf::TIMEOUT));
+        let look = tokio::task::spawn_blocking(move || kind::of(&abs));
+        let kind = match pdf::in_time(&ctx.cancel, time.as_mut(), look).await {
+            Ok(kind) => kind,
+            Err(pdf::Ended::Interrupted) => return pdf::interrupted(),
+            Err(pdf::Ended::TimeOver) => {
+                let secs = pdf::TIMEOUT.as_secs();
+                return ToolOutput::timeout(model_text::read_timed_out(&path, secs));
+            }
+        };
         match kind {
-            Ok(Kind::Pdf) => pdf::read(ctx, path, pdf::Asked { offset, limit }).await,
+            Ok(Kind::Pdf) => pdf::read(ctx, path, pdf::Asked { offset, limit }, time).await,
             Ok(Kind::Picture) => {
                 ToolOutput::error(model_text::picture(&path)).with_display(text::picture(&path))
             }

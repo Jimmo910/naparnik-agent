@@ -150,10 +150,23 @@ pub(crate) fn picture(path: &str) -> String {
     )
 }
 
-pub(crate) const PDF_PAGE_EMPTY: &str = "(no text on this page)";
-pub(crate) const PDF_PAGE_TOO_BIG: &str = "(this page is too big to be read)";
-pub(crate) const PDF_PAGE_UNREADABLE: &str =
-    "(some text of this page cannot be read: its font does not say which characters it shows)";
+pub(crate) fn read_timed_out(path: &str, secs: u64) -> String {
+    format!("{path}: the file did not open in {secs} s")
+}
+
+/// Each line below that stands among the pages of a PDF begins with this, and no line of the
+/// document does.
+pub(crate) const PDF_OURS: &str = "---";
+
+pub(crate) const PDF_PAGE_EMPTY: &str = "--- no text on this page";
+pub(crate) const PDF_PAGE_TOO_BIG: &str =
+    "--- this page is incomplete: a part of it is too big to be read";
+pub(crate) const PDF_PAGE_DAMAGED: &str =
+    "--- this page is incomplete: a part of it is damaged and could not be read";
+pub(crate) const PDF_PAGE_UNREADABLE: &str = "--- this page has text, but it cannot be read: its \
+     font does not say which characters it shows";
+pub(crate) const PDF_PAGE_PARTLY_UNREADABLE: &str = "--- some text of this page cannot be read and \
+     is shown as \u{fffd}: its font does not say which characters it shows";
 
 /// The marker before the text of a page.
 pub(crate) fn pdf_page(number: usize, total: usize) -> String {
@@ -161,13 +174,16 @@ pub(crate) fn pdf_page(number: usize, total: usize) -> String {
 }
 
 pub(crate) fn pdf_page_cut(total_chars: usize) -> String {
-    format!("… [page cut, {total_chars} characters in all]")
+    format!(
+        "--- page cut: it has {total_chars} characters, more than an answer may have; the rest of \
+         it cannot be asked for"
+    )
 }
 
 pub(crate) fn pdf_read_more(from: usize, to: usize, total: usize) -> String {
     format!(
-        "… pages {from}-{to} of {total} shown; to read on, pass offset={} (offset and limit count \
-         pages in a PDF)",
+        "--- pages {from}-{to} of {total} shown; to read on, pass offset={} (offset and limit \
+         count pages in a PDF)",
         to + 1
     )
 }

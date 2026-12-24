@@ -1,0 +1,287 @@
+//! The characters behind the one-byte codes of a font. The library reads a font it does not
+//! understand as if its codes were Latin letters; here a code without a known character stays
+//! unknown, and the other codes of the font are still read.
+
+use lopdf::{Dictionary, Document, Encoding, Object, Stream, dictionary};
+
+use super::cmap::{CharMap, Token, Tokens};
+use super::font::{is_kind, name};
+
+/// By code; `None`: the file does not say which character it is.
+pub(super) type Signs = Vec<Option<String>>;
+
+/// The encodings the format knows by name.
+const ENCODINGS: [&[u8]; 4] = [
+    STANDARD,
+    b"WinAnsiEncoding",
+    b"MacRomanEncoding",
+    b"MacExpertEncoding",
+];
+const STANDARD: &[u8] = b"StandardEncoding";
+
+/// The program of one font unpacks to at most this.
+const MAX_FONT_BYTES: usize = 1024 * 1024;
+/// Most entries read of a list that renames codes: one number and one name for each code.
+const MAX_CHANGES: usize = 1024;
+/// The longest name of a sign that is looked at.
+const MAX_NAME: usize = 100;
+/// The flag of a font with signs of its own instead of Latin letters.
+const SYMBOLIC: i64 = 4;
+
+/// The signs of the font `dict`: from its table of characters, else from its encoding.
+pub(super) fn of(doc: &Document, dict: &Dictionary, table: Option<&CharMap>) -> Signs {
+    let mut signs = encoded(doc, dict);
+    if let Some(table) = table {
+        for (code, sign) in (0..).zip(&mut signs) {
+            // Many programs write the one-byte codes of these fonts with two bytes in the table.
+            if let Some(known) = table.get((1, code)).or_else(|| table.get((2, code))) {
+                *sign = Some(known);
+            }
+        }
+    }
+    signs
+}
+
+fn unknown() -> Signs {
+    vec![None; 256]
+}
+
+fn encoded(doc: &Document, dict: &Dictionary) -> Signs {
+    match dict.get_deref(b"Encoding", doc) {
+        Ok(Object::Name(encoding)) => named(doc, encoding),
+        Ok(Object::Dictionary(encoding)) => {
+            let base = encoding.get_deref(b"BaseEncoding", doc);
+            let mut signs = match base.and_then(Object::as_name) {
+                Ok(base) => named(doc, base),
+                Err(_) => built_in(doc, dict),
+            };
+            let changes = encoding.get_deref(b"Differences", doc);
+            if let Ok(changes) = changes.and_then(Object::as_array) {
+                change(doc, &mut signs, changes);
+            }
+            signs
+        }
+        _ => built_in(doc, dict),
+    }
+}
+
+/// The signs of an encoding of the format.
+fn named(doc: &Document, encoding: &[u8]) -> Signs {
+    if !ENCODINGS.contains(&encoding) {
+        return unknown();
+    }
+    let font = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "Encoding" => Object::Name(encoding.to_vec()),
+    };
+    let Ok(encoding) = font.get_font_encoding(doc) else {
+        return unknown();
+    };
+    let sign = |code| {
+        let sign = encoding.bytes_to_string(&[code]).ok();
+        let sign = sign.filter(|sign| !sign.is_empty());
+        // Line ends and tabs in a string show nothing.
+        sign.or_else(|| matches!(code, b'\t' | b'\n' | b'\r').then(String::new))
+    };
+    (0..=u8::MAX).map(sign).collect()
+}
+
+/// `/Differences`: `code /name /name ...`, the names for the codes from this one on.
+fn change(doc: &Document, signs: &mut Signs, changes: &[Object]) {
+    let mut code = 0;
+    for change in changes.iter().take(MAX_CHANGES) {
+        match doc.dereference(change) {
+            Ok((_, Object::Integer(at))) => code = usize::try_from(*at).unwrap_or(usize::MAX),
+            Ok((_, Object::Name(name))) => {
+                if let Some(sign) = signs.get_mut(code) {
+                    *sign = glyph(doc, name);
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The signs of a font that names no encoding: those of its program, which can be read only in
+/// the oldest format of fonts; a font that is not in the file is one with Latin letters, unless it
+/// is known not to be.
+fn built_in(doc: &Document, dict: &Dictionary) -> Signs {
+    let descriptor = dict.get_deref(b"FontDescriptor", doc);
+    let descriptor = descriptor.and_then(Object::as_dict).ok();
+    let part = |key: &[u8]| descriptor?.get_deref(key, doc).ok();
+    if let Some(program) = part(b"FontFile").and_then(|program| program.as_stream().ok()) {
+        return of_program(doc, program);
+    }
+    let flags = part(b"Flags").and_then(|flags| flags.as_i64().ok());
+    let latin = !is_kind(dict, b"Type3")
+        && part(b"FontFile2").is_none()
+        && part(b"FontFile3").is_none()
+        && flags.unwrap_or(0) & SYMBOLIC == 0
+        && !has_own_signs(name(dict, b"BaseFont").unwrap_or_default());
+    if latin {
+        named(doc, STANDARD)
+    } else {
+        unknown()
+    }
+}
+
+fn has_own_signs(font: &[u8]) -> bool {
+    [b"Symbol".as_slice(), b"Dingbats", b"Wingdings", b"Webdings"]
+        .iter()
+        .any(|own| has(font, own))
+}
+
+/// `part` is in `text`, in capital letters or not.
+fn has(text: &[u8], part: &[u8]) -> bool {
+    text.windows(part.len())
+        .any(|at| at.eq_ignore_ascii_case(part))
+}
+
+/// The encoding in the readable part of a Type 1 font: `/Encoding StandardEncoding def` or
+/// `/Encoding 256 array ... dup 65 /A put ... def`.
+fn of_program(doc: &Document, program: &Stream) -> Signs {
+    let mut signs = unknown();
+    let Ok(program) = program.get_plain_content_with_limit(MAX_FONT_BYTES) else {
+        return signs;
+    };
+    let mut words = Tokens(&program);
+    let start = words.find(|word| matches!(word, Token::Word(b"/Encoding" | b"eexec")));
+    if start != Some(Token::Word(b"/Encoding")) {
+        return signs;
+    }
+    while let Some(word) = words.next() {
+        match word {
+            Token::Word(STANDARD) => return named(doc, STANDARD),
+            Token::Word(b"def" | b"eexec") => break,
+            Token::Word(b"dup") => {
+                if let (Some(Token::Word(code)), Some(Token::Word([b'/', name @ ..]))) =
+                    (words.next(), words.next())
+                    && let Some(sign) = decimal(code).and_then(|code| signs.get_mut(code))
+                {
+                    *sign = glyph(doc, name);
+                }
+            }
+            _ => {}
+        }
+    }
+    signs
+}
+
+fn decimal(digits: &[u8]) -> Option<usize> {
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// The characters a sign with this name shows. A name means something only by the lists of the
+/// format: `g12` and the like, which subsets of fonts use, say nothing.
+fn glyph(doc: &Document, name: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(name).ok()?;
+    if name.len() > MAX_NAME {
+        return None;
+    }
+    // `a.small` is an "a" too; `.notdef` is no sign.
+    let name = name.split('.').next().filter(|name| !name.is_empty())?;
+    let one = |name: &str| listed(doc, name).or_else(|| numbered(name));
+    one(name).or_else(|| name.split('_').map(one).collect())
+}
+
+/// By the list of names in the library, which it shows only through a font.
+fn listed(doc: &Document, name: &str) -> Option<String> {
+    let name = Object::Name(name.as_bytes().to_vec());
+    let font = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "Encoding" => Object::Dictionary(dictionary! {
+            "Differences" => Object::Array(vec![Object::Integer(0), name]),
+        }),
+    };
+    match font.get_font_encoding(doc) {
+        Ok(encoding @ Encoding::Differences(_)) => encoding.bytes_to_string(&[0]).ok(),
+        _ => None,
+    }
+}
+
+/// `uni04100411` and `u1F600`.
+fn numbered(name: &str) -> Option<String> {
+    let sign = |digits: &str| char::from_u32(u32::from_str_radix(digits, 16).ok()?);
+    let digits = name.strip_prefix('u')?;
+    let hex = |digits: &str| digits.bytes().all(|b| b.is_ascii_hexdigit());
+    match digits.strip_prefix("ni") {
+        Some(four) if hex(four) && !four.is_empty() && four.len().is_multiple_of(4) => (0..four
+            .len())
+            .step_by(4)
+            .map(|at| sign(&four[at..at + 4]))
+            .collect(),
+        None if hex(digits) && (4..=6).contains(&digits.len()) => sign(digits).map(String::from),
+        _ => None,
+    }
+}
+
+/// How wide a character is, in thousandths of the font size, when the font does not say it: as
+/// in the fonts every reader has, which may come without widths.
+pub(super) fn usual_width(font: &[u8], sign: Option<&str>) -> f32 {
+    if has(font, b"Courier") || has(font, b"Mono") {
+        return 600.0;
+    }
+    let widths = if has(font, b"Times") {
+        &TIMES
+    } else {
+        &HELVETICA
+    };
+    let at = sign
+        .and_then(|sign| u32::from(sign.chars().next()?).checked_sub(u32::from(' ')))
+        .and_then(|at| usize::try_from(at).ok());
+    let width = at.and_then(|at| widths.get(at)).copied();
+    f32::from(width.unwrap_or(500))
+}
+
+/// The widths of the characters from the space to `~`.
+const HELVETICA: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+const TIMES: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611,
+    556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722,
+    722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500,
+    278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_means_something_or_nothing() {
+        let doc = Document::new();
+        for (name, sign) in [
+            ("A", Some("A")),
+            ("afii10017", Some("А")),
+            ("uni04100411", Some("АБ")),
+            ("u0410", Some("А")),
+            ("a.small", Some("a")),
+            ("s_t", Some("st")),
+            ("fi", Some("\u{FB01}")),
+            (".notdef", None),
+            ("g12", None),
+            ("uni041", None),
+            ("s_g12", None),
+            ("", None),
+        ] {
+            assert_eq!(glyph(&doc, name.as_bytes()).as_deref(), sign, "{name}");
+        }
+    }
+
+    #[test]
+    fn widths_of_common_fonts() {
+        assert_eq!(usual_width(b"Helvetica", Some("l")), 222.0);
+        assert_eq!(usual_width(b"Times-Roman", Some("~")), 541.0);
+        assert_eq!(usual_width(b"ABCDEF+CourierNew", None), 600.0);
+        assert_eq!(usual_width(b"Arial", Some("Ж")), 500.0);
+    }
+}

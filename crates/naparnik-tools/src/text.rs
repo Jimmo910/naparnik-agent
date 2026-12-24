@@ -115,8 +115,14 @@ pub(crate) fn pdf_encrypted(path: &str) -> String {
     format!("PDF защищён паролем, прочитать его нельзя: {path}")
 }
 
-pub(crate) fn pdf_no_text(path: &str) -> String {
-    format!("в PDF нет текста (похоже на скан), картинки не распознаются: {path}")
+/// The pages `from` to `to` of `total` were looked at.
+pub(crate) fn pdf_no_text(path: &str, from: usize, to: usize, total: usize) -> String {
+    let pages = if from == to {
+        format!("на странице {from}")
+    } else {
+        format!("на страницах {from}-{to}")
+    };
+    format!("{pages} из {total} нет текста (похоже на скан), картинки не распознаются: {path}")
 }
 
 // ---- Background commands ------------------------------------------------------------------------
