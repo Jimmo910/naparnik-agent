@@ -266,6 +266,35 @@ async fn after_a_rewind_rules_and_directories_are_told_again() {
     session.stop().await;
 }
 
+/// A rewind of a resumed session to a place of its earlier run: the rules may have been others then,
+/// so the model gets all of them, although nothing has changed since the resume.
+#[tokio::test]
+async fn after_a_resume_and_a_rewind_the_rules_are_told_again() {
+    let script = ScriptedBackend::new();
+    script.expect_get_conversation(Ok(()));
+    script.expect_send(SseBuilder::answer("u1", "a1", "Раз."));
+    script.expect_send(SseBuilder::answer("u2", "a2", "Два."));
+    let mut session = Session::start(script, Some(Vec::new()), false);
+    session.turn("дальше").await;
+    assert!(session.user(0).contains("ROOT-RULES"));
+    let to = RewindPlace {
+        conversation: "conv-1".into(),
+        parent: Some("earlier".into()),
+        preamble: false,
+    };
+    let request = Request {
+        message: 1,
+        to: Some(to),
+        files: Vec::new(),
+    };
+    let rewind = Op::Rewind(Box::new(request));
+    session.engine.ops.send(rewind).unwrap();
+    session.turn("иначе").await;
+    let sent = session.user(1);
+    assert!(sent.contains("ROOT-RULES"), "{sent}");
+    session.stop().await;
+}
+
 /// Read without a question after `/add-dir`, named to the model once; its rules stay out.
 #[tokio::test]
 async fn an_added_directory_is_read_without_a_question() {

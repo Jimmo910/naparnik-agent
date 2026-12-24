@@ -12,9 +12,22 @@ pub(super) struct Steer {
     pub(super) queue: MessageQueue,
     /// Taken from the queue, not yet accepted by the server.
     taken: Vec<String>,
+    /// The last message the hooks ran for and what they said, until it is answered: the same text
+    /// sent next is the same message, sent again.
+    hooked: Option<(String, String)>,
 }
 
 impl Steer {
+    /// What the hooks said about the message `input` when it was sent before.
+    pub(super) fn hooked(&self, input: &str) -> Option<String> {
+        let (message, said) = self.hooked.as_ref()?;
+        (message == input).then(|| said.clone())
+    }
+
+    pub(super) fn keep_hooked(&mut self, input: &str, said: &str) {
+        self.hooked = Some((input.to_owned(), said.to_owned()));
+    }
+
     /// The turn ended before the server took these: they are the user's again.
     pub(super) fn put_back(&mut self) {
         self.queue.put_back(std::mem::take(&mut self.taken));
@@ -76,8 +89,19 @@ impl State {
         let content = self.compose(before.as_deref(), input) + added;
         let registry = self.tools.clone();
         let tools = self.race(registry.current_tools()).await?;
-        let message = OutgoingMessage::user(self.leaf.clone(), content, tools);
-        self.exchange(conversation, message, true).await
+        let parent = self.leaf.clone();
+        let message = OutgoingMessage::user(parent.clone(), content, tools);
+        let result = self.exchange(conversation, message, true).await;
+        let unanswered = match &result {
+            Err(Stop::Api(_)) => true,
+            // The user stopped it before the server had stored it.
+            Err(Stop::Interrupted) => self.leaf == parent,
+            Ok(()) | Err(Stop::Declined(_)) => false,
+        };
+        if !unanswered {
+            self.steer.hooked = None;
+        }
+        result
     }
 
     /// The server took a user message: with it, the ones from the queue.
