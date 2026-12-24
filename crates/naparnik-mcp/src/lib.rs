@@ -57,6 +57,7 @@ use naparnik_core::tool::{SharedTools, Tool, shortened_names};
 
 pub use lists::{MAX_ARGUMENTS, MAX_PROMPTS, MAX_RESOURCES, MAX_TEMPLATES};
 use oauth::Records;
+pub use oauth::Renewals;
 pub use offers::{Resource, ServerResources};
 use resource::ResourceTool;
 use roots::Roots;
@@ -101,6 +102,9 @@ pub struct McpStartOptions {
     pub hidden_env: Vec<String>,
     /// The proxy of the servers over HTTP.
     pub proxy: Arc<ProxyChoice>,
+    /// Where the renewals of the sign-ins count. Neither [`McpManager::shutdown`] nor `Drop` waits for them:
+    /// the end of the program does.
+    pub renewals: Renewals,
 }
 
 /// The lists of a server that are still being read: their counts are those of the connection before.
@@ -442,6 +446,7 @@ fn not_started(
         sandbox: options.sandbox,
         hidden_env: options.hidden_env,
         proxy: options.proxy,
+        renewals: options.renewals,
         roots,
         records,
         tools: tools.downgrade(),

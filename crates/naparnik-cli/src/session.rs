@@ -34,7 +34,7 @@ use naparnik_tools::Checks;
 use crate::agents::{self, Agents};
 use crate::context::Context;
 use crate::history::Locked;
-use crate::mcp::StartingServers;
+use crate::mcp::{Starting, StartingServers};
 use crate::text;
 pub(crate) use isolation::{close_original, command_sandbox, sandbox_policy, server_sandbox};
 use tools::{background_of, builtin_tools, dialog_tools, loop_tools};
@@ -148,10 +148,7 @@ pub enum Mcp {
 
 impl Mcp {
     /// The servers to keep, or their start, already under way on the current runtime.
-    fn begin(
-        self,
-        ctx: &Context,
-    ) -> Result<Arc<McpManager>, tokio::task::JoinHandle<Arc<McpManager>>> {
+    fn begin(self, ctx: &Context) -> Result<Arc<McpManager>, Starting<Arc<McpManager>>> {
         let reach = match self {
             Self::Reuse(manager) => return Ok(manager),
             Self::Start => StartingServers::default(),
@@ -351,7 +348,7 @@ pub fn start_retention(ctx: &Context, session: &Session) -> crate::retention::Re
 /// The MCP servers of the session (waiting for those still starting; their start warnings go to
 /// `warnings`); `registry` offers from now on what they offer at the time.
 async fn attach_mcp(
-    starting: Result<Arc<McpManager>, tokio::task::JoinHandle<Arc<McpManager>>>,
+    starting: Result<Arc<McpManager>, Starting<Arc<McpManager>>>,
     registry: &mut ToolRegistry,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<Arc<McpManager>> {

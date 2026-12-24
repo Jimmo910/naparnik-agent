@@ -86,6 +86,7 @@ async fn start_server(config: McpServerConfig) -> McpManager {
         sandbox: Arc::new(CommandSandbox::off()),
         hidden_env: Vec::new(),
         proxy: Arc::default(),
+        renewals: naparnik_mcp::Renewals::default(),
     };
     let servers = [(config.name.clone(), config)].into_iter().collect();
     McpManager::start(&servers, options).await

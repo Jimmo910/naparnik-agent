@@ -403,6 +403,7 @@ mod tests {
             sandbox: Arc::clone(&sandbox),
             hidden_env: Vec::new(),
             proxy: Arc::default(),
+            renewals: crate::Renewals::default(),
             roots: None,
             records: None,
             tools: naparnik_core::tool::WeakSharedTools::default(),

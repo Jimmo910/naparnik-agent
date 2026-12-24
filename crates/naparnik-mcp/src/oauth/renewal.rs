@@ -23,7 +23,7 @@ const MAX_ANSWER_CHARS: usize = 200;
 const MARK: &str = "naparnik-refresh-";
 /// So many of the last failures are kept until somebody asks for them.
 const MAX_KEPT: usize = 32;
-/// How long the end of a session waits for a renewal.
+/// How long the end of the program waits for the renewals.
 const END_LIMIT: Duration = Duration::from_secs(3);
 
 /// What went wrong with a request.
@@ -140,12 +140,31 @@ struct State {
     causes: VecDeque<(u64, Cause)>,
 }
 
+/// How many tasks of the program may still store a new token, whatever server it is for. The clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct Renewals(watch::Sender<usize>);
+
+impl Renewals {
+    fn begin(&self) -> Running {
+        self.0.send_modify(|running| *running += 1);
+        Running(self.0.clone())
+    }
+
+    /// Waits for these tasks, at most [`END_LIMIT`]. For the end of the program, which cuts them off: a refresh
+    /// token the server has replaced meanwhile is of no use to the next start. Nothing else has to wait, since
+    /// they need neither the request that began them nor its server.
+    pub async fn ended(&self) {
+        let mut running = self.0.subscribe();
+        let none = running.wait_for(|running| *running == 0);
+        let _ = timeout(END_LIMIT, none).await;
+    }
+}
+
 /// The requests one server's stored sign-in needs. The clones share it.
 #[derive(Clone, Default)]
 pub(crate) struct Renewal {
     state: Arc<Mutex<State>>,
-    /// How many tasks may still store a new token.
-    running: watch::Sender<usize>,
+    running: Renewals,
 }
 
 /// A task that may store a new token, until it is dropped.
@@ -194,22 +213,21 @@ impl Drop for UnderWay {
 }
 
 impl Renewal {
+    /// Its tasks count among `running`.
+    pub(crate) fn among(running: Renewals) -> Self {
+        Self {
+            running,
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A task that may store a new token begins.
     pub(super) fn run(&self) -> Running {
-        self.running.send_modify(|running| *running += 1);
-        Running(self.running.clone())
-    }
-
-    /// Waits for the tasks that may store a new token, at most [`END_LIMIT`]: the session ends, and a refresh
-    /// token the server has replaced is of no use to the next one.
-    pub(crate) async fn ended(&self) {
-        let mut running = self.running.subscribe();
-        let none = running.wait_for(|running| *running == 0);
-        let _ = timeout(END_LIMIT, none).await;
+        self.running.begin()
     }
 
     /// A new connection begins: the metadata are asked for again.
@@ -286,26 +304,27 @@ mod tests {
         assert_eq!(renewal.silent(), None);
     }
 
-    /// The end of a session waits for every renewal, but not for one that hangs.
+    /// The end of the program waits for every renewal of every server, but not for one that hangs.
     #[tokio::test(start_paused = true)]
     async fn the_end_waits_for_a_renewal_for_a_while() {
-        let renewal = Renewal::default();
+        let renewals = Renewals::default();
         let begun = tokio::time::Instant::now();
-        renewal.ended().await;
+        renewals.ended().await;
         assert_eq!(begun.elapsed(), Duration::ZERO);
 
-        let (one, two) = (renewal.run(), renewal.clone().run());
+        let [renewal, other] = [(); 2].map(|()| Renewal::among(renewals.clone()));
+        let (one, two) = (renewal.run(), other.run());
         let tasks = async {
             drop(one);
             tokio::time::sleep(END_LIMIT / 2).await;
             drop(two);
         };
-        tokio::join!(renewal.ended(), tasks);
+        tokio::join!(renewals.ended(), tasks);
         assert_eq!(begun.elapsed(), END_LIMIT / 2);
 
         let _hangs = renewal.run();
         let begun = tokio::time::Instant::now();
-        renewal.ended().await;
+        renewals.ended().await;
         assert!(begun.elapsed() >= END_LIMIT && begun.elapsed() < END_LIMIT * 2);
     }
 

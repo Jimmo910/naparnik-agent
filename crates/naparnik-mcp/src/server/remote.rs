@@ -493,6 +493,7 @@ mod tests {
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
             proxy: Arc::default(),
+            renewals: crate::Renewals::default(),
         };
         McpManager::prepare(&McpServers::from([(name, config)]), options, Some(sign_ins))
     }

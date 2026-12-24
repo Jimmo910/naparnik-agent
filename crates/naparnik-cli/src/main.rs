@@ -75,6 +75,7 @@ fn main() -> ExitCode {
     // closed by now) are closed before anything can pass them on to a child (`fds`).
     fds::close_inherited();
     cli.proxy = std::sync::Arc::new(proxy::choose(&cli));
+    let renewals = cli.renewals.clone();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -88,7 +89,11 @@ fn main() -> ExitCode {
     // A print to a closed stdout or stderr panics (see `pipe`): the command ends there, quietly.
     let outcome =
         std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(commands::run(cli))));
+    // However the command has ended, also interrupted while its MCP servers were starting.
+    let last = mcp::last_renewals(&renewals, signals::interrupted());
+    let in_time = runtime.block_on(last);
     let code = match outcome {
+        Ok(Ok(_)) if !in_time => ExitCode::from(errors::EXIT_INTERRUPTED),
         Ok(Ok(code)) => ExitCode::from(code),
         Ok(Err(err)) => {
             // Not eprintln!: stderr may be closed too.
