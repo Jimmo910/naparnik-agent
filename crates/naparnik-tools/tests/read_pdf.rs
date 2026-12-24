@@ -946,6 +946,83 @@ async fn a_text_that_begins_like_a_pdf_or_a_picture_is_a_text() {
     }
 }
 
+const AS_TEXT: &str = "… this looks like a cut or damaged PDF: its pages cannot be read, so the \
+     file is shown as text; offset and limit count lines";
+
+/// The lines of `text` with their numbers.
+fn numbered(text: &str) -> String {
+    let lines = text.lines().enumerate();
+    let lines: Vec<String> = lines
+        .map(|(i, line)| format!("{}\t{line}", i + 1))
+        .collect();
+    lines.join("\n")
+}
+
+#[tokio::test]
+async fn a_cut_pdf_is_shown_as_text_and_said_to_be_cut() {
+    let (_dir, ctx) = setup();
+    let whole = String::from_utf8(pdf(&[&line("text")])).unwrap();
+    let half = &whole[..whole.len() / 2];
+    for part in [half, "%PDF-1.4\n1 0 obj\n<< /Type /Cat"] {
+        assert_eq!(
+            ok(&ctx, part.as_bytes(), json!({})).await,
+            format!("{AS_TEXT}\n{}", numbered(part))
+        );
+    }
+    let total = half.lines().count();
+    assert_eq!(
+        ok(&ctx, half.as_bytes(), json!({"offset": 2, "limit": 1})).await,
+        format!("{AS_TEXT}\n2\t1 0 obj\n… lines 2-2 of {total} shown; to read on, pass offset=3")
+    );
+    // Only the place of the table is lost: the pages are still found.
+    let (most, _) = whole.split_once("startxref").unwrap();
+    assert_eq!(
+        ok(&ctx, most.as_bytes(), json!({})).await,
+        "--- page 1 of 1 ---\ntext"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_pdf_with_binary_data_is_an_error() {
+    let (_dir, ctx) = setup();
+    // Neither in the first nor in the last bytes, by which the kind of a file is told.
+    let blanks = " ".repeat(70_000);
+    let file = format!("%PDF-1.4\n1 0 obj\n{blanks}\0{blanks}");
+    let out = err(&ctx, file.as_bytes()).await;
+    assert!(out.text.contains("is damaged"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn the_line_about_a_cut_pdf_counts_in_the_size_of_the_answer() {
+    let (_dir, mut ctx) = setup();
+    let file = pdf(&[&line("text")]);
+    let half = &file[..file.len() / 2];
+    for most in 0..500 {
+        ctx.limits.max_output_chars = most;
+        let out = ok(&ctx, half, json!({})).await;
+        assert!(out.chars().count() <= most, "{most}: {out}");
+        let room = 2 * (AS_TEXT.chars().count() + 1);
+        assert_eq!(out.starts_with(AS_TEXT), most >= room, "{most}: {out}");
+        if most >= 80 {
+            assert!(out.contains("cut or damaged PDF"), "{most}: {out}");
+            assert!(out.contains("\n1\t%PDF-1.4"), "{most}: {out}");
+            assert!(out.contains("offset="), "{most}: {out}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_text_about_objects_of_a_pdf_has_no_line_about_a_cut_one() {
+    let (_dir, ctx) = setup();
+    for text in [
+        "%PDF-1.7 is the header, 1 0 obj an object.\nThe end is lost.",
+        "%PDF-1.7 begins a file:\n1 0 obj\n<< /Type /Catalog >>",
+        "%PDF-1.7\n1 0 obj begins an object",
+    ] {
+        assert_eq!(ok(&ctx, text.as_bytes(), json!({})).await, numbered(text));
+    }
+}
+
 #[tokio::test]
 async fn a_picture_is_refused_by_its_content() {
     let (_dir, ctx) = setup();

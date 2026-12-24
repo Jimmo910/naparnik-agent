@@ -75,31 +75,46 @@ impl Tool for ReadFile {
                 return ToolOutput::timeout(model_text::read_timed_out(&path, secs));
             }
         };
+        let cut = kind.as_ref().is_ok_and(|kind| *kind == Kind::CutPdf);
         match kind {
-            Ok(Kind::Pdf) => pdf::read(ctx, path, pdf::Asked { offset, limit }, time).await,
+            Ok(Kind::Pdf | Kind::CutPdf) => {
+                let asked = pdf::Asked { offset, limit };
+                match pdf::read(ctx, &path, asked, time).await {
+                    Some(done) => return done,
+                    None if cut => {}
+                    None => return pdf::damaged(&path),
+                }
+            }
             Ok(Kind::Picture) => {
-                ToolOutput::error(model_text::picture(&path)).with_display(text::picture(&path))
+                return ToolOutput::error(model_text::picture(&path))
+                    .with_display(text::picture(&path));
             }
-            Ok(Kind::Text) | Err(_) => {
-                let ctx = ctx.clone();
-                blocking(move || match read_file(&ctx, &path, offset, limit) {
-                    Ok(text) => ToolOutput::ok(text),
-                    Err(failed) => failed,
-                })
-                .await
-            }
+            Ok(Kind::Text) | Err(_) => {}
         }
+        let ctx = ctx.clone();
+        blocking(move || match read_file(&ctx, &path, offset, limit, cut) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(failed) => failed,
+        })
+        .await
     }
 }
 
+/// `cut_pdf`: the file begins as a PDF, but could not be read as one; the answer begins with a line
+/// that says so.
 fn read_file(
     ctx: &ToolContext,
     path: &str,
     offset: Option<usize>,
     limit: Option<usize>,
+    cut_pdf: bool,
 ) -> Result<String, ToolOutput> {
     let abs = ctx.resolve(Path::new(path));
-    let (decoded, meta) = read_decoded(ctx, &abs, path)?;
+    let (decoded, meta) = if cut_pdf {
+        read_cut_pdf(ctx, &abs, path)?
+    } else {
+        read_decoded(ctx, &abs, path)?
+    };
     let canonical =
         fs::canonicalize(&abs).map_err(|e| ToolOutput::error(model_text::io_failed(path, &e)))?;
     ctx.read_tracker.record(
@@ -124,7 +139,35 @@ fn read_file(
         return Err(ToolOutput::error(model_text::offset_past_end(start, total)));
     }
     let limit = limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
-    Ok(numbered(&lines, start, limit, budget))
+    let note = if cut_pdf {
+        cut_pdf_note(budget)
+    } else {
+        String::new()
+    };
+    let shown = numbered(&lines, start, limit, budget - chars(&note));
+    Ok(note + &shown)
+}
+
+/// The source of a PDF that could not be read as one. With binary data in it, it is no text.
+fn read_cut_pdf(
+    ctx: &ToolContext,
+    abs: &Path,
+    path: &str,
+) -> Result<(Decoded, fs::Metadata), ToolOutput> {
+    read_decoded(ctx, abs, path)
+        .ok()
+        .filter(|(decoded, _)| !decoded.text.contains('\0'))
+        .ok_or_else(|| pdf::damaged(path))
+}
+
+/// The line before the source of such a PDF, with its line break. It leaves at least half of
+/// `budget` to the source: it is short when there is little room, and very little has none.
+fn cut_pdf_note(budget: usize) -> String {
+    [model_text::PDF_AS_TEXT, model_text::PDF_AS_TEXT_SHORT]
+        .into_iter()
+        .map(|note| format!("{note}\n"))
+        .find(|note| chars(note) <= budget / 2)
+        .unwrap_or_default()
 }
 
 /// The `lines` from the number `start` on with their numbers: at most `limit` of them, and as many
