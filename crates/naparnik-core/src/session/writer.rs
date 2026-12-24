@@ -97,10 +97,23 @@ struct DiagnosticsLine<'a> {
     diagnostics: &'a Diagnostics,
 }
 
-/// An answer the user stopped: what was shown of it.
+/// Where in the conversation the user stopped an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedAt {
+    /// The last message the program knew then: the next one is sent under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<String>,
+    /// The uuid the service announced for the answer, if it had begun.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+/// An answer the user stopped: what was shown of it, and its place.
 #[derive(Serialize, Deserialize)]
 pub(super) struct CutAnswer {
     pub(super) text: String,
+    #[serde(flatten)]
+    pub(super) place: StoppedAt,
 }
 
 #[derive(Serialize)]
@@ -258,7 +271,7 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
         })
     }
 
-    fn cut_answer(&mut self, text: &str) -> io::Result<()> {
+    fn cut_answer(&mut self, text: &str, place: &StoppedAt) -> io::Result<()> {
         let ts = self.now();
         let mut kept = text[..text.floor_char_boundary(CUT_ANSWER_BYTES)].to_owned();
         if kept.len() < text.len() {
@@ -266,7 +279,10 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
         }
         self.write_line(&CutAnswerLine {
             ts: &ts,
-            cut_answer: CutAnswer { text: kept },
+            cut_answer: CutAnswer {
+                text: kept,
+                place: place.clone(),
+            },
         })
     }
 

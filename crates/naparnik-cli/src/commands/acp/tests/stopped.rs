@@ -39,10 +39,10 @@ async fn a_stopped_answer_stays_in_the_history_and_the_next_message_has_no_warni
     let server = MockServer::start();
     let release = Arc::new(Notify::new());
     expect_message(&server, paused_answer(&release));
-    let moved = json!({"reanchored": true, "anchor": "u1", "branch_tail": "x1"});
+    let moved = json!({"reanchored": true, "anchor": "u1", "branch_tail": "a1"});
     let next = SseBuilder::new()
         .diagnostics(moved)
-        .user_echo("u2", Some("x1"))
+        .user_echo("u2", Some("a1"))
         .assistant_start("a2", "u2")
         .text("a2", "5")
         .assistant_final("a2", "u2", "5", &[], "stop", None);

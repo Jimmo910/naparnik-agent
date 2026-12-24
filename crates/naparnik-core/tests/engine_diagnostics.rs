@@ -9,10 +9,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry};
-use naparnik_api::Diagnostics;
+use naparnik_api::{ApiError, ConversationMessage, Diagnostics};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::engine::{Engine, ResumeState};
 use naparnik_core::protocol::{Event, Op, Risk};
+use naparnik_core::rewind::{Place, Request};
 use naparnik_core::session::{
     JournalRecord, JournalWriter, SessionMeta, list_journal_files, read_journal,
 };
@@ -128,9 +129,19 @@ fn endless(parent: Option<&str>, user: &str, assistant: &str) -> ScriptedStream 
     ScriptedStream::sse(begin).hang()
 }
 
-/// The service keeps something of the stopped answer, here `x1`, and puts the message behind it.
-fn behind_the_stopped(anchor: &str) -> Value {
-    json!({"reanchored": true, "anchor": anchor, "branch_tail": "x1"})
+/// The message sent under `anchor` went behind `tail`.
+fn moved(anchor: &str, tail: &str) -> Value {
+    json!({"reanchored": true, "anchor": anchor, "branch_tail": tail})
+}
+
+fn saved(uuid: &str, parent: Option<&str>, role: &str) -> ConversationMessage {
+    ConversationMessage {
+        uuid: uuid.to_owned(),
+        parent_uuid: parent.map(str::to_owned),
+        role: role.to_owned(),
+        content: Value::Null,
+        create_time: None,
+    }
 }
 
 async fn stop_the_answer(h: &mut Harness) {
@@ -146,8 +157,8 @@ async fn a_message_behind_a_stopped_answer_is_no_warning_but_a_later_move_is() {
     script
         .expect_create("conv-1")
         .expect_send(endless(None, "u1", "a1"))
-        .expect_send(answer(Some("x1"), behind_the_stopped("u1"), "u2", "a2"))
-        .expect_send(answer(Some("x1"), behind_the_stopped("a2"), "u3", "a3"));
+        .expect_send(answer(Some("a1"), moved("u1", "a1"), "u2", "a2"))
+        .expect_send(answer(Some("a1"), moved("a2", "a1"), "u3", "a3"));
     let mut h = start(script, tmp.path()).await;
     h.input("раз");
     stop_the_answer(&mut h).await;
@@ -173,7 +184,7 @@ async fn after_a_stopped_answer_another_place_is_still_a_warning() {
     script
         .expect_create("conv-1")
         .expect_send(endless(None, "u1", "a1"))
-        .expect_send(answer(Some("x1"), behind_the_stopped("a0"), "u2", "a2"));
+        .expect_send(answer(Some("a1"), moved("a0", "a1"), "u2", "a2"));
     let mut h = start(script, tmp.path()).await;
     h.input("раз");
     stop_the_answer(&mut h).await;
@@ -182,9 +193,124 @@ async fn after_a_stopped_answer_another_place_is_still_a_warning() {
     h.finish().await;
 }
 
-/// The program was closed after the stop: the resumed session knows of it from the journal.
+/// A tail that is not the announced answer: the saved conversation tells whose it is.
 #[tokio::test]
-async fn a_resumed_session_remembers_the_stopped_answer() {
+async fn an_unknown_tail_after_a_stopped_answer_is_looked_up_once() {
+    let question = || saved("u1", None, "user");
+    let other = || saved("x0", Some("u1"), "user");
+    let cases = [
+        // The service saved the stopped answer under another uuid.
+        (
+            Ok(vec![question(), saved("x1", Some("u1"), "assistant")]),
+            0,
+        ),
+        // Somebody else wrote there: another client or a fork.
+        (
+            Ok(vec![
+                question(),
+                other(),
+                saved("x1", Some("x0"), "assistant"),
+            ]),
+            1,
+        ),
+        (Ok(vec![question(), saved("x1", Some("u1"), "user")]), 1),
+        (Ok(vec![question()]), 1),
+        (
+            Err(ApiError::Network {
+                message: "сбой".into(),
+            }),
+            1,
+        ),
+    ];
+    for (list, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = ScriptedBackend::new();
+        script
+            .expect_create("conv-1")
+            .expect_send(endless(None, "u1", "a1"))
+            .expect_send(answer(Some("x1"), moved("u1", "x1"), "u2", "a2"));
+        match list {
+            Ok(list) => script.expect_saved(list),
+            Err(error) => script.expect_get_conversation(Err(error)),
+        };
+        let mut h = start(script, tmp.path()).await;
+        h.input("раз");
+        stop_the_answer(&mut h).await;
+        h.input("два");
+        let events = h.turn().await;
+        assert!(completed(&events), "{events:?}");
+        assert_eq!(warnings(&events).len(), expected, "{events:?}");
+        h.finish().await;
+    }
+}
+
+/// `/btw` stands under the same message, and the conversation does not know it.
+#[tokio::test]
+async fn a_message_behind_a_side_question_is_a_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(endless(None, "u1", "a1"))
+        .expect_send(answer(Some("u1"), json!(null), "b1", "b2"))
+        .expect_send(answer(Some("b2"), moved("u1", "b2"), "u2", "a2"))
+        .expect_saved(vec![
+            saved("u1", None, "user"),
+            saved("b1", Some("u1"), "user"),
+            saved("b2", Some("b1"), "assistant"),
+        ]);
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    stop_the_answer(&mut h).await;
+    let text = "кстати".to_owned();
+    h.send(Op::Btw { text });
+    assert!(completed(&h.turn().await));
+    h.input("два");
+    assert_eq!(warnings(&h.turn().await).len(), 1);
+    h.finish().await;
+}
+
+/// Back to before the second message, under `a1`.
+fn back_to_the_first_answer() -> Op {
+    Op::Rewind(Box::new(Request {
+        message: 1,
+        to: Some(Place {
+            conversation: "conv-1".into(),
+            parent: Some("a1".into()),
+            preamble: false,
+        }),
+        files: Vec::new(),
+    }))
+}
+
+/// The second message was stopped before its echo: its place is the one the rewind goes to.
+#[tokio::test]
+async fn a_rewind_forgets_the_stopped_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(answer(None, json!(null), "u1", "a1"))
+        .expect_send(ScriptedStream::new(Vec::<u8>::new()).hang())
+        .expect_send(answer(Some("x1"), moved("a1", "x1"), "u3", "a3"));
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    h.turn().await;
+    h.input("два");
+    h.until(|e| matches!(e, Event::UserMessage { .. })).await;
+    while h.sent().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.send(Op::Interrupt);
+    h.turn().await;
+    h.send(back_to_the_first_answer());
+    h.input("три");
+    assert_eq!(warnings(&h.turn().await).len(), 1);
+    h.finish().await;
+}
+
+/// Two messages, the answer `a2` to the second one stopped, then `then`; the state a resume finds.
+async fn left_after_a_stop(then: Option<Op>) -> ResumeState {
     let tmp = tempfile::tempdir().unwrap();
     let script = ScriptedBackend::new();
     script
@@ -196,21 +322,27 @@ async fn a_resumed_session_remembers_the_stopped_answer() {
     h.turn().await;
     h.input("два");
     stop_the_answer(&mut h).await;
+    if let Some(op) = then {
+        h.send(op);
+        h.until(|e| matches!(e, Event::Notice { .. })).await;
+    }
     h.finish().await;
     let journal = read_journal(&list_journal_files(tmp.path())[0].path).unwrap();
-    let state = ResumeState::from_journal(&journal).unwrap();
-    assert_eq!(state.leaf_uuid.as_deref(), Some("u2"));
+    ResumeState::from_journal(&journal).unwrap()
+}
 
+/// The events of the first message after a resume; the service moves it behind `a2`.
+async fn first_after_resume(state: ResumeState) -> Vec<Event> {
+    let leaf = state.leaf_uuid.clone().unwrap();
     let script = ScriptedBackend::new();
     script
         .expect_get_conversation(Ok(()))
-        .expect_send(answer(Some("x1"), behind_the_stopped("u2"), "u3", "a3"))
+        .expect_send(answer(Some("a2"), moved(&leaf, "a2"), "u3", "a3"))
         .always_budget(Ok(budget()));
     let mut config = config();
     config.resume = Some(state);
     let ask = policy(PermissionMode::Ask);
-    let tools = registry(Vec::new());
-    let mut engine = Engine::spawn(script.shared(), tools, ask, config);
+    let mut engine = Engine::spawn(script.shared(), registry(Vec::new()), ask, config);
     let text = "три".to_owned();
     engine.ops.send(Op::UserInput { text }).unwrap();
     let mut events = Vec::new();
@@ -219,8 +351,26 @@ async fn a_resumed_session_remembers_the_stopped_answer() {
         let event = tokio::time::timeout(wait, engine.events.recv()).await;
         events.push(event.unwrap().unwrap());
     }
-    assert_eq!(warnings(&events), Vec::<&str>::new());
     script.verify();
+    events
+}
+
+/// After the rewind the message goes under `a1`: behind `a2` is a branch the user has left.
+#[tokio::test]
+async fn a_resume_after_a_stop_and_a_rewind_still_warns() {
+    let state = left_after_a_stop(Some(back_to_the_first_answer())).await;
+    assert_eq!(state.leaf_uuid.as_deref(), Some("a1"));
+    let events = first_after_resume(state).await;
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+}
+
+/// The program was closed after the stop: the resumed session knows of it from the journal.
+#[tokio::test]
+async fn a_resumed_session_remembers_the_stopped_answer() {
+    let state = left_after_a_stop(None).await;
+    assert_eq!(state.leaf_uuid.as_deref(), Some("u2"));
+    let events = first_after_resume(state).await;
+    assert_eq!(warnings(&events), Vec::<&str>::new());
 }
 
 #[tokio::test]

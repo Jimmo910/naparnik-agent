@@ -6,11 +6,10 @@ use std::sync::Arc;
 
 use naparnik_api::{ApiError, ToolCall};
 
-use super::diagnostics::Stopped;
 use super::{Pending, State, title};
 use crate::model_text;
 use crate::protocol::{Event, Op};
-use crate::session::{Journal, JournalRecord, PendingCall, SessionState};
+use crate::session::{Journal, JournalRecord, PendingCall, SessionState, StoppedAt};
 
 /// Where a resumed session continues (from the last state line of its journal).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +32,8 @@ pub struct ResumeState {
     pub extra_dirs: Vec<PathBuf>,
     /// The user gave the title (`/rename`): `RenameChat` must not change it.
     pub title_by_user: bool,
-    /// The last answer was stopped by the user and nothing was sent after it.
-    pub answer_stopped: bool,
+    /// The user stopped the last answer under `leaf_uuid` and nothing was sent after it.
+    pub stopped: Option<StoppedAt>,
 }
 
 impl ResumeState {
@@ -50,7 +49,7 @@ impl ResumeState {
             title: state.title.clone(),
             extra_dirs: state.extra_dirs.clone(),
             title_by_user: false,
-            answer_stopped: false,
+            stopped: None,
         })
     }
 
@@ -89,24 +88,35 @@ impl ResumeState {
             });
         resume.last_usage = last.flatten();
         resume.title_by_user = title::renamed_by_user(&journal.records);
-        resume.answer_stopped = answer_stopped(&journal.records);
+        // Another leaf: the calls of the stopped turn were closed after it.
+        resume.stopped = last_stop(&journal.records)
+            .filter(|stopped| stopped.leaf == resume.leaf_uuid)
+            .cloned();
         Some(resume)
     }
 }
 
-/// No message of the user came after the last answer that was stopped.
-fn answer_stopped(records: &[JournalRecord]) -> bool {
-    let last = records.iter().rev().find(|record| {
-        matches!(
-            record,
-            JournalRecord::CutAnswer { .. }
-                | JournalRecord::Event {
-                    event: Event::UserMessage { .. },
-                    ..
-                }
-        )
+/// Where the last answer was stopped, unless the user sent a message, went back or began a new
+/// conversation after it. All records, not [`Journal::branch`]: a rewind of a later message would
+/// bring the stop back, although the service has that message in the same place.
+fn last_stop(records: &[JournalRecord]) -> Option<&StoppedAt> {
+    let last = records.iter().rev().find_map(|record| match record {
+        JournalRecord::CutAnswer { place, .. } => Some(Some(place)),
+        JournalRecord::Event {
+            event: Event::UserMessage { .. },
+            ..
+        }
+        | JournalRecord::Op {
+            op: Op::NewConversation,
+            ..
+        } => Some(None),
+        JournalRecord::Op {
+            op: Op::Rewind(request),
+            ..
+        } if request.to.is_some() => Some(None),
+        _ => None,
     });
-    matches!(last, Some(JournalRecord::CutAnswer { .. }))
+    last.flatten()
 }
 
 impl State {
@@ -140,9 +150,7 @@ impl State {
         };
         self.conversation = Some(resume.conversation_uuid);
         self.leaf = resume.leaf_uuid;
-        self.reported.stopped = resume.answer_stopped.then(|| Stopped {
-            leaf: self.leaf.clone(),
-        });
+        self.reported.stopped = resume.stopped;
         self.last_usage = resume.last_usage;
         self.title = resume.title;
         self.dirs.restore = resume.extra_dirs;

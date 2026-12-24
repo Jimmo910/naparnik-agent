@@ -602,14 +602,27 @@ fn a_cut_answer_is_kept_for_the_recap_and_the_export() {
         .with_clock(fixed_clock);
     let path = w.path().unwrap().to_path_buf();
     w.event(&Event::UserMessage { text: "q".into() }).unwrap();
-    w.cut_answer("Нача").unwrap();
+    let place = StoppedAt {
+        leaf: Some("u1".into()),
+        answer: Some("a1".into()),
+    };
+    w.cut_answer("Нача", &place).unwrap();
     assert_eq!(
         lines(&path)[2],
-        r#"{"ts":"2026-12-18T10:20:30.045Z","cut_answer":{"text":"Нача"}}"#
+        r#"{"ts":"2026-12-18T10:20:30.045Z","cut_answer":{"text":"Нача","leaf":"u1","answer":"a1"}}"#
     );
     // An answer stopped before its first word hides nothing.
-    w.cut_answer("").unwrap();
+    w.cut_answer("", &StoppedAt::default()).unwrap();
     let journal = read_journal(&path).unwrap();
+    let places: Vec<_> = journal
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            JournalRecord::CutAnswer { place, .. } => Some(place.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(places, [place, StoppedAt::default()]);
     assert!(journal.warnings.is_empty(), "{:?}", journal.warnings);
     let last = recap(&journal);
     assert_eq!(last.assistant_text.as_deref(), Some("Нача"));
@@ -627,13 +640,15 @@ fn a_long_cut_answer_does_not_hide_the_state_from_the_lists() {
     let tmp = tempfile::tempdir().unwrap();
     let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p")).unwrap();
     let path = w.path().unwrap().to_path_buf();
+    let place = StoppedAt::default();
     for _ in 0..3 {
-        w.cut_answer(&"я".repeat(CUT_ANSWER_BYTES)).unwrap();
+        w.cut_answer(&"я".repeat(CUT_ANSWER_BYTES), &place).unwrap();
     }
     let last = state(Some("conv"), Some("leaf"));
     w.state(&last).unwrap();
     // The worst case: every character takes six bytes.
-    w.cut_answer(&"\u{1}".repeat(2 * CUT_ANSWER_BYTES)).unwrap();
+    let worst = "\u{1}".repeat(2 * CUT_ANSWER_BYTES);
+    w.cut_answer(&worst, &place).unwrap();
     let found = summarize(&path).unwrap();
     assert!(!found.turns_complete);
     assert_eq!(found.last_state, Some(last));

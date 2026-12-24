@@ -96,7 +96,7 @@ impl Session {
             title: None,
             extra_dirs,
             title_by_user: false,
-            answer_stopped: false,
+            stopped: None,
         });
         let engine = Engine::spawn(script.shared(), tools, policy, config);
         Self {

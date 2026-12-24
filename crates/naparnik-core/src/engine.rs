@@ -915,7 +915,7 @@ impl State {
 
     /// Sends `message` and reads its stream to the end, updating the leaf and the pending calls. If
     /// the stream is cut, the answer may still be taken from the server ([`recover`]).
-    async fn exchange(
+    async fn send_and_read(
         &mut self,
         conversation: &str,
         message: OutgoingMessage,
@@ -954,7 +954,6 @@ impl State {
             };
             match item {
                 None => {
-                    self.reported.stopped = None;
                     self.sync_state();
                     return Ok(());
                 }

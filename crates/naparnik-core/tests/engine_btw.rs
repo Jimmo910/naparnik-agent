@@ -304,7 +304,7 @@ async fn with_unanswered_calls_nothing_is_sent() {
         title: None,
         extra_dirs: Vec::new(),
         title_by_user: false,
-        answer_stopped: false,
+        stopped: None,
     });
     let tools = registry(Vec::new());
     let engine = Engine::spawn(

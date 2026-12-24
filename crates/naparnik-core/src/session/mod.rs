@@ -41,7 +41,7 @@ pub use reader::{
 };
 pub use time::{format_compact, format_rfc3339};
 pub use writer::{
-    CUT_ANSWER_BYTES, JOURNAL_VERSION, JournalWriter, SessionMeta, create_private_dir,
+    CUT_ANSWER_BYTES, JOURNAL_VERSION, JournalWriter, SessionMeta, StoppedAt, create_private_dir,
 };
 
 pub use crate::prompts::shown;
@@ -93,7 +93,7 @@ pub trait JournalSink: Send {
     }
     /// The user stopped an answer: `text` is what was shown of it, maybe nothing. A sink may
     /// ignore it.
-    fn cut_answer(&mut self, _text: &str) -> std::io::Result<()> {
+    fn cut_answer(&mut self, _text: &str, _place: &StoppedAt) -> std::io::Result<()> {
         Ok(())
     }
     /// The engine state after a change.

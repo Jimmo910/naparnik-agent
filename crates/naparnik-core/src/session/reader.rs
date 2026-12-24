@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::SessionState;
 use super::archive::{is_archived, keeps, remove_marks};
 use super::id::{id_of_journal, journal_path, sessions_dir};
-use super::writer::{CutAnswer, JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta};
+use super::writer::{CutAnswer, JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta, StoppedAt};
 use crate::prompts::shown;
 use crate::protocol::{Event, Op};
 use crate::rewind::{BACKUPS_EXT, Mark};
@@ -51,11 +51,27 @@ pub struct JournalWarning {
 /// one the user stopped: for the user only, the model knows what the service has kept.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalRecord {
-    Op { ts: String, op: Op },
-    Event { ts: String, event: Event },
-    Mark { ts: String, mark: Mark },
-    Diagnostics { ts: String, report: Diagnostics },
-    CutAnswer { ts: String, text: String },
+    Op {
+        ts: String,
+        op: Op,
+    },
+    Event {
+        ts: String,
+        event: Event,
+    },
+    Mark {
+        ts: String,
+        mark: Mark,
+    },
+    Diagnostics {
+        ts: String,
+        report: Diagnostics,
+    },
+    CutAnswer {
+        ts: String,
+        text: String,
+        place: StoppedAt,
+    },
 }
 
 /// A journal read back.
@@ -211,8 +227,8 @@ fn parse_line(raw: &[u8]) -> Result<Line, String> {
         let report = serde_json::from_value(report).map_err(|e| e.to_string())?;
         Ok(Line::Record(JournalRecord::Diagnostics { ts, report }))
     } else if let Some(cut) = map.remove("cut_answer") {
-        let CutAnswer { text } = serde_json::from_value(cut).map_err(|e| e.to_string())?;
-        Ok(Line::Record(JournalRecord::CutAnswer { ts, text }))
+        let CutAnswer { text, place } = serde_json::from_value(cut).map_err(|e| e.to_string())?;
+        Ok(Line::Record(JournalRecord::CutAnswer { ts, text, place }))
     } else {
         Err("neither \"event\" nor \"op\"".to_owned())
     }
