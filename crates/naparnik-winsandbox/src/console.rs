@@ -166,6 +166,19 @@ mod tests {
         false
     }
 
+    /// What the child wrote to `file`; `None` when nothing came in time. The process that was started
+    /// may end before the child has answered: `conhost.exe` does not always wait for its program.
+    fn answer_in(file: &Path) -> Option<String> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if let Ok(answer) = fs::read_to_string(file) {
+                return Some(answer);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
     /// The test starts itself again: in a console with its own window and in one without a window.
     #[test]
     fn the_window_of_the_console_is_told_from_a_hidden_console() {
@@ -176,7 +189,11 @@ mod tests {
                 thread::sleep(PAUSE);
             }
             let found = format!("{} {}", in_console_window(), in_pseudo_console());
-            return fs::write(answer, found).unwrap();
+            // Renamed into place: the parent must not read a half-written answer.
+            let answer = PathBuf::from(answer);
+            let part = answer.with_extension("part");
+            fs::write(&part, found).unwrap();
+            return fs::rename(part, answer).unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
         let this = env::current_exe().unwrap();
@@ -191,7 +208,8 @@ mod tests {
             let answer = dir.path().join(name);
             command.args([WINDOW_TEST, "--exact"]).env(ANSWER, &answer);
             ends(command.spawn().unwrap());
-            assert_eq!(fs::read_to_string(&answer).unwrap(), want, "{name}");
+            let got = answer_in(&answer);
+            assert_eq!(got.as_deref(), Some(want), "{name} (None: no answer)");
         }
     }
 
