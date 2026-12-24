@@ -1,7 +1,14 @@
 //! After a cut stream: the answer the service has saved although it did not arrive. The conversation
 //! is kept on the server (`docs/NAPARNIK_API.md` §4), so before the turn ends with the error the
-//! engine asks for it once and goes on from the answer, if a complete one is there. Anything
-//! doubtful is not taken: the turn then ends with the error, and the leaf stays as it was.
+//! engine asks for it once and takes the answer, if one is there. Anything doubtful is not taken:
+//! the leaf then stays as it was.
+//!
+//! The service saves an unfinished answer too, and nothing in it says so. An answer whose calls are
+//! whole is gone on from. One of text alone may be cut: it is shown and the next message goes under
+//! it, but the user is told so and the turn ends with the error, as an answer that nobody knows to be
+//! whole must not count as done.
+
+mod text;
 
 use std::sync::Arc;
 
@@ -12,7 +19,6 @@ use naparnik_api::{
 
 use super::{State, Stop};
 use crate::protocol::Event;
-use crate::text;
 
 /// A message the server took and what has arrived of the answer to it.
 pub(super) struct Sent {
@@ -41,6 +47,18 @@ impl Sent {
 
     pub(super) fn begun(&self) -> Option<&String> {
         self.begun.as_ref()
+    }
+
+    /// The server calls this message accepted, if it was sent under `leaf` and nothing of the
+    /// answer to it has arrived (`leaf` is still the message with the calls).
+    pub(super) fn accepted_under(&self, leaf: Option<&String>) -> Vec<String> {
+        match &self.message.content {
+            OutgoingContent::ToolResults(results) if self.message.parent_uuid.as_ref() == leaf => {
+                let accepted = results.iter().filter(|r| r.status == ToolStatus::Accepted);
+                accepted.map(|r| r.tool_call_id.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub(super) fn note(&mut self, event: &StreamEvent) {
@@ -73,7 +91,7 @@ impl Sent {
             }
     }
 
-    /// The saved messages that did not arrive, down to the complete answer that ends the branch.
+    /// The saved messages that did not arrive, down to the answer that ends the branch.
     /// Empty when that answer did arrive; `None` when there is none or anything is in doubt.
     fn missed<'a>(&self, saved: &'a [ConversationMessage]) -> Option<Vec<&'a ConversationMessage>> {
         let mut missed = Vec::new();
@@ -113,8 +131,9 @@ impl Sent {
 }
 
 impl State {
-    /// The stream of the answer to `sent` ended with `error`. `Ok`: it was cut, but the service has
-    /// the answer, which is taken as if it had arrived.
+    /// The stream of the answer to `sent` ended with `error`. If it was cut and the service has the
+    /// answer, that is taken as if it had arrived. `Ok`: the answer is known to be whole, or it has
+    /// calls to go on with.
     pub(super) async fn after_cut(
         &mut self,
         conversation: &str,
@@ -140,12 +159,18 @@ impl State {
             self.on_stream_event(self.tools.with_real_names(event));
         }
         self.sync_state();
-        if taken {
-            self.emit(Event::Notice {
-                message: text::ANSWER_RECOVERED.to_owned(),
-            });
+        if !taken {
+            return Ok(());
         }
-        Ok(())
+        let (message, result) = if self.pending.is_some() {
+            (text::ANSWER_RECOVERED, Ok(()))
+        } else {
+            (text::ANSWER_PERHAPS_CUT, Err(error.into()))
+        };
+        self.emit(Event::Notice {
+            message: message.to_owned(),
+        });
+        result
     }
 
     /// The part of `text` behind what was `shown`, as a delta: a front end that shows an answer by
@@ -186,8 +211,8 @@ fn is_result(message: &ConversationMessage) -> bool {
             .is_some_and(|content| content.tool_call_id.is_some())
 }
 
-/// A complete answer of the model: it says something or calls tools, and every call is whole. The
-/// service does not save an answer the model has not finished.
+/// An answer of the model that can be taken: it says something or calls tools, and every call is
+/// whole. Its text may still be cut: the service saves an unfinished answer without any mark.
 fn is_answer(message: &ConversationMessage) -> bool {
     message.role == "assistant"
         && message.structured().is_some_and(|content| {
@@ -283,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_answer_below_our_message_is_found() {
+    fn an_answer_below_our_message_is_found() {
         let list = [question("u1"), answer("a1", "u1")];
         assert_eq!(uuids(&sent_question(None), &list), found(&["u1", "a1"]));
         assert_eq!(uuids(&sent_question(Some("u1")), &list), found(&["a1"]));

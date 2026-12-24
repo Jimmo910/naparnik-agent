@@ -6,8 +6,10 @@
 //! went behind what the service kept of that very answer. That is so when the service names the
 //! uuid it announced for the answer. For any other uuid the conversation is looked at once: only an
 //! answer of the model right under our message is the stopped one. The answer to a `/btw` or to a
-//! message of a fork or of another client stands under a message of its own. In doubt the user is
-//! warned.
+//! message of a fork or of another client stands under a message of its own. When the turn was
+//! stopped while the service ran a server tool, the tail is the result of that call, right under the
+//! message with the call. In doubt the user is warned, and so when the next answer is stopped too or
+//! fails: nothing more is asked of the service then.
 
 mod text;
 
@@ -38,16 +40,27 @@ pub(super) struct Reported {
 struct Moved {
     anchor: String,
     tail: String,
+    /// The server calls of the anchor that were running when the user stopped the turn.
+    accepted: Vec<String>,
 }
 
 impl Moved {
-    /// The tail is an answer of the model to the anchor.
-    fn behind_answer(&self, saved: &[ConversationMessage]) -> bool {
+    /// The tail is what the service kept of the stopped turn: an answer of the model to the anchor
+    /// or the result of a server call accepted in it.
+    fn behind_stopped(&self, saved: &[ConversationMessage]) -> bool {
         saved.iter().any(|m| {
             m.uuid == self.tail
-                && m.role == "assistant"
                 && m.parent_uuid.as_ref() == Some(&self.anchor)
+                && (m.role == "assistant" || self.is_accepted_result(m))
         })
+    }
+
+    fn is_accepted_result(&self, message: &ConversationMessage) -> bool {
+        message.role == "tool"
+            && message
+                .structured()
+                .and_then(|content| content.tool_call_id)
+                .is_some_and(|id| self.accepted.contains(&id))
     }
 }
 
@@ -79,6 +92,7 @@ impl Reported {
             self.unsure = Some(Moved {
                 anchor: anchor.clone(),
                 tail: tail.clone(),
+                accepted: stopped.accepted.clone(),
             });
         }
         false
@@ -146,18 +160,22 @@ impl State {
         }
     }
 
-    /// Warns unless the conversation on the server shows that the message went behind the stopped
-    /// answer.
+    /// Warns unless the conversation on the server shows that the message went behind what is left
+    /// of the stopped turn. The answer to the message has ended: an interrupt gives up the look, and
+    /// ends the turn only if the answer has calls (or the program is closing).
     async fn look_behind(&mut self, conversation: &str, moved: &Moved) -> Result<(), Stop> {
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
         let saved = async move { backend.get_conversation(&conversation).await };
         let saved = self.race(tokio::time::timeout(BUDGET_TIMEOUT, saved)).await;
-        let expected = matches!(&saved, Ok(Ok(Ok(saved))) if moved.behind_answer(saved));
+        let expected = matches!(&saved, Ok(Ok(Ok(saved))) if moved.behind_stopped(saved));
         if !expected {
             self.warn_moved();
         }
-        saved.map(drop)
+        match saved {
+            Err(stop) if self.shutdown || self.pending.is_some() => Err(stop),
+            _ => Ok(()),
+        }
     }
 
     /// [`State::race`] for a part of the answer to `sent`. When it is stopped, the text shown so far
@@ -172,6 +190,7 @@ impl State {
             let place = StoppedAt {
                 leaf: self.leaf.clone(),
                 answer: sent.begun().cloned(),
+                accepted: sent.accepted_under(self.leaf.as_ref()),
             };
             self.journal_write(|sink| sink.cut_answer(sent.shown(), &place));
             self.reported.stopped = Some(place);
