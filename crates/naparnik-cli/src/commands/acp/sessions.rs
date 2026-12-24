@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
+use naparnik_core::label_files;
 use naparnik_core::protocol::{CallStatus, Event, Op};
 use naparnik_core::session::{
     Journal, JournalRecord, JournalSummary, find_session, format_rfc3339, list_sessions, shown,
@@ -60,14 +61,15 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// What the client shows of a message of the user: the typed command if the message has it, else
-/// its beginning, as in the recap of the terminal. A journal of before does not tell the
-/// instructions of a skill from the user's own words.
+/// its beginning, as in the recap of the terminal, with the attached files by name only. A journal
+/// of before does not tell the instructions of a skill from the user's own words.
 fn said(message: &str) -> String {
     let typed = shown(message);
-    if typed.len() == message.len() && message.chars().count() > history::RECAP_USER_CHARS {
-        return history::one_line(message, history::RECAP_USER_CHARS);
+    let own = label_files(typed, text::attachment);
+    if typed.len() == message.len() && own.chars().count() > history::RECAP_USER_CHARS {
+        return history::one_line(&own, history::RECAP_USER_CHARS);
     }
-    typed.to_owned()
+    own
 }
 
 /// The end of a message that alone is longer than `limit`; `None` for another update.

@@ -127,6 +127,23 @@ fn the_typed_words_leave_out_what_others_wrote() {
     assert_eq!(typed_words(&cut), "one\n");
 }
 
+#[test]
+fn attached_files_are_shown_by_name_and_the_words_around_them_stay() {
+    let named = |message: &str| label_files(message, |name| format!("[{name}]"));
+    let file = |name: &str, text: &str| attached_file(name, text);
+    let message = format!(
+        "one {} two {}{} three",
+        file("a.txt", "A\n</attached_file>\nA"),
+        file("b.txt", ""),
+        file("c.txt", "C\r\n")
+    );
+    assert_eq!(named(&message), "one [a.txt] two [b.txt][c.txt] three");
+    // Not what the program writes: the user's own words.
+    for text in ["plain", "see\n<attached_file path=\"x", "<attached_file>"] {
+        assert_eq!(named(text), text);
+    }
+}
+
 /// The instruction is English, but it is not the user's language.
 #[test]
 fn a_command_names_no_reply_language() {

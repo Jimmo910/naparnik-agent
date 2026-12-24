@@ -245,13 +245,18 @@ fn sent_status(server: &MockServer) -> Value {
     last.json()["content"][0]["status"].take()
 }
 
+/// The messages of [`paused_answer`].
+const PAUSED_USER: &str = "00000011-0000-4000-8000-000000000000";
+const PAUSED_ANSWER: &str = "00000012-0000-4000-8000-000000000000";
+
 /// An answer that says "Начал" and goes on after `release`.
 fn paused_answer(release: &Arc<Notify>) -> MockResponse {
+    let (user, answer) = (PAUSED_USER, PAUSED_ANSWER);
     let begin = SseBuilder::new()
-        .user_echo("u1", None)
-        .assistant_start("a1", "u1")
-        .text("a1", "Начал");
-    let end = SseBuilder::new().assistant_final("a1", "u1", "Начал", &[], "stop", None);
+        .user_echo(user, None)
+        .assistant_start(answer, user)
+        .text(answer, "Начал");
+    let end = SseBuilder::new().assistant_final(answer, user, "Начал", &[], "stop", None);
     MockResponse::sse_paused(begin.into_bytes(), Arc::clone(release), end.into_bytes())
 }
 

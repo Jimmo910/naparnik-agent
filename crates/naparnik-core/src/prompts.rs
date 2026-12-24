@@ -67,6 +67,25 @@ pub(crate) fn typed_words(message: &str) -> String {
     format!("{before}\n{}", after.map_or("", |(_, after)| after))
 }
 
+/// `message` with `label` of its name in place of every [`attached_file`]. A file may hold the marks
+/// itself: a mark that opens one inside it is taken for another file.
+pub fn label_files(message: &str, label: impl Fn(&str) -> String) -> String {
+    let mut parts = message.split(model_text::FILE_OPEN);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let Some((name, rest)) = part.split_once("\">\n") else {
+            // Not ours: the words of the user.
+            out.push_str(model_text::FILE_OPEN);
+            out.push_str(part);
+            continue;
+        };
+        out.push_str(&label(name));
+        let after = rest.rsplit_once(model_text::FILE_CLOSE);
+        out.push_str(after.map_or("", |(_, after)| after));
+    }
+    out
+}
+
 /// The message without what [`schema_task`] put after the task.
 fn without_schema(message: &str) -> &str {
     message

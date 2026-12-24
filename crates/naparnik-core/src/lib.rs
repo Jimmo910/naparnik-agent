@@ -44,4 +44,4 @@ pub mod winpath;
 pub mod workmate;
 
 pub use naparnik_api::VERSION;
-pub use prompts::{attached_file, repair_request, schema_task};
+pub use prompts::{attached_file, label_files, repair_request, schema_task};

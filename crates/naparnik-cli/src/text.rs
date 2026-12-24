@@ -379,7 +379,7 @@ pub const REMOVAL_UNCONFIRMED: &str =
     "Удаление не подтверждено, повторите: naparnik sessions delete";
 pub const SESSIONS_HEADER: [&str; 5] = [
     "Сессия",
-    "Начата (UTC)",
+    "Начата",
     "Ходов",
     "Проект",
     "Название или первое сообщение",

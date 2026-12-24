@@ -47,16 +47,17 @@ async fn a_stopped_answer_stays_in_the_history_and_the_next_message_has_no_warni
     let server = MockServer::start();
     let release = Arc::new(Notify::new());
     expect_message(&server, paused_answer(&release));
-    let moved = json!({"reanchored": true, "anchor": "u1", "branch_tail": "a1"});
+    // The service names both messages by the first 8 characters of their uuids.
+    let moved = json!({"reanchored": true, "anchor": "00000011", "branch_tail": "00000012"});
     let next = SseBuilder::new()
         .diagnostics(moved)
-        .user_echo("u2", Some("a1"))
+        .user_echo("u2", Some(PAUSED_ANSWER))
         .assistant_start("a2", "u2")
         .text("a2", "5")
         .assistant_final("a2", "u2", "5", &[], "stop", None);
     server.expect_request(
         Expectation::post(&messages_path())
-            .json_body_contains(json!({"parent_uuid": "u1", "role": "user"}))
+            .json_body_contains(json!({"parent_uuid": PAUSED_USER, "role": "user"}))
             .respond(MockResponse::sse(next.into_bytes())),
     );
     expect_budget(&server);
