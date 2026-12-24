@@ -22,6 +22,8 @@
 #                denies the same lints)
 #   h. [ru]      Russian string literals in production code only in text.rs modules or allowlisted files
 #   i. [model-text] no Cyrillic in model_text.rs modules (texts sent to the model) except "model-ru" words
+#   j. [changes] files of changes/ (texts for the release notes): name, section, list items, straight double quotes
+#                                                                                           (release_changes.py check)
 #   flags of scripts/layers.txt on sources: [unsafe] noUnsafe or unsafeFfi, [noexec] noexec, [pure-ui] pure-ui:<dir>
 #   [allow]      a malformed entry of scripts/allowlist.txt
 # cargo-deny is not part of this script (it needs cargo): scripts/check.sh runs it as its own step (scripts/deny.sh).
@@ -70,6 +72,7 @@ run_checks() {
   relay selfcheck_ws.py
   relay selfcheck_rust.py ${REPORT[@]+"${REPORT[@]}"}
   relay selfcheck_text.py
+  relay release_changes.py check
 }
 
 # ---------------------------------------------------------------- selftest
@@ -121,7 +124,7 @@ selftest() {
   local d
 
   d=$(fixture clean)
-  for tag in layers deps size global env clock panic ru model-text unsafe noexec pure-ui quotes allow; do
+  for tag in layers deps size global env clock panic ru model-text unsafe noexec pure-ui quotes changes allow; do
     expect quiet "$tag" "clean fixture" "$d"
   done
 
@@ -264,6 +267,17 @@ selftest() {
   d=$(fixture q_bad); printf 'text \xc2\xab quoted \xc2\xbb\n' >"$d/notes.md"; expect fire quotes "guillemets in a text file" "$d"
   d=$(fixture q_fixture); mkdir -p "$d/crates/lo/tests/fixtures"; printf 'data: \xc2\xabx\xc2\xbb\n' >"$d/crates/lo/tests/fixtures/sse.txt"
   expect quiet quotes "guillemets in a synthetic fixture" "$d"
+
+  # j. descriptions of changes for the release notes
+  d=$(fixture n_ok); mkdir "$d/changes"; printf -- '- Первое: "так". (#1, #2)\n- Второе,\n  в две строки. (#3)\n' >"$d/changes/new-two-items.md"
+  expect quiet changes "two items, one of two lines" "$d"
+  d=$(fixture n_section); mkdir "$d/changes"; printf -- '- Текст. (#1)\n' >"$d/changes/feature-x.md"; expect fire changes "unknown section" "$d"
+  d=$(fixture n_name); mkdir "$d/changes"; printf -- '- Текст. (#1)\n' >"$d/changes/fix-Big_name.md"; expect fire changes "capital letter and underscore in the name" "$d"
+  d=$(fixture n_folder); mkdir -p "$d/changes/old"; printf -- '- Текст. (#1)\n' >"$d/changes/old/fix-x.md"; expect fire changes "file in a subfolder" "$d"
+  d=$(fixture n_empty); mkdir "$d/changes"; printf '\n' >"$d/changes/fix-x.md"; expect fire changes "empty file" "$d"
+  d=$(fixture n_prose); mkdir "$d/changes"; printf -- '- Текст. (#1)\nПросто строка.\n' >"$d/changes/fix-x.md"; expect fire changes "line outside of the list" "$d"
+  d=$(fixture n_head); mkdir "$d/changes"; printf '  продолжение без пункта\n' >"$d/changes/fix-x.md"; expect fire changes "continuation without an item" "$d"
+  d=$(fixture n_quotes); mkdir "$d/changes"; printf -- '- \xe2\x80\x9cТекст\xe2\x80\x9d. (#1)\n' >"$d/changes/fix-x.md"; expect fire changes "curly quotes" "$d"
 
   # allowlist syntax
   d=$(fixture a_bad); printf 'file crates/lo/src/lib.rs many\n' >"$d/scripts/allowlist.txt"; expect fire allow "malformed number" "$d"

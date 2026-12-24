@@ -2745,7 +2745,7 @@ mock-серверы.
 
 - `bash scripts/check.sh` - все проверки подряд: `scripts/selfcheck.sh` (слои крейтов, размеры файлов и
   функций, глобальное состояние, среда и часы, паники, русские строки вне `text.rs`, кириллица в
-  `model_text.rs`, ёлочки), git-guard (секреты и записи сервиса в тестовых данных), `cargo fmt --check`,
+  `model_text.rs`, ёлочки, форма описаний для выпуска в `changes/`), git-guard (секреты и записи сервиса в тестовых данных), `cargo fmt --check`,
   `clippy -D warnings`, `cargo deny` (уязвимости, лицензии, дубли, источники) и `cargo test`. С
   `--windows` ещё `cargo check` под `x86_64-pc-windows-gnu`. `--part quality` и `--part build-test` -
   две части по отдельности. Нужны Rust (версия - в `rust-toolchain.toml`), Python 3.11+ и `cargo-deny` (`cargo install cargo-deny

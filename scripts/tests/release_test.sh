@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Script-level tests of the release scripts: release-version.sh, release-build.sh, release-smoke.sh, release_pack.py
-# and notices.py. Linux and macOS, about half a minute; a step of scripts/check.sh --part quality.
+# Script-level tests of the release scripts: release-version.sh, release_changes.py, release-build.sh,
+# release-smoke.sh, release_pack.py and notices.py. Linux and macOS, about half a minute; a step of scripts/check.sh --part quality.
 #   bash scripts/tests/release_test.sh
 # Everything lives in one temp dir: a git repo with a copy of the scripts and fake cargo, rustup, rustc, mingw, clang
 # and wine. The fake cargo "builds" shell scripts that print `naparnik <version> (<commit>, <target>)` with the version
@@ -104,6 +104,8 @@ for f in "$source_repo"/crates/*/Cargo.toml "$source_repo"/crates/*/build.rs; do
     mkdir -p "$crate"
     cp "$f" "$crate/"
 done
+mkdir "$R/changes"
+printf -- '- Первое изменение. (#1)\n' > "$R/changes/new-first.md"
 git_r() { git -C "$R" -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null "$@"; }
 git_r init -q -b main
 git_r add -A
@@ -145,6 +147,71 @@ git clone -q --depth 1 "file://$R" "$T/shallow" 2> /dev/null
 bash "$T/shallow/scripts/release-version.sh" > "$T/shallow.out" 2> "$T/version.err"
 expect "version: a shallow clone is refused" test $? -ne 0 -a ! -s "$T/shallow.out"
 expect "version: a shallow clone: says why" grep -q "shallow clone" "$T/version.err"
+
+# ---- what changed: the fragments added since the previous release, in a repo of its own ----
+C="$T/changed"
+git_c() { git -C "$C" -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null "$@"; }
+fragment() { # fragment NAME LINE...: a commit that adds changes/NAME.md
+    local name="$1"
+    shift
+    mkdir -p "$C/changes"
+    printf '%s\n' "$@" > "$C/changes/$name.md"
+    git_c add changes
+    git_c commit -qm "$name"
+}
+changed_in() { # changed_in DIR [COMMIT]: the section goes to changed.out, the errors to changed.err
+    (cd "$1" && shift && python3 -I "$source_repo/scripts/release_changes.py" text "$@") > "$T/changed.out" 2> "$T/changed.err"
+}
+changed_is() { # changed_is LINE...: the last section has exactly these lines
+    printf '%s\n' "$@" | cmp - "$T/changed.out"
+}
+refused_with() { # refused_with DIR TEXT: no section, and the message has TEXT
+    ! changed_in "$1" && test ! -s "$T/changed.out" && grep -qF -- "$2" "$T/changed.err"
+}
+git init -q -b main "$C"
+git_c commit -q --allow-empty -m base
+expect "changes: no fragment at all: refused" refused_with "$C" "no file was added to changes/ yet"
+fragment security-old "- Старое. (#1)"
+fragment fix-older "- Ещё старее. (#2)"
+changed_in "$C"
+expect "changes: no tag: every fragment, in the order of the sections" changed_is "## Что изменилось" "" \
+    "### Исправлено" "" "- Ещё старее. (#2)" "" "### Безопасность" "" "- Старое. (#1)"
+git_c tag v0.3.3
+changed_in "$C"
+expect "changes: a tag on the released commit is not the previous release" grep -qF "Старое. (#1)" "$T/changed.out"
+git_c commit -q --allow-empty -m "nothing said"
+expect "changes: no fragment after the tag: refused, says what to add" \
+    refused_with "$C" "no file was added to changes/ after v0.3.3. Add changes/<section>-<short-name>.md"
+fragment fix-b "- Второе. (#4)" "- Третье," "  в две строки. (#5)" "  - Вложенное."
+fragment dev-c "- Для своих. (#6)"
+fragment fix-a "- Первое. (#3)"
+fragment new-z "- Новое. (#7)"
+# A correction of an old text does not bring it into the release.
+fragment fix-older "- Исправленный старый текст. (#2)"
+new_section=("## Что изменилось" "" "### Новое" "" "- Новое. (#7)" "" "### Исправлено" "" "- Первое. (#3)"
+    "- Второе. (#4)" "- Третье, в две строки. (#5)" "  - Вложенное." "" "### Для разработчиков" "" "- Для своих. (#6)")
+changed_in "$C"
+expect "changes: only what was added after the tag, grouped and ordered" changed_is "${new_section[@]}"
+git_c tag v0.3.9
+changed_in "$C" v0.3.9
+expect "changes: the same with the tag of the release itself" changed_is "${new_section[@]}"
+changed_in "$C" v0.3.3
+expect "changes: an older commit has its own" grep -qF "Старое. (#1)" "$T/changed.out"
+# A branch that took main in by a merge: the last release is behind the second parent.
+git_c checkout -q -b topic v0.3.3
+fragment new-topic "- Из ветки. (#8)"
+git_c merge -q --no-ff -m "merge main" main
+changed_in "$C"
+expect "changes: the nearest tag, also behind a merge" changed_is "## Что изменилось" "" "### Новое" "" "- Из ветки. (#8)"
+git clone -q --no-tags "file://$C" "$T/tagless" 2> /dev/null
+expect "changes: a clone without tags is refused" refused_with "$T/tagless" "lacks tags of its origin (v0.3.3, v0.3.9)"
+git clone -q --depth 1 "file://$C" "$T/shallow-changes" 2> /dev/null
+expect "changes: a shallow clone is refused" refused_with "$T/shallow-changes" "a shallow clone"
+fragment feature-x "- Неизвестный раздел. (#9)"
+expect "changes: an unknown section: refused" refused_with "$C" "changes/feature-x.md: the name must be"
+git_c reset -q --hard HEAD^
+fragment fix-prose "Просто текст."
+expect "changes: a malformed text: refused" refused_with "$C" "changes/fix-prose.md: line 1: neither a list item"
 
 # ---- build, pack, finish: each run in directories of its own ----
 version="$series.4"
@@ -195,6 +262,10 @@ for t in "${all5[@]}"; do
         test "$(grep -c -- "naparnik-$version-$t\." "$dist/NOTES.md")" -eq 2 -a "$(grep -c "^  $t: built .* -> naparnik-$version-$t\." "$dist/RELEASE.txt")" -eq 1
 done
 expect "NOTES.md links to the source of the version" grep -qF "/tree/v$version)" "$dist/NOTES.md"
+printf '%s\n' "## Что изменилось" "" "### Новое" "" "- Первое изменение. (#1)" "" \
+    "Сборки Naparnik Agent $version из коммита $commit." > "$T/notes.top"
+expect "NOTES.md starts with what changed, then the archives" \
+    bash -c "head -n 7 '$dist/NOTES.md' | cmp - '$T/notes.top'"
 smoke_alone() { # smoke_alone VERSION: the check of a finished program without the mock server
     NAPARNIK_RELEASE_VERSION="$1" NAPARNIK_BUILD_COMMIT="$commit" bash "$R/scripts/release-smoke.sh" \
         "$out/build/$native/naparnik" "$native" - "$out/smoke" > "$out/smoke.log" 2>&1
@@ -231,6 +302,13 @@ expect "QUICKSTART.txt names the installer and naparnik login" bash -c \
 before="$(cat "$dist/SHA256SUMS")"
 pack "${all5[@]}" && finish
 expect "packed again: the same bytes" test -n "$before" -a "$before" = "$(cat "$dist/SHA256SUMS")"
+# The only fragment is older than this tag: the archives are complete, the notes are not.
+git_r tag v0.0.1 "$second"
+mv "$dist/NOTES.md" "$out/NOTES.before"
+finish
+expect "nothing says what changed: finish refuses" test $? -ne 0 -a ! -e "$dist/NOTES.md"
+expect "nothing says what changed: finish says so" grep -qF "no file was added to changes/ after v0.0.1" "$out/finish.log"
+git_r tag -d v0.0.1 > /dev/null
 
 # ---- a target that failed never gets into a release ----
 FAKE_FAIL_TARGET=x86_64-pc-windows-gnu build "$native" x86_64-pc-windows-gnu
