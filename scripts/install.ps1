@@ -158,10 +158,21 @@ function Get-ProgramVersion([string]$Path) {
     }
 }
 
+# Whether the program of $Process lies in $Dir itself. Never throws: some processes of the system
+# have a path that cannot be read or taken apart, and such a process is not one of ours.
+function Test-RunsFrom($Process, [string]$Dir) {
+    try {
+        $path = $Process.Path
+        return $path -and [IO.Path]::GetDirectoryName($path) -ieq $Dir
+    } catch {
+        return $false
+    }
+}
+
 # What to tell when $dest cannot be replaced or removed: the processes that run from $dir.
 function Get-BusyHint {
     $running = @(Get-Process |
-        Where-Object { $_.Path -and [IO.Path]::GetDirectoryName($_.Path) -ieq $dir } |
+        Where-Object { Test-RunsFrom $_ $dir } |
         ForEach-Object { 'процесс {0} (запущен {1:dd.MM.yyyy HH:mm:ss})' -f $_.Id, $_.StartTime })
     if ($running.Count -eq 0) {
         return 'Процессов из этого каталога не видно: файл может держать другая программа (например, антивирус).'
