@@ -279,7 +279,8 @@ impl App {
         self.status.context_percent = None;
         // The message comes back to be changed and sent again.
         if self.input.is_empty() {
-            self.input.set_text(&offer.point.text);
+            let text = std::slice::from_ref(&offer.point.text);
+            self.input.bring_back(text);
         }
     }
 }

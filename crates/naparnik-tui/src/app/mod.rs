@@ -50,6 +50,7 @@ mod startup;
 mod tools;
 pub(crate) mod trust;
 mod turn_time;
+mod typed;
 mod workmate;
 
 use std::path::PathBuf;
@@ -232,6 +233,8 @@ pub struct App {
     quit_armed: Option<Option<Instant>>,
     /// When the last key was read (for bursts).
     last_key: Option<Instant>,
+    /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
+    typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
     /// once no key follows it within [`BURST_GAP`].
     held: Option<(KeyEvent, Instant)>,
@@ -291,6 +294,7 @@ impl App {
             last_tick: None,
             quit_armed: None,
             last_key: None,
+            typed: None,
             held: None,
             loops: loops::Loops::default(),
             queue: queue::Queue::default(),

@@ -343,7 +343,7 @@ mod tests {
         app.set_queue(queue.clone());
         app.handle(AppInput::Engine(Event::TurnStarted));
         app.submit("/agents run x task".into(), &mut Vec::new());
-        assert_eq!(queue.take_messages(), [text]);
+        assert_eq!(queue.take_messages()[0].text, text);
     }
 
     /// `/memory` asks the host, its list opens the chosen file in the editor; `/add-dir` is an op.

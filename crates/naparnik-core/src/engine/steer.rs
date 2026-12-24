@@ -6,13 +6,15 @@ use super::{State, Stop};
 use crate::model_text;
 use crate::prompts::typed_words;
 use crate::protocol::Event;
-use crate::queue::{self, MessageQueue};
+use crate::queue::{self, Message, MessageQueue};
 
 #[derive(Debug, Default)]
 pub(super) struct Steer {
     pub(super) queue: MessageQueue,
     /// Taken from the queue, not yet accepted by the server.
-    taken: Vec<String>,
+    taken: Vec<Message>,
+    /// [`Op::Typed`](crate::protocol::Op::Typed) of the message that is sent next or right now.
+    pub(super) typed: Option<String>,
     /// The last message the hooks ran for and what they said, until it is answered: the same text
     /// sent next is the same message, sent again.
     hooked: Option<(String, String)>,
@@ -27,6 +29,11 @@ impl Steer {
 
     pub(super) fn keep_hooked(&mut self, input: &str, said: &str) {
         self.hooked = Some((input.to_owned(), said.to_owned()));
+    }
+
+    /// The words of the message `input` of an op that the user typed.
+    pub(super) fn typed_in(&mut self, input: &str) -> String {
+        self.typed.take().unwrap_or_else(|| typed_words(input))
     }
 
     /// The turn ended before the server took these: they are the user's again.
@@ -57,13 +64,11 @@ impl State {
         if self.steer.taken.is_empty() {
             return self.exchange(conversation, message, true).await;
         }
-        let input = queue::join(&self.steer.taken);
-        // Of each message by itself: in the joined one the text the program sends for a command hides
-        // what the user typed after it.
-        let typed: Vec<String> = self.steer.taken.iter().map(|m| typed_words(m)).collect();
+        let input = queue::text_of(&self.steer.taken);
+        let typed = queue::typed_in(&self.steer.taken);
         self.exchange(conversation, message.without_generation(), true)
             .await?;
-        let added = self.behind_message(&input, &queue::join(&typed)).await?;
+        let added = self.behind_message(&input, &typed).await?;
         self.send_hooked(conversation, &input, Some(model_text::STEER_NOTE), &added)
             .await
     }
@@ -100,7 +105,8 @@ impl State {
 
     /// The server took a user message: with it, the ones from the queue.
     pub(super) fn steered(&mut self) {
-        for text in std::mem::take(&mut self.steer.taken) {
+        for message in std::mem::take(&mut self.steer.taken) {
+            let text = message.text;
             self.emit(Event::UserMessage { text });
         }
     }

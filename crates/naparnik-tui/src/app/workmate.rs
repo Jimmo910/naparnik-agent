@@ -37,26 +37,11 @@ pub(super) struct Waiting {
     pub(super) run: Option<Run>,
     /// A skill whose tools are running; `None`: a prompt of an MCP server (`server_prompts.rs`).
     pub(super) skill: Option<Expansion>,
+    /// The words of the command the user typed, if a part of it was pasted (`typed.rs`).
+    pub(super) typed: Option<String>,
 }
 
 impl Workmate {
-    /// Waits for the host's answer to `call`; its number.
-    pub(super) fn wait_for(
-        &mut self,
-        call: &Invocation,
-        run: Option<Run>,
-        skill: Option<Expansion>,
-    ) -> u64 {
-        self.last += 1;
-        self.waiting = Some(Waiting {
-            id: self.last,
-            call: call.clone(),
-            run,
-            skill,
-        });
-        self.last
-    }
-
     /// The command the answer `id` is for; `None`: it was given up meanwhile.
     pub(super) fn answered(&mut self, id: u64) -> Option<Waiting> {
         self.waiting.take_if(|waiting| waiting.id == id)
@@ -113,6 +98,24 @@ impl App {
         parse_with(text, &self.workmate.catalog)
     }
 
+    /// Waits for the host's answer to `call`; its number.
+    pub(super) fn wait_for(
+        &mut self,
+        call: &Invocation,
+        run: Option<Run>,
+        skill: Option<Expansion>,
+    ) -> u64 {
+        self.workmate.last += 1;
+        self.workmate.waiting = Some(Waiting {
+            id: self.workmate.last,
+            call: call.clone(),
+            run,
+            skill,
+            typed: self.typed.clone(),
+        });
+        self.workmate.last
+    }
+
     /// `/name args` of a `.workmate` command or skill; `run`: the loop run it is the task of.
     /// `false`: nothing is sent (the error is shown).
     pub(super) fn workmate_call(
@@ -144,7 +147,7 @@ impl App {
             send_message(&call.message(&expansion.text()), run.as_ref(), fx);
         } else {
             let skill = Some(expansion.clone());
-            let id = self.workmate.wait_for(call, run, skill);
+            let id = self.wait_for(call, run, skill);
             let request = HostRequest::SkillTools { id, expansion };
             fx.push(AppEffect::Host(request));
         }
@@ -177,7 +180,9 @@ impl App {
         }
         if let Some(skill) = &waiting.skill {
             let message = waiting.call.message(&skill.render(results));
-            send_message(&message, waiting.run.as_ref(), fx);
+            self.with_typed(waiting.typed, fx, |_, fx| {
+                send_message(&message, waiting.run.as_ref(), fx);
+            });
         }
     }
 

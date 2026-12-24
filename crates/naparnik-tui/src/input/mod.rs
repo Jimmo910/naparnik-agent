@@ -33,7 +33,8 @@
 //!
 //! A paste ([`InputState::paste`]) inserts its text as typed, line breaks included, and never
 //! sends. Control characters are dropped from typed and pasted text, `\r\n` becomes `\n`, a tab
-//! four spaces. A big paste shows as a placeholder and is sent in full ([`paste`]).
+//! four spaces. A big paste shows as a placeholder and is sent in full; `@` in a pasted text names
+//! nothing ([`paste`]).
 //!
 //! Drawing: `&InputState` is a ratatui [`Widget`](ratatui::widgets::Widget); give it
 //! [`InputState::desired_height`] rows and put the terminal cursor at
@@ -124,6 +125,8 @@ pub struct InputState {
     burst: Option<(usize, usize)>,
     /// Big pastes so far, for their numbers.
     pastes: u32,
+    /// [`Self::take_typed`].
+    typed: Option<String>,
     sink: Sink,
 }
 
@@ -145,13 +148,6 @@ impl InputState {
     /// The text in the field with the big pastes in full.
     pub fn expanded_text(&self) -> String {
         self.editor.expanded()
-    }
-
-    /// Takes the text back from the external editor; unchanged, the field stays as it was.
-    pub fn apply_edit(&mut self, text: &str) {
-        if editor::clean(text) != self.editor.expanded() {
-            self.set_text(text);
-        }
     }
 
     /// Byte offset of the cursor in [`Self::text`].
@@ -184,9 +180,13 @@ impl InputState {
 
     /// Replaces the text (control characters dropped) and puts the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
+        self.change_text(|editor| editor.set(text));
+    }
+
+    fn change_text(&mut self, change: impl FnOnce(&mut Editor)) {
         self.search = None;
         self.burst = None;
-        self.editor.set(text);
+        change(&mut self.editor);
         self.preferred_col = None;
         self.edited();
         self.refresh_popup();
@@ -268,7 +268,7 @@ impl InputState {
         let start = self.editor.cursor();
         self.editor.insert(text);
         self.burst = None;
-        self.fold_if_big(start, self.editor.cursor());
+        self.pasted(start, self.editor.cursor());
         self.edited();
         self.refresh_popup();
     }
@@ -448,6 +448,7 @@ impl InputState {
                 sink(&text);
             }
         }
+        self.typed = self.editor.typed();
         self.clear();
         InputAction::Submit(text)
     }

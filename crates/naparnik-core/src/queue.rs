@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::prompts::shown;
+use crate::prompts::{shown, typed_words};
 use crate::protocol::Event;
 
 /// An entry of the queue.
@@ -31,32 +31,49 @@ impl Queued {
     }
 }
 
+/// A message taken from the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    /// The words the user typed, when the front end told them from pasted ones
+    /// ([`Op::Typed`](crate::protocol::Op::Typed)).
+    pub typed: Option<String>,
+}
+
+/// Each with its [`Message::typed`].
+type Entries = VecDeque<(Queued, Option<String>)>;
+
 /// The queue of one session; clones share it.
 #[derive(Debug, Clone, Default)]
-pub struct MessageQueue(Arc<Mutex<VecDeque<Queued>>>);
+pub struct MessageQueue(Arc<Mutex<Entries>>);
 
 impl MessageQueue {
-    fn entries(&self) -> MutexGuard<'_, VecDeque<Queued>> {
+    fn entries(&self) -> MutexGuard<'_, Entries> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn push(&self, entry: Queued) {
-        self.entries().push_back(entry);
+        self.push_typed(entry, None);
+    }
+
+    /// [`Self::push`] with [`Message::typed`].
+    pub fn push_typed(&self, entry: Queued, typed: Option<String>) {
+        self.entries().push_back((entry, typed));
     }
 
     /// The newest entry, for editing.
     pub fn take_last(&self) -> Option<Queued> {
-        self.entries().pop_back()
+        self.entries().pop_back().map(|(entry, _)| entry)
     }
 
     /// The messages in front of the first command, oldest first.
-    pub fn take_messages(&self) -> Vec<String> {
+    pub fn take_messages(&self) -> Vec<Message> {
         let mut entries = self.entries();
         let mut out = Vec::new();
         while let Some(entry) = entries.pop_front() {
             match entry {
-                Queued::Message(text) => out.push(text),
-                command @ Queued::Command(_) => {
+                (Queued::Message(text), typed) => out.push(Message { text, typed }),
+                command @ (Queued::Command(_), _) => {
                     entries.push_front(command);
                     break;
                 }
@@ -69,43 +86,67 @@ impl MessageQueue {
     /// the command in front. A message of the program's text for a command (`/agents run`) goes
     /// alone: joined, its typed line would name the other words too.
     pub fn take_next(&self) -> Option<Queued> {
+        self.take_next_typed().map(|(entry, _)| entry)
+    }
+
+    /// [`Self::take_next`] with [`Message::typed`].
+    pub fn take_next_typed(&self) -> Option<(Queued, Option<String>)> {
         let mut messages = self.take_messages();
         if messages.is_empty() {
             return self.entries().pop_front();
         }
-        let requests = messages.iter().position(|text| shown(text) != text);
+        let requests = messages.iter().position(|m| shown(&m.text) != m.text);
         let rest = messages.split_off(requests.map_or(messages.len(), |at| at.max(1)));
         self.put_back(rest);
-        Some(Queued::Message(join(&messages)))
+        let told = messages.iter().any(|message| message.typed.is_some());
+        let typed = told.then(|| typed_in(&messages));
+        Some((Queued::Message(text_of(&messages)), typed))
     }
 
     /// The next turn starts at once with a message that waits in front.
     pub fn goes_on(&self) -> bool {
-        matches!(self.entries().front(), Some(Queued::Message(_)))
+        matches!(self.entries().front(), Some((Queued::Message(_), _)))
     }
 
     /// Messages that were taken but did not reach the model go back to the front.
-    pub fn put_back(&self, messages: Vec<String>) {
+    pub fn put_back(&self, messages: Vec<Message>) {
         let mut entries = self.entries();
-        for text in messages.into_iter().rev() {
-            entries.push_front(Queued::Message(text));
+        for Message { text, typed } in messages.into_iter().rev() {
+            entries.push_front((Queued::Message(text), typed));
         }
     }
 
     /// Everything, oldest first; the queue is empty afterwards.
     pub fn take_all(&self) -> Vec<Queued> {
-        self.entries().drain(..).collect()
+        self.entries().drain(..).map(|(entry, _)| entry).collect()
     }
 
     /// A copy of the entries, oldest first.
     pub fn snapshot(&self) -> Vec<Queued> {
-        self.entries().iter().cloned().collect()
+        let entries = self.entries();
+        entries.iter().map(|(entry, _)| entry.clone()).collect()
     }
 }
 
+/// Between messages that go as one.
+pub const BETWEEN: &str = "\n\n";
+
 /// Several messages as one.
 pub fn join(messages: &[String]) -> String {
-    messages.join("\n\n")
+    messages.join(BETWEEN)
+}
+
+/// The text of `messages` as one.
+pub(crate) fn text_of(messages: &[Message]) -> String {
+    let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+    texts.join(BETWEEN)
+}
+
+/// The words the user typed in `messages`, taken of each by itself: in the joined ones the text the
+/// program sends for a command hides what the user typed after it.
+pub(crate) fn typed_in(messages: &[Message]) -> String {
+    let typed = |m: &Message| m.typed.clone().unwrap_or_else(|| typed_words(&m.text));
+    join(&messages.iter().map(typed).collect::<Vec<_>>())
 }
 
 /// Finds the messages from the queue among the events: the first [`Event::UserMessage`] of a turn
@@ -145,14 +186,31 @@ mod tests {
             queue.push(entry);
         }
         assert!(queue.goes_on());
-        assert_eq!(queue.take_messages(), ["a", "b"]);
-        assert_eq!(queue.take_messages(), [""; 0], "the command waits");
+        let taken = queue.take_messages();
+        assert_eq!(text_of(&taken), "a\n\nb");
+        assert_eq!(queue.take_messages(), [], "the command waits");
         assert!(!queue.goes_on());
-        queue.put_back(vec!["a".to_owned(), "b".to_owned()]);
+        queue.put_back(taken);
         assert_eq!(queue.take_next(), Some(message("a\n\nb")));
         assert_eq!(queue.take_next(), Some(command));
         assert_eq!(queue.take_last(), Some(message("c")));
         assert_eq!(queue.take_next(), None);
+    }
+
+    /// The typed words of a message go with it, also back into the queue and into the joined one.
+    #[test]
+    fn the_typed_words_stay_with_their_message() {
+        let queue = MessageQueue::default();
+        queue.push(message("typed @s:a"));
+        queue.push_typed(message("see @s:b"), Some("see ".to_owned()));
+        let taken = queue.take_messages();
+        assert_eq!(typed_in(&taken), "typed @s:a\n\nsee ");
+        queue.put_back(taken);
+        let next = queue.take_next_typed();
+        let typed = Some("typed @s:a\n\nsee ".to_owned());
+        assert_eq!(next, Some((message("typed @s:a\n\nsee @s:b"), typed)));
+        queue.push(message("typed @s:a"));
+        assert_eq!(queue.take_next_typed(), Some((message("typed @s:a"), None)));
     }
 
     #[test]

@@ -220,6 +220,48 @@ async fn a_message_within_a_turn_gets_its_resources() {
     h.finish().await;
 }
 
+/// The front end tells the typed words of a message with a paste: only they name resources, in this
+/// message, in a question of `/btw` and in one that waited in the queue. The next message is its own.
+#[tokio::test]
+async fn the_pasted_text_of_a_message_names_no_resource() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(call("its"))
+        .expect_send(SseBuilder::new().tool_message("t1", "a1", "c1", "reader", "ok", None))
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."))
+        .expect_send(SseBuilder::answer("u3", "a3", "Ок."))
+        .expect_send(SseBuilder::answer("u4", "a4", "Ок."))
+        .expect_send(SseBuilder::answer("u5", "a5", "Ок."));
+    let offers = Offers::default();
+    let mut h = start(script, &offers, &["mcp__its__*"]).await;
+    let waiting = Queued::Message("and @srv:pasted".to_owned());
+    h.engine.queue.push_typed(waiting, Some("and ".to_owned()));
+    h.input("one");
+    h.turn().await;
+    let typed = |words: &str| Op::Typed {
+        words: words.to_owned(),
+    };
+    h.send(typed("see "));
+    h.input("see @srv:pasted");
+    let events = h.turn().await;
+    let text = "see @srv:pasted".to_owned();
+    assert!(events.contains(&Event::UserMessage { text }), "{events:?}");
+    h.send(typed("why @srv:b\n"));
+    h.send(Op::Btw {
+        text: "why @srv:b @srv:pasted".to_owned(),
+    });
+    h.turn().await;
+    h.input("@srv:c");
+    h.turn().await;
+    let asked = offers.0.lock().unwrap().clone();
+    assert_eq!(asked, ["one", "and ", "see ", "why @srv:b\n", "@srv:c"]);
+    let sent = sent(&h);
+    assert!(sent[1].ends_with("and @srv:pasted"), "{sent:?}");
+    assert!(sent[2].ends_with("see @srv:pasted"), "{sent:?}");
+    h.finish().await;
+}
+
 /// A command that waited with it hides nothing of what the user typed after it.
 #[tokio::test]
 async fn a_message_behind_a_waiting_command_gets_its_resources() {

@@ -29,15 +29,17 @@ impl App {
     }
 
     /// Sends the message of the field. A picture named in it is only a path for the model, and the
-    /// user is told so: after `@`, or as the whole message, which is what a dropped file leaves on
-    /// Windows. A command is not a message.
+    /// user is told so: after an `@` that was typed, or as the whole message, which is what a dropped
+    /// file leaves on Windows. A command is not a message.
     pub(super) fn submit_noted(&mut self, message: String, fx: &mut Vec<AppEffect>) {
+        let typed = self.input.take_typed();
         let pictures = if self.parse(&message).is_some() || shell_command(&message).is_some() {
             Vec::new()
         } else {
-            full_path(&message).map_or_else(|| mentioned_pictures(&message), |path| vec![path])
+            let own = typed.as_deref().unwrap_or(&message);
+            full_path(&message).map_or_else(|| mentioned_pictures(own), |path| vec![path])
         };
-        self.submit_or_find(message, fx);
+        self.submit_typed(message, typed, fx);
         ask_host(pictures, fx);
     }
 

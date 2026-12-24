@@ -627,17 +627,14 @@ impl State {
             self.emit(event);
         }
         self.session_started().await;
-        while !self.shutdown {
-            let op = match self.queued.pop_front() {
-                // Journaled when it arrived.
-                Some(op) => op,
-                // Journaled by `next_op`, which also serves skill tool requests.
-                None => match self.next_op().await {
-                    Some(op) => op,
-                    None => break,
-                },
-            };
+        while !self.shutdown
+            && let Some(op) = self.next_op().await
+        {
             match op {
+                Op::Typed { words } => {
+                    self.steer.typed = Some(words);
+                    continue;
+                }
                 Op::UserInput { text } => self.turn(text).await,
                 Op::UserCommand { command } => self.user_command(&command).await,
                 // Nothing is running: stale answers and interrupts are ignored.
@@ -653,6 +650,8 @@ impl State {
                 Op::Rename { title } => self.rename(title).await,
                 Op::Shutdown => self.shutdown = true,
             }
+            // They were of this message only, sent or not.
+            self.steer.typed = None;
             self.sync_state();
         }
     }

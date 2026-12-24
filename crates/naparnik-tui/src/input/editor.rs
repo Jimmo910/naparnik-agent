@@ -4,6 +4,11 @@
 //! A part of the text may be a placeholder for something longer (a big paste): it is one unit -
 //! the cursor never stops inside it, deleting any of it deletes all of it - and
 //! [`Editor::expanded`] gives the text with what it stands for.
+//!
+//! The editor knows which parts of the text were pasted ([`Editor::mark_pasted`]), whatever is typed
+//! around, into or over them; [`Editor::typed`] gives the rest.
+
+use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -26,6 +31,14 @@ pub(crate) struct Editor {
     cursor: usize,
     /// In the order of the text.
     folds: Vec<Fold>,
+    /// The pasted parts, the placeholders among them, in the order of the text; they do not overlap.
+    pasted: Vec<Range<usize>>,
+}
+
+/// The last word of `text` begins a mention: `@`, also in brackets.
+fn ends_in_mention(text: &str) -> bool {
+    let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
+    word.trim_start_matches(['(', '[']).starts_with('@')
 }
 
 /// Text as the field keeps it: line breaks are `\n` (`\r\n` and a lone `\r` become `\n`), a tab
@@ -81,12 +94,42 @@ impl Editor {
 
     /// Replaces the text (cleaned) and puts the cursor at its end.
     pub(crate) fn set(&mut self, text: &str) {
-        self.folds.clear();
+        self.clear();
         self.text = clean(text);
         self.cursor = self.text.len();
     }
 
+    /// [`Self::set`] with the text as another program changed it: the pasted parts still in it stay
+    /// pasted.
+    pub(crate) fn set_edited(&mut self, text: &str) {
+        let pasted = self.pasted_texts();
+        self.set(text);
+        let mut at = 0;
+        for part in pasted {
+            if let Some(found) = self.text[at..].find(&part) {
+                let start = at + found;
+                at = start + part.len();
+                self.mark_pasted(start, at);
+            }
+        }
+    }
+
+    /// Adds the text of `other` in full at the end; its pasted parts stay pasted.
+    pub(crate) fn append(&mut self, other: &Self) {
+        self.move_to_end();
+        let mut from = 0;
+        for (range, text) in other.pasted.iter().zip(other.pasted_texts()) {
+            self.insert(&other.text[from..range.start]);
+            let start = self.cursor;
+            self.insert(&text);
+            self.mark_pasted(start, self.cursor);
+            from = range.end;
+        }
+        self.insert(&other.text[from..]);
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.pasted.clear();
         self.folds.clear();
         self.text.clear();
         self.cursor = 0;
@@ -132,7 +175,8 @@ impl Editor {
     }
 
     /// Every change of the text goes through here: a placeholder touched at all goes as a
-    /// whole, the ones after the change move with it.
+    /// whole, the ones after the change move with it. Of a pasted part what is left stays pasted;
+    /// `with` is not.
     fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
         for fold in &self.folds {
             if fold.start < end && fold.end > start {
@@ -145,14 +189,71 @@ impl Editor {
             fold.start = fold.start - (end - start) + with.len();
             fold.end = fold.end - (end - start) + with.len();
         }
+        let moved = |at: usize| at - (end - start) + with.len();
+        let mut pasted = Vec::with_capacity(self.pasted.len() + 1);
+        for part in self.pasted.drain(..) {
+            if part.start < start {
+                pasted.push(part.start..part.end.min(start));
+            }
+            if part.end > end {
+                pasted.push(moved(part.start.max(end))..moved(part.end));
+            }
+        }
+        self.pasted = pasted;
         self.text.replace_range(start..end, with);
         self.cursor = start + with.len();
     }
 
-    /// Puts `label` in the place of `start..end`, which it stands for from now on.
+    /// `start..end`, just inserted, was pasted.
+    pub(crate) fn mark_pasted(&mut self, start: usize, end: usize) {
+        if start < end {
+            let at = self.pasted.partition_point(|p| p.start < start);
+            self.pasted.insert(at, start..end);
+        }
+    }
+
+    pub(crate) fn has_pasted(&self) -> bool {
+        !self.pasted.is_empty()
+    }
+
+    /// The pasted parts in full.
+    fn pasted_texts(&self) -> Vec<String> {
+        let parts = self.pasted.iter();
+        parts.map(|p| self.expanded_range(p.start, p.end)).collect()
+    }
+
+    /// What the user typed, a line break in the place of each pasted part. `None`: no pasted part
+    /// could pass for a mention (`@...`). A mention whose `@` was typed is one word with what was
+    /// pasted right behind it: the rest of an address.
+    pub(crate) fn typed(&self) -> Option<String> {
+        let texts = self.pasted_texts();
+        if !texts.iter().any(|text| text.contains('@')) {
+            return None;
+        }
+        let mut out = String::new();
+        let mut from = 0;
+        for (range, text) in self.pasted.iter().zip(&texts) {
+            out.push_str(&self.text[from..range.start]);
+            from = range.end;
+            let of_mention = if ends_in_mention(&out) {
+                text.split(char::is_whitespace).next().unwrap_or_default()
+            } else {
+                ""
+            };
+            out.push_str(of_mention);
+            if of_mention.len() < text.len() {
+                out.push('\n');
+            }
+        }
+        out.push_str(&self.text[from..]);
+        Some(out)
+    }
+
+    /// Puts `label` in the place of `start..end`, a paste, which it stands for from now on.
     pub(crate) fn fold(&mut self, start: usize, end: usize, label: &str) {
         let content = self.expanded_range(start, end);
         self.splice(start, end, label);
+        self.mark_pasted(start, start + label.len());
         let fold = Fold {
             start,
             end: start + label.len(),
@@ -162,7 +263,8 @@ impl Editor {
         self.folds.insert(at, fold);
     }
 
-    pub(crate) fn has_folds(&self) -> bool {
+    #[cfg(test)]
+    fn has_folds(&self) -> bool {
         !self.folds.is_empty()
     }
 
@@ -344,7 +446,7 @@ mod tests {
         Editor {
             text: marked.replacen('|', "", 1),
             cursor,
-            folds: Vec::new(),
+            ..Editor::default()
         }
     }
 
@@ -528,6 +630,78 @@ mod tests {
         let mut e = folded();
         e.kill_to_line_start();
         assert_eq!((shown(&e).as_str(), e.has_folds()), ("| cd", false));
+    }
+
+    /// An editor with `parts`, of which those between `<` and `>` were pasted.
+    fn with_pastes(parts: &str) -> Editor {
+        let mut e = Editor::default();
+        for part in parts.split('<') {
+            let (pasted, typed) = part.split_once('>').unwrap_or(("", part));
+            let start = e.cursor();
+            e.insert(pasted);
+            e.mark_pasted(start, e.cursor());
+            e.insert(typed);
+        }
+        e
+    }
+
+    #[test]
+    fn the_typed_words_leave_out_the_pasted_ones() {
+        for (parts, typed) in [
+            ("see <log @s:a end> and @s:b", Some("see \n and @s:b")),
+            ("<@s:a>", Some("\n")),
+            ("<@s:a >@s:a", Some("\n@s:a")),
+            // The rest of an address may be pasted, the words behind it are not part of it.
+            ("(@s:<doc://1 @s:a> x", Some("(@s:doc://1\n x")),
+            ("@s:doc:<//1@>/2", Some("@s:doc://1@/2")),
+            ("no names <in it>", None),
+            ("@s:b", None),
+        ] {
+            let e = with_pastes(parts);
+            assert_eq!(e.typed().as_deref(), typed, "{parts}");
+            let mut twice = Editor::with("a ");
+            twice.append(&e);
+            let typed = typed.map(|typed| format!("a {typed}"));
+            assert_eq!(twice.typed(), typed, "{parts}");
+            assert_eq!(twice.expanded(), format!("a {}", e.expanded()));
+        }
+    }
+
+    #[test]
+    fn a_pasted_part_stays_pasted_under_changes() {
+        let paste = || with_pastes("a <one @s:a two> b");
+        let mut e = paste();
+        e.set_cursor(6);
+        e.insert("@s:b ");
+        assert_eq!(e.text(), "a one @s:b @s:a two b");
+        assert_eq!(e.typed().as_deref(), Some("a \n@s:b \n b"));
+        // What is left of it, before and behind the change.
+        let mut e = paste();
+        e.replace(0, 6, "");
+        assert_eq!(
+            (e.text(), e.typed().as_deref()),
+            ("@s:a two b", Some("\n b"))
+        );
+        let mut e = paste();
+        e.replace(10, 16, "!");
+        assert_eq!(
+            (e.text(), e.typed().as_deref()),
+            ("a one @s:a!", Some("a \n!"))
+        );
+        // Chosen from the list in its place: the user's own.
+        let mut e = paste();
+        e.replace(6, 10, "@s:doc");
+        assert_eq!(e.typed(), None);
+        let mut e = paste();
+        e.fold(2, 14, "[P]");
+        assert_eq!(e.typed().as_deref(), Some("a \n b"));
+        e.delete_back();
+        assert_eq!((e.text(), e.typed()), ("a  b", None));
+        let mut e = paste();
+        e.set_edited("new one @s:a two and @s:b");
+        assert_eq!(e.typed().as_deref(), Some("new \n and @s:b"));
+        e.set("one @s:a two");
+        assert_eq!(e.typed(), None);
     }
 
     #[test]

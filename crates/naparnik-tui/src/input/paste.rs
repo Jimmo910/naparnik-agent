@@ -1,16 +1,55 @@
-//! Big pastes: more than [`PASTE_LINES`] lines show as one placeholder `[вставка 1, 120 строк]`
-//! and are sent in full. A paste arrives as one bracketed paste, or (Windows) as keys typed in a
-//! burst: what a burst typed is folded when it ends.
+//! Pastes. The field remembers what was pasted: the mentions in it (`@...`) are not the user's
+//! ([`InputState::take_typed`]). More than [`PASTE_LINES`] lines show as one placeholder
+//! `[вставка 1, 120 строк]` and are sent in full. A paste arrives as one bracketed paste, or
+//! (Windows) as keys typed in a burst: what a burst typed is a paste when it ends.
 
-use super::InputState;
+use naparnik_core::queue::BETWEEN;
+
+use super::editor::clean;
+use super::{Editor, InputState};
 use crate::text;
 
 /// A paste of more lines than this is folded.
 const PASTE_LINES: usize = 10;
+/// A burst of fewer characters is typing: two keys can come as fast. The shortest mention, `@a:b`,
+/// has as many.
+const MIN_BURST_CHARS: usize = 4;
 
 impl InputState {
-    /// Folds `start..end`, just pasted, if it is big.
-    pub(super) fn fold_if_big(&mut self, start: usize, end: usize) {
+    /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing
+    /// pasted in it could pass for a mention.
+    pub(crate) fn take_typed(&mut self) -> Option<String> {
+        self.typed.take()
+    }
+
+    /// Takes the text back from the external editor; unchanged, the field stays as it was.
+    pub fn apply_edit(&mut self, text: &str) {
+        if clean(text) != self.editor.expanded() {
+            self.change_text(|editor| editor.set_edited(text));
+        }
+    }
+
+    /// Puts `messages` sent from this field back into it, in front of the draft there is. What was
+    /// pasted stays so; a folded paste comes in full: its label stands for nothing in a new text.
+    pub(crate) fn bring_back(&mut self, messages: &[String]) {
+        let mut fields: Vec<Editor> = messages.iter().map(|m| self.history.sent(m)).collect();
+        if !self.is_empty() {
+            fields.push(self.editor.clone());
+        }
+        self.change_text(|editor| {
+            editor.clear();
+            for (at, field) in fields.iter().enumerate() {
+                if at > 0 {
+                    editor.insert(BETWEEN);
+                }
+                editor.append(field);
+            }
+        });
+    }
+
+    /// `start..end` was just pasted. Folds it if it is big.
+    pub(super) fn pasted(&mut self, start: usize, end: usize) {
+        self.editor.mark_pasted(start, end);
         let lines = self.editor.expanded_range(start, end).lines().count();
         if lines <= PASTE_LINES {
             return;
@@ -38,9 +77,10 @@ impl InputState {
         // Only typing: the text grew by what the cursor went forward.
         if typed.is_some()
             && typed == end.checked_sub(start)
-            && self.editor.text().get(start..end).is_some()
+            && let Some(burst) = self.editor.text().get(start..end)
+            && burst.chars().count() >= MIN_BURST_CHARS
         {
-            self.fold_if_big(start, end);
+            self.pasted(start, end);
             self.refresh_popup();
         }
     }

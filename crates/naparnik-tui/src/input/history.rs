@@ -13,8 +13,8 @@ pub(crate) struct History {
     browsing: Option<usize>,
     /// What the field held when browsing started; Down past the newest entry brings it back.
     draft: Editor,
-    /// The fields of this run that held big pastes, to show them short again.
-    folded: Vec<Editor>,
+    /// The fields of this run with pasted text: it stays pasted, and a big paste is shown short again.
+    with_pastes: Vec<Editor>,
 }
 
 impl History {
@@ -41,10 +41,13 @@ impl History {
     /// browsing.
     pub(crate) fn push(&mut self, field: &Editor) {
         self.reset();
-        if field.has_folds() {
-            self.folded.push(field.clone());
-        }
         let entry = field.expanded();
+        if field.has_pasted() {
+            self.with_pastes.push(field.clone());
+        } else {
+            // The same text, typed this time.
+            self.with_pastes.retain(|e| e.expanded() != entry);
+        }
         if self.entries.last() != Some(&entry) {
             self.entries.push(entry);
             self.trim();
@@ -64,9 +67,16 @@ impl History {
 
     /// The field showing the entry `index`, the cursor at its end.
     pub(crate) fn field(&self, index: usize) -> Editor {
-        let entry = &self.entries[index];
-        let folded = self.folded.iter().rev().find(|e| e.expanded() == *entry);
-        let mut field = folded.map_or_else(|| Editor::with(entry), Editor::clone);
+        self.sent(&self.entries[index])
+    }
+
+    /// The field a message was sent from, the cursor at its end.
+    pub(crate) fn sent(&self, message: &str) -> Editor {
+        // One line break may stand in front of the message (a hidden `!`).
+        let text = message.trim_start();
+        let mut fields = self.with_pastes.iter().rev();
+        let field = fields.find(|e| e.expanded().trim_start() == text);
+        let mut field = field.map_or_else(|| Editor::with(message), Editor::clone);
         field.move_to_end();
         field
     }
