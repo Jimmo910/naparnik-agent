@@ -179,10 +179,11 @@ fn write(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let mode = mode.or_else(|| fs::symlink_metadata(path).ok().and_then(|m| mode_of(&m)));
     let mut builder = tempfile::Builder::new();
     builder.prefix(".naparnik-").suffix(".tmp");
-    if mode.is_none() {
-        mode_of_a_new_file(&mut builder);
-    }
-    let mut tmp = builder.tempfile_in(dir)?;
+    let mut tmp = if mode.is_none() {
+        temporary_for_a_new_file(&builder, dir)?
+    } else {
+        builder.tempfile_in(dir)?
+    };
     tmp.write_all(bytes)?;
     if let Some(mode) = mode {
         set_mode(tmp.as_file(), mode)?;
@@ -213,12 +214,25 @@ fn set_mode(_file: &File, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// 0666 less the process umask: the mode goes to `open` itself, so the system applies the umask.
+/// Opened the way any program creates a file: the system takes the process umask away from the
+/// mode `OpenOptions` asks for.
 #[cfg(unix)]
-fn mode_of_a_new_file(builder: &mut tempfile::Builder<'_, '_>) {
-    use std::os::unix::fs::PermissionsExt;
-    builder.permissions(fs::Permissions::from_mode(0o666));
+fn temporary_for_a_new_file(
+    builder: &tempfile::Builder<'_, '_>,
+    dir: &Path,
+) -> io::Result<tempfile::NamedTempFile> {
+    builder.make_in(dir, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    })
 }
 
 #[cfg(not(unix))]
-fn mode_of_a_new_file(_builder: &mut tempfile::Builder<'_, '_>) {}
+fn temporary_for_a_new_file(
+    builder: &tempfile::Builder<'_, '_>,
+    dir: &Path,
+) -> io::Result<tempfile::NamedTempFile> {
+    builder.tempfile_in(dir)
+}

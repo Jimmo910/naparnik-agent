@@ -49,11 +49,12 @@ fn atomic_write(
     };
     let mut builder = tempfile::Builder::new();
     builder.prefix(".naparnik-").suffix(".tmp");
-    // Only for a new file: until the old mode is set, the copy of an old file stays private.
-    if permissions.is_none() {
-        mode_of_a_new_file(&mut builder);
-    }
-    let mut tmp = builder.tempfile_in(dir)?;
+    // Until the old mode is set, the copy of an old file stays private (0600).
+    let mut tmp = if permissions.is_none() {
+        temporary_for_a_new_file(&builder, dir)?
+    } else {
+        builder.tempfile_in(dir)?
+    };
     // No fsync: the rename alone keeps readers from seeing a half-written file, and an fsync per
     // edit costs seconds on a busy disk.
     tmp.write_all(bytes)?;
@@ -65,16 +66,29 @@ fn atomic_write(
     Ok(())
 }
 
-/// A new file gets the mode an ordinary program would give it: 0666 less the process umask. The
-/// mode goes to `open` itself, so the system applies the umask (a later `chmod` would not).
+/// The temporary file of a file that does not exist yet, opened the way any program creates a
+/// file: the system takes the process umask away from the mode `OpenOptions` asks for, so the new
+/// file gets the mode of any new file (a later `chmod` would ignore the umask).
 #[cfg(unix)]
-fn mode_of_a_new_file(builder: &mut tempfile::Builder<'_, '_>) {
-    use std::os::unix::fs::PermissionsExt;
-    builder.permissions(fs::Permissions::from_mode(0o666));
+fn temporary_for_a_new_file(
+    builder: &tempfile::Builder<'_, '_>,
+    dir: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    builder.make_in(dir, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    })
 }
 
 #[cfg(not(unix))]
-fn mode_of_a_new_file(_builder: &mut tempfile::Builder<'_, '_>) {}
+fn temporary_for_a_new_file(
+    builder: &tempfile::Builder<'_, '_>,
+    dir: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    builder.tempfile_in(dir)
+}
 
 /// The current text of a file about to be changed; refuses a file whose decoding replaced bytes
 /// (writing it back would destroy them).
