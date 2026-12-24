@@ -5,6 +5,7 @@ use naparnik_core::config::PermissionMode;
 use naparnik_core::loops::{LoopLimits, LoopPace};
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::queue::MessageQueue;
+use naparnik_core::server_offers::ResourceHint;
 
 use crate::app::{App, AppEffect, AppInput, AppOptions, BURST_GAP};
 use crate::host::HostRequest;
@@ -12,14 +13,22 @@ use crate::host::HostRequest;
 /// Pasted: a mention of a resource, of a file and of a picture.
 const LOG: &str = "log: @srv:memo://a and @src/main.rs and @shot.png end";
 
+/// An app that offers a resource after `@`.
 fn app() -> App {
-    App::new(AppOptions {
+    let mut app = App::new(AppOptions {
         width: 80,
         height: 20,
         no_color: true,
         mode: PermissionMode::Ask,
         trusted: true,
-    })
+    });
+    app.input.set_resources(vec![ResourceHint {
+        word: "srv:memo://a".into(),
+        label: "srv:memo://a".into(),
+        about: String::new(),
+        unfinished: false,
+    }]);
+    app
 }
 
 fn paste(app: &mut App, text: &str) {
@@ -39,12 +48,20 @@ fn write(app: &mut App, text: &str) {
     }
 }
 
-/// Sends what the field holds; a list of completions is closed first.
+/// Sends what the field holds, or takes the entry of an open list.
 fn enter(app: &mut App) -> Vec<AppEffect> {
-    if app.input.is_popup_open() {
-        press(app, KeyCode::Esc);
-    }
     press(app, KeyCode::Enter)
+}
+
+/// The keys of a paste as Windows gives them.
+fn paste_as_keys(app: &mut App, text: &str) {
+    let mut at = Instant::now();
+    app.last_key = None;
+    for c in text.chars() {
+        at += BURST_GAP / 4;
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        app.handle(AppInput::Key(key, at));
+    }
 }
 
 /// The ops that carry messages, each as `typed: ...` or `message: ...`.
@@ -107,16 +124,43 @@ fn a_folded_paste_and_one_typed_as_keys_name_nothing() {
     paste(&mut app, &long);
     assert!(app.input.text().starts_with("[вставка 1"));
     assert_eq!(ops(&enter(&mut app))[0], "typed: \n");
-    // As Windows gives it.
-    let mut at = Instant::now();
-    app.last_key = None;
-    for c in LOG.chars() {
-        at += BURST_GAP / 4;
-        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        app.handle(AppInput::Key(key, at));
-    }
+    paste_as_keys(&mut app, LOG);
     let sent = enter(&mut app);
     assert_eq!(ops(&sent), ["typed: \n", &format!("message: {LOG}")]);
+}
+
+/// Enter after a paste that ends with an offered address sends: the list is only for an `@` the user
+/// typed.
+#[test]
+fn a_paste_opens_no_list_and_the_chosen_entry_is_typed() {
+    let text = "see @srv:memo://a";
+    let message = format!("message: {text}");
+    let mut app = app();
+    paste(&mut app, text);
+    assert_eq!(ops(&enter(&mut app)), ["typed: \n", message.as_str()]);
+    paste_as_keys(&mut app, text);
+    assert_eq!(ops(&enter(&mut app)), ["typed: \n", message.as_str()]);
+
+    write(&mut app, "see @mem");
+    assert!(ops(&enter(&mut app)).is_empty(), "taken from the list");
+    assert_eq!(app.input.text(), "see @srv:memo://a ");
+    assert_eq!(ops(&enter(&mut app)), [format!("{message} ")]);
+}
+
+/// The word in front of a paste is completed, the paste stays as it is, also a folded one.
+#[test]
+fn an_entry_chosen_in_front_of_a_paste_leaves_it_alone() {
+    let line = "x.md and @srv:memo://a";
+    for pasted in [line.to_owned(), [line; 12].join("\n")] {
+        let mut app = app();
+        paste(&mut app, &pasted);
+        press(&mut app, KeyCode::Home);
+        write(&mut app, "@mem");
+        assert!(ops(&enter(&mut app)).is_empty(), "taken from the list");
+        let message = format!("message: @srv:memo://a {pasted}");
+        let expected = ["typed: @srv:memo://a \n", message.as_str()];
+        assert_eq!(ops(&enter(&mut app)), expected);
+    }
 }
 
 #[test]
@@ -163,6 +207,32 @@ fn a_pasted_text_that_comes_back_is_still_pasted() {
         .apply_edit(&format!("changed: two {LOG}\n\ndraft @srv:x @srv:b"));
     let typed = "typed: changed: two \n\n\ndraft \n @srv:b";
     assert_eq!(ops(&enter(&mut app))[0], typed);
+}
+
+/// Of a message of an earlier run only the text is known.
+#[test]
+fn a_message_of_an_earlier_run_names_nothing() {
+    let mut app = app();
+    app.input.set_history(vec!["see @srv:memo://a".into()]);
+    press(&mut app, KeyCode::Up);
+    let expected = ["typed: \n", "message: see @srv:memo://a"];
+    assert_eq!(ops(&enter(&mut app)), expected);
+}
+
+/// A line deleted from a folded paste in the external editor: the others stay pasted.
+#[test]
+fn a_paste_trimmed_in_the_external_editor_is_still_pasted() {
+    let line = "at @srv:memo://a";
+    let mut app = app();
+    write(&mut app, "why? ");
+    paste(&mut app, &[line; 12].join("\n"));
+    let edited = format!("why? {}\n@srv:memo://a", [line; 11].join("\n"));
+    app.input.apply_edit(&edited);
+    // The user's own address at the end has the list open.
+    assert!(ops(&enter(&mut app)).is_empty());
+    let sent = ops(&enter(&mut app));
+    let typed = sent[0].strip_prefix("typed: why? ").unwrap();
+    assert_eq!(typed.trim(), "@srv:memo://a");
 }
 
 #[test]

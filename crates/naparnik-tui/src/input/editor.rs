@@ -8,6 +8,7 @@
 //! The editor knows which parts of the text were pasted ([`Editor::mark_pasted`]), whatever is typed
 //! around, into or over them; [`Editor::typed`] gives the rest.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -39,6 +40,33 @@ pub(crate) struct Editor {
 fn ends_in_mention(text: &str) -> bool {
     let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
     word.trim_start_matches(['(', '[']).starts_with('@')
+}
+
+/// The parts of `line` that hold one of the `pasted` lines whole, in order; those that overlap are
+/// one part. A pasted line without `@` names nothing and is looked for only as the whole `line`.
+fn pasted_in(line: &str, pasted: &HashSet<&str>) -> Vec<Range<usize>> {
+    let whole = line.trim();
+    if pasted.contains(whole) {
+        let start = line.len() - line.trim_start().len();
+        return std::iter::once(start..start + whole.len()).collect();
+    }
+    if !line.contains('@') {
+        return Vec::new();
+    }
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for part in pasted.iter().filter(|part| part.contains('@')) {
+        let places = line.match_indices(*part);
+        found.extend(places.map(|(at, _)| at..at + part.len()));
+    }
+    found.sort_by_key(|part| part.start);
+    let mut parts: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for part in found {
+        match parts.last_mut() {
+            Some(last) if part.start <= last.end => last.end = last.end.max(part.end),
+            _ => parts.push(part),
+        }
+    }
+    parts
 }
 
 /// Text as the field keeps it: line breaks are `\n` (`\r\n` and a lone `\r` become `\n`), a tab
@@ -99,19 +127,28 @@ impl Editor {
         self.cursor = self.text.len();
     }
 
-    /// [`Self::set`] with the text as another program changed it: the pasted parts still in it stay
-    /// pasted.
+    /// [`Self::with`] a text of which nobody can tell what was typed.
+    pub(crate) fn pasted(text: &str) -> Self {
+        let mut editor = Self::with(text);
+        editor.mark_pasted(0, editor.text.len());
+        editor
+    }
+
+    /// [`Self::set`] with the text as another program changed it: the pasted lines still in it stay
+    /// pasted, wherever they are now; the blanks at their ends do not count.
     pub(crate) fn set_edited(&mut self, text: &str) {
-        let pasted = self.pasted_texts();
+        let texts = self.pasted_texts();
+        let lines = texts.iter().flat_map(|text| text.lines());
+        let lines: HashSet<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
         self.set(text);
+        let mut found = Vec::new();
         let mut at = 0;
-        for part in pasted {
-            if let Some(found) = self.text[at..].find(&part) {
-                let start = at + found;
-                at = start + part.len();
-                self.mark_pasted(start, at);
-            }
+        for line in self.text.split('\n') {
+            let parts = pasted_in(line, &lines).into_iter();
+            found.extend(parts.map(|part| at + part.start..at + part.end));
+            at += line.len() + 1;
         }
+        self.pasted = found;
     }
 
     /// Adds the text of `other` in full at the end; its pasted parts stay pasted.
@@ -212,8 +249,15 @@ impl Editor {
         }
     }
 
-    pub(crate) fn has_pasted(&self) -> bool {
-        !self.pasted.is_empty()
+    /// The character at `at` was pasted.
+    pub(crate) fn is_pasted(&self, at: usize) -> bool {
+        self.pasted.iter().any(|part| part.contains(&at))
+    }
+
+    /// Where the first pasted part that begins at `at` or behind it does.
+    pub(crate) fn next_pasted(&self, at: usize) -> Option<usize> {
+        let mut starts = self.pasted.iter().map(|part| part.start);
+        starts.find(|start| *start >= at)
     }
 
     /// The pasted parts in full.
@@ -702,6 +746,29 @@ mod tests {
         assert_eq!(e.typed().as_deref(), Some("new \n and @s:b"));
         e.set("one @s:a two");
         assert_eq!(e.typed(), None);
+    }
+
+    /// Another program changed the text: a pasted line that is still there whole stays pasted.
+    #[test]
+    fn a_changed_text_is_compared_with_the_pasted_one_by_lines() {
+        let paste = "why? <one @s:a\ntwo\nthree @s:b  >\n@s:c";
+        for (edited, typed) in [
+            // A line deleted, the blanks at the end of another one dropped.
+            ("why? one @s:a\nthree @s:b\n@s:c", Some("why? \n\n\n\n@s:c")),
+            // Moved and indented.
+            ("    three @s:b\nwhy? @s:c", Some("    \n\nwhy? @s:c")),
+            ("one @s:a and @s:c", Some("\n and @s:c")),
+            // Changed inside, and new.
+            ("one more @s:a\nnew @s:d", None),
+        ] {
+            let mut e = with_pastes(paste);
+            e.set_edited(edited);
+            assert_eq!(e.typed().as_deref(), typed, "{edited}");
+        }
+        // Two pasted lines that share a word, now in one line.
+        let mut e = with_pastes("<x @s:a y>\n<y @s:b>");
+        e.set_edited("x @s:a y @s:b");
+        assert_eq!(e.typed().as_deref(), Some("\n"));
     }
 
     #[test]

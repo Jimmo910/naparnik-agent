@@ -5,6 +5,7 @@
 
 use naparnik_core::queue::BETWEEN;
 
+use super::complete::{Kind, Popup};
 use super::editor::clean;
 use super::{Editor, InputState};
 use crate::text;
@@ -29,8 +30,23 @@ impl InputState {
         }
     }
 
+    /// The popup of a mention next to pasted text; `None`: its `@` was pasted, and Enter must not turn
+    /// the word into the user's. A paste right behind the cursor is no part of the word to replace.
+    pub(super) fn beside_pastes(&self, mut popup: Popup) -> Option<Popup> {
+        if popup.kind == Kind::Path {
+            if self.editor.is_pasted(popup.range.start) {
+                return None;
+            }
+            if let Some(paste) = self.editor.next_pasted(self.editor.cursor()) {
+                popup.range.end = popup.range.end.min(paste);
+            }
+        }
+        Some(popup)
+    }
+
     /// Puts `messages` sent from this field back into it, in front of the draft there is. What was
-    /// pasted stays so; a folded paste comes in full: its label stands for nothing in a new text.
+    /// pasted stays so, and a message the history of this run does not know (`History::sent`) counts
+    /// as pasted; a folded paste comes in full: its label stands for nothing in a new text.
     pub(crate) fn bring_back(&mut self, messages: &[String]) {
         let mut fields: Vec<Editor> = messages.iter().map(|m| self.history.sent(m)).collect();
         if !self.is_empty() {

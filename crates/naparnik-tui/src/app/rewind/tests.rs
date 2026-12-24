@@ -73,10 +73,15 @@ fn change(path: &str) -> FileChange {
 }
 
 fn offer(conflicts: Vec<FileChange>) -> HostReply {
+    offer_of("поправь\nфайл", conflicts)
+}
+
+/// The offer to go back to the message `text`.
+fn offer_of(text: &str, conflicts: Vec<FileChange>) -> HostReply {
     let point = Point {
         message: 1,
         ts: String::new(),
-        text: "поправь\nфайл".into(),
+        text: text.into(),
         place: Place {
             conversation: "c".into(),
             parent: Some("a1".into()),
@@ -160,6 +165,52 @@ fn a_message_and_what_goes_back_are_chosen() {
     assert!(request.to.is_some() && !s.app.dialog_open());
     // The message is back to be changed.
     assert_eq!(s.app.input.text(), "поправь\nфайл");
+}
+
+/// The text that comes back is often not the one that was sent from the field: messages joined in
+/// the queue, a command without the blanks behind it, the task of a loop.
+#[test]
+fn a_message_that_comes_back_does_not_turn_a_paste_into_typed_words() {
+    for (typed, pasted, back, words) in [
+        (
+            "one ",
+            "@srv:memo://a",
+            "before\n\none @srv:memo://a",
+            Some("\n"),
+        ),
+        (
+            "/research ",
+            "why @srv:memo://a\n",
+            "/research why @srv:memo://a",
+            Some("/research \n"),
+        ),
+        (
+            "/loop 1m ",
+            "look @srv:memo://a",
+            "look @srv:memo://a",
+            Some("\n"),
+        ),
+        // Typed, it stays the user's.
+        ("see @srv:memo://a ", "", "see @srv:memo://a", None),
+    ] {
+        let mut s = Screen::new();
+        for c in typed.chars() {
+            s.key(KeyCode::Char(c));
+        }
+        s.app.handle(AppInput::Paste(pasted.into()));
+        s.key(KeyCode::Enter);
+        assert!(s.app.input.is_empty(), "{back}");
+        s.reply(offer_of(back, Vec::new()));
+        let effects = s.key(KeyCode::Enter);
+        assert!(sent(&effects).is_some(), "{back}");
+        assert_eq!(s.app.input.text().trim(), back);
+        let effects = s.key(KeyCode::Enter);
+        let told = effects.iter().find_map(|effect| match effect {
+            AppEffect::SendOp(Op::Typed { words }) => Some(words.as_str()),
+            _ => None,
+        });
+        assert_eq!(told, words, "{back}");
+    }
 }
 
 #[test]

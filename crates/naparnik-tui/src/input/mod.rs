@@ -26,8 +26,8 @@
 //! Completion: while the first word of a field starting with `/` is typed, a popup lists the
 //! matching slash commands ([`InputState::set_commands`]); for a word starting with `@` it lists
 //! matching project files ([`InputState::set_files`], from [`scan_files`]; a line under them says
-//! when the list was cut at [`MAX_FILES`]) and resources of MCP servers. Matching is by
-//! subsequence, ignoring case. While a popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
+//! when the list was cut at [`MAX_FILES`]) and resources of MCP servers. A pasted `@` opens no
+//! popup. Matching is by subsequence, ignoring case. While a popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
 //! for a command also sends, Esc closes the popup (until the text is edited again) and is not
 //! returned to the app.
 //!
@@ -298,12 +298,9 @@ impl InputState {
         self.popup = if self.dismissed || self.search.is_some() {
             None
         } else {
-            complete::popup(
-                self.editor.text(),
-                self.editor.cursor(),
-                &self.commands,
-                &self.files,
-            )
+            let (text, cursor) = (self.editor.text(), self.editor.cursor());
+            complete::popup(text, cursor, &self.commands, &self.files)
+                .and_then(|popup| self.beside_pastes(popup))
         };
     }
 
@@ -860,9 +857,11 @@ mod tests {
         s.handle_key(key(KeyCode::Right));
         s.handle_key(key(KeyCode::Tab));
         assert_eq!(shown(&s), "@src/lib.rs |tail");
-        // A paste opens the popup too, but never sends.
+        // A pasted `@` opens no popup, one typed behind it does.
         s.clear();
         s.paste("@main");
+        assert!(!s.is_popup_open());
+        typed(&mut s, " @main");
         assert!(s.is_popup_open());
     }
 
