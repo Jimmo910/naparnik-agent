@@ -104,11 +104,26 @@ impl SignedInClient {
         }
     }
 
-    /// For the connection that ends with `closed`: no message is sent after that. `rmcp` itself does not look
-    /// at it before the handshake is over, so a start that was given up would go on when its token comes.
+    /// For the connection that ends with `closed`: after that neither a message nor a request for the stream
+    /// of events is sent, only the DELETE that ends the session. `rmcp` itself does not look at it before the
+    /// handshake is over, so a start that was given up would go on when its token comes. Later `rmcp` ends the
+    /// task that asks for the stream when it closes the transport; the client does not count on that.
     pub(crate) fn until(mut self, closed: CancellationToken) -> Self {
         self.closed = closed;
         self
+    }
+
+    /// `answer`, unless the connection is closed first ([`Self::until`]): the request is dropped then. A
+    /// renewal of the sign-in that it waits for goes on, on its own task.
+    async fn unless_closed<T: Send>(
+        &self,
+        answer: impl Future<Output = Answer<T>> + Send,
+    ) -> Answer<T> {
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(StreamableHttpError::TransportChannelClosed),
+            answer = answer => answer,
+        }
     }
 
     /// The token for a request, or the one to go on with after the server has refused the token `refused`
@@ -244,14 +259,10 @@ impl StreamableHttpClient for SignedInClient {
                 limits,
             )
         });
-        tokio::select! {
-            biased;
-            () = self.closed.cancelled() => Err(StreamableHttpError::TransportChannelClosed),
-            answer = answer => answer,
-        }
+        self.unless_closed(answer).await
     }
 
-    /// Sent when the connection is closed already.
+    /// Sent when the connection is closed already, so not under [`Self::unless_closed`].
     async fn delete_session(
         &self,
         uri: Arc<str>,
@@ -296,7 +307,7 @@ impl StreamableHttpClient for SignedInClient {
         headers: Headers,
         max_sse_event_size: usize,
     ) -> Answer<BoxedSseResponse> {
-        self.request(|token| {
+        let answer = self.request(|token| {
             self.http.get_stream_with_max_sse_event_size(
                 Arc::clone(&uri),
                 session_id.clone(),
@@ -305,8 +316,8 @@ impl StreamableHttpClient for SignedInClient {
                 headers.clone(),
                 max_sse_event_size,
             )
-        })
-        .await
+        });
+        self.unless_closed(answer).await
     }
 }
 
