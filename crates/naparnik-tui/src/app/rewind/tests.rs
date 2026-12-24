@@ -167,6 +167,23 @@ fn a_message_and_what_goes_back_are_chosen() {
     assert_eq!(s.app.input.text(), "поправь\nфайл");
 }
 
+/// The title names an attached file; the message itself comes back whole.
+#[test]
+fn an_attached_file_is_named_in_the_title_and_comes_back_whole() {
+    let file = naparnik_core::attached_file("/p/g.txt", "3 груши");
+    let message = format!("{file}Сколько?");
+    let mut s = Screen::new();
+    s.reply(offer_of(&message, Vec::new()));
+    let shown = s.shown();
+    assert!(shown.contains("[вложение g.txt]Сколько?"), "{shown}");
+    assert!(
+        !shown.contains("груши") && !shown.contains("attached_file"),
+        "{shown}"
+    );
+    assert!(sent(&s.key(KeyCode::Enter)).is_some());
+    assert_eq!(s.app.input.text(), message);
+}
+
 /// The text that comes back is often not the one that was sent from the field: messages joined in
 /// the queue, a command without the blanks behind it, the task of a loop.
 #[test]
