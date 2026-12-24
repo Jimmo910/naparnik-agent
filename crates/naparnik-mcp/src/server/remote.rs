@@ -18,7 +18,7 @@ use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
 use super::stream::Streams;
 use super::{Conn, Live, McpServerState, Server, install_tls_provider};
 use crate::launch::Problem;
-use crate::oauth::{self, Address, Records};
+use crate::oauth::{self, Address, Records, SignedInClient};
 use crate::text;
 
 /// How `rmcp` words a 401 without the header that names the way to sign in.
@@ -157,6 +157,14 @@ impl Server {
         self.refused(refusal, error).await
     }
 
+    /// Why there is no list if the server has refused it with `error` and the connection was made without a
+    /// sign-in. Nothing else is over then: a server may let anybody use its tools and not its lists.
+    pub(crate) fn wants_sign_in_for_list(&self, error: &ServiceError) -> Option<String> {
+        Refusal::later(error)?;
+        let login = self.sign_in_address().map(|_| self.name());
+        Some(text::list_wants_sign_in(login))
+    }
+
     /// The refresh failed of which `rmcp` has `said` so.
     fn renewal_failed(&self, said: &str) -> Problem {
         Problem::not_renewed(self.name(), &self.renewal.failed_refresh(said))
@@ -228,10 +236,7 @@ impl Server {
         }
     }
 
-    async fn stored_sign_in(
-        &self,
-        url: &str,
-    ) -> Result<Option<rmcp::transport::auth::AuthClient<reqwest::Client>>, Problem> {
+    async fn stored_sign_in(&self, url: &str) -> Result<Option<SignedInClient>, Problem> {
         let (Some(records), Ok(address), false) =
             (&self.context.records, Address::of(url), self.has_own_key())
         else {
@@ -393,6 +398,18 @@ impl Server {
             self.sign_in_needed(&mut conn);
         }
         true
+    }
+
+    /// [`Self::lost_sign_in`] after a refused list of resources, templates or prompts, but only if the
+    /// connection was made with a sign-in: there is none to lose otherwise, and the tools work without it.
+    pub(crate) async fn list_refused(&self, error: &ServiceError, connection: usize) {
+        let signed_in = matches!(
+            &*self.conn.lock().await,
+            Conn::Live(live) if live.id == connection && live.signed_in
+        );
+        if signed_in {
+            self.lost_sign_in(error, connection).await;
+        }
     }
 
     /// Connects again after a sign-in; the warnings about its tools. Given up at any point, it leaves

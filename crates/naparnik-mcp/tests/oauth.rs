@@ -650,7 +650,8 @@ async fn a_refresh_that_hangs_at_the_list_of_tools_is_made_again() {
         script.tokens_wait = true;
     });
     let mut config = server("demo", &site.url, None);
-    config.startup_timeout = Duration::from_secs(4);
+    // Used up as a whole: only the refresh is waited for, however slow the computer is before it.
+    config.startup_timeout = Duration::from_secs(12);
     let session = start(config, tmp.path()).await;
     let McpServerState::Failed(shown) = state(&session) else {
         panic!("{:?}", state(&session));
@@ -660,7 +661,13 @@ async fn a_refresh_that_hangs_at_the_list_of_tools_is_made_again() {
     assert_eq!(stored(tmp.path()), before);
 
     // Until the server has noticed that nobody waits for the refresh: it would take the stored token away.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let noticed = async {
+        while count(&site, "token given up") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let limit = Duration::from_secs(30);
+    tokio::time::timeout(limit, noticed).await.unwrap();
     site.script(|script| script.tokens_wait = false);
     session.pick_up_sign_ins().await;
     assert_eq!(state(&session), McpServerState::Running);
@@ -700,6 +707,59 @@ async fn a_refusal_within_a_list_asks_for_a_sign_in() {
             assert_eq!(state(&session), McpServerState::Running);
             assert!(!offers.prompts().is_empty() && !offers.resources().is_empty());
         }
+    }
+}
+
+/// Several lists are refused at once for a token that is over. It is renewed once for all of them: with more
+/// renewals each would end the token of the one before, and the good sign-in would look refused.
+#[tokio::test]
+async fn lists_refused_at_once_share_one_new_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = with_pages(tmp.path()).await;
+    site.script(|script| {
+        script.over_at = Some(("resources/list", 0));
+        // So that a second renewal ends the first token before it is looked at.
+        script.latency = Duration::from_millis(300);
+    });
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&session), McpServerState::Running);
+    let status = &session.status()[0];
+    assert!(status.notes.iter().all(|note| !note.contains("вход")));
+    assert_eq!((status.resource_count, status.prompt_count), (7, 6));
+    assert_eq!(count(&site, "token refresh_token"), 1);
+}
+
+/// A server that lets anybody use its tools and wants a sign-in for its lists: the tools work without one,
+/// and the lists are named with what helps.
+#[tokio::test]
+async fn a_list_that_wants_a_sign_in_takes_no_tools_away() {
+    const LISTS: &[&str] = &["resources/list", "resources/templates/list", "prompts/list"];
+    for challenge in [Challenge::Full, Challenge::Missing] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = OAuthScript {
+            protected: LISTS,
+            challenge,
+            tools: McpScript {
+                offers: Some(0),
+                ..McpScript::default()
+            },
+            ..OAuthScript::default()
+        };
+        let site = OAuthMcpServer::start(script).await.unwrap();
+        let session = start(server("demo", &site.url, None), tmp.path()).await;
+        assert_eq!(state(&session), McpServerState::Running, "{challenge:?}");
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        let notes = session.status()[0].notes.join("\n");
+        for list in ["ресурсов", "шаблонов адресов", "запросов"] {
+            let why = "сервер отдаёт его только после входа: /mcp login demo";
+            let note = format!("не удалось получить список {list}: {why}");
+            assert!(notes.contains(&note), "{notes}");
+        }
+        // The user does so: everything is there.
+        sign_in(&session).await.unwrap();
+        let status = &session.status()[0];
+        assert_eq!((status.resource_count, status.prompt_count), (7, 6));
+        assert!(status.notes.iter().all(|note| !note.contains("вход")));
     }
 }
 

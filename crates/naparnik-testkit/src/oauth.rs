@@ -4,7 +4,7 @@
 //! `/mcp` is [`ScriptedMcpServer`] behind a bearer token: 401 with a challenge without the valid one.
 //! The tokens are `fake-access-<n>` and `fake-refresh-<n>`; a refresh token is good once and only for the
 //! client it was given to. Every registration makes a new client `fake-client-<n>`. The log has
-//! `register`, `authorize <client>`, `token <grant>`, `mcp <Authorization header or none>` and the lines
+//! `register`, `authorize <client>`, `token <grant>`, `token given up`, `mcp <Authorization header or none>` and the lines
 //! of the scripted server.
 
 use std::convert::Infallible;
@@ -52,6 +52,10 @@ pub struct OAuthScript {
     /// The access token is over at the request with this method of the protocol (`tools/list`) that comes
     /// after so many others with it; once.
     pub over_at: Option<(&'static str, usize)>,
+    /// Only requests with these methods need a token; none named: every request does.
+    pub protected: &'static [&'static str],
+    /// How long `/mcp` takes before it looks at the token.
+    pub latency: Duration,
     /// What `/mcp` does with a request, whoever asks.
     pub answers: Answers,
     /// What a 401 of `/mcp` says about the way to sign in.
@@ -132,6 +136,8 @@ impl Default for OAuthScript {
             tokens_wait: false,
             refresh: Refresh::Normally,
             over_at: None,
+            protected: &[],
+            latency: Duration::ZERO,
             answers: Answers::Normally,
             challenge: Challenge::Full,
             tools: McpScript::default(),
@@ -167,18 +173,28 @@ impl State {
         })
     }
 
-    /// A request of the protocol with the body `body` has come ([`OAuthScript::over_at`]).
-    fn asked(&mut self, body: &[u8]) {
+    /// A request with the method `asked` has come ([`OAuthScript::over_at`]).
+    fn asked(&mut self, asked: &Value) {
         let Some((method, before)) = self.script.over_at else {
             return;
         };
-        let asked: Value = serde_json::from_slice(body).unwrap_or_default();
-        if asked["method"] != method {
+        if asked != method {
             return;
         }
         self.script.over_at = before.checked_sub(1).map(|before| (method, before));
         if before == 0 {
             self.access = None;
+        }
+    }
+}
+
+/// Logs a request for a token that the client gives up while it waits; `None`: it waits no longer.
+struct GivenUp<'a>(Option<&'a McpLog>);
+
+impl Drop for GivenUp<'_> {
+    fn drop(&mut self) {
+        if let Some(log) = self.0 {
+            log.push("token given up");
         }
     }
 }
@@ -425,9 +441,13 @@ impl Site {
         let (parts, body) = request.into_parts();
         let body = body.collect().await.map(|body| body.to_bytes());
         let body = body.unwrap_or_default();
+        let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let method = &asked["method"];
+        let latency = self.state().script.latency;
+        tokio::time::sleep(latency).await;
         let (script, wanted) = {
             let mut state = self.state();
-            state.asked(&body);
+            state.asked(method);
             let wanted = state.access.as_ref().map(|token| format!("Bearer {token}"));
             (state.script.clone(), wanted)
         };
@@ -438,7 +458,8 @@ impl Site {
             }
             Answers::Normally | Answers::Stalled | Answers::OnlyRefusals => {}
         }
-        if given.is_none() || given != wanted {
+        let open = !script.protected.is_empty() && !script.protected.iter().any(|m| method == m);
+        if !open && (given.is_none() || given != wanted) {
             return Ok(self.unauthorized(script.challenge));
         }
         while self.state().script.answers == Answers::OnlyRefusals {
@@ -496,9 +517,11 @@ impl Site {
     async fn token(&self, form: &[(String, String)]) -> Answer {
         let grant = field(form, "grant_type");
         self.log.push(&format!("token {grant}"));
+        let mut given_up = GivenUp(Some(&self.log));
         while self.state().script.tokens_wait {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        given_up.0 = None;
         let mut state = self.state();
         let (client, verifier) = (field(form, "client_id"), field(form, "code_verifier"));
         if !verifier.is_empty() {

@@ -354,7 +354,9 @@ impl Server {
             End::Late(why, None) => why.clone(),
             End::Failed(error) => match self.not_renewed(error) {
                 Some(problem) => problem.screen,
-                None => self.said(error),
+                None => self
+                    .wants_sign_in_for_list(error)
+                    .unwrap_or_else(|| self.said(error)),
             },
         };
         let what = if list.items.is_empty() { none } else { part };
@@ -401,12 +403,22 @@ impl Server {
         Ok(list)
     }
 
-    /// The server has refused to go on with `list` of the connection `id`, and a sign-in helps: the
-    /// connection is closed then, as after a call.
+    /// The server has refused to go on with `list` of the connection `id`: if that was made with a sign-in,
+    /// the sign-in is over, and the connection is closed as after a call.
     async fn check_refusal<T>(&self, list: &List<T>, id: usize) {
         if let End::Failed(error) = &list.end {
-            self.lost_sign_in(error, id).await;
+            self.list_refused(error, id).await;
         }
+    }
+
+    /// Whether the user is told that there are no templates. Many servers with resources know none: that is
+    /// no problem to tell.
+    fn tells_of(&self, templates: &List<rmcp::model::ResourceTemplate>) -> bool {
+        let refused = match &templates.end {
+            End::Failed(error) => self.wants_sign_in_for_list(error).is_some(),
+            _ => false,
+        };
+        refused || !templates.items.is_empty()
     }
 
     async fn read_resources(&self, peer: &Peer<RoleClient>, id: usize) -> Taken<Resource> {
@@ -429,13 +441,15 @@ impl Server {
         self.check_refusal(&templates, id).await;
         let mut notes = Vec::new();
         notes.extend(self.missing(&resources, text::NO_RESOURCE_LIST, text::PART_OF_RESOURCES));
-        // Many servers with resources know no templates: that is no problem to tell.
-        let known = Some(&templates).filter(|list| !list.items.is_empty());
-        notes.extend(known.and_then(|list| self.missing(list, "", text::PART_OF_TEMPLATES)));
+        if self.tells_of(&templates) {
+            let (none, part) = (text::NO_TEMPLATE_LIST, text::PART_OF_TEMPLATES);
+            notes.extend(self.missing(&templates, none, part));
+        }
         if matches!(resources.end, End::Cut) || matches!(templates.end, End::Cut) {
             notes.push(text::resources_cut(MAX_RESOURCES, MAX_TEMPLATES));
         }
         let cut = resources.is_part() || templates.is_part();
+        let unread = resources.is_unread();
         let found = resources.items.into_iter().map(|r| self.resource(r));
         let mut items: Vec<Resource> = found
             .chain(templates.items.into_iter().map(|t| self.template(t)))
@@ -445,7 +459,10 @@ impl Server {
         if items.len() < before {
             notes.push(text::bad_addresses(before - items.len()));
         }
-        self.taken(items, cut, &notes)
+        Taken {
+            unread,
+            ..self.taken(items, cut, &notes)
+        }
     }
 
     async fn read_prompts(&self, peer: &Peer<RoleClient>, id: usize) -> Taken<Prompt> {

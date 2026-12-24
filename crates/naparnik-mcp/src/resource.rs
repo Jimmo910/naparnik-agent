@@ -99,6 +99,8 @@ fn list_for_model(server: &str, offered: &Offered) -> String {
     let more = resources.items.len() > MAX_LISTED || resources.cut;
     let note = if resources.reading {
         Some(model_text::STILL_READ)
+    } else if resources.items.is_empty() && resources.unread {
+        Some(model_text::NOT_LISTED)
     } else if resources.items.is_empty() {
         Some(model_text::NONE_LISTED)
     } else {
@@ -327,6 +329,9 @@ struct Named<'a> {
     server: &'a Arc<Server>,
     address: &'a str,
     refused: Option<Failure>,
+    /// A punctuation mark behind it was left out, though the list did not come that says whether it is a
+    /// part of the address.
+    guessed: bool,
 }
 
 impl Server {
@@ -380,6 +385,7 @@ impl Offers {
                     server,
                     address,
                     refused,
+                    guessed: address != word && server.offered().resources.unread,
                 });
             }
         }
@@ -430,6 +436,10 @@ async fn attach(resource: &mut Named<'_>, max_chars: usize, out: &mut Attached) 
         }
     };
     out.events.push(event);
+    if resource.guessed {
+        let message = text::address_guessed(&what);
+        out.events.push(Event::Warning { message });
+    }
     out.text.push('\n');
     out.text
         .push_str(&model_text::resource(server.name(), address, &text));

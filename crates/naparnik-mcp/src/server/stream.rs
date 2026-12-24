@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rmcp::transport::common::client_side_sse::SseRetryPolicy;
 
-/// Attempts in a row, about five minutes with the pauses before them.
+/// Attempts in a row. The pauses before them alone take five minutes.
 const MAX_ATTEMPTS: usize = 10;
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);

@@ -29,6 +29,8 @@ pub(crate) const MORE_RESOURCES: &str =
     "(there are more resources than listed; one that is not listed can be read by its address)";
 pub(crate) const NO_RESOURCES: &str = "the server offers no resources or is not connected";
 pub(crate) const NONE_LISTED: &str = "(none listed; a resource can be read by its address)";
+pub(crate) const NOT_LISTED: &str =
+    "(the server did not give this list; a resource can be read by its address)";
 pub(crate) const LIST_CANCELLED: &str = "the call was interrupted by the user";
 /// The server did not send the list within the time of a call.
 pub(crate) const STILL_READ: &str = "(the server is still sending this list: resources may be missing \

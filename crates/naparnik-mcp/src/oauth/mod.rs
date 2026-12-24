@@ -6,6 +6,7 @@
 //! Only the user starts a sign-in (`/mcp login`, `naparnik mcp login`): no tool does.
 
 mod attempt;
+mod client;
 mod listener;
 mod renewal;
 mod requests;
@@ -16,13 +17,14 @@ use std::sync::Arc;
 
 use naparnik_core::proxy::ProxyChoice;
 use reqwest::Url;
-use rmcp::transport::auth::{AuthClient, AuthError, OAuthClientConfig};
+use rmcp::transport::auth::{AuthError, OAuthClientConfig};
 use rmcp::transport::{AuthorizationManager, WWWAuthenticateParams};
 
 use crate::line::MAX_SAID_CHARS;
 use crate::secrets::Secrets;
 use crate::text;
 pub(crate) use attempt::sign_in;
+pub(crate) use client::SignedInClient;
 pub(crate) use renewal::{Failure, Renewal};
 use requests::GuardedHttp;
 pub(crate) use requests::mcp_client;
@@ -144,7 +146,7 @@ pub(crate) async fn signed_in(
     secrets: &Secrets,
     proxy: &Arc<ProxyChoice>,
     renewal: &Renewal,
-) -> Result<Option<AuthClient<reqwest::Client>>, String> {
+) -> Result<Option<SignedInClient>, String> {
     renewal.forget();
     let Some(record) = records.load(address)? else {
         return Ok(None);
@@ -170,7 +172,7 @@ pub(crate) async fn signed_in(
         configured.map_err(|e| failed(&e, secrets))?;
     }
     let client = mcp_client(proxy)?;
-    Ok(Some(AuthClient::new(client, manager)))
+    Ok(Some(SignedInClient::new(client, manager)))
 }
 
 #[cfg(test)]

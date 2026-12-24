@@ -58,6 +58,7 @@ pub(crate) const NO_PIPES: &str = "нет каналов stdin/stdout/stderr д�
 
 // Resources and prompts.
 pub(crate) const NO_RESOURCE_LIST: &str = "не удалось получить список ресурсов";
+pub(crate) const NO_TEMPLATE_LIST: &str = "не удалось получить список шаблонов адресов";
 pub(crate) const NO_PROMPT_LIST: &str = "не удалось получить список запросов";
 // Some pages of a list came, a later one did not.
 pub(crate) const PART_OF_RESOURCES: &str = "список ресурсов неполный";
@@ -85,6 +86,13 @@ pub(crate) fn server_state(server: &str, state: &str) -> String {
 /// Whether the punctuation mark at the end of an address is a part of it only the list says.
 pub(crate) const ADDRESS_UNCLEAR: &str = "список ресурсов ещё читается, и пока неизвестно, входит ли \
      знак в конце в адрес. Возьмите адрес в кавычки: @\"сервер:адрес\"";
+/// The list did not come: `address` was read without the punctuation mark behind it.
+pub(crate) fn address_guessed(address: &str) -> String {
+    format!(
+        "список ресурсов сервера неполон, поэтому знак препинания после {address} не считается частью \
+         адреса. Если это часть адреса, возьмите его в кавычки: @\"сервер:адрес\""
+    )
+}
 pub(crate) const EMPTY_PROMPT: &str = "сервер вернул пустой запрос, отправлять нечего";
 /// The list of prompts is still being read, and the one the user calls is not in it yet.
 pub(crate) fn prompts_not_in_time(server: &str, secs: u64) -> String {
@@ -173,6 +181,12 @@ pub(crate) fn needs_sign_in(server: &str) -> String {
         "нужен вход: /mcp login {server} (или в терминале naparnik mcp login {server}, а в открытой \
          сессии потом /mcp)"
     )
+}
+/// Why a list was not given; `login`: the name of the server, if one can try to sign in to it.
+pub(crate) fn list_wants_sign_in(login: Option<&str>) -> String {
+    let how = login.map(|server| format!(": /mcp login {server}"));
+    let how = how.unwrap_or_default();
+    format!("сервер отдаёт его только после входа{how}")
 }
 /// The sign-in ended while a call ran.
 pub(crate) fn signed_out(server: &str) -> String {

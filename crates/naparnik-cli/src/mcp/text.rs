@@ -18,6 +18,8 @@ pub const MCP_RESOURCES_HINT: &str = "Приложить ресурс к соо�
 pub const MCP_RESOURCES_CUT: &str = "у сервера есть и другие ресурсы, они доступны по адресу";
 pub const MCP_NONE_LISTED: &str =
     "в списке сервера ресурсов нет; если адрес известен, ресурс можно приложить по нему";
+pub const MCP_NOT_LISTED: &str = "сервер не отдал список, причину покажет /mcp; если адрес известен, \
+     ресурс можно приложить по нему";
 pub const MCP_LIST_READING: &str = "список ещё читается, повторите команду позже";
 pub fn more_resources(rest: usize) -> String {
     format!("и ещё {rest}; больше строк покажет /mcp resources <сервер>")

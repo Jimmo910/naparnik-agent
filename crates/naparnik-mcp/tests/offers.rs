@@ -298,13 +298,21 @@ async fn scripted(lists: OfferLists, extra: usize) -> McpHttpServer {
 /// The capability counts, not the list: a known address is asked for.
 #[tokio::test]
 async fn a_server_that_lists_no_resources_is_read_by_address() {
-    for lists in [OfferLists::Empty, OfferLists::Broken] {
+    for (lists, said) in [
+        (OfferLists::Empty, "none listed"),
+        (OfferLists::Broken, "did not give this list"),
+    ] {
         let site = scripted(lists, 0).await;
         let manager = start(&site).await;
         assert_eq!(manager.status()[0].resource_count, 0);
         let tool = resource_tool(&manager).unwrap();
         let list = tool.run(json!({"server": "demo"}), &ctx()).await;
-        assert!(list.text.contains("none listed"), "{}", list.text);
+        assert!(list.text.contains(said), "{}", list.text);
+        // Whether the mark is a part of the address nobody can say without the list.
+        let marked = manager.offers().attach("@demo:memo://note/1!", 1000).await;
+        assert!(marked.text.contains("note 1"), "{marked:?}");
+        let doubted = format!("{:?}", marked.events).contains("в кавычки");
+        assert_eq!(doubted, lists == OfferLists::Broken, "{marked:?}");
         let known = json!({"server": "demo", "address": "memo://readme"});
         assert_eq!(tool.precheck(&known, &ctx()).await, None);
         let output = read(&tool, "memo://readme").await;

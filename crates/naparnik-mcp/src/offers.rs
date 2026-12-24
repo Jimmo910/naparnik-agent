@@ -34,6 +34,8 @@ pub struct ServerResources {
     pub resources: Vec<Resource>,
     /// The server has more than is taken from it, or not all of its list could be read.
     pub cut: bool,
+    /// The end of the list did not come: without resources it is not empty but unknown.
+    pub unread: bool,
     /// The list is still being read.
     pub reading: bool,
 }
@@ -272,6 +274,7 @@ impl McpManager {
                 server: server.name().to_owned(),
                 resources: offered.resources.items.clone(),
                 cut: offered.resources.cut,
+                unread: offered.resources.unread,
                 reading: offered.resources.reading,
             })
         };
