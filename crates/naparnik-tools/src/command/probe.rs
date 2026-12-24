@@ -3,18 +3,20 @@
 //! `naparnik_core::sandbox::ProbeRunner`).
 
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use naparnik_core::config::SandboxMode;
+use naparnik_core::sandbox::loader_env::is_loader_env;
 use naparnik_core::sandbox::{
     self, CommandSandbox, ProbeOutput, ProbeRunner, SandboxBackend, SandboxPolicy,
 };
 use tokio::process::Command;
 
-use super::process::env_var;
+use super::process::{env_var, env_vars};
 use crate::text;
 
 /// How long one program of a probe may take; one that takes longer has failed. Generous: a cold
@@ -65,16 +67,34 @@ fn timed_out(limit: Duration) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, why)
 }
 
+/// The variables of the dynamic loader among `vars`.
+fn loader_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(String, OsString)> {
+    vars.filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, _)| is_loader_env(name))
+        .collect()
+}
+
+/// `program` without the key and its pipe's marker, like every child of the program, and without
+/// `loader_vars`: it sets a sandbox up.
+fn launcher(program: &str, loader_vars: &[(String, OsString)]) -> Command {
+    let mut cmd = Command::new(program);
+    let loader = loader_vars.iter().map(|(name, _)| name.as_str());
+    for name in naparnik_core::tool::SCRUBBED_ENV
+        .iter()
+        .copied()
+        .chain(loader)
+    {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// Runs `argv`; what has not ended within `limit` is killed.
 fn run_within(argv: &[String], limit: Duration) -> io::Result<ProbeOutput> {
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     };
-    let mut cmd = Command::new(program);
-    // Like every child of the program: without the key and its pipe's marker.
-    for name in naparnik_core::tool::SCRUBBED_ENV {
-        cmd.env_remove(name);
-    }
+    let mut cmd = launcher(program, &loader_vars(env_vars()));
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -104,7 +124,8 @@ fn run_within(argv: &[String], limit: Duration) -> io::Result<ProbeOutput> {
 /// The sandbox backend of this OS for `policy` (`bwrap` from its fixed locations or this
 /// process's `PATH`, never from the project root or a write root of `policy`; masking the
 /// sockets this process's environment names: `sandbox::bwrap::masks::from_env`; on Linux with this
-/// program for the second layer: `sandbox::bwrap::landlock`).
+/// program for the second layer: `sandbox::bwrap::landlock`; the loader's variables of this process
+/// reach only the commands: `sandbox::loader_env`).
 ///
 /// On Windows the user has to switch it on (`[sandbox] windows`).
 pub fn platform_backend(policy: &SandboxPolicy) -> Arc<dyn SandboxBackend> {
@@ -117,7 +138,8 @@ pub fn platform_backend(policy: &SandboxPolicy) -> Arc<dyn SandboxBackend> {
     let home = sandbox::home_dir();
     let masks = sandbox::bwrap::masks::from_env(&env_var, home.as_deref(), &policy.write_roots);
     let own = std::env::current_exe().ok();
-    sandbox::platform_backend(env_var("PATH").as_deref(), &untrusted, masks, own)
+    let loader = loader_vars(env_vars());
+    sandbox::platform_backend(env_var("PATH").as_deref(), &untrusted, masks, own, loader)
 }
 
 /// The session's command sandbox: the backend of this OS, probed once here. Commands see the
@@ -216,6 +238,22 @@ mod tests {
             }
             assert_said_at_the_start(&sandbox, "did not end in time");
         }
+    }
+
+    /// A probe starts a launcher of the sandbox: none of the loader's variables goes along.
+    #[test]
+    fn a_probe_starts_without_the_variables_of_the_loader() {
+        let vars = [("LD_PRELOAD", "/p/a.so"), ("PATH", "/bin")]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let loader = loader_vars(vars.into_iter());
+        assert_eq!(
+            loader,
+            [("LD_PRELOAD".to_owned(), OsString::from("/p/a.so"))]
+        );
+        let cmd = launcher("true", &loader);
+        let removed: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(removed.contains(&(std::ffi::OsStr::new("LD_PRELOAD"), None)));
+        assert!(removed.iter().all(|(name, _)| *name != "PATH"));
     }
 
     #[test]

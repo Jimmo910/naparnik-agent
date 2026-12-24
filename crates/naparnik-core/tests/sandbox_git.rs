@@ -98,7 +98,7 @@ fn fixture(test: &str, repo: bool) -> Option<Fixture> {
         settings: &SandboxSettings::default(),
     });
     let path = std::env::var_os("PATH");
-    let backend = platform_backend(path.as_deref(), &[], Vec::new(), None);
+    let backend = platform_backend(path.as_deref(), &[], Vec::new(), None, Vec::new());
     match backend.probe(&Runner) {
         Availability::Available => Some(Fixture {
             _tmp: tmp,

@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use super::EnvSource;
 use super::pins::{FilePins, changed_file};
+use crate::sandbox::loader_env::is_loader_env;
 use crate::text;
 use crate::tool::SCRUBBED_ENV;
 
@@ -29,11 +30,6 @@ pub const RESERVED_MCP_SERVER_NAMES: &[&str] = &["syntax-checker", "knowledge-hu
 pub const DEFAULT_MCP_STARTUP_TIMEOUT_SEC: u64 = 10;
 /// Default of `tool_timeout_sec`.
 pub const DEFAULT_MCP_TOOL_TIMEOUT_SEC: u64 = 60;
-
-/// Variables that make the C library load code or change how it works ([`check_no_loader`]).
-const LOADER_ENV: [&str; 2] = ["GCONV_PATH", "GLIBC_TUNABLES"];
-/// The same for the dynamic loaders of Linux and macOS; `Malloc`: the logs of macOS's allocator.
-const LOADER_ENV_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "Malloc"];
 
 /// A server name: `[a-z0-9-]+`, not one of [`RESERVED_MCP_SERVER_NAMES`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -474,17 +470,13 @@ fn check_no_scrubbed(field: &str, table: &BTreeMap<String, EnvTemplate>) -> Resu
 }
 
 /// With `sandbox = true` the program of the sandbox starts first, outside of it and with the
-/// environment of the server: no variable of `env` may load code into it ([`LOADER_ENV`]) or make
-/// it write files ([`LOADER_ENV_PREFIXES`]). Compared with the case, as Linux and macOS do; Windows
-/// has no sandbox. A name with `=` would set the variable before the `=`.
+/// environment of the server: no variable of `env` may load code into it or make it write files
+/// ([`is_loader_env`]). Windows has no sandbox. A name with `=` would set the variable before the `=`.
 fn check_no_loader(
     env: &BTreeMap<String, EnvTemplate>,
     sandbox: Option<bool>,
 ) -> Result<(), String> {
-    let acts = |key: &&String| {
-        let name = key.split('=').next().unwrap_or_default();
-        LOADER_ENV.contains(&name) || LOADER_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
-    };
+    let acts = |key: &&String| is_loader_env(key.split('=').next().unwrap_or_default());
     match env.keys().find(acts) {
         Some(name) if sandbox == Some(true) => {
             Err(format!("env: {name}: {}", text::MCP_LOADER_VAR))

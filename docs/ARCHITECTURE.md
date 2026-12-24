@@ -435,7 +435,7 @@ bwrap защищает существующие пути. Настройки з�
   `CommandSandbox::problem()` отдаёт его `naparnik doctor` и `/status all`
   строкой "Песочница не запустит ни одной команды этого проекта: …"; ту же строку о пробном запуске,
   не завершившемся в срок, об узком виде и о фильтре сокетов даёт `start_warnings`.
-  `platform_backend(PATH, untrusted, socket_masks)`: macOS -
+  `platform_backend(PATH, untrusted, socket_masks, own_program, loader_vars)`: macOS -
   `seatbelt::SeatbeltBackend`, Linux - `bwrap::BwrapBackend::find` с дополнительными масками
   сокетов (`bwrap::masks::from_env`), Windows - `UnavailableBackend`;
   механизм Windows создаёт `naparnik_tools::command::platform_backend`, если `[sandbox] windows = true`. Ядро процессов не запускает (флаг `noexec`): механизм строит список
@@ -590,7 +590,15 @@ bwrap защищает существующие пути. Настройки з�
   версия 1 (запрещает переименования между каталогами) или программа не видна в песочнице - команды идут без слоя,
   `doctor` и `/status all` называют причину; о пробе слоя, не завершившейся в срок (`Status::TimedOut`), сессия
   ещё и предупреждает при запуске (`SandboxBackend::start_warning`). Слоя нет и тогда, когда файл программы
-  сменился посреди сессии. Новый `.git` и голый
+  сменился посреди сессии. Переменные загрузчика (`sandbox::loader_env`: `LD_*`, `GCONV_PATH`, `GLIBC_TUNABLES` и
+  остальные из списка, общего с `check_no_loader` серверов MCP) не получает ни одна программа, которая работает до
+  полной изоляции: `/bin/sh` с фильтром, `bwrap`, сама программа со слоем Landlock и пробы. Их убирает каждый, кто
+  запускает обёрнутую команду (`CommandSandbox::hides_env`: `run_command`, проверки, хуки, `/diff`, серверы MCP).
+  Значения идут в переменных `NAPARNIK_PASS_<имя>` (`CommandSandbox::launcher_env`), а прежние имена возвращает
+  последний шаг: `sh -c 'export …; exec "$@"'`, который становится командой. Не через `bwrap --setenv`: аргументы
+  процесса видны другим пользователям компьютера. Без таких переменных этого шага нет. Переменная, скрытая
+  политикой, и переменная с именем не из букв, цифр и `_` до команды не доходят. В macOS `DYLD_*` для
+  `/usr/bin/sandbox-exec` убирает система, а своих программ до профиля там нет. Новый `.git` и голый
   репозиторий bwrap запретить не может (точка монтирования над отсутствующим путём осталась бы у
   пользователя); их находит наблюдение за репозиториями `bwrap::repo_watch`: вокруг каждой
   команды в песочнице (`SandboxBackend::command_starts` / `command_ended`, в инструментах -
@@ -761,9 +769,9 @@ bwrap защищает существующие пути. Настройки з�
   `home_write_deny`), только при активной песочнице.
 - Запуск (`naparnik-tools::command::sandboxed::launch`, общий для `run_command` и проверок): вызов с
   одобренным `unsandboxed` идёт без песочницы и сбрасывает кэш обхода (`files_changed`); иначе решает
-  `prepare`. Для обёрнутой команды `Launch::Wrapped { argv, hidden_env }`: `hidden_env` - имена
-  переменных этого процесса, которые `policy.hides_env` скрывает (имя не в UTF-8 не проверяется и
-  остаётся); `scrub_env()` = `SCRUBBED_ENV` (`NAPARNIK_API_KEY`, `NAPARNIK_API_KEY_FILE`, `NAPARNIK_KEY_FD`, у любой
+  `prepare`. Для обёрнутой команды `Launch::Wrapped { argv, hidden_env, launcher_env }`: `hidden_env` - имена
+  переменных этого процесса, которые скрывает `CommandSandbox::hides_env` (правила политики и переменные
+  загрузчика у bwrap; имя не в UTF-8 не проверяется и остаётся), `launcher_env` - что добавить взамен; `scrub_env()` = `SCRUBBED_ENV` (`NAPARNIK_API_KEY`, `NAPARNIK_API_KEY_FILE`, `NAPARNIK_KEY_FD`, у любой
   команды) + `hidden_env`. Там же, где они убираются (`process::configure`), добавляется
   `core.quotePath=false` для git (`command::git_env`: следующий номер `GIT_CONFIG_*`, заданные
   пользователем остаются), а в песочнице ещё `GOCACHE` в каталоге сессии (`command::go_env`,

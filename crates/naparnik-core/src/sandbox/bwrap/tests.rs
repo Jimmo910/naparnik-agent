@@ -792,6 +792,37 @@ fn commands_without_the_network_start_with_the_socket_filter() {
     assert!(!args.contains(&"--seccomp".to_owned()));
 }
 
+/// The variables of the dynamic loader are in no argument, only their names in the shell that
+/// becomes the command after everything else; the mounts are those of the command itself.
+#[cfg(unix)]
+#[test]
+fn the_command_gets_the_variables_of_the_loader_last() {
+    use std::ffi::OsString;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let policy = SandboxPolicy {
+        project_root: base.join("proj"),
+        network: true,
+        ..SandboxPolicy::default()
+    };
+    let program = Some(PathBuf::from("/usr/bin/bwrap"));
+    let backend = BwrapBackend::with_program(program).with_tmp_base(base);
+    let argv = strings(&["true", "a b"]);
+    let before = backend.wrap(&policy, &argv).unwrap();
+    let vars = vec![("LD_AUDIT".to_owned(), OsString::from("/p/a.so"))];
+    let backend = backend.with_loader_vars(vars);
+    let args = backend.wrap(&policy, &argv).unwrap();
+    let end = args.iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(args[..=end], before[..=end]);
+    let script = "export LD_AUDIT=\"$NAPARNIK_PASS_LD_AUDIT\"; \
+                  unset NAPARNIK_PASS_LD_AUDIT; exec \"$@\"";
+    let expected = strings(&["sh", "-c", script, "sh", "true", "a b"]);
+    assert_eq!(args[end + 1..], expected);
+    assert!(!args.iter().any(|arg| arg.contains("/p/a.so")), "{args:?}");
+    assert!(backend.keeps_from_launcher("LD_AUDIT"));
+    assert!(!backend.keeps_from_launcher("NAPARNIK_PASS_LD_AUDIT"));
+}
+
 /// A socket in the project (from the cached scan) and one in another write root are masked
 /// without the network. A file that took a socket's place stays visible, and `TMPDIR` around the
 /// project does not walk the project again.

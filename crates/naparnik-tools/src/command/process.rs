@@ -72,6 +72,8 @@ pub(crate) struct Request<'a> {
     pub(crate) max_chars: usize,
     /// Environment variables the command must not inherit ([`SCRUBBED_ENV`] for real runs).
     pub(crate) scrub_env: &'a [&'a str],
+    /// Set after that: what the sandbox gives its programs for the command inside.
+    pub(crate) launcher_env: &'a [(String, OsString)],
     /// Where a sandboxed command keeps what the next one needs ([`go_env`]).
     pub(crate) session_dir: Option<&'a Path>,
     /// The timeout does not apply while this is in the background.
@@ -276,6 +278,9 @@ fn configure(
     };
     for name in req.scrub_env {
         command.env_remove(name);
+    }
+    for (name, value) in req.launcher_env {
+        command.env(name, value);
     }
     let go_cache = go_env::build_cache(env_var(go_env::VAR).as_deref(), req.session_dir);
     command
@@ -599,6 +604,7 @@ mod tests {
                     timeout: Duration::from_secs(10),
                     max_chars: 1000,
                     scrub_env,
+                    launcher_env: &[],
                     session_dir: None,
                     job: None,
                     streams: None,

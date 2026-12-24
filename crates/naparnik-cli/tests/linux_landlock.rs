@@ -8,6 +8,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::linux::net::SocketAddrExt as _;
@@ -136,6 +137,40 @@ fn the_layer_is_used_exactly_where_the_kernel_has_it() {
     assert_eq!(argv.iter().any(|arg| arg == CHILD_ARG), version >= 2);
     let (ok, out) = s.run(&s.layered, "echo made > file && cat file");
     assert!(ok && out == "made\n", "{out}");
+}
+
+/// `bwrap` and our program start without the variables of the loader, with the layer and without:
+/// of a library that is not there only the command inside complains, once.
+#[test]
+fn only_the_command_gets_the_variables_of_the_loader() {
+    let Some(s) = stand(false) else { return };
+    let missing = "/nonexistent/naparnik-test.so";
+    let script = "echo \"value=$LD_PRELOAD\"";
+    let start = |argv: &[String], vars: &[(String, OsString)]| {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).current_dir(&s.project);
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().unwrap();
+        let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&out.stderr));
+        said
+    };
+    let complaints = |said: &str| said.matches("cannot be preloaded").count();
+    let argv = ["sh", "-c", script].map(str::to_owned);
+    let vars = vec![("LD_PRELOAD".to_owned(), OsString::from(missing))];
+    let plain = start(&argv, &vars);
+    if cfg!(target_env = "gnu") {
+        assert_eq!(complaints(&plain), 1, "{plain}");
+    }
+    for backend in [&s.layered, &s.plain] {
+        let backend = backend.clone().with_loader_vars(vars.clone());
+        let wrapped = backend.wrap(&s.policy, &argv).unwrap();
+        let said = start(&wrapped, &backend.launcher_env(&s.policy));
+        assert!(said.contains(&format!("value={missing}")), "{said}");
+        assert_eq!(complaints(&said), complaints(&plain), "{said}");
+    }
 }
 
 /// The gap the layer closes: a named pipe on a read-only mount opens for writing.

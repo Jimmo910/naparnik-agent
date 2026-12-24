@@ -120,7 +120,7 @@ fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
         trust_changed: ctx.config.trust_change.is_some(),
         env: Arc::new(SystemEnv),
         trusted_files: ctx.config.trusted_files.clone(),
-        hidden_env: naparnik_tools::command::hidden_variables(&sandbox.policy()),
+        hidden_env: naparnik_tools::command::hidden_variables(&sandbox),
         sandbox,
     };
     async move {

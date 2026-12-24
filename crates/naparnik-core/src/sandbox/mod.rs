@@ -24,6 +24,7 @@
 pub mod bwrap;
 pub mod git;
 pub mod git_config;
+pub mod loader_env;
 pub mod policy;
 pub mod scan_cache;
 pub mod seatbelt;
@@ -31,7 +32,7 @@ mod seen;
 mod watch;
 pub mod windows;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -211,6 +212,18 @@ pub trait SandboxBackend: Send + Sync + fmt::Debug {
     /// existing secret files, [`SandboxPolicy::project_secrets`]).
     fn wrap(&self, policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError>;
 
+    /// What [`Self::wrap`] returns must start without the variable `name`: it would act on the
+    /// programs that set the sandbox up (bwrap: [`loader_env`]). By default none is such.
+    fn keeps_from_launcher(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Variables to start what [`Self::wrap`] returns with, besides the inherited ones: the values of
+    /// [`Self::keeps_from_launcher`] for the command inside. By default none.
+    fn launcher_env(&self, _policy: &SandboxPolicy) -> Vec<(String, OsString)> {
+        Vec::new()
+    }
+
     /// Whether `policy` can be applied at all before any command is wrapped (a refusal every
     /// command would get: a write root of `/`, a symlink bwrap cannot protect); for
     /// `naparnik doctor`. By default nothing is wrong.
@@ -361,13 +374,15 @@ pub fn documents_dir() -> Option<PathBuf> {
 /// value of `PATH`; never a program inside `untrusted`: the project root and the write roots of
 /// [`SandboxPolicy::write_roots`]; masking `socket_masks` too without the network: the sockets
 /// named by this process's environment, [`bwrap::masks::from_env`]; `own_program`, this program's
-/// file, applies the second layer, [`bwrap::landlock`]); Windows: none
+/// file, applies the second layer, [`bwrap::landlock`]; `loader_vars`, the variables of this
+/// process's environment [`loader_env::is_loader_env`] names, reach only the commands); Windows: none
 /// (the one of [`windows`] is made by `naparnik_tools::command` when it is switched on).
 pub fn platform_backend(
     path: Option<&OsStr>,
     untrusted: &[PathBuf],
     socket_masks: Vec<PathBuf>,
     own_program: Option<PathBuf>,
+    loader_vars: Vec<(String, OsString)>,
 ) -> Arc<dyn SandboxBackend> {
     if cfg!(target_os = "macos") {
         return Arc::new(seatbelt::SeatbeltBackend::default());
@@ -375,6 +390,7 @@ pub fn platform_backend(
     if cfg!(target_os = "linux") {
         let backend = bwrap::BwrapBackend::find(path, untrusted);
         let backend = backend.with_more_socket_masks(socket_masks);
+        let backend = backend.with_loader_vars(loader_vars);
         return Arc::new(backend.with_landlock(own_program));
     }
     let reason = if cfg!(windows) {
@@ -644,6 +660,19 @@ impl CommandSandbox {
                 screen: format!("{}: {e}", text::SANDBOX_REFUSED),
             }),
         }
+    }
+
+    /// What [`Self::prepare`] wrapped must not inherit the variable `name`: the policy hides it
+    /// from commands ([`SandboxPolicy::hides_env`]), or it stays away from the launcher
+    /// ([`SandboxBackend::keeps_from_launcher`]).
+    pub fn hides_env(&self, name: &str) -> bool {
+        self.policy().hides_env(name) || self.backend.keeps_from_launcher(name)
+    }
+
+    /// Variables to start what [`Self::prepare`] wrapped with, set after those of
+    /// [`Self::hides_env`] are removed ([`SandboxBackend::launcher_env`]).
+    pub fn launcher_env(&self) -> Vec<(String, OsString)> {
+        self.backend.launcher_env(&self.policy())
     }
 
     /// More about the working sandbox, as a line for `naparnik doctor` ([`SandboxBackend::detail`]).
