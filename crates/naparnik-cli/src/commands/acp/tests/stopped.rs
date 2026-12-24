@@ -1,5 +1,5 @@
-//! A stopped answer, a plan that was left and late reasoning: what the client is shown, at once and
-//! when the session is loaded again.
+//! A stopped or cut answer, a plan that was left and late reasoning: what the client is shown, at
+//! once and when the session is loaded again.
 
 #![cfg(test)]
 
@@ -84,6 +84,38 @@ async fn a_stopped_answer_stays_in_the_history_and_the_next_message_has_no_warni
         let history = client.reopened(&server, &session).await;
         let texts: Vec<&str> = history.iter().map(text_of).collect();
         assert_eq!(texts, ["рассказ", "Начал", "\n\n> Прервано.", "2+3", "5"]);
+    })
+    .await;
+    server.verify();
+}
+
+/// The turn of a cut answer ends with an error: the note does not wait for an interrupted one.
+#[tokio::test]
+async fn an_answer_cut_by_the_network_has_one_note_in_the_history() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let begun = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Начал");
+    let cut = MockResponse::sse_chunks(vec![begun.into_bytes()], Duration::ZERO);
+    expect_message(&server, cut.abort_after_body());
+    // The look after the cut finds the message and no answer to it.
+    let kept = json!({"uuid": CONVERSATION, "messages": [
+        {"uuid": "u1", "parent_uuid": null, "role": "user", "content": "рассказ"},
+    ]});
+    let conversation = format!("/public/v1/conversations/{CONVERSATION}");
+    let found = MockResponse::json(200, &kept);
+    server.expect_request(Expectation::get(&conversation).respond(found));
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.say(3, &session, "рассказ");
+        let reply = client.reply().await;
+        assert!(reply["error"].is_object(), "{reply}");
+
+        let history = client.reopened(&server, &session).await;
+        let texts: Vec<&str> = history.iter().map(text_of).collect();
+        assert_eq!(texts, ["рассказ", "Начал", "\n\n> Прервано."]);
     })
     .await;
     server.verify();
