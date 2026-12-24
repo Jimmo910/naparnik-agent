@@ -8,8 +8,10 @@ use naparnik_core::session::{journal_path, read_journal};
 use super::*;
 
 impl Client {
-    /// Closes the session and loads it again: the updates of its history.
-    async fn reopened(&mut self, session: &str) -> Vec<Value> {
+    /// Closes the session and loads it again: the updates of its history. Returns after the request
+    /// of [`expect_check`], which comes later than the reply: a client that leaves before it cancels
+    /// it.
+    async fn reopened(&mut self, session: &str, server: &MockServer) -> Vec<Value> {
         self.request(20, "session/close", &json!({"sessionId": session}));
         assert_eq!(self.reply().await["result"], json!({}));
         self.updates.clear();
@@ -18,15 +20,22 @@ impl Client {
         self.request(21, "session/load", &params);
         let reply = self.reply().await;
         assert!(reply["result"].is_object(), "{reply}");
+        let checked = checked_path();
+        while !server.received().iter().any(|r| r.path == checked) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::mem::take(&mut self.updates)
     }
 }
 
+fn checked_path() -> String {
+    format!("/public/v1/conversations/{CONVERSATION}")
+}
+
 /// The session is checked when it is loaded.
 fn expect_check(server: &MockServer) {
-    let conversation = format!("/public/v1/conversations/{CONVERSATION}");
     let found = MockResponse::json(200, &json!({"uuid": CONVERSATION}));
-    server.expect_any_order(Expectation::get(&conversation).respond(found));
+    server.expect_any_order(Expectation::get(&checked_path()).respond(found));
 }
 
 fn text_of(update: &Value) -> &str {
@@ -73,7 +82,7 @@ async fn a_stopped_answer_stays_in_the_history_and_the_next_message_has_no_warni
         assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
         assert_eq!(client.shown(), "5");
 
-        let history = client.reopened(&session).await;
+        let history = client.reopened(&session, &server).await;
         let texts: Vec<&str> = history.iter().map(text_of).collect();
         assert_eq!(texts, ["рассказ", "Начал", "\n\n> Прервано.", "2+3", "5"]);
     })
@@ -149,7 +158,7 @@ async fn a_plan_that_was_left_is_shown_whole_and_not_as_interrupted() {
         assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
         let done = client.updates("tool_call_update").pop().unwrap().clone();
 
-        let history = client.reopened(&session).await;
+        let history = client.reopened(&session, &server).await;
         assert_eq!(history.len(), 2, "{history:?}");
         assert_eq!(history[1]["title"], "План от модели");
         for call in [&done, &history[1]] {
