@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use naparnik_api::Diagnostics;
 use serde::{Deserialize, Serialize};
 
+use super::beginning::beginning;
 use super::id::{journal_path, new_session_id_at};
 use super::time::format_rfc3339;
 use super::{JournalSink, SessionState};
@@ -76,6 +77,11 @@ struct StateLine<'a> {
 #[derive(Serialize)]
 struct OpLine<'a> {
     ts: &'a str,
+    /// Of a long message ([`beginning`]). It stands before `op`, and it is a field and not a line of
+    /// its own because the earlier versions of the program skip a field they do not know without a
+    /// warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    begins: Option<String>,
     op: &'a Op,
 }
 
@@ -239,7 +245,12 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
             | Op::NewConversation
             | Op::Rename { .. } => {
                 let ts = self.now();
-                self.write_line(&OpLine { ts: &ts, op })
+                let begins = beginning(op);
+                self.write_line(&OpLine {
+                    ts: &ts,
+                    begins,
+                    op,
+                })
             }
             Op::Typed { .. }
             | Op::Interrupt

@@ -305,6 +305,39 @@ fn a_history_names_an_attached_file_and_keeps_the_question() {
     assert_eq!(title, "[вложение garden.txt] Сколько груш в файле?");
 }
 
+/// The list reads only the beginning of a journal, and the first message does not fit there.
+#[test]
+fn the_list_has_a_session_with_a_very_long_first_message() {
+    const BASE: &str = "https://example.invalid";
+    let file = naparnik_core::attached_file("/p/garden.txt", &"3 груши\n".repeat(30_000));
+    let text = format!("{file} Сколько груш?");
+    let place = Place::new();
+    let id = place.save(&place.project(), BASE, &[]);
+    let mut writer = JournalWriter::append(&place.journal(&id)).unwrap();
+    writer.op(&Op::UserInput { text: text.clone() }).unwrap();
+    writer.event(&Event::TurnStarted).unwrap();
+    writer.event(&user(&text)).unwrap();
+    drop(writer);
+    let listed = list(&place.data(), None);
+    let title = &listed["sessions"][0]["title"];
+    assert_eq!(title, "[вложение garden.txt] Сколько груш?");
+
+    // As an earlier version wrote it: nothing in front of the message.
+    let place = Place::new();
+    let id = place.save(&place.project(), BASE, &[]);
+    let path = place.journal(&id);
+    let op = json!({"ts": "2026-12-18T10:20:30.045Z", "op": Op::UserInput { text: text.clone() }});
+    let journal = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{journal}{op}\n")).unwrap();
+    let mut writer = JournalWriter::append(&path).unwrap();
+    writer.event(&Event::TurnStarted).unwrap();
+    writer.event(&user(&text)).unwrap();
+    drop(writer);
+    let listed = list(&place.data(), None);
+    let title = &listed["sessions"][0]["title"];
+    assert_eq!(title, crate::text::SESSION_LONG_START);
+}
+
 /// The mark of the schema of `exec --output-schema` inside a file does not cut the message there.
 #[test]
 fn a_file_with_the_schema_mark_is_still_named_only() {

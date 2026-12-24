@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::SessionState;
 use super::archive::{is_archived, keeps, remove_marks};
+use super::beginning::long_message;
 use super::id::{id_of_journal, journal_path, sessions_dir};
 use super::writer::{CutAnswer, JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta, StoppedAt};
 use crate::prompts::shown;
@@ -97,6 +98,7 @@ pub struct JournalSummary {
     pub project_root: PathBuf,
     /// The server the session was recorded against.
     pub base_url: String,
+    /// Of a very long one maybe only the beginning, with the attached files by name.
     pub first_user_message: Option<String>,
     /// Number of user messages (in the part read, see `turns_complete`).
     pub turns: usize,
@@ -117,6 +119,12 @@ impl JournalSummary {
             .and_then(|s| s.title.as_deref())
             .filter(|t| !t.trim().is_empty())
     }
+
+    /// The part read has no message of the user, and the journal goes on after it: the first
+    /// message is too long and was written without its beginning, by an earlier version.
+    pub fn message_unread(&self) -> bool {
+        self.turns == 0 && !self.turns_complete
+    }
 }
 
 /// The end of a session shown on resume.
@@ -130,7 +138,7 @@ pub struct Recap {
     pub answer_cut: bool,
 }
 
-enum Line {
+pub(super) enum Line {
     Meta(SessionMeta),
     State(SessionState),
     Record(JournalRecord),
@@ -193,7 +201,7 @@ pub fn read_journal(path: &Path) -> Result<Journal, JournalError> {
     Ok(journal)
 }
 
-fn parse_line(raw: &[u8]) -> Result<Line, String> {
+pub(super) fn parse_line(raw: &[u8]) -> Result<Line, String> {
     let value: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let Value::Object(mut map) = value else {
         return Err("not a JSON object".to_owned());
@@ -316,10 +324,8 @@ pub(crate) fn summarize_from<R: Read + Seek>(
         .map_err(io_error)?;
     let complete = head_len == len;
     let mut lines: Vec<&[u8]> = head.split(|b| *b == b'\n').collect();
-    if !complete {
-        // The last line of the part read may be cut.
-        lines.pop();
-    }
+    // The last line of the part read may be cut.
+    let cut = if complete { None } else { lines.pop() };
     let meta = match lines.first().map(|l| parse_line(l)) {
         Some(Ok(Line::Meta(meta))) => meta,
         Some(Ok(_)) => return Err(bad_header(format!("not a {META_TYPE} line"))),
@@ -368,11 +374,16 @@ pub(crate) fn summarize_from<R: Read + Seek>(
     }
     // The rule of [`Journal::user_messages`]: inputs only for a journal without turn events (a
     // turn the budget gate refused has `TurnStarted` but no `UserMessage`: it was never sent).
-    let users = if events.is_empty() && !turns_recorded {
+    let mut users = if events.is_empty() && !turns_recorded {
         inputs
     } else {
         events.into_iter().map(|(_, text)| text).collect()
     };
+    if users.is_empty()
+        && let Some(cut) = cut
+    {
+        users.extend(long_message(&lines, cut));
+    }
     Ok(JournalSummary {
         session_id: meta.session_id,
         created_at: meta.created_at,
