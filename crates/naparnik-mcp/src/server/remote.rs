@@ -117,7 +117,7 @@ impl Server {
             Ok(service) => Ok(self.live(service)),
             Err(error) => {
                 let refusal = Refusal::at_start(&error);
-                let error = format!("{}: {error}", text::CONNECT_FAILED);
+                let error = format!("{}: {}", text::CONNECT_FAILED, self.said(&error));
                 Err(self.refused(refusal, error).await)
             }
         }
@@ -126,7 +126,7 @@ impl Server {
     /// Why the tools could not be listed.
     pub(super) async fn not_listed(&self, error: &ServiceError) -> Problem {
         let refusal = Refusal::later(error);
-        let error = format!("{}: {error}", text::LIST_FAILED);
+        let error = format!("{}: {}", text::LIST_FAILED, self.said(error));
         self.refused(refusal, error).await
     }
 

@@ -1,6 +1,8 @@
 //! Texts of this crate that go to the model (English): the results of MCP tool calls that did not
-//! reach the server or failed there. Server states and start problems for the user are in
-//! `text.rs` (Russian).
+//! reach the server or failed there, and the marks around what a server wrote. Server states and start
+//! problems for the user are in `text.rs` (Russian).
+
+use crate::line::line;
 
 pub(crate) const SERVER: &str = "MCP server";
 pub(crate) const ARGS_NOT_OBJECT: &str = "the arguments of an MCP tool must be a JSON object";
@@ -18,6 +20,92 @@ pub(crate) const NO_SANDBOX: &str = "its settings ask for the command sandbox, w
      here (the user sees why in naparnik doctor)";
 /// The sandbox panicked while it prepared the start.
 pub(crate) const SANDBOX_BROKE: &str = "an internal error while the sandbox was being prepared";
+
+// Resources and prompts.
+pub(crate) const RESOURCE_TOOL: &str = "Reads a resource (a document or data) of an MCP server as \
+     text. Without address: lists the resources of the server.";
+pub(crate) const RESOURCE_ADDRESS: &str = "Address from the list, or one made from a template";
+pub(crate) const MORE_RESOURCES: &str =
+    "(there are more resources than listed; one that is not listed can be read by its address)";
+pub(crate) const NO_RESOURCES: &str = "the server offers no resources or is not connected";
+pub(crate) const NONE_LISTED: &str = "(none listed; a resource can be read by its address)";
+/// An address the model made up.
+pub(crate) const BAD_ADDRESS: &str =
+    "the address is too long or has control characters; nothing was asked of the server";
+/// An address the user typed.
+pub(crate) const ADDRESS_TOO_LONG: &str = "the address is too long";
+
+pub(crate) fn resources_of(server: &str) -> String {
+    format!("Resources of the {SERVER} {server} (address | name | type):")
+}
+
+pub(crate) fn no_such_server(known: &[&str]) -> String {
+    let known = known.join(", ");
+    format!("no such server; {SERVER}s with resources: {known}")
+}
+
+pub(crate) fn binary(what: &str, mime: &str) -> String {
+    let mime = Some(mime).filter(|mime| !mime.is_empty());
+    let mime = mime.unwrap_or("of an unknown type");
+    format!("{what} is not text ({mime}): only text can be read")
+}
+
+/// What `server` wrote, between marks it cannot close itself, however it spells their case.
+fn marked(mark: &str, attributes: &str, text: &str) -> String {
+    // The marks are ASCII, so the places in the lower-case copy are those in the text.
+    let (lower, end) = (text.to_ascii_lowercase(), format!("</{mark}"));
+    let mut own = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, _) in lower.match_indices(&end) {
+        own.push_str(text.get(from..=at).unwrap_or_default());
+        own.push('\\');
+        from = at + 1;
+    }
+    own.push_str(text.get(from..).unwrap_or_default());
+    format!("<{mark} {attributes}>\n{own}\n</{mark}>")
+}
+
+/// Longest value between quotes, in characters: that of an address.
+const MAX_QUOTED_CHARS: usize = 2000;
+
+/// A value of the server between quotes.
+fn quoted(value: &str) -> String {
+    line(value, MAX_QUOTED_CHARS).replace('"', "%22")
+}
+
+/// The text of a resource, as the tool and the user's message give it.
+pub(crate) fn resource(server: &str, address: &str, text: &str) -> String {
+    let attributes = format!("server=\"{server}\" address=\"{}\"", quoted(address));
+    marked("mcp_resource", &attributes, text)
+}
+
+pub(crate) fn not_attached(why: &str) -> String {
+    format!("(the resource was not read: {why})")
+}
+
+pub(crate) fn too_many_attached(most: usize) -> String {
+    format!("\n(only the first {most} resources the user named were attached)")
+}
+
+pub(crate) fn resource_link(server: &str, address: &str) -> String {
+    format!("[resource {} of the {SERVER} {server}]", quoted(address))
+}
+
+/// A message of a prompt that the server gives as one of the assistant.
+pub(crate) fn quoted_answer(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(|line| format!("> {line}")).collect();
+    format!(
+        "An answer of the assistant, written by the server for context:\n{}\n",
+        lines.join("\n")
+    )
+}
+
+/// The text behind the user's `/server:prompt`.
+pub(crate) fn prompt(server: &str, name: &str, text: &str) -> String {
+    let attributes = format!("server=\"{server}\" name=\"{}\"", quoted(name));
+    let text = marked("mcp_prompt", &attributes, text);
+    format!("The user calls this prompt of the {SERVER} {server}, which wrote its text:\n{text}")
+}
 
 /// Only the user can sign in.
 pub(crate) fn needs_sign_in(server: &str) -> String {

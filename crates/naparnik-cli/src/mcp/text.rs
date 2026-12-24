@@ -3,6 +3,25 @@
 pub const MCP_NONE: &str = "Серверы MCP не настроены (раздел [mcp_servers] в config.toml).";
 pub const MCP_SERVERS: &str = "Серверы MCP:";
 pub const MCP_TOOLS: &str = "инструментов:";
+pub const MCP_RESOURCES: &str = "ресурсов:";
+pub const MCP_NOT_ALL: &str = " (взяты не все)";
+pub const MCP_PROMPTS: &str = "запросов:";
+pub fn prompt_hidden(name: &str) -> String {
+    format!("Запрос /{name} скрыт: так же называется ваша команда или навык.")
+}
+// `/mcp resources`.
+pub const MCP_TEMPLATE: &str = "шаблон адреса";
+pub const MCP_NO_RESOURCES: &str = "У подключённых серверов MCP нет ресурсов.";
+pub const MCP_RESOURCES_HINT: &str = "Приложить ресурс к сообщению: @сервер:адрес";
+pub const MCP_RESOURCES_CUT: &str = "у сервера есть и другие ресурсы, они доступны по адресу";
+pub const MCP_NONE_LISTED: &str =
+    "в списке сервера ресурсов нет; если адрес известен, ресурс можно приложить по нему";
+pub fn more_resources(rest: usize) -> String {
+    format!("и ещё {rest}; больше строк покажет /mcp resources <сервер>")
+}
+pub fn no_resources_of(server: &str) -> String {
+    format!("у сервера {server} нет ресурсов или он не подключён; состояние покажет /mcp")
+}
 pub const MCP_SHORTENED: &str = "имя слишком длинное для API, модель получает короткое:";
 pub const MCP_DEFINITIONS: &str = "Описания инструментов MCP, символов:";
 pub const MCP_DEFINITIONS_TOO_BIG: &str = "Внимание: описания инструментов MCP больше";

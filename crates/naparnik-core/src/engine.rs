@@ -50,6 +50,7 @@
 
 mod added_dirs;
 mod agent_answers;
+mod attach;
 mod btw;
 mod client_call;
 mod closing;
@@ -280,6 +281,9 @@ pub struct EngineConfig {
     pub background: Background,
     /// The user's commands on events ([`crate::hooks`]); `None`: no hooks.
     pub hooks: Option<Arc<dyn HookRunner>>,
+    /// The MCP servers whose resources the user may attach; `None`: `@server:address` is plain text
+    /// (an agent, whose messages the model writes).
+    pub offers: Option<Arc<dyn crate::server_offers::ServerOffers>>,
     /// Edits of objects locked by vendor support; an agent shares it with its session.
     pub support: Arc<crate::onec::support::SupportLock>,
 }
@@ -316,6 +320,7 @@ impl EngineConfig {
             sandbox: Arc::new(CommandSandbox::off()),
             background: Background::default(),
             hooks: None,
+            offers: None,
             support: Arc::default(),
         }
     }

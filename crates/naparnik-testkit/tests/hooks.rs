@@ -495,6 +495,28 @@ async fn the_calls_of_agents_have_the_role_of_the_agent() {
     assert!(!project.root().join("end.log").exists());
 }
 
+/// Reading a resource of an MCP server is a call to that server: hooks for all of its tools are for
+/// it, as those for the tool that reads.
+#[test]
+fn hooks_for_a_server_are_for_its_resources() {
+    use naparnik_core::hooks::HookRunner as _;
+    let name = naparnik_core::tool::server_call_name("its", "read_mcp_resource");
+    for (pattern, runs) in [
+        ("mcp__its__*", true),
+        ("mcp__*", true),
+        ("read_mcp_*", true),
+        ("mcp__other__*", false),
+        ("mcp__its__read*", false),
+        ("mcp__its__*resource", false),
+    ] {
+        let mut guard = before(&["refuse", "no"]);
+        guard.tool = Some(pattern.to_owned());
+        let hooks = Hooks::new(&[guard], HookTrust::default(), "s1");
+        let wants = hooks.wants(HookEvent::BeforeTool, Some(&name));
+        assert_eq!(wants, runs, "{pattern}");
+    }
+}
+
 /// A question the model asks with a tool of its own is a `question` too.
 #[tokio::test]
 async fn the_models_own_question_is_told_to_the_hooks() {

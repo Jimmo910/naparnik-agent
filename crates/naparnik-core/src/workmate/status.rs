@@ -7,6 +7,7 @@ use std::path::Path;
 use super::{Catalog, Level, Shadowed, Skill, agent_skills, clip, clip_to, text};
 use crate::display::sanitize;
 use crate::preamble::{InstructionFile, InstructionKind};
+use crate::server_offers::PromptCommand;
 
 fn shown(path: &Path) -> String {
     sanitize(&path.display().to_string()).into_owned()
@@ -173,6 +174,20 @@ fn skill_lines(catalog: &Catalog, open: bool) -> Vec<String> {
     out
 }
 
+/// The prompts of the MCP servers after their title; nothing without any.
+fn prompt_lines(catalog: &Catalog) -> Vec<String> {
+    let line = |prompt: PromptCommand| {
+        let usage = format!("/{} {}", prompt.name, prompt.args);
+        let line = format!("  {:<21} {}", usage.trim_end(), clip(&prompt.about));
+        line.trim_end().to_owned()
+    };
+    let mut lines: Vec<String> = catalog.prompts().into_iter().map(line).collect();
+    if !lines.is_empty() {
+        lines.insert(0, text::SERVER_PROMPTS.to_owned());
+    }
+    lines
+}
+
 /// Why `entry` cannot be invoked.
 fn shadowed_by(catalog: &Catalog, entry: &Shadowed) -> String {
     if !entry.skill || crate::slash::is_builtin(&entry.name.to_lowercase()) {
@@ -185,7 +200,8 @@ fn shadowed_by(catalog: &Catalog, entry: &Shadowed) -> String {
 }
 
 /// The `/help` part after the built-in commands: each command with its level and the first line
-/// of its file, each skill with its title and description, the agents, then the entries that
+/// of its file, each skill with its title and description, the agents, the prompts of MCP servers,
+/// then the entries that
 /// cannot be invoked. Empty when there is nothing.
 pub fn help_lines(catalog: &Catalog) -> Vec<String> {
     let mut out = Vec::new();
@@ -211,6 +227,7 @@ pub fn help_lines(catalog: &Catalog) -> Vec<String> {
         }
     }
     out.extend(catalog.agent_lines());
+    out.extend(prompt_lines(catalog));
     for entry in &catalog.shadowed {
         out.push(format!(
             "{} - {} ({})",

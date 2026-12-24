@@ -1,7 +1,7 @@
 //! Agent engine: settings and key lookup ([`config`]), the Op/Event protocol ([`protocol`]), the
 //! server access trait ([`backend`]), terminal-safe text ([`display`]), dangerous commands ([`danger`]), the client tool contract ([`tool`]), the permission policy
 //! with the path guard ([`permissions`]), the environment preamble ([`preamble`]), files with secrets ([`private_file`]), Naparnik's server tools as shown to the user
-//! ([`server_tools`]), 1C project detection ([`onec`]), the Windows program lookup ([`winpath`]), the slash commands of the
+//! ([`server_tools`]), what MCP servers offer besides tools ([`server_offers`]), 1C project detection ([`onec`]), the Windows program lookup ([`winpath`]), the slash commands of the
 //! interactive front ends ([`slash`]), the `/loop` scheduler ([`loops`]), background commands ([`background`]), the `.workmate` directories of the EDT
 //! Naparnik plugin ([`workmate`]), the `/context` report ([`context_report`]), the copies of a project for `--worktree` ([`copies`]), the model's questions to the user ([`user_question`]), the hooks ([`hooks`]), the rule files of a running session ([`rules`]), how much a turn took of the key's limits ([`limit_growth`]) and the turn loop ([`engine`])
 //! (`docs/ARCHITECTURE.md` §3.2).
@@ -31,6 +31,7 @@ pub mod refusal;
 pub mod rewind;
 pub mod rules;
 pub mod sandbox;
+pub mod server_offers;
 pub mod server_tools;
 pub mod session;
 pub mod slash;
@@ -42,4 +43,4 @@ pub mod winpath;
 pub mod workmate;
 
 pub use naparnik_api::VERSION;
-pub use prompts::{repair_request, schema_task};
+pub use prompts::{attached_file, repair_request, schema_task};

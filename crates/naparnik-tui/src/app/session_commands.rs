@@ -43,7 +43,7 @@ impl App {
     /// The branch of `/fork` is there: say so and switch to it.
     pub(super) fn forked(&mut self, entry: ResumeEntry, note: &str, fx: &mut Vec<AppEffect>) {
         // Asked for before a turn began: switching sessions under a turn is not offered.
-        if self.turn.is_some() {
+        if self.is_occupied() {
             self.note(text::BUSY, self.theme.dim(), fx);
             return;
         }

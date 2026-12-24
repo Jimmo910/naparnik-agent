@@ -13,20 +13,17 @@ mod store;
 use std::error::Error as _;
 use std::sync::Arc;
 
-use naparnik_core::display::sanitize;
 use reqwest::Url;
 use rmcp::transport::auth::{AuthClient, AuthError, OAuthClientConfig};
 use rmcp::transport::{AuthorizationManager, WWWAuthenticateParams};
 
+use crate::line::MAX_SAID_CHARS;
 use crate::secrets::Secrets;
 use crate::text;
 pub(crate) use attempt::sign_in;
 use requests::GuardedHttp;
 use store::RecordStore;
 pub(crate) use store::Records;
-
-/// Longest text of a server in an error, in characters.
-const MAX_SERVER_TEXT: usize = 500;
 
 /// The canonical address of a server: what a stored sign-in belongs to. The name of a server is the
 /// choice of whoever wrote the settings, so it is never the key.
@@ -81,14 +78,7 @@ fn allowed(url: &Url, base: &Url) -> bool {
 
 /// `message` with what a server wrote in it: secrets masked, control characters escaped, long text cut.
 fn server_text(message: &str, secrets: &Secrets) -> String {
-    let masked = secrets.redact(message);
-    let clean = sanitize(&masked);
-    if clean.chars().count() <= MAX_SERVER_TEXT {
-        return clean.into_owned();
-    }
-    let mut cut: String = clean.chars().take(MAX_SERVER_TEXT - 1).collect();
-    cut.push('…');
-    cut
+    secrets.said(message, MAX_SAID_CHARS)
 }
 
 fn describe(error: &AuthError, secrets: &Secrets) -> String {
@@ -222,10 +212,10 @@ mod tests {
         let secrets = Secrets::default();
         assert!(!server_text("a\x1b[2Jb", &secrets).contains('\x1b'));
         let long = server_text(&"x".repeat(5000), &secrets);
-        assert_eq!(long.chars().count(), MAX_SERVER_TEXT);
+        assert_eq!(long.chars().count(), MAX_SAID_CHARS);
         // Also a secret that the cut would leave a piece of.
         secrets.remember(vec!["fake-secret".to_owned()]);
-        let quoted = format!("{}fake-secret", "x".repeat(MAX_SERVER_TEXT - 6));
+        let quoted = format!("{}fake-secret", "x".repeat(MAX_SAID_CHARS - 6));
         assert!(!server_text(&quoted, &secrets).contains("fake"));
     }
 }

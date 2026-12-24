@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::config::HookEvent;
 use crate::protocol::ApprovalKind;
 use crate::sandbox::Refusal;
-use crate::tool::{ToolContext, ToolOutcome, ToolOutput, truncate_middle};
+use crate::tool::{ToolContext, ToolOutcome, ToolOutput, known_names, truncate_middle};
 use crate::user_question::UserQuestion;
 
 /// The most characters of a tool's result an `after_tool` hook gets.
@@ -22,10 +22,17 @@ pub const HOOK_OUTPUT_CHARS: usize = 4000;
 #[derive(Debug, Clone, PartialEq)]
 pub struct HookCall {
     pub event: HookEvent,
-    /// The tool the event is about.
+    /// The tool the event is about, by the name the policy knows the call by
+    /// ([`crate::tool::Tool::decided_as`]): a hook is for it if its pattern matches one of the
+    /// [`crate::tool::known_names`]. The hook itself gets the tool's own name (`data`).
     pub tool: Option<String>,
     /// The fields of the hook's input that belong to the event.
     pub data: Map<String, Value>,
+}
+
+/// The name of the tool the model called.
+fn own_name(tool: &str) -> &str {
+    known_names(tool).next().unwrap_or(tool)
 }
 
 impl HookCall {
@@ -49,8 +56,9 @@ impl HookCall {
         Self::new(HookEvent::UserMessage, None, json!({"text": text}))
     }
 
+    /// `tool`: the name the policy knows the call by; the same in [`Self::after_tool`].
     pub fn before_tool(tool: &str, arguments: &Value) -> Self {
-        let data = json!({"tool": tool, "arguments": arguments});
+        let data = json!({"tool": own_name(tool), "arguments": arguments});
         Self::new(HookEvent::BeforeTool, Some(tool), data)
     }
 
@@ -61,7 +69,7 @@ impl HookCall {
             ToolOutcome::Timeout => "timeout",
         };
         let data = json!({
-            "tool": tool,
+            "tool": own_name(tool),
             "arguments": arguments,
             "status": status,
             "output": truncate_middle(&output.text, HOOK_OUTPUT_CHARS),
@@ -104,7 +112,7 @@ pub struct HookAnswer {
 /// Runs the hooks of a session.
 #[async_trait]
 pub trait HookRunner: Send + Sync {
-    /// Some hook is for this event (of this tool).
+    /// Some hook is for this event (of this tool, [`HookCall::tool`]).
     fn wants(&self, event: HookEvent, tool: Option<&str>) -> bool;
 
     /// Runs the hooks of the event one after another, in the project and the sandbox of `ctx`; a

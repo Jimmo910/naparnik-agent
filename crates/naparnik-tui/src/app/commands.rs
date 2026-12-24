@@ -20,7 +20,11 @@ impl App {
         if message.trim().is_empty() {
             return;
         }
-        if self.turn.is_some() && !self.works_in_turn(&message) {
+        if self.turn.is_none() && self.leaves_conversation(&message) {
+            // The message of a command that is still being prepared belongs to this one.
+            self.stop_waiting(fx);
+        }
+        if self.is_occupied() && !self.works_in_turn(&message) {
             self.enqueue(message);
             return;
         }
@@ -33,6 +37,10 @@ impl App {
             Some(command) => self.command(command, fx),
             None => self.send_at_transcript_tail(message, fx),
         }
+    }
+
+    fn leaves_conversation(&self, message: &str) -> bool {
+        self.leaves_session(message) || matches!(self.parse(message), Some(Command::New))
     }
 
     pub(super) fn set_mode(&mut self, mode: PermissionMode, fx: &mut Vec<AppEffect>) {
@@ -136,7 +144,8 @@ impl App {
 
     /// Commands for a running turn too: `/trust` changes nothing in the running session, `/agents`,
     /// `/finish`, `/ps`, `/goal` and `/goal stop` are about what may be running now. All others wait
-    /// in the queue, `/agents run` as the message it stands for.
+    /// in the queue, `/agents run` as the message it stands for. The same while the message of a command
+    /// is being prepared ([`Self::is_occupied`]).
     pub(super) fn works_in_turn(&self, message: &str) -> bool {
         let command = self.parse(message);
         let waits = match &command {

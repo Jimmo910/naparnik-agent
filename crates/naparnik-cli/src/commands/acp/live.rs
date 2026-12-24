@@ -115,8 +115,7 @@ pub(super) async fn run(mut opening: Opening) {
         result["sessionId"] = json!(live.id);
     }
     live.peer.respond(&opening.request, &result);
-    // The catalog is read once, so the list stays the same while the session lives.
-    live.update(&live.commands());
+    live.tell_commands();
     live.serve(&mut opening.commands).await;
     live.finish().await;
     let _ = opening.end.send(());
@@ -209,6 +208,8 @@ struct Live {
     retention: Retention,
     ctx: Context,
     known: slash::Known,
+    /// The commands the client was last told of.
+    told: Option<Value>,
     view: View,
     turn: Option<Turn>,
     /// The op of the turn while the engine is starting, so that a cancel can take it back.
@@ -240,6 +241,7 @@ impl Live {
             view: View::new(ctx.cwd.clone()),
             ctx,
             known: slash::Known::default(),
+            told: None,
             turn: None,
             held: None,
             asked: None,

@@ -22,6 +22,8 @@ use vendor_lock::refused_texts;
 /// The call being decided, with what the tool said about it.
 struct Asked<'a> {
     call: &'a ToolCall,
+    /// The name the policy knows it by ([`Tool::decided_as`]).
+    name: &'a str,
     tool: &'a Arc<dyn Tool>,
     args: &'a Value,
     ctx: &'a ToolContext,
@@ -76,7 +78,9 @@ impl State {
         });
         // Before the decision: the policy may change meanwhile.
         let failed = self.race(tool.precheck(&args, ctx)).await?;
-        let decision = self.decide_call(&call.name, risk, &summary, &paths);
+        let decided_as = tool.decided_as(&args);
+        let name = decided_as.as_deref().unwrap_or(&call.name);
+        let decision = self.decide_call(name, risk, &summary, &paths);
         if let Some(output) = failed
             && !matches!(decision, PolicyDecision::Deny { .. })
         {
@@ -84,14 +88,14 @@ impl State {
             self.finish(&call.id, ToolStatus::Error, text, shown);
             return Ok(None);
         }
-        if let Some(refusal) = self.client_hook_refusal(&decision, call, &args).await? {
+        if let Some(refusal) = self.client_hook_refusal(&decision, name, &args).await? {
             self.reject(&call.id, refusal, stats);
             return Ok(None);
         }
         let changes = written_files(risk, paths.clone());
         let locked = self.locked_objects(&changes).await?;
         // The mode may have changed while the hooks ran.
-        let decision = self.decide_call(&call.name, risk, &summary, &paths);
+        let decision = self.decide_call(name, risk, &summary, &paths);
         let own_question = tool.must_ask(&args, ctx);
         let must_ask = own_question.is_some();
         let decision = with_own_question(decision, own_question);
@@ -100,6 +104,7 @@ impl State {
         let unsandboxed = escalation.is_some();
         let asked = Asked {
             call,
+            name,
             tool: &tool,
             args: &args,
             ctx,
@@ -144,7 +149,7 @@ impl State {
             concurrent: (risk == Risk::ReadOnly && !writes) || tool.parallel(),
             unsandboxed,
             changes,
-            tool: self.hooked(&call.name, tool),
+            tool: self.hooked(name, tool),
         }))
     }
 
@@ -214,7 +219,7 @@ impl State {
         if self.answered_before(agent, key.as_ref()) {
             return Ok(true);
         }
-        let (name, cwd) = (&asked.call.name, &self.config.cwd);
+        let (name, cwd) = (asked.name, &self.config.cwd);
         let always = self
             .policy
             .always_rule(name, asked.risk, asked.summary, asked.paths, cwd)

@@ -160,6 +160,14 @@ impl App {
         }
     }
 
+    /// The message of the running run will not be sent.
+    pub(super) fn run_without_turn(&mut self, outcome: RunOutcome, fx: &mut Vec<AppEffect>) {
+        self.loops.awaiting = false;
+        if let Some(now) = self.loops.now {
+            self.run_ended(outcome, now, fx);
+        }
+    }
+
     fn run_ended(&mut self, outcome: RunOutcome, now: Instant, fx: &mut Vec<AppEffect>) {
         let stopped = self.loops.scheduler.run_finished(outcome, now);
         self.loop_notices(&stopped, fx);

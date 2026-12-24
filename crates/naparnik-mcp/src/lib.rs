@@ -21,13 +21,23 @@
 //! In a trusted project a server on this computer also gets the MCP roots (`roots.rs`): the
 //! project and the directories of `/add-dir` ([`McpManager::set_added_dirs`]).
 //!
+//! Resources and prompts of the servers (`offers.rs`, listed by `lists.rs`): [`McpManager::offers`]
+//! gives them to the engine and the front ends, and one tool reads the resources for the model
+//! ([`naparnik_core::tool::MCP_RESOURCE_TOOL`]).
+//!
 //! An HTTP server that wants the user to sign in is [`McpServerState::NeedsSignIn`] until
 //! [`McpManager::sign_in`] (`oauth`); [`McpManager::prepare`] takes the directory of the sign-ins.
 
 mod command;
 mod launch;
+mod line;
+mod lists;
 mod model_text;
 mod oauth;
+mod offers;
+mod prompt;
+mod request;
+mod resource;
 mod roots;
 mod secrets;
 mod server;
@@ -44,7 +54,10 @@ use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{BackgroundWatch, CommandSandbox, CommandWatch};
 use naparnik_core::tool::{SharedTools, Tool, shortened_names};
 
+pub use lists::{MAX_ARGUMENTS, MAX_PROMPTS, MAX_RESOURCES, MAX_TEMPLATES};
 use oauth::Records;
+pub use offers::{Resource, ServerResources};
+use resource::ResourceTool;
 use roots::Roots;
 pub use server::{MAX_RESTARTS, McpServerState};
 use server::{Server, StartContext};
@@ -100,6 +113,15 @@ pub struct McpServerStatus {
     pub state: McpServerState,
     /// Tools offered to the model (after `tools_allow` / `tools_deny`).
     pub tool_count: usize,
+    /// Resources and templates of addresses taken from it; `more_resources`: it has others too.
+    pub resource_count: usize,
+    pub more_resources: bool,
+    /// Prompts offered as commands; `more_prompts`: it has others too.
+    pub prompt_count: usize,
+    pub more_prompts: bool,
+    /// What the user should know about these lists as they were last read: cut, incomplete, a prompt
+    /// left out.
+    pub notes: Vec<String>,
     /// Characters of those tool definitions ([`definition_chars`]).
     pub definition_chars: usize,
     /// Those of its tools whose names are too long for the API: the name and the one the model gets.
@@ -233,8 +255,11 @@ impl McpManager {
         let roots = options.project_trusted.then(project);
         let records = sign_ins.map(Records::new);
         let tools = SharedTools::default();
+        let servers = not_started(servers, options, roots.clone(), records, &tools);
+        // Under a name no server has: it belongs to them all.
+        tools.replace("", vec![Arc::new(ResourceTool::new(servers.clone()))]);
         Self {
-            servers: not_started(servers, options, roots.clone(), records, &tools),
+            servers,
             tools,
             turns: Turns::default(),
             warnings: Vec::new(),
@@ -244,8 +269,9 @@ impl McpManager {
         }
     }
 
-    /// Starts the enabled servers in parallel; returns when each has started or failed (at most
-    /// the longest `startup_timeout`). Never fails: problems become [`McpManager::warnings`].
+    /// Starts the enabled servers in parallel; returns when each has started or failed (at most the
+    /// longest `startup_timeout`) and has listed its resources and prompts (up to 10 s more). Never
+    /// fails: problems become [`McpManager::warnings`].
     pub async fn start_servers(&mut self) {
         let mut warnings = Vec::new();
         for (index, result) in start_all(&self.servers).await {
@@ -283,7 +309,8 @@ impl McpManager {
         }
     }
 
-    /// The tools offered now, `mcp__<server>__<tool>`, in server-name order.
+    /// The tools offered now: the one that reads resources, if a server has some, and
+    /// `mcp__<server>__<tool>` in server-name order.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools.list()
     }
@@ -309,7 +336,13 @@ impl McpManager {
             .iter()
             .map(|server| {
                 let own = self.tools.of(server.name());
+                let offered = server.offered();
                 McpServerStatus {
+                    resource_count: offered.resources.len(),
+                    more_resources: offered.cut,
+                    prompt_count: offered.prompts.len(),
+                    more_prompts: offered.more_prompts,
+                    notes: offered.notes.clone(),
                     name: server.name().to_owned(),
                     source: server.config.source,
                     transport: server.config.transport.kind(),

@@ -17,8 +17,15 @@ async fn a_turn_that_begins_after_its_cancel_is_stopped_and_gets_no_consent() {
     let session = session::start(&ctx, SETUP, source, Mcp::Start)
         .await
         .unwrap();
-    let (out, _written) = unbounded_channel();
+    let (out, mut written) = unbounded_channel();
     let mut live = Live::new(Rc::new(Peer::new(out)), ctx, session);
+    // The commands are told again only when there are others.
+    live.tell_commands();
+    live.tell_commands();
+    assert!(written.try_recv().is_ok() && written.try_recv().is_err());
+    live.told = Some(json!([]));
+    live.tell_commands();
+    assert!(written.try_recv().is_ok());
     // The test takes the ops instead of the engine.
     let (ops, mut sent) = unbounded_channel();
     live.session.handle.ops = ops;

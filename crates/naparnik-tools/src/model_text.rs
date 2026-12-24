@@ -148,13 +148,6 @@ pub(crate) fn read_on(next: usize) -> String {
     format!("… offset={next}")
 }
 
-pub(crate) fn picture(path: &str) -> String {
-    format!(
-        "{path} is a picture: the service does not accept pictures, so its content cannot be seen; \
-         ask the user to describe it or to give the text"
-    )
-}
-
 pub(crate) fn read_timed_out(path: &str, secs: u64) -> String {
     format!("{path}: the file did not open in {secs} s")
 }

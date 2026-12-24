@@ -174,6 +174,7 @@ pub(super) const SHADOWED_BY_COMMAND: &str = "не вызывается: так 
 /// The skills of `.agents/skills` and `.claude/skills`.
 pub(super) const OPEN_SKILLS: &str = "Навыки Agent Skills:";
 pub(super) const OPEN_SKILLS_USAGE: &str = "/имя текст";
+pub(super) const SERVER_PROMPTS: &str = "Запросы серверов MCP:";
 
 pub(super) fn shadowed_by_skill(path: &Path) -> String {
     format!(

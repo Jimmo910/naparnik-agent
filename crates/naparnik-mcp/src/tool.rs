@@ -15,6 +15,8 @@ use crate::server::Server;
 pub const MAX_DESCRIPTION_CHARS: usize = 1000;
 /// Longest approval summary of a call, in characters.
 const MAX_SUMMARY_CHARS: usize = 200;
+/// Longest error of a call: more than of other requests, it may list what is wrong with the arguments.
+const MAX_ERROR_CHARS: usize = 4000;
 
 /// Prefix of every MCP client tool name.
 pub const TOOL_PREFIX: &str = naparnik_core::tool::MCP_TOOL_PREFIX;
@@ -156,12 +158,13 @@ impl McpTool {
         if self.server.check_crashed().await {
             return Ok(self.down());
         }
-        Ok(ToolOutput::error(self.server.clean(&format!(
-            "{} {}: {}: {error}",
+        Ok(ToolOutput::error(format!(
+            "{} {}: {}: {}",
             model_text::SERVER,
             self.server.name(),
-            model_text::CALL_FAILED
-        ))))
+            model_text::CALL_FAILED,
+            self.server.said_within(&error, MAX_ERROR_CHARS)
+        )))
     }
 }
 
