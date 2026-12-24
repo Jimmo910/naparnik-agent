@@ -154,6 +154,9 @@ impl McpServerState {
 enum Conn {
     /// Never started (disabled, untrusted, or failed at start), or waiting for a sign-in.
     Idle,
+    /// There is a sign-in no connection has been made with yet. The next call or `/mcp` connects, however
+    /// the attempts before it ended, until the server takes the sign-in or refuses it.
+    Due,
     Live(Live),
     /// Crashed; `restart_left` is whether the next call may restart it.
     Down {
@@ -176,7 +179,7 @@ pub(crate) struct Server {
     restarts: AtomicUsize,
     /// Connections so far, for [`Live::id`].
     connections: AtomicUsize,
-    /// The stored sign-in the last connection was tried with ([`Records::mark`]).
+    /// The stored sign-in the server was last asked with ([`Records::mark`]).
     sign_in_tried: StdMutex<Option<String>>,
     state: StdMutex<McpServerState>,
     pid: StdMutex<Option<u32>>,
@@ -373,7 +376,8 @@ impl Server {
             Conn::Down { restart_left: true } => {
                 self.restarts.fetch_add(1, Ordering::Relaxed);
             }
-            Conn::Idle if self.has_new_sign_in() => {}
+            Conn::Due => {}
+            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
             _ => return Err(self.down_texts()),
         }
         let restarted = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
@@ -404,9 +408,11 @@ impl Server {
         state_error: &str,
         model_error: &str,
     ) -> (String, String) {
-        *conn = Conn::Down {
-            restart_left: false,
-        };
+        if !matches!(conn, Conn::Due) {
+            *conn = Conn::Down {
+                restart_left: false,
+            };
+        }
         self.kill_child();
         let state_error = self.clean(state_error);
         // Before the wait: an interrupted call drops it, and the server stays down all the same.
@@ -454,7 +460,7 @@ impl Server {
                 self.mark_down(&mut conn);
                 true
             }
-            Conn::Down { .. } => true,
+            Conn::Down { .. } | Conn::Due => true,
             _ => false,
         }
     }

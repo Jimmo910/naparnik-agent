@@ -14,7 +14,8 @@ use naparnik_core::tool::{ToolOutcome, ToolRegistry};
 use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn};
 use naparnik_testkit::mcp::McpScript;
 use naparnik_testkit::oauth::{
-    Answers, Challenge, OAuthMcpServer, OAuthScript, Registration, answer_of_the_user, browse, get,
+    Answers, Challenge, Metadata, OAuthMcpServer, OAuthScript, Registration, answer_of_the_user,
+    browse, get,
 };
 use serde_json::json;
 use sign_in::{call, echo, prepare, prepare_all, server, sign_in, sign_in_with, start};
@@ -136,6 +137,36 @@ async fn a_client_the_server_has_forgotten_is_registered_anew() {
     assert_eq!(count(&site, "authorize fake-client-3"), 1);
 }
 
+/// The server refuses the client only when it is given the code, and the user gives up the second page:
+/// the next sign-in does not begin with that client again.
+#[tokio::test]
+async fn a_client_refused_at_the_exchange_is_not_tried_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap();
+    site.forget_clients();
+    let (second_page, seen) = tokio::sync::oneshot::channel();
+    let mut second_page = Some(second_page);
+    let mut pages = 0;
+    let opened = |address: &str| {
+        pages += 1;
+        if pages == 1 {
+            let address = address.to_owned();
+            drop(tokio::spawn(async move { browse(&address).await }));
+        } else if let Some(second_page) = second_page.take() {
+            let _ = second_page.send(());
+        }
+    };
+    let cancel = async { drop(seen.await) };
+    let end = manager.sign_in("demo", opened, cancel).await;
+    assert_eq!(end.unwrap_err(), SignInError::Cancelled);
+    assert_eq!(count(&site, "authorize fake-client-1"), 2);
+
+    sign_in(&manager).await.unwrap();
+    assert_eq!(count(&site, "authorize fake-client-1"), 2);
+}
+
 /// The way from the terminal into a running session: with the next call, or `/mcp` when the session has
 /// no tool of the server yet.
 #[tokio::test]
@@ -158,6 +189,78 @@ async fn a_sign_in_made_elsewhere_is_picked_up_from_the_disk() {
     assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
     assert_eq!(state(&session), McpServerState::Running);
     assert_eq!(count(&site, "authorize fake-client-1"), 2);
+}
+
+/// A session whose server refused its old sign-in, while the user has made a new one in a terminal, and
+/// the server is `answers` from now on.
+async fn with_a_new_sign_in(site: &OAuthMcpServer, dir: &Path, answers: Answers) -> McpManager {
+    let mut config = server("demo", &site.url, None);
+    config.startup_timeout = Duration::from_secs(3);
+    let session = start(config.clone(), dir).await;
+    sign_in(&session).await.unwrap();
+    site.revoke();
+    assert_eq!(echo(&session).await.status, ToolOutcome::Error);
+    assert_eq!(state(&session), needs_sign_in());
+    sign_in(&prepare(config, dir)).await.unwrap();
+    site.script(|script| script.answers = answers);
+    session
+}
+
+/// The first connection with a sign-in made elsewhere is interrupted: the sign-in is not lost, the next
+/// call or `/mcp` connects.
+#[tokio::test]
+async fn an_interrupted_pick_up_is_made_again() {
+    for (interrupted, again) in [("call", "/mcp"), ("/mcp", "call"), ("/mcp", "/mcp")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = site().await;
+        let session = with_a_new_sign_in(&site, tmp.path(), Answers::Stalled).await;
+        let attempt = async |by: &str| match by {
+            "call" => drop(echo(&session).await),
+            _ => session.pick_up_sign_ins().await,
+        };
+        let asked = site.log.lines().len();
+        tokio::select! {
+            () = attempt(interrupted) => panic!("the server is silent"),
+            () = async {
+                while site.log.lines().len() == asked {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert_eq!(state(&session), McpServerState::Disconnected);
+        site.script(|script| script.answers = Answers::Normally);
+        attempt(again).await;
+        assert_eq!(state(&session), McpServerState::Running, "{again}");
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    }
+}
+
+/// The same when it times out or the server fails for a while, also several times.
+#[tokio::test]
+async fn a_failed_pick_up_is_made_again() {
+    let broken = Answers::Broken(503, "busy".to_owned());
+    for (answers, again) in [
+        (Answers::Stalled, "call"),
+        (Answers::Stalled, "/mcp"),
+        (broken.clone(), "call"),
+        (broken, "/mcp"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = site().await;
+        let session = with_a_new_sign_in(&site, tmp.path(), answers).await;
+        let failed = || matches!(state(&session), McpServerState::Failed(_));
+        session.pick_up_sign_ins().await;
+        assert!(failed(), "{:?}", state(&session));
+        assert_eq!(echo(&session).await.status, ToolOutcome::Error);
+        assert!(failed(), "{:?}", state(&session));
+        site.script(|script| script.answers = Answers::Normally);
+        if again == "/mcp" {
+            session.pick_up_sign_ins().await;
+            assert_eq!(state(&session), McpServerState::Running);
+        }
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok, "{again}");
+        assert_eq!(state(&session), McpServerState::Running);
+    }
 }
 
 #[tokio::test]
@@ -364,16 +467,19 @@ async fn a_server_without_oauth_is_refused_and_erases_nothing() {
     let manager = start(server("demo", &site.url, None), tmp.path()).await;
     sign_in(&manager).await.unwrap();
     let before = stored(tmp.path());
-    site.script(|script| script.metadata = false);
+    site.script(|script| script.metadata = Metadata::Missing);
     let error = error_of(sign_in(&manager).await);
     assert!(error.contains("не поддерживает вход"), "{error}");
     let next = start(server("demo", &site.url, None), tmp.path()).await;
     assert_eq!(state(&next), needs_sign_in());
     assert_eq!(stored(tmp.path()), before);
 
-    site.script(|script| script.metadata = true);
+    site.script(|script| script.metadata = Metadata::Published);
     let healed = start(server("demo", &site.url, None), tmp.path()).await;
     assert_eq!(state(&healed), McpServerState::Running);
+    // The server has not refused the stored sign-in: the session that could not use it tries it again.
+    next.pick_up_sign_ins().await;
+    assert_eq!(state(&next), McpServerState::Running);
 }
 
 /// "Needs sign-in" is said only where a sign-in can help; else the server has failed, and why is said.
@@ -397,16 +503,21 @@ async fn a_401_needs_a_sign_in_only_if_there_is_one() {
 
     for challenge in [Challenge::Missing, Challenge::Plain] {
         site.script(|script| {
-            script.metadata = false;
+            script.metadata = Metadata::Missing;
             script.challenge = challenge;
         });
         let why = failed(started(&site.url).await);
         assert!(why.contains("headers"), "{challenge:?}: {why}");
     }
+    // A failure on the way to the metadata is not taken for their absence.
+    site.script(|script| script.metadata = Metadata::Failing);
+    let why = failed(started(&site.url).await);
+    assert!(why.contains("не удалось") && why.contains("503"), "{why}");
+    assert!(!why.contains("headers"), "{why}");
     // Another error that quotes the words.
     let quoted = Answers::Broken(400, "the proxy says HTTP 401".to_owned());
     site.script(|script| {
-        script.metadata = true;
+        script.metadata = Metadata::Published;
         script.answers = quoted;
     });
     let why = failed(started(&site.url).await);

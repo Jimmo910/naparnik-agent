@@ -68,6 +68,8 @@ pub(crate) fn needs_sign_in(server: &str) -> String {
 pub(crate) const NOT_LET_IN: &str = "сервер не пустил программу (401)";
 pub(crate) const NOT_LET_IN_NO_OAUTH: &str = "сервер не пустил программу (401), а вход через браузер не \
      предлагает: он не публикует сведения OAuth. Задайте верный ключ в headers";
+pub(crate) const NOT_LET_IN_UNKNOWN: &str = "сервер не пустил программу (401), а узнать, можно ли войти \
+     через браузер, не удалось";
 pub(crate) const KEY_REFUSED: &str =
     "сервер отклонил ключ из заголовка Authorization в настройках (401)";
 pub(crate) const NO_SUCH_SERVER: &str = "в настройках нет сервера MCP с таким именем";

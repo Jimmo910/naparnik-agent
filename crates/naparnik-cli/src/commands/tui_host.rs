@@ -16,6 +16,7 @@ use naparnik_core::slash::CopyWhat;
 use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 use crate::clipboard;
 use crate::commands::{budget, diff, session_admin};
@@ -65,6 +66,8 @@ pub(super) struct Host {
     mcp: Arc<naparnik_mcp::McpManager>,
     /// Dropped, it ends the sign-in to an MCP server that waits for the browser.
     sign_in: Option<oneshot::Sender<()>>,
+    /// The lists of `/mcp` under way; they end with the host.
+    mcp_lists: JoinSet<()>,
     hooks: Arc<naparnik_tools::Hooks>,
     server_auto_accept: Vec<String>,
     data: PathBuf,
@@ -108,6 +111,7 @@ impl Host {
             tools: session.tools.clone(),
             mcp: Arc::clone(&session.mcp),
             sign_in: None,
+            mcp_lists: JoinSet::new(),
             hooks: Arc::clone(&session.hooks),
             server_auto_accept: config.settings.server_tools.auto_accept.clone(),
             data: ctx.dirs.data.clone(),
@@ -160,6 +164,10 @@ impl Host {
                 });
                 continue;
             }
+            if request == HostRequest::Mcp {
+                self.start_mcp_list(replies.clone());
+                continue;
+            }
             if let HostRequest::McpLogin(server) = request {
                 self.start_sign_in(server, replies.clone());
                 continue;
@@ -173,6 +181,17 @@ impl Host {
                 break;
             }
         }
+    }
+
+    /// `/mcp`, on a task of its own: it may connect a server first, which takes up to its start timeout,
+    /// and waits for a sign-in that connects one.
+    fn start_mcp_list(&mut self, replies: UnboundedSender<HostReply>) {
+        while self.mcp_lists.try_join_next().is_some() {}
+        let mcp = Arc::clone(&self.mcp);
+        self.mcp_lists.spawn(async move {
+            let list = crate::mcp::session_text(&mcp).await;
+            let _ = replies.send(HostReply::Text(list.trim_end().to_owned()));
+        });
     }
 
     /// `/mcp login`, on a task of its own: the user is in the browser for minutes. It ends with one
@@ -203,10 +222,9 @@ impl Host {
                 let tools = self.context.tool_names(&self.tools);
                 HostReply::Text(tools_text(&tools, &self.server_auto_accept))
             }
-            // The sign-in and its end are served before this.
+            // These are served before this, on tasks of their own.
             HostRequest::Mcp | HostRequest::McpLogin(_) | HostRequest::McpLoginStop => {
-                let list = crate::mcp::session_text(&self.mcp).await;
-                HostReply::Text(list.trim_end().to_owned())
+                HostReply::Text(crate::mcp::manager_text(&self.mcp))
             }
             HostRequest::McpLogout(server) => {
                 let end = crate::mcp::logout(&self.mcp, &server).await;
@@ -376,7 +394,68 @@ impl Host {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use naparnik_testkit::oauth::{Answers, OAuthMcpServer, OAuthScript, browse};
+    use tokio::sync::mpsc::unbounded_channel;
+
     use super::*;
+    use crate::session::{self, Mcp, Setup, Source};
+
+    /// `/mcp` connects a server that takes its time: the requests after it are answered meanwhile.
+    #[tokio::test]
+    async fn a_server_that_connects_slowly_holds_up_no_other_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut ctx = Context::fixture(&root, "https://example.invalid", "fake-key").unwrap();
+        let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
+        let user = ctx.dirs.user_config_file();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        let settings = format!(
+            "[mcp_servers.t]\nurl = \"{}\"\nstartup_timeout_sec = 60\n",
+            site.url
+        );
+        std::fs::write(&user, settings).unwrap();
+        ctx.reload().unwrap();
+        ctx.config.settings.workmate.home = Some(root.join("user"));
+        let setup = Setup {
+            mode: None,
+            max_rounds: None,
+            non_interactive: false,
+            persist_rules: false,
+            ignore_budget: true,
+            prefetch_budget: false,
+            yolo: false,
+        };
+        let new = Source::New { journal: false };
+        let session = session::start(&ctx, setup, new, Mcp::Start).await.unwrap();
+        // The user signs in in a terminal; then the server is slow.
+        let terminal = crate::mcp::spawn(&ctx).await.unwrap();
+        let opened = |address: &str| {
+            let address = address.to_owned();
+            drop(tokio::spawn(async move { browse(&address).await }));
+        };
+        let signed_in = terminal.sign_in("t", opened, std::future::pending()).await;
+        assert!(signed_in.unwrap().connected.is_ok());
+        terminal.shutdown().await;
+        site.script(|script| script.answers = Answers::Stalled);
+
+        let (requests, request_rx) = unbounded_channel();
+        let (reply_tx, mut replies) = unbounded_channel();
+        let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
+        requests.send(HostRequest::Mcp).unwrap();
+        requests.send(HostRequest::Hooks).unwrap();
+        let limit = Duration::from_secs(30);
+        let first = tokio::time::timeout(limit, replies.recv()).await.unwrap();
+        let hooks = crate::hooks::status_text(&session.hooks);
+        assert_eq!(first, Some(HostReply::Text(hooks)));
+        site.script(|script| script.answers = Answers::Normally);
+        let list = tokio::time::timeout(limit, replies.recv()).await.unwrap();
+        assert!(
+            matches!(&list, Some(HostReply::Text(list)) if list.contains("работает")),
+            "{list:?}"
+        );
+        host.abort();
+        session.mcp.shutdown().await;
+    }
 
     /// A `git` that hangs does not hold `/diff` (and every later command) forever.
     #[cfg(unix)]

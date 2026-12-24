@@ -123,24 +123,21 @@ async fn manager(
 }
 
 /// Whether the server at `address`, which has just refused a request with `challenge`, can be signed in
-/// to: the challenge says how, or the server publishes it.
+/// to: the challenge says how, or the server publishes it. The error says why that could not be found out.
 pub(crate) async fn is_offered(
     address: &Address,
     challenge: Option<&str>,
     secrets: &Secrets,
-) -> bool {
+) -> Result<bool, String> {
     let named = |challenge| WWWAuthenticateParams::parse(challenge, &address.0);
     if challenge.is_some_and(|challenge| named(challenge).resource_metadata_url.is_some()) {
-        return true;
+        return Ok(true);
     }
-    let Ok(http) = GuardedHttp::new(&address.0, secrets.clone()) else {
-        return false;
-    };
-    let Ok(manager) = manager(address, Arc::new(http), secrets).await else {
-        return false;
-    };
+    let http = GuardedHttp::new(&address.0, secrets.clone())?;
+    let manager = manager(address, Arc::new(http), secrets).await?;
     let found = manager.resolve_metadata().await;
-    found.is_ok_and(|found| found.source.is_discovered())
+    let found = found.map_err(|e| describe(&e, secrets))?;
+    Ok(found.source.is_discovered())
 }
 
 /// The HTTP client for the server at `address` with its stored sign-in; `None` when there is none, or

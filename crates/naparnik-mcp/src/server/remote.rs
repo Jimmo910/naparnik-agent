@@ -97,10 +97,13 @@ impl Server {
     ) -> Result<Live, Problem> {
         let headers = self.expand_headers(headers)?;
         install_tls_provider();
-        self.remember_tried_sign_in();
         let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
         let client = self.client.clone();
-        let served = match self.stored_sign_in(url).await? {
+        // Before the sign-in is read: a newer one written meanwhile counts as not tried.
+        let mark = self.stored_mark();
+        let signed_in = self.stored_sign_in(url).await?;
+        self.set_tried_sign_in(mark.filter(|_| signed_in.is_some()));
+        let served = match signed_in {
             Some(signed_in) => {
                 let transport = StreamableHttpClientTransport::with_client(signed_in, config);
                 client.serve(transport).await
@@ -151,12 +154,14 @@ impl Server {
             return Err(text::NOT_LET_IN.to_owned());
         };
         let challenge = refusal.challenge.as_deref();
-        if records.mark(&address).is_some()
-            || oauth::is_offered(&address, challenge, &self.secrets).await
-        {
+        if records.mark(&address).is_some() {
             return Ok(());
         }
-        Err(text::NOT_LET_IN_NO_OAUTH.to_owned())
+        match oauth::is_offered(&address, challenge, &self.secrets).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(text::NOT_LET_IN_NO_OAUTH.to_owned()),
+            Err(why) => Err(format!("{}: {why}", text::NOT_LET_IN_UNKNOWN)),
+        }
     }
 
     async fn stored_sign_in(
@@ -212,16 +217,15 @@ impl Server {
         self.records()?.mark(&self.sign_in_address()?)
     }
 
-    fn remember_tried_sign_in(&self) {
-        let mark = self.stored_mark();
+    fn set_tried_sign_in(&self, mark: Option<String>) {
         *self
             .sign_in_tried
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = mark;
     }
 
-    /// The server waits for a sign-in, and since the last attempt there is a new one: of another
-    /// `naparnik` or of `naparnik mcp login`.
+    /// The server waits for a sign-in, and there is one it has not refused: of another `naparnik` or of
+    /// `naparnik mcp login`, or one that could not be used while the server did not publish its metadata.
     pub(super) fn has_new_sign_in(&self) -> bool {
         if !matches!(self.state(), McpServerState::NeedsSignIn(_)) {
             return false;
@@ -234,19 +238,29 @@ impl Server {
         stored.is_some() && stored != *tried
     }
 
-    /// Connects now if the next call would: after a sign-in elsewhere, or when the last reconnection
-    /// was given up.
+    /// There is a sign-in to connect with; the connection before it. Nothing here waits, so whoever gives
+    /// up the connection that follows leaves this state.
+    pub(super) fn connection_due(&self, conn: &mut Conn) -> Conn {
+        self.set_state(McpServerState::Disconnected);
+        self.restarts.store(0, Ordering::Relaxed);
+        std::mem::replace(conn, Conn::Due)
+    }
+
+    /// Connects now if the next call would because of a sign-in: after one made elsewhere, or when the
+    /// connection after a sign-in was given up or failed.
     pub(crate) async fn pick_up(self: &Arc<Self>) {
-        let due = || self.state() == McpServerState::Disconnected || self.has_new_sign_in();
-        if !due() {
+        if self.sign_in_address().is_none() {
+            // Not a server to sign in to: a restart that holds its connection is not waited for.
             return;
         }
         let mut conn = self.conn.lock().await;
-        // Whoever had the connection may have done it.
-        if due() {
-            // The state says how it ended.
-            let _ = self.start_on(&mut conn).await;
+        match *conn {
+            Conn::Due => {}
+            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
+            _ => return,
         }
+        // The state says how it ended.
+        let _ = self.start_on(&mut conn).await;
     }
 
     /// After a failed call on the connection `connection`: `true` if the server wants a sign-in. That
@@ -266,17 +280,13 @@ impl Server {
     }
 
     /// Connects again after a sign-in; the warnings about its tools. Given up at any point, it leaves
-    /// the server disconnected, and the next call connects.
+    /// the server disconnected, and the next call or `/mcp` connects.
     pub(crate) async fn reconnect(self: &Arc<Self>) -> Result<Vec<String>, String> {
         let mut conn = self.conn.lock().await;
         if matches!(*conn, Conn::Stopped) {
             return Err(text::KILLED.to_owned());
         }
-        let down = Conn::Down { restart_left: true };
-        let old = std::mem::replace(&mut *conn, down);
-        self.set_state(McpServerState::Disconnected);
-        self.restarts.store(0, Ordering::Relaxed);
-        if let Conn::Live(live) = old {
+        if let Conn::Live(live) = self.connection_due(&mut conn) {
             live.stop().await;
         }
         self.start_on(&mut conn).await
@@ -293,5 +303,80 @@ impl Server {
         if let Conn::Live(live) = old {
             live.stop().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::TypeId;
+    use std::time::Duration;
+
+    use naparnik_core::config::{FilePins, McpServerConfig, McpServerName, McpServers, McpSource};
+    use naparnik_core::sandbox::CommandSandbox;
+    use naparnik_testkit::oauth::{OAuthMcpServer, OAuthScript, browse};
+
+    use super::*;
+    use crate::{McpManager, McpStartOptions};
+
+    fn refused() -> ServiceError {
+        let answer =
+            StreamableHttpError::<reqwest::Error>::UnexpectedServerResponse(BARE_401.into());
+        let error = DynamicTransportError::from_parts("http", TypeId::of::<()>(), Box::new(answer));
+        ServiceError::TransportSend(error)
+    }
+
+    /// The server at `url`, and what a sign-in goes through.
+    fn manager(url: &str, sign_ins: std::path::PathBuf) -> McpManager {
+        let name = McpServerName::try_from("demo".to_owned()).unwrap();
+        let config = McpServerConfig {
+            name: name.clone(),
+            source: McpSource::User,
+            transport: McpTransport::Http {
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                oauth_client_id: None,
+            },
+            enabled: true,
+            startup_timeout: Duration::from_secs(30),
+            tool_timeout: Duration::from_secs(30),
+            tools_allow: None,
+            tools_deny: Vec::new(),
+        };
+        let options = McpStartOptions {
+            project_root: std::env::temp_dir(),
+            project_trusted: false,
+            trust_changed: false,
+            env: Arc::new(HashMap::<String, String>::new()),
+            trusted_files: FilePins::new(),
+            sandbox: Arc::new(CommandSandbox::off()),
+            hidden_env: Vec::new(),
+        };
+        McpManager::prepare(&McpServers::from([(name, config)]), options, Some(sign_ins))
+    }
+
+    /// The refusal of a call that comes late, when the user has signed in again meanwhile, closes only
+    /// the connection the call was made on.
+    #[tokio::test]
+    async fn a_late_refusal_leaves_the_connection_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
+        let manager = manager(&site.url, tmp.path().join("mcp-auth"));
+        let sign_in = async || {
+            let opened = |address: &str| {
+                let address = address.to_owned();
+                drop(tokio::spawn(async move { browse(&address).await }));
+            };
+            let end = manager.sign_in("demo", opened, std::future::pending());
+            end.await.unwrap().connected.unwrap();
+            manager.servers[0].peer().await.unwrap().1
+        };
+        let (before, now) = (sign_in().await, sign_in().await);
+        assert_ne!(before, now);
+        let server = &manager.servers[0];
+        assert!(server.lost_sign_in(&refused(), before).await);
+        assert_eq!(server.state(), McpServerState::Running);
+        assert_eq!(server.peer().await.unwrap().1, now);
+        assert!(server.lost_sign_in(&refused(), now).await);
+        assert!(matches!(server.state(), McpServerState::NeedsSignIn(_)));
     }
 }

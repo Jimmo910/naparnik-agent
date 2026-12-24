@@ -136,7 +136,7 @@ impl McpManager {
     /// address to open in the browser (a second one if the authorization server has forgotten this
     /// program); then this waits for the browser. When `cancel` ends, or this future is dropped, the
     /// sign-in is given up. If it is stored by then, it stays, and only the connection is given up: the
-    /// next call or [`Self::pick_up_sign_ins`] connects.
+    /// next call or [`Self::pick_up_sign_ins`] connects, as after a connection that failed.
     pub async fn sign_in(
         &self,
         name: &str,
@@ -212,10 +212,14 @@ impl McpManager {
     }
 
     /// Connects the servers that wait for a sign-in the user has made elsewhere meanwhile (`naparnik mcp
-    /// login`, another session), and those whose last connection was given up.
+    /// login`, another session), and those whose connection after a sign-in was given up or failed; all at
+    /// once. Dropped, it gives the connections up, and the next call or this connects.
     pub async fn pick_up_sign_ins(&self) {
+        let mut connections = tokio::task::JoinSet::new();
         for server in &self.servers {
-            server.pick_up().await;
+            let server = Arc::clone(server);
+            connections.spawn(async move { server.pick_up().await });
         }
+        while connections.join_next().await.is_some() {}
     }
 }

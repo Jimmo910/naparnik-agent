@@ -33,8 +33,8 @@ type Mcp = StreamableHttpService<ScriptedMcpServer, LocalSessionManager>;
 /// How the server behaves; may be changed while it runs ([`OAuthMcpServer::script`]).
 #[derive(Debug, Clone)]
 pub struct OAuthScript {
-    /// Publishes the OAuth metadata.
-    pub metadata: bool,
+    /// What the addresses of the OAuth metadata answer.
+    pub metadata: Metadata,
     /// Registers clients.
     pub registration: Registration,
     /// The user says no.
@@ -51,6 +51,16 @@ pub struct OAuthScript {
     pub challenge: Challenge,
     /// The tools behind `/mcp`, for the connections made from now on.
     pub tools: McpScript,
+}
+
+/// The OAuth metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metadata {
+    Published,
+    /// 404.
+    Missing,
+    /// 503.
+    Failing,
 }
 
 /// Whether the server registers clients.
@@ -88,7 +98,7 @@ pub enum Challenge {
 impl Default for OAuthScript {
     fn default() -> Self {
         Self {
-            metadata: true,
+            metadata: Metadata::Published,
             registration: Registration::Public,
             refuse: false,
             expires_in: 3600,
@@ -273,14 +283,18 @@ impl Site {
         let metadata = self.state().script.metadata;
         Ok(match (request.method(), path.as_str()) {
             (_, "/mcp") => return self.mcp(request, mcp).await,
-            (&Method::GET, "/.well-known/oauth-protected-resource/mcp") if metadata => json_answer(
+            (_, path) if path.starts_with("/.well-known/") && metadata != Metadata::Published => {
+                let failing = metadata == Metadata::Failing;
+                answer(if failing { 503 } else { 404 }, &[], String::new())
+            }
+            (&Method::GET, "/.well-known/oauth-protected-resource/mcp") => json_answer(
                 200,
                 &json!({
                     "resource": format!("{}/mcp", self.origin),
                     "authorization_servers": [self.origin],
                 }),
             ),
-            (&Method::GET, "/.well-known/oauth-authorization-server") if metadata => {
+            (&Method::GET, "/.well-known/oauth-authorization-server") => {
                 json_answer(200, &self.metadata())
             }
             (&Method::GET, "/authorize") => self.authorize(&fields(

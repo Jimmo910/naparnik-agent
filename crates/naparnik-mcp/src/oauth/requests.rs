@@ -131,16 +131,41 @@ impl GuardedHttp {
     /// is noted; `rmcp` takes it for a passing failure of a refresh, so there it reads that the tokens
     /// are not accepted, which has the same end: the user signs in again.
     fn refusal(&self, body: &[u8], form: &Form) -> Vec<u8> {
-        let clean = self.secrets.redact(&String::from_utf8_lossy(body));
-        let mut error: Value = serde_json::from_str(&clean).unwrap_or_default();
+        let Ok(mut error) = serde_json::from_slice::<Value>(body) else {
+            let clean = self.secrets.redact(&String::from_utf8_lossy(body));
+            return clean.into_bytes();
+        };
+        mask(&mut error, &self.secrets);
         if error["error"].as_str().is_some_and(is_client_refused) {
             self.client_refused.store(true, Ordering::Relaxed);
             if form.field("grant_type") == Some("refresh_token") {
                 error["error"] = "invalid_grant".into();
-                return error.to_string().into_bytes();
             }
         }
-        clean.into_bytes()
+        error.to_string().into_bytes()
+    }
+}
+
+/// Masks the secrets in what `value` says, however its JSON was escaped.
+fn mask(value: &mut Value, secrets: &Secrets) {
+    match value {
+        Value::Null | Value::Bool(_) => {}
+        Value::Number(number) => {
+            let said = number.to_string();
+            let clean = secrets.redact(&said);
+            if clean != said {
+                *value = clean.into();
+            }
+        }
+        Value::String(said) => *said = secrets.redact(said),
+        Value::Array(items) => items.iter_mut().for_each(|item| mask(item, secrets)),
+        Value::Object(fields) => {
+            let masked = std::mem::take(fields).into_iter().map(|(name, mut said)| {
+                mask(&mut said, secrets);
+                (secrets.redact(&name), said)
+            });
+            *fields = masked.collect();
+        }
     }
 }
 
@@ -316,6 +341,18 @@ mod tests {
             r#"{"error":"invalid_grant","error_description":"***, ***, ***"}"#
         );
         assert!(!http.client_refused.load(Ordering::Relaxed));
+        // JSON may write the same text in other ways.
+        for quoted in [r"fake\/code", r"\u0066ake/code"] {
+            let answer = format!(r#"{{"error":"x","more":[{{"{quoted}":"{quoted}"}}]}}"#);
+            let clean = http.refusal(answer.as_bytes(), &exchange);
+            let clean = String::from_utf8(clean).unwrap();
+            assert_eq!(clean, r#"{"error":"x","more":[{"***":"***"}]}"#);
+        }
+        let by_number = request("grant_type=authorization_code&code=12345678");
+        http.secrets.remember(by_number.secrets());
+        let clean = http.refusal(br#"{"code":12345678,"status":400}"#, &by_number);
+        assert_eq!(clean, br#"{"code":"***","status":400}"#);
+        assert_eq!(http.refusal(b"<b>fake/code", &exchange), b"<b>***");
 
         let unknown = br#"{"error":"invalid_client"}"#;
         assert_eq!(http.refusal(unknown, &exchange), unknown);

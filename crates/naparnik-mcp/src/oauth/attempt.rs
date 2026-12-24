@@ -130,15 +130,19 @@ impl SignIn<'_> {
             }
         };
         if reused {
-            // Until the browser is back: a server may refuse the client on a page of its own.
+            // Until the server has shown that it knows the client: it may refuse it on a page of its own.
             self.records.outdate(self.address, true).await?;
         }
         let session = self.session(manager, client, &listener, scopes).await?;
-        let end = self.finish(&session, listener, reused, opened).await;
-        end.map_err(|failure| Failure {
-            client_refused: failure.client_refused || client_refused.load(Ordering::Relaxed),
-            ..failure
-        })
+        let (state, answer) = self.answer(&session, listener, opened).await?;
+        let mut end = self.exchange(&session, &state, answer).await;
+        if let Err(failure) = &mut end {
+            failure.client_refused |= client_refused.load(Ordering::Relaxed);
+            if reused && !failure.client_refused {
+                self.records.outdate(self.address, false).await?;
+            }
+        }
+        end
     }
 
     /// Registers this program at the authorization server, if that takes clients.
@@ -188,51 +192,50 @@ impl SignIn<'_> {
         session.map_err(|(_, e)| failed(&e, self.secrets))
     }
 
-    /// The browser's part and the exchange of the code it brings for the tokens.
-    async fn finish(
+    /// The browser's part: the state of this sign-in and the answer that came with it.
+    async fn answer(
         &self,
         session: &AuthorizationSession,
         listener: Listener,
-        reused: bool,
         opened: &mut (impl FnMut(&str) + Send),
-    ) -> Result<(), Failure> {
+    ) -> Result<(String, Answer), String> {
         let url = Url::parse(&session.auth_url);
         let url = url.map_err(|e| format!("{}: {e}", text::BAD_ADDRESS))?;
         let state = url.query_pairs().find(|(name, _)| name == "state");
         let state = state.map(|(_, value)| value.into_owned());
         let Some(state) = state.filter(|state| !state.is_empty()) else {
-            return Err(text::SIGN_IN_FAILED.to_owned().into());
+            return Err(text::SIGN_IN_FAILED.to_owned());
         };
         opened(&session.auth_url);
         let answer = tokio::time::timeout(SIGN_IN_LIMIT, listener.wait(&state)).await;
         let answer = answer.map_err(|_| text::sign_in_timeout(SIGN_IN_LIMIT.as_secs() / 60))?;
-        let client_refused = answer.refuses_client();
-        if reused && !client_refused {
-            self.records.outdate(self.address, false).await?;
-        }
+        Ok((state, answer))
+    }
+
+    /// The exchange of the code the browser has brought for the tokens, which are stored then.
+    async fn exchange(
+        &self,
+        session: &AuthorizationSession,
+        state: &str,
+        answer: Answer,
+    ) -> Result<(), Failure> {
         match answer {
             Answer::Refused { error, more } => {
                 let why = server_text(&format!("{error}{more}"), self.secrets);
                 Err(Failure {
                     why: format!("{}: {why}", text::REFUSED),
-                    client_refused,
+                    client_refused: is_client_refused(&error),
                 })
             }
             Answer::Code { code, issuer } => {
                 self.secrets.remember(vec![code.clone()]);
-                let tokens = session.handle_callback_with_issuer(&code, &state, issuer.as_deref());
+                let tokens = session.handle_callback_with_issuer(&code, state, issuer.as_deref());
                 match tokens.await {
                     Ok(_) => Ok(()),
                     Err(e) => Err(failed(&e, self.secrets).into()),
                 }
             }
         }
-    }
-}
-
-impl Answer {
-    fn refuses_client(&self) -> bool {
-        matches!(self, Self::Refused { error, .. } if is_client_refused(error))
     }
 }
 
