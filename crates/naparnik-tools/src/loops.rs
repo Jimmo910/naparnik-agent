@@ -28,7 +28,7 @@ pub struct LoopStop {
 }
 
 impl LoopNext {
-    pub const NAME: &'static str = "loop_next";
+    pub const NAME: &str = "loop_next";
 
     pub fn new(pace: LoopPace) -> Self {
         Self { pace }
@@ -36,7 +36,7 @@ impl LoopNext {
 }
 
 impl LoopStop {
-    pub const NAME: &'static str = "loop_stop";
+    pub const NAME: &str = "loop_stop";
 
     pub fn new(pace: LoopPace) -> Self {
         Self { pace }
@@ -50,7 +50,7 @@ pub struct GoalCheck {
 }
 
 impl GoalCheck {
-    pub const NAME: &'static str = "goal_check";
+    pub const NAME: &str = "goal_check";
 
     pub fn new(pace: LoopPace) -> Self {
         Self { pace }
