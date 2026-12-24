@@ -154,6 +154,37 @@ fn a_sign_in_of_the_command_line_serves_the_sessions_until_logout() {
     assert_eq!(unknown.code, Some(1), "{}", unknown.stdout);
 }
 
+/// `/mcp logout` after `naparnik mcp logout` in another terminal disconnects the session and says so.
+#[test]
+fn repl_logout_after_a_logout_in_a_terminal() {
+    let sb = Sandbox::new();
+    let (rt, _site) = site(&sb);
+    let server = MockServer::start();
+    let program = || sb.command(Some(&server.url()), true);
+    let mut child = spawn(program(), &["--no-tui"]);
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    // First the question about the trust in the project.
+    input.write_all(b"n\n/mcp login t\n").unwrap();
+    let mut seen = sign_in_at(&mut output, &rt);
+    while !seen.contains("выполнен") {
+        assert_ne!(output.read_line(&mut seen).unwrap(), 0, "{seen}");
+    }
+    let logout = run(program(), &["mcp", "logout", "t"]);
+    assert_eq!(logout.code, Some(0), "{}", logout.stderr);
+    input
+        .write_all(b"/mcp logout t\n/mcp logout t\n/tools\n/mcp\n/quit\n")
+        .unwrap();
+    drop(input);
+    let run = rest_of(child, output, seen);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let (_, after) = run.stdout.split_once("уже был удалён").unwrap();
+    assert!(after.contains("эта сессия отключена"), "{after}");
+    assert!(after.contains("Сохранённого входа на сервер t нет"));
+    assert!(!after.contains("mcp__t__echo"), "{after}");
+    assert!(after.contains("нужен вход: /mcp login t"), "{after}");
+}
+
 /// The tools of the server come into the running session with the sign-in and leave it with the logout:
 /// no restart.
 #[test]

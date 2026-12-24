@@ -122,6 +122,11 @@ impl Records {
         Some(hash(&credentials))
     }
 
+    /// There is no sign-in for `address`. One that cannot be read is there.
+    pub(crate) fn has_none(&self, address: &Address) -> bool {
+        matches!(self.file(address, "json").try_exists(), Ok(false))
+    }
+
     /// Replaces the file in one step: a program killed meanwhile leaves the old sign-in. Only under
     /// [`Self::lock`].
     fn save(&self, address: &Address, record: &Record) -> Result<(), String> {

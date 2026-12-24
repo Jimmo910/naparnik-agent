@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::CommandSandbox;
-use naparnik_mcp::{McpManager, SignInError, SignedIn};
+use naparnik_mcp::{McpManager, SignInError, SignedIn, SignedOut};
 
 use super::{start_options, text};
 use crate::browser;
@@ -90,8 +90,9 @@ fn signed_in_text(server: &str, signed_in: SignedIn, in_session: bool) -> String
 /// Forgets the sign-in to `server`; ends one that waits for the browser.
 pub async fn logout(manager: &McpManager, server: &str) -> Result<String, String> {
     match manager.sign_out(server).await {
-        Ok(true) => Ok(text::signed_out(server)),
-        Ok(false) => Ok(text::not_signed_in(server)),
+        Ok(SignedOut::Removed) => Ok(text::signed_out(server)),
+        Ok(SignedOut::Disconnected) => Ok(text::signed_out_before(server)),
+        Ok(SignedOut::NothingToDo) => Ok(text::not_signed_in(server)),
         Err(why) => Err(of_server(server, &why)),
     }
 }

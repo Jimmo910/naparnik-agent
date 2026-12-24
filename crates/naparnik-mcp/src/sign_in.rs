@@ -22,6 +22,17 @@ pub struct SignedIn {
     pub warnings: Vec<String>,
 }
 
+/// What a logout did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedOut {
+    /// It removed the stored sign-in and disconnected the servers that used it.
+    Removed,
+    /// The stored sign-in was gone already; the servers that still used it are disconnected.
+    Disconnected,
+    /// Nobody was signed in.
+    NothingToDo,
+}
+
 /// Why nobody is signed in now who was not before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInError {
@@ -195,25 +206,32 @@ impl McpManager {
         signed_in
     }
 
-    /// Forgets the sign-in to the server `name` and disconnects the servers at its address;
-    /// `false`: there was none. A sign-in under way is ended first. The authorization server is not
-    /// told: `rmcp` has no revocation.
-    pub async fn sign_out(&self, name: &str) -> Result<bool, String> {
+    /// Forgets the sign-in to the server `name` and disconnects the servers at its address, also when
+    /// another program has removed it before. A sign-in under way is ended first. The authorization server
+    /// is not told: `rmcp` has no revocation.
+    pub async fn sign_out(&self, name: &str) -> Result<SignedOut, String> {
         let (address, records) = target(self.named(name)?)?;
         let turn = self.turns.of(&address);
         let _order = turn.sign_out().await;
-        if !records.remove(&address).await? {
-            return Ok(false);
+        if records.remove(&address).await? {
+            for server in self.servers_at(&address) {
+                server.signed_out().await;
+            }
+            return Ok(SignedOut::Removed);
         }
+        let mut end = SignedOut::NothingToDo;
         for server in self.servers_at(&address) {
-            server.signed_out().await;
+            if server.drop_removed_sign_in().await {
+                end = SignedOut::Disconnected;
+            }
         }
-        Ok(true)
+        Ok(end)
     }
 
     /// Connects the servers that wait for a sign-in the user has made elsewhere meanwhile (`naparnik mcp
     /// login`, another session), and those whose connection after a sign-in was given up or failed; all at
-    /// once. Dropped, it gives the connections up, and the next call or this connects.
+    /// once. Disconnects those whose sign-in was removed elsewhere. Dropped, it gives the connections up,
+    /// and the next call or this connects.
     pub async fn pick_up_sign_ins(&self) {
         let mut connections = tokio::task::JoinSet::new();
         for server in &self.servers {
