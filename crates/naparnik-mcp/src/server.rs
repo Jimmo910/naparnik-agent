@@ -513,12 +513,13 @@ impl Server {
         self.restarts.load(Ordering::Relaxed) >= MAX_RESTARTS
     }
 
-    /// Closes the connection and stops the child's tree.
+    /// Closes the connection, lets a renewal of the sign-in end and stops the child's tree.
     pub(crate) async fn shutdown(&self) {
         let old = std::mem::replace(&mut *self.conn.lock().await, Conn::Stopped);
         if let Conn::Live(live) = old {
             live.stop().await;
         }
+        self.renewal.ended().await;
         let child = self
             .child
             .lock()

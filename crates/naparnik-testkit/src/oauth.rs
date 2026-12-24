@@ -4,8 +4,10 @@
 //! `/mcp` is [`ScriptedMcpServer`] behind a bearer token: 401 with a challenge without the valid one.
 //! The tokens are `fake-access-<n>` and `fake-refresh-<n>`; a refresh token is good once and only for the
 //! client it was given to. Every registration makes a new client `fake-client-<n>`. The log has
-//! `register`, `authorize <client>`, `token <grant>`, `token given up`, `mcp <Authorization header or none>` and the lines
-//! of the scripted server.
+//! `register`, `authorize <client>`, `token <grant>`, `token given up`, `mcp <Authorization header or none>`
+//! (with `GET` or `DELETE` before the header for those) and the lines of the scripted server.
+
+mod script;
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,125 +27,11 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::mcp::{McpLog, McpScript, ScriptedMcpServer};
+use crate::mcp::{McpLog, ScriptedMcpServer};
+pub use script::{Answers, Challenge, Metadata, OAuthScript, Refresh, Registration};
 
 type Answer = Response<BoxBody<Bytes, Infallible>>;
 type Mcp = StreamableHttpService<ScriptedMcpServer, LocalSessionManager>;
-
-/// How the server behaves; may be changed while it runs ([`OAuthMcpServer::script`]).
-#[derive(Debug, Clone)]
-pub struct OAuthScript {
-    /// What the addresses of the OAuth metadata answer.
-    pub metadata: Metadata,
-    /// Registers clients.
-    pub registration: Registration,
-    /// The user says no.
-    pub refuse: bool,
-    /// `expires_in` of the tokens, in seconds.
-    pub expires_in: u64,
-    /// Another token endpoint than its own.
-    pub token_endpoint: Option<String>,
-    /// No tokens; the error quotes everything that was sent.
-    pub quoting: bool,
-    /// The token endpoint does not answer until this changes.
-    pub tokens_wait: bool,
-    /// What the token endpoint does with a refresh; the refresh token stays good.
-    pub refresh: Refresh,
-    /// The access token is over at the request with this method of the protocol (`tools/list`) that comes
-    /// after so many others with it; once.
-    pub over_at: Option<(&'static str, usize)>,
-    /// Only requests with these methods need a token; none named: every request does.
-    pub protected: &'static [&'static str],
-    /// How long `/mcp` takes before it looks at the token.
-    pub latency: Duration,
-    /// What `/mcp` does with a request, whoever asks.
-    pub answers: Answers,
-    /// What a 401 of `/mcp` says about the way to sign in.
-    pub challenge: Challenge,
-    /// The tools behind `/mcp`, for the connections made from now on.
-    pub tools: McpScript,
-}
-
-/// The OAuth metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Metadata {
-    Published,
-    /// 404.
-    Missing,
-    /// 503.
-    Failing,
-    /// 503 with a page of two megabytes.
-    FailingAtLength,
-    /// The connection is closed without an answer.
-    Dropped,
-    /// No answer until this changes.
-    Stalled,
-}
-
-/// Whether the server registers clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Registration {
-    None,
-    Public,
-    /// They get a secret and have to show it for a token.
-    WithSecret,
-}
-
-/// How a refresh ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refresh {
-    Normally,
-    /// With this status and OAuth error.
-    Fails(u16, &'static str),
-    /// The connection is closed without an answer.
-    Dropped,
-}
-
-/// How `/mcp` answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Answers {
-    Normally,
-    /// Not until this changes.
-    Stalled,
-    /// 401 as always, but who has the valid token waits until this changes.
-    OnlyRefusals,
-    /// With a redirect (307) to this address.
-    MovedTo(String),
-    /// With this status and body.
-    Broken(u16, String),
-}
-
-/// The `WWW-Authenticate` header of a 401.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Challenge {
-    /// It names the metadata.
-    Full,
-    /// `Bearer` alone.
-    Plain,
-    /// There is none.
-    Missing,
-}
-
-impl Default for OAuthScript {
-    fn default() -> Self {
-        Self {
-            metadata: Metadata::Published,
-            registration: Registration::Public,
-            refuse: false,
-            expires_in: 3600,
-            token_endpoint: None,
-            quoting: false,
-            tokens_wait: false,
-            refresh: Refresh::Normally,
-            over_at: None,
-            protected: &[],
-            latency: Duration::ZERO,
-            answers: Answers::Normally,
-            challenge: Challenge::Full,
-            tools: McpScript::default(),
-        }
-    }
-}
 
 #[derive(Default)]
 struct State {
@@ -160,6 +48,10 @@ struct State {
     code: Option<(String, String)>,
     /// Every code, verifier, token and client secret there was.
     secrets: Vec<String>,
+    /// Those of [`OAuthScript::together`] that have come.
+    met: Vec<&'static str>,
+    /// How often `/mcp` has answered with a 401.
+    refusals: usize,
 }
 
 impl State {
@@ -173,7 +65,19 @@ impl State {
         })
     }
 
-    /// A request with the method `asked` has come ([`OAuthScript::over_at`]).
+    /// A request with the method `asked` has come ([`OAuthScript::together`]); whether it is to wait.
+    fn meets(&mut self, asked: &Value) -> bool {
+        let methods = self.script.together;
+        let Some(method) = methods.iter().copied().find(|method| asked == method) else {
+            return false;
+        };
+        if !self.met.contains(&method) {
+            self.met.push(method);
+        }
+        self.met.len() < methods.len()
+    }
+
+    /// The same for [`OAuthScript::over_at`].
     fn asked(&mut self, asked: &Value) {
         let Some((method, before)) = self.script.over_at else {
             return;
@@ -284,6 +188,11 @@ impl OAuthMcpServer {
         self.site.state().clients.clear();
     }
 
+    /// How many requests to `/mcp` have got a 401 so far.
+    pub fn refusals(&self) -> usize {
+        self.site.state().refusals
+    }
+
     /// Every code, verifier, token and client secret there was so far.
     pub fn secrets(&self) -> Vec<String> {
         self.site.state().secrets.clone()
@@ -390,6 +299,7 @@ impl Site {
                         self.log.push("token refresh_token");
                         return Err(std::io::ErrorKind::ConnectionAborted.into());
                     }
+                    Refresh::HeldBack if refreshes => self.held_back(&form).await,
                     _ => self.token(&form).await,
                 }
             }
@@ -433,8 +343,12 @@ impl Site {
     async fn mcp(&self, request: Request<Incoming>, mcp: Mcp) -> Result<Answer, Infallible> {
         let given = request.headers().get("authorization");
         let given = given.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
-        self.log
-            .push(&format!("mcp {}", given.as_deref().unwrap_or("none")));
+        let http_method = match request.method() {
+            &Method::POST => String::new(),
+            other => format!("{other} "),
+        };
+        let shown = given.as_deref().unwrap_or("none");
+        self.log.push(&format!("mcp {http_method}{shown}"));
         while self.state().script.answers == Answers::Stalled {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -443,11 +357,12 @@ impl Site {
         let body = body.unwrap_or_default();
         let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
         let method = &asked["method"];
-        let latency = self.state().script.latency;
-        tokio::time::sleep(latency).await;
+        self.state().asked(method);
+        while self.state().meets(method) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let (script, wanted) = {
-            let mut state = self.state();
-            state.asked(method);
+            let state = self.state();
             let wanted = state.access.as_ref().map(|token| format!("Bearer {token}"));
             (state.script.clone(), wanted)
         };
@@ -460,6 +375,7 @@ impl Site {
         }
         let open = !script.protected.is_empty() && !script.protected.iter().any(|m| method == m);
         if !open && (given.is_none() || given != wanted) {
+            self.state().refusals += 1;
             return Ok(self.unauthorized(script.challenge));
         }
         while self.state().script.answers == Answers::OnlyRefusals {
@@ -512,6 +428,17 @@ impl Site {
         pairs.append_pair("state", &field(query, "state"));
         drop(pairs);
         redirect(302, url.as_str())
+    }
+
+    /// [`Refresh::HeldBack`].
+    async fn held_back(&self, form: &[(String, String)]) -> Answer {
+        let answer = self.token(form).await;
+        let mut given_up = GivenUp(Some(&self.log));
+        while self.state().script.refresh == Refresh::HeldBack {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        given_up.0 = None;
+        answer
     }
 
     async fn token(&self, form: &[(String, String)]) -> Answer {

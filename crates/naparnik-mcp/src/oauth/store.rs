@@ -188,6 +188,27 @@ impl Records {
         options.create(true).truncate(false).write(true).open(path)
     }
 
+    /// Whether somebody holds [`Self::lock`] now. Not when that cannot be found out: the sign-in can be read
+    /// all the same.
+    pub(super) fn is_locked(&self, address: &Address) -> bool {
+        // Without the file nobody has ever held it.
+        let Ok(file) = File::open(self.file(address, "lock")) else {
+            return false;
+        };
+        // Shared, so that those who only look do not take each other for a holder.
+        matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+    }
+
+    /// Waits until nobody holds [`Self::lock`], at most as long as for the lock itself.
+    pub(super) async fn unlocked(&self, address: &Address) {
+        let free = async {
+            while self.is_locked(address) {
+                tokio::time::sleep(LOCK_STEP).await;
+            }
+        };
+        let _ = tokio::time::timeout(LOCK_LIMIT, free).await;
+    }
+
     /// Held by one process at a time; released when the file is dropped.
     async fn lock(&self, address: &Address) -> Result<File, String> {
         let path = self.file(address, "lock");

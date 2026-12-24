@@ -54,6 +54,8 @@ enum End {
     Late(String, Option<Failure>),
     /// Why there is no next page.
     Failed(ServiceError),
+    /// The server does not give it to us (401), in words.
+    Refused(String),
 }
 
 /// What an item of a list is for the limit of the list.
@@ -105,13 +107,13 @@ impl<T> List<T> {
         match self.end {
             End::Whole => false,
             End::Cut => true,
-            End::Endless | End::Late(..) | End::Failed(_) => !self.items.is_empty(),
+            _ => !self.items.is_empty(),
         }
     }
 
     /// Its end was not reached, also when nothing came at all.
     fn is_unread(&self) -> bool {
-        matches!(self.end, End::Endless | End::Late(..) | End::Failed(_))
+        !matches!(self.end, End::Whole | End::Cut)
     }
 }
 
@@ -354,10 +356,9 @@ impl Server {
             End::Late(why, None) => why.clone(),
             End::Failed(error) => match self.not_renewed(error) {
                 Some(problem) => problem.screen,
-                None => self
-                    .wants_sign_in_for_list(error)
-                    .unwrap_or_else(|| self.said(error)),
+                None => self.said(error),
             },
+            End::Refused(why) => why.clone(),
         };
         let what = if list.items.is_empty() { none } else { part };
         Some(format!("{what}: {why}"))
@@ -396,6 +397,7 @@ impl Server {
                 if none || problem.sign_in {
                     return Err(problem);
                 }
+                self.explain_refusal(&mut list).await;
             }
             End::Late(_, silent) if none => return Err(self.start_timeout(silent.as_ref())),
             _ => {}
@@ -405,20 +407,23 @@ impl Server {
 
     /// The server has refused to go on with `list` of the connection `id`: if that was made with a sign-in,
     /// the sign-in is over, and the connection is closed as after a call.
-    async fn check_refusal<T>(&self, list: &List<T>, id: usize) {
+    async fn check_refusal<T>(&self, list: &mut List<T>, id: usize) {
         if let End::Failed(error) = &list.end {
             self.list_refused(error, id).await;
         }
+        self.explain_refusal(list).await;
     }
 
-    /// Whether the user is told that there are no templates. Many servers with resources know none: that is
-    /// no problem to tell.
-    fn tells_of(&self, templates: &List<rmcp::model::ResourceTemplate>) -> bool {
-        let refused = match &templates.end {
-            End::Failed(error) => self.wants_sign_in_for_list(error).is_some(),
-            _ => false,
+    /// Finds the words for a refusal to go on with `list`. The server may have to be asked whether it can be
+    /// signed in to: no longer than for a page.
+    async fn explain_refusal<T>(&self, list: &mut List<T>) {
+        let End::Failed(error) = &list.end else {
+            return;
         };
-        refused || !templates.items.is_empty()
+        let why = timeout(PAGE_LIMIT, self.why_list_refused(error)).await;
+        if let Some(why) = why.unwrap_or_else(|_| Some(text::NOT_LET_IN_UNKNOWN.to_owned())) {
+            list.end = End::Refused(why);
+        }
     }
 
     async fn read_resources(&self, peer: &Peer<RoleClient>, id: usize) -> Taken<Resource> {
@@ -436,12 +441,13 @@ impl Server {
         let limits = Limits::after_start(MAX_TEMPLATES, &silent);
         let address = once(|t: &rmcp::model::ResourceTemplate| &t.uri_template);
         let templates = listed(limits, address, page);
-        let (resources, templates) = tokio::join!(resources, templates);
-        self.check_refusal(&resources, id).await;
-        self.check_refusal(&templates, id).await;
+        let (mut resources, mut templates) = tokio::join!(resources, templates);
+        self.check_refusal(&mut resources, id).await;
+        self.check_refusal(&mut templates, id).await;
         let mut notes = Vec::new();
         notes.extend(self.missing(&resources, text::NO_RESOURCE_LIST, text::PART_OF_RESOURCES));
-        if self.tells_of(&templates) {
+        // Many servers with resources know no templates: that is no problem to tell.
+        if matches!(templates.end, End::Refused(_)) || !templates.items.is_empty() {
             let (none, part) = (text::NO_TEMPLATE_LIST, text::PART_OF_TEMPLATES);
             notes.extend(self.missing(&templates, none, part));
         }
@@ -477,8 +483,8 @@ impl Server {
         };
         let silent = || self.silent_sign_in();
         let limits = Limits::after_start(MAX_PROMPTS, &silent);
-        let prompts = listed(limits, place, page).await;
-        self.check_refusal(&prompts, id).await;
+        let mut prompts = listed(limits, place, page).await;
+        self.check_refusal(&mut prompts, id).await;
         let mut notes = Vec::new();
         notes.extend(self.missing(&prompts, text::NO_PROMPT_LIST, text::PART_OF_PROMPTS));
         if matches!(prompts.end, End::Cut) {
