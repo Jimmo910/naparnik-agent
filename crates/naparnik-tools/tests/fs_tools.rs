@@ -229,6 +229,50 @@ async fn a_read_keeps_to_the_size_of_an_answer() {
     assert_eq!(ok(&ReadFile, &ctx, json!({"path": "a.txt"})).await, whole);
 }
 
+/// Lines that fit with the short form of the last line are shown with it, and an answer that names
+/// lines as shown has them.
+#[tokio::test]
+async fn a_line_that_fits_a_small_answer_is_shown() {
+    let (_dir, mut ctx) = setup();
+    write(&ctx, "a.txt", "alpha\nbeta\n");
+    let long = "… lines 1-1 of 2 shown; to read on, pass offset=2";
+    for most in 0..70 {
+        ctx.limits.max_output_chars = most;
+        let first = json!({"path": "a.txt", "limit": 1});
+        let expected = match most {
+            57.. => format!("1\talpha\n{long}"),
+            18.. => "1\talpha\n… offset=2".to_owned(),
+            10.. => "… offset=2".to_owned(),
+            _ => String::new(),
+        };
+        assert_eq!(ok(&ReadFile, &ctx, first).await, expected, "{most}");
+        // Both lines, and the last one alone: nothing comes after it.
+        let both = ok(&ReadFile, &ctx, json!({"path": "a.txt"})).await;
+        let whole = "1\talpha\n2\tbeta";
+        assert_eq!(both, if most >= 14 { whole } else { &expected }, "{most}");
+        let last = ok(&ReadFile, &ctx, json!({"path": "a.txt", "offset": 2})).await;
+        assert_eq!(last, if most >= 6 { "2\tbeta" } else { "" }, "{most}");
+    }
+
+    write(&ctx, "wide.txt", format!("{}\nb\n", "x".repeat(500)));
+    for most in 0..500 {
+        ctx.limits.max_output_chars = most;
+        let out = ok(&ReadFile, &ctx, json!({"path": "wide.txt"})).await;
+        assert!(out.chars().count() <= most, "{most}: {out}");
+        let shown = out.starts_with("1\tx") && out.contains("[line cut, 500 characters in all]");
+        assert!(shown || !out.contains("lines 1-1"), "{most}: {out}");
+        assert_eq!(shown, most >= 49, "{most}: {out}");
+    }
+
+    write(&ctx, "empty.txt", "");
+    for most in 0..30 {
+        ctx.limits.max_output_chars = most;
+        let out = ok(&ReadFile, &ctx, json!({"path": "empty.txt"})).await;
+        let whole = "(the file is empty)";
+        assert_eq!(out, whole[..most.min(whole.len())]);
+    }
+}
+
 #[tokio::test]
 async fn a_line_longer_than_an_answer_is_cut() {
     let (_dir, mut ctx) = setup();

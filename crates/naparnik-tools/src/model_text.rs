@@ -217,6 +217,11 @@ pub(crate) fn pdf_no_text(path: &str, from: usize, to: usize, total: usize) -> S
     )
 }
 
+/// [`pdf_no_text`] for an answer that has no room for it.
+pub(crate) fn pdf_no_text_short(from: usize, to: usize, total: usize) -> String {
+    format!("pages {from}-{to} of {total} hold no text")
+}
+
 pub(crate) fn pdf_damaged(path: &str) -> String {
     format!("{path}: the PDF is damaged and cannot be read")
 }

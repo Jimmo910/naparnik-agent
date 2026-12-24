@@ -235,14 +235,50 @@ async fn a_page_is_not_cut_for_a_line_that_is_not_needed() {
         ok(&ctx, &two, json!({})).await,
         format!("--- page 1 of 2 ---\n{long}\n--- page 2 of 2 ---\ny")
     );
-    // With a third page the line is needed.
+    // With a third page the line is needed, and there is room for its short form.
     let three = pdf(&[&line(&long), &line("y"), &line(&long)]);
-    let out = ok(&ctx, &three, json!({})).await;
+    assert_eq!(
+        ok(&ctx, &three, json!({})).await,
+        format!("--- page 1 of 3 ---\n{long}\n--- next page: offset=2")
+    );
+    let longer = line(&"x".repeat(970));
+    let out = ok(&ctx, &pdf(&[&longer, &longer]), json!({})).await;
     assert_eq!(out.chars().count(), 1000);
     assert!(
         out.contains("--- page cut") && out.contains("offset=2"),
         "{out}"
     );
+}
+
+/// A page is said to be cut only when a part of its text is missing.
+#[tokio::test]
+async fn a_whole_page_is_not_said_to_be_cut() {
+    let (_dir, mut ctx) = setup();
+    let next = line(&"word ".repeat(100));
+    let unknown = "BT /F2 12 Tf 72 700 Td <0100> Tj ET";
+    let short = pdf(&[&line("abcdef"), &next]);
+    let unreadable = pdf(&[unknown, &next]);
+    let text = "x".repeat(50);
+    let partly = pdf(&[&format!("{} {unknown}", line(&text)), &next]);
+    let whole_partly = format!("\n{text}\n\u{FFFD}");
+    for most in 0..400 {
+        ctx.limits.max_output_chars = most;
+        let out = ok(&ctx, &short, json!({})).await;
+        assert!(out.chars().count() <= most, "{most}: {out}");
+        assert_eq!(out.contains("\nabcdef"), most >= 50, "{most}: {out}");
+        assert!(most < 50 || !out.contains("page cut"), "{most}: {out}");
+
+        let out = ok(&ctx, &unreadable, json!({})).await;
+        assert!(out.chars().count() <= most, "{most}: {out}");
+        let least = 44 + UNREADABLE.len();
+        assert_eq!(out.contains(UNREADABLE), most >= least, "{most}: {out}");
+        assert!(!out.contains("page cut"), "{most}: {out}");
+
+        let out = ok(&ctx, &partly, json!({})).await;
+        assert!(out.chars().count() <= most, "{most}: {out}");
+        let cut = out.contains("page cut");
+        assert!(!cut || !out.contains(&whole_partly), "{most}: {out}");
+    }
 }
 
 /// The page has a note besides, and our own lines are longer than most of these answers.
@@ -376,10 +412,24 @@ async fn a_marked_part_may_say_what_its_signs_mean() {
         "BT /F1 12 Tf 72 720 Td (won) Tj {} (der) Tj ET",
         replaced("()", "(-) Tj")
     );
+    // "A" is 6.67 wide.
+    let nothing = |signs: &str, after: &str| {
+        let signs = replaced("()", signs);
+        format!("BT /F1 10 Tf 1 0 0 1 72 720 Tm (A) Tj {signs} {after} ET")
+    };
     for (page, shown) in [
         (replaced("(office)", two), "office"),
         (replaced("<FEFF0416000D002D002D002D>", two), "Ж\n\\---"),
         (hyphen, "wonder"),
+        // Signs that say nothing: the strings around them stand as if the signs were not there,
+        // and signs that follow the text directly leave no gap.
+        (
+            nothing("1 0 0 1 172 720 Tm (X) Tj", "1 0 0 1 78.67 720 Tm (B) Tj"),
+            "AB",
+        ),
+        (nothing("1 0 0 1 172 720 Tm (X) Tj", "(B) Tj"), "A\tB"),
+        (nothing("(-) Tj (-) Tj", "(B) Tj"), "AB"),
+        (nothing("(-) Tj", "[-1000 (B)] TJ"), "A B"),
         // The outer text stands for all inside it, a form too.
         (replaced("(out)", &nested), "out"),
         (replaced("(out)", "/Form Do"), "out"),
@@ -477,6 +527,25 @@ async fn a_pdf_without_text_is_said_to_be_a_scan() {
         shown.starts_with("на странице 1 из 2 нет текста"),
         "{shown}"
     );
+}
+
+#[tokio::test]
+async fn a_scan_is_said_in_a_small_answer_too() {
+    let (_dir, mut ctx) = setup();
+    let file = pdf(&["", ""]);
+    for most in 0..300 {
+        ctx.limits.max_output_chars = most;
+        for (offset, next) in [(1, true), (2, false)] {
+            let out = read(&ctx, &file, json!({"offset": offset, "limit": 1})).await;
+            assert_eq!(out.status, ToolOutcome::Error);
+            let text = out.text;
+            assert!(text.chars().count() <= most, "{most}: {text}");
+            // The next page is named as a whole or not at all.
+            assert_eq!(text.contains("offset=2"), next && most >= 23, "{most}");
+            assert_eq!(text.contains("offset="), next && most >= 23, "{most}");
+            assert!(most < 60 || text.contains("hold no text"), "{most}: {text}");
+        }
+    }
 }
 
 const UNREADABLE: &str = "--- this page has text, but it cannot be read: its font does not say \
@@ -625,6 +694,23 @@ async fn tabs_and_line_breaks_of_a_table_are_text() {
             shown(font, &[stream("", table)], codes).await,
             format!("{text}\n{text}"),
             "{codes}"
+        );
+    }
+    // The two halves of a line break may stand in two strings.
+    let (_dir, ctx) = setup();
+    for (strings, text) in [
+        ("<0104> <0501>", "A\nA"),
+        ("<0104> <> 10 <0501>", "A\nA"),
+        ("<0104> <04> <0501>", "A\n\nA"),
+        ("<0104> <0505> <01>", "A\n\nA"),
+        ("<0105> <0401>", "A\n\nA"),
+    ] {
+        let page = format!("BT /F 12 Tf 72 720 Td [{strings}] TJ ET");
+        let file = with_font(font, &[stream("", table)], &page);
+        assert_eq!(
+            ok(&ctx, &file, json!({})).await,
+            format!("--- page 1 of 1 ---\n{text}"),
+            "{strings}"
         );
     }
 }

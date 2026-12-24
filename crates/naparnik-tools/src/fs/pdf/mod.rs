@@ -9,6 +9,7 @@ mod font;
 mod marked;
 mod matrix;
 mod page;
+mod pen;
 mod signs;
 #[cfg(test)]
 mod tests;
@@ -184,7 +185,7 @@ fn show(
     let last = start + whole.unwrap_or(0);
     read.truncate(last + 1 - start);
     if read.iter().all(|(entry, _)| entry.empty) {
-        let message = model_text::pdf_no_text(path, start, last, total);
+        let message = no_text(path, (start, last), total, budget);
         let shown = text::pdf_no_text(path, start, last, total);
         return Err(ToolOutput::error(message).with_display(shown));
     }
@@ -205,6 +206,20 @@ fn read_more(start: usize, last: usize, total: usize) -> String {
     } else {
         String::new()
     }
+}
+
+/// What is said of the `pages` from the first to the last when none has text, in at most `budget`
+/// characters. The next page is named as a whole or not at all, before anything else.
+fn no_text(path: &str, pages: (usize, usize), total: usize, budget: usize) -> String {
+    let (start, last) = pages;
+    let short = model_text::pdf_no_text_short(start, last, total);
+    let mut known = vec![model_text::pdf_no_text(path, start, last, total)];
+    if last < total {
+        let next = model_text::pdf_read_on(last + 1);
+        known.extend([format!("{short}\n{next}"), next]);
+    }
+    let fitting = known.into_iter().find(|text| chars(text) <= budget);
+    fitting.unwrap_or_else(|| first_chars(&short, budget).to_owned())
 }
 
 /// A page in the answer: its marker, its text and what must be said about it, line by line.
@@ -249,9 +264,16 @@ impl Entry {
         self.with(&self.text, None)
     }
 
-    /// An answer of at most `most` characters with a part of this page, for one that is longer
-    /// than a whole answer; `more` is the last line, which names the page `next`.
+    /// An answer of at most `most` characters for a page that does not fit with `more`, the last
+    /// line, which names the page `next`: the whole page with the short form of that line, or a
+    /// part of the page.
     fn cut(&self, most: usize, more: &str, next: Option<usize>) -> String {
+        if let Some(next) = next {
+            let whole = format!("{}\n{}", self.whole(), model_text::pdf_read_on(next));
+            if chars(&whole) <= most {
+                return whole;
+            }
+        }
         let note = model_text::pdf_page_cut(chars(&self.text));
         let ours = chars(&self.with("", Some(&note))) + chars(more);
         if self.text.is_empty() || ours > most / 2 {
@@ -264,7 +286,7 @@ impl Entry {
 
     /// The same when our own lines would take most of the answer: they are short, and each stands
     /// there only if it fits, the one that names the next page first of all. A note leaves half of
-    /// the room to the text.
+    /// the room to the text; without the notes the whole text may fit, and then it is not cut.
     fn squeezed(&self, most: usize, next: Option<usize>) -> String {
         // Each line takes one more for its line break, but the last has none.
         let mut left = most.saturating_add(1);
@@ -277,13 +299,18 @@ impl Entry {
         let more = next.map(model_text::pdf_read_on);
         let more = more.as_deref().filter(|line| fitting(line, 1));
         let marker = Some(self.marker.as_str()).filter(|line| fitting(line, 1));
-        let cut = Some(model_text::PDF_PAGE_CUT).filter(|line| fitting(line, 1));
         let part = if self.text.is_empty() { 1 } else { 2 };
         let notes = self.notes.iter().copied();
         let notes: Vec<&str> = notes.filter(|line| fitting(line, part)).collect();
-        let text = marker.map(|_| first_chars(&self.text, left.saturating_sub(1)));
+        let whole = self.text.is_empty() || (marker.is_some() && fitting(&self.text, 1));
+        let cut = Some(model_text::PDF_PAGE_CUT).filter(|line| !whole && fitting(line, 1));
+        let text = match marker {
+            Some(_) if whole => self.text.as_str(),
+            Some(_) => first_chars(&self.text, left.saturating_sub(1)),
+            None => "",
+        };
         let mut lines: Vec<&str> = marker.into_iter().collect();
-        lines.extend(text.filter(|text| !text.is_empty()));
+        lines.extend(Some(text).filter(|text| !text.is_empty()));
         lines.extend(cut);
         lines.extend(notes);
         lines.extend(more);

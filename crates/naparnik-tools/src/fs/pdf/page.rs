@@ -9,6 +9,7 @@ use super::cmap::is_control;
 use super::font::{Font, Fonts, UNKNOWN, number};
 use super::marked;
 use super::matrix::Matrix;
+use super::pen::Pen;
 
 /// What one drawing, of a page or of a form, may unpack to. One operation may hold all of it, and
 /// a byte of a drawing may become 200 bytes of objects (`[0]` is an array with room for four), so
@@ -31,13 +32,6 @@ const MAX_SAVED: usize = 256;
 /// An operation of ours put after each drawing. The library does not say that it stopped before
 /// the end of a damaged drawing; it did when this one does not come last and alone.
 const END: &str = "NaparnikEnd";
-
-/// Moves shorter than this part of the font size are only the fitting of letters.
-const SPACE_GAP: f32 = 0.15;
-/// From this gap on it is another column.
-const COLUMN_GAP: f32 = 2.0;
-/// A shift across the line of more than this is another line, of less an index or a power.
-const LINE_SHIFT: f32 = 0.5;
 
 /// The turn was interrupted or the time is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,17 +87,16 @@ impl State<'_> {
     }
 }
 
-/// Where the last string ended, and its size, on the page.
-struct Pen {
-    x: f32,
-    y: f32,
-    size: f32,
-}
-
 /// The marked part being drawn that has a text of its own: its signs are not read.
 struct Replaced {
-    /// Until it is written, at the place of the first string of the part.
+    /// Until it is written, at the place of the first string of the part. An empty one stays.
     text: Option<String>,
+}
+
+impl Replaced {
+    fn says_nothing(&self) -> bool {
+        self.text.as_ref().is_some_and(String::is_empty)
+    }
 }
 
 /// Reads the pages of one document; the fonts are kept from page to page.
@@ -117,8 +110,10 @@ pub(super) struct Pages<'a> {
     bytes_left: usize,
     replaced_left: usize,
     operations_left: usize,
-    pen: Option<Pen>,
+    pen: Pen,
     replaced: Option<Replaced>,
+    /// The page ends with a line break written for a CR: a LF that comes next belongs to it.
+    after_cr: bool,
     /// The text matrix and that of the start of the line.
     text: Matrix,
     line: Matrix,
@@ -135,8 +130,9 @@ impl<'a> Pages<'a> {
             bytes_left: 0,
             replaced_left: 0,
             operations_left: 0,
-            pen: None,
+            pen: Pen::default(),
             replaced: None,
+            after_cr: false,
             text: Matrix::SAME,
             line: Matrix::SAME,
         }
@@ -146,8 +142,9 @@ impl<'a> Pages<'a> {
     pub(super) fn read(&mut self, id: ObjectId) -> Result<Page, Cancelled> {
         self.page = Page::default();
         self.forms.clear();
-        self.pen = None;
+        self.pen = Pen::default();
         self.replaced = None;
+        self.after_cr = false;
         self.bytes_left = MAX_PAGE_BYTES;
         self.replaced_left = MAX_REPLACED_BYTES;
         self.operations_left = MAX_OPERATIONS;
@@ -457,7 +454,9 @@ impl<'a> Pages<'a> {
         }
         let (doc, stop) = (self.doc, self.stop);
         let font = state.font.map(|dict| self.fonts.get(doc, dict, stop));
+        let skips = self.replaced.as_ref().is_some_and(Replaced::says_nothing);
         let text = match &mut self.replaced {
+            Some(_) if skips => None,
             Some(replaced) => replaced.text.take(),
             None => Some(decoded(font.as_deref(), bytes, stop)),
         };
@@ -478,11 +477,11 @@ impl<'a> Pages<'a> {
             self.advance((room.width * state.size + gaps) * state.stretch);
         }
         let end = self.text.then(state.place).0;
-        self.pen = Some(Pen {
-            x: end[4],
-            y: end[5],
-            size,
-        });
+        if skips {
+            self.pen.skip(start, end, size);
+        } else {
+            self.pen.go(end, size);
+        }
     }
 
     /// The page may take `text` too; if not, the next operation finds that the page is too big.
@@ -503,7 +502,12 @@ impl<'a> Pages<'a> {
     }
 
     fn write(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n");
+        if text.is_empty() {
+            return;
+        }
+        let rest = text.strip_prefix('\n').filter(|_| self.after_cr);
+        self.after_cr = text.ends_with('\r');
+        let text = rest.unwrap_or(text).replace("\r\n", "\n");
         for c in text.chars().filter(|c| !is_control(*c)) {
             match plain(c) {
                 Some(plain) => self.page.text.push_str(plain),
@@ -512,26 +516,9 @@ impl<'a> Pages<'a> {
         }
     }
 
-    /// What stands between the last string and `next`, which begins at `start`: nothing, a space,
-    /// a tab (another column) or a line break. The distances are taken along the line of the text,
-    /// so a turned page reads the same.
+    /// Writes what stands between the last string and `next`, which begins at `start`.
     fn separate(&mut self, start: [f32; 6], size: f32, next: &str) {
-        let Some(pen) = &self.pen else {
-            return;
-        };
-        let size = size.max(pen.size);
-        let length = start[0].hypot(start[1]);
-        let (along_x, along_y) = (start[0] / length, start[1] / length);
-        let (x, y) = (start[4] - pen.x, start[5] - pen.y);
-        let along = x * along_x + y * along_y;
-        let across = (y * along_x - x * along_y).abs();
-        let gap = if across > LINE_SHIFT * size || along < -size {
-            '\n'
-        } else if along > COLUMN_GAP * size {
-            '\t'
-        } else if along > SPACE_GAP * size {
-            ' '
-        } else {
+        let Some(gap) = self.pen.gap(start, size) else {
             return;
         };
         let out = &mut self.page.text;
