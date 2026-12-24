@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +31,8 @@ use crate::text;
 /// How a run ended, with the sandbox's part in it.
 struct Done {
     result: Result<Finished, RunError>,
+    /// The directory the command ran in.
+    cwd: PathBuf,
     sandboxed: bool,
     /// [`Launch::finish`].
     notice: Option<String>,
@@ -154,6 +157,7 @@ async fn drive(
     kept.finish(&job);
     Done {
         result,
+        cwd: args.cwd,
         sandboxed: launch.is_sandboxed(),
         notice: launch.finish(&ctx),
     }
@@ -210,7 +214,7 @@ async fn attend(work: Work, job: Job, ctx: ToolContext, running: BackgroundWatch
                 let output = finished
                     .output
                     .render(ctx.limits.max_output_chars, decode_output);
-                add_line(&job, denial_hint(&output, finished, &ctx));
+                add_line(&job, denial_hint(&output, finished, &done.cwd, &ctx));
             }
             match &finished.ending {
                 Ending::Exited(status) => status_line(*status),
@@ -253,7 +257,7 @@ fn result(
     });
     let output = to_output(finished, timeout, &body);
     let hint = if done.sandboxed {
-        denial_hint(&output.text, finished, ctx)
+        denial_hint(&output.text, finished, &done.cwd, ctx)
     } else {
         None
     };

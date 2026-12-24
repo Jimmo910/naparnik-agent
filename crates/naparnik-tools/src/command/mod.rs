@@ -241,9 +241,12 @@ fn to_output(finished: &Finished, timeout: Duration, body: &str) -> ToolOutput {
 
 /// The sandbox hint line when the command (or a check after an edit) failed and its output `text`
 /// looks like a sandbox denial ([`naparnik_core::sandbox::CommandSandbox::denial_hint`]); the user
-/// is told about a known limitation of the sandbox. One more line, for both, when the output names
-/// a path the sandbox does not show ([`naparnik_core::sandbox::CommandSandbox::hidden_path`]).
-fn denial_hint(text: &str, finished: &Finished, ctx: &ToolContext) -> Option<String> {
+/// is told about a known limitation of the sandbox. One more line when git found no repository in
+/// `cwd`, the command's directory, though one lies above
+/// ([`naparnik_core::sandbox::CommandSandbox::git_above_hint`]), and one, for both, when the output
+/// names a path the sandbox does not show
+/// ([`naparnik_core::sandbox::CommandSandbox::hidden_path`]).
+fn denial_hint(text: &str, finished: &Finished, cwd: &Path, ctx: &ToolContext) -> Option<String> {
     let failed = matches!(&finished.ending, Ending::Exited(status) if !status.success());
     if failed && let Some(message) = ctx.sandbox.limitation(text) {
         ctx.emit(naparnik_core::protocol::Event::Warning {
@@ -254,13 +257,14 @@ fn denial_hint(text: &str, finished: &Finished, ctx: &ToolContext) -> Option<Str
         return None;
     }
     let hint = ctx.sandbox.denial_hint(text, ctx.unsandboxed_asks);
+    let git_above = ctx.sandbox.git_above_hint(text, cwd, ctx.unsandboxed_asks);
     let hidden = ctx.sandbox.hidden_path(text).map(|hidden| {
         ctx.emit(naparnik_core::protocol::Event::Notice {
             message: hidden.screen,
         });
         hidden.model
     });
-    let lines: Vec<String> = hint.into_iter().chain(hidden).collect();
+    let lines: Vec<String> = hint.into_iter().chain(git_above).chain(hidden).collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
