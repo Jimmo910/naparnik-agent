@@ -219,6 +219,13 @@ pub(crate) fn pdf_damaged(path: &str) -> String {
     format!("{path}: the PDF is damaged and cannot be read")
 }
 
+/// The first line of an answer with the source of a file. The lines of the file have their numbers,
+/// this one has none.
+pub(crate) const PDF_AS_TEXT: &str = "… this looks like a cut or damaged PDF: its pages cannot be \
+     read, so the file is shown as text; offset and limit count lines";
+/// [`PDF_AS_TEXT`] for an answer that has no room for it.
+pub(crate) const PDF_AS_TEXT_SHORT: &str = "… cut or damaged PDF, shown as text";
+
 pub(crate) fn pdf_encrypted(path: &str) -> String {
     format!(
         "{path}: the PDF is encrypted and does not open without a password; ask the user for a \

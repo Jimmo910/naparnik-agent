@@ -11,6 +11,8 @@ const HEAD: u64 = 1024;
 /// Where a picture has its first NUL byte at the latest: a JPEG that begins with a description in
 /// XML has it after the address of the format.
 const PICTURE_HEAD: usize = 64;
+/// The size of `%PDF-1.7`.
+const HEADER: usize = 8;
 /// How much of a file with the header of a PDF is looked at: its streams have NUL bytes, a text
 /// has none.
 const PDF_HEAD: u64 = 64 * 1024;
@@ -23,6 +25,9 @@ pub(super) enum Kind {
     /// Anything else, also a file that cannot be read: the reading itself says why.
     Text,
     Pdf,
+    /// It begins as a PDF and does not end as one: a part of a PDF, shown as a text when nothing
+    /// better can be made of it.
+    CutPdf,
     /// PNG, JPEG, GIF, WebP or BMP.
     Picture,
 }
@@ -55,9 +60,42 @@ fn look(file: &mut (impl Read + Seek)) -> io::Result<Kind> {
     // A whole PDF has a NUL byte or its objects and the place of their table, mostly all of them; a
     // part of one mostly the first. A program that writes PDF files has their header and their end
     // in its text.
-    let is_pdf = start.contains(&0)
-        || matches!(header, Header::First) && has_object(&start) && ends_like_pdf(file)?;
-    Ok(if is_pdf { Kind::Pdf } else { Kind::Text })
+    let first = matches!(header, Header::First);
+    let is_pdf = start.contains(&0) || first && has_object(&start) && ends_like_pdf(file)?;
+    Ok(if is_pdf {
+        Kind::Pdf
+    } else if first && begins_with_object(&start) {
+        Kind::CutPdf
+    } else {
+        Kind::Text
+    })
+}
+
+/// Whether only blanks and comments stand between the header `bytes` begin with ([`Header::First`])
+/// and the first object, as in every PDF. A text about the format has words there, or after
+/// `1 0 obj`, where an object has its value: a sign or a number.
+fn begins_with_object(bytes: &[u8]) -> bool {
+    let start = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let header = start.trim_ascii_start();
+    let mut rest = header[header.len().min(HEADER)..].trim_ascii_start();
+    while rest.starts_with(b"%") {
+        let end = rest.iter().position(|b| b"\r\n".contains(b));
+        rest = rest[end.unwrap_or(rest.len())..].trim_ascii_start();
+    }
+    let object = after_number(rest).and_then(after_number);
+    let value = object.and_then(|rest| rest.strip_prefix(b"obj"));
+    value.is_some_and(|value| {
+        let first = value.trim_ascii_start().first();
+        first.is_none_or(|b| b"<[(/%".contains(b) || b.is_ascii_digit())
+    })
+}
+
+/// What stands after the number at the start of `bytes` and the blanks that must follow it.
+fn after_number(bytes: &[u8]) -> Option<&[u8]> {
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &bytes[digits..];
+    let next = rest.trim_ascii_start();
+    (digits > 0 && next.len() < rest.len()).then_some(next)
 }
 
 fn at_most(file: &mut impl Read, most: u64) -> io::Result<Vec<u8>> {
@@ -103,7 +141,7 @@ fn pdf_header(head: &[u8]) -> Option<Header> {
         matches!(part, [b'%', b'P', b'D', b'F', b'-', major, b'.', minor]
             if major.is_ascii_digit() && minor.is_ascii_digit())
     };
-    let at = head.windows(8).position(is_header)?;
+    let at = head.windows(HEADER).position(is_header)?;
     let before = &head[..at];
     let before = before.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(before);
     Some(if before.trim_ascii().is_empty() {
@@ -213,6 +251,14 @@ mod tests {
             b"%PDF-1.7 is the header, 1 0 obj an object. The end:\nstartxref\n(a number)\n%%EOF\n",
             b"%PDF-1.7 is the header, 1 0 obj an object. The end is startxref\n123\n%%EOF\n",
             b"%PDF-1.7 is the header, 1 and 0 obj are no object. The end:\nstartxref\n123\n%%EOF\n",
+            // A header and an object, and words where a PDF has none.
+            b"%PDF-1.7\n",
+            b"%PDF-1.7\n% only a comment",
+            b"%PDF-1.7 begins a file:\n1 0 obj\n<<",
+            b"%PDF-1.7\nThen come objects:\n1 0 obj\n<<",
+            b"%PDF-1.7\n1 0 obj begins an object",
+            b"%PDF-1.7\n1 0 objects",
+            b"%PDF-1.7\n1 0 obj \xD0\xBD\xD0\xB0\xD1\x87\xD0\xB0\xD0\xBB\xD0\xBE",
             &far,
         ];
         let far = [b"%PDF-1.4\n".as_slice(), &[b'a'; 9000], b"\0"].concat();
@@ -253,7 +299,18 @@ mod tests {
             b"X-Header: from a printer\n%PDF-1.7\n\0 the rest",
             &far,
         ];
-        for (expected, files) in [(Kind::Text, texts.as_slice()), (Kind::Pdf, &pdfs)] {
+        let cut = [
+            b"%PDF-1.4\n1 0 obj\n<< /Type /Cat".as_slice(),
+            b"%PDF-1.4\n1 0 obj",
+            b"\xEF\xBB\xBF\n%PDF-1.4 \r\n%\xE2\xE3\xCF\xD3\r\n% made by a program\r\n12 0 obj<<",
+            b"%PDF-1.4 %\xE2\xE3\xCF\xD3\r1\t0  obj\r[1 2]",
+            b"%PDF-1.4\n1 0 obj\n42\nendobj\nxref\n0 2\ntrailer\n<<>>\nstartx",
+        ];
+        for (expected, files) in [
+            (Kind::Text, texts.as_slice()),
+            (Kind::Pdf, &pdfs),
+            (Kind::CutPdf, &cut),
+        ] {
             for file in files {
                 let start = String::from_utf8_lossy(&file[..file.len().min(120)]);
                 assert_eq!(kind(file), expected, "{start:?}");
