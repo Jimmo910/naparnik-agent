@@ -100,6 +100,15 @@ def crate(key, checksum, cache, texts):
                 ("APACHE", "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"),
             ):
                 files["winapi-rs/0.3.9/x86_64/LICENSE-" + label] = expected
+        if key == "alloc-stdlib@0.2.4":
+            # The package has no licence text. LICENSE of its repository at the published commit is the same as in
+            # alloc-no-stdlib 2.0.4, which it depends on.
+            files["rust-alloc-no-stdlib/ae42d22078b9/LICENSE"] = (
+                "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae")
+        if name == "brotli-decompressor":
+            header = re.search(rb"// Copyright[^\n]*(?:\n//[^\n]*)*", read("src/context.rs"))
+            require(header, "review the borrowed table of brotli-decompressor")
+            add(texts, files, "src/context.rs / header", header[0])
     require(files, "no upstream notices for " + key)
     return {"source": f"https://static.crates.io/crates/{name}/{stem}.crate", "checksum": checksum,
             "license": meta.get("license") or meta["license-file"], "files": files}

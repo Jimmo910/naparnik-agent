@@ -33,6 +33,7 @@ impl App {
             HostReply::Trust { question, current } => {
                 self.trust = Some(TrustDialog::in_session(&question, current));
             }
+            HostReply::Pictures(found) => self.pictures_found(found, fx),
             HostReply::Copied(copied) => self.copied(copied, fx),
             HostReply::CopiedLast { copied, warning } => {
                 self.copied_last(copied, warning.as_deref(), fx);

@@ -176,6 +176,13 @@ impl Host {
                 self.sign_in = None;
                 continue;
             }
+            if let HostRequest::Pictures(paths) = request {
+                // A path may be on a disk that does not answer.
+                let found = super::pictures::any(self.project_root.clone(), paths);
+                let replies = replies.clone();
+                tokio::spawn(async move { replies.send(HostReply::Pictures(found.await)) });
+                continue;
+            }
             let reply = self.answer(request).await;
             if replies.send(reply).is_err() {
                 break;
@@ -260,6 +267,10 @@ impl Host {
                 HostReply::SkillResults { results, warnings }
             }
             HostRequest::Copy(text) => HostReply::Copied(clipboard::copy(&SystemEnv, text).await),
+            HostRequest::Pictures(paths) => {
+                let root = self.project_root.clone();
+                HostReply::Pictures(super::pictures::any(root, paths).await)
+            }
             HostRequest::RewindList => match rewind::list(self.journal.as_deref()).await {
                 Ok(points) => HostReply::RewindList(points.iter().map(rewind_entry).collect()),
                 Err(e) => HostReply::Error(e),

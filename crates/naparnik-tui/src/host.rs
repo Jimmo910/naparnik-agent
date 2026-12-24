@@ -89,6 +89,9 @@ pub enum HostRequest {
     /// Put the text the user selected with the mouse on the clipboard; answered with
     /// [`HostReply::Copied`].
     Copy(String),
+    /// These paths, as the user typed or dropped them, look like pictures: is one of them an
+    /// existing picture file? Answered with [`HostReply::Pictures`].
+    Pictures(Vec<String>),
 }
 
 /// What a front end knows for `/status`.
@@ -162,6 +165,8 @@ pub enum HostReply {
     /// The project's files for `@` completion ([`crate::input::scan_files`]); the host sends it
     /// unasked when the TUI starts.
     Files(FileIndex),
+    /// The answer to [`HostRequest::Pictures`].
+    Pictures(bool),
     /// The answer to [`HostRequest::Copy`].
     Copied(Copied),
     /// The answer to [`HostRequest::CopyLast`]: where the text went and what to say about it.

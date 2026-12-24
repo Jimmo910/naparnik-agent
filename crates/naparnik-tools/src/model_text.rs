@@ -12,8 +12,8 @@ pub(crate) const HOOK_FAILED: &str = "the hook could not decide (it failed or wa
 // ---- File tools: descriptions -------------------------------------------------------------
 
 pub(crate) const READ_FILE_DESC: &str =
-    "Reads a text file; lines are numbered, at most 2000 per call.";
-pub(crate) const READ_FILE_OFFSET: &str = "First line, 1-based";
+    "Reads a text file (lines are numbered, at most 2000 per call) or the text of a PDF by pages.";
+pub(crate) const READ_FILE_OFFSET: &str = "First line (PDF: page), 1-based";
 
 pub(crate) const LIST_DIR_DESC: &str = "Lists a directory.";
 
@@ -140,6 +140,97 @@ pub(crate) fn read_more(from: usize, to: usize, total: usize) -> String {
     format!(
         "… lines {from}-{to} of {total} shown; to read on, pass offset={}",
         to + 1
+    )
+}
+
+pub(crate) fn picture(path: &str) -> String {
+    format!(
+        "{path} is a picture: the service does not accept pictures, so its content cannot be seen; \
+         ask the user to describe it or to give the text"
+    )
+}
+
+pub(crate) fn read_timed_out(path: &str, secs: u64) -> String {
+    format!("{path}: the file did not open in {secs} s")
+}
+
+/// Each line below that stands among the pages of a PDF begins with this, and no line of the
+/// document does, nor with something that looks the same.
+pub(crate) const PDF_OURS: &str = "---";
+
+pub(crate) const PDF_PAGE_EMPTY: &str = "--- no text on this page";
+pub(crate) const PDF_PAGE_TOO_BIG: &str =
+    "--- this page is incomplete: a part of it is too big to be read";
+pub(crate) const PDF_PAGE_DAMAGED: &str =
+    "--- this page is incomplete: a part of it is damaged and could not be read";
+pub(crate) const PDF_PAGE_UNREADABLE: &str = "--- this page has text, but it cannot be read: its \
+     font does not say which characters it shows";
+pub(crate) const PDF_PAGE_PARTLY_UNREADABLE: &str = "--- some text of this page cannot be read and \
+     is shown as \u{fffd}: its font does not say which characters it shows";
+
+/// The marker before the text of a page.
+pub(crate) fn pdf_page(number: usize, total: usize) -> String {
+    format!("--- page {number} of {total} ---")
+}
+
+pub(crate) fn pdf_page_cut(total_chars: usize) -> String {
+    format!(
+        "--- page cut: it has {total_chars} characters, more than an answer may have; the rest of \
+         it cannot be asked for"
+    )
+}
+
+pub(crate) fn pdf_read_more(from: usize, to: usize, total: usize) -> String {
+    format!(
+        "--- pages {from}-{to} of {total} shown; to read on, pass offset={} (offset and limit \
+         count pages in a PDF)",
+        to + 1
+    )
+}
+
+pub(crate) fn pdf_offset_past_end(offset: usize, total: usize) -> String {
+    format!("offset {offset} is past the end: the PDF has {total} pages, and offset counts pages")
+}
+
+/// The pages `from` to `to` of `total` were looked at.
+pub(crate) fn pdf_no_text(path: &str, from: usize, to: usize, total: usize) -> String {
+    let rest = if to < total {
+        format!("; to look at the next pages, pass offset={}", to + 1)
+    } else {
+        String::new()
+    };
+    format!(
+        "{path}: pages {from}-{to} of {total} hold no text, they are probably scans; text in \
+         pictures cannot be recognised{rest}"
+    )
+}
+
+pub(crate) fn pdf_damaged(path: &str) -> String {
+    format!("{path}: the PDF is damaged and cannot be read")
+}
+
+pub(crate) fn pdf_encrypted(path: &str) -> String {
+    format!(
+        "{path}: the PDF is encrypted and does not open without a password; ask the user for a \
+         copy without one"
+    )
+}
+
+pub(crate) fn pdf_too_large(path: &str, size: u64, max: u64) -> String {
+    format!(
+        "{path}: the PDF is too large ({size} bytes, the limit is {max} bytes); reading in parts \
+         is not available for it: ask the user for the pages needed as a separate file"
+    )
+}
+
+pub(crate) fn pdf_unpacks_too_big(path: &str) -> String {
+    format!("{path}: the PDF unpacks to more than is read, it was not opened")
+}
+
+pub(crate) fn pdf_timed_out(path: &str, secs: u64) -> String {
+    format!(
+        "{path}: the PDF was not read in {secs} s, the reading was stopped; a smaller limit \
+         (pages) may help"
     )
 }
 

@@ -36,6 +36,7 @@ pub(crate) mod lines;
 mod loops;
 mod mcp;
 mod modal_keys;
+mod pictures;
 mod plan;
 mod queue;
 mod removal;
@@ -345,7 +346,7 @@ impl App {
             }
             AppInput::Key(..) => {}
             AppInput::LostKey(at) => _ = self.key_read(at, &mut fx),
-            AppInput::Paste(text) => self.paste(&text),
+            AppInput::Paste(text) => self.paste_noted(&text, &mut fx),
             AppInput::Mouse(event, at) => self.mouse_event(event, at, &mut fx),
             AppInput::Host(reply) => {
                 self.on_host(reply, &mut fx);
@@ -436,7 +437,7 @@ impl App {
             InputAction::Unhandled(key) => key,
             InputAction::Submit(message) => {
                 self.quit_armed = None;
-                self.submit_or_find(message, fx);
+                self.submit_noted(message, fx);
                 return;
             }
             InputAction::Handled | InputAction::Ignored => {

@@ -10,6 +10,7 @@ mod exec;
 mod login;
 mod look;
 mod onboarding;
+mod pictures;
 mod repl;
 mod sandbox;
 mod session_admin;

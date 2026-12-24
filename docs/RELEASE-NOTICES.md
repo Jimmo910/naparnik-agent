@@ -108,7 +108,8 @@ RUSTC_LOG=rustc_codegen_llvm::back::lto=info cargo rustc --release --locked \
 naparnik-testkit. Сверх графов уведомления учитывают:
 
 - на всех целях - стандартную библиотеку Rust с её десятью внешними библиотеками, compiler_builtins, нативный
-  код ring и встроенные данные: синтаксисы и темы two-face, данные ICU, корневые сертификаты;
+  код ring и встроенные данные: синтаксисы и темы two-face, данные ICU, корневые сертификаты, имена
+  знаков и ширины символов Adobe для чтения PDF;
 - **Linux** - libc и стартовые объекты из поставки Rust: musl 1.2.5, CRT GCC 9.4.0 и LLVM libunwind.
   Динамических зависимостей нет;
 - **Windows** - стартовые объекты и части MinGW-w64 10.0.0 (libmingw32, libmingwex, libmsvcrt) и GCC 12
@@ -168,6 +169,19 @@ Cargo и компиляторами. Проверяются точный сос�
   лицензий. Тексты [из каталога x86_64](https://github.com/retep998/winapi-rs/tree/0.3.9/x86_64)
   совпали с LICENSE-MIT и LICENSE-APACHE зафиксированного winapi 0.3.9.
   Для `jiff-tzdb` 1.0.0 добавлен LICENSE из [tzdata 2026f](https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz).
+- В дистрибутиве `alloc-stdlib` 0.2.4 нет текста лицензии. LICENSE
+  [его репозитория](https://github.com/dropbox/rust-alloc-no-stdlib/tree/ae42d22078b98549e987d2f03d12df7b984fde47)
+  на коммите этой версии совпал с LICENSE пакета `alloc-no-stdlib` 2.0.4. В `brotli-decompressor` учтён и заголовок
+  таблицы из `src/context.rs`: она взята у Google под MIT.
+- Список имён знаков в `lopdf` 0.48.0 (`src/encodings/glyphnames.rs`) сделан из
+  [Adobe Glyph List 2.0](https://github.com/adobe-type-tools/agl-aglfn/blob/0276763a3cdf204a1badc283d90f5bc7ac13130d/glyphlist.txt),
+  хотя сам пакет об этом не говорит: в нём есть 4280 из 4281 имени этого списка, у 4190 тот же код. Поэтому к
+  уведомлениям добавлен заголовок списка с лицензией BSD-3-Clause. Откуда ещё 215 имён, установить не удалось,
+  в основном это имена из шрифтов TeX. При новой версии `lopdf` список нужно сверить снова.
+- Ширины символов ASCII в `crates/naparnik-tools/src/fs/pdf/signs.rs` совпадают с `Helvetica.afm` и `Times-Roman.afm`,
+  которые Adobe опубликовала для стандартных шрифтов PDF. Сами файлы AFM в программу не входят. Добавлены условия Adobe
+  и строки Notice из [копии этих файлов в Matplotlib](https://github.com/matplotlib/matplotlib/tree/8d64f03a1f501ba0019279bf2f8db3930d1fe33f/lib/matplotlib/mpl-data/fonts/pdfcorefonts),
+  без абзаца, который дописали разработчики Matplotlib.
 - Для Rust взяты тексты из поставки и раздел in-tree files из `COPYRIGHT-library.html`
   (удалена HTML-разметка, нормализованы пробелы по краям строк). Десять внешних библиотек
   из sysroot сверены с [library/Cargo.lock](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/Cargo.lock)

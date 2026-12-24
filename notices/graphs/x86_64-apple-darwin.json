@@ -1,11 +1,14 @@
 {
   "packages": {
     "adler2@2.0.1": [],
+    "aes@0.9.4": [],
     "aho-corasick@1.1.5": [
       "default",
       "perf-literal",
       "std"
     ],
+    "alloc-no-stdlib@2.0.4": [],
+    "alloc-stdlib@0.2.4": [],
     "allocator-api2@0.2.22": [
       "alloc"
     ],
@@ -51,6 +54,13 @@
       "std"
     ],
     "block-buffer@0.10.4": [],
+    "block-buffer@0.12.3": [],
+    "block-padding@0.4.2": [],
+    "brotli-decompressor@5.0.3": [
+      "alloc-stdlib",
+      "default",
+      "std"
+    ],
     "bstr@1.14.0": [
       "alloc",
       "std"
@@ -66,6 +76,10 @@
     "castaway@0.2.4": [
       "alloc"
     ],
+    "cbc@0.2.1": [
+      "block-padding",
+      "default"
+    ],
     "cfg-if@1.0.5": [],
     "chrono@0.4.46": [
       "alloc",
@@ -79,6 +93,9 @@
       "wasmbind",
       "winapi",
       "windows-link"
+    ],
+    "cipher@0.5.3": [
+      "block-padding"
     ],
     "clap@4.6.10": [
       "color",
@@ -105,6 +122,7 @@
     "compact_str@0.9.1": [
       "std"
     ],
+    "const-oid@0.10.3": [],
     "core-foundation-sys@0.8.7": [
       "default",
       "link"
@@ -116,7 +134,9 @@
     "core_detect@1.0.0": [
       "default"
     ],
+    "cpubits@0.1.1": [],
     "cpufeatures@0.2.17": [],
+    "cpufeatures@0.3.2": [],
     "crc32fast@1.5.6": [
       "std"
     ],
@@ -143,6 +163,7 @@
     "crypto-common@0.1.7": [
       "std"
     ],
+    "crypto-common@0.2.2": [],
     "deranged@0.5.9": [
       "default"
     ],
@@ -158,8 +179,18 @@
       "default",
       "std"
     ],
+    "digest@0.11.3": [
+      "alloc",
+      "block-api",
+      "default",
+      "oid"
+    ],
     "directories@6.0.0": [],
     "dirs-sys@0.5.0": [],
+    "ecb@0.2.1": [
+      "block-padding",
+      "default"
+    ],
     "either@1.19.0": [
       "std",
       "use_std"
@@ -284,6 +315,7 @@
       "default",
       "std"
     ],
+    "hybrid-array@0.4.16": [],
     "hyper-rustls@0.27.11": [
       "http1",
       "native-tokio",
@@ -338,6 +370,9 @@
       "serde",
       "std"
     ],
+    "inout@0.2.6": [
+      "block-padding"
+    ],
     "io-extras@0.19.1": [
       "default"
     ],
@@ -390,11 +425,17 @@
       "default"
     ],
     "log@0.4.35": [],
+    "lopdf@0.48.0": [],
     "lru@0.18.5": [
       "default",
       "hashbrown"
     ],
     "maybe-owned@0.3.4": [],
+    "md-5@0.11.0": [
+      "alloc",
+      "default",
+      "oid"
+    ],
     "memchr@2.8.4": [
       "alloc",
       "default",
@@ -424,6 +465,11 @@
       "poll",
       "process",
       "signal"
+    ],
+    "nom@8.0.0": [
+      "alloc",
+      "default",
+      "std"
     ],
     "num-conv@0.2.2": [],
     "num-traits@0.2.19": [],
@@ -487,6 +533,7 @@
       "getrandom",
       "std"
     ],
+    "rangemap@1.10.0": [],
     "ratatui-core@0.1.2": [
       "default",
       "layout-cache",
@@ -678,6 +725,11 @@
       "default",
       "std"
     ],
+    "sha2@0.11.3": [
+      "alloc",
+      "default",
+      "oid"
+    ],
     "signal-hook-mio@0.2.5": [
       "mio-1_0",
       "support-v1_0"
@@ -713,6 +765,7 @@
     ],
     "stable_deref_trait@1.2.1": [],
     "static_assertions@1.1.0": [],
+    "stringprep@0.1.5": [],
     "strsim@0.11.1": [],
     "strum@0.28.0": [
       "derive",
@@ -861,12 +914,24 @@
       "syntect-default-fancy",
       "syntect-fancy"
     ],
-    "typenum@1.20.1": [],
+    "typenum@1.20.1": [
+      "const-generics"
+    ],
     "unicase@2.10.0": [],
+    "unicode-bidi@0.3.18": [
+      "default",
+      "hardcoded-data",
+      "std"
+    ],
     "unicode-general-category@1.1.0": [],
     "unicode-normalization@0.1.26": [
       "default",
       "std"
+    ],
+    "unicode-properties@0.1.5": [
+      "default",
+      "emoji",
+      "general-category"
     ],
     "unicode-segmentation@1.14.0": [],
     "unicode-truncate@2.0.1": [
@@ -890,6 +955,11 @@
     "walkdir@2.5.1": [],
     "want@0.3.2": [],
     "webpki-roots@1.0.12": [],
+    "weezl@0.2.1": [
+      "alloc",
+      "default",
+      "std"
+    ],
     "winnow@1.0.5": [
       "alloc",
       "ascii",
