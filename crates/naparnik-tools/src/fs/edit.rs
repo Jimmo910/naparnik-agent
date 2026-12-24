@@ -36,7 +36,8 @@ fn fresh_record(
 }
 
 /// Writes `bytes` to `target` through a temporary file in the same directory and a rename.
-/// `permissions` are applied to the new file (the old file's, so the mode survives an edit).
+/// `permissions` are applied to the new file (the old file's, so the mode survives an edit);
+/// `None`: there is no old file.
 fn atomic_write(
     target: &Path,
     bytes: &[u8],
@@ -46,33 +47,47 @@ fn atomic_write(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".naparnik-")
-        .suffix(".tmp")
-        .tempfile_in(dir)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".naparnik-").suffix(".tmp");
+    // Until the old mode is set, the copy of an old file stays private (0600).
+    let mut tmp = if permissions.is_none() {
+        temporary_for_a_new_file(&builder, dir)?
+    } else {
+        builder.tempfile_in(dir)?
+    };
     // No fsync: the rename alone keeps readers from seeing a half-written file, and an fsync per
     // edit costs seconds on a busy disk.
     tmp.write_all(bytes)?;
     if let Some(perms) = permissions {
         tmp.as_file().set_permissions(perms)?;
-    } else {
-        default_permissions(tmp.as_file())?;
     }
     // On failure the temporary file is removed when `tmp` (inside the error) drops.
     tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
 }
 
-/// New files: `rw-r--r--` on Unix instead of the temporary file's `rw-------`.
+/// The temporary file of a file that does not exist yet, opened the way any program creates a
+/// file: the system takes the process umask away from the mode `OpenOptions` asks for, so the new
+/// file gets the mode of any new file (a later `chmod` would ignore the umask).
 #[cfg(unix)]
-fn default_permissions(file: &fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o644))
+fn temporary_for_a_new_file(
+    builder: &tempfile::Builder<'_, '_>,
+    dir: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    builder.make_in(dir, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    })
 }
 
 #[cfg(not(unix))]
-fn default_permissions(_file: &fs::File) -> std::io::Result<()> {
-    Ok(())
+fn temporary_for_a_new_file(
+    builder: &tempfile::Builder<'_, '_>,
+    dir: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    builder.tempfile_in(dir)
 }
 
 /// The current text of a file about to be changed; refuses a file whose decoding replaced bytes
