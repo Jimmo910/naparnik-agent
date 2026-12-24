@@ -272,6 +272,40 @@ stderr), он на Linux и macOS закрывает при запуске: их
 [Releases](https://github.com/Jimmo910/naparnik-agent/releases) и поставьте его тем же установщиком
 поверх старой версии.
 
+### Автодополнение в оболочке
+
+`naparnik completions bash|zsh|fish|powershell` печатает скрипт, с которым оболочка по Tab дополняет команды и
+параметры `naparnik`. Больше команда ничего не делает. Как подключить скрипт:
+
+- **bash** - строка в `~/.bashrc`:
+
+  ```bash
+  eval "$(naparnik completions bash)"
+  ```
+
+- **zsh** - строка в `~/.zshrc` после `compinit` (если `compinit` там нет, сначала `autoload -U compinit && compinit`):
+
+  ```zsh
+  eval "$(naparnik completions zsh)"
+  ```
+
+- **fish** - один раз сохранить файл (и ещё раз после обновления программы):
+
+  ```fish
+  mkdir -p ~/.config/fish/completions
+  naparnik completions fish > ~/.config/fish/completions/naparnik.fish
+  ```
+
+- **PowerShell** - две строки в профиле (`notepad $PROFILE`). Без первой Windows PowerShell 5.1 испортит русские
+  пояснения:
+
+  ```powershell
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  naparnik completions powershell | Out-String | Invoke-Expression
+  ```
+
+Изменения действуют в новом окне терминала.
+
 ### Прокси
 
 naparnik берёт прокси из переменных среды: `HTTPS_PROXY` (адрес сервера Напарника - `https`), а если её
@@ -378,6 +412,7 @@ $env:HTTPS_PROXY = "http://proxy.example.com:3128"       # Windows PowerShell
   `--output-schema`; 130 - прервано (Ctrl+C прерывает ход, второй Ctrl+C - немедленный
   выход).
 - `naparnik acp` - сервер для редакторов (раздел "Работа из редактора (ACP)").
+- `naparnik completions bash|zsh|fish|powershell` - скрипт автодополнения (раздел "Автодополнение в оболочке").
 - `naparnik` без команды на терминале - терминальный интерфейс (TUI, см. раздел ниже).
 - `naparnik --no-tui` (а также когда stdin или stdout не терминал или `TERM=dumb`) - построчный
   диалог: ввод после `> `, строка с `\`

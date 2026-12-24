@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, CommandFactory as _, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use naparnik_core::config::PermissionMode;
 use naparnik_tools::worktree::named::is_name;
 
@@ -174,6 +174,21 @@ pub enum Command {
     ProjectInfo,
     #[command(about = text::CMD_ACP)]
     Acp,
+    #[command(about = text::CMD_COMPLETIONS)]
+    Completions {
+        #[arg(value_name = text::VALUE_SHELL, help = text::ARG_COMPLETIONS_SHELL)]
+        shell: CompletionShell,
+    },
+}
+
+// The shells of `naparnik completions` (no doc comments: clap would show them as help).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 // `naparnik mcp …` (no doc comment: clap would take it as `about`).

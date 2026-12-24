@@ -108,6 +108,7 @@
       "error-context",
       "help",
       "std",
+      "string",
       "suggestions",
       "usage"
     ],
@@ -117,9 +118,11 @@
       "error-context",
       "help",
       "std",
+      "string",
       "suggestions",
       "usage"
     ],
+    "clap_complete@4.6.12": [],
     "clap_lex@1.1.2": [],
     "colorchoice@1.0.6": [],
     "compact_str@0.9.1": [

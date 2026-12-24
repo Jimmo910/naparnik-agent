@@ -30,6 +30,7 @@
 | `naparnik doctor` | проверка ключа, сети, настроек; найденный проект 1С; серверы MCP |
 | `naparnik mcp list` | запустить серверы MCP, показать состояние и число инструментов, остановить |
 | `naparnik mcp login`, `naparnik mcp logout` | войти на сервер MCP через браузер, удалить вход |
+| `naparnik completions <оболочка>` | скрипт автодополнения для bash, zsh, fish или PowerShell. Его делает `clap_complete` из определения аргументов (`cli.rs`), скрытые команды и параметры в копию для него не попадают (`commands/completions.rs`) |
 
 ## 2. Чем Напарник отличается от API Claude и OpenAI - и что из этого следует
 

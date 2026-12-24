@@ -71,7 +71,10 @@ thiserror = "2.0"
 anyhow = "1.0"
 
 # CLI and platform
-clap = { version = "4.6", features = ["derive", "env"] }
+# `string`: command names made at run time (the copy of the arguments for `naparnik completions`).
+clap = { version = "4.6", features = ["derive", "env", "string"] }
+# The scripts of `naparnik completions` (the clap project).
+clap_complete = { version = "4.6", default-features = false }
 directories = "6.0"
 # Local time zone for the limits' reset times (tz database bundled on Windows).
 jiff = "1.1"
