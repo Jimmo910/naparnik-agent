@@ -3,6 +3,7 @@
 
 mod attempt;
 mod remote;
+mod stream;
 mod texts;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
 use crate::{model_text, text};
+use stream::Streams;
 use texts::restart_limit_text;
 
 /// How long a child may take to exit by itself after its stdin is closed.
@@ -63,6 +65,8 @@ pub(crate) struct StartContext {
     pub(crate) records: Option<Records>,
     /// Where the tools go; the manager has them.
     pub(crate) tools: WeakSharedTools,
+    /// [`crate::McpManager::offers_changes`].
+    pub(crate) changes: watch::Sender<()>,
 }
 
 /// A started child process; on drop the whole tree is killed (process group / job object).
@@ -103,6 +107,7 @@ pub(crate) struct Live {
     id: usize,
     /// It was made with the stored sign-in.
     signed_in: bool,
+    streams: Streams,
 }
 
 impl Live {
@@ -165,9 +170,13 @@ impl McpServerState {
 enum Conn {
     /// Never started (disabled, untrusted, or failed at start), or waiting for a sign-in.
     Idle,
-    /// There is a sign-in no connection has been made with yet. The next call or `/mcp` connects, however
-    /// the attempts before it ended, until the server takes the sign-in or refuses it.
-    Due,
+    /// There is a sign-in no connection has been made with yet, or the connection before has lost its
+    /// stream of events ([`Streams`]). The next call or `/mcp` connects, however the attempts before it
+    /// ended, until the server takes the connection or refuses the sign-in.
+    Due {
+        /// It will be made with the stored sign-in.
+        signed_in: bool,
+    },
     Live(Live),
     /// Crashed; `restart_left` is whether the next call may restart it.
     Down {
@@ -241,7 +250,16 @@ impl Server {
     }
 
     pub(crate) fn set_state(&self, state: McpServerState) {
+        let waited = self.wants_sign_in();
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        if self.wants_sign_in() != waited {
+            self.offers_changed();
+        }
+    }
+
+    /// The front ends that follow the offers look at them again.
+    pub(crate) fn offers_changed(&self) {
+        self.context.changes.send_replace(());
     }
 
     /// Its settings or the trust in the project do not let it start.
@@ -315,8 +333,8 @@ impl Server {
     /// resources and prompts, which has a time of its own; after [`LISTS_WAIT`] it goes on by itself. The
     /// warnings are about the tools, resources and prompts left out.
     pub(crate) async fn start(self: &Arc<Self>) -> Result<Vec<String>, String> {
-        let mut conn = self.conn.lock().await;
-        self.start_on(&mut conn).await
+        let conn = self.conn.lock().await;
+        self.start_on(conn).await
     }
 
     /// The new connection is there: its tools take the place of the ones before; the warnings about them.
@@ -345,21 +363,23 @@ impl Server {
     }
 
     /// [`Self::start`] on the connection `conn`, which stays as it is while this runs and when it is
-    /// dropped or fails.
-    async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
-        let result = match self.attempt(conn).await {
+    /// dropped or fails. Once it is live it can be used: the wait for the lists does not hold it.
+    async fn start_on(
+        self: &Arc<Self>,
+        mut conn: tokio::sync::MutexGuard<'_, Conn>,
+    ) -> Result<Vec<String>, String> {
+        let result = match self.attempt(&mut conn).await {
             Ok((live, tools)) => {
                 // Whoever gives this up has a working server, and its lists come all the same.
-                let (mut warnings, lists) = self.went_live(conn, live, &tools);
-                let of_lists = tokio::time::timeout(LISTS_WAIT, lists).await;
-                warnings.extend(of_lists.into_iter().flatten().flatten());
-                return Ok(warnings);
+                let (warnings, lists) = self.went_live(&mut conn, live, &tools);
+                drop(conn);
+                return self.with_lists(warnings, lists).await;
             }
             Err(error) if error.sign_in => {
-                self.sign_in_needed(conn);
+                self.sign_in_needed(&mut conn);
                 return Err(text::needs_sign_in(self.name()));
             }
-            Err(error) if error.not_renewed => return Err(self.connect_later(conn, &error)),
+            Err(error) if error.not_renewed => return Err(self.connect_later(&mut conn, &error)),
             Err(error) => error.screen,
         };
         // The child of a start that failed or timed out is not left running.
@@ -376,7 +396,8 @@ impl Server {
     }
 
     /// The connection to call on, with its [`Live::id`]: the live one, a restart after a crash (at most
-    /// [`MAX_RESTARTS`] per session), or a new one when somebody has signed in meanwhile. None when
+    /// [`MAX_RESTARTS`] per session), or a new one when somebody has signed in meanwhile or the one before
+    /// has lost its stream of events. None when
     /// somebody has signed out. The error is `(model, screen)`: the call's result and its display.
     pub(crate) async fn peer(
         self: &Arc<Self>,
@@ -386,17 +407,20 @@ impl Server {
             return Err(self.down_texts());
         }
         if let Conn::Live(live) = &*conn {
-            if !live.is_closed() {
+            if live.is_closed() {
+                self.mark_down(&mut conn);
+            } else if live.streams.are_lost() {
+                self.stream_lost(&mut conn);
+            } else {
                 return Ok((live.peer(), live.id));
             }
-            self.mark_down(&mut conn);
         }
         match &*conn {
             Conn::Down { restart_left: true } => {
                 self.restarts.fetch_add(1, Ordering::Relaxed);
             }
-            Conn::Due => {}
-            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
+            Conn::Due { .. } => {}
+            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn, true)),
             _ => return Err(self.down_texts()),
         }
         match self.attempt(&mut conn).await {
@@ -428,7 +452,7 @@ impl Server {
         state_error: &str,
         model_error: &str,
     ) -> (String, String) {
-        if !matches!(conn, Conn::Due) {
+        if !matches!(conn, Conn::Due { .. }) {
             *conn = Conn::Down {
                 restart_left: false,
             };
@@ -591,7 +615,7 @@ impl Server {
                     .serve((stdout, stdin))
                     .await
                     .map_err(|e| format!("{}: {}", text::CONNECT_FAILED, self.said(&e)))?;
-                self.live(service, false)
+                self.live(service, false, Streams::default())
             }
             McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
         };
@@ -599,12 +623,18 @@ impl Server {
         Ok((live, tools))
     }
 
-    fn live(&self, service: RunningService<RoleClient, Client>, signed_in: bool) -> Live {
+    fn live(
+        &self,
+        service: RunningService<RoleClient, Client>,
+        signed_in: bool,
+        streams: Streams,
+    ) -> Live {
         let id = self.connections.fetch_add(1, Ordering::Relaxed);
         Live {
             service,
             id,
             signed_in,
+            streams,
         }
     }
 }
@@ -633,6 +663,7 @@ mod tests {
             roots: None,
             records: None,
             tools: WeakSharedTools::default(),
+            changes: watch::Sender::default(),
         })
     }
 

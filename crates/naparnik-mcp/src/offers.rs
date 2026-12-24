@@ -8,11 +8,12 @@ use naparnik_core::server_offers::{
     Attached, PromptCommand, PromptText, ResourceHint, ServerOffers,
 };
 use naparnik_core::workmate::Invocation;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use crate::McpManager;
 use crate::lists::LIST_LIMIT;
 use crate::server::Server;
+use crate::{McpManager, McpServerState};
 
 /// A resource, or a template of addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub struct ServerResources {
     pub resources: Vec<Resource>,
     /// The server has more than is taken from it, or not all of its list could be read.
     pub cut: bool,
+    /// The end of the list did not come: without resources it is not empty but unknown.
+    pub unread: bool,
     /// The list is still being read.
     pub reading: bool,
 }
@@ -62,6 +65,8 @@ pub(crate) struct Taken<T> {
     pub(crate) items: Vec<T>,
     /// There are more.
     pub(crate) cut: bool,
+    /// The end of the list did not come. Without items it is not empty but unknown.
+    pub(crate) unread: bool,
     /// The list is still being read. The items are those of the connection before, if there was one: that
     /// one of them is missing says nothing yet.
     pub(crate) reading: bool,
@@ -74,6 +79,7 @@ impl<T> Default for Taken<T> {
         Self {
             items: Vec::new(),
             cut: false,
+            unread: false,
             reading: false,
             notes: Vec::new(),
         }
@@ -81,6 +87,11 @@ impl<T> Default for Taken<T> {
 }
 
 impl<T> Taken<T> {
+    /// That an item is not here does not say that the server has none.
+    pub(crate) fn is_part(&self) -> bool {
+        self.reading || self.cut || self.unread
+    }
+
     /// A new connection: the list is read again, if the server says that it has one.
     fn begin(&mut self, declared: bool) {
         if declared {
@@ -142,17 +153,21 @@ impl Server {
             now.prompts.begin(prompts);
             now.tool_notes = tools;
         });
+        self.offers_changed();
     }
 
     /// A list of the connection `id` has been read. The lists of a later one are the ones that count.
     pub(crate) fn list_came(&self, id: usize, change: impl FnOnce(&mut Offered)) {
-        self.offered.send_if_modified(|now| {
+        let came = self.offered.send_if_modified(|now| {
             let counts = now.connection == Some(id);
             if counts {
                 change(Arc::make_mut(now));
             }
             counts
         });
+        if came {
+            self.offers_changed();
+        }
     }
 
     /// Waits until the lists are as far as `enough` wants them, at most until `over`; whether they are.
@@ -225,7 +240,9 @@ impl ServerOffers for Offers {
             return false;
         };
         let server = self.server(&server.to_lowercase());
-        server.is_some_and(|server| server.offered().prompts.reading)
+        server.is_some_and(|server| {
+            server.state() != McpServerState::Running || server.offered().prompts.is_part()
+        })
     }
 
     async fn prompt(&self, call: &Invocation) -> Result<PromptText, String> {
@@ -243,6 +260,12 @@ impl McpManager {
         Arc::new(Offers(self.servers.clone()))
     }
 
+    /// Changes each time [`Self::offers`] may offer something else, as long as there are servers: a list has
+    /// come, a server has been connected again or waits for a sign-in.
+    pub fn offers_changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
     /// The resources of each server that declares some, in name order.
     pub fn resources(&self) -> Vec<ServerResources> {
         let of = |server: &Arc<Server>| {
@@ -251,6 +274,7 @@ impl McpManager {
                 server: server.name().to_owned(),
                 resources: offered.resources.items.clone(),
                 cut: offered.resources.cut,
+                unread: offered.resources.unread,
                 reading: offered.resources.reading,
             })
         };

@@ -64,6 +64,7 @@ pub use server::{MAX_RESTARTS, McpServerState};
 use server::{Server, StartContext};
 use sign_in::Turns;
 pub use sign_in::{SignInError, SignedIn, SignedOut};
+use tokio::sync::watch;
 pub use tool::{
     MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, schema_chars,
     tool_name,
@@ -147,6 +148,8 @@ pub struct McpManager {
     /// Replaced by each server when it has said what it offers: at the start, after a restart and
     /// after a sign-in.
     tools: SharedTools,
+    /// [`Self::offers_changes`].
+    changes: watch::Sender<()>,
     turns: Turns,
     warnings: Vec<String>,
     sandbox: Arc<CommandSandbox>,
@@ -266,12 +269,14 @@ impl McpManager {
         let roots = options.project_trusted.then(project);
         let records = sign_ins.map(Records::new);
         let tools = SharedTools::default();
-        let servers = not_started(servers, options, roots.clone(), records, &tools);
+        let changes = watch::Sender::default();
+        let servers = not_started(servers, options, roots.clone(), records, &tools, &changes);
         // Under a name no server has: it belongs to them all.
         tools.replace("", vec![Arc::new(ResourceTool::new(servers.clone()))]);
         Self {
             servers,
             tools,
+            changes,
             turns: Turns::default(),
             warnings: Vec::new(),
             sandbox,
@@ -427,6 +432,7 @@ fn not_started(
     roots: Option<Arc<Roots>>,
     records: Option<Records>,
     tools: &SharedTools,
+    changes: &watch::Sender<()>,
 ) -> Vec<Arc<Server>> {
     let held: Vec<_> = servers.values().map(|s| held_back(s, &options)).collect();
     let context = Arc::new(StartContext {
@@ -439,6 +445,7 @@ fn not_started(
         roots,
         records,
         tools: tools.downgrade(),
+        changes: changes.clone(),
     });
     let server = |(config, held): (&McpServerConfig, Option<McpServerState>)| {
         let server = Server::new(config.clone(), Arc::clone(&context));

@@ -17,7 +17,7 @@ use naparnik_core::slash::CopyWhat;
 use naparnik_core::workmate::{Catalog, ExpandError, Invocation};
 use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::clipboard;
@@ -68,6 +68,8 @@ pub(super) struct Host {
     mcp: Arc<naparnik_mcp::McpManager>,
     /// Dropped, it ends the sign-in to an MCP server that waits for the browser.
     sign_in: Option<oneshot::Sender<()>>,
+    /// From before the app looks at the offers for the first time ([`tell_of_offers`]).
+    offers_changes: watch::Receiver<()>,
     /// The lists of `/mcp` under way; they end with the host.
     mcp_lists: JoinSet<()>,
     /// The prompt an MCP server is asked for; the next one ends it, and so does the host.
@@ -109,13 +111,14 @@ async fn prompt_text(commands: &Catalog, call: &Invocation) -> Result<PromptText
     }
 }
 
-/// Tells the app when the servers have sent all of their lists: it completes what is in them.
-pub(super) async fn tell_of_lists(
-    mcp: &naparnik_mcp::McpManager,
-    replies: &UnboundedSender<HostReply>,
-) {
-    mcp.lists_read().await;
-    let _ = replies.send(HostReply::OffersChanged);
+/// Tells the app each time the servers may offer something else, whoever connected them: it completes what
+/// they offer.
+async fn tell_of_offers(mut changes: watch::Receiver<()>, replies: UnboundedSender<HostReply>) {
+    while changes.changed().await.is_ok() {
+        if replies.send(HostReply::OffersChanged).is_err() {
+            return;
+        }
+    }
 }
 
 fn rewind_entry(point: &naparnik_core::rewind::Point) -> RewindEntry {
@@ -134,6 +137,7 @@ impl Host {
             tools: session.tools.clone(),
             mcp: Arc::clone(&session.mcp),
             sign_in: None,
+            offers_changes: session.mcp.offers_changes(),
             mcp_lists: JoinSet::new(),
             prompts: JoinSet::new(),
             commands: Arc::clone(&session.workmate),
@@ -172,6 +176,8 @@ impl Host {
                 let _ = copied.send(HostReply::Copied(end));
             }
         });
+        let mut offers = JoinSet::new();
+        offers.spawn(tell_of_offers(self.offers_changes.clone(), replies.clone()));
         while let Some(request) = requests.recv().await {
             if let HostRequest::Copy(text) = request {
                 let _ = copies.send(text);
@@ -231,7 +237,6 @@ impl Host {
         self.mcp_lists.spawn(async move {
             let list = crate::mcp::session_text(&mcp, &commands).await;
             let _ = replies.send(HostReply::Text(list.trim_end().to_owned()));
-            tell_of_lists(&mcp, &replies).await;
         });
     }
 
@@ -483,6 +488,7 @@ impl Host {
 #[cfg(all(test, unix))]
 mod tests {
     use naparnik_core::server_offers::{Attached, PromptCommand, ResourceHint, ServerOffers};
+    use naparnik_testkit::mcp::McpScript;
     use naparnik_testkit::oauth::{Answers, OAuthMcpServer, OAuthScript, browse};
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -611,11 +617,81 @@ mod tests {
         let hooks = crate::hooks::status_text(&session.hooks);
         assert_eq!(first, Some(HostReply::Text(hooks)));
         site.script(|script| script.answers = Answers::Normally);
-        let list = tokio::time::timeout(limit, replies.recv()).await.unwrap();
+        let list = async {
+            loop {
+                match replies.recv().await {
+                    Some(HostReply::OffersChanged) => {}
+                    reply => break reply,
+                }
+            }
+        };
+        let list = tokio::time::timeout(limit, list).await.unwrap();
         assert!(
             matches!(&list, Some(HostReply::Text(list)) if list.contains("работает")),
             "{list:?}"
         );
+        host.abort();
+        session.mcp.shutdown().await;
+    }
+
+    /// Lists that end long after a sign-in, and after a call that has connected the server again, are told
+    /// of without a request: so the app completes what is in them.
+    #[tokio::test]
+    async fn the_app_hears_of_the_offers_as_long_as_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut ctx = Context::fixture(&root, "https://example.invalid", "fake-key").unwrap();
+        let script = OAuthScript {
+            tools: McpScript {
+                offers: Some(20),
+                page_size: Some(2),
+                page_delay: Duration::from_secs(1),
+                ..McpScript::default()
+            },
+            ..OAuthScript::default()
+        };
+        let site = OAuthMcpServer::start(script).await.unwrap();
+        let user = ctx.dirs.user_config_file();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        let settings = format!("[mcp_servers.t]\nurl = \"{}\"\n", site.url);
+        std::fs::write(&user, settings).unwrap();
+        ctx.reload().unwrap();
+        ctx.config.settings.workmate.home = Some(root.join("user"));
+        let session = session_of(&ctx).await.unwrap();
+        let offers = session.mcp.offers();
+
+        let (_requests, request_rx) = unbounded_channel();
+        let (reply_tx, mut replies) = unbounded_channel();
+        let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
+        // Until the app is told of so many prompts.
+        let mut told = async |prompts: usize| {
+            let told = async {
+                loop {
+                    assert_eq!(replies.recv().await, Some(HostReply::OffersChanged));
+                    if offers.prompts().len() == prompts {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(40), told).await
+        };
+        let sign_in = async || {
+            let opened = |address: &str| {
+                let address = address.to_owned();
+                drop(tokio::spawn(async move { browse(&address).await }));
+            };
+            let end = session.mcp.sign_in("t", opened, std::future::pending());
+            assert!(end.await.unwrap().connected.is_ok());
+        };
+        sign_in().await;
+        assert!(offers.prompts().is_empty(), "the list takes longer");
+        told(26).await.unwrap();
+        // The server waits for a sign-in again, and has less to offer after it.
+        session.mcp.sign_out("t").await.unwrap();
+        told(0).await.unwrap();
+        site.script(|script| script.tools.offers = Some(18));
+        sign_in().await;
+        told(24).await.unwrap();
         host.abort();
         session.mcp.shutdown().await;
     }

@@ -55,6 +55,12 @@ pub fn schema_chars(spec: &ToolSpec) -> usize {
     spec.parameters.to_string().chars().count()
 }
 
+/// The schema of `tool` is within [`crate::MAX_SCHEMA_CHARS`].
+pub(crate) fn has_usable_schema(tool: &rmcp::model::Tool) -> bool {
+    let schema = serde_json::to_string(tool.input_schema.as_ref()).unwrap_or_default();
+    schema.chars().count() <= crate::MAX_SCHEMA_CHARS
+}
+
 /// Characters of a tool definition as sent to the API: name, description and the schema's JSON.
 pub fn definition_chars(spec: &ToolSpec) -> usize {
     spec.name.chars().count()

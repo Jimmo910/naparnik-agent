@@ -2,7 +2,7 @@
 //! model, called as a command.
 
 use naparnik_testkit::mcp::offers::README_TEXT;
-use naparnik_testkit::mcp::{McpHttpServer, McpScript};
+use naparnik_testkit::mcp::{McpHttpServer, McpScript, OfferLists};
 use tokio::runtime::Runtime;
 
 use super::*;
@@ -169,6 +169,33 @@ fn lists_that_come_late_are_waited_for() {
     let sent = user_texts(&of_exec);
     assert!(sent[0].contains("Review src/a.rs, focus: -"), "{sent:?}");
     assert_eq!(asked(&site), ["prompt review"]);
+}
+
+/// The server did not give its list, or it is not there at all: the command does not go to the model as it
+/// was typed, and the run fails with one line that says why.
+#[test]
+fn exec_does_not_send_a_prompt_nobody_knows() {
+    let script = McpScript {
+        offers: Some(0),
+        lists: OfferLists::Broken,
+        ..McpScript::default()
+    };
+    for there in [true, false] {
+        let sb = Sandbox::new();
+        let (_rt, site) = scripted(&sb, "", script.clone());
+        let _site = there.then_some(site);
+        let server = MockServer::start();
+        let cmd = sb.command(Some(&server.url()), true);
+        let r = run(cmd, &["exec", "/t:review src/a.rs"]);
+        assert!(!matches!(r.code, None | Some(0)), "{}", r.stderr);
+        let why = if there {
+            "такого запроса нет среди тех, что передал сервер MCP t"
+        } else {
+            "сервер MCP t - ошибка: "
+        };
+        assert!(r.stderr.contains(why), "{}", r.stderr);
+        assert!(user_texts(&server).is_empty());
+    }
 }
 
 /// Each run of a loop asks the server anew.

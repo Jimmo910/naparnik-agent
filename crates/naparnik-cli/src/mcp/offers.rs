@@ -83,6 +83,8 @@ fn list(of: &ServerResources, most: usize) -> String {
     }
     if of.reading {
         let _ = writeln!(out, "  {}", text::MCP_LIST_READING);
+    } else if of.resources.is_empty() && of.unread {
+        let _ = writeln!(out, "  {}", text::MCP_NOT_LISTED);
     } else if of.resources.is_empty() {
         let _ = writeln!(out, "  {}", text::MCP_NONE_LISTED);
     } else if of.cut {
@@ -190,6 +192,7 @@ mod tests {
             server: "demo".to_owned(),
             resources: vec![resource("memo://a", false), resource("memo://{id}", true)],
             cut: false,
+            unread: false,
             reading: false,
         };
         let whole = "demo:\n  memo://a - Заметка\n  memo://{id} - Заметка (шаблон адреса)\n";
@@ -203,6 +206,8 @@ mod tests {
             list(&of, 1),
             format!("demo:\n  {}\n", text::MCP_NONE_LISTED)
         );
+        of.unread = true;
+        assert_eq!(list(&of, 1), format!("demo:\n  {}\n", text::MCP_NOT_LISTED));
         // Nobody knows yet what is in it.
         of.reading = true;
         assert_eq!(

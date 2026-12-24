@@ -64,6 +64,23 @@ pub(super) fn is_client_refused(error: &str) -> bool {
     CLIENT_REFUSED.contains(&error)
 }
 
+/// The server cannot answer for now, whatever the body says about the request.
+fn is_passing(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// What `rmcp` gets in place of an answer to a refresh that failed for now: it repeats the `mark` in its
+/// error and nothing else.
+fn marked(mark: &str) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
+    let error = serde_json::json!({ "error": mark });
+    let answer = http::Response::builder().status(StatusCode::BAD_REQUEST);
+    Ok(answer.body(error.to_string().into_bytes())?)
+}
+
 /// Talks to the addresses the metadata of a server names: only over `https` (`http` on this computer),
 /// never to this computer or a link-local address on the word of another one, and without following
 /// redirects. A server in the same private network is allowed: that is where company servers are.
@@ -138,13 +155,14 @@ impl GuardedHttp {
         };
         let under_way = self.renewal.begin(step);
         let answer = self.exchange(request, &form).await;
-        let cause = if refresh {
-            self.no_token(&answer)
-        } else {
-            self.no_metadata(&answer)
-        };
-        if let Some(cause) = cause {
-            under_way.failed(cause);
+        if refresh {
+            return match self.no_token(&answer) {
+                Some(cause) => marked(&under_way.no_token(cause)),
+                None => answer,
+            };
+        }
+        if let Some(cause) = self.no_metadata(&answer) {
+            under_way.no_metadata(cause);
         }
         answer
     }
@@ -162,12 +180,7 @@ impl GuardedHttp {
                 return Some(Cause::of(error.as_ref())).filter(|cause| *cause != Cause::Unusable);
             }
         };
-        let passing = status.is_server_error()
-            || matches!(
-                status,
-                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
-            );
-        passing.then(|| Cause::answered(status, &Value::Null, &self.secrets))
+        is_passing(status).then(|| Cause::answered(status, &Value::Null, &self.secrets))
     }
 
     /// Why `answer`, to a refresh, brings no token; `None`: it does, or the server refuses for good.
@@ -183,7 +196,7 @@ impl GuardedHttp {
         if answer.status().is_success() {
             return body["access_token"].is_null().then_some(Cause::Unusable);
         }
-        let refused = body["error"] == INVALID_GRANT;
+        let refused = !is_passing(answer.status()) && body["error"] == INVALID_GRANT;
         (!refused).then(|| Cause::answered(answer.status(), &body, &self.secrets))
     }
 
@@ -206,11 +219,18 @@ impl GuardedHttp {
                 answer = answer.header(name, value);
             }
         }
-        let mut body = body_of(&mut response).await?;
+        let mut body = match body_of(&mut response).await {
+            // The status of an error says enough without its text.
+            Err(_) if !status.is_success() => Vec::new(),
+            body => body?,
+        };
         if posted {
             self.secrets.remember(received_secrets(&body));
             body = if status.is_success() {
                 without_other_fields(body)
+            } else if is_passing(status) {
+                self.masked(&body)
+                    .map_or_else(|text| text, |error| error.to_string().into_bytes())
             } else {
                 self.refusal(&body, form)
             };
@@ -218,16 +238,25 @@ impl GuardedHttp {
         Ok(answer.body(body)?)
     }
 
-    /// The answer `body`, an error, without the secrets the server quotes. That the client is unknown
+    /// The answer `body`, an error, without the secrets the server quotes; `Err`: it is no JSON.
+    fn masked(&self, body: &[u8]) -> Result<Value, Vec<u8>> {
+        let Ok(mut error) = serde_json::from_slice(body) else {
+            let clean = self.secrets.redact(&String::from_utf8_lossy(body));
+            return Err(clean.into_bytes());
+        };
+        mask(&mut error, &self.secrets);
+        Ok(error)
+    }
+
+    /// The answer `body`, an error that is no passing one, [`Self::masked`]. That the client is unknown
     /// is noted. `rmcp` takes that and the [`REFRESH_REFUSED`] for a passing failure of a refresh, so there
     /// it reads that the tokens are not accepted, which has the same end: the user signs in again. It reads
     /// nothing else then: with a description it cannot parse, a refusal would be a passing failure too.
     fn refusal(&self, body: &[u8], form: &Form) -> Vec<u8> {
-        let Ok(mut error) = serde_json::from_slice::<Value>(body) else {
-            let clean = self.secrets.redact(&String::from_utf8_lossy(body));
-            return clean.into_bytes();
+        let mut error = match self.masked(body) {
+            Ok(error) => error,
+            Err(text) => return text,
         };
-        mask(&mut error, &self.secrets);
         let code = error["error"].as_str().unwrap_or_default();
         let of_client = is_client_refused(code);
         let for_good = of_client || code == INVALID_GRANT || REFRESH_REFUSED.contains(&code);
@@ -542,6 +571,71 @@ mod tests {
         assert_eq!(http.refusal(b"<html>", &refresh), b"<html>");
         let received = received_secrets(br#"{"client_id":"c","client_secret":"fake-secret"}"#);
         assert_eq!(received, ["fake-secret"]);
+    }
+
+    /// Answers one request with `status` and a body of `chars` characters behind `start`.
+    async fn answer_once(
+        status: u16,
+        start: &str,
+        chars: usize,
+    ) -> (Url, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let body = format!("{start}{}", " ".repeat(chars));
+        let length = body.len();
+        let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n{body}");
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            // The client may hang up before the end.
+            let _ = stream.write_all(answer.as_bytes()).await;
+        });
+        (Url::parse(&url).unwrap(), served)
+    }
+
+    /// What passes is no refusal, whatever the body says, and a body that is too long hides no status.
+    #[tokio::test]
+    async fn the_status_counts_before_the_body() {
+        const REFUSAL: &str = r#"{"error":"invalid_client"}"#;
+        let secrets = Secrets::default();
+        for (status, start, chars, cause, client_refused) in [
+            (503, REFUSAL, 0, Some("HTTP 503: invalid_client"), false),
+            (429, REFUSAL, 0, Some("HTTP 429: invalid_client"), false),
+            (503, "", MAX_BODY + 1, Some("HTTP 503"), false),
+            (400, "", MAX_BODY + 1, Some("HTTP 400"), false),
+            (401, REFUSAL, 0, None, true),
+        ] {
+            let (url, served) = answer_once(status, start, chars).await;
+            let proxy = Arc::new(ProxyChoice::default());
+            let http = GuardedHttp::new(&url, secrets.clone(), &proxy).unwrap();
+            let renewal = Renewal::default();
+            let http = http.noting(&renewal);
+            let form = b"grant_type=refresh_token&refresh_token=fake-refresh";
+            let request = http::Request::post(url.as_str()).body(form.to_vec());
+            let answer = http.send(request.unwrap()).await.unwrap();
+            served.await.unwrap();
+            let body: Value = serde_json::from_slice(answer.body()).unwrap();
+            let said = body["error"].as_str().unwrap();
+            let refused = http.client_refused.load(Ordering::Relaxed);
+            assert_eq!(refused, client_refused, "{status}");
+            match cause {
+                Some(cause) => {
+                    let failure = renewal.failed_refresh(said).for_screen("demo");
+                    assert!(failure.contains(&format!("{cause}.")), "{failure}");
+                }
+                None => assert_eq!(said, INVALID_GRANT),
+            }
+        }
+        // The metadata of a server that is out of order.
+        let (url, served) = answer_once(503, "", MAX_BODY + 1).await;
+        let http = guarded(url.as_str(), ProxyChoice::default());
+        let request = http::Request::get(url.as_str()).body(Vec::new());
+        let answer = http.send(request.unwrap()).await.unwrap();
+        served.await.unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(http.renewal.no_metadata().is_some());
     }
 
     #[test]

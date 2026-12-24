@@ -4,11 +4,14 @@
 use std::pin::pin;
 
 use rmcp::model::Tool;
-use tokio::time::{sleep, timeout_at};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout, timeout_at};
 
-use super::{Conn, Live, Server};
+use super::{Conn, LISTS_WAIT, Live, Server};
 use crate::launch::Problem;
 use crate::lists::List;
+use crate::oauth::Failure;
+use crate::text;
 
 struct Attempt<'a> {
     server: &'a Server,
@@ -45,11 +48,35 @@ impl Server {
         let end = timeout_at(over, &mut connect).await;
         attempt.ended = true;
         // Asked while `connect` is still there: a request of the sign-in is no longer under way without it.
-        end.unwrap_or_else(|_| {
-            Err(match self.renewal.silent() {
-                Some(failure) => Problem::not_renewed(self.name(), &failure),
-                None => Problem::start_timeout(limit.as_secs()),
-            })
-        })
+        end.unwrap_or_else(|_| Err(self.start_timeout(self.silent_sign_in().as_ref())))
+    }
+
+    /// `warnings` with those about the lists, which are waited for no longer than [`LISTS_WAIT`]. An error:
+    /// the server has refused a list meanwhile and wants a sign-in.
+    pub(super) async fn with_lists(
+        &self,
+        mut warnings: Vec<String>,
+        lists: JoinHandle<Vec<String>>,
+    ) -> Result<Vec<String>, String> {
+        let of_lists = timeout(LISTS_WAIT, lists).await;
+        if self.wants_sign_in() {
+            return Err(text::needs_sign_in(self.name()));
+        }
+        warnings.extend(of_lists.into_iter().flatten().flatten());
+        Ok(warnings)
+    }
+
+    /// The request of the sign-in that is still without an answer, as a failure.
+    pub(crate) fn silent_sign_in(&self) -> Option<Failure> {
+        self.renewal.silent()
+    }
+
+    /// The startup timeout is over. `silent`: what the start was waiting for, if that was the sign-in: it
+    /// may be renewed later.
+    pub(crate) fn start_timeout(&self, silent: Option<&Failure>) -> Problem {
+        match silent {
+            Some(failure) => Problem::not_renewed(self.name(), failure),
+            None => Problem::start_timeout(self.config.startup_timeout.as_secs()),
+        }
     }
 }

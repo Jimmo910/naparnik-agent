@@ -67,7 +67,7 @@ async fn no_secret_of_a_sign_in_gets_to_the_log() {
 
     let log = written.0.lock().unwrap().clone();
     assert!(
-        log.contains("Refreshed access token"),
+        log.contains("Service started as client"),
         "the log is not read: {log}"
     );
     let shown = format!("{:?} {out:?} {first:?} {again:?}", manager.status());

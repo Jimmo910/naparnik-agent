@@ -8,7 +8,7 @@ use rmcp::service::{Peer, RoleClient, ServiceError};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::server::Server;
-use crate::{model_text, text};
+use crate::{McpServerState, model_text, text};
 
 /// Why there is no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,14 +70,28 @@ impl Server {
         F: Future<Output = Result<T, ServiceError>> + Send,
     {
         let answer = timeout_at(over, self.request_signed_in(&make)).await;
-        answer.unwrap_or_else(|_| {
-            let (name, secs) = (self.name(), self.config.tool_timeout.as_secs());
-            Err(Failure {
-                model: model_text::call_timeout(name, secs),
-                screen: text::no_answer(name, secs),
-                timed_out: true,
-            })
-        })
+        answer.unwrap_or_else(|_| Err(self.not_in_time()))
+    }
+
+    /// The time of a call is over.
+    fn not_in_time(&self) -> Failure {
+        let (name, secs) = (self.name(), self.config.tool_timeout.as_secs());
+        Failure {
+            model: model_text::call_timeout(name, secs),
+            screen: text::no_answer(name, secs),
+            timed_out: true,
+        }
+    }
+
+    /// Connects a server that is not connected, as a call that is over at `over` does: what it offers is to
+    /// be known before anything is asked of it.
+    pub(crate) async fn connected_by(self: &Arc<Self>, over: Instant) -> Result<(), Failure> {
+        if self.state() == McpServerState::Running {
+            return Ok(());
+        }
+        let peer = timeout_at(over, self.peer()).await;
+        peer.map_err(|_| self.not_in_time())??;
+        Ok(())
     }
 
     async fn request_signed_in<T, F>(

@@ -15,7 +15,8 @@ use naparnik_core::server_offers::PromptText;
 use naparnik_core::tool::{MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutcome, ToolOutput};
 use naparnik_core::workmate::{Catalog, Invocation};
 use naparnik_mcp::{
-    MAX_ARGUMENTS, MAX_PROMPTS, MAX_RESOURCES, McpManager, McpServerState, McpStartOptions,
+    MAX_ARGUMENTS, MAX_PROMPTS, MAX_RESOURCES, MAX_SCHEMA_CHARS, MAX_TOOLS_PER_SERVER, McpManager,
+    McpServerState, McpStartOptions,
 };
 use naparnik_testkit::mcp::offers::{BIG_CHARS, ERROR_TEXT, PAGE, README_TEXT, SLOW_RESOURCE};
 use naparnik_testkit::mcp::{McpHttpServer, McpScript, OfferLists};
@@ -297,13 +298,21 @@ async fn scripted(lists: OfferLists, extra: usize) -> McpHttpServer {
 /// The capability counts, not the list: a known address is asked for.
 #[tokio::test]
 async fn a_server_that_lists_no_resources_is_read_by_address() {
-    for lists in [OfferLists::Empty, OfferLists::Broken] {
+    for (lists, said) in [
+        (OfferLists::Empty, "none listed"),
+        (OfferLists::Broken, "did not give this list"),
+    ] {
         let site = scripted(lists, 0).await;
         let manager = start(&site).await;
         assert_eq!(manager.status()[0].resource_count, 0);
         let tool = resource_tool(&manager).unwrap();
         let list = tool.run(json!({"server": "demo"}), &ctx()).await;
-        assert!(list.text.contains("none listed"), "{}", list.text);
+        assert!(list.text.contains(said), "{}", list.text);
+        // Whether the mark is a part of the address nobody can say without the list.
+        let marked = manager.offers().attach("@demo:memo://note/1!", 1000).await;
+        assert!(marked.text.contains("note 1"), "{marked:?}");
+        let doubted = format!("{:?}", marked.events).contains("в кавычки");
+        assert_eq!(doubted, lists == OfferLists::Broken, "{marked:?}");
         let known = json!({"server": "demo", "address": "memo://readme"});
         assert_eq!(tool.precheck(&known, &ctx()).await, None);
         let output = read(&tool, "memo://readme").await;
@@ -452,9 +461,155 @@ async fn a_list_that_repeats_itself_counts_once() {
     assert_eq!(notes.matches("не закончил его за 100 страниц").count(), 4);
     assert!(!notes.contains("слишком много"), "{notes}");
     assert!(notes.contains("недопустимым адресом: 1 "), "{notes}");
+    let warnings = manager.warnings().join("\n");
+    assert!(!warnings.contains("имена совпали"), "{warnings}");
     let log = site.log.lines();
     let pages = log.iter().filter(|line| *line == "list resources");
     assert_eq!(pages.count(), 100);
+}
+
+/// The second page of the tools does not come: the start waits for it no longer than for a page.
+#[tokio::test]
+async fn a_page_of_tools_that_does_not_come_does_not_use_up_the_start() {
+    let script = McpScript {
+        tool_lists: OfferLists::StalledLater,
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let started = std::time::Instant::now();
+    let manager = start(&site).await;
+    // The start timeout is 30 seconds.
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let status = &manager.status()[0];
+    assert_eq!(
+        (status.state.clone(), status.tool_count),
+        (McpServerState::Running, 11)
+    );
+    let notes = status.notes.join("\n");
+    let why = "список инструментов неполный: сервер не ответил за 5 с";
+    assert!(notes.contains(why), "{notes}");
+}
+
+/// Enough tools came with the first page: the next one, which would fail, is not asked for. Those that
+/// the settings leave out do not count, nor does one with too big a schema.
+#[tokio::test]
+async fn the_list_of_tools_ends_when_there_are_enough() {
+    let script = McpScript {
+        extra_tools: 800,
+        tool_lists: OfferLists::BrokenLater,
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let manager = start(&site).await;
+    let status = &manager.status()[0];
+    assert_eq!(status.tool_count, MAX_TOOLS_PER_SERVER);
+    let notes = status.notes.join("\n");
+    assert!(!notes.contains("неполный"), "{notes}");
+    assert!(notes.contains("взяты первые 100"), "{notes}");
+
+    let script = McpScript {
+        extra_tools: 800,
+        schema_chars: Some(MAX_SCHEMA_CHARS + 1),
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let mut config = server(&site, Duration::from_secs(30), BTreeMap::new());
+    // On the second page.
+    config.tools_allow = Some(vec!["extra_799".to_owned(), "huge".to_owned()]);
+    let manager = start_server(config).await;
+    let names: Vec<String> = manager.tools().iter().map(|t| t.spec().name).collect();
+    assert_eq!(names, ["mcp__demo__extra_799"]);
+    assert!(manager.warnings()[0].contains("пропущено инструментов: 1 "));
+}
+
+/// A server that spells one command in many ways: they count as one, and the prompt behind them is there.
+#[tokio::test]
+async fn prompts_with_one_command_count_once() {
+    let spelled = |n: usize| {
+        let letters = "abcdefg".chars().enumerate();
+        let name = letters.map(|(at, letter)| {
+            if (n >> at) & 1 == 0 {
+                letter
+            } else {
+                letter.to_ascii_uppercase()
+            }
+        });
+        let name: String = name.collect();
+        rmcp::model::Prompt::new(name, None::<String>, None)
+    };
+    let script = McpScript {
+        offers: Some(0),
+        prompts: (0..MAX_PROMPTS + 10).map(spelled).collect(),
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let manager = start(&site).await;
+    let status = &manager.status()[0];
+    assert_eq!(status.prompt_count, PROMPTS + 1);
+    assert!(!status.more_prompts);
+    let notes = status.notes.join("\n");
+    assert!(notes.contains("как у другого запроса: 109"), "{notes}");
+    let prompts = manager.offers().prompts();
+    assert_eq!(prompts[0].name, "demo:abcdefg");
+    assert!(prompt(&manager, "demo:REVIEW", "a.rs").await.is_ok());
+}
+
+/// A punctuation mark at the end of an address without quotes is taken the same way before and after the
+/// list has come: whoever names such an address waits for it, and nobody else does.
+#[tokio::test]
+async fn the_end_of_an_address_does_not_depend_on_the_time() {
+    let script = McpScript {
+        offers: Some(SLOW_EXTRA),
+        page_size: Some(2),
+        page_delay: Duration::from_millis(1500),
+        last_resources: vec![rmcp::model::Resource::new("memo://note/9!", "Loud")],
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let hasty = start_within(&site, Duration::from_secs(1));
+    let (manager, hasty) = tokio::join!(start(&site), hasty);
+    assert_eq!((reading(&manager).0, reading(&hasty).0), (true, true));
+    let refused = hasty.offers().attach("@demo:memo://note/3.", 1000).await;
+    let [Event::Warning { message }] = &refused.events[..] else {
+        panic!("{refused:?}");
+    };
+    assert!(message.contains("Возьмите адрес в кавычки"), "{message}");
+    assert!(reads(&site).is_empty());
+
+    let offers = manager.offers();
+    let clear = "@demo:memo://note/1 @\"demo:memo://note/2.\"";
+    offers.attach(clear, 1000).await;
+    assert!(reading(&manager).0, "nothing was to be waited for");
+    let text = "@demo:memo://note/9! and @demo:memo://note/8!";
+    offers.attach(text, 1000).await;
+    assert!(!reading(&manager).0);
+    offers.attach(text, 1000).await;
+    let read = ["1", "2.", "9!", "8", "9!", "8"].map(|n| format!("read memo://note/{n}"));
+    assert_eq!(reads(&site), read);
+}
+
+/// The list did not come or the server is not there: what the user has typed is a command all the same, and
+/// one plain line says why it does not work.
+#[tokio::test]
+async fn a_prompt_of_a_server_that_gave_no_list_is_no_plain_text() {
+    let broken = scripted(OfferLists::Broken, 0).await;
+    let gone = site(Some(0)).await;
+    let mut off = server(&gone, Duration::from_secs(30), BTreeMap::new());
+    let of_nobody = server(&gone, Duration::from_secs(30), BTreeMap::new());
+    drop(gone);
+    off.enabled = false;
+    for (manager, why) in [
+        (start(&broken).await, "список не полон: не удалось получить"),
+        (start_server(of_nobody).await, "сервер MCP demo - ошибка: "),
+        (start_server(off).await, "сервер MCP demo - выключен"),
+    ] {
+        let catalog = Catalog::default().with_offers(manager.offers());
+        assert!(catalog.has_prompt("demo:review"), "{why}");
+        assert!(!catalog.has_prompt("other:review"));
+        let refused = prompt(&manager, "demo:review", "a.rs").await.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert!(!refused.contains('\n'), "{refused}");
+    }
 }
 
 /// A server for documents only: it says nothing of tools and does not know the request for them.

@@ -14,6 +14,7 @@ use naparnik_core::tool::{
 };
 use rmcp::model::{ReadResourceRequestParams, ResourceContents};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::line::line;
 use crate::lists::{MAX_ADDRESS_CHARS, is_address};
@@ -98,6 +99,8 @@ fn list_for_model(server: &str, offered: &Offered) -> String {
     let more = resources.items.len() > MAX_LISTED || resources.cut;
     let note = if resources.reading {
         Some(model_text::STILL_READ)
+    } else if resources.items.is_empty() && resources.unread {
+        Some(model_text::NOT_LISTED)
     } else if resources.items.is_empty() {
         Some(model_text::NONE_LISTED)
     } else {
@@ -267,19 +270,37 @@ fn word(rest: &str) -> Option<(&str, bool)> {
     line.split_once('"').map(|(word, _)| (word, true))
 }
 
-/// The address a word without quotes names. The end of a sentence is not part of it, unless the
-/// server has such a resource.
-fn meant<'a>(offered: &Offered, word: &'a str) -> &'a str {
-    if offered.resources.items.iter().any(|r| r.address == word) {
-        return word;
-    }
+/// `word` without the end of a sentence.
+fn trimmed(word: &str) -> &str {
     word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"'])
 }
 
-/// The resources that the words of `text` name, each once, as `(server, address)`: `@server:address`,
-/// or `@"server:address"`, whose address is taken as it is, when it has spaces or ends with a
-/// punctuation mark. `server`: what the server of this name offers, if there is one.
-fn mentions(text: &str, server: impl Fn(&str) -> Option<Arc<Offered>>) -> Vec<(&str, &str)> {
+fn lists(offered: &Offered, address: &str) -> bool {
+    offered.resources.items.iter().any(|r| r.address == address)
+}
+
+/// The address a word without quotes names. The end of a sentence is not part of it, unless the
+/// server has such a resource.
+fn meant<'a>(offered: &Offered, word: &'a str) -> &'a str {
+    if lists(offered, word) {
+        word
+    } else {
+        trimmed(word)
+    }
+}
+
+/// A word of the user's text that names something of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mention<'a> {
+    server: &'a str,
+    address: &'a str,
+    /// It was in quotes: the address is taken as it is.
+    exact: bool,
+}
+
+/// The words of `text` that name a resource of a server which `is_server` knows: `@server:address`, or
+/// `@"server:address"` when the address has spaces or ends with a punctuation mark.
+fn mentions(text: &str, is_server: impl Fn(&str) -> bool) -> Vec<Mention<'_>> {
     let mut found = Vec::new();
     for (at, _) in text.match_indices('@') {
         let before = text[..at].chars().next_back();
@@ -289,32 +310,93 @@ fn mentions(text: &str, server: impl Fn(&str) -> Option<Arc<Offered>>) -> Vec<(&
         let Some((word, exact)) = word(&text[at + 1..]) else {
             continue;
         };
-        let Some((name, address)) = word.split_once(':') else {
+        let Some((server, address)) = word.split_once(':') else {
             continue;
         };
-        let Some(offered) = server(name) else {
-            continue;
-        };
-        let address = if exact {
-            address
-        } else {
-            meant(&offered, address)
-        };
-        if !address.trim().is_empty() && !found.contains(&(name, address)) {
-            found.push((name, address));
+        if is_server(server) {
+            found.push(Mention {
+                server,
+                address,
+                exact,
+            });
         }
     }
     found
 }
 
+/// A resource the user names, with the reason not to ask for it, if there is one already.
+struct Named<'a> {
+    server: &'a Arc<Server>,
+    address: &'a str,
+    refused: Option<Failure>,
+    /// A punctuation mark behind it was left out, though the list did not come that says whether it is a
+    /// part of the address.
+    guessed: bool,
+}
+
+impl Server {
+    /// The address that `word`, which stood without quotes, names ([`meant`]). Only the list says whether a
+    /// punctuation mark at its end is a part of it, so the server is connected for that, if it is not, and
+    /// a list that is still being read is waited for until `over`.
+    async fn address_in<'a>(
+        self: &Arc<Self>,
+        word: &'a str,
+        over: Instant,
+    ) -> Result<&'a str, Failure> {
+        let may_list = self.wants_sign_in() || self.offered().has_resources;
+        if trimmed(word) == word || trimmed(word).is_empty() || !may_list {
+            return Ok(trimmed(word));
+        }
+        self.connected_by(over).await?;
+        let known = |now: &Offered| !now.resources.reading || lists(now, word);
+        if !self.lists_until(known, over).await {
+            let screen = text::ADDRESS_UNCLEAR.to_owned();
+            return Err((model_text::ADDRESS_UNCLEAR.to_owned(), screen).into());
+        }
+        Ok(meant(&self.offered(), word))
+    }
+}
+
 impl Offers {
+    /// The resources that the words of `text` name, each once. Whoever waits for the lists does it together:
+    /// the time of a call bounds it for all the words.
+    async fn named<'a>(&'a self, text: &'a str) -> Vec<Named<'a>> {
+        let mut found: Vec<Named<'_>> = Vec::new();
+        let of_server = |mention: Mention<'a>| {
+            let server = self.server(mention.server)?;
+            Some((mention, server, server.call_deadline()))
+        };
+        let mentions = mentions(text, |name| self.server(name).is_some());
+        let mentions: Vec<_> = mentions.into_iter().filter_map(of_server).collect();
+        for (mention, server, over) in mentions {
+            let word = mention.address;
+            let address = if mention.exact {
+                Ok(word)
+            } else {
+                server.address_in(word, over).await
+            };
+            let (address, refused) = match address {
+                Ok(address) => (address, None),
+                Err(why) => (word, Some(why)),
+            };
+            let there = |n: &Named<'_>| n.address == address && Arc::ptr_eq(n.server, server);
+            if !address.trim().is_empty() && !found.iter().any(there) {
+                found.push(Named {
+                    server,
+                    address,
+                    refused,
+                    guessed: address != word && server.offered().resources.unread,
+                });
+            }
+        }
+        found
+    }
+
     pub(crate) async fn attach_named(&self, text: &str, max_chars: usize) -> Attached {
         let mut out = Attached::default();
-        let named = mentions(text, |name| self.server(name).map(|s| s.offered()));
-        for (name, address) in named.iter().take(MAX_ATTACHED) {
-            if let Some(server) = self.server(name) {
-                attach(server, address, max_chars, &mut out).await;
-            }
+        let mut named = self.named(text).await;
+        for resource in named.iter_mut().take(MAX_ATTACHED) {
+            attach(resource, max_chars, &mut out).await;
         }
         if named.len() > MAX_ATTACHED {
             let message = text::too_many_attached(MAX_ATTACHED, named.len());
@@ -326,11 +408,14 @@ impl Offers {
 }
 
 /// Reads the resource the user names; one that cannot be read is said to both.
-async fn attach(server: &Arc<Server>, address: &str, max_chars: usize, out: &mut Attached) {
+async fn attach(resource: &mut Named<'_>, max_chars: usize, out: &mut Attached) {
+    let (server, address) = (resource.server, resource.address);
     let what = shown(server.name(), address);
     let refused = |model: &str, screen: String| Err((model.to_owned(), screen).into());
     // One that waits for a sign-in is asked: the request takes a new sign-in or says that there is none.
-    let read = if !server.wants_sign_in() && !server.offered().has_resources {
+    let read = if let Some(why) = resource.refused.take() {
+        Err(why)
+    } else if !server.wants_sign_in() && !server.offered().has_resources {
         refused(model_text::NO_RESOURCES, text::NO_RESOURCES.to_owned())
     } else if address.chars().count() > MAX_ADDRESS_CHARS {
         let screen = text::address_too_long(MAX_ADDRESS_CHARS);
@@ -351,6 +436,10 @@ async fn attach(server: &Arc<Server>, address: &str, max_chars: usize, out: &mut
         }
     };
     out.events.push(event);
+    if resource.guessed {
+        let message = text::address_guessed(&what);
+        out.events.push(Event::Warning { message });
+    }
     out.text.push('\n');
     out.text
         .push_str(&model_text::resource(server.name(), address, &text));
@@ -377,28 +466,34 @@ mod tests {
             mime: String::new(),
             template: false,
         };
-        let offered = Arc::new(Offered {
+        let offered = Offered {
             resources: Taken {
                 items: vec![resource],
                 ..Taken::default()
             },
             ..Offered::default()
-        });
-        let server = |name: &str| (name == "its").then(|| Arc::clone(&offered));
+        };
+        let address = |mention: &Mention<'static>| {
+            if mention.exact {
+                mention.address
+            } else {
+                meant(&offered, mention.address)
+            }
+        };
         for (text, expected) in [
             ("see @its:m://a and (@its:m://b)", vec!["m://a", "m://b)"]),
             ("(@its:m://a.md?). [@its:x]", vec!["m://a.md", "x"]),
             ("@\"its:file:///a b (1)\", then", vec!["file:///a b (1)"]),
-            ("@its:x @its:x, @its:x. @\"its:x\"", vec!["x"]),
+            ("@its:x @its:x, @\"its:x\"", vec!["x", "x", "x"]),
             ("@\"its:x!\" @its:x!", vec!["x!", "x"]),
-            ("mail@its:x @other:x @its: @its @src/its:1", vec![]),
-            ("@its:... @\"its: \"", vec![]),
+            ("mail@its:x @other:x @its @src/its:1", vec![]),
+            ("@its: @its:... @\"its: \"", vec!["", "", " "]),
             ("@\"its:m://a b and the rest", vec![]),
             ("@\"its:m://a b\nand \"the rest\"", vec![]),
             ("@\"its:m://a\r\n\"", vec![]),
         ] {
-            let found = mentions(text, server);
-            let addresses: Vec<&str> = found.iter().map(|(_, address)| *address).collect();
+            let found = mentions(text, |name| name == "its");
+            let addresses: Vec<&str> = found.iter().map(address).collect();
             assert_eq!(addresses, expected, "{text}");
         }
     }

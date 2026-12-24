@@ -406,6 +406,7 @@ mod tests {
             roots: None,
             records: None,
             tools: naparnik_core::tool::WeakSharedTools::default(),
+            changes: tokio::sync::watch::Sender::default(),
         };
         let server = Arc::new(Server::new(config, Arc::new(context)));
         let error = server.start().await.unwrap_err();
