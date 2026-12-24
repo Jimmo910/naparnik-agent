@@ -106,6 +106,10 @@ pub struct StoppedAt {
     /// The uuid the service announced for the answer, if it had begun.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// The server calls of the message `leaf` that were accepted and had no result yet: the service
+    /// runs them all the same and saves the result under `leaf`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<String>,
 }
 
 /// An answer the user stopped: what was shown of it, and its place.

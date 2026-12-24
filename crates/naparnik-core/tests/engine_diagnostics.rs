@@ -6,27 +6,31 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry};
 use naparnik_api::{ApiError, ConversationMessage, Diagnostics};
-use naparnik_core::config::PermissionMode;
-use naparnik_core::engine::{Engine, ResumeState};
+use naparnik_core::config::{PermissionMode, ServerToolsSettings};
+use naparnik_core::engine::{Engine, EngineConfig, ResumeState};
 use naparnik_core::protocol::{Event, Op, Risk};
 use naparnik_core::rewind::{Place, Request};
 use naparnik_core::session::{
     JournalRecord, JournalWriter, SessionMeta, list_journal_files, read_journal,
 };
-use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
+use naparnik_testkit::{BackendCall, ScriptedBackend, ScriptedStream, SseBuilder};
 use serde_json::{Value, json};
 
 const CALL: (&str, &str, &str) = ("c1", "read_file", r#"{"path":"a.txt"}"#);
 
 /// An engine with the tool `read_file` that writes its journal under `data`.
 async fn start(script: ScriptedBackend, data: &Path) -> Harness {
+    start_with(script, data, config()).await
+}
+
+async fn start_with(script: ScriptedBackend, data: &Path, mut config: EngineConfig) -> Harness {
     script.always_budget(Ok(budget()));
     let meta = SessionMeta::new(ROOT.into(), ROOT.into(), "http://naparnik.test".into());
-    let mut config = config();
     config.journal = Some(Box::new(JournalWriter::create(data, &meta).unwrap()));
     let tool = FakeTool::new("read_file", Risk::ReadOnly, &Log::default());
     let ask = policy(PermissionMode::Ask);
@@ -44,10 +48,14 @@ fn answer(parent: Option<&str>, diagnostics: Value, user: &str, assistant: &str)
 
 /// The answer to a user message: the model calls `read_file`.
 fn call_stream() -> SseBuilder {
+    calls(CALL)
+}
+
+fn calls(call: (&str, &str, &str)) -> SseBuilder {
     SseBuilder::new()
         .user_echo("u1", None)
         .assistant_start("a1", "u1")
-        .assistant_final("a1", "u1", "", &[CALL], "tool_calls", None)
+        .assistant_final("a1", "u1", "", &[call], "tool_calls", None)
 }
 
 /// The echo of the result of [`CALL`] with these `diagnostics`, and the answer.
@@ -244,6 +252,150 @@ async fn an_unknown_tail_after_a_stopped_answer_is_looked_up_once() {
     }
 }
 
+/// The first message, whose answer calls the server tool `srv`; the user stops the turn while the
+/// tool runs. `then`: what the service answers afterwards.
+async fn stopped_server_call(data: &Path, then: impl FnOnce(&ScriptedBackend)) -> Harness {
+    let script = ScriptedBackend::new();
+    let progress = SseBuilder::new().progress("s1", "srv");
+    script
+        .expect_create("conv-1")
+        .expect_send(calls(("s1", "srv", "{}")))
+        .expect_send(ScriptedStream::sse(progress).hang());
+    then(&script);
+    let mut config = config();
+    config.server_tools = ServerToolsSettings {
+        auto_accept: vec!["srv".into()],
+        max_auto_accept_in_row: 5,
+        always_ask: false,
+    };
+    let mut h = start_with(script, data, config).await;
+    h.input("раз");
+    h.until(|e| matches!(e, Event::ServerToolProgress { .. }))
+        .await;
+    h.send(Op::Interrupt);
+    assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+    h
+}
+
+/// The saved result of the call `call`.
+fn saved_result(uuid: &str, parent: &str, call: &str) -> ConversationMessage {
+    ConversationMessage {
+        content: json!({"content": "r", "tool_call_id": call, "name": "srv", "status": "ok"}),
+        ..saved(uuid, Some(parent), "tool")
+    }
+}
+
+/// The service finishes the tool and puts the next message behind its result.
+#[tokio::test]
+async fn a_message_behind_the_result_of_a_stopped_server_call_is_no_warning() {
+    let cases = [
+        (saved_result("t1", "a1", "s1"), 0),
+        // The result of another call, a result that stands elsewhere, and a message of somebody else.
+        (saved_result("t1", "a1", "s9"), 1),
+        (saved_result("t1", "x1", "s1"), 1),
+        (saved("t1", Some("a1"), "user"), 1),
+    ];
+    for (tail, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let found = format!("{tail:?}");
+        let mut h = stopped_server_call(tmp.path(), |script| {
+            script
+                .expect_send(answer(Some("t1"), moved("a1", "t1"), "u2", "a2"))
+                .expect_saved(vec![saved("a1", Some("u1"), "assistant"), tail]);
+        })
+        .await;
+        h.input("два");
+        let events = h.turn().await;
+        assert!(completed(&events), "{events:?}");
+        assert_eq!(warnings(&events).len(), expected, "{found}");
+        assert_eq!(h.sent()[2].parent_uuid.as_deref(), Some("a1"));
+        h.finish().await;
+    }
+}
+
+/// The next answer is stopped too: the user is warned, and the service is not asked about the place.
+#[tokio::test]
+async fn a_moved_message_that_is_stopped_too_is_a_warning_without_a_look() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    let second = SseBuilder::new()
+        .diagnostics(moved("u1", "x1"))
+        .user_echo("u2", Some("x1"))
+        .assistant_start("a2", "u2")
+        .text("a2", "Нача");
+    script
+        .expect_create("conv-1")
+        .expect_send(endless(None, "u1", "a1"))
+        .expect_send(ScriptedStream::sse(second).hang());
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    stop_the_answer(&mut h).await;
+    h.input("два");
+    h.until(|e| matches!(e, Event::TextDelta { .. })).await;
+    h.send(Op::Interrupt);
+    let events = h.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted));
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    h.finish().await;
+}
+
+/// Esc while the program looks at the conversation: the answer has ended already.
+#[tokio::test]
+async fn an_interrupt_of_the_look_does_not_interrupt_a_finished_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(endless(None, "u1", "a1"))
+        .expect_send(answer(Some("x1"), moved("u1", "x1"), "u2", "a2"))
+        .expect_get_that_hangs();
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    stop_the_answer(&mut h).await;
+    h.input("два");
+    interrupt_the_look(&h).await;
+    let events = h.turn().await;
+    assert!(completed(&events), "{events:?}");
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    h.finish().await;
+}
+
+/// The same when the answer calls a tool: the turn is not over, so it is stopped.
+#[tokio::test]
+async fn an_interrupt_of_the_look_stops_the_calls_of_the_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    let second = SseBuilder::new()
+        .diagnostics(moved("u1", "x1"))
+        .user_echo("u2", Some("x1"))
+        .assistant_start("a2", "u2")
+        .assistant_final("a2", "u2", "", &[CALL], "tool_calls", None);
+    let closed = SseBuilder::new().tool_message("t1", "a2", "c1", "read_file", "rejected", None);
+    script
+        .expect_create("conv-1")
+        .expect_send(endless(None, "u1", "a1"))
+        .expect_send(second)
+        .expect_get_that_hangs()
+        .expect_send(closed);
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    stop_the_answer(&mut h).await;
+    h.input("два");
+    interrupt_the_look(&h).await;
+    let events = h.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted), "{events:?}");
+    h.finish().await;
+}
+
+/// Waits for the request for the conversation, then interrupts.
+async fn interrupt_the_look(h: &Harness) {
+    let asked = |call: &BackendCall| matches!(call, BackendCall::GetConversation { .. });
+    while !h.script.calls().iter().any(asked) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.send(Op::Interrupt);
+}
+
 /// `/btw` stands under the same message, and the conversation does not know it.
 #[tokio::test]
 async fn a_message_behind_a_side_question_is_a_warning() {
@@ -283,6 +435,20 @@ fn back_to_the_first_answer() -> Op {
     }))
 }
 
+/// The service took the message and has not answered anything, not even with the echo.
+fn silent() -> ScriptedStream {
+    ScriptedStream::new(Vec::<u8>::new()).hang()
+}
+
+/// Interrupts the turn when so many messages have been sent.
+async fn stop_after_sending(h: &mut Harness, messages: usize) {
+    while h.sent().len() < messages {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.send(Op::Interrupt);
+    assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+}
+
 /// The second message was stopped before its echo: its place is the one the rewind goes to.
 #[tokio::test]
 async fn a_rewind_forgets_the_stopped_answer() {
@@ -291,54 +457,72 @@ async fn a_rewind_forgets_the_stopped_answer() {
     script
         .expect_create("conv-1")
         .expect_send(answer(None, json!(null), "u1", "a1"))
-        .expect_send(ScriptedStream::new(Vec::<u8>::new()).hang())
+        .expect_send(silent())
         .expect_send(answer(Some("x1"), moved("a1", "x1"), "u3", "a3"));
     let mut h = start(script, tmp.path()).await;
     h.input("раз");
     h.turn().await;
     h.input("два");
-    h.until(|e| matches!(e, Event::UserMessage { .. })).await;
-    while h.sent().len() < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    h.send(Op::Interrupt);
-    h.turn().await;
+    stop_after_sending(&mut h, 2).await;
     h.send(back_to_the_first_answer());
     h.input("три");
     assert_eq!(warnings(&h.turn().await).len(), 1);
     h.finish().await;
 }
 
-/// Two messages, the answer `a2` to the second one stopped, then `then`; the state a resume finds.
-async fn left_after_a_stop(then: Option<Op>) -> ResumeState {
+/// Two messages, the answer `a2` to the second one stopped (before the echo of the message unless
+/// `echoed`), then `then`; the state a resume finds.
+async fn left_after_a_stop(echoed: bool, then: Option<Op>) -> ResumeState {
     let tmp = tempfile::tempdir().unwrap();
     let script = ScriptedBackend::new();
+    let second = if echoed {
+        endless(Some("a1"), "u2", "a2")
+    } else {
+        silent()
+    };
     script
         .expect_create("conv-1")
         .expect_send(answer(None, json!(null), "u1", "a1"))
-        .expect_send(endless(Some("a1"), "u2", "a2"));
+        .expect_send(second);
     let mut h = start(script, tmp.path()).await;
     h.input("раз");
     h.turn().await;
     h.input("два");
-    stop_the_answer(&mut h).await;
+    if echoed {
+        stop_the_answer(&mut h).await;
+    } else {
+        stop_after_sending(&mut h, 2).await;
+    }
     if let Some(op) = then {
         h.send(op);
         h.until(|e| matches!(e, Event::Notice { .. })).await;
     }
     h.finish().await;
-    let journal = read_journal(&list_journal_files(tmp.path())[0].path).unwrap();
+    state_left(tmp.path())
+}
+
+/// The state a resume finds in the only journal under `data`.
+fn state_left(data: &Path) -> ResumeState {
+    let journal = read_journal(&list_journal_files(data)[0].path).unwrap();
     ResumeState::from_journal(&journal).unwrap()
 }
 
-/// The events of the first message after a resume; the service moves it behind `a2`.
-async fn first_after_resume(state: ResumeState) -> Vec<Event> {
+/// The events of the first message after a resume; the service moves it behind `tail`. `looked_up`:
+/// what the program finds when it looks at the conversation because of that; empty: it does not.
+async fn first_after_resume(
+    state: ResumeState,
+    tail: &str,
+    looked_up: Vec<ConversationMessage>,
+) -> Vec<Event> {
     let leaf = state.leaf_uuid.clone().unwrap();
     let script = ScriptedBackend::new();
     script
         .expect_get_conversation(Ok(()))
-        .expect_send(answer(Some("a2"), moved(&leaf, "a2"), "u3", "a3"))
+        .expect_send(answer(Some(tail), moved(&leaf, tail), "u3", "a3"))
         .always_budget(Ok(budget()));
+    if !looked_up.is_empty() {
+        script.expect_saved(looked_up);
+    }
     let mut config = config();
     config.resume = Some(state);
     let ask = policy(PermissionMode::Ask);
@@ -358,18 +542,67 @@ async fn first_after_resume(state: ResumeState) -> Vec<Event> {
 /// After the rewind the message goes under `a1`: behind `a2` is a branch the user has left.
 #[tokio::test]
 async fn a_resume_after_a_stop_and_a_rewind_still_warns() {
-    let state = left_after_a_stop(Some(back_to_the_first_answer())).await;
-    assert_eq!(state.leaf_uuid.as_deref(), Some("a1"));
-    let events = first_after_resume(state).await;
+    // Before the echo the leaf is `a1` already, so only the rewind says that the stop is over.
+    for echoed in [true, false] {
+        let state = left_after_a_stop(echoed, Some(back_to_the_first_answer())).await;
+        assert_eq!(state.leaf_uuid.as_deref(), Some("a1"));
+        assert_eq!(state.stopped, None, "echoed: {echoed}");
+        let events = first_after_resume(state, "a2", Vec::new()).await;
+        assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    }
+}
+
+/// The turn was stopped while the results of the calls were being sent. They are sent again to close
+/// the calls, and the next message goes under them: nothing is left of the stop there.
+#[tokio::test]
+async fn a_resume_after_a_stop_of_the_results_still_warns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = ScriptedBackend::new();
+    let busy = ApiError::Http {
+        status: 409,
+        error_type: Some("conflict".into()),
+        message: "занято".into(),
+    };
+    let closed = SseBuilder::new().tool_message("t1", "a1", "c1", "read_file", "ok", Some("r"));
+    script
+        .expect_create("conv-1")
+        .expect_send(call_stream())
+        .expect_send_err(busy)
+        .expect_send(closed);
+    let mut config = config();
+    // The pause before the second attempt lasts until the user stops the turn.
+    config.sleep = Arc::new(|_| Box::pin(std::future::pending::<()>()));
+    let mut h = start_with(script, tmp.path(), config).await;
+    h.input("раз");
+    stop_after_sending(&mut h, 2).await;
+    h.finish().await;
+
+    let state = state_left(tmp.path());
+    assert_eq!(state.leaf_uuid.as_deref(), Some("t1"));
+    assert_eq!(state.stopped, None);
+    let events = first_after_resume(state, "x1", Vec::new()).await;
     assert_eq!(warnings(&events).len(), 1, "{events:?}");
+}
+
+/// The accepted call is in the journal too: its result is expected after a resume.
+#[tokio::test]
+async fn a_resumed_session_remembers_the_stopped_server_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = stopped_server_call(tmp.path(), |_| {}).await;
+    h.finish().await;
+    let state = state_left(tmp.path());
+    assert_eq!(state.leaf_uuid.as_deref(), Some("a1"));
+    let result = saved_result("t1", "a1", "s1");
+    let events = first_after_resume(state, "t1", vec![result]).await;
+    assert_eq!(warnings(&events), Vec::<&str>::new());
 }
 
 /// The program was closed after the stop: the resumed session knows of it from the journal.
 #[tokio::test]
 async fn a_resumed_session_remembers_the_stopped_answer() {
-    let state = left_after_a_stop(None).await;
+    let state = left_after_a_stop(true, None).await;
     assert_eq!(state.leaf_uuid.as_deref(), Some("u2"));
-    let events = first_after_resume(state).await;
+    let events = first_after_resume(state, "a2", Vec::new()).await;
     assert_eq!(warnings(&events), Vec::<&str>::new());
 }
 

@@ -156,7 +156,7 @@ enum Expected {
     Compact(Result<CompactStatus, ApiError>),
     ContextTokens(Result<ContextTokens, ApiError>),
     Delete(Result<(), ApiError>),
-    Get(Result<Vec<ConversationMessage>, ApiError>),
+    Get(saved::Saved),
 }
 
 impl Expected {
@@ -499,7 +499,7 @@ impl Backend for ScriptedBackend {
             conversation: conversation.to_owned(),
         };
         match self.take(call)? {
-            Expected::Get(answer) => answer,
+            Expected::Get(saved) => saved.answer().await,
             other => Err(Self::mismatch(&other, Kind::Get)),
         }
     }

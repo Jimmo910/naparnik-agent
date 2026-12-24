@@ -605,6 +605,7 @@ fn a_cut_answer_is_kept_for_the_recap_and_the_export() {
     let place = StoppedAt {
         leaf: Some("u1".into()),
         answer: Some("a1".into()),
+        accepted: Vec::new(),
     };
     w.cut_answer("Нача", &place).unwrap();
     assert_eq!(

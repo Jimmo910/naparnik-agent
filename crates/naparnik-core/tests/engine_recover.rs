@@ -1,5 +1,6 @@
-//! A cut stream: the engine asks the service once for the conversation and goes on from the answer
-//! saved there. Without a complete one the turn ends with the error of the stream.
+//! A cut stream: the engine asks the service once for the conversation and takes the answer saved
+//! there. It goes on from calls; an answer of text alone may be cut, so the turn still ends with the
+//! error of the stream, and so it does without an answer.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -73,6 +74,19 @@ fn completed_at(events: &[Event], uuid: &str) -> bool {
     )
 }
 
+fn network_error(event: &Event) -> bool {
+    matches!(event, Event::Error { kind, .. } if *kind == ErrorKind::Network)
+}
+
+/// The turn ended with the error of the stream, and right before it the user was told that the
+/// answer may be cut.
+fn perhaps_cut(events: &[Event]) -> bool {
+    matches!(
+        events,
+        [.., Event::Notice { message }, end] if message.contains("неполным") && network_error(end)
+    )
+}
+
 fn streamed(events: &[Event]) -> String {
     let delta = |e: &Event| match e {
         Event::TextDelta { text } => Some(text.clone()),
@@ -82,9 +96,10 @@ fn streamed(events: &[Event]) -> String {
 }
 
 /// Cut before the echo (the message is known by its place and text), after the echo and in the
-/// middle of the text, whose rest comes as a delta.
+/// middle of the text, whose rest comes as a delta. Nothing tells whether the service has the whole
+/// answer: it is shown and the next message goes under it, but the turn does not count as done.
 #[tokio::test]
-async fn a_saved_answer_ends_the_turn_without_a_second_generation() {
+async fn a_saved_answer_is_shown_as_perhaps_cut() {
     for (packets, shown) in [(0, ""), (1, ""), (3, "Готово.")] {
         let script = ScriptedBackend::new();
         let answer = SseBuilder::answer("u1", "a1", "Готово.");
@@ -94,11 +109,12 @@ async fn a_saved_answer_ends_the_turn_without_a_second_generation() {
             .expect_saved(vec![
                 saved_question("вопрос"),
                 saved_text("a1", "u1", "Готово."),
-            ]);
+            ])
+            .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
         let mut h = start(script, &Log::default(), config()).await;
         h.input("вопрос");
         let events = h.turn().await;
-        assert!(completed_at(&events, "a1"), "{events:?}");
+        assert!(perhaps_cut(&events), "{events:?}");
         assert!(events.contains(&Event::AssistantMessage {
             uuid: "a1".into(),
             text: "Готово.".into(),
@@ -106,7 +122,10 @@ async fn a_saved_answer_ends_the_turn_without_a_second_generation() {
         }));
         assert_eq!(streamed(&events), shown);
         assert_eq!(notices(&events), 1, "{events:?}");
-        assert_eq!(h.sent(), [h.user(None, "вопрос")]);
+        h.input("продолжай");
+        assert!(completed_at(&h.turn().await, "a2"));
+        let expected = [h.user(None, "вопрос"), h.user(Some("a1"), "продолжай")];
+        assert_eq!(h.sent(), expected);
         h.finish().await;
     }
 }
@@ -206,7 +225,7 @@ async fn a_saved_server_result_and_the_answer_after_it_are_taken() {
     let mut h = start(script, &Log::default(), config).await;
     h.input("вопрос");
     let events = h.turn().await;
-    assert!(completed_at(&events, "a2"), "{events:?}");
+    assert!(perhaps_cut(&events), "{events:?}");
     assert!(
         events.iter().any(|e| matches!(
             e,
@@ -293,20 +312,12 @@ async fn a_gone_conversation_is_not_a_cut_and_a_cut_in_the_new_one_is_recovered(
     let mut h = start(script, &Log::default(), config()).await;
     h.input("раз");
     let events = h.turn().await;
-    let network = |e: &Event| {
-        matches!(
-            e,
-            Event::Error {
-                kind: ErrorKind::Network,
-                ..
-            }
-        )
-    };
-    assert!(events.last().is_some_and(network), "{events:?}");
+    assert!(events.last().is_some_and(network_error), "{events:?}");
+    assert_eq!(notices(&events), 0, "{events:?}");
 
     h.input("два");
     let events = h.turn().await;
-    assert!(completed_at(&events, "a2"), "{events:?}");
+    assert!(perhaps_cut(&events), "{events:?}");
     assert_eq!(notices(&events), 1, "{events:?}");
     let asked: Vec<String> = h
         .script
