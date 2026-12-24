@@ -55,8 +55,29 @@ fn stored(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The stored tokens are over by the clock from now on: the next request needs a new one first. The tokens
+/// that come after them are good, so no request takes the token from another one.
+fn age_tokens(dir: &Path) {
+    for (name, content) in stored(dir) {
+        let mut record: serde_json::Value = serde_json::from_str(&content).unwrap();
+        let received = &mut record["credentials"]["token_received_at"];
+        assert!(received.is_u64(), "{name}");
+        *received = json!(1);
+        // In one step, as the program does it: a connection may be reading.
+        let new = dir.join("aged");
+        std::fs::write(&new, record.to_string()).unwrap();
+        std::fs::rename(&new, dir.join("mcp-auth").join(name)).unwrap();
+    }
+}
+
 fn count(server: &OAuthMcpServer, line: &str) -> usize {
     server.log.lines().iter().filter(|l| *l == line).count()
+}
+
+/// How many requests have come to the MCP server itself.
+fn asked(server: &OAuthMcpServer) -> usize {
+    let lines = server.log.lines();
+    lines.iter().filter(|line| line.starts_with("mcp ")).count()
 }
 
 #[tokio::test]
@@ -394,13 +415,15 @@ async fn an_expired_token_is_refreshed_without_the_user() {
     assert_eq!(count(&site, "token refresh_token"), 1);
     manager.shutdown().await;
 
-    // The clock says it: these are over at once.
-    site.script(|script| script.expires_in = 0);
-    site.expire_access();
-    let next = start(server("demo", &site.url, None), tmp.path()).await;
+    // The clock says it, at the start of a session and within it.
     let before = count(&site, "token refresh_token");
+    age_tokens(tmp.path());
+    let next = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&next), McpServerState::Running);
+    assert_eq!(count(&site, "token refresh_token"), before + 1);
+    age_tokens(tmp.path());
     assert_eq!(echo(&next).await.status, ToolOutcome::Ok);
-    assert!(count(&site, "token refresh_token") > before);
+    assert_eq!(count(&site, "token refresh_token"), before + 2);
     next.shutdown().await;
 }
 
@@ -500,15 +523,12 @@ async fn a_refresh_that_fails_for_now_is_tried_by_the_next_call() {
     }
 }
 
-/// The same when a session starts with a token that is over: `/mcp` connects later, without a sign-in.
+/// The same when a session starts with a token that is over: `/mcp` connects later, without a sign-in. A
+/// start that was given up while it waited for the token leaves the server alone when the token comes.
 #[tokio::test]
 async fn a_start_without_a_fresh_token_is_made_again() {
     let tmp = tempfile::tempdir().unwrap();
-    let script = OAuthScript {
-        expires_in: 0,
-        ..OAuthScript::default()
-    };
-    let site = OAuthMcpServer::start(script).await.unwrap();
+    let site = site().await;
     let mut config = server("demo", &site.url, None);
     let first = start(config.clone(), tmp.path()).await;
     sign_in(&first).await.unwrap();
@@ -519,9 +539,10 @@ async fn a_start_without_a_fresh_token_is_made_again() {
         (Refresh::Normally, true, "не ответил вовремя"),
     ] {
         if silent {
-            // Its end is waited for twice.
-            config.startup_timeout = Duration::from_secs(5);
+            // Its end is waited for twice, within the 30 seconds the request for the token has.
+            config.startup_timeout = Duration::from_secs(8);
         }
+        age_tokens(tmp.path());
         let before = stored(tmp.path());
         site.script(|script| {
             script.refresh = refresh;
@@ -536,10 +557,18 @@ async fn a_start_without_a_fresh_token_is_made_again() {
         session.pick_up_sign_ins().await;
         assert!(matches!(state(&session), McpServerState::Failed(_)));
 
+        let (issued, reached) = (site.secrets().len(), asked(&site));
         site.script(|script| {
             script.refresh = Refresh::Normally;
             script.tokens_wait = false;
         });
+        if silent {
+            while site.secrets().len() == issued {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            settle().await;
+            assert_eq!(asked(&site), reached, "a start that was given up goes on");
+        }
         session.pick_up_sign_ins().await;
         assert_eq!(state(&session), McpServerState::Running, "{why}");
         assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
