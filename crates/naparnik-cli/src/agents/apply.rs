@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use naparnik_core::permissions::PolicyDecision;
 use naparnik_core::protocol::Risk;
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolSpec};
-use naparnik_tools::worktree::{self, Error};
+use naparnik_tools::worktree::{self, Error, Litter};
 use serde_json::{Value, json};
 
 use super::store::{Record, Store};
@@ -71,13 +71,18 @@ fn git_failed(error: Error) -> ToolOutput {
     }
 }
 
-/// The whole patch is in the project; `submodules` are those whose changes it does not have.
-fn done(agent: &str, files: &str, submodules: &[String]) -> ToolOutput {
+/// The whole patch is in the project; `submodules` are those whose changes it does not have, and
+/// `litter` the by-products it does not have.
+fn done(agent: &str, files: &str, submodules: &[String], litter: &Litter) -> ToolOutput {
     let mut model = model_text::applied(agent, files);
     let mut screen = text::applied(agent, files);
     if !submodules.is_empty() {
         model = format!("{model}\n{}", model_text::submodules(submodules));
         screen = format!("{screen}\n{}", text::submodules(submodules));
+    }
+    if !litter.is_empty() {
+        model = format!("{model}\n{}", model_text::litter(litter));
+        screen = format!("{screen}\n{}", text::litter(litter));
     }
     ToolOutput::ok(model).with_display(screen)
 }
@@ -167,7 +172,7 @@ impl Tool for ApplyAgentPatch {
         let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
         let agent = record.agent.clone();
         let files = record.files.join(", ");
-        let submodules = record.submodules.clone();
+        let (submodules, litter) = (record.submodules.clone(), record.litter.clone());
         // A task of its own: an interrupt must not stop git halfway through the files.
         let applied = tokio::spawn(async move {
             put(&root, &top, &bytes).await?;
@@ -178,7 +183,7 @@ impl Tool for ApplyAgentPatch {
         .await;
         ctx.sandbox.files_changed();
         match applied {
-            Ok(Ok(())) => done(&agent, &files, &submodules),
+            Ok(Ok(())) => done(&agent, &files, &submodules, &litter),
             Ok(Err(refusal)) => refusal,
             Err(e) => ToolOutput::error(model_text::not_applied(&e.to_string())),
         }

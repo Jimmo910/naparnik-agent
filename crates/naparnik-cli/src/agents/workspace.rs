@@ -7,7 +7,7 @@ use std::sync::Arc;
 use naparnik_core::protocol::Event;
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::tool::ToolContext;
-use naparnik_tools::worktree::{self, Change, Worktree};
+use naparnik_tools::worktree::{self, Change, Litter, Worktree};
 
 use super::host::AgentHost;
 use super::runner::Status;
@@ -30,6 +30,8 @@ pub(super) struct Work {
     pub(super) files: Vec<Change>,
     /// Submodules with changes that are not in the patch.
     pub(super) submodules: Vec<String>,
+    /// New by-products of tools that are not in the patch.
+    pub(super) litter: Litter,
     pub(super) patch: Saved,
     /// Unapplied patches of other agents with files of this one: `(agent, files)`.
     pub(super) overlaps: Vec<(String, Vec<String>)>,
@@ -89,6 +91,7 @@ impl Workspace {
         ctx: &ToolContext,
     ) -> Work {
         let (mut files, mut submodules) = (Vec::new(), Vec::new());
+        let mut litter = Litter::default();
         let made = worktree::finish(&self.tree, &Default::default()).await;
         let saved = made.and_then(|patch| {
             let partial = *status != Status::Done;
@@ -97,7 +100,7 @@ impl Workspace {
             } else {
                 Saved::Patch(store.save(&patch, partial, &self.top)?)
             };
-            (files, submodules) = (patch.files, patch.submodules);
+            (files, submodules, litter) = (patch.files, patch.submodules, patch.litter);
             Ok(saved)
         });
         let patch = match saved {
@@ -114,6 +117,11 @@ impl Workspace {
         if *status == Status::Stopped && !submodules.is_empty() {
             ctx.emit(Event::Warning {
                 message: text::stopped_with_submodules(title, &submodules),
+            });
+        }
+        if *status == Status::Stopped && !litter.is_empty() {
+            ctx.emit(Event::Notice {
+                message: text::stopped_with_litter(title, &litter),
             });
         }
         let mut overlaps = Vec::new();
@@ -135,6 +143,7 @@ impl Workspace {
         Work {
             files,
             submodules,
+            litter,
             patch,
             overlaps,
             untracked: (self.tree.untracked_count, self.tree.untracked_names.clone()),
