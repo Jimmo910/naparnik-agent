@@ -10,7 +10,6 @@ use std::sync::Arc;
 use naparnik_api::{ApiError, ErrorKind};
 
 use super::{State, Stop, already_closed};
-use crate::prompts::typed_words;
 use crate::protocol::{Event, Op};
 use crate::refusal::Note;
 use crate::text::restored_calls_dropped;
@@ -37,7 +36,8 @@ impl State {
         };
         self.restore_dirs().await?;
         self.rewind_point(&conversation);
-        let added = self.behind_message(input, &typed_words(input)).await?;
+        let typed = self.steer.typed_in(input);
+        let added = self.behind_message(input, &typed).await?;
         match self.send_hooked(&conversation, input, None, &added).await {
             Err(Stop::Api(e)) if replaceable && is_gone(&e) => {
                 conversation = self.replace_conversation().await?;

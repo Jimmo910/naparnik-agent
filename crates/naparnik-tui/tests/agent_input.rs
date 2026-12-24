@@ -199,7 +199,7 @@ fn a_phrase_during_a_turn_waits_in_the_queue() {
 
     assert!(parent_text(&effects).is_empty());
     assert!(editor.input.is_empty());
-    assert_eq!(queue.take_messages(), [REQUEST]);
+    assert_eq!(queue.take_messages()[0].text, REQUEST);
 }
 
 const PHRASES: [&str; 22] = [

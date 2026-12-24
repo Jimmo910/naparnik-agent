@@ -207,7 +207,8 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
                 let ts = self.now();
                 self.write_line(&OpLine { ts: &ts, op })
             }
-            Op::Interrupt
+            Op::Typed { .. }
+            | Op::Interrupt
             | Op::FinishAgents
             | Op::AgentsAsk
             | Op::Conclude { .. }

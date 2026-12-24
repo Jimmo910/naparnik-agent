@@ -26,14 +26,15 @@
 //! Completion: while the first word of a field starting with `/` is typed, a popup lists the
 //! matching slash commands ([`InputState::set_commands`]); for a word starting with `@` it lists
 //! matching project files ([`InputState::set_files`], from [`scan_files`]; a line under them says
-//! when the list was cut at [`MAX_FILES`]) and resources of MCP servers. Matching is by
-//! subsequence, ignoring case. While a popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
+//! when the list was cut at [`MAX_FILES`]) and resources of MCP servers. A pasted `@` opens no
+//! popup. Matching is by subsequence, ignoring case. While a popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
 //! for a command also sends, Esc closes the popup (until the text is edited again) and is not
 //! returned to the app.
 //!
 //! A paste ([`InputState::paste`]) inserts its text as typed, line breaks included, and never
 //! sends. Control characters are dropped from typed and pasted text, `\r\n` becomes `\n`, a tab
-//! four spaces. A big paste shows as a placeholder and is sent in full ([`paste`]).
+//! four spaces. A big paste shows as a placeholder and is sent in full; `@` in a pasted text names
+//! nothing ([`paste`]).
 //!
 //! Drawing: `&InputState` is a ratatui [`Widget`](ratatui::widgets::Widget); give it
 //! [`InputState::desired_height`] rows and put the terminal cursor at
@@ -124,6 +125,8 @@ pub struct InputState {
     burst: Option<(usize, usize)>,
     /// Big pastes so far, for their numbers.
     pastes: u32,
+    /// [`Self::take_typed`].
+    typed: Option<String>,
     sink: Sink,
 }
 
@@ -145,13 +148,6 @@ impl InputState {
     /// The text in the field with the big pastes in full.
     pub fn expanded_text(&self) -> String {
         self.editor.expanded()
-    }
-
-    /// Takes the text back from the external editor; unchanged, the field stays as it was.
-    pub fn apply_edit(&mut self, text: &str) {
-        if editor::clean(text) != self.editor.expanded() {
-            self.set_text(text);
-        }
     }
 
     /// Byte offset of the cursor in [`Self::text`].
@@ -184,9 +180,13 @@ impl InputState {
 
     /// Replaces the text (control characters dropped) and puts the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
+        self.change_text(|editor| editor.set(text));
+    }
+
+    fn change_text(&mut self, change: impl FnOnce(&mut Editor)) {
         self.search = None;
         self.burst = None;
-        self.editor.set(text);
+        change(&mut self.editor);
         self.preferred_col = None;
         self.edited();
         self.refresh_popup();
@@ -268,7 +268,7 @@ impl InputState {
         let start = self.editor.cursor();
         self.editor.insert(text);
         self.burst = None;
-        self.fold_if_big(start, self.editor.cursor());
+        self.pasted(start, self.editor.cursor());
         self.edited();
         self.refresh_popup();
     }
@@ -298,12 +298,9 @@ impl InputState {
         self.popup = if self.dismissed || self.search.is_some() {
             None
         } else {
-            complete::popup(
-                self.editor.text(),
-                self.editor.cursor(),
-                &self.commands,
-                &self.files,
-            )
+            let (text, cursor) = (self.editor.text(), self.editor.cursor());
+            complete::popup(text, cursor, &self.commands, &self.files)
+                .and_then(|popup| self.beside_pastes(popup))
         };
     }
 
@@ -448,6 +445,7 @@ impl InputState {
                 sink(&text);
             }
         }
+        self.typed = self.editor.typed();
         self.clear();
         InputAction::Submit(text)
     }
@@ -859,9 +857,11 @@ mod tests {
         s.handle_key(key(KeyCode::Right));
         s.handle_key(key(KeyCode::Tab));
         assert_eq!(shown(&s), "@src/lib.rs |tail");
-        // A paste opens the popup too, but never sends.
+        // A pasted `@` opens no popup, one typed behind it does.
         s.clear();
         s.paste("@main");
+        assert!(!s.is_popup_open());
+        typed(&mut s, " @main");
         assert!(s.is_popup_open());
     }
 

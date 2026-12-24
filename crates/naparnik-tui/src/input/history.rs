@@ -13,8 +13,14 @@ pub(crate) struct History {
     browsing: Option<usize>,
     /// What the field held when browsing started; Down past the newest entry brings it back.
     draft: Editor,
-    /// The fields of this run that held big pastes, to show them short again.
-    folded: Vec<Editor>,
+    /// The fields of this run, each different one once: they know what was pasted, and a big paste is
+    /// shown short again.
+    fields: Vec<Editor>,
+}
+
+/// The typed words of a field, the blanks at the ends aside.
+fn typed_words(field: &Editor) -> Option<String> {
+    field.typed().map(|typed| typed.trim().to_owned())
 }
 
 impl History {
@@ -41,19 +47,22 @@ impl History {
     /// browsing.
     pub(crate) fn push(&mut self, field: &Editor) {
         self.reset();
-        if field.has_folds() {
-            self.folded.push(field.clone());
-        }
         let entry = field.expanded();
+        let typed = field.typed();
+        self.fields
+            .retain(|f| f.expanded() != entry || f.typed() != typed);
+        self.fields.push(field.clone());
         if self.entries.last() != Some(&entry) {
             self.entries.push(entry);
-            self.trim();
         }
+        self.trim();
     }
 
     fn trim(&mut self) {
         let extra = self.entries.len().saturating_sub(MAX_ENTRIES);
         self.entries.drain(..extra);
+        let extra = self.fields.len().saturating_sub(MAX_ENTRIES);
+        self.fields.drain(..extra);
     }
 
     /// Stops browsing: the field's text is the user's own from now on.
@@ -64,11 +73,25 @@ impl History {
 
     /// The field showing the entry `index`, the cursor at its end.
     pub(crate) fn field(&self, index: usize) -> Editor {
-        let entry = &self.entries[index];
-        let folded = self.folded.iter().rev().find(|e| e.expanded() == *entry);
-        let mut field = folded.map_or_else(|| Editor::with(entry), Editor::clone);
-        field.move_to_end();
-        field
+        self.sent(&self.entries[index])
+    }
+
+    /// The field a message was sent from, the cursor at its end. When nothing tells what of it was
+    /// typed (no field of this run had this text, or two had it with other words typed), all of it
+    /// counts as pasted.
+    pub(crate) fn sent(&self, message: &str) -> Editor {
+        // A command drops the blanks behind its text; a line break may stand in front (a hidden `!`).
+        let text = message.trim();
+        let fields = self.fields.iter().rev();
+        let mut same = fields.filter(|field| field.expanded().trim() == text);
+        match same.next() {
+            Some(newest) if same.all(|field| typed_words(field) == typed_words(newest)) => {
+                let mut field = newest.clone();
+                field.move_to_end();
+                field
+            }
+            _ => Editor::pasted(message),
+        }
     }
 
     /// The newest entry before the index `before` that contains `query` (case ignored) and is
@@ -136,6 +159,25 @@ mod tests {
         assert_eq!(text(h.newer()).as_deref(), Some("two"));
         assert_eq!(text(h.newer()).as_deref(), Some("draft"));
         assert_eq!(text(h.newer()), None);
+    }
+
+    /// What nobody can tell to be typed counts as pasted.
+    #[test]
+    fn a_text_is_typed_only_when_the_field_it_came_from_says_so() {
+        let mut h = History::default();
+        h.set(vec!["old @s:a".into()]);
+        let typed = |h: &History, text: &str| h.sent(text).typed();
+        let all_pasted = Some("\n".to_owned());
+        assert_eq!(typed(&h, "old @s:a"), all_pasted);
+        h.push(&Editor::with("see @s:a "));
+        assert_eq!(typed(&h, "see @s:a"), None);
+        assert_eq!(typed(&h, "\nsee @s:a"), None);
+        assert_eq!(typed(&h, "see @s:a\n\nmore"), all_pasted);
+        // The same text pasted another time: which one comes back is not known.
+        h.push(&Editor::pasted("see @s:a"));
+        assert_eq!(typed(&h, "see @s:a"), all_pasted);
+        h.push(&Editor::with("see @s:a "));
+        assert_eq!(typed(&h, "see @s:a"), all_pasted);
     }
 
     #[test]

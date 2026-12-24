@@ -5,7 +5,7 @@
 
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
-use naparnik_core::queue::{Deliveries, MessageQueue, Queued, join};
+use naparnik_core::queue::{Deliveries, MessageQueue, Queued};
 use naparnik_core::slash::{AgentsCommand, shell_command};
 use ratatui::text::{Line, Span};
 
@@ -42,7 +42,7 @@ impl App {
             None if shell_command(&text).is_some() => Queued::Command(text),
             None => Queued::Message(text),
         };
-        self.queue.shared.push(entry);
+        self.queue.shared.push_typed(entry, self.typed.clone());
     }
 
     /// Up on an empty field: the newest entry comes back to be edited.
@@ -54,7 +54,7 @@ impl App {
         let Some(entry) = self.queue.shared.take_last() else {
             return false;
         };
-        self.input.set_text(entry.shown());
+        self.input.bring_back(&[entry.shown().to_owned()]);
         true
     }
 
@@ -80,11 +80,11 @@ impl App {
     /// Sends what waited: commands one after another, up to the message or the user's own command
     /// that starts a turn.
     pub(super) fn send_queued(&mut self, fx: &mut Vec<AppEffect>) {
-        while let Some(entry) = self.queue.shared.take_next() {
+        while let Some((entry, typed)) = self.queue.shared.take_next_typed() {
             let text = entry.text().to_owned();
             // What is behind them is the user's to send.
             let leaves = self.leaves_session(&text);
-            self.submit_or_find(text, fx);
+            self.submit_typed(text, typed, fx);
             if leaves {
                 self.return_queued(fx);
                 return;
@@ -122,14 +122,9 @@ impl App {
             let note = format!("{} {command}", text::QUEUE_COMMAND_DROPPED);
             self.note(&note, self.theme.warning(), fx);
         }
-        if texts.is_empty() {
-            return;
+        if !texts.is_empty() {
+            self.input.bring_back(&texts);
         }
-        if !self.input.is_empty() {
-            // A folded paste goes back in full: its label stands for nothing in a new text.
-            texts.push(self.input.expanded_text());
-        }
-        self.input.set_text(&join(&texts));
     }
 
     /// The rows above the input field; none while a dialog needs the room and the keyboard.

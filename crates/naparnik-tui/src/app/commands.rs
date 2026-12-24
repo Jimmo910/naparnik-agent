@@ -343,7 +343,22 @@ mod tests {
         app.set_queue(queue.clone());
         app.handle(AppInput::Engine(Event::TurnStarted));
         app.submit("/agents run x task".into(), &mut Vec::new());
-        assert_eq!(queue.take_messages(), [text]);
+        assert_eq!(queue.take_messages()[0].text, text);
+
+        // Its line has lost the line break behind the paste: back in the field, it is known all the same.
+        app.input.set_text("/agents run x see ");
+        app.input.paste("@srv:a\n");
+        let press = |app: &mut App, code| {
+            app.last_key = None;
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            app.handle(AppInput::Key(key, Instant::now()));
+        };
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
+        assert!(queue.snapshot().is_empty() && !app.input.is_empty());
+        press(&mut app, KeyCode::Enter);
+        let typed = queue.take_messages()[0].typed.clone();
+        assert_eq!(typed.as_deref(), Some("/agents run x see \n"));
     }
 
     /// `/memory` asks the host, its list opens the chosen file in the editor; `/add-dir` is an op.

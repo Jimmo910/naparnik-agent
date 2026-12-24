@@ -72,6 +72,12 @@ fn input(text: &str) -> Op {
     Op::UserInput { text: text.into() }
 }
 
+/// What the engine takes within a turn.
+fn taken(queue: &MessageQueue) -> Vec<String> {
+    let messages = queue.take_messages().into_iter();
+    messages.map(|message| message.text).collect()
+}
+
 fn screen(app: &App) -> Vec<String> {
     let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
     term.draw(|f| draw(app, f)).unwrap();
@@ -94,7 +100,7 @@ fn enter_puts_the_message_above_the_field_and_the_engine_takes_it() {
     assert_eq!(rows[header + 1], "  › не трогай↵тесты");
     assert!(rows[header + 2].starts_with("───"), "{rows:#?}");
 
-    let taken = queue.take_messages();
+    let taken = taken(&queue);
     assert_eq!(taken, ["не трогай\nтесты"]);
     let fx = event(
         &mut app,
@@ -121,7 +127,7 @@ fn up_brings_back_the_newest_message_only_into_an_empty_field() {
     key(&mut app, KeyCode::Up);
     assert_eq!(queue.snapshot(), [Queued::Message("раз".into())]);
     enter(&mut app, "два!");
-    assert_eq!(queue.take_messages(), ["раз", "два!"]);
+    assert_eq!(taken(&queue), ["раз", "два!"]);
 }
 
 #[test]
@@ -252,8 +258,7 @@ fn an_own_command_waits_for_the_turn_and_the_rest_follows_it() {
     let (mut app, queue) = busy();
     assert!(ops(&enter(&mut app, "!git status")).is_empty());
     enter(&mut app, "что вышло?");
-    let for_the_turn = queue.take_messages();
-    assert_eq!(for_the_turn, [""; 0]);
+    assert_eq!(taken(&queue), [""; 0]);
     let own = Op::UserCommand {
         command: "git status".into(),
     };

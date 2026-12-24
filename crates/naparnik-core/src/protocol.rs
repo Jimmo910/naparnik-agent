@@ -17,6 +17,9 @@ use crate::user_question::UserQuestion;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
+    /// Before a [`Op::UserInput`] or [`Op::Btw`] with pasted text in it: the words of that message the
+    /// user typed. Only they name resources (`@server:address`). Not journaled.
+    Typed { words: String },
     /// The user's message; starts a turn.
     UserInput { text: String },
     /// `!command`: run by the user, without a question. A turn with one call; the command and
@@ -478,6 +481,8 @@ mod tests {
         );
         same(Op::AgentsAsk, r#"{"type":"agents_ask"}"#);
         same(Op::Btw { text: "x".into() }, r#"{"type":"btw","text":"x"}"#);
+        let words = "x".into();
+        same(Op::Typed { words }, r#"{"type":"typed","words":"x"}"#);
         let old: Decision = serde_json::from_str(r#"{"type":"allow_agent"}"#).unwrap();
         assert_eq!(old, Decision::Allow);
         same(Decision::FinishAgent, r#"{"type":"finish_agent"}"#);

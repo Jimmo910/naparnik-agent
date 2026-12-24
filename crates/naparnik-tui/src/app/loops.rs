@@ -7,6 +7,7 @@
 //! The goal of `/goal` is a loop of the same scheduler: its next turn starts on the tick after the
 //! last one, unless the user's messages or a dialog come first.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use naparnik_core::config::DEFAULT_BUDGET_STOP_PERCENT;
@@ -50,6 +51,8 @@ pub(super) struct Loops {
     /// The input being handled may start a due run: a tick, or the `/loop` that created a
     /// loop. Not a key: a message the user sends when a run is due goes first.
     may_start: bool,
+    /// The tasks with pasted text, each with the words of its command the user typed.
+    typed: HashMap<String, String>,
 }
 
 impl Default for Loops {
@@ -63,6 +66,7 @@ impl Default for Loops {
             asked: None,
             ended: None,
             may_start: false,
+            typed: HashMap::new(),
         }
     }
 }
@@ -74,6 +78,14 @@ impl Loops {
             self.now = at;
         }
         self.may_start = tick;
+    }
+
+    /// The command that gives `task` was sent; `typed`: its words the user typed, if a part was pasted.
+    fn set_typed(&mut self, task: &str, typed: Option<String>) {
+        match typed {
+            Some(typed) => self.typed.insert(task.to_owned(), typed),
+            None => self.typed.remove(task),
+        };
     }
 }
 
@@ -87,6 +99,7 @@ impl App {
         self.loops.compacting = false;
         self.loops.asked = None;
         self.loops.ended = None;
+        self.loops.typed.clear();
     }
 
     /// The status line part: `цель: ход K из M · цикл: N, через M:SS`; `None` without any.
@@ -141,7 +154,8 @@ impl App {
         let (run, stopped) = self.loops.scheduler.take_due(now, over);
         self.loop_notices(&stopped, fx);
         if let Some(run) = run {
-            self.start_run(&run, now, fx);
+            let typed = self.loops.typed.get(&run.task).cloned();
+            self.with_typed(typed, fx, |app, fx| app.start_run(&run, now, fx));
             self.note_sent(fx);
         }
     }
@@ -237,6 +251,9 @@ impl App {
         let Some(now) = self.loops.now else {
             return;
         };
+        if let LoopCommand::Start { task, .. } = &command {
+            self.loops.set_typed(task, self.typed.clone());
+        }
         let scheduler = &mut self.loops.scheduler;
         let result = match command {
             LoopCommand::List => Ok(scheduler.list_text(now)),
@@ -269,6 +286,9 @@ impl App {
         // The queue comes before `drive_loops`: the goal may have been met by the turn just ended.
         self.finish_run(now, fx);
         self.loops.may_start |= !command.at_once();
+        if let GoalCommand::Set(condition) = &command {
+            self.loops.set_typed(condition, self.typed.clone());
+        }
         let text = self.loops.scheduler.goal_command(command, now);
         self.note_text(&text, fx);
     }

@@ -28,7 +28,7 @@ impl App {
         run: Option<Run>,
         fx: &mut Vec<AppEffect>,
     ) {
-        let id = self.workmate.wait_for(call, run, None);
+        let id = self.wait_for(call, run, None);
         let call = call.clone();
         fx.push(AppEffect::Host(HostRequest::Prompt { id, call }));
     }
@@ -40,9 +40,12 @@ impl App {
         end: Result<PromptText, String>,
         fx: &mut Vec<AppEffect>,
     ) {
-        let Some(Waiting { call, run, .. }) = self.workmate.answered(id) else {
+        let Some(waiting) = self.workmate.answered(id) else {
             return;
         };
+        let Waiting {
+            call, run, typed, ..
+        } = waiting;
         match end {
             Ok(prompt) => {
                 for warning in &prompt.warnings {
@@ -50,7 +53,9 @@ impl App {
                 }
                 let first = format!("  {}", prompt.first_line);
                 self.note(&first, self.theme.dim(), fx);
-                send_message(&call.message(&prompt.text), run.as_ref(), fx);
+                self.with_typed(typed, fx, |_, fx| {
+                    send_message(&call.message(&prompt.text), run.as_ref(), fx);
+                });
             }
             Err(why) => {
                 self.note(&format!("{}: {why}", text::ERROR), self.theme.error(), fx);

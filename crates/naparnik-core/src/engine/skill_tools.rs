@@ -72,10 +72,14 @@ enum Next {
 }
 
 impl State {
-    /// The next op (journaled); the skill tool requests that come before it are served.
+    /// The next op: one that waited for the end of a turn (journaled when it came), else a new one,
+    /// journaled here; the skill tool requests that come before it are served.
     /// `None`: the ops channel is closed. Meanwhile the events of what a stopped call left
     /// running (an agent that saves its work) go to the front end.
     pub(super) async fn next_op(&mut self) -> Option<Op> {
+        if let Some(op) = self.queued.pop_front() {
+            return Some(op);
+        }
         loop {
             let next = tokio::select! {
                 biased;
