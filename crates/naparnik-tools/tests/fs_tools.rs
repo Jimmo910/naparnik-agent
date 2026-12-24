@@ -557,12 +557,69 @@ async fn write_file_rules() {
     )
     .await;
     assert_eq!(fs::read_to_string(&new_path).unwrap(), "привет\nсвет\n");
+    // A new file has the mode of any other new file, under whatever umask the tests run.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&new_path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644);
+        let ordinary = write(&ctx, "new/ordinary.txt", "");
+        assert_eq!(mode_of(&new_path), mode_of(&ordinary));
     }
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The mode a new file is to get under the umask of [`umask_probe`], in octal.
+#[cfg(unix)]
+const UMASK_MODE: &str = "NAPARNIK_UMASK_TEST_MODE";
+
+/// The umask belongs to the whole process, and other tests run in this one: the check runs in
+/// this test binary started again by a shell that has set the umask.
+#[cfg(unix)]
+#[test]
+fn a_new_file_follows_the_umask() {
+    for (umask, mode) in [("077", "600"), ("002", "664")] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "umask_probe", "--ignored", "--nocapture"])
+            .env(UMASK_MODE, mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "umask {umask}: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "did not run: {stdout}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "run by a_new_file_follows_the_umask under a umask of its own"]
+async fn umask_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    let expected = u32::from_str_radix(&std::env::var(UMASK_MODE).unwrap(), 8).unwrap();
+    let (_dir, ctx) = setup();
+    ok(
+        &WriteFile,
+        &ctx,
+        json!({"path": "new.txt", "content": "1\n"}),
+    )
+    .await;
+    assert_eq!(mode_of(&root(&ctx).join("new.txt")), expected);
+    // A file that is there keeps its mode, whatever the umask is.
+    let old = write(&ctx, "old.txt", "1\n");
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+    ok(&ReadFile, &ctx, json!({"path": "old.txt"})).await;
+    ok(
+        &EditFile,
+        &ctx,
+        json!({"path": "old.txt", "old_string": "1", "new_string": "2"}),
+    )
+    .await;
+    assert_eq!(mode_of(&old), 0o600);
 }
 
 #[cfg(unix)]
