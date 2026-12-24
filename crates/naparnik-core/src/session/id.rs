@@ -90,11 +90,11 @@ pub fn journal_path(data_dir: &Path, id: &str) -> Option<PathBuf> {
 
 /// The session id of a journal file name (`<id>.jsonl`), if it is one.
 pub(crate) fn id_of_journal(path: &Path) -> Option<&str> {
-    if path.extension().and_then(|e| e.to_str()) != Some(JOURNAL_EXT) {
+    if path.extension().and_then(std::ffi::OsStr::to_str) != Some(JOURNAL_EXT) {
         return None;
     }
     path.file_stem()
-        .and_then(|s| s.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .filter(|s| is_session_id(s))
 }
 

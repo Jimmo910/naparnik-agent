@@ -17,7 +17,7 @@ use crate::text;
 pub struct UpdatePlan;
 
 impl UpdatePlan {
-    pub const NAME: &'static str = "update_plan";
+    pub const NAME: &str = "update_plan";
 }
 
 fn parse_status(value: Option<&Value>) -> Option<PlanStatus> {

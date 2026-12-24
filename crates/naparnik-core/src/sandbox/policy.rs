@@ -666,7 +666,7 @@ impl SandboxPolicy {
     /// by the target's, and not already under [`SandboxPolicy::read_deny`].
     fn linked_secret(&self, link: &Path, secret: bool) -> Option<PathBuf> {
         let target = fs::canonicalize(link).ok()?;
-        let name = target.file_name().map(|n| n.to_string_lossy());
+        let name = target.file_name().map(std::ffi::OsStr::to_string_lossy);
         let secret = secret || name.is_some_and(|n| is_secret_name(&n));
         let denied = self.read_deny.iter().any(|d| target.starts_with(d));
         (secret && !denied).then_some(target)
