@@ -96,8 +96,8 @@ impl Server {
         if self.lost_sign_in(&error, connection).await {
             return Ok(None);
         }
-        if self.check_crashed().await {
-            return Err(self.down_texts().into());
+        if let Some(texts) = self.why_lost().await {
+            return Err(texts.into());
         }
         let why = self.said(&error);
         let model = format!("{} {}: {why}", model_text::SERVER, self.name());

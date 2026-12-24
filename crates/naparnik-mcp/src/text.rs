@@ -142,6 +142,13 @@ pub(crate) fn needs_sign_in(server: &str) -> String {
          сессии потом /mcp)"
     )
 }
+/// The sign-in ended while a call ran.
+pub(crate) fn signed_out(server: &str) -> String {
+    format!(
+        "{SERVER} {server} отключён во время вызова: вход на него закончился. Выполнен ли вызов, \
+         неизвестно. Войти снова: /mcp login {server}"
+    )
+}
 // Why a server that refused the program (401) cannot be signed in to.
 pub(crate) const NOT_LET_IN: &str = "сервер не пустил программу (401)";
 pub(crate) const NOT_LET_IN_NO_OAUTH: &str = "сервер не пустил программу (401), а вход через браузер не \

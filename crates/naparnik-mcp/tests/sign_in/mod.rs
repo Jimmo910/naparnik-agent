@@ -83,8 +83,13 @@ pub async fn call(echo: &Arc<dyn Tool>) -> ToolOutput {
     echo.run(json!({"text": "привет"}), &ctx).await
 }
 
+/// `echo` as the model is offered it now. Kept, it is the tool of a call that has begun: it can be
+/// called also when it is no longer offered.
+pub fn echo_tool(manager: &McpManager) -> Arc<dyn Tool> {
+    let mut tools = manager.tools().into_iter();
+    tools.find(|t| t.spec().name == "mcp__demo__echo").unwrap()
+}
+
 pub async fn echo(manager: &McpManager) -> ToolOutput {
-    let tools = manager.tools();
-    let echo = tools.iter().find(|t| t.spec().name == "mcp__demo__echo");
-    call(echo.unwrap()).await
+    call(&echo_tool(manager)).await
 }

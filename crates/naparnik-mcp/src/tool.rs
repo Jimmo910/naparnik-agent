@@ -155,8 +155,8 @@ impl McpTool {
         if self.server.lost_sign_in(&error, connection).await {
             return Err(NotSignedIn);
         }
-        if self.server.check_crashed().await {
-            return Ok(self.down());
+        if let Some((model, screen)) = self.server.why_lost().await {
+            return Ok(ToolOutput::error(model).with_display(screen));
         }
         Ok(ToolOutput::error(format!(
             "{} {}: {}: {}",
@@ -175,6 +175,11 @@ struct NotSignedIn;
 impl Tool for McpTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+
+    /// Not while the server waits for a sign-in.
+    fn offered(&self) -> bool {
+        !self.server.wants_sign_in()
     }
 
     /// Every MCP tool may change anything (`readOnlyHint` is not trusted): `Network` asks in

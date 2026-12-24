@@ -68,7 +68,11 @@ pub(crate) struct Offered {
 }
 
 impl Server {
+    /// Nothing while it waits for a sign-in.
     pub(crate) fn offered(&self) -> Arc<Offered> {
+        if self.wants_sign_in() {
+            return Arc::default();
+        }
         Arc::clone(&self.offered.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }

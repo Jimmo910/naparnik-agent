@@ -472,19 +472,6 @@ impl Server {
         let _ = tokio::time::timeout(ROOTS_NOTICE_LIMIT, tell).await;
     }
 
-    /// After a failed call: if the connection is gone, the server counts as crashed.
-    pub(crate) async fn check_crashed(&self) -> bool {
-        let mut conn = self.conn.lock().await;
-        match &*conn {
-            Conn::Live(live) if live.is_closed() => {
-                self.mark_down(&mut conn);
-                true
-            }
-            Conn::Down { .. } | Conn::Due => true,
-            _ => false,
-        }
-    }
-
     fn mark_down(&self, conn: &mut Conn) {
         let restart_left = !self.restarts_used_up();
         let old = std::mem::replace(conn, Conn::Down { restart_left });
