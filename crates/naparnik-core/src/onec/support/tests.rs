@@ -460,10 +460,6 @@ fn an_unreadable_support_file_opens_nothing() {
             ("Catalogs/Новый/Ext/ObjectModule.bsl", "Configuration"),
             ("Catalogs/Новый.xml", "Configuration"),
             ("Configuration.xml", "Configuration"),
-            (
-                "Ext/ParentConfigurations.bin",
-                "Ext/ParentConfigurations.bin",
-            ),
         ] {
             let checked = lock.check(&root, &[root.join(path)]);
             let [object] = checked.locked.as_slice() else {
@@ -602,6 +598,7 @@ fn a_description_of_another_object_does_not_unlock_this_one() {
         ("Catalog", MODULE, "Другой"),
         ("Catalog", 50, "Другой"),
         ("Document", 50, "Товары"),
+        ("CatalogForm", 50, "Товары"),
         ("Catalog", MODULE, ""),
     ] {
         let text = describing(class, n).replace(NAME, name);
@@ -616,6 +613,67 @@ fn a_description_of_another_object_does_not_unlock_this_one() {
         &describing("Catalog", 50).replace(NAME, "товары"),
     );
     assert!(locked(&SupportLock::default(), &root, module).is_empty());
+
+    // Kinds with like names.
+    for (dir, right, wrong) in [
+        ("CommonModules", "CommonModule", "CommonForm"),
+        ("Documents", "Document", "DocumentJournal"),
+        (
+            "ChartsOfAccounts",
+            "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+        ),
+        ("StyleItems", "StyleItem", "Style"),
+        ("FilterCriteria", "FilterCriterion", "FilterCriteria"),
+        ("BusinessProcesses", "BusinessProcess", "BusinessProcesse"),
+    ] {
+        let name = format!("{dir}/Общий");
+        let path = format!("{name}.xml");
+        put(&root, &path, &describing(right, 50));
+        assert!(locked(&SupportLock::default(), &root, &path).is_empty());
+        put(&root, &path, &describing(wrong, 50));
+        assert_asked(&root, &path, &name, unknown);
+    }
+}
+
+/// It is the one of another vendor, or of none.
+#[test]
+fn a_configuration_unknown_to_the_support_file_is_asked_about() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(1, CATALOG)])])));
+    let unknown = ObjectSupport::Undescribed;
+    put(&root, "Configuration.xml", &describing("Configuration", 50));
+    for path in ["Configuration.xml", "Ext/SessionModule.bsl"] {
+        assert_asked(&root, path, "Configuration", unknown);
+    }
+}
+
+/// Wherever the program would read the state from, also before there is any.
+#[test]
+fn a_support_file_is_asked_about_before_it_is_there() {
+    let (_tmp, root) = place();
+    let state = ObjectSupport::SupportFile;
+    let files = [
+        "Ext/ParentConfigurations.bin",
+        "src/Ext/ParentConfigurations.bin",
+        "src/Configuration/Configuration.distr",
+        "src/Configuration/ParentConfigurations.bin",
+        "src/Catalogs/Товары/Ext/ParentConfigurations.bin",
+    ];
+    for path in files {
+        assert_asked(&root, path, path, state);
+    }
+    for support in [None, Some("{6,0,0}"), Some("{8,0,1}")] {
+        dump(&root.join("src"), support);
+        for path in files {
+            assert_asked(&root, path, path, state);
+        }
+    }
+    let off = SupportLock::new(SupportMode::Off);
+    assert!(locked(&off, &root, files[0]).is_empty());
+    for other in ["ParentConfigurations.bin", "docs/Configuration.distr"] {
+        assert!(locked(&SupportLock::default(), &root, other).is_empty());
+    }
 }
 
 /// The dump is the root of a repository that has more in it.

@@ -475,9 +475,14 @@ fn vendor_lock_state(state: ObjectSupport) -> &'static str {
              the change touches them"
         }
         ObjectSupport::Undescribed => {
-            "the description of the object is missing, damaged or longer than 16 MiB, so it is not \
-             known whether the object or a part of it is on vendor support and locked (to add a \
-             new object, write its description first, then name it in the file of its owner)"
+            "the description of the object is missing, damaged, longer than 16 MiB or about another \
+             object, so it is not known whether the object or a part of it is on vendor support \
+             and locked (to add a new object, write its description first, then name it in the \
+             file of its owner)"
+        }
+        ObjectSupport::SupportFile => {
+            "the program reads from this file what is on vendor support and locked, and a change \
+             of it can lift the locks"
         }
         _ => "on vendor support and locked",
     }
@@ -485,8 +490,10 @@ fn vendor_lock_state(state: ObjectSupport) -> &'static str {
 pub(crate) const SUPPORT_PARTS_LOCKED: &str = "may be changed, but some of its parts (attributes, \
      forms or commands, for example) are locked, so a change of the file that describes it needs \
      the consent of the user";
-pub(crate) const SUPPORT_UNDESCRIBED: &str = "unknown, the description of the object is damaged or \
-     too long to be read whole; a change needs the consent of the user";
+pub(crate) const SUPPORT_UNDESCRIBED: &str = "unknown, the description of the object is damaged, too \
+     long or about another object; a change needs the consent of the user";
+pub(crate) const SUPPORT_FILE: &str = "the file the vendor support is read from; a change needs \
+     the consent of the user";
 pub(crate) const SUPPORT_LOCKED: &str = "locked; change it through a configuration extension";
 pub(crate) const SUPPORT_CLOSED: &str = "locked, the whole configuration is closed for changes; \
      change it through a configuration extension";

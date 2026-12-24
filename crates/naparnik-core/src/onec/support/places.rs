@@ -145,6 +145,28 @@ pub(super) fn is_of_object(file: &Path, root: &Path, format: DumpFormat) -> bool
     ext || (described && single.is_empty() && is_named(file.extension(), "xml"))
 }
 
+/// The class of the objects in `collection`, one of [`METADATA_DIRS`], as descriptions call it.
+pub fn class_of(collection: &str) -> String {
+    if let Some(of) = collection.strip_prefix("ChartsOf") {
+        return format!("ChartOf{of}");
+    }
+    match collection {
+        "BusinessProcesses" => "BusinessProcess",
+        "FilterCriteria" => "FilterCriterion",
+        _ => collection.strip_suffix('s').unwrap_or(collection),
+    }
+    .to_owned()
+}
+
+/// Whether an object with the directory `dir` can be of `class`: a collection not known here can
+/// have any.
+pub(super) fn is_of_kind(dir: &Path, class: &str) -> bool {
+    let collection = dir.parent().and_then(Path::file_name);
+    let mut known = METADATA_DIRS.iter();
+    let known = known.find(|dir| is_named(collection, dir));
+    known.is_none_or(|known| class_of(known) == class)
+}
+
 /// The directory `dir` of an object is in a collection written as the dump writes it.
 pub(super) fn is_in_collection(dir: &Path) -> bool {
     let collection = dir.parent().and_then(Path::file_name);

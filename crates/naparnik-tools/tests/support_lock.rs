@@ -409,7 +409,7 @@ async fn exec_refuses_what_it_is_not_sure_about() {
     let before = fs::read_to_string(root.join(editable)).unwrap();
     let cut = before.replace("</MetaDataObject>", "");
     let parts = "also describes parts of it that are on vendor support and locked";
-    let unknown = "is missing, damaged or longer than 16 MiB";
+    let unknown = "is missing, damaged, longer than 16 MiB or about another object";
     let lost = "Catalogs/Нет/Ext/ObjectModule.bsl";
     for (text, path, why, name) in [
         (&before, editable, parts, "Catalogs/Склады."),
@@ -427,6 +427,45 @@ async fn exec_refuses_what_it_is_not_sure_about() {
     }
 }
 
+/// A support file of the other format would be read too: it is asked about like the one there is,
+/// and it does not unlock anything once it is there.
+#[tokio::test]
+async fn a_support_file_of_the_other_format_unlocks_nothing() {
+    let bin = "src/Ext/ParentConfigurations.bin";
+    let module = "src/Catalogs/Товары/ObjectModule.bsl";
+    let paths = [bin, "src/Configuration/Configuration.distr", module];
+    let (_tmp, root) = edt_project();
+    let (questions, results) = write(&root, &exec(), &paths, &Decision::Allow).await;
+    assert!(questions.is_empty(), "{questions:?}");
+    for (path, (status, why)) in paths.iter().zip(&results) {
+        assert_eq!(*status, ToolStatus::Rejected, "{path}: {why}");
+    }
+    assert!(results[0].1.contains("lift the locks"), "{results:?}");
+    assert!(!root.join(bin).exists());
+
+    // The user lets it be written; the content is no support file.
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let paths = [bin, module];
+    let (questions, results) = write(&root, &setup, &paths, &Decision::Allow).await;
+    let reasons: Vec<&str> = questions
+        .iter()
+        .map(|(reason, _)| reason.as_str())
+        .collect();
+    let [of_file, of_module] = reasons.as_slice() else {
+        unreachable!("{questions:?}")
+    };
+    assert!(
+        of_file.contains(&format!("может снять замки: {bin}.")),
+        "{of_file}"
+    );
+    let locked = "на замке: src/Catalogs/Товары.";
+    assert!(of_module.contains(locked), "{of_module}");
+    assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
+    let other = "src/Catalogs/Товары/ManagerModule.bsl";
+    let (_, results) = write(&root, &exec(), &[other], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+}
+
 /// Windows opens the locked files by these names too.
 #[cfg(windows)]
 #[tokio::test]
@@ -434,7 +473,7 @@ async fn another_spelling_of_a_locked_file_is_the_same_file() {
     let (_tmp, root) = dump();
     fs::create_dir_all(root.join(LOCKED_FILE).parent().unwrap()).unwrap();
     let locked = "locked: Catalogs/Товары.";
-    let support = "locked: Ext/ParentConfigurations.bin.";
+    let support = "lift the locks: Ext/ParentConfigurations.bin.";
     for (path, why) in [
         ("Catalogs/Товары.xml.", locked),
         ("Catalogs/Товары.xml ", locked),

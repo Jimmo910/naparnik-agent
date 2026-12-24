@@ -478,6 +478,102 @@ fn a_part_of_a_project_is_found_by_the_file_of_its_owner() {
     assert_asked(&root, deep, form, ObjectSupport::Locked);
 }
 
+/// One directory with the support files of both formats: each of them has a say.
+#[test]
+fn a_support_file_left_from_the_other_format_unlocks_nothing() {
+    let editable = file(&[vendor(1, &[(1, CATALOG), (1, FORM), (1, MODULE)])]);
+    let locks = file(&[vendor(1, &[(1, CATALOG), (0, MODULE)])]);
+    let rules: &[(u32, &str)] = &[
+        (CONFIGURATION, ALLOWED),
+        (CATALOG, USED),
+        (FORM, USED),
+        (MODULE, ALLOWED),
+    ];
+    let of_catalog = ["Товары.mdo", "ObjectModule.bsl", "Help/ru.html"];
+    let module = "src/CommonModules/Configuration/Module.bsl";
+    let of_module = "src/CommonModules/Configuration";
+    for left in [editable.as_str(), locks.as_str(), "x"] {
+        let (_tmp, root) = place();
+        project(&root, Some(&support("", &[rules])));
+        put(&root, "src/Ext/ParentConfigurations.bin", left);
+        // A description of the other format, which could take the project for its dump.
+        put(
+            &root,
+            "src/Configuration.xml",
+            &describing("Configuration", CONFIGURATION),
+        );
+        let locked_as = ObjectSupport::Locked;
+        for name in of_catalog {
+            let path = format!("src/Catalogs/Товары/{name}");
+            assert_asked(&root, &path, "src/Catalogs/Товары", locked_as);
+        }
+        let form = format!("{FORM_DIR}/Module.bsl");
+        assert_asked(&root, &form, FORM_DIR, locked_as);
+        assert_asked(&root, DISTR, DISTR, ObjectSupport::SupportFile);
+        let state = SupportLock::default().object(&root.join(MODULE_OF_CATALOG));
+        assert_eq!(state, Some(locked_as));
+        // Editable by the file of the project alone.
+        if left == editable {
+            assert!(locked(&SupportLock::default(), &root, module).is_empty());
+        } else if left == locks {
+            assert_asked(&root, module, of_module, locked_as);
+        } else {
+            assert_asked(&root, module, of_module, ObjectSupport::Unknown);
+        }
+        let lock = SupportLock::default();
+        let files = [root.join(module)];
+        let warnings = lock.check(&root, &files).warnings;
+        let of_two = warnings
+            .iter()
+            .filter(|text| text.contains("двух форматов"));
+        assert_eq!(of_two.count(), 1, "{warnings:?}");
+        assert!(lock.check(&root, &files).warnings.is_empty());
+    }
+
+    // The other way round: a dump of the Configurator with a file of a project.
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let all: &[(u32, &str)] = &[(CONFIGURATION, ALLOWED), (CATALOG, ALLOWED)];
+    let left = support("", &[all]);
+    put(&root, "Configuration/Configuration.distr", &left);
+    for path in [
+        "Catalogs/Товары.xml",
+        "Catalogs/Товары/Ext/ObjectModule.bsl",
+    ] {
+        assert_asked(&root, path, "Catalogs/Товары", ObjectSupport::Locked);
+    }
+}
+
+/// The directory of the project is called like one of a dump that is the root of the repository.
+#[test]
+fn a_project_among_the_directories_of_a_dump_keeps_its_locks() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(1, CATALOG)])])));
+    let rules: &[(u32, &str)] = &[(CONFIGURATION, ALLOWED), (CATALOG, USED), (MODULE, ALLOWED)];
+    project(&root.join("Tasks/edt"), Some(&support("", &[rules])));
+    let module = format!("Tasks/edt/{MODULE_OF_CATALOG}");
+    let name = "Tasks/edt/src/Catalogs/Товары";
+    assert_asked(&root, &module, name, ObjectSupport::Locked);
+    let free = "Tasks/edt/src/CommonModules/Configuration/Module.bsl";
+    let checked = SupportLock::default().check(&root, &[root.join(free)]);
+    assert!(checked.locked.is_empty() && checked.warnings.is_empty());
+}
+
+#[test]
+fn a_vendor_without_objects_is_not_understood() {
+    let good = support("", &[&[(CATALOG, USED)]]);
+    for text in [
+        support("", &[&[]]),
+        support("", &[&[(CATALOG, USED)], &[]]),
+        good.replace("<items ", "<objects "),
+        good.replace(" userId=", " id="),
+    ] {
+        assert_eq!(distr::parse(&text), Support::Unknown, "{text}");
+    }
+    let closed = support(DISTRIBUTIVE, &[&[]]);
+    assert_eq!(distr::parse(&closed), Support::Closed);
+}
+
 #[test]
 fn a_distr_that_cannot_be_opened_is_not_a_missing_one() {
     let (_tmp, root) = place();

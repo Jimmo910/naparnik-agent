@@ -48,8 +48,8 @@ pub(super) fn state_of(
 ) -> Option<(Owner, ObjectSupport)> {
     let owners = owners(file, dump);
     if let Some(state) = whole(support) {
-        // A new object belongs to the configuration.
-        let placed = is_configuration(file, dump.root, dump.format) || is_in_new(file, dump);
+        // An object that is new or not known belongs to the configuration.
+        let placed = !owners.is_empty() || describes_new(file, dump);
         let known = owners.into_iter().find(|owner| owner.uuid.is_some());
         let owner = known.or_else(|| placed.then(|| configuration(dump)))?;
         return Some((owner, state));
@@ -59,22 +59,22 @@ pub(super) fn state_of(
     };
     let (owner, state) = decide(owners, rules)?;
     let state = with_parts(state, file, dump, rules);
+    // The vendor's configuration always has a record: this is the description of another one.
+    let foreign = state == ObjectSupport::Own && is_configuration(file, dump.root, dump.format);
+    let state = if foreign {
+        ObjectSupport::Undescribed
+    } else {
+        state
+    };
     Some((owner, state))
 }
 
-/// `file`, which nothing known describes, may belong to a new object of the configuration.
-fn is_in_new(file: &Path, dump: &Dump<'_>) -> bool {
+/// `file` is the description of an object the configuration does not have. The directory is
+/// written as the dump writes it: `reports/result.xml` is the project's own.
+fn describes_new(file: &Path, dump: &Dump<'_>) -> bool {
     let dirs = object_dirs(file, dump.root, dump.format);
-    let Some(dir) = dirs.first() else {
-        return false;
-    };
-    let above = configuration_file(dump.root, dump.format);
-    in_metadata(file, dump.root, dump.format)
-        && is_of_object(file, dump.root, dump.format)
-        // `reports/result.xml` of the project, unless the configuration has such an object.
-        && (dirs.len() > 1
-            || is_in_collection(dir)
-            || child(&above, dir, dump.format) != Child::Missing)
+    let dir = dirs.first();
+    dir.is_some_and(|dir| is_in_collection(dir) && description(dir, dump.format) == file)
 }
 
 /// `file` belongs to a new object whose description is written together with it: it is among `files`.
@@ -205,7 +205,7 @@ fn by_own_file(own: &Path, above: &Path, dir: &Path, dump: &Dump<'_>) -> Child {
     let Some(found) = described(own, dump.format) else {
         return child(above, dir, dump.format);
     };
-    if found.is_named_as(dir) && (found.is_of_kind(dir) || !is_in_collection(dir)) {
+    if found.belongs_to(dir) {
         return Child::Found(found.uuid);
     }
     Child::Unread

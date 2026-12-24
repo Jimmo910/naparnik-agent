@@ -28,8 +28,12 @@ fn vendor_lock_state(state: ObjectSupport, several: bool) -> &'static str {
             "файл поддержки поставщика не удалось прочитать, на замке ли объект, неизвестно"
         }
         ObjectSupport::Undescribed => {
-            "описание объекта не найдено, повреждено или длиннее 16 МиБ, на замке ли объект или \
-             его части, неизвестно"
+            "описание объекта не найдено, повреждено, длиннее 16 МиБ или относится к другому \
+             объекту, на замке ли объект или его части, неизвестно"
+        }
+        ObjectSupport::SupportFile => {
+            "по этому файлу программа узнаёт, что на поддержке поставщика и на замке, его правка \
+             может снять замки"
         }
         ObjectSupport::PartsLocked => {
             "в файле объекта описано и то, что на замке (например, реквизит, форма или команда), \
@@ -58,6 +62,16 @@ pub(crate) fn support_unknown(file: &Path) -> String {
         "не удалось прочитать файл поддержки {}: неизвестно, какие объекты на замке. Программа \
          спросит перед правкой любого объекта конфигурации, а в exec такую правку отклонит",
         file.display()
+    )
+}
+
+pub(crate) fn two_support_files(one: &Path, other: &Path) -> String {
+    format!(
+        "в одном каталоге файлы поддержки двух форматов, Конфигуратора и EDT: {} и {}. Программа \
+         проверяет правки по обоим и спрашивает, если хотя бы один не разрешает правку. Удалите \
+         лишний файл, если он остался от прежней выгрузки",
+        one.display(),
+        other.display()
     )
 }
 
@@ -107,10 +121,11 @@ mod tests {
             (ObjectSupport::Unknown, "не удалось прочитать"),
             (ObjectSupport::Undescribed, "описание объекта не найдено"),
             (ObjectSupport::PartsLocked, "то, что на замке"),
+            (ObjectSupport::SupportFile, "может снять замки"),
         ] {
             let objects = [locked.clone(), object("Catalogs/B", state)];
             let asked = vendor_lock(&objects);
-            let parts = ["и на замке: Catalogs/A; ", what, "неизвестно: Catalogs/B."];
+            let parts = ["и на замке: Catalogs/A; ", what, ": Catalogs/B."];
             for part in parts {
                 assert!(asked.contains(part), "{part}: {asked}");
             }

@@ -13,6 +13,7 @@ use std::path::Path;
 use super::super::DumpFormat;
 use super::super::xml::{XmlNode, scan_strict};
 use super::parse::{Rule, uuid};
+use super::places::is_of_kind;
 use super::{head, occupied};
 use crate::names::key;
 
@@ -60,15 +61,9 @@ pub(super) struct Described {
 }
 
 impl Described {
-    /// The object belongs in the directory `dir`: another one's description may have got there.
-    pub(super) fn is_named_as(&self, dir: &Path) -> bool {
-        self.name.as_deref().map(key) == Some(key(&last(dir)))
-    }
-
-    /// The object is of the kind `dir`, a directory of one, is for.
-    pub(super) fn is_of_kind(&self, dir: &Path) -> bool {
-        dir.parent()
-            .is_some_and(|dir| is_of(&self.class, &last(dir)))
+    /// The object is the one with the directory `dir`: another one's description may have got there.
+    pub(super) fn belongs_to(&self, dir: &Path) -> bool {
+        self.name.as_deref().map(key) == Some(key(&last(dir))) && is_of_kind(dir, &self.class)
     }
 }
 
@@ -222,8 +217,8 @@ impl Search {
 }
 
 /// `element` may be one of `collection`: `Catalog` of `Catalogs`, `ChartOfAccounts` of
-/// `ChartsOfAccounts`. The start is compared: a wrong match is one question more, a missed one
-/// would be a lock overlooked.
+/// `ChartsOfAccounts`. The start is compared: in a [`Search`] a wrong match is one question more, a
+/// missed one would be a lock overlooked.
 fn is_of(element: &str, collection: &str) -> bool {
     let same = element.bytes().zip(collection.bytes());
     let same = same.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();

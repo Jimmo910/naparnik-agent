@@ -61,6 +61,8 @@ struct Reading {
 struct Delivery {
     /// An item has `used="true"`.
     marked: bool,
+    /// The items about an object of this configuration.
+    objects: u32,
     /// The items without `used`.
     unmarked: Vec<(u128, Rule)>,
 }
@@ -79,10 +81,7 @@ impl Reading {
     fn step(&mut self, node: XmlNode<'_>) -> Option<()> {
         let (path, attributes) = match node {
             XmlNode::Start { path, attributes } => (path, attributes),
-            XmlNode::End { path, .. } => {
-                self.end(path);
-                return Some(());
-            }
+            XmlNode::End { path, .. } => return self.end(path),
         };
         match path {
             [root] => self.root(root, attributes),
@@ -95,12 +94,18 @@ impl Reading {
         }
     }
 
-    fn end(&mut self, path: &[String]) {
+    fn end(&mut self, path: &[String]) -> Option<()> {
         if let [_, vendor] = path
             && vendor == VENDOR
         {
-            std::mem::take(&mut self.delivery).close(&mut self.rules);
+            let delivery = std::mem::take(&mut self.delivery);
+            // A vendor of nothing: his objects may be written in a way not known here.
+            if delivery.objects == 0 && !self.closed {
+                return None;
+            }
+            delivery.close(&mut self.rules);
         }
+        Some(())
     }
 
     fn root(&mut self, name: &str, attributes: &[(String, String)]) -> Option<()> {
@@ -139,6 +144,7 @@ impl Reading {
             return Some(());
         };
         let object = uuid(object)?;
+        self.delivery.objects += 1;
         match used {
             None => self.delivery.unmarked.push((object, rule)),
             Some(true) => add_rule(&mut self.rules, object, rule),
