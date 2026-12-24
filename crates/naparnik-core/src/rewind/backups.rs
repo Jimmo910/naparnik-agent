@@ -171,15 +171,22 @@ fn size_of_files(dir: &Path) -> u64 {
 }
 
 /// Through a temporary file in the same directory and a rename, which never follows a link.
+/// Without a recorded `mode` a file that is there keeps its own, and a new one gets the mode of
+/// any new file.
 fn write(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".naparnik-")
-        .suffix(".tmp")
-        .tempfile_in(dir)?;
+    let mode = mode.or_else(|| fs::symlink_metadata(path).ok().and_then(|m| mode_of(&m)));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".naparnik-").suffix(".tmp");
+    if mode.is_none() {
+        mode_of_a_new_file(&mut builder);
+    }
+    let mut tmp = builder.tempfile_in(dir)?;
     tmp.write_all(bytes)?;
-    set_mode(tmp.as_file(), mode)?;
+    if let Some(mode) = mode {
+        set_mode(tmp.as_file(), mode)?;
+    }
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -196,12 +203,22 @@ fn mode_of(_meta: &fs::Metadata) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn set_mode(file: &File, mode: Option<u32>) -> io::Result<()> {
+fn set_mode(file: &File, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(mode.unwrap_or(0o644)))
+    file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_file: &File, _mode: Option<u32>) -> io::Result<()> {
+fn set_mode(_file: &File, _mode: u32) -> io::Result<()> {
     Ok(())
 }
+
+/// 0666 less the process umask: the mode goes to `open` itself, so the system applies the umask.
+#[cfg(unix)]
+fn mode_of_a_new_file(builder: &mut tempfile::Builder<'_, '_>) {
+    use std::os::unix::fs::PermissionsExt;
+    builder.permissions(fs::Permissions::from_mode(0o666));
+}
+
+#[cfg(not(unix))]
+fn mode_of_a_new_file(_builder: &mut tempfile::Builder<'_, '_>) {}
