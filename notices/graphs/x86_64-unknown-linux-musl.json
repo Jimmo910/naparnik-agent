@@ -850,6 +850,7 @@
     "tracing@0.1.45": [
       "attributes",
       "default",
+      "max_level_info",
       "std",
       "tracing-attributes"
     ],
