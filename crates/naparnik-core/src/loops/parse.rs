@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::text;
-use crate::slash::{self, Command};
+use crate::slash::{self, Command, McpCommand};
 use crate::workmate::Catalog;
 
 /// The shortest fixed interval.
@@ -139,6 +139,7 @@ fn check_task(task: &str, fixed: bool, workmate: &Catalog) -> Result<(), LoopErr
         | Command::AddDir(_)
         | Command::Research(_)
         | Command::Prompt(_)
+        | Command::Mcp(Some(McpCommand::Login(_) | McpCommand::Logout(_)))
         | Command::Sessions => Err(LoopError::Forbidden(command.name().unwrap_or_default())),
         _ if !fixed => Err(LoopError::CommandNeedsInterval),
         _ => Ok(()),

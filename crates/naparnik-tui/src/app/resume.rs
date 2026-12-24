@@ -44,6 +44,7 @@ impl App {
             HostReply::Error(e) => {
                 self.note(&format!("{}: {e}", text::ERROR), self.theme.error(), fx);
             }
+            HostReply::SignInEnded(end) => self.sign_in_ended(&end, fx),
             HostReply::RewindList(entries) => self.rewind_list(entries, fx),
             HostReply::RewindOffer(offer) => self.rewind_offer(offer, fx),
             HostReply::RuleFiles { report, files } => self.rule_files(&report, files, fx),

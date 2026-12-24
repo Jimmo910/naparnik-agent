@@ -90,6 +90,12 @@ impl Dirs {
     pub fn default_key_file(&self) -> PathBuf {
         self.config.join(KEY_FILE)
     }
+
+    /// `<config>/naparnik/mcp-auth`: the sign-ins to MCP servers (`/mcp login`), a file per server
+    /// address.
+    pub fn mcp_auth_dir(&self) -> PathBuf {
+        self.config.join("mcp-auth")
+    }
 }
 
 /// The nearest directory from `cwd` upwards that contains `.git` (a directory or a file, as in

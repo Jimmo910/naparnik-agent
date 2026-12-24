@@ -411,15 +411,54 @@ pub enum RegistryError {
     Duplicate(String),
 }
 
-/// The client tools of a session, in registration order.
+/// The client tools of a session, in registration order, then the [`LateTools`].
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    late: LateTools,
 }
 
 impl std::fmt::Debug for ToolRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.names()).finish()
+    }
+}
+
+/// Tools that come while a session runs: those of an MCP server the user signed in to. A handle to
+/// the part all clones of a [`ToolRegistry`] share; the next message to the model has them.
+#[derive(Clone, Default)]
+pub struct LateTools(Arc<Mutex<Vec<Arc<dyn Tool>>>>);
+
+impl LateTools {
+    /// Adds `tools`; one of the same name is replaced, one with an invalid name is left out.
+    pub fn put(&self, tools: Vec<Arc<dyn Tool>>) {
+        let mut late = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for tool in tools {
+            let name = tool.spec().name;
+            if is_valid_tool_name(&name) {
+                late.retain(|t| t.spec().name != name);
+                late.push(tool);
+            }
+        }
+    }
+
+    fn list(&self) -> Vec<Arc<dyn Tool>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The names of the tools in `known` and of those that came later.
+    pub fn names_with(&self, known: &[String]) -> Vec<String> {
+        let mut names = known.to_vec();
+        for tool in self.list() {
+            let name = tool.spec().name;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 }
 
@@ -458,22 +497,39 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// The tools that come while the session runs, shared with every clone of this registry.
+    pub fn late(&self) -> LateTools {
+        self.late.clone()
+    }
+
+    /// The registered tools and the late ones; of two with one name the registered one.
+    fn all(&self) -> Vec<Arc<dyn Tool>> {
+        let mut all = self.tools.clone();
+        for tool in self.late.list() {
+            let name = tool.spec().name;
+            if !self.tools.iter().any(|t| t.spec().name == name) {
+                all.push(tool);
+            }
+        }
+        all
+    }
+
     /// Drops the tools whose name `keep` does not take.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.tools.retain(|tool| keep(&tool.spec().name));
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.iter().find(|t| t.spec().name == name).cloned()
+        self.all().into_iter().find(|t| t.spec().name == name)
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.tools.iter().map(|t| t.spec().name).collect()
+        self.all().iter().map(|t| t.spec().name).collect()
     }
 
     /// Tells every tool the mode of the session ([`Tool::mode_changed`]).
     pub(crate) fn mode_changed(&self, mode: PermissionMode) {
-        for tool in &self.tools {
+        for tool in self.all() {
             tool.mode_changed(mode);
         }
     }
@@ -482,7 +538,7 @@ impl ToolRegistry {
     /// each by its [`Tool::current_spec`], a name too long for the API shortened.
     pub async fn current_tools(&self) -> Vec<ClientTool> {
         let mut tools = Vec::new();
-        for tool in self.tools.iter().filter(|t| t.offered()) {
+        for tool in self.all().into_iter().filter(|t| t.offered()) {
             tools.push(tool.current_spec().await.into());
         }
         self.with_request_names(tools)
@@ -490,12 +546,13 @@ impl ToolRegistry {
 
     /// [`Self::current_tools`] by their [`Tool::spec`]: no look at the project.
     pub fn client_tools(&self) -> Vec<ClientTool> {
-        let offered = self.tools.iter().filter(|t| t.offered());
+        let all = self.all();
+        let offered = all.iter().filter(|t| t.offered());
         self.with_request_names(offered.map(|t| t.spec().into()).collect())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.all().is_empty()
     }
 }
 
@@ -593,6 +650,28 @@ mod tests {
         let tools = r.client_tools();
         assert_eq!(tools[0].name, "read_file");
         assert_eq!(tools[0].parameters, json!({"type": "object"}));
+    }
+
+    /// Tools that come while the session runs are offered by every clone of its registry.
+    #[test]
+    fn late_tools_reach_the_clones_of_a_registry() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Named("read_file"))).unwrap();
+        let of_the_engine = registry.clone();
+        let late: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(Named("mcp__demo__echo")),
+            Arc::new(Named("read_file")),
+            Arc::new(Named("not a name")),
+        ];
+        registry.late().put(late.clone());
+        registry.late().put(late);
+        assert_eq!(of_the_engine.names(), ["read_file", "mcp__demo__echo"]);
+        assert_eq!(of_the_engine.client_tools().len(), 2);
+        assert!(of_the_engine.get("mcp__demo__echo").is_some());
+        let known = ["read_file".to_owned()];
+        let names = registry.late().names_with(&known);
+        assert_eq!(names, ["read_file", "mcp__demo__echo"]);
+        assert_eq!(ToolRegistry::new().late().names_with(&known), known);
     }
 
     #[test]

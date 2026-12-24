@@ -177,10 +177,22 @@ pub enum Command {
 }
 
 // `naparnik mcp …` (no doc comment: clap would take it as `about`).
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum McpCommand {
     #[command(about = text::CMD_MCP_LIST)]
     List,
+    #[command(about = text::CMD_MCP_LOGIN)]
+    Login {
+        #[arg(value_name = text::VALUE_SERVER, help = text::ARG_MCP_SERVER)]
+        server: String,
+        #[arg(long, help = text::ARG_NO_BROWSER)]
+        no_browser: bool,
+    },
+    #[command(about = text::CMD_MCP_LOGOUT)]
+    Logout {
+        #[arg(value_name = text::VALUE_SERVER, help = text::ARG_MCP_SERVER)]
+        server: String,
+    },
 }
 
 // `naparnik sessions delete|archive|unarchive`.
@@ -629,6 +641,13 @@ mod tests {
         let cli = Cli::try_parse_from(["naparnik", "mcp", "list"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Mcp(McpCommand::List))));
         assert!(Cli::try_parse_from(["naparnik", "mcp"]).is_err());
+        assert!(Cli::try_parse_from(["naparnik", "mcp", "login"]).is_err());
+        let login = ["naparnik", "mcp", "login", "demo", "--no-browser"];
+        let cli = Cli::try_parse_from(login).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp(McpCommand::Login { server, no_browser: true })) if server == "demo"
+        ));
     }
 
     #[test]

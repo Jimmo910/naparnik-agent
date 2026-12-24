@@ -24,6 +24,8 @@ const VALIDATE: &str = "mcp__syntax-checker__validate";
 mod cut_output;
 #[path = "e2e/output_schema.rs"]
 mod output_schema;
+#[path = "e2e/sign_in.rs"]
+mod sign_in;
 
 struct Sandbox {
     tmp: tempfile::TempDir,
@@ -4153,7 +4155,7 @@ mod mcp {
 
     /// One call of `echo`, then the final answer after its result (with `status`). `exec`
     /// fetches the budget before the conversation too.
-    fn expect_echo_turn(server: &MockServer, status: &str, exec: bool) {
+    pub(super) fn expect_echo_turn(server: &MockServer, status: &str, exec: bool) {
         if exec {
             expect_budget(server);
         }

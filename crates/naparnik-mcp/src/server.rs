@@ -1,13 +1,14 @@
 //! One configured server: starting it (child process or HTTP), its state, restarts after a crash
 //! (at most [`MAX_RESTARTS`] per session), and stopping it with its whole process tree.
 
-use std::collections::{BTreeMap, HashMap};
+mod remote;
+
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use http::{HeaderName, HeaderValue};
 use naparnik_core::backend::workspace_ring_provider;
 use naparnik_core::config::{
     EnvSource, EnvTemplate, FilePins, McpServerConfig, McpTransport, SecretValue,
@@ -16,12 +17,12 @@ use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use process_wrap::tokio::ChildWrapper;
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use tokio::sync::Mutex;
 
 use crate::launch::{self, Problem};
+use crate::oauth::Records;
 use crate::roots::{self, Client, Roots};
+use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
 use crate::{model_text, text};
 
@@ -35,10 +36,6 @@ const ROOTS_NOTICE_LIMIT: Duration = Duration::from_secs(5);
 const MAX_LIST_PAGES: usize = 100;
 /// Restarts of one server after crashes, per session; then it stays down.
 pub const MAX_RESTARTS: usize = 3;
-/// Values (of `${VAR}` references and whole `env` / header values) shorter than this are not
-/// masked in error texts: masking `"1"` would garble every number. In the end of stderr some
-/// shorter ones are ([`stderr::is_short_secret`]).
-pub(crate) const MIN_SECRET_CHARS: usize = 6;
 
 /// What every server of a session shares.
 pub(crate) struct StartContext {
@@ -52,6 +49,8 @@ pub(crate) struct StartContext {
     pub(crate) hidden_env: Vec<String>,
     /// `None` in a project that is not trusted: no server gets roots.
     pub(crate) roots: Option<Arc<Roots>>,
+    /// Where the sign-ins to servers lie; `None`: none are used.
+    pub(crate) records: Option<Records>,
 }
 
 /// A started child process; on drop the whole tree is killed (process group / job object).
@@ -117,6 +116,8 @@ pub enum McpServerState {
     /// file changed since the trust: not started.
     TrustChanged,
     Running,
+    /// The server (its name) wants the user to sign in, and nobody has or the sign-in is over.
+    NeedsSignIn(String),
     /// Did not start (or could not be restarted); the text names no secret.
     Failed(String),
     /// The process exited or the connection closed; the next call restarts it (at most
@@ -134,6 +135,7 @@ impl McpServerState {
             Self::Untrusted => text::STATE_UNTRUSTED.to_owned(),
             Self::TrustChanged => text::STATE_TRUST_CHANGED.to_owned(),
             Self::Running => text::STATE_RUNNING.to_owned(),
+            Self::NeedsSignIn(server) => text::needs_sign_in(server),
             Self::Failed(error) => format!("{}: {error}", text::STATE_FAILED),
             Self::Crashed => text::STATE_CRASHED.to_owned(),
             Self::Stopped => text::STATE_STOPPED.to_owned(),
@@ -142,7 +144,7 @@ impl McpServerState {
 }
 
 enum Conn {
-    /// Never started (disabled, untrusted, or failed at start).
+    /// Never started (disabled, untrusted, or failed at start), or waiting for a sign-in.
     Idle,
     Live(Live),
     /// Crashed; `restart_left` is whether the next call may restart it.
@@ -166,10 +168,9 @@ pub(crate) struct Server {
     restarts: AtomicUsize,
     state: StdMutex<McpServerState>,
     pid: StdMutex<Option<u32>>,
-    /// Values of `${VAR}` references and whole expanded `env` / header values (at least
-    /// [`MIN_SECRET_CHARS`] long), removed from every error text, longest first; and the short
-    /// ones removed only from the end of stderr.
-    secrets: StdMutex<Vec<String>>,
+    /// Values of `${VAR}` references, whole expanded `env` / header values and the tokens of a
+    /// sign-in, removed from every error text.
+    secrets: Secrets,
 }
 
 impl Server {
@@ -190,7 +191,7 @@ impl Server {
             restarts: AtomicUsize::new(0),
             state: StdMutex::new(McpServerState::Stopped),
             pid: StdMutex::new(None),
-            secrets: StdMutex::new(Vec::new()),
+            secrets: Secrets::default(),
         }
     }
 
@@ -209,18 +210,25 @@ impl Server {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
+    /// Its settings or the trust in the project do not let it start.
+    pub(crate) fn held_back(&self) -> bool {
+        matches!(
+            self.state(),
+            McpServerState::Disabled | McpServerState::Untrusted | McpServerState::TrustChanged
+        )
+    }
+
+    pub(crate) fn records(&self) -> Option<&Records> {
+        self.context.records.as_ref()
+    }
+
     pub(crate) fn pid(&self) -> Option<u32> {
         *self.pid.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `message` with every remembered secret value replaced by `***`.
     pub(crate) fn redact(&self, message: &str) -> String {
-        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out = message.to_owned();
-        for secret in secrets.iter().filter(|s| !stderr::is_short_secret(s)) {
-            out = out.replace(secret.as_str(), "***");
-        }
-        out
+        self.secrets.redact(message)
     }
 
     /// `message` for a state, a warning or a tool result: secrets masked, control characters
@@ -229,8 +237,7 @@ impl Server {
         sanitize(&self.redact(message)).into_owned()
     }
 
-    /// Remembers the value of every `${VAR}` of `template` and the whole `value` (those of at
-    /// least [`MIN_SECRET_CHARS`] characters).
+    /// Remembers the value of every `${VAR}` of `template` and the whole `value`.
     fn remember_secrets(&self, template: &EnvTemplate, value: &SecretValue) {
         let env = self.context.env.as_ref();
         let mut values: Vec<String> = template
@@ -239,22 +246,7 @@ impl Server {
             .filter_map(|name| env.var(name))
             .collect();
         values.push(value.expose().to_owned());
-        self.remember(values);
-    }
-
-    /// Masks each of `values` from now on (those of at least [`MIN_SECRET_CHARS`] characters; the
-    /// short ones of [`stderr::is_short_secret`] only in the end of stderr).
-    fn remember(&self, values: Vec<String>) {
-        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        for value in values {
-            let masked =
-                value.chars().count() >= MIN_SECRET_CHARS || stderr::is_short_secret(&value);
-            if masked && !secrets.contains(&value) {
-                secrets.push(value);
-            }
-        }
-        // Longest first: a whole value goes before the variable inside it.
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.secrets.remember(values);
     }
 
     /// Keeps the guard of a just started child; refuses (and kills it) after `kill_now`.
@@ -293,8 +285,7 @@ impl Server {
         };
         let (written, cut) = stderr.end().await;
         let masked = self.redact(&written);
-        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        stderr::shown(&masked, cut, &secrets)
+        stderr::shown(&masked, cut, &self.secrets.list())
     }
 
     /// Starts the server within its startup timeout and lists its tools.
@@ -306,6 +297,10 @@ impl Server {
                 *conn = Conn::Live(live);
                 self.set_state(McpServerState::Running);
                 return Ok(tools);
+            }
+            Ok(Err(error)) if error.sign_in => {
+                self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+                return Err(text::needs_sign_in(self.name()));
             }
             Ok(Err(error)) => error.screen,
             Err(_) => text::start_timeout(self.config.startup_timeout.as_secs()),
@@ -346,6 +341,11 @@ impl Server {
                 *conn = Conn::Live(live);
                 self.set_state(McpServerState::Running);
                 Ok(peer)
+            }
+            Ok(Err(error)) if error.sign_in => {
+                *conn = Conn::Idle;
+                self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+                Err((error.model, error.screen))
             }
             Ok(Err(error)) => Err(self
                 .restart_failed(&mut conn, &error.screen, &error.model)
@@ -439,6 +439,10 @@ impl Server {
     /// Why a call cannot be made: down, and after the last restart also that it stays down;
     /// `(model, screen)`.
     pub(crate) fn down_texts(&self) -> (String, String) {
+        if matches!(self.state(), McpServerState::NeedsSignIn(_)) {
+            let problem = Problem::sign_in(self.name());
+            return (problem.model, problem.screen);
+        }
         let mut model = format!(
             "{} {}: {}",
             model_text::SERVER,
@@ -529,7 +533,8 @@ impl Server {
                 sandbox,
             } => {
                 let expanded = self.expand_env(env)?;
-                self.remember(stderr::proxy_secrets(self.context.env.as_ref()));
+                self.secrets
+                    .remember(stderr::proxy_secrets(self.context.env.as_ref()));
                 let cwd = match cwd {
                     Some(dir) => self.context.project_root.join(dir),
                     None => self.context.project_root.clone(),
@@ -554,39 +559,19 @@ impl Server {
                     .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
                 Live { service }
             }
-            McpTransport::Http { url, headers } => {
-                let mut map = HashMap::with_capacity(headers.len());
-                for (name, template) in headers {
-                    let value = template
-                        .expand(self.context.env.as_ref())
-                        .map_err(|e| e.to_string())?;
-                    self.remember_secrets(template, &value);
-                    let header = HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_| format!("{}: {name}", text::BAD_HEADER))?;
-                    let mut header_value = HeaderValue::from_str(value.expose())
-                        .map_err(|_| format!("{}: {name}", text::BAD_HEADER))?;
-                    header_value.set_sensitive(true);
-                    map.insert(header, header_value);
-                }
-                install_tls_provider();
-                let config =
-                    StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(map);
-                let transport = StreamableHttpClientTransport::from_config(config);
-                let service = self
-                    .client
-                    .clone()
-                    .serve(transport)
-                    .await
-                    .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
-                Live { service }
-            }
+            McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
         };
         let tools = live
             .service
             .peer()
             .list_all_tools_with_max_pages(MAX_LIST_PAGES)
             .await
-            .map_err(|e| format!("{}: {e}", text::LIST_FAILED))?;
+            .map_err(|e| {
+                if self.wants_sign_in(&e) {
+                    return Problem::sign_in(self.name());
+                }
+                Problem::from(format!("{}: {e}", text::LIST_FAILED))
+            })?;
         Ok((live, tools.items))
     }
 }
@@ -602,12 +587,14 @@ fn restart_limit_text() -> String {
 
 /// reqwest 0.13 (inside rmcp) is built without a crypto provider; use ring, as the rest of the
 /// program does. Installing twice is harmless (the first one stays).
-fn install_tls_provider() {
+pub(crate) fn install_tls_provider() {
     let _ = workspace_ring_provider().install_default();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use naparnik_core::config::{McpServerName, McpSource};
 
@@ -619,6 +606,7 @@ mod tests {
             sandbox: Arc::new(CommandSandbox::off()),
             hidden_env: Vec::new(),
             roots: None,
+            records: None,
         })
     }
 
@@ -632,6 +620,7 @@ mod tests {
                 transport: McpTransport::Http {
                     url: url.to_owned(),
                     headers: BTreeMap::new(),
+                    oauth_client_id: None,
                 },
                 enabled: true,
                 startup_timeout: Duration::from_secs(1),
@@ -661,6 +650,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "http://127.0.0.1:1/mcp".to_owned(),
                 headers: BTreeMap::new(),
+                oauth_client_id: None,
             },
             enabled: true,
             startup_timeout: Duration::from_secs(1),
@@ -693,6 +683,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "http://127.0.0.1:1/mcp".to_owned(),
                 headers,
+                oauth_client_id: None,
             },
             enabled: true,
             startup_timeout: Duration::from_secs(5),

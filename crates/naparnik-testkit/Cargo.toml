@@ -18,7 +18,8 @@ naparnik-core.workspace = true
 # The scripted MCP servers (`mcp` module, `mcp-test-server` binary).
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-std"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-std", "io-util"] }
+url.workspace = true
 
 [dev-dependencies]
 naparnik-mcp.workspace = true

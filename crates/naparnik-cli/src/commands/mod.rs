@@ -51,6 +51,16 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<u8> {
     ended
 }
 
+async fn mcp(ctx: &Context, command: &McpCommand) -> anyhow::Result<u8> {
+    match command {
+        McpCommand::List => crate::mcp::list(ctx).await,
+        McpCommand::Login { server, no_browser } => {
+            crate::mcp::run_login(ctx, server, !no_browser).await
+        }
+        McpCommand::Logout { server } => Ok(crate::mcp::run_logout(ctx, server).await),
+    }
+}
+
 /// `task`: the prompt of `exec`.
 async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
     match &cli.command {
@@ -77,7 +87,7 @@ async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
         Some(Command::Doctor { offline: false }) => doctor::run(&Context::load(&cli)?).await,
         Some(Command::Exec(args)) => exec::run(&cli, args, task).await,
-        Some(Command::Mcp(McpCommand::List)) => crate::mcp::list(&Context::load(&cli)?).await,
+        Some(Command::Mcp(command)) => mcp(&Context::load(&cli)?, command).await,
         Some(Command::Sandbox(SandboxCommand::Clean { path })) => {
             sandbox::clean(&cli, path.as_deref())
         }

@@ -1,6 +1,6 @@
 //! Agent engine: settings and key lookup ([`config`]), the Op/Event protocol ([`protocol`]), the
 //! server access trait ([`backend`]), terminal-safe text ([`display`]), dangerous commands ([`danger`]), the client tool contract ([`tool`]), the permission policy
-//! with the path guard ([`permissions`]), the environment preamble ([`preamble`]), Naparnik's server tools as shown to the user
+//! with the path guard ([`permissions`]), the environment preamble ([`preamble`]), files with secrets ([`private_file`]), Naparnik's server tools as shown to the user
 //! ([`server_tools`]), 1C project detection ([`onec`]), the Windows program lookup ([`winpath`]), the slash commands of the
 //! interactive front ends ([`slash`]), the `/loop` scheduler ([`loops`]), background commands ([`background`]), the `.workmate` directories of the EDT
 //! Naparnik plugin ([`workmate`]), the `/context` report ([`context_report`]), the copies of a project for `--worktree` ([`copies`]), the model's questions to the user ([`user_question`]), the hooks ([`hooks`]), the rule files of a running session ([`rules`]), how much a turn took of the key's limits ([`limit_growth`]) and the turn loop ([`engine`])
@@ -23,6 +23,7 @@ pub mod names;
 pub mod onec;
 pub mod permissions;
 pub mod preamble;
+pub mod private_file;
 mod prompts;
 pub mod protocol;
 pub mod queue;

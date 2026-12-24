@@ -37,6 +37,6 @@ impl Repl {
 
     pub(super) fn tools(&self) {
         let server = &self.ctx.config.settings.server_tools.auto_accept;
-        println!("{}", tools_text(&self.session.tools, server));
+        println!("{}", tools_text(&self.session.tool_names(), server));
     }
 }

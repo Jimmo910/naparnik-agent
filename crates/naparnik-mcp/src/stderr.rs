@@ -10,7 +10,7 @@ use naparnik_core::display::sanitize;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::task::JoinHandle;
 
-use crate::server::MIN_SECRET_CHARS;
+use crate::secrets::MIN_SECRET_CHARS;
 use crate::text;
 
 const KEPT_BYTES: usize = 4096;

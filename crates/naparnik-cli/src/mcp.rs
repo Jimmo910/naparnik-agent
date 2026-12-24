@@ -20,7 +20,10 @@ use crate::errors::EXIT_OK;
 use crate::session;
 use crate::text as common;
 
+mod sign_in;
 mod text;
+
+pub use sign_in::{cancelled, login, logout, run_login, run_logout};
 
 /// The user is told after this time what the start of the servers waits for.
 const SLOW: Duration = Duration::from_secs(1);
@@ -107,6 +110,7 @@ pub fn spawn_into(
 /// The start [`spawn`] runs; the sandbox of the servers is probed here and now.
 fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
     let servers = ctx.config.settings.mcp_servers.clone();
+    let sign_ins = ctx.dirs.mcp_auth_dir();
     // Its probe starts a process: only for a server that asks for it.
     let sandbox = if to_start(ctx).any(|server| server.transport.is_sandboxed()) {
         session::server_sandbox(ctx, user_dirs(ctx))
@@ -114,7 +118,21 @@ fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
         Arc::new(CommandSandbox::off())
     };
     let waited_for = Arc::clone(&sandbox);
-    let options = McpStartOptions {
+    let options = start_options(ctx, sandbox);
+    async move {
+        let start = async {
+            let mut manager = McpManager::prepare(&servers, options, Some(sign_ins));
+            manager.start_servers().await;
+            manager
+        };
+        // On a line of its own: the TUI has left the cursor behind [`starting_text`].
+        let say = || eprintln!("\n{}", text::MCP_WAITS_FOR_RIGHTS);
+        told_when_slow(start, &waited_for, SLOW, say).await
+    }
+}
+
+fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions {
+    McpStartOptions {
         project_root: ctx.config.project_root.clone(),
         project_trusted: ctx.config.project_trusted,
         trust_changed: ctx.config.trust_change.is_some(),
@@ -122,12 +140,6 @@ fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
         trusted_files: ctx.config.trusted_files.clone(),
         hidden_env: naparnik_tools::command::hidden_variables(&sandbox),
         sandbox,
-    };
-    async move {
-        let start = McpManager::start(&servers, options);
-        // On a line of its own: the TUI has left the cursor behind [`starting_text`].
-        let say = || eprintln!("\n{}", text::MCP_WAITS_FOR_RIGHTS);
-        told_when_slow(start, &waited_for, SLOW, say).await
     }
 }
 

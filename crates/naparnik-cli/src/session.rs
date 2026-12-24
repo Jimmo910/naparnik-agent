@@ -26,7 +26,7 @@ use naparnik_core::sandbox::{self, CommandSandbox};
 use naparnik_core::session::{
     JournalSink, JournalWriter, SessionLock, SessionMeta, new_session_id,
 };
-use naparnik_core::tool::ToolRegistry;
+use naparnik_core::tool::{LateTools, ToolRegistry};
 use naparnik_core::workmate::{Catalog, SkillTool};
 use naparnik_mcp::McpManager;
 use naparnik_tools::Checks;
@@ -75,7 +75,7 @@ pub enum Source {
 pub struct Session {
     pub handle: EngineHandle,
     pub client: Arc<Client>,
-    /// Names of the client tools offered to the model.
+    /// Names of the client tools offered to the model from the start.
     pub tools: Vec<String>,
     pub session_id: String,
     /// The journal file; `None` when none is written.
@@ -122,6 +122,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// The names of all client tools offered to the model now.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.late_tools().names_with(&self.tools)
+    }
+
+    /// The tools of the MCP servers the user signs in to while the session runs.
+    pub fn late_tools(&self) -> LateTools {
+        self.context.late_tools()
+    }
+
     /// The end of an interactive session whose engine was told to stop: stops its background
     /// commands, waits for its agents to clean up, then stops the MCP servers.
     pub async fn close(&self) {

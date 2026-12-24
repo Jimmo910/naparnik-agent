@@ -19,6 +19,14 @@ pub(crate) const NO_SANDBOX: &str = "its settings ask for the command sandbox, w
 /// The sandbox panicked while it prepared the start.
 pub(crate) const SANDBOX_BROKE: &str = "an internal error while the sandbox was being prepared";
 
+/// Only the user can sign in.
+pub(crate) fn needs_sign_in(server: &str) -> String {
+    format!(
+        "{SERVER} {server} needs the user to sign in; the call was not made. Only the user can do it, \
+         with the command /mcp login {server}: tell them and go on without this tool"
+    )
+}
+
 /// The `cwd` of a server is not there in its sandbox.
 pub(crate) fn dir_not_visible(dir: &str) -> String {
     format!(

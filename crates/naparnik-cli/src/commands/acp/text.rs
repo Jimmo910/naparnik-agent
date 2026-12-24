@@ -42,6 +42,14 @@ pub(super) fn only_in_terminal(name: &str) -> String {
     format!("Команда {name} работает только в терминале.")
 }
 
+/// `/mcp login`: the sign-in is not made from the editor.
+pub(super) fn sign_in(server: &str) -> String {
+    format!(
+        "Войти отсюда нельзя. Выполните в терминале naparnik mcp login {server}, затем начните здесь новую \
+         сессию."
+    )
+}
+
 pub(super) const NOT_TRUSTED: &str = "Проект не отмечен как доверенный: разрешения из его настроек, хуки, проверки, \
      агенты и серверы MCP не действуют. Чтобы решить, доверять ли ему, один раз запустите naparnik \
      в каталоге проекта в терминале, затем начните здесь новую сессию.";

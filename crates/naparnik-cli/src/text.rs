@@ -12,6 +12,11 @@ pub const CMD_DOCTOR: &str = "Проверить настройки, ключ и
 pub const CMD_EXEC: &str = "Выполнить одну задачу без интерфейса и выйти";
 pub const CMD_MCP: &str = "Серверы MCP из настроек";
 pub const CMD_MCP_LIST: &str = "Запустить серверы MCP и показать их состояние и число инструментов";
+pub const CMD_MCP_LOGIN: &str = "Войти на сервер MCP через браузер (OAuth)";
+pub const CMD_MCP_LOGOUT: &str = "Удалить сохранённый вход на сервер MCP";
+pub const VALUE_SERVER: &str = "СЕРВЕР";
+pub const ARG_MCP_SERVER: &str = "Имя сервера из раздела [mcp_servers.<имя>] настроек";
+pub const ARG_NO_BROWSER: &str = "Не открывать браузер, только показать адрес";
 pub const CMD_SANDBOX: &str = "Песочница команд";
 pub const CMD_SANDBOX_CLEAN: &str =
     "Windows: убрать права доступа, которые песочница добавила каталогам";

@@ -128,7 +128,7 @@ impl McpTool {
         match result {
             Ok(result) => to_output(&result, ctx.limits.max_output_chars),
             Err(error) => {
-                if self.server.check_crashed().await {
+                if self.server.lost_sign_in(&error).await || self.server.check_crashed().await {
                     let (model, screen) = self.server.down_texts();
                     return ToolOutput::error(model).with_display(screen);
                 }

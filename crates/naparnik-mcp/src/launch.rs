@@ -32,24 +32,39 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(crate) struct Problem {
     pub(crate) model: String,
     pub(crate) screen: String,
+    /// The user has to sign in to the server first.
+    pub(crate) sign_in: bool,
+}
+
+impl Problem {
+    fn new(model: String, screen: String) -> Self {
+        Self {
+            model,
+            screen,
+            sign_in: false,
+        }
+    }
+
+    /// `server` wants a sign-in.
+    pub(crate) fn sign_in(server: &str) -> Self {
+        Self {
+            model: model_text::needs_sign_in(server),
+            screen: format!("{} {server}: {}", text::SERVER, text::needs_sign_in(server)),
+            sign_in: true,
+        }
+    }
 }
 
 /// An error of the OS, of the settings or of the server itself: the same words for both.
 impl From<String> for Problem {
     fn from(message: String) -> Self {
-        Self {
-            model: message.clone(),
-            screen: message,
-        }
+        Self::new(message.clone(), message)
     }
 }
 
 impl From<Refusal> for Problem {
     fn from(refusal: Refusal) -> Self {
-        Self {
-            model: refusal.model,
-            screen: refusal.screen,
-        }
+        Self::new(refusal.model, refusal.screen)
     }
 }
 
@@ -58,10 +73,10 @@ impl From<Refusal> for Problem {
 pub(crate) fn check_files(server: &Server, context: &StartContext) -> Result<(), Problem> {
     let (root, trusted) = (&context.project_root, &context.trusted_files);
     match server.config.changed_file(root, trusted) {
-        Some(file) => Err(Problem {
-            model: model_text::file_changed(&file),
-            screen: text::file_changed(&file),
-        }),
+        Some(file) => Err(Problem::new(
+            model_text::file_changed(&file),
+            text::file_changed(&file),
+        )),
         None => Ok(()),
     }
 }
@@ -89,9 +104,11 @@ pub(crate) async fn wrap(
     };
     let prepared = tokio::task::spawn_blocking(work).await;
     // A panic is an error of ours; nobody reads what the end of the program cuts short.
-    let prepared = prepared.map_err(|_| Problem {
-        model: model_text::SANDBOX_BROKE.to_owned(),
-        screen: text::SANDBOX_BROKE.to_owned(),
+    let prepared = prepared.map_err(|_| {
+        Problem::new(
+            model_text::SANDBOX_BROKE.to_owned(),
+            text::SANDBOX_BROKE.to_owned(),
+        )
     })?;
     match prepared {
         Prepared::Wrapped(argv) => {
@@ -100,13 +117,13 @@ pub(crate) async fn wrap(
             Ok((PathBuf::from(program), argv.collect()))
         }
         Prepared::Refused(refusal) => Err(refusal.into()),
-        Prepared::Plain { .. } => Err(Problem {
-            model: model_text::NO_SANDBOX.to_owned(),
-            screen: match sandbox.state() {
+        Prepared::Plain { .. } => Err(Problem::new(
+            model_text::NO_SANDBOX.to_owned(),
+            match sandbox.state() {
                 SandboxState::Unavailable(why) => format!("{}: {why}", text::SANDBOX_UNAVAILABLE),
                 _ => text::SANDBOX_OFF.to_owned(),
             },
-        }),
+        )),
     }
 }
 
@@ -117,10 +134,10 @@ fn check_dir(sandbox: &CommandSandbox, cwd: &Path) -> Result<(), Problem> {
         return Ok(());
     }
     let dir = cwd.display().to_string();
-    Err(Problem {
-        model: model_text::dir_not_visible(&dir),
-        screen: text::dir_not_visible(&dir),
-    })
+    Err(Problem::new(
+        model_text::dir_not_visible(&dir),
+        text::dir_not_visible(&dir),
+    ))
 }
 
 /// What `server`, when it runs in the sandbox, does not see of the paths in its `args`, with the
@@ -365,6 +382,7 @@ mod tests {
             sandbox: Arc::clone(&sandbox),
             hidden_env: Vec::new(),
             roots: None,
+            records: None,
         };
         let server = Server::new(config, Arc::new(context));
         let error = server.start().await.unwrap_err();

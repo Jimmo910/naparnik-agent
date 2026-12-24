@@ -22,7 +22,7 @@ use crate::onec;
 use crate::preamble::{self, InstructionFile, InstructionKind, PreambleFacts};
 use crate::protocol::Event;
 use crate::rules::Rules;
-use crate::tool::ToolRegistry;
+use crate::tool::{LateTools, ToolRegistry};
 use crate::workmate::Level;
 
 /// The Naparnik server's own hidden part of every request (its system prompt and its server
@@ -233,6 +233,11 @@ impl ContextSources {
     pub fn with_rules(mut self, rules: Arc<Rules>) -> Self {
         self.rules = Some(rules);
         self
+    }
+
+    /// Where the tools go that come while the session runs.
+    pub fn late_tools(&self) -> LateTools {
+        self.tools.late()
     }
 
     /// The text of `/context` (`all`: `/context all`).
