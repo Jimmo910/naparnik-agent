@@ -37,6 +37,8 @@ pub struct ServerResources {
 pub(crate) struct Argument {
     /// As the server gave it.
     pub(crate) name: String,
+    /// The name for the screen: one safe line.
+    pub(crate) shown: String,
     pub(crate) required: bool,
 }
 

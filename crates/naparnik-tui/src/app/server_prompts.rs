@@ -63,10 +63,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use naparnik_core::config::PermissionMode;
+    use naparnik_core::loops::{LoopLimits, LoopPace};
     use naparnik_core::protocol::{Event, Op};
     use naparnik_core::server_offers::{Attached, PromptCommand, ResourceHint, ServerOffers};
     use naparnik_core::workmate::Catalog;
@@ -176,6 +177,15 @@ mod tests {
         }
     }
 
+    fn completed() -> Event {
+        Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls: 0,
+            executed_calls: 0,
+            stopped_by_user: false,
+        }
+    }
+
     #[test]
     fn a_prompt_is_completed_asked_for_and_sent() {
         let mut app = app();
@@ -225,13 +235,7 @@ mod tests {
         let fx = answer(&mut app, 1, Ok(prompt()));
         assert_eq!(sent(&fx).len(), 1, "{fx:?}");
         app.handle(AppInput::Engine(Event::TurnStarted));
-        let end = Event::TurnCompleted {
-            last_message_uuid: None,
-            denied_calls: 0,
-            executed_calls: 0,
-            stopped_by_user: false,
-        };
-        let fx = app.handle(AppInput::Engine(end));
+        let fx = app.handle(AppInput::Engine(completed()));
         assert_eq!(sent(&fx), ["and the tests"]);
 
         let mut app = self::app();
@@ -240,6 +244,30 @@ mod tests {
         let fx = answer(&mut app, 1, Err("no".into()));
         assert!(sent(&fx).is_empty(), "{fx:?}");
         assert_eq!(app.input.text(), "and the tests");
+    }
+
+    /// A loop keeps no text of its prompt: the server gives it on every run.
+    #[test]
+    fn every_run_of_a_loop_asks_for_the_prompt_anew() {
+        let mut app = app();
+        app.set_loops(LoopLimits::default(), 97, LoopPace::new());
+        let start = Instant::now();
+        app.handle(AppInput::Tick(start));
+        typed(&mut app, "/loop 1m /demo:review a.rs");
+        for run in 1..=2 {
+            let at = start + Duration::from_secs(run * 61);
+            let fx = app.handle(AppInput::Tick(at));
+            assert!(fx.contains(&asked(run)), "{fx:?}");
+            let text = format!("Text of run {run}");
+            let given = PromptText {
+                text: text.clone(),
+                ..prompt()
+            };
+            let fx = answer(&mut app, run, Ok(given));
+            assert!(sent(&fx)[0].contains(&text), "{fx:?}");
+            app.handle(AppInput::Engine(Event::TurnStarted));
+            app.handle(AppInput::Engine(completed()));
+        }
     }
 
     /// The text of a prompt never gets into another conversation than the one it was called in.

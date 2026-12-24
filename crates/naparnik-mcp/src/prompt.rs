@@ -16,15 +16,14 @@ use crate::{model_text, text};
 
 /// Longest text of a prompt, in characters; the middle of a longer one is left out.
 const MAX_PROMPT_CHARS: usize = 30_000;
-/// Longest name of an argument on the screen, and the first line of a prompt.
-const MAX_ARGUMENT_CHARS: usize = 40;
+/// Longest first line of a prompt on the screen.
 const MAX_FIRST_LINE_CHARS: usize = 200;
 
 impl Prompt {
     /// The arguments as the help shows them: `<required> [other]`.
     pub(crate) fn usage(&self) -> String {
         let shown = self.arguments.iter().map(|argument| {
-            let name = line(&argument.name, MAX_ARGUMENT_CHARS);
+            let name = &argument.shown;
             if argument.required {
                 format!("<{name}>")
             } else {
@@ -149,6 +148,7 @@ mod tests {
     fn prompt(arguments: &[(&str, bool)]) -> Prompt {
         let argument = |(name, required): &(&str, bool)| Argument {
             name: (*name).to_owned(),
+            shown: line(name, 40),
             required: *required,
         };
         Prompt {

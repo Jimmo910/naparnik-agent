@@ -90,11 +90,10 @@ fn only_the_loop_task_sends_input_on_replay() {
     assert_eq!(parent_text(&effects), [REQUEST]);
 }
 
-#[test]
-fn workmate_file_and_skill_tool_same_bytes_stay_ordinary_turn_data() -> std::io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let commands = dir.path().join(".workmate/commands");
-    let skill = dir.path().join(".workmate/skills/fixture-tool");
+/// The command `/fixture-bytes` and the skill `/fixture-tool`, which runs a tool, in `dir`.
+fn catalog(dir: &std::path::Path) -> std::io::Result<Arc<Catalog>> {
+    let commands = dir.join(".workmate/commands");
+    let skill = dir.join(".workmate/skills/fixture-tool");
     std::fs::create_dir_all(&commands)?;
     std::fs::create_dir_all(skill.join("tools"))?;
     std::fs::write(commands.join("fixture-bytes.md"), REQUEST)?;
@@ -105,19 +104,70 @@ fn workmate_file_and_skill_tool_same_bytes_stay_ordinary_turn_data() -> std::io:
     )?;
     let catalog = Catalog::load(
         &Locations {
-            project: dir.path().to_owned(),
+            project: dir.to_owned(),
             ..Locations::default()
         },
         LoadOptions {
             enabled: true,
             project_trusted: true,
             tools: vec!["read_file".to_owned()],
-            cwd: dir.path().to_owned(),
+            cwd: dir.to_owned(),
             ..LoadOptions::default()
         },
     );
+    Ok(Arc::new(catalog))
+}
+
+/// The host ran the tools of the skill `id`.
+fn skill_results(app: &mut App, id: u64) -> Vec<AppEffect> {
+    app.handle(AppInput::Host(HostReply::SkillResults {
+        id,
+        results: vec![REQUEST.to_owned()],
+        warnings: Vec::new(),
+    }))
+}
+
+/// What is typed while the tools of a skill run waits for its turn; Esc gives the skill up, and what its
+/// tools say later is for nobody, also when it is called again.
+#[test]
+fn a_skill_whose_tools_run_is_waited_for_or_given_up() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let at = Instant::now();
     let mut editor = app();
-    editor.set_workmate(Arc::new(catalog));
+    editor.set_workmate(catalog(dir.path())?);
+    submit(&mut editor, "/fixture-tool", at);
+    no_input(&submit(
+        &mut editor,
+        "and then",
+        at + Duration::from_secs(2),
+    ));
+    let sent = skill_results(&mut editor, 1);
+    assert!(matches!(parent_text(&sent).as_slice(), [only] if only.contains(REQUEST)));
+    editor.handle(AppInput::Engine(Event::TurnStarted));
+    let end = editor.handle(AppInput::Engine(Event::TurnCompleted {
+        last_message_uuid: None,
+        denied_calls: 0,
+        executed_calls: 0,
+        stopped_by_user: false,
+    }));
+    assert_eq!(parent_text(&end), ["and then"]);
+
+    let mut editor = app();
+    editor.set_workmate(catalog(dir.path())?);
+    submit(&mut editor, "/fixture-tool", at);
+    press(&mut editor, KeyCode::Esc, at + Duration::from_secs(2));
+    no_input(&skill_results(&mut editor, 1));
+    submit(&mut editor, "/fixture-tool", at + Duration::from_secs(4));
+    no_input(&skill_results(&mut editor, 1));
+    assert_eq!(parent_text(&skill_results(&mut editor, 2)).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn workmate_file_and_skill_tool_same_bytes_stay_ordinary_turn_data() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut editor = app();
+    editor.set_workmate(catalog(dir.path())?);
     let at = Instant::now();
     let file = submit(&mut editor, "/fixture-bytes", at);
 
@@ -132,11 +182,7 @@ fn workmate_file_and_skill_tool_same_bytes_stay_ordinary_turn_data() -> std::io:
             .any(|e| matches!(e, AppEffect::Host(HostRequest::SkillTools { id: 1, .. })))
     );
 
-    let tool = editor.handle(AppInput::Host(HostReply::SkillResults {
-        id: 1,
-        results: vec![REQUEST.to_owned()],
-        warnings: Vec::new(),
-    }));
+    let tool = skill_results(&mut editor, 1);
 
     assert!(matches!(parent_text(&tool).as_slice(), [only] if only.contains(REQUEST)));
     Ok(())

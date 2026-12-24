@@ -78,6 +78,8 @@ pub enum Answers {
     Normally,
     /// Not until this changes.
     Stalled,
+    /// 401 as always, but who has the valid token waits until this changes.
+    OnlyRefusals,
     /// With a redirect (307) to this address.
     MovedTo(String),
     /// With this status and body.
@@ -357,10 +359,13 @@ impl Site {
             Answers::Broken(status, body) => {
                 return Ok(answer(status, &[("content-type", "text/plain")], body));
             }
-            Answers::Normally | Answers::Stalled => {}
+            Answers::Normally | Answers::Stalled | Answers::OnlyRefusals => {}
         }
         if given.is_none() || given != wanted {
             return Ok(self.unauthorized(script.challenge));
+        }
+        while self.state().script.answers == Answers::OnlyRefusals {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         hyper::service::Service::call(&TowerToHyperService::new(mcp), request).await
     }

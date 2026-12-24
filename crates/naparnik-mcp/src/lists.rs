@@ -10,7 +10,6 @@ use naparnik_core::names;
 use rmcp::model::{PaginatedRequestParams, ServerCapabilities};
 use rmcp::service::{Peer, RoleClient, ServiceError};
 
-use crate::line::line;
 use crate::offers::{Argument, Offered, Prompt, Resource};
 use crate::server::{MAX_LIST_PAGES, Server};
 use crate::text;
@@ -28,15 +27,11 @@ pub(crate) const MAX_ADDRESS_CHARS: usize = 2000;
 const MAX_TEXT_CHARS: usize = 200;
 /// Longest name of a prompt in its command, in characters.
 const MAX_NAME_CHARS: usize = 80;
+/// Longest name of an argument on the screen, in characters.
+const MAX_ARGUMENT_CHARS: usize = 40;
 /// How long each list may take. It comes on top of the start timeout: a server that does not answer
 /// here has started all the same.
 const LIST_LIMIT: Duration = Duration::from_secs(5);
-
-/// The first of the texts that says something.
-fn first_line<'a>(texts: impl IntoIterator<Item = Option<&'a str>>) -> String {
-    let mut lines = texts.into_iter().flatten().map(|t| line(t, MAX_TEXT_CHARS));
-    lines.find(|line| !line.is_empty()).unwrap_or_default()
-}
 
 /// How the reading of a list ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,39 +124,6 @@ fn usable(address: &str) -> bool {
     is_address(address) && !address.contains('"')
 }
 
-fn resource(found: rmcp::model::Resource) -> Resource {
-    Resource {
-        name: first_line([found.title.as_deref(), Some(&found.name)]),
-        mime: first_line([found.mime_type.as_deref()]),
-        address: found.uri,
-        template: false,
-    }
-}
-
-fn template(found: rmcp::model::ResourceTemplate) -> Resource {
-    Resource {
-        name: first_line([found.title.as_deref(), Some(&found.name)]),
-        mime: first_line([found.mime_type.as_deref()]),
-        address: found.uri_template,
-        template: true,
-    }
-}
-
-fn prompt(found: rmcp::model::Prompt) -> Prompt {
-    let arguments = found.arguments.unwrap_or_default().into_iter();
-    let argument = |argument: rmcp::model::PromptArgument| Argument {
-        required: argument.required == Some(true),
-        name: argument.name,
-    };
-    Prompt {
-        typed: typed_name(&found.name),
-        about: first_line([found.description.as_deref(), found.title.as_deref()]),
-        // One more than counts tells that there are too many.
-        arguments: arguments.take(MAX_ARGUMENTS + 1).map(argument).collect(),
-        name: found.name,
-    }
-}
-
 /// The name of a prompt as a word of a command line: what cannot be typed or seen becomes `_`.
 fn typed_name(name: &str) -> String {
     let plain = |c: char| {
@@ -195,6 +157,51 @@ pub(crate) fn has_tools(peer: &Peer<RoleClient>) -> bool {
     capabilities(peer).tools.is_some()
 }
 
+/// What a server says about its resources and prompts, without its secrets. The names and addresses that
+/// are sent back to it stay as they are.
+impl Server {
+    /// The first of the texts that says something.
+    fn first_line<'a>(&self, texts: impl IntoIterator<Item = Option<&'a str>>) -> String {
+        let texts = texts.into_iter().flatten();
+        let mut lines = texts.map(|text| self.said_within(&text, MAX_TEXT_CHARS));
+        lines.find(|line| !line.is_empty()).unwrap_or_default()
+    }
+
+    fn resource(&self, found: rmcp::model::Resource) -> Resource {
+        Resource {
+            name: self.first_line([found.title.as_deref(), Some(&found.name)]),
+            mime: self.first_line([found.mime_type.as_deref()]),
+            address: found.uri,
+            template: false,
+        }
+    }
+
+    fn template(&self, found: rmcp::model::ResourceTemplate) -> Resource {
+        Resource {
+            name: self.first_line([found.title.as_deref(), Some(&found.name)]),
+            mime: self.first_line([found.mime_type.as_deref()]),
+            address: found.uri_template,
+            template: true,
+        }
+    }
+
+    fn prompt(&self, found: rmcp::model::Prompt) -> Prompt {
+        let arguments = found.arguments.unwrap_or_default().into_iter();
+        let argument = |argument: rmcp::model::PromptArgument| Argument {
+            required: argument.required == Some(true),
+            shown: self.said_within(&argument.name, MAX_ARGUMENT_CHARS),
+            name: argument.name,
+        };
+        Prompt {
+            typed: typed_name(&self.redact(&found.name)),
+            about: self.first_line([found.description.as_deref(), found.title.as_deref()]),
+            // One more than counts tells that there are too many.
+            arguments: arguments.take(MAX_ARGUMENTS + 1).map(argument).collect(),
+            name: found.name,
+        }
+    }
+}
+
 impl Server {
     /// What a list lacks because it could not be read to its end; `none`: it could not be read at all.
     fn missing<T>(&self, list: &List<T>, none: &str, part: &str) -> Option<String> {
@@ -224,9 +231,9 @@ impl Server {
             notes.push(text::resources_cut(MAX_RESOURCES, MAX_TEMPLATES));
         }
         offered.cut = resources.is_part() || templates.is_part();
-        let found = resources.items.into_iter().map(resource);
+        let found = resources.items.into_iter().map(|r| self.resource(r));
         offered.resources = found
-            .chain(templates.items.into_iter().map(template))
+            .chain(templates.items.into_iter().map(|t| self.template(t)))
             .collect();
         let before = offered.resources.len();
         offered.resources.retain(|r| usable(&r.address));
@@ -247,7 +254,7 @@ impl Server {
             notes.push(text::prompts_cut(MAX_PROMPTS));
         }
         offered.more_prompts = prompts.is_part();
-        let found = prompts.items.into_iter().map(prompt);
+        let found = prompts.items.into_iter().map(|p| self.prompt(p));
         let (mut whole, too_long): (Vec<_>, Vec<_>) =
             found.partition(|prompt| prompt.arguments.len() <= MAX_ARGUMENTS);
         if !too_long.is_empty() {

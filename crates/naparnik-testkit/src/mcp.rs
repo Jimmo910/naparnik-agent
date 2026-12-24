@@ -74,7 +74,9 @@ pub struct McpScript {
     pub offers: Option<usize>,
     /// What is wrong with their lists.
     pub lists: OfferLists,
-    /// These prompts too.
+    /// These resources too, listed first.
+    pub resources: Vec<rmcp::model::Resource>,
+    /// These prompts too, listed first.
     pub prompts: Vec<rmcp::model::Prompt>,
     /// The server has no tools and does not say that it has.
     pub no_tools: bool,
@@ -302,7 +304,11 @@ impl ServerHandler for ScriptedMcpServer {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let (items, next) = self.offer_page("resources", request, offers::resources)?;
+        let all = |extra| {
+            let own = self.script.resources.iter().cloned();
+            own.chain(offers::resources(extra)).collect()
+        };
+        let (items, next) = self.offer_page("resources", request, all)?;
         let mut result = ListResourcesResult::with_all_items(items);
         result.next_cursor = next;
         Ok(result)

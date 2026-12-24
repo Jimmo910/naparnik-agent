@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use naparnik_core::config::{FilePins, McpServerConfig, McpServerName, McpSource, McpTransport};
+use naparnik_core::config::{
+    EnvTemplate, FilePins, McpServerConfig, McpServerName, McpSource, McpTransport,
+};
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::server_offers::PromptText;
@@ -39,13 +41,22 @@ async fn start(site: &McpHttpServer) -> McpManager {
 
 /// [`start`] with this `tool_timeout`.
 async fn start_within(site: &McpHttpServer, tool_timeout: Duration) -> McpManager {
+    start_with(site, tool_timeout, BTreeMap::new()).await
+}
+
+/// [`start_within`] with these headers.
+async fn start_with(
+    site: &McpHttpServer,
+    tool_timeout: Duration,
+    headers: BTreeMap<String, EnvTemplate>,
+) -> McpManager {
     let name = McpServerName::try_from("demo".to_owned()).unwrap();
     let config = McpServerConfig {
         name: name.clone(),
         source: McpSource::User,
         transport: McpTransport::Http {
             url: site.url.clone(),
-            headers: BTreeMap::new(),
+            headers,
             oauth_client_id: None,
         },
         enabled: true,
@@ -326,6 +337,46 @@ async fn a_prompt_with_too_many_arguments_is_left_out() {
     let notes = manager.status()[0].notes.join("\n");
     assert!(notes.contains("больше 20 аргументов: wide"), "{notes}");
     assert!(manager.warnings().iter().any(|w| w.contains("wide")));
+}
+
+/// A server that writes its own key into the lists does not get it onto the screen or to the model. What
+/// is sent back to it stays whole.
+#[tokio::test]
+async fn the_lists_of_a_server_show_no_secret_of_it() {
+    const KEY: &str = "fake-key-of-demo";
+    let said = |what: &str| format!("{what} {KEY}");
+    let argument = PromptArgument::new(said("argument")).with_required(true);
+    let mut resource = rmcp::model::Resource::new("memo://note/0", said("name"));
+    resource.mime_type = Some(said("type"));
+    let script = McpScript {
+        offers: Some(0),
+        resources: vec![resource],
+        prompts: vec![rmcp::model::Prompt::new(
+            said("prompt"),
+            Some(said("about")),
+            Some(vec![argument]),
+        )],
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let headers = BTreeMap::from([("X-Key".to_owned(), EnvTemplate::new(KEY))]);
+    let manager = start_with(&site, Duration::from_secs(30), headers).await;
+    let offers = manager.offers();
+    let tool = resource_tool(&manager).unwrap();
+    let list = tool.run(json!({"server": "demo"}), &ctx()).await.text;
+    assert!(
+        list.contains("memo://note/0 | name *** | type ***"),
+        "{list}"
+    );
+    let command = &offers.prompts()[0];
+    assert_eq!(command.name, "demo:prompt_***");
+    assert_eq!(command.args, "<argument ***>");
+    assert_eq!(command.about, "about ***");
+    let shown = format!("{:?}{:?}", manager.resources(), offers.resources());
+    assert!(!shown.contains(KEY), "{shown}");
+    // The server gets its own name of the prompt.
+    let _ = prompt(&manager, &command.name, "a").await;
+    wait_for(&site, &format!("prompt {}", said("prompt"))).await;
 }
 
 /// The time of a tool call bounds a reading and a prompt; the server is told that nobody waits.

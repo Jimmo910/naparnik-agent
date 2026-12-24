@@ -1,6 +1,7 @@
 //! One configured server: starting it (child process or HTTP), its state, restarts after a crash
 //! (at most [`MAX_RESTARTS`] per session), and stopping it with its whole process tree.
 
+mod attempt;
 mod remote;
 mod texts;
 
@@ -348,9 +349,8 @@ impl Server {
     /// [`Self::start`] on the connection `conn`, which stays as it is while this runs and when it is
     /// dropped or fails.
     async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
-        let started = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
-        let result = match started {
-            Ok(Ok((live, tools))) => {
+        let result = match self.attempt(conn).await {
+            Some(Ok((live, tools))) => {
                 let (peer, id) = (live.peer(), live.id);
                 let mut warnings = self.went_live(conn, live, &tools);
                 // Whoever gives this up has a working server, and its lists come all the same.
@@ -358,12 +358,12 @@ impl Server {
                 warnings.extend(of_lists.unwrap_or_default());
                 return Ok(warnings);
             }
-            Ok(Err(error)) if error.sign_in => {
+            Some(Err(error)) if error.sign_in => {
                 self.sign_in_needed(conn);
                 return Err(text::needs_sign_in(self.name()));
             }
-            Ok(Err(error)) => error.screen,
-            Err(_) => text::start_timeout(self.config.startup_timeout.as_secs()),
+            Some(Err(error)) => error.screen,
+            None => text::start_timeout(self.config.startup_timeout.as_secs()),
         };
         // The child of a start that failed or timed out is not left running.
         self.kill_child();
@@ -399,23 +399,22 @@ impl Server {
             Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
             _ => return Err(self.down_texts()),
         }
-        let restarted = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
-        match restarted {
-            Ok(Ok((live, tools))) => {
+        match self.attempt(&mut conn).await {
+            Some(Ok((live, tools))) => {
                 let (peer, id) = (live.peer(), live.id);
                 self.went_live(&mut conn, live, &tools);
                 // The call does not wait for the lists; `/mcp` shows what is wrong with them.
                 drop(self.start_lists(&peer, id));
                 Ok((peer, id))
             }
-            Ok(Err(error)) if error.sign_in => {
+            Some(Err(error)) if error.sign_in => {
                 self.sign_in_needed(&mut conn);
                 Err((error.model, error.screen))
             }
-            Ok(Err(error)) => Err(self
+            Some(Err(error)) => Err(self
                 .restart_failed(&mut conn, &error.screen, &error.model)
                 .await),
-            Err(_) => Err(self
+            None => Err(self
                 .restart_failed(&mut conn, text::START_TIMEOUT, model_text::START_TIMEOUT)
                 .await),
         }
