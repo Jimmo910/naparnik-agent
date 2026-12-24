@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use naparnik_core::config::{EnvTemplate, McpSource, McpTransport};
 use naparnik_core::tool::{MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutcome, ToolRegistry};
-use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn};
+use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn, SignedOut};
 use naparnik_testkit::mcp::McpScript;
 use naparnik_testkit::mcp::offers::SLOW_RESOURCE;
 use naparnik_testkit::oauth::{
@@ -334,7 +334,7 @@ async fn the_servers_of_one_address_share_the_sign_in() {
     sign_in(&manager).await.unwrap();
     assert_eq!(states(&manager), [true, true]);
     assert_eq!(manager.tools().len(), 22);
-    assert_eq!(manager.sign_out("another").await, Ok(true));
+    assert_eq!(manager.sign_out("another").await, Ok(SignedOut::Removed));
     assert_eq!(states(&manager), [false, false]);
 }
 
@@ -621,10 +621,10 @@ async fn logout_forgets_the_sign_in() {
     let tmp = tempfile::tempdir().unwrap();
     let site = site().await;
     let manager = start(server("demo", &site.url, None), tmp.path()).await;
-    assert_eq!(manager.sign_out("demo").await, Ok(false));
+    assert_eq!(manager.sign_out("demo").await, Ok(SignedOut::NothingToDo));
     sign_in(&manager).await.unwrap();
     let begun = echo_tool(&manager);
-    assert_eq!(manager.sign_out("demo").await, Ok(true));
+    assert_eq!(manager.sign_out("demo").await, Ok(SignedOut::Removed));
     assert!(stored(tmp.path()).is_empty());
     assert_eq!(state(&manager), needs_sign_in());
     let calls = count(&site, "call echo");
@@ -638,7 +638,108 @@ async fn logout_forgets_the_sign_in() {
     // A sign-in can be removed from a server that may not start, too.
     let mut off = server("demo", &site.url, None);
     off.enabled = false;
-    assert_eq!(prepare(off, tmp.path()).sign_out("demo").await, Ok(true));
+    let end = prepare(off, tmp.path()).sign_out("demo").await;
+    assert_eq!(end, Ok(SignedOut::Removed));
+    assert!(stored(tmp.path()).is_empty());
+}
+
+/// `naparnik mcp logout` in a terminal, while a session is connected.
+async fn log_out_in_a_terminal(site: &OAuthMcpServer, dir: &Path) {
+    let terminal = prepare(server("demo", &site.url, None), dir);
+    assert_eq!(terminal.sign_out("demo").await, Ok(SignedOut::Removed));
+}
+
+/// The way of a logout from the terminal into a running session: with a call, with a reading, with `/mcp`
+/// or with `/mcp logout`. The server is not asked, so it does not matter what it says without a sign-in.
+#[tokio::test]
+async fn a_logout_made_elsewhere_disconnects_the_session() {
+    for by in ["call", "reading", "/mcp", "/mcp logout"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (site, session) = with_offers(tmp.path()).await;
+        let begun = echo_tool(&session);
+        log_out_in_a_terminal(&site, tmp.path()).await;
+        site.script(|script| {
+            script.metadata = Metadata::Failing;
+            script.challenge = Challenge::Missing;
+        });
+        match by {
+            "call" => {
+                let out = call(&begun).await;
+                assert_eq!(out.status, ToolOutcome::Error);
+                assert!(out.text.contains("the call was not made"), "{}", out.text);
+                assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+            }
+            "reading" => {
+                let offers = session.offers();
+                let read = offers.attach("@demo:memo://readme", 1000).await;
+                assert!(read.text.contains("/mcp login demo"), "{read:?}");
+            }
+            "/mcp" => session.pick_up_sign_ins().await,
+            _ => {
+                let end = session.sign_out("demo").await;
+                assert_eq!(end, Ok(SignedOut::Disconnected));
+            }
+        }
+        assert_eq!(state(&session), needs_sign_in(), "{by}");
+        assert!(session.tools().is_empty(), "{by}");
+        assert_eq!(count(&site, "call echo"), 0);
+        let again = session.sign_out("demo").await;
+        assert_eq!(again, Ok(SignedOut::NothingToDo), "{by}");
+
+        // The next sign-in in a terminal is picked up as ever.
+        site.script(|script| script.metadata = Metadata::Published);
+        let terminal = prepare(server("demo", &site.url, None), tmp.path());
+        sign_in(&terminal).await.unwrap();
+        assert_eq!(call(&begun).await.status, ToolOutcome::Ok, "{by}");
+        assert_eq!(state(&session), McpServerState::Running, "{by}");
+    }
+}
+
+/// A logout and a new sign-in in a terminal, before the session looks: it is signed in.
+#[tokio::test]
+async fn a_sign_in_replaced_elsewhere_is_no_logout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&session).await.unwrap();
+    log_out_in_a_terminal(&site, tmp.path()).await;
+    sign_in(&prepare(server("demo", &site.url, None), tmp.path()))
+        .await
+        .unwrap();
+    session.pick_up_sign_ins().await;
+    assert_eq!(state(&session), McpServerState::Running);
+    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    // The token is of a new client: the session connects anew.
+    site.expire_access();
+    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    assert_eq!(state(&session), McpServerState::Running);
+}
+
+/// A logout in a terminal while the session refreshes its token: it waits for the new token to be stored
+/// and removes that.
+#[tokio::test]
+async fn a_logout_during_a_refresh_is_not_undone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&session).await.unwrap();
+    site.expire_access();
+    site.script(|script| script.tokens_wait = true);
+    let logout = async {
+        while count(&site, "token refresh_token") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut logout = std::pin::pin!(log_out_in_a_terminal(&site, tmp.path()));
+        let early = Duration::from_millis(200);
+        assert!(tokio::time::timeout(early, &mut logout).await.is_err());
+        site.script(|script| script.tokens_wait = false);
+        logout.await;
+    };
+    // How the call ends depends on which of the two is faster.
+    let _ = tokio::join!(echo(&session), logout);
+    assert!(stored(tmp.path()).is_empty());
+    session.pick_up_sign_ins().await;
+    assert_eq!(state(&session), needs_sign_in());
     assert!(stored(tmp.path()).is_empty());
 }
 
@@ -677,7 +778,7 @@ async fn a_server_that_waits_for_a_sign_in_offers_nothing() {
     assert!(whole.1.0 > 0 && whole.1.2 > 0 && whole.1.3 > 0);
     for by_the_user in [true, false] {
         if by_the_user {
-            assert_eq!(manager.sign_out("demo").await, Ok(true));
+            assert_eq!(manager.sign_out("demo").await, Ok(SignedOut::Removed));
         } else {
             site.revoke();
             assert_eq!(echo(&manager).await.status, ToolOutcome::Error);
@@ -717,7 +818,7 @@ async fn a_logout_ends_the_calls_under_way() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        assert_eq!(manager.sign_out("demo").await, Ok(true));
+        assert_eq!(manager.sign_out("demo").await, Ok(SignedOut::Removed));
     };
     let all = async {
         tokio::join!(
@@ -756,7 +857,7 @@ async fn a_logout_ends_a_sign_in_under_way() {
     let address = address.await.unwrap();
     let second = error_of(sign_in(&manager).await);
     assert!(second.contains("уже идёт"), "{second}");
-    assert_eq!(manager.sign_out("demo").await, Ok(false));
+    assert_eq!(manager.sign_out("demo").await, Ok(SignedOut::NothingToDo));
     assert!(error_of(login.await.unwrap()).contains("logout"));
     let back = answer_of_the_user(&address).await.unwrap();
     assert!(get(&back).await.is_err());

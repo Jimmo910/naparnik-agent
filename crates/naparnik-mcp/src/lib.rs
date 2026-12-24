@@ -62,7 +62,7 @@ use roots::Roots;
 pub use server::{MAX_RESTARTS, McpServerState};
 use server::{Server, StartContext};
 use sign_in::Turns;
-pub use sign_in::{SignInError, SignedIn};
+pub use sign_in::{SignInError, SignedIn, SignedOut};
 pub use tool::{
     MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, schema_chars,
     tool_name,

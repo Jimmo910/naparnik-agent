@@ -45,6 +45,8 @@ pub struct OAuthScript {
     pub token_endpoint: Option<String>,
     /// No tokens; the error quotes everything that was sent.
     pub quoting: bool,
+    /// The token endpoint does not answer until this changes.
+    pub tokens_wait: bool,
     /// What `/mcp` does with a request, whoever asks.
     pub answers: Answers,
     /// What a 401 of `/mcp` says about the way to sign in.
@@ -106,6 +108,7 @@ impl Default for OAuthScript {
             expires_in: 3600,
             token_endpoint: None,
             quoting: false,
+            tokens_wait: false,
             answers: Answers::Normally,
             challenge: Challenge::Full,
             tools: McpScript::default(),
@@ -303,7 +306,7 @@ impl Site {
                 request.uri().query().unwrap_or_default().as_bytes(),
             )),
             (&Method::POST, "/register") => self.register(&body_of(request).await),
-            (&Method::POST, "/token") => self.token(&fields(&body_of(request).await)),
+            (&Method::POST, "/token") => self.token(&fields(&body_of(request).await)).await,
             _ => answer(404, &[], String::new()),
         })
     }
@@ -415,9 +418,12 @@ impl Site {
         redirect(302, url.as_str())
     }
 
-    fn token(&self, form: &[(String, String)]) -> Answer {
+    async fn token(&self, form: &[(String, String)]) -> Answer {
         let grant = field(form, "grant_type");
         self.log.push(&format!("token {grant}"));
+        while self.state().script.tokens_wait {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let mut state = self.state();
         let (client, verifier) = (field(form, "client_id"), field(form, "code_verifier"));
         if !verifier.is_empty() {

@@ -102,7 +102,8 @@ impl Server {
         // Before the sign-in is read: a newer one written meanwhile counts as not tried.
         let mark = self.stored_mark();
         let signed_in = self.stored_sign_in(url).await?;
-        self.set_tried_sign_in(mark.filter(|_| signed_in.is_some()));
+        let with_sign_in = signed_in.is_some();
+        self.set_tried_sign_in(mark.filter(|_| with_sign_in));
         let served = match signed_in {
             Some(signed_in) => {
                 let transport = StreamableHttpClientTransport::with_client(signed_in, config);
@@ -114,7 +115,7 @@ impl Server {
             }
         };
         match served {
-            Ok(service) => Ok(self.live(service)),
+            Ok(service) => Ok(self.live(service, with_sign_in)),
             Err(error) => {
                 let refusal = Refusal::at_start(&error);
                 let error = format!("{}: {}", text::CONNECT_FAILED, self.said(&error));
@@ -244,6 +245,27 @@ impl Server {
         stored.is_some() && stored != *tried
     }
 
+    /// Whether the sign-in of `conn` was removed meanwhile, by another `naparnik` or `naparnik mcp logout`;
+    /// the server is disconnected then and waits for a sign-in. One that was replaced is not removed.
+    pub(super) fn signed_out_elsewhere(&self, conn: &mut Conn) -> bool {
+        let with_sign_in = match conn {
+            Conn::Live(live) => live.signed_in,
+            Conn::Due => true,
+            _ => false,
+        };
+        if !with_sign_in {
+            return false;
+        }
+        let (Some(records), Some(address)) = (self.records(), self.sign_in_address()) else {
+            return false;
+        };
+        let gone = records.has_none(&address);
+        if gone {
+            self.sign_in_needed(conn);
+        }
+        gone
+    }
+
     /// There is a sign-in to connect with; the connection before it. Nothing here waits, so whoever gives
     /// up the connection that follows leaves this state.
     pub(super) fn connection_due(&self, conn: &mut Conn) -> Conn {
@@ -253,13 +275,16 @@ impl Server {
     }
 
     /// Connects now if the next call would because of a sign-in: after one made elsewhere, or when the
-    /// connection after a sign-in was given up or failed.
+    /// connection after a sign-in was given up or failed. Disconnects after a logout made elsewhere.
     pub(crate) async fn pick_up(self: &Arc<Self>) {
         if self.sign_in_address().is_none() {
             // Not a server to sign in to: a restart that holds its connection is not waited for.
             return;
         }
         let mut conn = self.conn.lock().await;
+        if self.signed_out_elsewhere(&mut conn) {
+            return;
+        }
         match *conn {
             Conn::Due => {}
             Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
@@ -296,6 +321,12 @@ impl Server {
             live.stop().await;
         }
         self.start_on(&mut conn).await
+    }
+
+    /// A logout that finds no stored sign-in: `true` if this session still had one and is disconnected now.
+    pub(crate) async fn drop_removed_sign_in(&self) -> bool {
+        let mut conn = self.conn.lock().await;
+        self.signed_out_elsewhere(&mut conn)
     }
 
     /// The sign-in was removed.

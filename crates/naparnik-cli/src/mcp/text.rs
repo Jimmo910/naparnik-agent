@@ -60,6 +60,13 @@ pub fn signed_out(server: &str) -> String {
          отзовите доступ в его настройках."
     )
 }
+/// Another program has removed the sign-in, the session still used it.
+pub fn signed_out_before(server: &str) -> String {
+    format!(
+        "Сохранённый вход на сервер {server} уже был удалён, например командой logout в терминале. \
+         Теперь и эта сессия отключена от сервера."
+    )
+}
 pub fn not_signed_in(server: &str) -> String {
     format!("Сохранённого входа на сервер {server} нет")
 }

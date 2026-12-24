@@ -95,6 +95,8 @@ pub(crate) struct Live {
     service: RunningService<RoleClient, Client>,
     /// Tells it from the connections before and after it.
     id: usize,
+    /// It was made with the stored sign-in.
+    signed_in: bool,
 }
 
 impl Live {
@@ -379,12 +381,15 @@ impl Server {
     }
 
     /// The connection to call on, with its [`Live::id`]: the live one, a restart after a crash (at most
-    /// [`MAX_RESTARTS`] per session), or a new one when somebody has signed in meanwhile.
-    /// The error is `(model, screen)`: the call's result and its display.
+    /// [`MAX_RESTARTS`] per session), or a new one when somebody has signed in meanwhile. None when
+    /// somebody has signed out. The error is `(model, screen)`: the call's result and its display.
     pub(crate) async fn peer(
         self: &Arc<Self>,
     ) -> Result<(Peer<RoleClient>, usize), (String, String)> {
         let mut conn = self.conn.lock().await;
+        if self.signed_out_elsewhere(&mut conn) {
+            return Err(self.down_texts());
+        }
         if let Conn::Live(live) = &*conn {
             if !live.is_closed() {
                 return Ok((live.peer(), live.id));
@@ -587,7 +592,7 @@ impl Server {
                     .serve((stdout, stdin))
                     .await
                     .map_err(|e| format!("{}: {}", text::CONNECT_FAILED, self.said(&e)))?;
-                self.live(service)
+                self.live(service, false)
             }
             McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
         };
@@ -601,9 +606,13 @@ impl Server {
         }
     }
 
-    fn live(&self, service: RunningService<RoleClient, Client>) -> Live {
+    fn live(&self, service: RunningService<RoleClient, Client>, signed_in: bool) -> Live {
         let id = self.connections.fetch_add(1, Ordering::Relaxed);
-        Live { service, id }
+        Live {
+            service,
+            id,
+            signed_in,
+        }
     }
 }
 
