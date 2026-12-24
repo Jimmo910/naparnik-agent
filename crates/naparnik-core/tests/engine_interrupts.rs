@@ -63,7 +63,8 @@ async fn interrupt_when_idle_is_ignored_and_interrupt_during_the_stream_stops_it
     // No calls were pending: nothing is sent to close.
     assert_eq!(h.sent().len(), 1);
 
-    // The unfinished message is not stored: the next question hangs on the user echo.
+    // The program knows no later message: the next question is sent under the user echo, and the
+    // service puts it behind what it kept.
     h.input("два");
     let events = h.turn().await;
     assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));

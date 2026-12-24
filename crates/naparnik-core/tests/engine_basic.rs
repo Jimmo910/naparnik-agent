@@ -361,7 +361,8 @@ async fn error_mid_stream_ends_the_turn_and_the_next_input_works() {
     h.input("два");
     let events = h.turn().await;
     assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
-    // The unfinished assistant message was not stored: the leaf is the user echo.
+    // The program knows no later message: the next one is sent under the user echo, and the
+    // service puts it behind what it kept.
     assert_eq!(
         h.sent(),
         vec![h.user(None, "раз"), h.user(Some("u1"), "два")]

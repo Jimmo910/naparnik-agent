@@ -222,11 +222,11 @@ fn is_answer(message: &ConversationMessage) -> bool {
         })
 }
 
+/// Empty arguments are not whole, unlike `{}`: the name of a call comes before its arguments, so a
+/// cut may leave a call that has none yet, and it must not run as if it had asked for none.
 fn is_whole_call(call: &ToolCallChunk) -> bool {
     let filled = |field: &Option<String>| field.as_ref().is_some_and(|value| !value.is_empty());
-    let whole = |arguments: &str| {
-        arguments.trim().is_empty() || serde_json::from_str::<serde_json::Value>(arguments).is_ok()
-    };
+    let whole = |arguments: &str| serde_json::from_str::<serde_json::Value>(arguments).is_ok();
     filled(&call.id)
         && call.function.as_ref().is_some_and(|function| {
             filled(&function.name) && function.arguments.as_deref().is_some_and(whole)
@@ -316,6 +316,9 @@ mod tests {
         assert_eq!(uuids(&sent_question(Some("a1")), &list), found(&[]));
         let list = [question("u1"), call(r#"{"path":"a"}"#)];
         assert_eq!(uuids(&sent_question(Some("u1")), &list), found(&["a1"]));
+        // A call that asks for nothing says so.
+        let list = [question("u1"), call("{}")];
+        assert_eq!(uuids(&sent_question(Some("u1")), &list), found(&["a1"]));
         // The status of an accepted server call is the one its result got.
         let list = [result("error"), answer("a1", "t1")];
         let accepted = sent_result(ToolStatus::Accepted);
@@ -331,6 +334,9 @@ mod tests {
             vec![question("u1")],
             vec![question("u1"), empty],
             vec![question("u1"), call(r#"{"path":"#)],
+            // Cut right behind the name of the call.
+            vec![question("u1"), call("")],
+            vec![question("u1"), call(" \n")],
             // Two answers, and an answer that somebody has gone on from.
             vec![question("u1"), answer("a1", "u1"), answer("a2", "u1")],
             vec![
