@@ -317,6 +317,66 @@ const ENV_VARS: &[(&str, &str)] = &[
     ("PLAIN_SETTING", "plain-value"),
 ];
 
+/// Set in the test binary started again with [`MISSING`] as `LD_PRELOAD`.
+const LOADER_CHILD: &str = "NAPARNIK_BWRAP_LOADER_TEST_CHILD";
+/// A library that is not there: the loader of glibc complains about it once for each program that
+/// starts with the variable, and goes on.
+const MISSING: &str = "/nonexistent/naparnik-test.so";
+
+/// The programs of the sandbox start without the variables of the loader: the one complaint comes
+/// from the command inside, as many as without the sandbox, and the command sees the value.
+#[tokio::test]
+async fn the_variables_of_the_loader_reach_only_the_command_under_bwrap() {
+    if std::env::var_os(LOADER_CHILD).is_none() {
+        let name = "the_variables_of_the_loader_reach_only_the_command_under_bwrap";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(LOADER_CHILD, "1")
+            .env("LD_PRELOAD", MISSING)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.contains(ENV_CHILD_OK) || text.contains("skipped: no bwrap"),
+            "the child did not run: {text}"
+        );
+        return;
+    }
+    let Some(backend) = backend() else { return };
+    let (_tmp, _project, mut ctx) = setup(backend);
+    // The backend as the program makes it, with the variables of this process.
+    let policy = SandboxPolicy::clone(&ctx.sandbox.policy());
+    let sandbox = naparnik_tools::command::command_sandbox(SandboxMode::Required, policy);
+    ctx.sandbox = Arc::new(sandbox);
+    assert!(ctx.sandbox.is_active(), "{}", ctx.sandbox.status_line());
+    let args = json!({"command": "echo \"value=$LD_PRELOAD\"", "timeout_sec": 10});
+    let inside = RunCommand.run(args, &ctx).await;
+    ctx.unsandboxed = true;
+    let args = json!({"command": "echo \"value=$LD_PRELOAD\"", "timeout_sec": 10,
+                      "unsandboxed": true, "reason": "r"});
+    let plain = RunCommand.run(args, &ctx).await;
+    let complaints = |text: &str| text.matches("cannot be preloaded").count();
+    if cfg!(target_env = "gnu") {
+        assert_eq!(complaints(&plain.text), 1, "{}", plain.text);
+    }
+    let value = format!("value={MISSING}");
+    for out in [&inside, &plain] {
+        assert!(out.text.contains(&value), "{}", out.text);
+    }
+    assert_eq!(
+        complaints(&inside.text),
+        complaints(&plain.text),
+        "{}",
+        inside.text
+    );
+    println!("{ENV_CHILD_OK}");
+}
+
 /// Under the real bwrap: the hidden variables (and the program's key variable) are not in the
 /// command's environment, the one named in `env_pass` and an ordinary one are; no process
 /// the command can see (`/proc/*/environ`, `/proc/1` included) has the key of this process.

@@ -1077,7 +1077,8 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\nexec \"$@\"\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::join_paths([dir.path(), Path::new("/usr/bin")]).unwrap();
-        let backend = crate::sandbox::platform_backend(Some(&path), &[], Vec::new(), None);
+        let platform = crate::sandbox::platform_backend;
+        let backend = platform(Some(&path), &[], Vec::new(), None, Vec::new());
         assert_eq!(backend.name(), "seatbelt");
         let argv = backend.wrap(&sample(), &["true".to_owned()]).unwrap();
         assert_eq!(argv[0], "/usr/bin/sandbox-exec");

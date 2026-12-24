@@ -49,6 +49,8 @@
 //!   namespace ([`seccomp`]: `/bin/sh` opens the filter for `bwrap`);
 //! - where the kernel has Landlock, the command is started through our own program, which first
 //!   forbids itself every write outside the write roots ([`landlock`]: named pipes too);
+//! - `bwrap` and the programs before and after it start without the variables of the dynamic
+//!   loader (`LD_*` and the like); the command gets them ([`super::loader_env`]);
 //! - `--unshare-pid` + `--die-with-parent`: when `bwrap` is killed (timeout, cancel: the process
 //!   group of `process`), its PID 1 dies and the kernel kills every process of the sandbox, also
 //!   those `--new-session` (against `TIOCSTI` on the terminal) moved out of the group.
@@ -78,9 +80,10 @@ pub mod mountinfo;
 mod private_tmp;
 pub mod repo_watch;
 pub mod seccomp;
+mod settled;
 pub mod view;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -93,11 +96,12 @@ pub use guards::{
 };
 pub use private_tmp::{PRIVATE_DIRS, PrivateTmp, TmpProblem};
 pub use repo_watch::{RepoEvent, RepoWatch};
+use settled::settled;
 use view::View;
 
 use super::{
     Availability, ProbeRunner, ProjectScan, SandboxBackend, SandboxError, SandboxNotice,
-    SandboxPolicy, ScanLimits, SecretsCache, probe_failure,
+    SandboxPolicy, ScanLimits, SecretsCache, loader_env, probe_failure,
 };
 use crate::text;
 
@@ -164,6 +168,8 @@ pub struct BwrapBackend {
     path_dirs: Vec<PathBuf>,
     /// The second layer ([`landlock`]).
     landlock: Arc<landlock::Layer>,
+    /// Variables of this process for the commands alone ([`loader_env`]).
+    loader_vars: Vec<(String, OsString)>,
 }
 
 /// The policy resolved against the file system at spawn time: what [`bwrap_args`] mounts.
@@ -236,7 +242,16 @@ impl BwrapBackend {
             refuses: Arc::default(),
             path_dirs: Vec::new(),
             landlock: Arc::default(),
+            loader_vars: Vec::new(),
         }
+    }
+
+    /// The same backend giving commands the variables `vars` of the dynamic loader, which its own
+    /// programs start without ([`loader_env`]).
+    #[must_use]
+    pub fn with_loader_vars(mut self, vars: Vec<(String, OsString)>) -> Self {
+        self.loader_vars = loader_env::carried(vars);
+        self
     }
 
     /// The same backend with the Landlock layer, applied by our own program `program`.
@@ -439,20 +454,6 @@ impl BwrapBackend {
     }
 }
 
-impl BwrapMounts {
-    /// Every path to mount is still there.
-    fn all_there(&self) -> bool {
-        self.write_roots
-            .iter()
-            .chain(&self.guards)
-            .chain(&self.read_only)
-            .chain(&self.hidden_files)
-            .chain(&self.hidden_dirs)
-            .chain(&self.view.shown)
-            .all(|path| path.symlink_metadata().is_ok())
-    }
-}
-
 /// The refusal for a start in `mounts` that did not end in time. No other program is started after
 /// it, so nobody knows whether `bwrap` works, and "unavailable" would mean no isolation in mode
 /// `auto`.
@@ -467,17 +468,6 @@ fn hung(mounts: &BwrapMounts, why: String) -> SandboxError {
 /// `bwrap` does not work here: `why` it did not start.
 fn does_not_start(why: &str) -> Availability {
     Availability::Unavailable(format!("{}: {why}", text::BWRAP_PROBE_FAILED))
-}
-
-/// The mounts `resolve` finds; once more when one of their paths is gone by then (another
-/// program's socket, or its whole directory): `bwrap` would fail the command.
-fn settled(resolve: impl Fn() -> BwrapMounts) -> BwrapMounts {
-    let mounts = resolve();
-    if mounts.all_there() {
-        mounts
-    } else {
-        resolve()
-    }
 }
 
 impl SandboxBackend for BwrapBackend {
@@ -536,11 +526,22 @@ impl SandboxBackend for BwrapBackend {
         let started = argv.first().map(Path::new);
         let mounts = settled(|| self.mounts_now(policy, &scan, &session, started));
         guards::within_limit(&mounts, MAX_MOUNTS)?;
-        let args = bwrap_args(program, &mounts, &self.landlock.command(&mounts, argv))?;
+        let argv = loader_env::restore(&self.loader_vars, policy, argv);
+        let args = bwrap_args(program, &mounts, &self.landlock.command(&mounts, &argv))?;
         if policy.network {
             return Ok(args);
         }
         seccomp::with_filter(args, &seccomp::file_in(&session, self.arch)?)
+    }
+
+    /// Those of the dynamic loader: `/bin/sh`, `bwrap` and our own program start before the sandbox
+    /// is complete.
+    fn keeps_from_launcher(&self, name: &str) -> bool {
+        loader_env::is_loader_env(name)
+    }
+
+    fn launcher_env(&self, policy: &SandboxPolicy) -> Vec<(String, OsString)> {
+        loader_env::launcher_env(&self.loader_vars, policy)
     }
 
     /// [`preflight`], without the network a socket filter for this processor ([`seccomp`]), and what

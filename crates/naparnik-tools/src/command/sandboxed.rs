@@ -4,7 +4,9 @@
 //! `process`), and the one decision on the child's environment ([`Launch::scrub_env`]): the
 //! program's key variables are removed from every command; under the sandbox also the variables
 //! the policy hides (sockets of agents, buses and displays outside the sandbox, credentials by
-//! name: [`naparnik_core::sandbox::is_hidden_env`], minus `[sandbox] env_pass`). A command run
+//! name: [`naparnik_core::sandbox::is_hidden_env`], minus `[sandbox] env_pass`) and those the
+//! programs of the sandbox must start without; the command gets the latter back inside
+//! ([`naparnik_core::sandbox::loader_env`]). A command run
 //! without the sandbox (off, unavailable in `auto`, approved `unsandboxed`) keeps them: it can
 //! read the same credentials from the user's files anyway.
 
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use naparnik_core::protocol::Event;
-use naparnik_core::sandbox::{CommandWatch, Prepared, Refusal, SandboxPolicy};
+use naparnik_core::sandbox::{CommandSandbox, CommandWatch, Prepared, Refusal};
 use naparnik_core::tool::ToolContext;
 use tokio::task::JoinError;
 
@@ -30,11 +32,13 @@ pub(crate) enum Launch {
     /// The program as before (no sandbox: off, unavailable in `auto`, or approved unsandboxed).
     Plain,
     /// The wrapped argument list (the command under the sandbox), the variables of this
-    /// process the command does not inherit there, the session's directory as the command sees
+    /// process the command does not inherit there, those the start gets besides
+    /// ([`CommandSandbox::launcher_env`]), the session's directory as the command sees
     /// it, and the sandbox's watch of the command ([`Launch::finish`]).
     Wrapped {
         argv: Vec<String>,
         hidden_env: Vec<String>,
+        launcher_env: Vec<(String, OsString)>,
         session_dir: Option<PathBuf>,
         watch: Option<CommandWatch>,
     },
@@ -55,6 +59,14 @@ impl Launch {
             names.extend(hidden_env.iter().map(String::as_str));
         }
         names
+    }
+
+    /// For [`process::Request::launcher_env`].
+    pub(crate) fn launcher_env(&self) -> &[(String, OsString)] {
+        match self {
+            Self::Wrapped { launcher_env, .. } => launcher_env,
+            Self::Plain | Self::Refused(_) => &[],
+        }
     }
 
     /// For [`process::Request::session_dir`].
@@ -84,19 +96,19 @@ impl Launch {
     }
 }
 
-/// The variables of this process that `policy` hides from what runs in the sandbox (also for the
-/// MCP servers there).
-pub fn hidden_variables(policy: &SandboxPolicy) -> Vec<String> {
-    hidden_env(policy, process::env_vars().map(|(name, _)| name))
+/// The variables of this process that what `sandbox` starts must not inherit (also for the MCP
+/// servers there).
+pub fn hidden_variables(sandbox: &CommandSandbox) -> Vec<String> {
+    hidden_env(sandbox, process::env_vars().map(|(name, _)| name))
 }
 
-/// The names among `names` that `policy` hides from a sandboxed command. A name that is not
-/// UTF-8 cannot match the (ASCII) rules of [`SandboxPolicy::hides_env`] by its readable part
+/// The names among `names` that `sandbox` keeps from what it starts. A name that is not
+/// UTF-8 cannot match the (ASCII) rules of [`CommandSandbox::hides_env`] by its readable part
 /// only and is left as it is.
-fn hidden_env(policy: &SandboxPolicy, names: impl Iterator<Item = OsString>) -> Vec<String> {
+fn hidden_env(sandbox: &CommandSandbox, names: impl Iterator<Item = OsString>) -> Vec<String> {
     names
         .filter_map(|name| name.into_string().ok())
-        .filter(|name| policy.hides_env(name))
+        .filter(|name| sandbox.hides_env(name))
         .collect()
 }
 
@@ -113,7 +125,8 @@ pub(crate) async fn launch(ctx: &ToolContext, program: Program<'_>) -> Launch {
     }
     match prepare(ctx, argv_of(program)).await {
         Prepared::Wrapped(argv) => Launch::Wrapped {
-            hidden_env: hidden_variables(&ctx.sandbox.policy()),
+            hidden_env: hidden_variables(&ctx.sandbox),
+            launcher_env: ctx.sandbox.launcher_env(),
             argv,
             session_dir: ctx.sandbox.session_dir(),
             watch: Some(ctx.sandbox.command_starts()),
@@ -199,7 +212,7 @@ pub(crate) mod tests {
 
     use naparnik_core::config::SandboxMode;
     use naparnik_core::sandbox::{
-        Availability, CommandSandbox, ProbeRunner, SandboxBackend, SandboxError, SandboxPolicy,
+        Availability, ProbeRunner, SandboxBackend, SandboxError, SandboxPolicy, bwrap::BwrapBackend,
     };
     use tokio::sync::mpsc;
 
@@ -295,6 +308,9 @@ pub(crate) mod tests {
             env_pass: vec!["PASSED_TOKEN".to_owned()],
             ..SandboxPolicy::default()
         };
+        let backend = Arc::new(EnvBackend { available: true });
+        let runner = &crate::command::SystemProbeRunner;
+        let sandbox = CommandSandbox::new(SandboxMode::Auto, policy, backend, runner);
         let names = [
             "PATH",
             "SSH_AUTH_SOCK",
@@ -305,7 +321,7 @@ pub(crate) mod tests {
             "HOME",
         ]
         .map(OsString::from);
-        let hidden = hidden_env(&policy, names.into_iter());
+        let hidden = hidden_env(&sandbox, names.into_iter());
         assert_eq!(
             hidden,
             ["SSH_AUTH_SOCK", "DISPLAY", "CI_TOKEN", "AWS_REGION"]
@@ -313,6 +329,7 @@ pub(crate) mod tests {
         let wrapped = Launch::Wrapped {
             argv: vec!["true".to_owned()],
             hidden_env: hidden,
+            launcher_env: Vec::new(),
             session_dir: None,
             watch: None,
         };
@@ -323,6 +340,29 @@ pub(crate) mod tests {
             ["SSH_AUTH_SOCK", "DISPLAY", "CI_TOKEN", "AWS_REGION"]
         );
         assert_eq!(Launch::Plain.scrub_env(), process::SCRUBBED_ENV);
+    }
+
+    /// The start of bwrap has none of the loader's variables; their values go under other names.
+    /// Another sandbox leaves them alone.
+    #[test]
+    fn the_launcher_starts_without_the_variables_of_the_loader() {
+        let sandbox_of = |backend: Arc<dyn SandboxBackend>| {
+            let runner = &crate::command::SystemProbeRunner;
+            CommandSandbox::new(SandboxMode::Off, SandboxPolicy::default(), backend, runner)
+        };
+        let names = || ["PATH", "LD_PRELOAD", "GCONV_PATH"].map(OsString::from);
+        let vars = vec![("LD_PRELOAD".to_owned(), OsString::from("/p/a.so"))];
+        let bwrap = BwrapBackend::with_program(None).with_loader_vars(vars);
+        let bwrap = sandbox_of(Arc::new(bwrap));
+        assert_eq!(
+            hidden_env(&bwrap, names().into_iter()),
+            ["LD_PRELOAD", "GCONV_PATH"]
+        );
+        let carried = "NAPARNIK_PASS_LD_PRELOAD".to_owned();
+        assert_eq!(bwrap.launcher_env(), [(carried, OsString::from("/p/a.so"))]);
+        let other = sandbox_of(Arc::new(EnvBackend { available: true }));
+        assert!(hidden_env(&other, names().into_iter()).is_empty());
+        assert!(other.launcher_env().is_empty());
     }
 
     #[tokio::test]

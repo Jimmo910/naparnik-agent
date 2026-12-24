@@ -62,6 +62,7 @@ pub(crate) async fn execute(
         timeout,
         max_chars,
         scrub_env: &scrub_env,
+        launcher_env: launch.launcher_env(),
         session_dir: launch.session_dir(),
         job: None,
         streams,

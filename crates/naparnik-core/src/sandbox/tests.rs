@@ -752,10 +752,11 @@ fn status_lines() {
     );
     // The platform backend: Seatbelt on macOS (always present there), bwrap on Linux (active
     // where it works, otherwise unavailable with a reason), none on Windows.
+    let path = std::env::var_os("PATH");
     let platform = new_sandbox(
         SandboxMode::Auto,
         SandboxPolicy::default(),
-        platform_backend(std::env::var_os("PATH").as_deref(), &[], Vec::new(), None),
+        platform_backend(path.as_deref(), &[], Vec::new(), None, Vec::new()),
     );
     if cfg!(target_os = "macos") {
         assert_eq!(platform.backend_name(), "seatbelt");

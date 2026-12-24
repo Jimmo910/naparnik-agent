@@ -138,6 +138,7 @@ async fn drive(
         timeout: args.timeout,
         max_chars: ctx.limits.max_output_chars,
         scrub_env: &scrub_env,
+        launcher_env: launch.launcher_env(),
         session_dir: launch.session_dir(),
         job: Some(&job),
         streams: None,

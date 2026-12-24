@@ -2,6 +2,7 @@
 //! command names ([`check_files`]) and the sandbox ([`wrap`]). Asked before every start, restarts
 //! included. Then the start itself ([`spawn`]).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 #[cfg(windows)]
 use process_wrap::tokio::{CreationFlags, JobObject};
+use tokio::process::Command;
 
 use crate::server::{ChildGuard, Server, StartContext};
 use crate::stderr::Stderr;
@@ -146,6 +148,8 @@ pub(crate) struct Start<'a> {
     env: &'a [(String, SecretValue)],
     /// Not inherited, besides [`SCRUBBED_ENV`].
     hidden_env: &'a [String],
+    /// What the sandbox gives its programs for the server inside.
+    launcher_env: Vec<(String, OsString)>,
     cwd: &'a Path,
     /// `program` is the start of a sandbox.
     #[cfg(windows)]
@@ -180,10 +184,27 @@ pub(crate) async fn command_to_start<'a>(
         hidden_env: sandbox
             .map(|context| context.hidden_env.as_slice())
             .unwrap_or_default(),
+        launcher_env: sandbox
+            .map(|context| context.sandbox.launcher_env())
+            .unwrap_or_default(),
         cwd,
         #[cfg(windows)]
         in_sandbox: sandbox.is_some(),
     })
+}
+
+/// The scrubbed environment, then what the sandbox adds, then the server's own.
+fn set_env(command: &mut Command, start: &Start<'_>) {
+    let hidden = start.hidden_env.iter().map(String::as_str);
+    for name in SCRUBBED_ENV.iter().copied().chain(hidden) {
+        command.env_remove(name);
+    }
+    for (name, value) in &start.launcher_env {
+        command.env(name, value);
+    }
+    for (name, value) in start.env {
+        command.env(name, value.expose());
+    }
 }
 
 /// Starts `start` as the root of its own process tree with the scrubbed environment plus its own.
@@ -196,15 +217,9 @@ pub(crate) fn spawn(
     tokio::process::ChildStdin,
     Stderr,
 )> {
-    let mut wrap = CommandWrap::with_new(start.program, |c| {
+    let mut wrap = CommandWrap::with_new(&start.program, |c| {
         c.args(&start.args);
-        let hidden = start.hidden_env.iter().map(String::as_str);
-        for name in SCRUBBED_ENV.iter().copied().chain(hidden) {
-            c.env_remove(name);
-        }
-        for (name, value) in start.env {
-            c.env(name, value.expose());
-        }
+        set_env(c, &start);
         c.current_dir(start.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -364,6 +379,29 @@ mod tests {
         asked.recv().await.unwrap();
         answer.send(()).unwrap();
         assert!(next.await.unwrap().is_ok());
+    }
+
+    /// The start of a sandbox has none of the variables hidden from it, and those it carries for the
+    /// server inside.
+    #[test]
+    fn a_sandboxed_start_has_the_environment_of_its_launcher() {
+        let hidden = ["LD_PRELOAD".to_owned()];
+        let start = Start {
+            program: PathBuf::from("bwrap"),
+            args: Vec::new(),
+            env: &[],
+            hidden_env: &hidden,
+            launcher_env: vec![("CARRIED".to_owned(), OsString::from("/p/a.so"))],
+            cwd: Path::new("."),
+            #[cfg(windows)]
+            in_sandbox: true,
+        };
+        let mut command = Command::new(&start.program);
+        set_env(&mut command, &start);
+        let set: HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(set[std::ffi::OsStr::new("LD_PRELOAD")], None);
+        let carried = set[std::ffi::OsStr::new("CARRIED")];
+        assert_eq!(carried, Some(std::ffi::OsStr::new("/p/a.so")));
     }
 
     #[tokio::test]

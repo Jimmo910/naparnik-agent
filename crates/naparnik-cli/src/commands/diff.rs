@@ -175,6 +175,17 @@ fn git_command(
     cmd
 }
 
+/// [`git_command`] for an `argv` that `sandbox` has wrapped, with the environment of its start.
+fn wrapped_command(
+    argv: &[String],
+    root: &Path,
+    sandbox: &CommandSandbox,
+) -> tokio::process::Command {
+    let mut cmd = git_command(argv, root, |name| sandbox.hides_env(name));
+    cmd.envs(sandbox.launcher_env());
+    cmd
+}
+
 /// The plain `git` argument list of `/diff` with `overrides` ([`filter_overrides`]).
 fn diff_argv(git: &Path, overrides: &[String], show: Show) -> Vec<String> {
     let (options, stat) = DIFF_ARGS.split_at(GIT_OPTIONS.len());
@@ -214,9 +225,7 @@ pub async fn diff_command(
     let overrides = filter_overrides(git, root, sandbox).await?;
     if sandbox.is_active() {
         return match sandbox.prepare(&diff_argv(git, &overrides, show)) {
-            Prepared::Wrapped(argv) => Ok(git_command(&argv, root, |name| {
-                sandbox.policy().hides_env(name)
-            })),
+            Prepared::Wrapped(argv) => Ok(wrapped_command(&argv, root, sandbox)),
             Prepared::Refused(refusal) => Err(refusal.screen),
             Prepared::Plain { .. } => {
                 check_common_dir(git, root).await?;
@@ -277,9 +286,7 @@ pub fn overrides_command(
         return Ok(git_command(&argv, root, |_| false));
     }
     match sandbox.prepare(&argv) {
-        Prepared::Wrapped(wrapped) => Ok(git_command(&wrapped, root, |name| {
-            sandbox.policy().hides_env(name)
-        })),
+        Prepared::Wrapped(wrapped) => Ok(wrapped_command(&wrapped, root, sandbox)),
         Prepared::Refused(refusal) => Err(refusal.screen),
         Prepared::Plain { .. } => Ok(git_command(&argv, root, |_| false)),
     }
