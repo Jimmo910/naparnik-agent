@@ -23,7 +23,11 @@ use crate::refusal::Note;
 use crate::sandbox::CommandSandbox;
 
 mod request_names;
+mod server_calls;
+mod text;
 pub use request_names::{MAX_REQUEST_NAME_CHARS, request_names, shortened_names};
+pub(crate) use server_calls::server_call;
+pub use server_calls::{known_names, server_call_name};
 
 /// The marker of the program's restart without `NAPARNIK_API_KEY` (the key is in an
 /// inherited pipe, `naparnik-cli` `keypipe.rs`): the number of that pipe's descriptor. Not secret.
@@ -108,6 +112,11 @@ impl ToolOutput {
             missing: true,
             ..Self::error(text).with_display(screen)
         }
+    }
+
+    /// The refusal to read `what`, a picture.
+    pub fn picture(what: &str) -> Self {
+        Self::error(model_text::picture(what)).with_display(text::picture(what))
     }
 
     pub fn with_display(mut self, display: impl Into<String>) -> Self {
@@ -351,6 +360,13 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// The name the permission policy and the hooks know this call by, when it is not the tool's own:
+    /// one tool that speaks to every MCP server gives [`server_call_name`] of the server its arguments
+    /// name, and the [`Tool::summary`] of the call then begins with `<server>:`. Default: its own.
+    fn decided_as(&self, _args: &Value) -> Option<String> {
+        None
+    }
+
     /// What the call with these arguments may change.
     fn risk(&self, args: &Value, ctx: &ToolContext) -> Risk;
 
@@ -462,9 +478,11 @@ impl SharedTools {
         self.servers().get(server).cloned().unwrap_or_default()
     }
 
-    /// The tools of all servers, in the order of the servers' names.
+    /// The tools of all servers that are offered now, in the order of the servers' names.
     pub fn list(&self) -> Vec<Arc<dyn Tool>> {
-        self.servers().values().flatten().cloned().collect()
+        let mut tools: Vec<_> = self.servers().values().flatten().cloned().collect();
+        tools.retain(|tool| tool.offered());
+        tools
     }
 
     pub fn downgrade(&self) -> WeakSharedTools {
@@ -474,6 +492,10 @@ impl SharedTools {
 
 /// The name prefix of the tools of MCP servers: `mcp__<server>__<tool>` (`naparnik-mcp`).
 pub const MCP_TOOL_PREFIX: &str = "mcp__";
+
+/// The tool that reads the resources of all MCP servers (`naparnik-mcp`). Lists of tools change with
+/// it as with those of the servers.
+pub const MCP_RESOURCE_TOOL: &str = "read_mcp_resource";
 
 /// A client tool of an MCP server (its name starts with [`MCP_TOOL_PREFIX`]). The permission
 /// policy treats such a tool as mutating whatever it reports.

@@ -35,7 +35,7 @@ pub enum Command {
     /// The optional instruction for the summary.
     Compact(String),
     Tools,
-    /// `/mcp [login|logout <server>]`; `None`: an unknown argument.
+    /// `/mcp [login|logout <server> | resources [server]]`; `None`: an unknown argument.
     Mcp(Option<McpCommand>),
     /// `/hooks`: the hooks, where they are from and whether they run.
     Hooks,
@@ -88,7 +88,8 @@ pub enum Command {
     Btw(String),
     Quit,
     /// A command or skill of the `.workmate` directories ([`crate::workmate`]): the front end
-    /// expands it ([`Catalog::expand`]) and sends the result as the user's message.
+    /// expands it ([`Catalog::expand`]) and sends the result as the user's message. Or a prompt of
+    /// an MCP server ([`Catalog::has_prompt`]): its text comes from the server.
     Workmate(Invocation),
     /// The whole trimmed input.
     Unknown(String),
@@ -379,10 +380,12 @@ pub fn parse_with(input: &str, workmate: &Catalog) -> Option<Command> {
         .map_or((rest, ""), |(name, arg)| (name, arg.trim()));
     match builtin(name, arg, workmate) {
         Some(command) => Some(command),
-        None if workmate.knows(name) => Some(Command::Workmate(Invocation {
-            name: name.to_owned(),
-            args: arg.to_owned(),
-        })),
+        None if workmate.knows(name) || workmate.has_prompt(name) => {
+            Some(Command::Workmate(Invocation {
+                name: name.to_owned(),
+                args: arg.to_owned(),
+            }))
+        }
         None => Some(Command::Unknown(trimmed.to_owned())),
     }
 }
@@ -522,7 +525,19 @@ mod tests {
             cmd("/mcp logout demo"),
             Command::Mcp(Some(McpCommand::Logout("demo".into())))
         );
-        for bad in ["/mcp login", "/mcp demo", "/mcp login a b"] {
+        for (typed, server) in [
+            ("/mcp resources", None),
+            ("/mcp resources  demo", Some("demo".to_owned())),
+        ] {
+            let command = Command::Mcp(Some(McpCommand::Resources(server)));
+            assert_eq!(cmd(typed), command);
+        }
+        for bad in [
+            "/mcp login",
+            "/mcp demo",
+            "/mcp login a b",
+            "/mcp resources a b",
+        ] {
             assert_eq!(cmd(bad), Command::Mcp(None), "{bad}");
         }
         assert_eq!(cmd("/hooks"), Command::Hooks);

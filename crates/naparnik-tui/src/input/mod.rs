@@ -26,8 +26,8 @@
 //! Completion: while the first word of a field starting with `/` is typed, a popup lists the
 //! matching slash commands ([`InputState::set_commands`]); for a word starting with `@` it lists
 //! matching project files ([`InputState::set_files`], from [`scan_files`]; a line under them says
-//! when the list was cut at [`MAX_FILES`]). Matching is by subsequence, ignoring case. While a
-//! popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
+//! when the list was cut at [`MAX_FILES`]) and resources of MCP servers. Matching is by
+//! subsequence, ignoring case. While a popup is open: Up/Down (Ctrl+P/N) select, Tab inserts the selection, Enter inserts it too and
 //! for a command also sends, Esc closes the popup (until the text is edited again) and is not
 //! returned to the app.
 //!
@@ -55,6 +55,7 @@ mod render;
 mod search;
 
 use naparnik_core::config::Keymap;
+use naparnik_core::server_offers::ResourceHint;
 use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
@@ -193,8 +194,11 @@ impl InputState {
 
     /// Slash commands offered while the first word starting with `/` is typed.
     pub fn set_commands(&mut self, commands: Vec<CommandInfo>) {
-        self.commands = commands;
-        self.refresh_popup();
+        // The same ones: an open list keeps its choice.
+        if self.commands != commands {
+            self.commands = commands;
+            self.refresh_popup();
+        }
     }
 
     /// Project files offered for `@` (relative, `/`-separated; see [`scan_files`]).
@@ -204,8 +208,15 @@ impl InputState {
 
     /// [`Self::set_files`] with the list as scanned: a cut one is said in the popup.
     pub(crate) fn set_file_index(&mut self, index: FileIndex) {
-        self.files = Files::new(index);
+        self.files.set_index(index);
         self.refresh_popup();
+    }
+
+    /// The resources of MCP servers offered for `@` beside the files.
+    pub(crate) fn set_resources(&mut self, resources: Vec<ResourceHint>) {
+        if self.files.set_resources(resources) {
+            self.refresh_popup();
+        }
     }
 
     /// A popup with something to choose or the history search is shown (Enter and Esc go to it).
@@ -334,6 +345,13 @@ impl InputState {
         self.edited();
         if enter && popup.kind == Kind::Command {
             return self.submit();
+        }
+        if item.unfinished {
+            // The rest of an address is typed before the quote that ends it.
+            if item.replacement.ends_with('"') {
+                self.editor.move_left();
+            }
+            return InputAction::Handled;
         }
         if self.editor.text()[self.editor.cursor()..].starts_with(char::is_whitespace) {
             self.editor.move_right();

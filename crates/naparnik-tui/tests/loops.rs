@@ -500,6 +500,7 @@ fn the_message_of_a_skill_goes_before_the_next_turn_of_the_goal() {
     assert!(has(&out, "host SkillTools"), "{out:?}");
     assert!(!has(&t.tick(60 * SEC), "send"));
     let reply = HostReply::SkillResults {
+        id: 1,
         results: vec!["файл".into()],
         warnings: Vec::new(),
     };

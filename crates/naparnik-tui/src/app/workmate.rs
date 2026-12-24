@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use naparnik_core::display::sanitize;
-use naparnik_core::loops::Run;
+use naparnik_core::loops::{Run, RunOutcome};
 use naparnik_core::names::nfc;
 use naparnik_core::protocol::Op;
 use naparnik_core::slash::{COMMANDS, Command, parse_with};
@@ -16,14 +16,51 @@ use naparnik_core::workmate::{Catalog, Expansion, Invocation, clip};
 use super::{App, AppEffect};
 use crate::host::HostRequest;
 use crate::input::{CommandInfo, InputState};
+use crate::text;
 
 /// The `.workmate` part of the app.
 #[derive(Debug, Default)]
 pub(super) struct Workmate {
     pub(super) catalog: Arc<Catalog>,
-    /// The expansion whose tools the host is running, with its call and the loop run it belongs
-    /// to.
-    pending: Option<(Invocation, Expansion, Option<Run>)>,
+    /// The command whose message is still to come. What is typed meanwhile waits for it as for a turn.
+    waiting: Option<Waiting>,
+    /// The number of the last one: never used again, so a late answer finds nothing.
+    last: u64,
+}
+
+/// A command the host is making the message of.
+#[derive(Debug)]
+pub(super) struct Waiting {
+    id: u64,
+    pub(super) call: Invocation,
+    /// The loop run it is the task of.
+    pub(super) run: Option<Run>,
+    /// A skill whose tools are running; `None`: a prompt of an MCP server (`server_prompts.rs`).
+    pub(super) skill: Option<Expansion>,
+}
+
+impl Workmate {
+    /// Waits for the host's answer to `call`; its number.
+    pub(super) fn wait_for(
+        &mut self,
+        call: &Invocation,
+        run: Option<Run>,
+        skill: Option<Expansion>,
+    ) -> u64 {
+        self.last += 1;
+        self.waiting = Some(Waiting {
+            id: self.last,
+            call: call.clone(),
+            run,
+            skill,
+        });
+        self.last
+    }
+
+    /// The command the answer `id` is for; `None`: it was given up meanwhile.
+    pub(super) fn answered(&mut self, id: u64) -> Option<Waiting> {
+        self.waiting.take_if(|waiting| waiting.id == id)
+    }
 }
 
 /// The input field with the slash commands as completions (the built-in ones until
@@ -35,8 +72,8 @@ pub(super) fn input_field(width: u16) -> InputState {
     input
 }
 
-/// The built-in commands, then the `.workmate` commands and skills.
-fn command_infos(catalog: &Catalog) -> Vec<CommandInfo> {
+/// The built-in commands, then the `.workmate` commands and skills and the prompts of MCP servers.
+pub(super) fn command_infos(catalog: &Catalog) -> Vec<CommandInfo> {
     let mut infos: Vec<CommandInfo> = COMMANDS
         .iter()
         .map(|c| CommandInfo::new(c.name.trim_start_matches('/'), c.about))
@@ -55,17 +92,20 @@ fn command_infos(catalog: &Catalog) -> Vec<CommandInfo> {
             sanitize(&clip(skill.hint())),
         ));
     }
+    for prompt in catalog.prompts() {
+        let about = format!("{} {}", prompt.args, prompt.about);
+        infos.push(CommandInfo::new(prompt.name, about.trim()));
+    }
     infos
 }
 
 impl App {
-    /// The `.workmate` catalog of the session: completions and `/name` lookups.
+    /// The `.workmate` catalog of the session: completions and `/name` lookups. A command of the
+    /// session before it is not sent any more.
     pub fn set_workmate(&mut self, catalog: Arc<Catalog>) {
-        self.input.set_commands(command_infos(&catalog));
-        self.workmate = Workmate {
-            catalog,
-            pending: None,
-        };
+        self.workmate.catalog = catalog;
+        self.workmate.waiting = None;
+        self.refresh_offers();
     }
 
     /// The shared parser with the session's `.workmate` names.
@@ -81,6 +121,10 @@ impl App {
         run: Option<Run>,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
+        if self.workmate.catalog.has_prompt(&call.name) {
+            self.prompt_call(call, run, fx);
+            return true;
+        }
         let expansion = match self.workmate.catalog.expand(call) {
             Ok(expansion) => expansion,
             Err(e) => {
@@ -99,36 +143,73 @@ impl App {
         if expansion.tool_calls().is_empty() {
             send_message(&call.message(&expansion.text()), run.as_ref(), fx);
         } else {
-            fx.push(AppEffect::Host(HostRequest::SkillTools(expansion.clone())));
-            self.workmate.pending = Some((call.clone(), expansion, run));
+            let skill = Some(expansion.clone());
+            let id = self.workmate.wait_for(call, run, skill);
+            let request = HostRequest::SkillTools { id, expansion };
+            fx.push(AppEffect::Host(request));
         }
         true
     }
 
-    /// A skill whose tools the host is running: its message is still to come.
+    /// A skill whose tools the host is running, or a prompt of a server: its message is still to come.
     pub(super) fn is_workmate_pending(&self) -> bool {
-        self.workmate.pending.is_some()
+        self.workmate.waiting.is_some()
     }
 
-    /// The host ran the tools of the pending skill: its message goes now.
+    /// A turn runs, or a command whose message will start one is being prepared: what is typed waits.
+    pub(super) fn is_occupied(&self) -> bool {
+        self.turn.is_some() || self.is_workmate_pending()
+    }
+
+    /// The host ran the tools of the skill `id`: its message goes now.
     pub(super) fn skill_results(
         &mut self,
+        id: u64,
         results: &[String],
         warnings: &[String],
         fx: &mut Vec<AppEffect>,
     ) {
+        let Some(waiting) = self.workmate.answered(id) else {
+            return;
+        };
         for warning in warnings {
             self.note(warning, self.theme.warning(), fx);
         }
-        if let Some((call, expansion, run)) = self.workmate.pending.take() {
-            let message = call.message(&expansion.render(results));
-            send_message(&message, run.as_ref(), fx);
+        if let Some(skill) = &waiting.skill {
+            let message = waiting.call.message(&skill.render(results));
+            send_message(&message, waiting.run.as_ref(), fx);
+        }
+    }
+
+    /// Esc, Ctrl+C or a command that leaves the conversation: the command whose message is still to
+    /// come is given up, whatever the host answers later. `false`: there is none.
+    pub(super) fn stop_waiting(&mut self, fx: &mut Vec<AppEffect>) -> bool {
+        let Some(waiting) = self.workmate.waiting.take() else {
+            return false;
+        };
+        if waiting.skill.is_none() {
+            fx.push(AppEffect::Host(HostRequest::PromptStop));
+        }
+        self.quit_armed = None;
+        self.note(text::COMMAND_STOPPED, self.theme.dim(), fx);
+        self.no_message(waiting.run.is_some(), fx);
+        true
+    }
+
+    /// No turn follows a command: its loop run failed, and what waited for the turn is the user's
+    /// again, as after a turn that was stopped.
+    pub(super) fn no_message(&mut self, of_run: bool, fx: &mut Vec<AppEffect>) {
+        if of_run {
+            self.run_without_turn(RunOutcome::Failed, fx);
+        }
+        if self.turn.is_none() {
+            self.return_queued(fx);
         }
     }
 }
 
 /// The message of an expansion; a loop run wraps it ([`Run::message_with`]).
-fn send_message(text: &str, run: Option<&Run>, fx: &mut Vec<AppEffect>) {
+pub(super) fn send_message(text: &str, run: Option<&Run>, fx: &mut Vec<AppEffect>) {
     let text = run.map_or_else(|| text.to_owned(), |run| run.message_with(text));
     fx.push(AppEffect::SendOp(Op::UserInput { text }));
 }

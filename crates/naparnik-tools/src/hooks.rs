@@ -25,7 +25,7 @@ use naparnik_core::config::{
 use naparnik_core::hooks::{HookAnswer, HookCall, HookRunner};
 use naparnik_core::protocol::Event;
 use naparnik_core::sandbox::Refusal;
-use naparnik_core::tool::{ToolContext, truncate_middle};
+use naparnik_core::tool::{ToolContext, known_names, truncate_middle};
 use serde_json::{Value, json};
 
 use crate::checks::display_command;
@@ -71,11 +71,12 @@ struct Entry {
 
 impl Entry {
     fn is_for(&self, event: HookEvent, tool: Option<&str>) -> bool {
+        let names = |glob: &GlobMatcher, tool| known_names(tool).any(|name| glob.is_match(name));
         self.hook.event == event
             && self
                 .tool
                 .as_ref()
-                .is_none_or(|glob| tool.is_some_and(|tool| glob.is_match(tool)))
+                .is_none_or(|glob| tool.is_some_and(|tool| names(glob, tool)))
     }
 }
 

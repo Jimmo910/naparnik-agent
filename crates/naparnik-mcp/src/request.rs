@@ -1,0 +1,107 @@
+//! A request to a server that is no tool call (a resource, a prompt): with a restart after a crash and
+//! the sign-in stored now, as for a call, all within the time of a call of its tools.
+
+use std::sync::Arc;
+
+use naparnik_core::tool::ToolOutput;
+use rmcp::service::{Peer, RoleClient, ServiceError};
+
+use crate::server::Server;
+use crate::{model_text, text};
+
+/// Why there is no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) model: String,
+    pub(crate) screen: String,
+    pub(crate) timed_out: bool,
+}
+
+impl From<(String, String)> for Failure {
+    fn from((model, screen): (String, String)) -> Self {
+        Self {
+            model,
+            screen,
+            timed_out: false,
+        }
+    }
+}
+
+impl From<Failure> for ToolOutput {
+    fn from(why: Failure) -> Self {
+        let output = if why.timed_out {
+            Self::timeout(why.model)
+        } else {
+            Self::error(why.model)
+        };
+        output.with_display(why.screen)
+    }
+}
+
+impl Server {
+    /// The answer to the request `make` sends. There is one deadline for all of it: the wait for a
+    /// connection, a restart, the request and the one after a refused sign-in. Dropped, it cancels the
+    /// request.
+    pub(crate) async fn request<T, F>(
+        self: &Arc<Self>,
+        make: impl Fn(Peer<RoleClient>) -> F + Send + Sync,
+    ) -> Result<T, Failure>
+    where
+        T: Send,
+        F: Future<Output = Result<T, ServiceError>> + Send,
+    {
+        let limit = self.config.tool_timeout;
+        let answer = tokio::time::timeout(limit, self.request_signed_in(&make)).await;
+        answer.unwrap_or_else(|_| {
+            let (name, secs) = (self.name(), limit.as_secs());
+            Err(Failure {
+                model: model_text::call_timeout(name, secs),
+                screen: text::no_answer(name, secs),
+                timed_out: true,
+            })
+        })
+    }
+
+    async fn request_signed_in<T, F>(
+        self: &Arc<Self>,
+        make: &(impl Fn(Peer<RoleClient>) -> F + Send + Sync),
+    ) -> Result<T, Failure>
+    where
+        T: Send,
+        F: Future<Output = Result<T, ServiceError>> + Send,
+    {
+        // The second time with the sign-in stored now, if the server refused the one before.
+        for _ in 0..2 {
+            if let Some(answer) = self.request_once(make).await? {
+                return Ok(answer);
+            }
+        }
+        Err(self.down_texts().into())
+    }
+
+    /// `None`: the server wants a sign-in, it did not take the request.
+    async fn request_once<T, F>(
+        self: &Arc<Self>,
+        make: &(impl Fn(Peer<RoleClient>) -> F + Send + Sync),
+    ) -> Result<Option<T>, Failure>
+    where
+        T: Send,
+        F: Future<Output = Result<T, ServiceError>> + Send,
+    {
+        let (peer, connection) = self.peer().await?;
+        let error = match make(peer).await {
+            Ok(answer) => return Ok(Some(answer)),
+            Err(error) => error,
+        };
+        if self.lost_sign_in(&error, connection).await {
+            return Ok(None);
+        }
+        if self.check_crashed().await {
+            return Err(self.down_texts().into());
+        }
+        let why = self.said(&error);
+        let model = format!("{} {}: {why}", model_text::SERVER, self.name());
+        let screen = format!("{} {}: {why}", text::SERVER, self.name());
+        Err((model, screen).into())
+    }
+}

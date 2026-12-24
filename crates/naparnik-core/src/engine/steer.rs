@@ -4,6 +4,7 @@ use naparnik_api::{OutgoingMessage, ToolContent, ToolStatus};
 
 use super::{State, Stop};
 use crate::model_text;
+use crate::prompts::typed_words;
 use crate::protocol::Event;
 use crate::queue::{self, MessageQueue};
 
@@ -57,25 +58,18 @@ impl State {
             return self.exchange(conversation, message, true).await;
         }
         let input = queue::join(&self.steer.taken);
+        // Of each message by itself: in the joined one the text the program sends for a command hides
+        // what the user typed after it.
+        let typed: Vec<String> = self.steer.taken.iter().map(|m| typed_words(m)).collect();
         self.exchange(conversation, message.without_generation(), true)
             .await?;
-        self.send_user(conversation, &input, Some(model_text::STEER_NOTE))
+        let added = self.behind_message(&input, &queue::join(&typed)).await?;
+        self.send_hooked(conversation, &input, Some(model_text::STEER_NOTE), &added)
             .await
     }
 
     /// Sends the user's `input`, with the preamble and the notes that are due and `note` in front and
-    /// what the hooks add behind, and reads the answer.
-    pub(super) async fn send_user(
-        &mut self,
-        conversation: &str,
-        input: &str,
-        note: Option<&str>,
-    ) -> Result<(), Stop> {
-        let added = self.message_hooks(input).await?;
-        self.send_hooked(conversation, input, note, &added).await
-    }
-
-    /// [`Self::send_user`] after the hooks: `added` is what they add.
+    /// `added` of [`Self::behind_message`] behind, and reads the answer.
     pub(super) async fn send_hooked(
         &mut self,
         conversation: &str,

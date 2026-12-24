@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use naparnik_core::config::{EnvTemplate, McpSource, McpTransport};
-use naparnik_core::tool::{ToolOutcome, ToolRegistry};
+use naparnik_core::tool::{MCP_RESOURCE_TOOL, ToolContext, ToolOutcome, ToolRegistry};
 use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn};
 use naparnik_testkit::mcp::McpScript;
 use naparnik_testkit::oauth::{
@@ -260,6 +260,55 @@ async fn a_failed_pick_up_is_made_again() {
         }
         assert_eq!(echo(&session).await.status, ToolOutcome::Ok, "{again}");
         assert_eq!(state(&session), McpServerState::Running);
+    }
+}
+
+/// A reading that the server refuses for the old sign-in is made again with the one stored meanwhile, and
+/// the connection for that has no time of its own.
+#[tokio::test]
+async fn a_reading_with_a_new_sign_in_keeps_to_its_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let offers = McpScript {
+        offers: Some(0),
+        ..McpScript::default()
+    };
+    let script = OAuthScript {
+        tools: offers,
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let mut config = server("demo", &site.url, None);
+    config.tool_timeout = Duration::from_secs(5);
+    let session = start(config.clone(), tmp.path()).await;
+    let read = async || {
+        let tools = session.tools();
+        let mut readers = tools.iter().filter(|t| t.spec().name == MCP_RESOURCE_TOOL);
+        let args = json!({"server": "demo", "address": "memo://readme"});
+        let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        readers.next().unwrap().run(args, &ctx).await
+    };
+    sign_in(&session).await.unwrap();
+    for (answers, end, then) in [
+        (
+            Answers::OnlyRefusals,
+            ToolOutcome::Timeout,
+            McpServerState::Disconnected,
+        ),
+        (Answers::Normally, ToolOutcome::Ok, McpServerState::Running),
+    ] {
+        // Of a new client: the session cannot refresh its token, it has to connect anew.
+        site.forget_clients();
+        sign_in(&prepare(config.clone(), tmp.path())).await.unwrap();
+        site.expire_access();
+        site.script(|script| script.answers = answers);
+        let started = std::time::Instant::now();
+        let out = read().await;
+        assert_eq!(out.status, end, "{}", out.text);
+        // The start timeout is 30 seconds.
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(state(&session), then);
+        site.script(|script| script.answers = Answers::Normally);
+        assert_eq!(read().await.status, ToolOutcome::Ok);
     }
 }
 

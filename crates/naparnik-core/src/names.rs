@@ -7,3 +7,8 @@ use unicode_normalization::UnicodeNormalization as _;
 pub fn nfc(name: &str) -> String {
     name.nfc().collect()
 }
+
+/// What names of commands are compared by, wherever they are looked up or told apart: NFC, lower case.
+pub fn key(name: &str) -> String {
+    nfc(name).to_lowercase()
+}

@@ -128,14 +128,34 @@ pub struct Message {
     pub warnings: Vec<String>,
 }
 
-/// Expands `/name args` and runs its `!tool(...)` calls; the message starts with the typed
-/// line.
+/// The message of a prompt of an MCP server; `None`: `call` names none.
+pub async fn prompt_message(
+    catalog: &Catalog,
+    call: &Invocation,
+) -> Option<Result<Message, String>> {
+    let offers = catalog.offers()?;
+    if !catalog.has_prompt(&call.name) {
+        return None;
+    }
+    let prompt = offers.prompt(call).await;
+    Some(prompt.map(|prompt| Message {
+        text: call.message(&prompt.text),
+        first_line: prompt.first_line,
+        warnings: prompt.warnings,
+    }))
+}
+
+/// Expands `/name args` and runs its `!tool(...)` calls, or asks an MCP server for its prompt; the
+/// message starts with the typed line. The error is a text for the user.
 pub async fn message(
     catalog: &Catalog,
     skill_tools: &SkillTools,
     call: &Invocation,
-) -> Result<Message, ExpandError> {
-    let expansion = catalog.expand(call)?;
+) -> Result<Message, String> {
+    if let Some(prompt) = prompt_message(catalog, call).await {
+        return prompt;
+    }
+    let expansion = catalog.expand(call).map_err(|e| e.to_string())?;
     let (results, mut warnings) = tool_results(skill_tools, &expansion).await;
     warnings.splice(0..0, expansion.warnings.iter().cloned());
     Ok(Message {
@@ -184,9 +204,7 @@ pub async fn exec_task(
             _ => return Ok((task.to_owned(), Vec::new())),
         },
     };
-    let message = message(catalog, skill_tools, &call)
-        .await
-        .map_err(|e| e.to_string())?;
+    let message = message(catalog, skill_tools, &call).await?;
     Ok((message.text, message.warnings))
 }
 

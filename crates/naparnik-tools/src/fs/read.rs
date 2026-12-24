@@ -15,7 +15,7 @@ use super::{
     MAX_LINE_CHARS, MAX_PATHS, MAX_READ_LINES, args, blocking, chars, cut_line, first_chars,
     missing_dir, missing_file, pdf, read_access, split_lines, summary_of,
 };
-use crate::{model_text, text};
+use crate::model_text;
 
 /// `read_file(path, offset?, limit?)`; of a PDF both count pages ([`pdf`]).
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,9 +77,7 @@ impl Tool for ReadFile {
         };
         match kind {
             Ok(Kind::Pdf) => pdf::read(ctx, path, pdf::Asked { offset, limit }, time).await,
-            Ok(Kind::Picture) => {
-                ToolOutput::error(model_text::picture(&path)).with_display(text::picture(&path))
-            }
+            Ok(Kind::Picture) => ToolOutput::picture(&path),
             Ok(Kind::Text) | Err(_) => {
                 let ctx = ctx.clone();
                 blocking(move || match read_file(&ctx, &path, offset, limit) {

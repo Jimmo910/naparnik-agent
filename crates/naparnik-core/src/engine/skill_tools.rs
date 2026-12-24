@@ -129,13 +129,15 @@ impl State {
                 let risk = tool.risk(&call.arguments, &ctx);
                 let paths = tool.paths(&call.arguments, &ctx);
                 let summary = tool.summary(&call.arguments, &ctx);
+                let decided_as = tool.decided_as(&call.arguments);
+                let name = decided_as.as_deref().unwrap_or(&call.tool);
                 risk == Risk::ReadOnly
                     && !paths.iter().any(|p| matches!(p, PathAccess::Write(_)))
                     // The tool's own question about this very call: nothing is asked here.
                     && tool.must_ask(&call.arguments, &ctx).is_none()
                     && self
                         .policy
-                        .decide(&call.tool, risk, &summary, &paths, &self.config.cwd)
+                        .decide(name, risk, &summary, &paths, &self.config.cwd)
                         == PolicyDecision::Allow
             });
             let refusal = match tool {

@@ -22,7 +22,7 @@ use crate::onec;
 use crate::preamble::{self, InstructionFile, InstructionKind, PreambleFacts};
 use crate::protocol::Event;
 use crate::rules::Rules;
-use crate::tool::{ToolRegistry, is_mcp_tool};
+use crate::tool::{MCP_RESOURCE_TOOL, ToolRegistry, is_mcp_tool};
 use crate::workmate::Level;
 
 /// The Naparnik server's own hidden part of every request (its system prompt and its server
@@ -239,7 +239,8 @@ impl ContextSources {
     /// and what the servers offer now.
     pub fn tool_names(&self, known: &[String]) -> Vec<String> {
         let mut names = self.tools.names();
-        names.retain(|name| is_mcp_tool(name) || known.contains(name));
+        let of_servers = |name: &str| is_mcp_tool(name) || name == MCP_RESOURCE_TOOL;
+        names.retain(|name| of_servers(name) || known.contains(name));
         names
     }
 

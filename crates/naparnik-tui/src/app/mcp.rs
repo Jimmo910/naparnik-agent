@@ -22,6 +22,9 @@ impl App {
             Some(McpCommand::Logout(server)) => {
                 fx.push(AppEffect::Host(HostRequest::McpLogout(server)));
             }
+            Some(McpCommand::Resources(server)) => {
+                fx.push(AppEffect::Host(HostRequest::McpResources(server)));
+            }
         }
     }
 
@@ -37,6 +40,7 @@ impl App {
 
     pub(super) fn sign_in_ended(&mut self, end: &Result<String, String>, fx: &mut Vec<AppEffect>) {
         self.signing_in = false;
+        self.refresh_offers();
         match end {
             Ok(done) => self.note_text(done, fx),
             Err(why) => self.note(&format!("{}: {why}", text::ERROR), self.theme.error(), fx),
@@ -90,6 +94,8 @@ mod tests {
             trusted: true,
         });
         assert_eq!(typed(&mut app, "/mcp"), [HostRequest::Mcp]);
+        let resources = HostRequest::McpResources(Some("demo".into()));
+        assert_eq!(typed(&mut app, "/mcp resources demo"), [resources]);
         assert_eq!(typed(&mut app, "/mcp login"), []);
         let logout = HostRequest::McpLogout("demo".into());
         assert_eq!(typed(&mut app, "/mcp logout demo"), [logout]);

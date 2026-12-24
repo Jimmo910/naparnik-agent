@@ -575,6 +575,68 @@ async fn a_server_that_does_not_start_shows_the_end_of_its_stderr() {
     manager.shutdown().await;
 }
 
+/// A reading that has to restart the server has the time of one call for all of it.
+#[tokio::test]
+async fn a_restart_counts_to_the_time_of_a_reading() {
+    use naparnik_testkit::mcp::{OFFERS_ENV, RESTART_DELAY_ENV};
+    let f = Fixture::new();
+    let mut config = f.server("t", &[(OFFERS_ENV, "0"), (RESTART_DELAY_ENV, "6")]);
+    config.startup_timeout = Duration::from_secs(60);
+    config.tool_timeout = Duration::from_secs(2);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
+    let args = json!({"server": "t", "address": "memo://readme"});
+    let started = Instant::now();
+    let out = call(&manager, &f.ctx(), "read_mcp_resource", args).await;
+    assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    manager.shutdown().await;
+}
+
+/// Readings given up in the middle of a restart use the restarts up all the same, and the child of the
+/// last one is not left running.
+#[tokio::test]
+async fn restarts_that_are_given_up_count_to_the_limit() {
+    use naparnik_testkit::mcp::{OFFERS_ENV, RESTART_DELAY_ENV};
+    let f = Fixture::new();
+    let mut config = f.server("t", &[(OFFERS_ENV, "0"), (RESTART_DELAY_ENV, "30")]);
+    config.startup_timeout = Duration::from_secs(60);
+    config.tool_timeout = Duration::from_secs(1);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
+    let args = json!({"server": "t", "address": "memo://readme"});
+    let mut ends = Vec::new();
+    for reading in 1..=5 {
+        let out = call(&manager, &f.ctx(), "read_mcp_resource", args.clone()).await;
+        ends.push(out.status);
+        if reading < 3 {
+            assert_eq!(manager.status()[0].state, McpServerState::Crashed);
+        }
+        #[cfg(unix)]
+        {
+            let child = manager.status()[0].pid.unwrap();
+            wait_until("the child of the reading is gone", || !alive(child)).await;
+        }
+    }
+    let (late, down) = (ToolOutcome::Timeout, ToolOutcome::Error);
+    assert_eq!(ends, [late, late, late, down, down]);
+    let state = manager.status()[0].state.clone();
+    assert!(
+        matches!(&state, McpServerState::Failed(e) if e.contains("после 3 перезапусков")),
+        "{state:?}"
+    );
+    let call = naparnik_core::workmate::Invocation {
+        name: "t:review".to_owned(),
+        args: "a.rs".to_owned(),
+    };
+    let refused = manager.offers().prompt(&call).await.unwrap_err();
+    assert!(refused.contains("после 3 перезапусков"), "{refused}");
+    // One that was killed at once may not have come to its first line.
+    let starts = f.log("t").iter().filter(|l| *l == "start").count();
+    assert!(starts <= 4, "{:?}", f.log("t"));
+    manager.shutdown().await;
+}
+
 /// A server that crashes on every call is started 1 + 3 times, then stays down with an
 /// error naming the limit.
 #[tokio::test]

@@ -266,6 +266,8 @@ pub(crate) const SEARCH_FAILED: &str = "не найдено";
 pub(crate) const SEARCH_KEYS: &str = "Ctrl+R - раньше, Enter - взять, Esc - отмена";
 /// `/mcp login` while another one waits for the browser.
 pub(crate) const SIGN_IN_RUNS: &str = "вход уже идёт: закончите его в браузере или отмените (Esc)";
+/// A prompt of an MCP server or a skill given up before its message was sent.
+pub(crate) const COMMAND_STOPPED: &str = "команда отменена, сообщение не отправлено";
 /// Ctrl+G while a turn runs.
 pub(crate) const EDITOR_BUSY: &str = "редактор сейчас открыть нельзя: дождитесь конца ответа";
 /// `!` without a command.

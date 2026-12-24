@@ -11,6 +11,8 @@ pub enum McpCommand {
     Login(String),
     /// `/mcp logout <server>`: forget the sign-in.
     Logout(String),
+    /// `/mcp resources [server]`: the resources of the servers, or of one.
+    Resources(Option<String>),
 }
 
 impl McpCommand {
@@ -20,6 +22,8 @@ impl McpCommand {
             [] => Some(Self::Show),
             ["login", server] => Some(Self::Login(server.to_owned())),
             ["logout", server] => Some(Self::Logout(server.to_owned())),
+            ["resources"] => Some(Self::Resources(None)),
+            ["resources", server] => Some(Self::Resources(Some(server.to_owned()))),
             _ => None,
         }
     }

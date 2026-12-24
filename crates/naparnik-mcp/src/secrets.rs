@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::line::line;
 use crate::stderr;
 
 /// Values shorter than this are not masked in error texts: masking `"1"` would garble every number.
@@ -39,5 +40,11 @@ impl Secrets {
             out = out.replace(secret.as_str(), "***");
         }
         out
+    }
+
+    /// `text` that a server wrote, for the screen or the model: masked, then one line of at most `max`
+    /// characters ([`line`]). Every error text of a server goes through here.
+    pub(crate) fn said(&self, text: &str, max: usize) -> String {
+        line(&self.redact(text), max)
     }
 }

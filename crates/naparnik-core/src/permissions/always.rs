@@ -2,7 +2,7 @@
 use super::{PermissionPolicy, PolicyDecision, call::Call, escape_pattern};
 use crate::danger;
 use crate::protocol::Risk;
-use crate::tool::{PathAccess, is_mcp_tool};
+use crate::tool::{PathAccess, is_mcp_tool, server_call};
 use std::path::Path;
 
 impl PermissionPolicy {
@@ -13,7 +13,9 @@ impl PermissionPolicy {
     /// A file tool gets `tool(<path>)` for a path outside the project (that path only) and its
     /// bare name otherwise: all paths inside. A command or a network call gets exactly its
     /// summary. An MCP tool gets its bare name (every call of that one tool): its summary is the
-    /// arguments' JSON, a rule for exactly those arguments would hardly ever match again.
+    /// arguments' JSON, a rule for exactly those arguments would hardly ever match again. A call that
+    /// reaches a server without being its tool ([`crate::tool::server_call_name`]) gets
+    /// `tool(<server>:*)`: every such call to that server, and none of its tools.
     pub fn always_rule(
         &self,
         tool: &str,
@@ -46,6 +48,9 @@ fn path_rule(tool: &str, path: &str) -> Option<String> {
 }
 
 pub(super) fn plain_rule(tool: &str, risk: Risk, summary: &str) -> String {
+    if let Some((server, own)) = server_call(tool) {
+        return format!("{own}({}:*)", escape_pattern(server));
+    }
     let by_summary = matches!(risk, Risk::Execute | Risk::Network) && !summary.is_empty();
     if by_summary && !is_mcp_tool(tool) {
         format!("{tool}({})", escape_pattern(summary))
@@ -209,6 +214,52 @@ mod tests {
                     assert_ne!(decide(tool, other), PolicyDecision::Allow, "{rule} {other}");
                 }
             }
+        }
+    }
+
+    /// "Always" for reading the resources of a server covers those of that server only, and none of its
+    /// tools, whatever they are called; a rule for one of its tools covers no reading.
+    #[test]
+    fn a_rule_for_the_resources_of_a_server_covers_no_tool() {
+        use crate::tool::server_call_name;
+        const READ: &str = "read_mcp_resource";
+        let place = place();
+        let ask = policy(&place, PermissionMode::Ask, &[]);
+        let decide = |policy: &PermissionPolicy, tool: &str, summary: &str| {
+            policy.decide(tool, Risk::Network, summary, &[], &place.root)
+        };
+        let (its, other) = (
+            server_call_name("its", READ),
+            server_call_name("other", READ),
+        );
+        let summary = "its:docs://1";
+        let rule = ask.always_rule(&its, Risk::Network, summary, &[], &place.root);
+        assert_eq!(rule.as_deref(), Some("read_mcp_resource(its:*)"));
+        let mut allowed = ask.clone();
+        allowed.add_allow_rule(&rule.unwrap()).unwrap();
+        assert_eq!(decide(&allowed, &its, "its:a b"), PolicyDecision::Allow);
+        for tool in ["read_resource", "read_mcp_resource", "_", ""] {
+            let tool = format!("mcp__its__{tool}");
+            assert_ne!(decide(&allowed, &tool, "its:"), PolicyDecision::Allow);
+        }
+        assert_ne!(
+            decide(&allowed, &other, "other:its:a"),
+            PolicyDecision::Allow
+        );
+        for (rule, covers) in [
+            ("mcp__its__read_resource", false),
+            ("mcp__its__read_mcp_resource", false),
+            ("mcp__its__read_*", false),
+            ("mcp__its__*resource", false),
+            ("mcp__other__*", false),
+            ("mcp__its__*", true),
+            ("mcp__*", true),
+            (READ, true),
+        ] {
+            let mut allowed = ask.clone();
+            allowed.add_allow_rule(rule).unwrap();
+            let decision = decide(&allowed, &its, summary);
+            assert_eq!(decision == PolicyDecision::Allow, covers, "{rule}");
         }
     }
 

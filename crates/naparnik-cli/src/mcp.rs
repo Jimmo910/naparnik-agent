@@ -10,6 +10,7 @@ use std::time::Duration;
 use naparnik_core::config::{McpServerConfig, McpSource, McpTransport, SystemEnv};
 use naparnik_core::permissions::PermissionPolicy;
 use naparnik_core::sandbox::CommandSandbox;
+use naparnik_core::workmate::Catalog;
 use naparnik_mcp::{
     DEFINITIONS_WARN_CHARS, McpManager, McpServerState, McpServerStatus, McpStartOptions,
 };
@@ -20,9 +21,13 @@ use crate::errors::EXIT_OK;
 use crate::session;
 use crate::text as common;
 
+mod offers;
 mod sign_in;
 mod text;
 
+pub use offers::resources_text;
+#[cfg(test)]
+pub(crate) use offers::stub;
 pub use sign_in::{Way, login, logout, run_login, run_logout};
 
 /// The user is told after this time what the start of the servers waits for.
@@ -199,16 +204,17 @@ pub fn manager_text(manager: &McpManager) -> String {
     status_text(&manager.status(), manager.total_definition_chars())
 }
 
-/// `/mcp`: [`manager_text`] after the servers the user has signed in to elsewhere are connected.
-pub async fn session_text(manager: &McpManager) -> String {
+/// `/mcp`: [`manager_text`] after the servers the user has signed in to elsewhere are connected, and
+/// the prompts that commands of `commands` hide.
+pub async fn session_text(manager: &McpManager, commands: &Catalog) -> String {
     manager.pick_up_sign_ins().await;
-    manager_text(manager)
+    manager_text(manager) + &offers::hidden_text(commands)
 }
 
 /// One line per server (name, transport, where it is defined, whether it runs in the sandbox, the
-/// names of the variables it gets, state, tool count), under it the tools whose names the model gets
-/// shortened, then the total size of the tool definitions and a warning when it is above
-/// [`DEFINITIONS_WARN_CHARS`].
+/// names of the variables it gets, state, the number of tools, resources and prompts), under it what
+/// is wrong with its lists and the tools whose names the model gets shortened, then the total size of
+/// the tool definitions and a warning when it is above [`DEFINITIONS_WARN_CHARS`].
 pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
     if servers.is_empty() {
         return format!("{}\n", text::MCP_NONE);
@@ -229,12 +235,14 @@ pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
         let (state, under) = state.split_at(state.find('\n').unwrap_or(state.len()));
         let _ = writeln!(
             out,
-            "  {} ({}, {source}{labels}): {state}; {} {}{under}",
+            "  {} ({}, {source}{labels}): {state}; {} {}{}{under}",
             server.name,
             server.transport,
             text::MCP_TOOLS,
-            server.tool_count
+            server.tool_count,
+            offers::counts(server)
         );
+        out.push_str(&offers::notes(server));
         for (name, short) in &server.shortened {
             let _ = writeln!(out, "    {} {name} -> {short}", text::MCP_SHORTENED);
         }
@@ -297,6 +305,11 @@ mod tests {
             variables: None,
             state,
             tool_count: tools,
+            resource_count: 0,
+            more_resources: false,
+            prompt_count: 0,
+            more_prompts: false,
+            notes: Vec::new(),
             definition_chars: 0,
             shortened: Vec::new(),
             pid: None,
@@ -421,6 +434,19 @@ mod tests {
         let failed = McpServerState::Failed("why\n  tail".to_owned());
         let shown = status_text(&[server("x", McpSource::User, failed, 0)], 0);
         let line = "ошибка: why; инструментов: 0\n  tail\nОписания";
+        assert!(shown.contains(line), "{shown}");
+    }
+
+    #[test]
+    fn resources_and_prompts_are_counted_where_there_are_some() {
+        let mut its = server("its", McpSource::User, McpServerState::Running, 1);
+        its.resource_count = 1000;
+        its.more_resources = true;
+        its.prompt_count = 2;
+        its.notes = vec!["список запросов неполный: нет ответа".to_owned()];
+        let shown = status_text(&[its], 0);
+        let line = "инструментов: 1, ресурсов: 1000 (взяты не все), запросов: 2\n    \
+                    список запросов неполный: нет ответа\nОписания";
         assert!(shown.contains(line), "{shown}");
     }
 

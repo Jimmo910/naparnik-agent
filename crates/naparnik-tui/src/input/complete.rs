@@ -1,9 +1,11 @@
 //! Completion popups: slash commands while the first word of the field is typed, `@` file
-//! paths for a word starting with `@` anywhere. Matching is by subsequence (`smr` finds
-//! `src/main.rs`), case-insensitive, best matches first.
+//! paths and resources of MCP servers for a word starting with `@` anywhere. Matching is by
+//! subsequence (`smr` finds `src/main.rs`), case-insensitive, best matches first.
 
 use std::cmp::Ordering;
 use std::ops::Range;
+
+use naparnik_core::server_offers::ResourceHint;
 
 use super::files::FileIndex;
 
@@ -15,14 +17,53 @@ pub(crate) struct Files {
     paths: Vec<(String, String)>,
     /// The list was cut: not every file of the project is in it.
     cut: bool,
+    /// The resources of MCP servers.
+    resources: Vec<ResourceHint>,
 }
 
 impl Files {
-    pub(crate) fn new(index: FileIndex) -> Self {
-        Self {
-            paths: index.paths.into_iter().zip(index.lowered).collect(),
-            cut: index.truncated,
-        }
+    #[cfg(test)]
+    fn new(index: FileIndex) -> Self {
+        let mut files = Self::default();
+        files.set_index(index);
+        files
+    }
+
+    pub(crate) fn set_index(&mut self, index: FileIndex) {
+        self.paths = index.paths.into_iter().zip(index.lowered).collect();
+        self.cut = index.truncated;
+    }
+
+    /// `false`: they are the same as before.
+    pub(crate) fn set_resources(&mut self, resources: Vec<ResourceHint>) -> bool {
+        let changed = self.resources != resources;
+        self.resources = resources;
+        changed
+    }
+
+    /// The resources matching `query`, at most `most`; `true`: the query names their server, so they
+    /// come before the files.
+    fn best_resources(&self, query: &str, most: usize) -> (Vec<Item>, bool) {
+        let named = |r: &ResourceHint| {
+            let server = r.word.split_inclusive(':').next();
+            server.is_some_and(|server| query.starts_with(server))
+        };
+        let first = self.resources.iter().any(named);
+        let query: Vec<char> = lower(query).chars().collect();
+        let mut found: Vec<(i64, &ResourceHint)> = self
+            .resources
+            .iter()
+            .filter_map(|r| score(&query, &lower(&r.label)).map(|s| (s, r)))
+            .collect();
+        // Stable: equal ones stay in the order of the server.
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let items = found.into_iter().take(most).map(|(_, r)| Item {
+            label: r.label.clone(),
+            detail: r.about.clone(),
+            replacement: at_word(&r.word),
+            unfinished: r.unfinished,
+        });
+        (items.collect(), first)
     }
 
     /// The `most` paths best matching `query`: the highest score first, then the shortest, then
@@ -86,6 +127,8 @@ pub(crate) struct Item {
     pub(crate) detail: String,
     /// Text that replaces the completed word.
     pub(crate) replacement: String,
+    /// The user goes on typing the word: no space follows.
+    pub(crate) unfinished: bool,
 }
 
 /// An open popup: what it completes and the byte range of the word it replaces.
@@ -101,6 +144,8 @@ pub(crate) struct Popup {
 
 /// Most items a popup keeps.
 const MAX_ITEMS: usize = 50;
+/// Of them resources behind the files.
+const MAX_RESOURCES_LAST: usize = 10;
 
 /// The popup for the text with the cursor at `cursor`, if a word there completes to anything (or
 /// is an `@` word and the file list was cut).
@@ -142,6 +187,7 @@ fn command_popup(text: &str, cursor: usize, commands: &[CommandInfo]) -> Option<
                 replacement: label.clone(),
                 label,
                 detail: commands[i].description.clone(),
+                unfinished: false,
             }
         })
         .collect();
@@ -154,7 +200,16 @@ fn command_popup(text: &str, cursor: usize, commands: &[CommandInfo]) -> Option<
     })
 }
 
-/// `@path` for the whitespace-separated word under the cursor when it starts with `@`.
+/// `word` after `@`, in quotes when it has spaces.
+fn at_word(word: &str) -> String {
+    if word.contains(char::is_whitespace) {
+        format!("@\"{word}\"")
+    } else {
+        format!("@{word}")
+    }
+}
+
+/// `@path` or `@server:address` for the whitespace-separated word under the cursor when it starts with `@`.
 fn path_popup(text: &str, cursor: usize, files: &Files) -> Option<Popup> {
     let before = &text[..cursor];
     let start = before
@@ -166,19 +221,23 @@ fn path_popup(text: &str, cursor: usize, files: &Files) -> Option<Popup> {
     let end = text[cursor..]
         .find(char::is_whitespace)
         .map_or(text.len(), |i| cursor + i);
-    let items = files
-        .best(query, MAX_ITEMS)
+    let (mut resources, first) = files.best_resources(query, MAX_ITEMS);
+    if !first {
+        // The files have most of the list.
+        resources.truncate(MAX_RESOURCES_LAST);
+    }
+    let paths = files.best(query, MAX_ITEMS - resources.len());
+    let mut items: Vec<Item> = paths
         .into_iter()
         .map(|path| Item {
             label: path.to_owned(),
             detail: String::new(),
-            replacement: if path.contains(char::is_whitespace) {
-                format!("@\"{path}\"")
-            } else {
-                format!("@{path}")
-            },
+            replacement: at_word(path),
+            unfinished: false,
         })
         .collect();
+    let at = if first { 0 } else { items.len() };
+    items.splice(at..at, resources);
     Some(Popup {
         kind: Kind::Path,
         range: start..end,
@@ -325,6 +384,29 @@ mod tests {
         assert!(popup("@a", 2, &[], &files).unwrap().cut);
         assert_eq!(popup("a", 1, &[], &files), None);
         assert_eq!(popup("/zzz", 4, &commands(), &files), None);
+    }
+
+    /// The files come first, unless the word names the server; a template is typed on.
+    #[test]
+    fn resources_complete_beside_the_files() {
+        let hint = |address: &str, unfinished| ResourceHint {
+            word: format!("its:{address}"),
+            label: format!("its:{address}{}", if unfinished { "{id}" } else { "" }),
+            about: "Note".into(),
+            unfinished,
+        };
+        let mut files = listed(&["notes/its.md"].map(String::from));
+        files.set_resources(vec![hint("memo://a b", false), hint("memo://note/", true)]);
+        let p = popup("@its", 4, &[], &files).unwrap();
+        assert_eq!(labels(&p).len(), 3);
+        assert_eq!(labels(&p)[0], "notes/its.md");
+        let p = popup("@its:note", 9, &[], &files).unwrap();
+        assert_eq!(labels(&p), ["its:memo://note/{id}"]);
+        assert_eq!(p.items[0].replacement, "@its:memo://note/");
+        assert!(p.items[0].unfinished);
+        let p = popup("@its:a", 6, &[], &files).unwrap();
+        assert_eq!(p.items[0].replacement, "@\"its:memo://a b\"");
+        assert_eq!(p.items[0].detail, "Note");
     }
 
     #[test]

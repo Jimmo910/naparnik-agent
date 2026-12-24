@@ -423,14 +423,17 @@ fn permission_policy(
 }
 
 /// `.workmate`: read once at the start (its warnings join `warnings`), the `skill` tool only
-/// when a skill exists; with the rule files of the session.
+/// when a skill exists; with the rule files of the session. The prompts of the servers of `mcp` are
+/// commands too.
 fn add_workmate(
     ctx: &Context,
     registry: &mut ToolRegistry,
     warnings: &mut Vec<String>,
+    mcp: &McpManager,
 ) -> anyhow::Result<(Arc<Catalog>, Arc<Rules>)> {
     let locations = crate::workmate::locations(ctx);
-    let catalog = Arc::new(crate::workmate::load(ctx, &locations, registry.names()));
+    let catalog = crate::workmate::load(ctx, &locations, registry.names());
+    let catalog = Arc::new(catalog.with_offers(mcp.offers()));
     let (rules, files) = Rules::open(crate::workmate::rules_place(ctx, &locations));
     warnings.extend(crate::workmate::start_warnings(&catalog, &files));
     if catalog.has_skills() {
@@ -484,7 +487,7 @@ pub async fn start(
         naparnik_tools::register_onec_tools(&mut registry, onec.detection.roots().to_vec())?;
     }
     let mcp = attach_mcp(starting, &mut registry, &mut opened.warnings).await?;
-    let files = add_workmate(ctx, &mut registry, &mut opened.warnings)?;
+    let files = add_workmate(ctx, &mut registry, &mut opened.warnings, &mcp)?;
     let backend = &client;
     let id = &opened.session_id;
     let agents = agents::setup(ctx, setup, id, &mut registry, backend, &onec, &files)?;
@@ -541,6 +544,7 @@ pub async fn start(
     config.background = background.clone();
     let hooks = crate::hooks::of_session(ctx, &opened.session_id);
     config.hooks = Some(hooks.clone());
+    config.offers = Some(mcp.offers());
     let support = Arc::new(onec::support::SupportLock::new(settings.onec.support));
     config.support = Arc::clone(&support);
 

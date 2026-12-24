@@ -11,8 +11,9 @@ use naparnik_core::config::{ConfigRow, PermissionMode, ThemeName};
 use naparnik_core::context_report::LastUsage;
 use naparnik_core::loops::LoopsView;
 use naparnik_core::rewind::Offer;
+use naparnik_core::server_offers::PromptText;
 use naparnik_core::slash::CopyWhat;
-use naparnik_core::workmate::Expansion;
+use naparnik_core::workmate::{Expansion, Invocation};
 
 use crate::input::FileIndex;
 
@@ -32,6 +33,13 @@ pub enum HostRequest {
     McpLoginStop,
     /// `/mcp logout <server>`: forget the sign-in; answered with a text.
     McpLogout(String),
+    /// `/mcp resources [server]`; answered with a text.
+    McpResources(Option<String>),
+    /// `/server:prompt args`: ask the MCP server for the text; answered with [`HostReply::Prompt`] of
+    /// the same `id`. Other requests go on meanwhile.
+    Prompt { id: u64, call: Invocation },
+    /// Give the asked prompt up: the request to the server is dropped, no answer comes.
+    PromptStop,
     /// `/hooks`: the hooks, where they are from and whether they run.
     Hooks,
     /// `/theme`: write the chosen theme into the user settings; answered with a text.
@@ -84,8 +92,8 @@ pub enum HostRequest {
     /// What going back to this message ([`RewindEntry::message`]) means.
     RewindOffer(usize),
     /// Run the `!tool(...)` calls of a `.workmate` skill ([`Expansion::tool_calls`]) through the
-    /// session's permission policy; answered with [`HostReply::SkillResults`].
-    SkillTools(Expansion),
+    /// session's permission policy; answered with [`HostReply::SkillResults`] of the same `id`.
+    SkillTools { id: u64, expansion: Expansion },
     /// Put the text the user selected with the mouse on the clipboard; answered with
     /// [`HostReply::Copied`].
     Copy(String),
@@ -159,8 +167,14 @@ pub enum HostReply {
     Forked { entry: ResumeEntry, note: String },
     /// The results of [`HostRequest::SkillTools`] in call order, and the warnings.
     SkillResults {
+        id: u64,
         results: Vec<String>,
         warnings: Vec<String>,
+    },
+    /// The end of the [`HostRequest::Prompt`] with this `id`: the text of the server, or an error.
+    Prompt {
+        id: u64,
+        end: Result<PromptText, String>,
     },
     /// The project's files for `@` completion ([`crate::input::scan_files`]); the host sends it
     /// unasked when the TUI starts.

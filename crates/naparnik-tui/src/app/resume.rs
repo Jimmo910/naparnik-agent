@@ -28,7 +28,12 @@ impl App {
     pub(super) fn on_host(&mut self, reply: HostReply, fx: &mut Vec<AppEffect>) {
         self.host_answered();
         match reply {
-            HostReply::Text(t) => self.note_text(&t, fx),
+            HostReply::Text(t) => {
+                // `/mcp` may have connected a server.
+                self.refresh_offers();
+                self.note_text(&t, fx);
+            }
+            HostReply::Prompt { id, end } => self.prompt_answer(id, end, fx),
             HostReply::Config(answer) => self.config_answer(answer, fx),
             HostReply::Trust { question, current } => {
                 self.trust = Some(TrustDialog::in_session(&question, current));
@@ -39,9 +44,11 @@ impl App {
                 self.copied_last(copied, warning.as_deref(), fx);
             }
             HostReply::Files(index) => self.input.set_file_index(index),
-            HostReply::SkillResults { results, warnings } => {
-                self.skill_results(&results, &warnings, fx);
-            }
+            HostReply::SkillResults {
+                id,
+                results,
+                warnings,
+            } => self.skill_results(id, &results, &warnings, fx),
             HostReply::Error(e) => {
                 self.note(&format!("{}: {e}", text::ERROR), self.theme.error(), fx);
             }
@@ -56,7 +63,7 @@ impl App {
             HostReply::ResumeList(entries) => {
                 let pick = self.resume_pick.take();
                 // Asked for before a turn began: switching sessions under a turn is not offered.
-                if self.turn.is_some() {
+                if self.is_occupied() {
                     self.note(text::BUSY, self.theme.dim(), fx);
                     return;
                 }
@@ -127,6 +134,7 @@ impl App {
     /// Ends the loop for `entry`: nothing of this session's turn, dialogs or conversation is
     /// left for the next one (the app is reused after the switch).
     pub(super) fn resume_session(&mut self, entry: ResumeEntry, fx: &mut Vec<AppEffect>) {
+        self.stop_waiting(fx);
         self.turn = None;
         self.stream = None;
         self.tools = ToolActivity::default();
