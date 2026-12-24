@@ -7,8 +7,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::inside;
 use crate::sandbox::git::GIT_DIR;
 use crate::sandbox::git_config::{git_dir_of, read_small_bytes};
+
+/// The variable that lets git look for a repository beyond the file system of its directory.
+const DISCOVERY: &str = "GIT_DISCOVERY_ACROSS_FILESYSTEM";
 
 /// The git directory the project at `project` (canonical) belongs to.
 pub(super) fn git_dir(project: &Path) -> Option<PathBuf> {
@@ -24,6 +28,23 @@ pub(super) fn git_dir(project: &Path) -> Option<PathBuf> {
         let outer = git_dir(at.parent()?)?;
         real.starts_with(outer).then_some(real)
     })
+}
+
+/// git said in `output` that it found no repository. It names the variable where it stopped at a
+/// file system boundary, in every language.
+pub(in crate::sandbox) fn says_no_repository(output: &str) -> bool {
+    ["not a git repository", "Not a git repository", DISCOVERY]
+        .iter()
+        .any(|said| output.contains(said))
+}
+
+/// The nearest `.git` at or above `cwd`, when the directory it lies in is not among `places`, what
+/// commands see: git started in `cwd` stops before it.
+pub(in crate::sandbox) fn git_above(places: &[PathBuf], cwd: &Path) -> Option<PathBuf> {
+    let cwd = fs::canonicalize(cwd).ok()?;
+    let has_git = |dir: &&Path| dir.join(GIT_DIR).symlink_metadata().is_ok();
+    let at = cwd.ancestors().find(has_git)?;
+    (!inside(at, places)).then(|| at.join(GIT_DIR))
 }
 
 /// The common directory of the worktree whose `.git` file is `entry` and whose own directory is

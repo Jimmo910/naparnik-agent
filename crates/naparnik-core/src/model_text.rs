@@ -216,6 +216,35 @@ pub(crate) fn denial_hint_head(asks: bool) -> String {
     format!("{HINT_GIT_HEAD} {who}")
 }
 
+const HINT_GIT_ABOVE: &str = "[sandbox] A git repository lies above the directory of this \
+     command, outside what the sandbox shows, so git did not find it.";
+const HINT_GIT_ABOVE_READ: &str = "To read it, set GIT_DISCOVERY_ACROSS_FILESYSTEM=1 and always \
+     give a path: GIT_DISCOVERY_ACROSS_FILESYSTEM=1 git status -- . (the same for git diff -- . \
+     and git log -- .); without a path, files outside the visible directories look deleted. git \
+     commands that write the repository (git add, git commit) cannot work in the sandbox: for \
+     them";
+const HINT_GIT_ABOVE_UNSEEN: &str = "git cannot work with it in the sandbox: if you need it,";
+
+/// The hint put after the output of a failed sandboxed command whose git found no repository
+/// though one lies above ([`crate::sandbox::CommandSandbox::git_above_hint`]). `is_seen`: commands
+/// see its .git; `asks` as for [`denial_hint`].
+pub(crate) fn git_above_hint(is_seen: bool, asks: bool) -> String {
+    let how = if is_seen {
+        HINT_GIT_ABOVE_READ
+    } else {
+        HINT_GIT_ABOVE_UNSEEN
+    };
+    let who = if asks {
+        HINT_GIT_ASKS
+    } else {
+        HINT_GIT_NO_CONFIRMATIONS
+    };
+    format!(
+        "{HINT_GIT_ABOVE} {how} call run_command again with unsandboxed: true and a short reason. \
+         {who}"
+    )
+}
+
 /// The hint put after the output of a failed sandboxed command that looks like a sandbox denial
 /// ([`crate::sandbox::CommandSandbox::denial_hint`]). `git`: bwrap refused a write in a .git
 /// (read-only as a whole on Linux); `asks`: an unsandboxed call is put to the user (false while

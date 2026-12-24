@@ -125,7 +125,7 @@ pub(crate) async fn run(
     };
     let output = finished.output.render(max_chars, output::decode);
     let hint = sandboxed
-        .then(|| denial_hint(&output, &finished, ctx))
+        .then(|| denial_hint(&output, &finished, cwd, ctx))
         .flatten();
     CheckRun {
         head: head + &notice,

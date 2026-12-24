@@ -37,6 +37,7 @@ pub(in crate::sandbox) mod text;
 
 use follow::real_path;
 pub use hint::hidden_path;
+pub(in crate::sandbox) use repo::{git_above, says_no_repository};
 
 /// The system, besides every `/lib*`. `/etc/resolv.conf` is often a link into `/run`.
 pub const SYSTEM: &[&str] = &[
