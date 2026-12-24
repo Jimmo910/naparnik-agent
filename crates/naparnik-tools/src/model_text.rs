@@ -143,6 +143,11 @@ pub(crate) fn read_more(from: usize, to: usize, total: usize) -> String {
     )
 }
 
+/// [`read_more`] for an answer that has no room for it.
+pub(crate) fn read_on(next: usize) -> String {
+    format!("… offset={next}")
+}
+
 pub(crate) fn read_timed_out(path: &str, secs: u64) -> String {
     format!("{path}: the file did not open in {secs} s")
 }
@@ -181,6 +186,13 @@ pub(crate) fn pdf_read_more(from: usize, to: usize, total: usize) -> String {
     )
 }
 
+/// [`pdf_page_cut`] and [`pdf_read_more`] for an answer that has no room for them.
+pub(crate) const PDF_PAGE_CUT: &str = "--- page cut";
+
+pub(crate) fn pdf_read_on(next: usize) -> String {
+    format!("--- next page: offset={next}")
+}
+
 pub(crate) fn pdf_offset_past_end(offset: usize, total: usize) -> String {
     format!("offset {offset} is past the end: the PDF has {total} pages, and offset counts pages")
 }
@@ -196,6 +208,11 @@ pub(crate) fn pdf_no_text(path: &str, from: usize, to: usize, total: usize) -> S
         "{path}: pages {from}-{to} of {total} hold no text, they are probably scans; text in \
          pictures cannot be recognised{rest}"
     )
+}
+
+/// [`pdf_no_text`] for an answer that has no room for it.
+pub(crate) fn pdf_no_text_short(from: usize, to: usize, total: usize) -> String {
+    format!("pages {from}-{to} of {total} hold no text")
 }
 
 pub(crate) fn pdf_damaged(path: &str) -> String {

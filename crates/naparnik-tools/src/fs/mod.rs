@@ -183,13 +183,21 @@ pub(crate) fn split_lines(text: &str) -> Vec<&str> {
 
 /// `line` cut to `max` characters with a marker naming the full length.
 fn cut_line(line: &str, max: usize) -> String {
-    match line.char_indices().nth(max) {
-        None => line.to_owned(),
-        Some((end, _)) => {
-            let total = line.chars().count();
-            format!("{}{}", &line[..end], model_text::line_cut(total))
-        }
+    let start = first_chars(line, max);
+    if start.len() == line.len() {
+        return line.to_owned();
     }
+    format!("{start}{}", model_text::line_cut(chars(line)))
+}
+
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// The first `most` characters of `text`.
+fn first_chars(text: &str, most: usize) -> &str {
+    let end = text.char_indices().nth(most);
+    &text[..end.map_or(text.len(), |(at, _)| at)]
 }
 
 #[cfg(test)]

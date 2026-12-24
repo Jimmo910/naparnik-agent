@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use super::encoding::{Binary, Decoded, decode};
 use super::kind::{self, Kind};
 use super::{
-    MAX_LINE_CHARS, MAX_PATHS, MAX_READ_LINES, args, blocking, cut_line, missing_dir, missing_file,
-    pdf, read_access, split_lines, summary_of,
+    MAX_LINE_CHARS, MAX_PATHS, MAX_READ_LINES, args, blocking, chars, cut_line, first_chars,
+    missing_dir, missing_file, pdf, read_access, split_lines, summary_of,
 };
 use crate::model_text;
 
@@ -113,34 +113,88 @@ fn read_file(
 
     let lines = split_lines(&decoded.text);
     let total = lines.len();
+    let budget = ctx.limits.max_output_chars;
     if total == 0 {
-        return Ok(model_text::EMPTY_FILE.to_owned());
+        return Ok(first_chars(model_text::EMPTY_FILE, budget).to_owned());
     }
     let start = offset.unwrap_or(1).max(1);
     if start > total {
         return Err(ToolOutput::error(model_text::offset_past_end(start, total)));
     }
     let limit = limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
-    let budget = ctx.limits.max_output_chars;
-    let mut out = String::new();
-    let mut used = 0usize;
-    let mut last = start - 1;
+    Ok(numbered(&lines, start, limit, budget))
+}
+
+/// The `lines` from the number `start` on with their numbers: at most `limit` of them, and as many
+/// as fit into `budget` characters with the line that says where to read on. That line is short
+/// when not even one of them fits with the usual one. The last line of the file needs none.
+fn numbered(lines: &[&str], start: usize, limit: usize, budget: usize) -> String {
+    let total = lines.len();
+    let (mut out, mut size) = (String::new(), 0);
+    // Where the last line that fits ends, and what stands after it: the usual form and the short.
+    let (mut usual, mut short) = (None, None);
     for (index, line) in lines.iter().enumerate().skip(start - 1).take(limit) {
-        let entry = format!("{}\t{}\n", index + 1, cut_line(line, MAX_LINE_CHARS));
-        let chars = entry.chars().count();
-        if used > 0 && used + chars > budget {
+        let number = index + 1;
+        if number > start {
+            out.push('\n');
+            size += 1;
+        }
+        let entry = format!("{number}\t{}", cut_line(line, MAX_LINE_CHARS));
+        size += chars(&entry);
+        out.push_str(&entry);
+        if size > budget {
             break;
         }
-        used += chars;
-        out.push_str(&entry);
-        last = index + 1;
+        let end = out.len();
+        let fitting = |more: String| (size + chars(&more) <= budget).then_some((end, more));
+        usual = fitting(read_more(start, number, total)).or(usual);
+        short = fitting(read_on(number, total)).or(short);
     }
+    let Some((end, more)) = usual.or(short) else {
+        return cut_first(lines[start - 1], start, total, budget);
+    };
+    out.truncate(end);
+    out + &more
+}
+
+/// The end of an answer when there are lines after it.
+fn read_more(start: usize, last: usize, total: usize) -> String {
     if last < total {
-        out.push_str(&model_text::read_more(start, last, total));
+        format!("\n{}", model_text::read_more(start, last, total))
     } else {
-        out.pop();
+        String::new()
     }
-    Ok(out)
+}
+
+/// The short form of [`read_more`].
+fn read_on(last: usize, total: usize) -> String {
+    if last < total {
+        format!("\n{}", model_text::read_on(last + 1))
+    } else {
+        String::new()
+    }
+}
+
+/// The answer when not even its first line fits: a part of it. The place to read on matters more
+/// than the line: the last characters are for it, and it names no line as shown when there is no
+/// room for any part of one.
+fn cut_first(line: &str, number: usize, total: usize, budget: usize) -> String {
+    let start = format!("{number}\t");
+    let note = model_text::line_cut(chars(line));
+    for more in [read_more(number, number, total), read_on(number, total)] {
+        let room = budget.saturating_sub(chars(&start) + chars(&note) + chars(&more));
+        if room > 0 {
+            return format!("{start}{}{note}{more}", first_chars(line, room));
+        }
+    }
+    let alone = if number < total {
+        model_text::read_on(number + 1)
+    } else {
+        note
+    };
+    Some(alone)
+        .filter(|text| chars(text) <= budget)
+        .unwrap_or_default()
 }
 
 /// Reads and decodes the text file `abs` (`path`: how it is named in messages) the way

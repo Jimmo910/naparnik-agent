@@ -2,6 +2,8 @@
 //! understand as if its codes were Latin letters; here a code without a known character stays
 //! unknown, and the other codes of the font are still read.
 
+use std::iter::Peekable;
+
 use lopdf::{Dictionary, Document, Encoding, Object, Stream, dictionary};
 use tokio_util::sync::CancellationToken;
 
@@ -22,7 +24,8 @@ const STANDARD: &[u8] = b"StandardEncoding";
 
 /// The program of one font unpacks to at most this.
 const MAX_FONT_BYTES: usize = 1024 * 1024;
-/// Most entries read of a list that renames codes: one number and one name for each code.
+/// Most entries of a list that renames codes (one number and one name for each code), and most
+/// changes of the encoding in the program of a font. The codes changed after that are unknown.
 const MAX_CHANGES: usize = 1024;
 /// The longest name of a sign that is looked at.
 const MAX_NAME: usize = 100;
@@ -108,8 +111,13 @@ fn named(doc: &Document, encoding: &[u8]) -> Signs {
 
 /// `/Differences`: `code /name /name ...`, the names for the codes from this one on.
 fn change(doc: &Document, signs: &mut Signs, changes: &[Object], stop: &CancellationToken) {
+    if changes.len() > MAX_CHANGES {
+        // The rest is not read, so any of the codes may have another sign.
+        signs.fill(None);
+        return;
+    }
     let mut code = 0;
-    for change in changes.iter().take(MAX_CHANGES) {
+    for change in changes {
         if stop.is_cancelled() {
             return;
         }
@@ -161,38 +169,96 @@ fn has(text: &[u8], part: &[u8]) -> bool {
         .any(|at| at.eq_ignore_ascii_case(part))
 }
 
-/// The encoding in the readable part of a Type 1 font: `/Encoding StandardEncoding def` or
+/// The encoding in the readable part of a Type 1 font: `/Encoding StandardEncoding def`, a copy of
+/// it (`256 array copy` or `dup length array copy`) with changes (`dup 65 /B put ... def`) or
 /// `/Encoding 256 array ... dup 65 /A put ... def`.
 fn of_program(doc: &Document, program: &Stream, stop: &CancellationToken) -> Signs {
-    let mut signs = unknown();
     let Ok(program) = program.get_plain_content_with_limit(MAX_FONT_BYTES) else {
-        return signs;
+        return unknown();
     };
-    let mut words = Tokens::new(&program, stop);
+    let mut words = Tokens::new(&program, stop).peekable();
     let start = words.find(|word| matches!(word, Token::Word(b"/Encoding" | b"eexec")));
     if start != Some(Token::Word(b"/Encoding")) {
-        return signs;
+        return unknown();
     }
-    while let Some(word) = words.next() {
-        match word {
-            Token::Word(STANDARD) => return named(doc, STANDARD),
-            Token::Word(b"def" | b"eexec") => break,
-            Token::Word(b"dup") => {
-                if let (Some(Token::Word(code)), Some(Token::Word([b'/', name @ ..]))) =
-                    (words.next(), words.next())
-                    && let Some(sign) = decimal(code).and_then(|code| signs.get_mut(code))
-                {
-                    *sign = glyph(doc, name);
-                }
-            }
-            _ => {}
-        }
+    let standard = words.next_if_eq(&Token::Word(STANDARD)).is_some();
+    let mut signs = if standard {
+        named(doc, STANDARD)
+    } else {
+        unknown()
+    };
+    let whole = put_all(doc, &mut signs, words);
+    // A code that no change names has its standard letter only when every change is known.
+    if standard && !whole {
+        return unknown();
     }
     signs
 }
 
-fn decimal(digits: &[u8]) -> Option<usize> {
-    std::str::from_utf8(digits).ok()?.parse().ok()
+/// The words that change nothing by themselves in the definition of an encoding.
+const PLAIN_WORDS: [&[u8]; 7] = [
+    b"array",
+    b"copy",
+    b"put",
+    b"readonly",
+    b"executeonly",
+    b"noaccess",
+    b"exch",
+];
+
+/// Carries out the changes `dup 65 /A put` up to the `def`; `false`: there is something else that
+/// may change the encoding, or no end.
+fn put_all(doc: &Document, signs: &mut Signs, mut words: Peekable<Tokens<'_>>) -> bool {
+    let (mut whole, mut left) = (true, MAX_CHANGES);
+    while let Some(word) = words.next() {
+        whole &= match word {
+            Token::Word(b"def") => return whole,
+            Token::Word(b"eexec") => return false,
+            Token::Word(b"dup") => is_copied(&mut words).unwrap_or_else(|| {
+                let known = left > 0;
+                left = left.saturating_sub(1);
+                put(doc, signs, &mut words, known)
+            }),
+            Token::Word(word) => PLAIN_WORDS.contains(&word) || whole_number(word).is_some(),
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Whether a `dup` begins a copy of the encoding, `dup length array copy`; `None`: it begins a
+/// change.
+fn is_copied(words: &mut Peekable<Tokens<'_>>) -> Option<bool> {
+    words.next_if_eq(&Token::Word(b"length"))?;
+    let mut goes_on = |word: &'static [u8]| words.next_if_eq(&Token::Word(word)).is_some();
+    Some(goes_on(b"array") && goes_on(b"copy"))
+}
+
+/// Gives a code its sign by the name, or none if the names are not looked up any more (`known` is
+/// `false`). The result `false`: these words are not a code and the name of its sign.
+fn put(doc: &Document, signs: &mut Signs, words: &mut Peekable<Tokens<'_>>, known: bool) -> bool {
+    let (code, name) = (words.next(), words.next());
+    let (Some(Token::Word(code)), Some(Token::Word([b'/', name @ ..]))) = (code, name) else {
+        return false;
+    };
+    let Some(sign) = whole_number(code).and_then(|code| signs.get_mut(code)) else {
+        return false;
+    };
+    *sign = if known { glyph(doc, name) } else { None };
+    true
+}
+
+/// `65`, or `8#101` with the base before the digits.
+fn whole_number(word: &[u8]) -> Option<usize> {
+    let word = std::str::from_utf8(word).ok()?;
+    match word.split_once('#') {
+        Some((base, digits)) => {
+            let base = base.parse::<u32>().ok();
+            let base = base.filter(|base| (2..=36).contains(base))?;
+            usize::from_str_radix(digits, base).ok()
+        }
+        None => word.parse().ok(),
+    }
 }
 
 /// The characters a sign with this name shows. A name means something only by the lists of the
@@ -300,6 +366,95 @@ mod tests {
         ] {
             assert_eq!(glyph(&doc, name.as_bytes()).as_deref(), sign, "{name}");
         }
+    }
+
+    /// The signs of the codes 65 and 66 by the program of a font.
+    fn program(program: &str) -> [Option<String>; 2] {
+        let program = Stream::new(dictionary! {}, program.as_bytes().to_vec());
+        let signs = of_program(&Document::new(), &program, &CancellationToken::new());
+        [signs[65].clone(), signs[66].clone()]
+    }
+
+    #[test]
+    fn a_program_may_change_the_standard_encoding() {
+        const COPY: &str = "/Encoding StandardEncoding 256 array copy";
+        let known = |a: &str, b: &str| [Some(a.to_owned()), Some(b.to_owned())];
+        assert_eq!(program("/Encoding StandardEncoding def"), known("A", "B"));
+        for change in ["dup 65 /Z put", "dup 8#101 /Z put", "dup 16#41/Z put"] {
+            let whole = format!("{COPY} {change} readonly def dup 66 /Y put");
+            assert_eq!(program(&whole), known("Z", "B"), "{change}");
+        }
+        assert_eq!(
+            program(&format!("{COPY} dup 65 /g12 put def")),
+            [None, Some("B".to_owned())]
+        );
+        // A copy as long as the encoding itself.
+        for (rest, a) in [
+            ("dup length array copy readonly def", "A"),
+            ("dup length array copy def", "A"),
+            ("dup\nlength array\ncopy noaccess def", "A"),
+            ("dup length array copy dup 65 /Z put readonly def", "Z"),
+        ] {
+            let whole = format!("/Encoding StandardEncoding {rest} dup 66 /Y put");
+            assert_eq!(program(&whole), known(a, "B"), "{rest}");
+        }
+        for rest in ["dup length array def", "dup length 65 /Z put def"] {
+            let whole = format!("/Encoding StandardEncoding {rest}");
+            assert_eq!(program(&whole), [None, None], "{rest}");
+        }
+        // What the rest of the codes shows is not known.
+        for rest in [
+            "dup 65 /Z put",
+            "dup 65 /Z put eexec",
+            "dup 65 3 index put def",
+            "dup 99#1 /Z put def",
+            "dup 256 /Z put def",
+            "0 1 255 {1 index exch /.notdef put} for def",
+        ] {
+            assert_eq!(program(&format!("{COPY} {rest}")), [None, None], "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_program_has_a_largest_number_of_changes() {
+        // After `count` changes of the first code to "Z" one of it to "Y".
+        let changed = |start: &str, count: usize| {
+            let changes = "dup 65 /Z put ".repeat(count);
+            program(&format!("/Encoding {start} {changes} dup 65 /Y put def"))
+        };
+        let y = Some("Y".to_owned());
+        for (start, b) in [
+            ("256 array", None),
+            ("StandardEncoding 256 array copy", Some("B".to_owned())),
+        ] {
+            assert_eq!(changed(start, MAX_CHANGES - 1), [y.clone(), b.clone()]);
+            // What the code shows now is not looked up, and it is not the old sign.
+            for count in [MAX_CHANGES, 50_000] {
+                assert_eq!(changed(start, count), [None, b.clone()], "{start} {count}");
+            }
+        }
+        // Names of encodings and arrays in arrays, a megabyte of them.
+        let names = "StandardEncoding ".repeat(60_000);
+        assert_eq!(program(&format!("/Encoding {names} def")), [None, None]);
+        let arrays = "[".repeat(1_000_000);
+        assert_eq!(program(&format!("/Encoding {arrays} def")), [None, None]);
+    }
+
+    #[test]
+    fn a_list_of_changes_that_is_too_long_leaves_no_old_signs() {
+        let signs = |count: usize| {
+            let to = |name: &[u8]| [Object::Integer(65), Object::Name(name.to_vec())];
+            let mut changes: Vec<Object> = (0..count).flat_map(|_| to(b"Z")).collect();
+            changes.extend(to(b"Y"));
+            let encoding = dictionary! {
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => changes,
+            };
+            let dict = dictionary! { "Encoding" => encoding };
+            of(&Document::new(), &dict, None, &CancellationToken::new())[65].clone()
+        };
+        assert_eq!(signs(MAX_CHANGES / 2 - 1).as_deref(), Some("Y"));
+        assert_eq!(signs(MAX_CHANGES / 2), None);
     }
 
     #[test]
