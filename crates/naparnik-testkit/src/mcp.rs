@@ -54,6 +54,8 @@ pub struct McpScript {
     pub extra_tools: usize,
     pub schema_chars: Option<usize>,
     pub duplicates: bool,
+    /// Instead of [`ScriptedMcpServer::tool_list`].
+    pub tools: Option<Vec<Tool>>,
 }
 
 impl McpScript {
@@ -68,6 +70,7 @@ impl McpScript {
             extra_tools: number(EXTRA_TOOLS_ENV).unwrap_or(0),
             schema_chars: number(SCHEMA_CHARS_ENV),
             duplicates: std::env::var_os(DUPLICATES_ENV).is_some(),
+            tools: None,
         }
     }
 }
@@ -133,7 +136,7 @@ impl ScriptedMcpServer {
 
     /// [`Self::tool_list`] with the changes of the script.
     pub fn tools(&self) -> Vec<Tool> {
-        let mut tools = Self::tool_list();
+        let mut tools = self.script.tools.clone().unwrap_or_else(Self::tool_list);
         let empty = || Arc::new(serde_json::Map::new());
         for n in 0..self.script.extra_tools {
             tools.push(Tool::new(format!("extra_{n}"), "Extra tool", empty()));

@@ -26,13 +26,15 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
+# Not used by this crate itself: the feature takes the debug and trace events of every crate out of the
+# program. rmcp writes the authorization code of a sign-in to its debug log.
+tracing = { workspace = true, features = ["max_level_info"] }
 
 [dev-dependencies]
 naparnik-api.workspace = true
 naparnik-testkit.workspace = true
 tempfile.workspace = true
-tracing.workspace = true
-tokio ={ workspace = true, features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

@@ -13,6 +13,8 @@ pub(crate) const STATE_RUNNING: &str = "работает";
 pub(crate) const STATE_FAILED: &str = "ошибка";
 pub(crate) const STATE_CRASHED: &str = "завершился; при следующем вызове будет перезапущен";
 pub(crate) const STATE_STOPPED: &str = "остановлен";
+pub(crate) const STATE_DISCONNECTED: &str =
+    "не подключён: подключение прервано; повторится при следующем вызове или по команде /mcp";
 pub(crate) const START_FAILED: &str = "не запустился, его инструменты недоступны";
 pub(crate) const STDERR_TAIL: &str = "  последние строки его stderr:";
 pub(crate) const START_TIMEOUT: &str = "не ответил за отведённое время запуска";
@@ -57,8 +59,17 @@ pub(crate) const NO_PIPES: &str = "нет каналов stdin/stdout/stderr д�
 // The sign-in to a server (`/mcp login`, `naparnik mcp login`).
 /// A server state.
 pub(crate) fn needs_sign_in(server: &str) -> String {
-    format!("нужен вход: /mcp login {server} (или naparnik mcp login {server} в терминале)")
+    format!(
+        "нужен вход: /mcp login {server} (или в терминале naparnik mcp login {server}, а в открытой \
+         сессии потом /mcp)"
+    )
 }
+// Why a server that refused the program (401) cannot be signed in to.
+pub(crate) const NOT_LET_IN: &str = "сервер не пустил программу (401)";
+pub(crate) const NOT_LET_IN_NO_OAUTH: &str = "сервер не пустил программу (401), а вход через браузер не \
+     предлагает: он не публикует сведения OAuth. Задайте верный ключ в headers";
+pub(crate) const KEY_REFUSED: &str =
+    "сервер отклонил ключ из заголовка Authorization в настройках (401)";
 pub(crate) const NO_SUCH_SERVER: &str = "в настройках нет сервера MCP с таким именем";
 pub(crate) const SIGN_IN_ONLY_HTTP: &str =
     "вход нужен только серверам с url, а этот запускается как процесс (command)";
@@ -68,6 +79,12 @@ pub(crate) const SIGN_IN_NOT_ALLOWED: &str = "войти нельзя";
 pub(crate) const SIGN_IN_NOWHERE: &str = "вход негде сохранить";
 pub(crate) const SIGN_IN_NEEDS_HTTPS: &str = "вход возможен только по https (http - только у сервера \
      на этом же компьютере)";
+pub(crate) const SIGN_IN_WITH_PASSWORD: &str = "в адресе сервера заданы имя и пароль, с ними вход через \
+     браузер не используется";
+pub(crate) const SIGN_IN_RUNS: &str = "вход на этот сервер уже идёт";
+pub(crate) const SIGN_IN_ENDED_BY_LOGOUT: &str = "вход отменён командой logout";
+/// The sign-in is stored; the connection after it was given up.
+pub(crate) const CONNECT_GIVEN_UP: &str = "подключение прервано";
 pub(crate) const SIGN_IN_FAILED: &str = "ошибка входа";
 pub(crate) const BAD_ADDRESS: &str = "неверный адрес";
 pub(crate) const NO_OAUTH: &str = "сервер не поддерживает вход через браузер: он не публикует \

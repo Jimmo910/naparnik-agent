@@ -455,7 +455,6 @@ pub fn hook_file_changed(file: &str, guards: bool) -> String {
 pub const MCP_SOURCE_USER: &str = "настройки пользователя";
 pub const MCP_SOURCE_PROJECT: &str = "настройки проекта";
 pub const MCP_START_FAILED: &str = "не удалось запустить серверы MCP";
-pub const MCP_TOOL_SKIPPED: &str = "инструмент MCP пропущен";
 
 // `naparnik sandbox clean`.
 #[cfg(not(windows))]

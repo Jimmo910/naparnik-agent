@@ -37,19 +37,43 @@ fn way(system: System, env: &dyn EnvSource, exists: &dyn Fn(&Path) -> bool) -> O
         .find(|(program, _)| program.is_absolute() && exists(program))
 }
 
+/// The program and all its arguments for `address`, which is always the last one and one argument;
+/// `None` if there is no program or it is no address of a page. The server has a say in the address, so
+/// what no address has as it is, and a program that takes its command line apart may trip over, is
+/// percent-encoded. `&` and `%` belong to an address and stay: no shell reads them.
+fn command(
+    system: System,
+    env: &dyn EnvSource,
+    exists: &dyn Fn(&Path) -> bool,
+    address: &str,
+) -> Option<(PathBuf, Vec<String>)> {
+    if !address.starts_with("https://") && !address.starts_with("http://") {
+        return None;
+    }
+    let mut plain = String::with_capacity(address.len());
+    for byte in address.bytes() {
+        if byte.is_ascii_graphic() && !br#""'\^`<>|{}"#.contains(&byte) {
+            plain.push(char::from(byte));
+        } else {
+            plain.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let (program, before) = way(system, env, exists)?;
+    let mut args: Vec<String> = before.iter().map(|arg| (*arg).to_owned()).collect();
+    args.push(plain);
+    Some((program, args))
+}
+
 /// Opens `address`, only ever one of a sign-in the user has just asked for; `false`: nothing was
 /// started. The browser is not a part of naparnik: it stays when naparnik ends.
 pub(crate) fn open(address: &str) -> bool {
-    if !address.starts_with("https://") && !address.starts_with("http://") {
-        return false;
-    }
-    let Some((program, args)) = way(HERE, &SystemEnv, &|path| path.is_file()) else {
+    let found = command(HERE, &SystemEnv, &|path| path.is_file(), address);
+    let Some((program, args)) = found else {
         return false;
     };
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
-        .arg(address)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -62,12 +86,52 @@ pub(crate) fn open(address: &str) -> bool {
     command.spawn().is_ok()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
 
+    /// The launcher of Windows gets the address as one argument, with nothing in it that would end the
+    /// argument or be read by a shell on the way.
+    #[test]
+    fn a_hostile_address_is_one_plain_argument() {
+        let root = if cfg!(windows) {
+            r"C:\Windows"
+        } else {
+            "/windows"
+        };
+        let env = HashMap::from([("SystemRoot".to_owned(), root.to_owned())]);
+        let command = |address: &str| command(System::Windows, &env, &|_| true, address);
+        let hostile = "https://example.com/a?x=1&calc.exe&y=%41^&z=\" -new 'b' \\ <я>\n";
+        let (program, args) = command(hostile).unwrap();
+        assert_eq!(
+            program,
+            Path::new(root).join("System32").join("rundll32.exe")
+        );
+        assert_eq!(
+            args,
+            [
+                "url.dll,FileProtocolHandler",
+                "https://example.com/a?x=1&calc.exe&y=%41%5E&z=%22%20-new%20%27b%27%20%5C%20%3C%D1%8F%3E%0A"
+            ]
+        );
+        for no_page in ["file:///C:/Windows/System32/calc.exe", "calc.exe", "-x", ""] {
+            assert_eq!(command(no_page), None, "{no_page}");
+        }
+    }
+
+    /// The program named for this Windows is really there.
+    #[cfg(windows)]
+    #[test]
+    fn this_windows_has_the_launcher() {
+        let root = SystemEnv.var("SystemRoot").unwrap();
+        let env = HashMap::from([("SystemRoot".to_owned(), root)]);
+        let exists = |path: &Path| path.is_file();
+        assert!(command(HERE, &env, &exists, "https://example.com/").is_some());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn each_system_has_its_program_and_a_remote_session_none() {
         let program = |system, pairs: &[(&str, &str)]| {

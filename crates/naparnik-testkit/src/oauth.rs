@@ -2,12 +2,14 @@
 //! [`OAuthMcpServer`], and [`browse`], the browser of a user who agrees at once.
 //!
 //! `/mcp` is [`ScriptedMcpServer`] behind a bearer token: 401 with a challenge without the valid one.
-//! The tokens are `fake-access-<n>` and `fake-refresh-<n>`; a refresh token is good once. The log has
-//! `register`, `authorize`, `token <grant>`, `mcp <Authorization header or none>` and the lines of the
-//! scripted server.
+//! The tokens are `fake-access-<n>` and `fake-refresh-<n>`; a refresh token is good once and only for the
+//! client it was given to. Every registration makes a new client `fake-client-<n>`. The log has
+//! `register`, `authorize <client>`, `token <grant>`, `mcp <Authorization header or none>` and the lines
+//! of the scripted server.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
@@ -23,7 +25,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::mcp::{McpLog, ScriptedMcpServer};
+use crate::mcp::{McpLog, McpScript, ScriptedMcpServer};
 
 type Answer = Response<BoxBody<Bytes, Infallible>>;
 type Mcp = StreamableHttpService<ScriptedMcpServer, LocalSessionManager>;
@@ -34,26 +36,67 @@ pub struct OAuthScript {
     /// Publishes the OAuth metadata.
     pub metadata: bool,
     /// Registers clients.
-    pub registration: bool,
+    pub registration: Registration,
     /// The user says no.
     pub refuse: bool,
     /// `expires_in` of the tokens, in seconds.
     pub expires_in: u64,
-    /// `/mcp` answers with a redirect (307) to this address.
-    pub moved_to: Option<String>,
     /// Another token endpoint than its own.
     pub token_endpoint: Option<String>,
+    /// No tokens; the error quotes everything that was sent.
+    pub quoting: bool,
+    /// What `/mcp` does with a request, whoever asks.
+    pub answers: Answers,
+    /// What a 401 of `/mcp` says about the way to sign in.
+    pub challenge: Challenge,
+    /// The tools behind `/mcp`, for the connections made from now on.
+    pub tools: McpScript,
+}
+
+/// Whether the server registers clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Registration {
+    None,
+    Public,
+    /// They get a secret and have to show it for a token.
+    WithSecret,
+}
+
+/// How `/mcp` answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answers {
+    Normally,
+    /// Not until this changes.
+    Stalled,
+    /// With a redirect (307) to this address.
+    MovedTo(String),
+    /// With this status and body.
+    Broken(u16, String),
+}
+
+/// The `WWW-Authenticate` header of a 401.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Challenge {
+    /// It names the metadata.
+    Full,
+    /// `Bearer` alone.
+    Plain,
+    /// There is none.
+    Missing,
 }
 
 impl Default for OAuthScript {
     fn default() -> Self {
         Self {
             metadata: true,
-            registration: true,
+            registration: Registration::Public,
             refuse: false,
             expires_in: 3600,
-            moved_to: None,
             token_endpoint: None,
+            quoting: false,
+            answers: Answers::Normally,
+            challenge: Challenge::Full,
+            tools: McpScript::default(),
         }
     }
 }
@@ -62,12 +105,29 @@ impl Default for OAuthScript {
 struct State {
     script: OAuthScript,
     issued: usize,
+    registered: usize,
+    /// The clients the server knows, with their secrets.
+    clients: Vec<(String, Option<String>)>,
     /// The one access token that works.
     access: Option<String>,
-    /// The one refresh token that works.
-    refresh: Option<String>,
+    /// The one refresh token that works, with its client.
+    refresh: Option<(String, String)>,
     /// The code that was given out, with the redirect address it is for.
     code: Option<(String, String)>,
+    /// Every code, verifier, token and client secret there was.
+    secrets: Vec<String>,
+}
+
+impl State {
+    /// Whether `form` is of a client that is known. A client of the settings (no `fake-client-`) is.
+    fn knows(&self, form: &[(String, String)]) -> bool {
+        let id = field(form, "client_id");
+        let secret = field(form, "client_secret");
+        let known = self.clients.iter().find(|(known, _)| *known == id);
+        known.map_or(!id.starts_with("fake-client-"), |(_, own)| {
+            own.as_ref().is_none_or(|own| *own == secret)
+        })
+    }
 }
 
 struct Site {
@@ -91,12 +151,6 @@ impl OAuthMcpServer {
         let origin = format!("http://{}", listener.local_addr()?);
         let url = format!("{origin}/mcp");
         let log = McpLog::Memory(Arc::default());
-        let tools_log = log.clone();
-        let mcp: Mcp = StreamableHttpService::new(
-            move || Ok(ScriptedMcpServer::new(tools_log.clone())),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
-        );
         let state = State {
             script,
             ..State::default()
@@ -106,6 +160,15 @@ impl OAuthMcpServer {
             state: Mutex::new(state),
             log: log.clone(),
         });
+        let behind = Arc::clone(&site);
+        let mcp: Mcp = StreamableHttpService::new(
+            move || {
+                let tools = behind.state().script.tools.clone();
+                Ok(ScriptedMcpServer::with_script(behind.log.clone(), tools))
+            },
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
         let served = Arc::clone(&site);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -144,6 +207,17 @@ impl OAuthMcpServer {
         let mut state = self.site.state();
         state.access = None;
         state.refresh = None;
+    }
+
+    /// The registered clients are unknown from now on, as after a restart of a server that keeps them in
+    /// its memory.
+    pub fn forget_clients(&self) {
+        self.site.state().clients.clear();
+    }
+
+    /// Every code, verifier, token and client secret there was so far.
+    pub fn secrets(&self) -> Vec<String> {
+        self.site.state().secrets.clone()
     }
 }
 
@@ -228,10 +302,27 @@ impl Site {
             "response_types_supported": ["code"],
             "code_challenge_methods_supported": ["S256"],
         });
-        if script.registration {
+        if script.registration != Registration::None {
             metadata["registration_endpoint"] = json!(own("/register"));
         }
+        if script.registration == Registration::WithSecret {
+            metadata["token_endpoint_auth_methods_supported"] = json!(["client_secret_post"]);
+        }
         metadata
+    }
+
+    /// The 401 of `/mcp`.
+    fn unauthorized(&self, challenge: Challenge) -> Answer {
+        let full = format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            self.origin
+        );
+        let header = match challenge {
+            Challenge::Full => vec![("www-authenticate", full.as_str())],
+            Challenge::Plain => vec![("www-authenticate", "Bearer")],
+            Challenge::Missing => Vec::new(),
+        };
+        answer(401, &header, String::new())
     }
 
     async fn mcp(&self, request: Request<Incoming>, mcp: Mcp) -> Result<Answer, Infallible> {
@@ -239,24 +330,23 @@ impl Site {
         let given = given.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
         self.log
             .push(&format!("mcp {}", given.as_deref().unwrap_or("none")));
-        let (moved_to, wanted) = {
+        while self.state().script.answers == Answers::Stalled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (script, wanted) = {
             let state = self.state();
             let wanted = state.access.as_ref().map(|token| format!("Bearer {token}"));
-            (state.script.moved_to.clone(), wanted)
+            (state.script.clone(), wanted)
         };
-        if let Some(location) = moved_to {
-            return Ok(redirect(307, &location));
+        match script.answers {
+            Answers::MovedTo(location) => return Ok(redirect(307, &location)),
+            Answers::Broken(status, body) => {
+                return Ok(answer(status, &[("content-type", "text/plain")], body));
+            }
+            Answers::Normally | Answers::Stalled => {}
         }
         if given.is_none() || given != wanted {
-            let challenge = format!(
-                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
-                self.origin
-            );
-            return Ok(answer(
-                401,
-                &[("www-authenticate", &challenge)],
-                String::new(),
-            ));
+            return Ok(self.unauthorized(script.challenge));
         }
         hyper::service::Service::call(&TowerToHyperService::new(mcp), request).await
     }
@@ -264,10 +354,19 @@ impl Site {
     fn register(&self, body: &[u8]) -> Answer {
         self.log.push("register");
         let asked: Value = serde_json::from_slice(body).unwrap_or_default();
-        json_answer(
-            201,
-            &json!({"client_id": "fake-client", "redirect_uris": asked["redirect_uris"]}),
-        )
+        let mut state = self.state();
+        state.registered += 1;
+        let number = state.registered;
+        let id = format!("fake-client-{number}");
+        let mut client = json!({"client_id": id, "redirect_uris": asked["redirect_uris"]});
+        let with_secret = state.script.registration == Registration::WithSecret;
+        let secret = with_secret.then(|| format!("fake-secret-{number}"));
+        if let Some(secret) = &secret {
+            client["client_secret"] = json!(secret);
+            state.secrets.push(secret.clone());
+        }
+        state.clients.push((id, secret));
+        json_answer(201, &client)
     }
 
     fn authorize(&self, query: &[(String, String)]) -> Answer {
@@ -289,6 +388,7 @@ impl Site {
             state.issued += 1;
             let code = format!("fake-code-{}", state.issued);
             pairs.append_pair("code", &code);
+            state.secrets.push(code.clone());
             state.code = Some((code, back));
         }
         pairs.append_pair("state", &field(query, "state"));
@@ -300,12 +400,27 @@ impl Site {
         let grant = field(form, "grant_type");
         self.log.push(&format!("token {grant}"));
         let mut state = self.state();
+        let (client, verifier) = (field(form, "client_id"), field(form, "code_verifier"));
+        if !verifier.is_empty() {
+            state.secrets.push(verifier.clone());
+        }
+        if state.script.quoting {
+            let quoted: Vec<&str> = form.iter().map(|(_, value)| value.as_str()).collect();
+            let quoted = quoted.join(" ");
+            let error = json!({"error": "invalid_grant", "error_description": quoted});
+            return json_answer(400, &error);
+        }
+        if !state.knows(form) {
+            return json_answer(401, &json!({"error": "invalid_client"}));
+        }
         let good = match grant.as_str() {
             "authorization_code" => {
                 let given = (field(form, "code"), field(form, "redirect_uri"));
-                !field(form, "code_verifier").is_empty() && state.code.take() == Some(given)
+                !verifier.is_empty() && state.code.take() == Some(given)
             }
-            "refresh_token" => state.refresh == Some(field(form, "refresh_token")),
+            "refresh_token" => {
+                state.refresh == Some((field(form, "refresh_token"), client.clone()))
+            }
             _ => false,
         };
         if !good {
@@ -314,8 +429,9 @@ impl Site {
         state.issued += 1;
         let access = format!("fake-access-{}", state.issued);
         let refresh = format!("fake-refresh-{}", state.issued);
+        state.secrets.extend([access.clone(), refresh.clone()]);
         state.access = Some(access.clone());
-        state.refresh = Some(refresh.clone());
+        state.refresh = Some((refresh.clone(), client));
         json_answer(
             200,
             &json!({

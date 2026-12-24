@@ -11,16 +11,18 @@ impl Repl {
         let end = match command {
             None => Ok(MCP_USAGE.to_owned()),
             Some(McpCommand::Show) => {
-                let list = mcp::manager_text(&self.session.mcp);
+                let list = mcp::session_text(&self.session.mcp).await;
                 Ok(list.trim_end().to_owned())
             }
             Some(McpCommand::Login(server)) => {
+                let way = mcp::Way {
+                    with_browser: true,
+                    in_session: true,
+                };
                 let say = |address: String| println!("{address}");
-                let late = self.session.late_tools();
-                tokio::select! {
-                    end = mcp::login(&self.session.mcp, Some(&late), &server, true, say) => end,
-                    () = self.term.interrupts.next() => Err(mcp::cancelled(&server)),
-                }
+                let cancel = self.term.interrupts.next();
+                let end = mcp::login(&self.session.mcp, &server, way, say, cancel).await;
+                end.map_err(|end| end.why)
             }
             Some(McpCommand::Logout(server)) => mcp::logout(&self.session.mcp, &server).await,
         };

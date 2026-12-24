@@ -6,7 +6,8 @@
 //! fails to start gives one warning and no tools. A server offers at most
 //! [`MAX_TOOLS_PER_SERVER`] tools, each with at most [`MAX_SCHEMA_CHARS`] characters of schema;
 //! the rest, and tools whose names collide after sanitizing, are dropped with one warning each.
-//! [`McpManager::tools`] gives the tools to register;
+//! [`McpManager::shared_tools`] gives the tools to register, which a server replaces as a whole each
+//! time it is connected;
 //! [`McpManager::status`] the lines for `naparnik mcp list`, `/mcp` and `doctor`;
 //! [`McpManager::shutdown`] (and `Drop`) stop the children with their process trees.
 //!
@@ -36,18 +37,19 @@ mod text;
 mod tool;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use naparnik_core::config::{EnvSource, FilePins, McpServerConfig, McpServers, McpSource};
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{BackgroundWatch, CommandSandbox, CommandWatch};
-use naparnik_core::tool::{Tool, shortened_names};
+use naparnik_core::tool::{SharedTools, Tool, shortened_names};
 
 use oauth::Records;
 use roots::Roots;
 pub use server::{MAX_RESTARTS, McpServerState};
 use server::{Server, StartContext};
-pub use sign_in::SignedIn;
+use sign_in::Turns;
+pub use sign_in::{SignInError, SignedIn};
 pub use tool::{
     MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, schema_chars,
     tool_name,
@@ -109,8 +111,10 @@ pub struct McpServerStatus {
 /// The MCP servers of a session.
 pub struct McpManager {
     servers: Vec<Arc<Server>>,
-    /// More come with a sign-in.
-    tools: Mutex<Vec<Arc<McpTool>>>,
+    /// Replaced by each server when it has said what it offers: at the start, after a restart and
+    /// after a sign-in.
+    tools: SharedTools,
+    turns: Turns,
     warnings: Vec<String>,
     sandbox: Arc<CommandSandbox>,
     /// The roots its local servers are given; `None` in a project that is not trusted.
@@ -121,8 +125,8 @@ pub struct McpManager {
     _watch: Option<(CommandWatch, BackgroundWatch)>,
 }
 
-/// What a server that was started gave, with its place in the list.
-type Started = (usize, Result<Vec<rmcp::model::Tool>, String>);
+/// The end of a start ([`Server::start`]), with the place of the server in the list.
+type Started = (usize, Result<Vec<String>, String>);
 
 /// Why the server of `config` must not start, if so.
 fn held_back(config: &McpServerConfig, options: &McpStartOptions) -> Option<McpServerState> {
@@ -157,15 +161,14 @@ async fn start_all(servers: &[Arc<Server>]) -> Vec<Started> {
     listed
 }
 
-/// Adds the tools of `server` that are allowed and within the limits; one warning for those over
-/// the limits and one for names that are taken.
+/// The tools of `server` that are allowed and within the limits; one warning for those over the limits
+/// and one for names that are taken. (Another server has other names: its own name is in them.)
 fn offer(
     server: &Arc<Server>,
     remote_tools: &[rmcp::model::Tool],
-    tools: &mut Vec<Arc<McpTool>>,
-    warnings: &mut Vec<String>,
-) {
-    let mut offered = 0;
+) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut warnings = Vec::new();
     let mut over_limits = 0;
     let mut duplicates: Vec<&str> = Vec::new();
     for remote in remote_tools
@@ -178,10 +181,9 @@ fn offer(
             over_limits += 1;
         } else if tools.iter().any(|t| t.spec().name == spec.name) {
             duplicates.push(&remote.name);
-        } else if offered >= MAX_TOOLS_PER_SERVER {
+        } else if tools.len() >= MAX_TOOLS_PER_SERVER {
             over_limits += 1;
         } else {
-            offered += 1;
             tools.push(Arc::new(tool));
         }
     }
@@ -205,6 +207,7 @@ fn offer(
             names_list(&duplicates)
         ));
     }
+    (tools, warnings)
 }
 
 impl McpManager {
@@ -229,9 +232,11 @@ impl McpManager {
         let project = || Arc::new(Roots::new(options.project_root.clone()));
         let roots = options.project_trusted.then(project);
         let records = sign_ins.map(Records::new);
+        let tools = SharedTools::default();
         Self {
-            servers: not_started(servers, options, roots.clone(), records),
-            tools: Mutex::default(),
+            servers: not_started(servers, options, roots.clone(), records, &tools),
+            tools,
+            turns: Turns::default(),
             warnings: Vec::new(),
             sandbox,
             roots,
@@ -242,29 +247,23 @@ impl McpManager {
     /// Starts the enabled servers in parallel; returns when each has started or failed (at most
     /// the longest `startup_timeout`). Never fails: problems become [`McpManager::warnings`].
     pub async fn start_servers(&mut self) {
-        let mut tools: Vec<Arc<McpTool>> = Vec::new();
         let mut warnings = Vec::new();
         for (index, result) in start_all(&self.servers).await {
             let Some(server) = self.servers.get(index) else {
                 continue;
             };
             match result {
-                Ok(remote) => {
+                Ok(left_out) => {
                     // The error of one that failed has these lines already.
                     for line in launch::hidden_args(server, &self.sandbox) {
                         warnings.push(format!("{} {}: {line}", text::SERVER, server.name()));
                     }
-                    offer(server, &remote, &mut tools, &mut warnings);
+                    warnings.extend(left_out);
                 }
                 Err(error) => warnings.push(start_failed(server, &error)),
             }
         }
-        self.tools = Mutex::new(tools);
         self.warnings = warnings;
-    }
-
-    fn offered(&self) -> MutexGuard<'_, Vec<Arc<McpTool>>> {
-        self.tools.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The directories added to the project (`/add-dir`), replacing the earlier ones. Running
@@ -284,12 +283,15 @@ impl McpManager {
         }
     }
 
-    /// The tools to register, `mcp__<server>__<tool>`, in server-name order.
+    /// The tools offered now, `mcp__<server>__<tool>`, in server-name order.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.offered()
-            .iter()
-            .map(|t| Arc::clone(t) as Arc<dyn Tool>)
-            .collect()
+        self.tools.list()
+    }
+
+    /// [`Self::tools`] as they change, for the registry of a session
+    /// ([`naparnik_core::tool::ToolRegistry::share`]).
+    pub fn shared_tools(&self) -> SharedTools {
+        self.tools.clone()
     }
 
     /// One line per server that failed to start and per path in `args` that its sandbox hides (no
@@ -301,16 +303,12 @@ impl McpManager {
     /// All configured servers, in name order.
     pub fn status(&self) -> Vec<McpServerStatus> {
         // As in the session: a short name starts with `mcp__`, so no other tool can have it.
-        let tools = self.offered().clone();
-        let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
+        let names: Vec<String> = self.tools().iter().map(|t| t.spec().name).collect();
         let short = shortened_names(&names);
         self.servers
             .iter()
             .map(|server| {
-                let own: Vec<&Arc<McpTool>> = tools
-                    .iter()
-                    .filter(|t| t.server_name() == server.name())
-                    .collect();
+                let own = self.tools.of(server.name());
                 McpServerStatus {
                     name: server.name().to_owned(),
                     source: server.config.source,
@@ -333,7 +331,7 @@ impl McpManager {
 
     /// Characters of all MCP tool definitions; warn above [`DEFINITIONS_WARN_CHARS`].
     pub fn total_definition_chars(&self) -> usize {
-        let tools = self.offered();
+        let tools = self.tools();
         tools.iter().map(|t| definition_chars(&t.spec())).sum()
     }
 
@@ -379,6 +377,7 @@ fn not_started(
     options: McpStartOptions,
     roots: Option<Arc<Roots>>,
     records: Option<Records>,
+    tools: &SharedTools,
 ) -> Vec<Arc<Server>> {
     let held: Vec<_> = servers.values().map(|s| held_back(s, &options)).collect();
     let context = Arc::new(StartContext {
@@ -389,6 +388,7 @@ fn not_started(
         hidden_env: options.hidden_env,
         roots,
         records,
+        tools: tools.downgrade(),
     });
     let server = |(config, held): (&McpServerConfig, Option<McpServerState>)| {
         let server = Server::new(config.clone(), Arc::clone(&context));

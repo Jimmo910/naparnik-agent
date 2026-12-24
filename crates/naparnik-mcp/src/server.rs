@@ -15,6 +15,7 @@ use naparnik_core::config::{
 };
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
+use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
 use tokio::sync::Mutex;
@@ -51,6 +52,8 @@ pub(crate) struct StartContext {
     pub(crate) roots: Option<Arc<Roots>>,
     /// Where the sign-ins to servers lie; `None`: none are used.
     pub(crate) records: Option<Records>,
+    /// Where the tools go; the manager has them.
+    pub(crate) tools: WeakSharedTools,
 }
 
 /// A started child process; on drop the whole tree is killed (process group / job object).
@@ -87,6 +90,8 @@ struct ChildSlot {
 /// A running connection.
 pub(crate) struct Live {
     service: RunningService<RoleClient, Client>,
+    /// Tells it from the connections before and after it.
+    id: usize,
 }
 
 impl Live {
@@ -99,7 +104,7 @@ impl Live {
     }
 
     async fn stop(self) {
-        let Self { mut service } = self;
+        let Self { mut service, .. } = self;
         // Closing the service closes the transport: stdin of the child, or the HTTP session.
         let _ = tokio::time::timeout(EXIT_GRACE, service.close()).await;
     }
@@ -118,6 +123,8 @@ pub enum McpServerState {
     Running,
     /// The server (its name) wants the user to sign in, and nobody has or the sign-in is over.
     NeedsSignIn(String),
+    /// Its connection was closed for a new one, which was given up; the next call or `/mcp` connects.
+    Disconnected,
     /// Did not start (or could not be restarted); the text names no secret.
     Failed(String),
     /// The process exited or the connection closed; the next call restarts it (at most
@@ -136,6 +143,7 @@ impl McpServerState {
             Self::TrustChanged => text::STATE_TRUST_CHANGED.to_owned(),
             Self::Running => text::STATE_RUNNING.to_owned(),
             Self::NeedsSignIn(server) => text::needs_sign_in(server),
+            Self::Disconnected => text::STATE_DISCONNECTED.to_owned(),
             Self::Failed(error) => format!("{}: {error}", text::STATE_FAILED),
             Self::Crashed => text::STATE_CRASHED.to_owned(),
             Self::Stopped => text::STATE_STOPPED.to_owned(),
@@ -166,6 +174,10 @@ pub(crate) struct Server {
     stderr: StdMutex<Option<Stderr>>,
     /// Restarts so far (each attempt counts, also a failed one).
     restarts: AtomicUsize,
+    /// Connections so far, for [`Live::id`].
+    connections: AtomicUsize,
+    /// The stored sign-in the last connection was tried with ([`Records::mark`]).
+    sign_in_tried: StdMutex<Option<String>>,
     state: StdMutex<McpServerState>,
     pid: StdMutex<Option<u32>>,
     /// Values of `${VAR}` references, whole expanded `env` / header values and the tokens of a
@@ -189,6 +201,8 @@ impl Server {
             child: StdMutex::new(ChildSlot::default()),
             stderr: StdMutex::new(None),
             restarts: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+            sign_in_tried: StdMutex::new(None),
             state: StdMutex::new(McpServerState::Stopped),
             pid: StdMutex::new(None),
             secrets: Secrets::default(),
@@ -288,18 +302,42 @@ impl Server {
         stderr::shown(&masked, cut, &self.secrets.list())
     }
 
-    /// Starts the server within its startup timeout and lists its tools.
-    pub(crate) async fn start(&self) -> Result<Vec<rmcp::model::Tool>, String> {
+    /// Starts the server within its startup timeout and offers its tools. The warnings are about the
+    /// tools left out.
+    pub(crate) async fn start(self: &Arc<Self>) -> Result<Vec<String>, String> {
         let mut conn = self.conn.lock().await;
+        self.start_on(&mut conn).await
+    }
+
+    /// The new connection is there: its tools take the place of the ones before.
+    fn went_live(
+        self: &Arc<Self>,
+        conn: &mut Conn,
+        live: Live,
+        remote: &[rmcp::model::Tool],
+    ) -> Vec<String> {
+        *conn = Conn::Live(live);
+        self.set_state(McpServerState::Running);
+        let (tools, warnings) = crate::offer(self, remote);
+        if let Some(shared) = self.context.tools.upgrade() {
+            shared.replace(self.name(), tools);
+        }
+        warnings
+    }
+
+    fn sign_in_needed(&self, conn: &mut Conn) {
+        *conn = Conn::Idle;
+        self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+    }
+
+    /// [`Self::start`] on the connection `conn`, which stays as it is while this runs and when it is
+    /// dropped or fails.
+    async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
         let started = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         let result = match started {
-            Ok(Ok((live, tools))) => {
-                *conn = Conn::Live(live);
-                self.set_state(McpServerState::Running);
-                return Ok(tools);
-            }
+            Ok(Ok((live, tools))) => return Ok(self.went_live(conn, live, &tools)),
             Ok(Err(error)) if error.sign_in => {
-                self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+                self.sign_in_needed(conn);
                 return Err(text::needs_sign_in(self.name()));
             }
             Ok(Err(error)) => error.screen,
@@ -318,33 +356,35 @@ impl Server {
         Err(error)
     }
 
-    /// The connection to call on: the live one, or a restart after a crash (at most
-    /// [`MAX_RESTARTS`] per session).
+    /// The connection to call on, with its [`Live::id`]: the live one, a restart after a crash (at most
+    /// [`MAX_RESTARTS`] per session), or a new one when somebody has signed in meanwhile.
     /// The error is `(model, screen)`: the call's result and its display.
-    pub(crate) async fn peer(&self) -> Result<Peer<RoleClient>, (String, String)> {
+    pub(crate) async fn peer(
+        self: &Arc<Self>,
+    ) -> Result<(Peer<RoleClient>, usize), (String, String)> {
         let mut conn = self.conn.lock().await;
         if let Conn::Live(live) = &*conn {
             if !live.is_closed() {
-                return Ok(live.peer());
+                return Ok((live.peer(), live.id));
             }
             self.mark_down(&mut conn);
         }
         match &*conn {
-            Conn::Down { restart_left: true } => {}
+            Conn::Down { restart_left: true } => {
+                self.restarts.fetch_add(1, Ordering::Relaxed);
+            }
+            Conn::Idle if self.has_new_sign_in() => {}
             _ => return Err(self.down_texts()),
         }
-        self.restarts.fetch_add(1, Ordering::Relaxed);
         let restarted = tokio::time::timeout(self.config.startup_timeout, self.connect()).await;
         match restarted {
-            Ok(Ok((live, _tools))) => {
-                let peer = live.peer();
-                *conn = Conn::Live(live);
-                self.set_state(McpServerState::Running);
+            Ok(Ok((live, tools))) => {
+                let peer = (live.peer(), live.id);
+                self.went_live(&mut conn, live, &tools);
                 Ok(peer)
             }
             Ok(Err(error)) if error.sign_in => {
-                *conn = Conn::Idle;
-                self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+                self.sign_in_needed(&mut conn);
                 Err((error.model, error.screen))
             }
             Ok(Err(error)) => Err(self
@@ -476,7 +516,7 @@ impl Server {
         }
         if matches!(
             self.state(),
-            McpServerState::Running | McpServerState::Crashed
+            McpServerState::Running | McpServerState::Crashed | McpServerState::Disconnected
         ) {
             self.set_state(McpServerState::Stopped);
         }
@@ -557,22 +597,21 @@ impl Server {
                     .serve((stdout, stdin))
                     .await
                     .map_err(|e| format!("{}: {e}", text::CONNECT_FAILED))?;
-                Live { service }
+                self.live(service)
             }
             McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
         };
-        let tools = live
-            .service
-            .peer()
-            .list_all_tools_with_max_pages(MAX_LIST_PAGES)
-            .await
-            .map_err(|e| {
-                if self.wants_sign_in(&e) {
-                    return Problem::sign_in(self.name());
-                }
-                Problem::from(format!("{}: {e}", text::LIST_FAILED))
-            })?;
-        Ok((live, tools.items))
+        let peer = live.service.peer();
+        let listed = peer.list_all_tools_with_max_pages(MAX_LIST_PAGES).await;
+        match listed {
+            Ok(tools) => Ok((live, tools.items)),
+            Err(error) => Err(self.not_listed(&error).await),
+        }
+    }
+
+    fn live(&self, service: RunningService<RoleClient, Client>) -> Live {
+        let id = self.connections.fetch_add(1, Ordering::Relaxed);
+        Live { service, id }
     }
 }
 
@@ -607,6 +646,7 @@ mod tests {
             hidden_env: Vec::new(),
             roots: None,
             records: None,
+            tools: WeakSharedTools::default(),
         })
     }
 
@@ -695,7 +735,7 @@ mod tests {
             ("T".to_owned(), "tok-123456".to_owned()),
             ("ONE".to_owned(), "1".to_owned()),
         ]);
-        let server = Server::new(config, context(&env));
+        let server = Arc::new(Server::new(config, context(&env)));
         assert!(server.start().await.is_err());
         assert_eq!(
             server.redact("got tok-123456 for 1 item"),

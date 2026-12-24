@@ -9,7 +9,7 @@ use std::time::Duration;
 use naparnik_core::config::{FilePins, McpServerConfig, McpServerName, McpSource, McpTransport};
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput};
-use naparnik_mcp::{McpManager, McpStartOptions, SignedIn};
+use naparnik_mcp::{McpManager, McpStartOptions, SignInError, SignedIn};
 use naparnik_testkit::oauth::browse;
 use serde_json::json;
 
@@ -32,9 +32,9 @@ pub fn server(name: &str, url: &str, client_id: Option<&str>) -> McpServerConfig
     }
 }
 
-/// The server before its start, with the sign-ins of `dir`.
-pub fn prepare(config: McpServerConfig, dir: &Path) -> McpManager {
-    let servers = [(config.name.clone(), config)].into_iter().collect();
+/// The servers before their start, with the sign-ins of `dir`.
+pub fn prepare_all(configs: Vec<McpServerConfig>, dir: &Path) -> McpManager {
+    let servers = configs.into_iter().map(|c| (c.name.clone(), c)).collect();
     let options = McpStartOptions {
         project_root: std::env::temp_dir(),
         project_trusted: false,
@@ -47,6 +47,10 @@ pub fn prepare(config: McpServerConfig, dir: &Path) -> McpManager {
     McpManager::prepare(&servers, options, Some(dir.join("mcp-auth")))
 }
 
+pub fn prepare(config: McpServerConfig, dir: &Path) -> McpManager {
+    prepare_all(vec![config], dir)
+}
+
 /// The server as a session starts it.
 pub async fn start(config: McpServerConfig, dir: &Path) -> McpManager {
     let mut manager = prepare(config, dir);
@@ -57,18 +61,17 @@ pub async fn start(config: McpServerConfig, dir: &Path) -> McpManager {
 /// Signs in to `demo`; `browser` gets the address.
 pub async fn sign_in_with<F>(
     manager: &McpManager,
-    browser: impl FnOnce(String) -> F + Send,
-) -> Result<SignedIn, String>
+    browser: impl Fn(String) -> F + Send,
+) -> Result<SignedIn, SignInError>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let opened = |address: &str| drop(tokio::spawn(browser(address.to_owned())));
-    tokio::time::timeout(LIMIT, manager.sign_in("demo", opened))
-        .await
-        .unwrap()
+    let opened = move |address: &str| drop(tokio::spawn(browser(address.to_owned())));
+    let end = manager.sign_in("demo", opened, std::future::pending());
+    tokio::time::timeout(LIMIT, end).await.unwrap()
 }
 
-pub async fn sign_in(manager: &McpManager) -> Result<SignedIn, String> {
+pub async fn sign_in(manager: &McpManager) -> Result<SignedIn, SignInError> {
     sign_in_with(manager, |address| async move {
         browse(&address).await.unwrap();
     })

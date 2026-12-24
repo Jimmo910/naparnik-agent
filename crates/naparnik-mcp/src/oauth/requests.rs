@@ -2,9 +2,11 @@
 
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, StatusCode, Url};
 use rmcp::transport::OAuthAddressPolicy;
@@ -14,6 +16,7 @@ use rmcp::transport::auth::{
 use serde_json::Value;
 
 use super::{allowed, is_loopback};
+use crate::secrets::Secrets;
 use crate::server::install_tls_provider;
 use crate::text;
 
@@ -31,17 +34,40 @@ const TOKEN_FIELDS: [&str; 5] = [
     "scope",
 ];
 
+/// The fields of our forms that are secret.
+const SENT_SECRETS: [&str; 4] = ["code", "code_verifier", "client_secret", "refresh_token"];
+/// The fields of an answer that are secret.
+const RECEIVED_SECRETS: [&str; 5] = [
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "registration_access_token",
+];
+/// What a server answers that does not know the client (RFC 6749, 5.2).
+const CLIENT_REFUSED: [&str; 2] = ["invalid_client", "unauthorized_client"];
+
+/// Whether `error`, a code of an authorization server, is about the client and not about the user.
+pub(super) fn is_client_refused(error: &str) -> bool {
+    CLIENT_REFUSED.contains(&error)
+}
+
 /// Talks to the addresses the metadata of a server names: only over `https` (`http` on this computer),
 /// never to this computer or a link-local address on the word of another one, and without following
 /// redirects. A server in the same private network is allowed: that is where company servers are.
+///
+/// It sees every secret of a sign-in on its way and remembers it for the texts. An answer that is an
+/// error gets to `rmcp`, and so into its errors and its log, without them.
 pub(super) struct GuardedHttp {
     client: Client,
     base: Url,
     policy: OAuthAddressPolicy,
+    secrets: Secrets,
+    client_refused: Arc<AtomicBool>,
 }
 
 impl GuardedHttp {
-    pub(super) fn new(base: &Url) -> Result<Self, String> {
+    pub(super) fn new(base: &Url, secrets: Secrets) -> Result<Self, String> {
         install_tls_provider();
         let policy = OAuthAddressPolicy::new(base).allowing_private_addresses();
         let client = Client::builder()
@@ -54,7 +80,14 @@ impl GuardedHttp {
             client,
             base: base.clone(),
             policy,
+            secrets,
+            client_refused: Arc::default(),
         })
+    }
+
+    /// Set when the server has said that it does not know the client.
+    pub(super) fn client_refused(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.client_refused)
     }
 
     fn allows(&self, url: &Url) -> bool {
@@ -71,23 +104,98 @@ impl GuardedHttp {
             return Err(text::unsafe_endpoint(request.url().as_str()).into());
         }
         let posted = request.method() == Method::POST;
+        let form = Form::of(&request);
+        self.secrets.remember(form.secrets());
         let mut response = self.client.execute(request).await?;
-        let mut answer = http::Response::builder().status(response.status());
+        let status = response.status();
+        let mut answer = http::Response::builder().status(status);
         for (name, value) in response.headers() {
-            answer = answer.header(name, value);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err(text::ANSWER_TOO_LONG.into());
+            // The body changes below.
+            if name != CONTENT_LENGTH {
+                answer = answer.header(name, value);
             }
-            body.extend_from_slice(&chunk);
         }
+        let mut body = body_of(&mut response).await?;
         if posted {
-            body = without_other_fields(body);
+            self.secrets.remember(received_secrets(&body));
+            body = if status.is_success() {
+                without_other_fields(body)
+            } else {
+                self.refusal(&body, &form)
+            };
         }
         Ok(answer.body(body)?)
     }
+
+    /// The answer `body`, an error, without the secrets the server quotes. That the client is unknown
+    /// is noted; `rmcp` takes it for a passing failure of a refresh, so there it reads that the tokens
+    /// are not accepted, which has the same end: the user signs in again.
+    fn refusal(&self, body: &[u8], form: &Form) -> Vec<u8> {
+        let clean = self.secrets.redact(&String::from_utf8_lossy(body));
+        let mut error: Value = serde_json::from_str(&clean).unwrap_or_default();
+        if error["error"].as_str().is_some_and(is_client_refused) {
+            self.client_refused.store(true, Ordering::Relaxed);
+            if form.field("grant_type") == Some("refresh_token") {
+                error["error"] = "invalid_grant".into();
+                return error.to_string().into_bytes();
+            }
+        }
+        clean.into_bytes()
+    }
+}
+
+async fn body_of(response: &mut reqwest::Response) -> Result<Vec<u8>, OAuthHttpClientError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err(text::ANSWER_TOO_LONG.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The fields of a request we send.
+struct Form {
+    fields: Vec<(String, String)>,
+    /// The client id with its secret, if they go in the header.
+    basic: Option<String>,
+}
+
+impl Form {
+    fn of(request: &reqwest::Request) -> Self {
+        let body = request.body().and_then(reqwest::Body::as_bytes);
+        let mut query = Url::parse("http://localhost/").ok();
+        if let Some(url) = &mut query {
+            url.set_query(body.and_then(|body| std::str::from_utf8(body).ok()));
+        }
+        let pairs = query.iter().flat_map(Url::query_pairs);
+        let header = request.headers().get(AUTHORIZATION);
+        let header = header.and_then(|value| value.to_str().ok());
+        Self {
+            fields: pairs
+                .into_iter()
+                .map(|(n, v)| (n.into(), v.into()))
+                .collect(),
+            basic: header.and_then(|value| Some(value.split_once(' ')?.1.to_owned())),
+        }
+    }
+
+    fn field(&self, wanted: &str) -> Option<&str> {
+        let found = self.fields.iter().find(|(name, _)| name == wanted);
+        found.map(|(_, value)| value.as_str())
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        let sent = SENT_SECRETS.iter().filter_map(|name| self.field(name));
+        sent.map(str::to_owned).chain(self.basic.clone()).collect()
+    }
+}
+
+fn received_secrets(body: &[u8]) -> Vec<String> {
+    let answer: Value = serde_json::from_slice(body).unwrap_or_default();
+    let secret = |name: &&str| answer.get(*name)?.as_str().map(str::to_owned);
+    RECEIVED_SECRETS.iter().filter_map(secret).collect()
 }
 
 impl OAuthHttpClient for GuardedHttp {
@@ -131,7 +239,9 @@ impl Resolve for FilteredNames {
 }
 
 /// The client for the MCP requests that carry a token. Like the one `rmcp` makes itself, it follows
-/// only redirects that keep the request and stay at the origin: the token goes nowhere else.
+/// only redirects that keep the request and stay at the origin. `reqwest` takes the token itself out of
+/// a request to another origin; this policy keeps the rest at home too: the arguments of the call, the
+/// session id and the headers of the settings, which may be keys.
 pub(super) fn mcp_client() -> Result<Client, String> {
     install_tls_provider();
     let same_origin = Policy::custom(|attempt| {
@@ -159,11 +269,14 @@ pub(super) fn mcp_client() -> Result<Client, String> {
 mod tests {
     use super::*;
 
+    const REMOTE: &str = "https://example.com/mcp";
+
     #[test]
     fn requests_go_only_to_safe_addresses() {
-        let http = |base: &str| GuardedHttp::new(&Url::parse(base).unwrap()).unwrap();
+        let http =
+            |base: &str| GuardedHttp::new(&Url::parse(base).unwrap(), Secrets::default()).unwrap();
         let allows = |http: &GuardedHttp, url: &str| http.allows(&Url::parse(url).unwrap());
-        let remote = http("https://example.com/mcp");
+        let remote = http(REMOTE);
         for good in ["https://example.org/token", "https://10.0.0.5/token"] {
             assert!(allows(&remote, good), "{good}");
         }
@@ -179,6 +292,40 @@ mod tests {
         let local = http("http://127.0.0.1:1/mcp");
         assert!(allows(&local, "http://127.0.0.1:2/token"));
         assert!(!allows(&local, "http://example.org/token"));
+    }
+
+    /// An error of the server gets on without what we sent; an unknown client is noted.
+    #[test]
+    fn an_error_answer_quotes_no_secret() {
+        let http = GuardedHttp::new(&Url::parse(REMOTE).unwrap(), Secrets::default()).unwrap();
+        let request = |form: &'static str| {
+            let request = http.client.post("https://example.com/token");
+            let request = request.basic_auth("client", Some("fake-basic"));
+            Form::of(&request.body(form).build().unwrap())
+        };
+        let exchange =
+            request("grant_type=authorization_code&code=fake%2Fcode&code_verifier=fake-v");
+        http.secrets.remember(exchange.secrets());
+        let basic = exchange.basic.clone().unwrap();
+        let answer = format!(
+            r#"{{"error":"invalid_grant","error_description":"fake/code, fake-v, {basic}"}}"#
+        );
+        let clean = http.refusal(answer.as_bytes(), &exchange);
+        assert_eq!(
+            String::from_utf8(clean).unwrap(),
+            r#"{"error":"invalid_grant","error_description":"***, ***, ***"}"#
+        );
+        assert!(!http.client_refused.load(Ordering::Relaxed));
+
+        let unknown = br#"{"error":"invalid_client"}"#;
+        assert_eq!(http.refusal(unknown, &exchange), unknown);
+        assert!(http.client_refused.load(Ordering::Relaxed));
+        let refresh = request("grant_type=refresh_token&refresh_token=fake-refresh");
+        let refused = br#"{"error":"invalid_grant"}"#;
+        assert_eq!(http.refusal(unknown, &refresh), refused);
+        assert_eq!(http.refusal(b"<html>", &refresh), b"<html>");
+        let received = received_secrets(br#"{"client_id":"c","client_secret":"fake-secret"}"#);
+        assert_eq!(received, ["fake-secret"]);
     }
 
     #[test]

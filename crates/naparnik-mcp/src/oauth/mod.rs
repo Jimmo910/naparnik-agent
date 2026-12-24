@@ -1,37 +1,30 @@
 //! The sign-in to an HTTP server through the browser (OAuth 2.1 with PKCE, the authorization part of
 //! the MCP specification). `rmcp` has the protocol; here are the parts that touch the user's
-//! computer: where the sign-ins lie ([`store`]), which addresses are talked to ([`requests`]) and the
-//! listener the browser comes back to ([`listener`]).
+//! computer: the way through the browser ([`attempt`]), where the sign-ins lie ([`store`]), which
+//! addresses are talked to ([`requests`]) and the listener the browser comes back to ([`listener`]).
 //!
 //! Only the user starts a sign-in (`/mcp login`, `naparnik mcp login`): no tool does.
 
+mod attempt;
 mod listener;
 mod requests;
 mod store;
 
 use std::error::Error as _;
 use std::sync::Arc;
-use std::time::Duration;
 
 use naparnik_core::display::sanitize;
 use reqwest::Url;
-use rmcp::transport::AuthorizationManager;
-use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationMetadata, AuthorizationRequest, AuthorizationSession,
-    OAuthClientConfig,
-};
+use rmcp::transport::auth::{AuthClient, AuthError, OAuthClientConfig};
+use rmcp::transport::{AuthorizationManager, WWWAuthenticateParams};
 
 use crate::secrets::Secrets;
 use crate::text;
-use listener::{Answer, Listener};
+pub(crate) use attempt::sign_in;
 use requests::GuardedHttp;
 use store::RecordStore;
 pub(crate) use store::Records;
 
-/// How long the user has to sign in in the browser.
-const SIGN_IN_LIMIT: Duration = Duration::from_secs(5 * 60);
-/// The name the authorization server shows for the program.
-const CLIENT_NAME: &str = "Naparnik Agent";
 /// Longest text of a server in an error, in characters.
 const MAX_SERVER_TEXT: usize = 500;
 
@@ -48,11 +41,22 @@ impl Address {
         if !allowed(&url, &url) {
             return Err(text::SIGN_IN_NEEDS_HTTPS.to_owned());
         }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(text::SIGN_IN_WITH_PASSWORD.to_owned());
+        }
         Ok(Self(url))
     }
 
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// The server as the authorization server and the browser get it named: a query may have a key in
+    /// it.
+    fn resource(&self) -> Url {
+        let mut url = self.0.clone();
+        url.set_query(None);
+        url
     }
 }
 
@@ -75,9 +79,10 @@ fn allowed(url: &Url, base: &Url) -> bool {
     }
 }
 
-/// `message` with what a server wrote in it: control characters escaped, long text cut.
-fn server_text(message: &str) -> String {
-    let clean = sanitize(message);
+/// `message` with what a server wrote in it: secrets masked, control characters escaped, long text cut.
+fn server_text(message: &str, secrets: &Secrets) -> String {
+    let masked = secrets.redact(message);
+    let clean = sanitize(&masked);
     if clean.chars().count() <= MAX_SERVER_TEXT {
         return clean.into_owned();
     }
@@ -86,7 +91,7 @@ fn server_text(message: &str) -> String {
     cut
 }
 
-fn describe(error: &AuthError) -> String {
+fn describe(error: &AuthError, secrets: &Secrets) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -97,149 +102,45 @@ fn describe(error: &AuthError) -> String {
         }
         source = cause.source();
     }
-    server_text(&message)
+    server_text(&message, secrets)
 }
 
-fn failed(error: &AuthError) -> String {
+fn failed(error: &AuthError, secrets: &Secrets) -> String {
     match error {
         AuthError::PkceUnsupported => text::NO_PKCE.to_owned(),
-        _ => format!("{}: {}", text::SIGN_IN_FAILED, describe(error)),
+        _ => format!("{}: {}", text::SIGN_IN_FAILED, describe(error, secrets)),
     }
 }
 
-async fn manager(address: &Address) -> Result<AuthorizationManager, String> {
-    let http = Arc::new(GuardedHttp::new(&address.0)?);
-    AuthorizationManager::new_with_oauth_http_client(address.as_str(), http)
-        .await
-        .map_err(|e| failed(&e))
-}
-
-/// Every address the browser or the program would go to is safe to go to.
-fn check_endpoints(metadata: &AuthorizationMetadata, address: &Address) -> Result<(), String> {
-    let endpoints = [
-        Some(&metadata.authorization_endpoint),
-        Some(&metadata.token_endpoint),
-        metadata.registration_endpoint.as_ref(),
-    ];
-    for endpoint in endpoints.into_iter().flatten() {
-        if !Url::parse(endpoint).is_ok_and(|url| allowed(&url, &address.0)) {
-            return Err(text::unsafe_endpoint(&server_text(endpoint)));
-        }
-    }
-    Ok(())
-}
-
-/// The id of this program at the authorization server, and the secret that came with it.
-struct ClientId {
-    id: String,
-    secret: Option<String>,
-}
-
-/// The client id of the settings, or a new one if the server registers clients itself.
-async fn client_id(
-    manager: &mut AuthorizationManager,
-    configured: Option<&str>,
-    can_register: bool,
-    redirect: &str,
-    scopes: &[&str],
-) -> Result<ClientId, String> {
-    if let Some(id) = configured {
-        return Ok(ClientId {
-            id: id.to_owned(),
-            secret: None,
-        });
-    }
-    if !can_register {
-        return Err(text::NEEDS_CLIENT_ID.to_owned());
-    }
-    let registered = manager
-        .register_client(CLIENT_NAME, redirect, scopes)
-        .await
-        .map_err(|e| failed(&e))?;
-    Ok(ClientId {
-        id: registered.client_id,
-        secret: registered.client_secret,
-    })
-}
-
-/// Signs in to the server at `address`: `opened` gets the address for the browser, then this waits
-/// for the browser to come back. The sign-in is stored only when all of it went well; dropping the
-/// future gives it up.
-pub(crate) async fn sign_in(
+async fn manager(
     address: &Address,
-    configured_id: Option<&str>,
-    records: &Records,
-    opened: impl FnOnce(&str) + Send,
-) -> Result<(), String> {
-    let mut manager = manager(address).await?;
-    let found = manager.resolve_metadata().await.map_err(|e| failed(&e))?;
-    if !found.source.is_discovered() {
-        return Err(text::NO_OAUTH.to_owned());
-    }
-    check_endpoints(&found.metadata, address)?;
-    let can_register = found.metadata.registration_endpoint.is_some();
-    manager.set_metadata(found.metadata);
-
-    let listener = Listener::bind()
+    http: Arc<GuardedHttp>,
+    secrets: &Secrets,
+) -> Result<AuthorizationManager, String> {
+    AuthorizationManager::new_with_oauth_http_client(address.resource(), http)
         .await
-        .map_err(|e| format!("{}: {e}", text::NO_LISTENER))?;
-    let redirect = listener.redirect().to_owned();
-    let scopes = manager.select_initial_scopes(&[]).await;
-    let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-    let client = client_id(
-        &mut manager,
-        configured_id,
-        can_register,
-        &redirect,
-        &scope_refs,
-    )
-    .await?;
-    let store = RecordStore::new(
-        records.clone(),
-        address.clone(),
-        client.secret.clone(),
-        Secrets::default(),
-    );
-    manager.set_credential_store(store);
-
-    let mut request = AuthorizationRequest::new(redirect)
-        .with_preregistered_client(client.id)
-        .with_initial_scope_selection()
-        .with_scopes(scopes);
-    if let Some(secret) = client.secret {
-        request = request.with_client_secret(secret);
-    }
-    let session = AuthorizationSession::new(manager, request)
-        .await
-        .map_err(|(_, e)| failed(&e))?;
-    finish(&session, listener, opened).await
+        .map_err(|e| failed(&e, secrets))
 }
 
-/// The browser's part and the exchange of the code it brings for the tokens.
-async fn finish(
-    session: &AuthorizationSession,
-    listener: Listener,
-    opened: impl FnOnce(&str) + Send,
-) -> Result<(), String> {
-    let url = Url::parse(&session.auth_url).map_err(|e| format!("{}: {e}", text::BAD_ADDRESS))?;
-    let state = url.query_pairs().find(|(name, _)| name == "state");
-    let state = state.map(|(_, value)| value.into_owned());
-    let Some(state) = state.filter(|state| !state.is_empty()) else {
-        return Err(text::SIGN_IN_FAILED.to_owned());
-    };
-    opened(&session.auth_url);
-    let answer = tokio::time::timeout(SIGN_IN_LIMIT, listener.wait(&state))
-        .await
-        .map_err(|_| text::sign_in_timeout(SIGN_IN_LIMIT.as_secs() / 60))?
-        .map_err(|e| format!("{}: {e}", text::NO_LISTENER))?;
-    match answer {
-        Answer::Refused(why) => Err(format!("{}: {}", text::REFUSED, server_text(&why))),
-        Answer::Code { code, issuer } => session
-            .handle_callback_with_issuer(&code, &state, issuer.as_deref())
-            .await
-            .map(drop)
-            .map_err(|e| failed(&e)),
+/// Whether the server at `address`, which has just refused a request with `challenge`, can be signed in
+/// to: the challenge says how, or the server publishes it.
+pub(crate) async fn is_offered(
+    address: &Address,
+    challenge: Option<&str>,
+    secrets: &Secrets,
+) -> bool {
+    let named = |challenge| WWWAuthenticateParams::parse(challenge, &address.0);
+    if challenge.is_some_and(|challenge| named(challenge).resource_metadata_url.is_some()) {
+        return true;
     }
+    let Ok(http) = GuardedHttp::new(&address.0, secrets.clone()) else {
+        return false;
+    };
+    let Ok(manager) = manager(address, Arc::new(http), secrets).await else {
+        return false;
+    };
+    let found = manager.resolve_metadata().await;
+    found.is_ok_and(|found| found.source.is_discovered())
 }
 
 /// The HTTP client for the server at `address` with its stored sign-in; `None` when there is none, or
@@ -252,23 +153,24 @@ pub(crate) async fn signed_in(
     let Some(record) = records.load(address)? else {
         return Ok(None);
     };
-    let secret = record.client_secret.clone();
-    let id = record.credentials.client_id.clone();
-    let mut manager = manager(address).await?;
-    let store = RecordStore::new(
-        records.clone(),
-        address.clone(),
-        secret.clone(),
-        secrets.clone(),
-    );
+    let http = Arc::new(GuardedHttp::new(&address.0, secrets.clone())?);
+    let store = RecordStore {
+        records: records.clone(),
+        address: address.clone(),
+        secrets: secrets.clone(),
+        client_refused: http.client_refused(),
+    };
+    let mut manager = manager(address, http, secrets).await?;
     manager.set_credential_store(store);
     let known = manager.initialize_from_store().await;
-    if !known.map_err(|e| failed(&e))? {
+    if !known.map_err(|e| failed(&e, secrets))? {
         return Ok(None);
     }
-    if let Some(secret) = secret {
-        let config = OAuthClientConfig::new(id, address.as_str()).with_client_secret(secret);
-        manager.configure_client(config).map_err(|e| failed(&e))?;
+    if let Some(secret) = record.registration.client_secret {
+        let id = record.credentials.client_id;
+        let config = OAuthClientConfig::new(id, address.resource()).with_client_secret(secret);
+        let configured = manager.configure_client(config);
+        configured.map_err(|e| failed(&e, secrets))?;
     }
     let client = requests::mcp_client()?;
     Ok(Some(AuthClient::new(client, manager)))
@@ -303,38 +205,30 @@ mod tests {
         for bad in [
             "http://example.com/mcp",
             "http://localhost.example.com/",
+            "https://user:fake@example.com/mcp",
             "x",
         ] {
             assert!(Address::of(bad).is_err(), "{bad}");
         }
     }
 
+    /// The query is a part of the address, but nobody else is told it.
     #[test]
-    fn every_endpoint_is_checked() {
-        let check = |base: &str, authorize: &str, token: &str, register: Option<&str>| {
-            let mut metadata = AuthorizationMetadata::default();
-            metadata.authorization_endpoint = authorize.to_owned();
-            metadata.token_endpoint = token.to_owned();
-            metadata.registration_endpoint = register.map(str::to_owned);
-            check_endpoints(&metadata, &Address::of(base).unwrap())
-        };
-        let (remote, local) = ("https://example.com/mcp", "http://127.0.0.1:1/mcp");
-        let (good, plain) = ("https://example.org/x", "http://example.org/x");
-        let here = "http://127.0.0.1:2/x";
-        assert!(check(remote, good, good, Some(good)).is_ok());
-        assert!(check(local, here, here, Some(here)).is_ok());
-        for bad in [plain, here, "file:///etc/x", "javascript:alert(1)", ""] {
-            assert!(check(remote, bad, good, None).is_err(), "{bad}");
-            assert!(check(remote, good, bad, None).is_err(), "{bad}");
-            assert!(check(remote, good, good, Some(bad)).is_err(), "{bad}");
-        }
-        assert!(check(local, plain, here, None).is_err());
+    fn a_key_in_the_query_stays_here() {
+        let address = Address::of("https://example.com/mcp?key=fake").unwrap();
+        assert!(address.as_str().ends_with("?key=fake"));
+        assert_eq!(address.resource().as_str(), "https://example.com/mcp");
     }
 
     #[test]
-    fn the_text_of_a_server_is_cleaned_and_cut() {
-        assert!(!server_text("a\x1b[2Jb").contains('\x1b'));
-        let long = server_text(&"x".repeat(5000));
+    fn the_text_of_a_server_is_masked_cleaned_and_cut() {
+        let secrets = Secrets::default();
+        assert!(!server_text("a\x1b[2Jb", &secrets).contains('\x1b'));
+        let long = server_text(&"x".repeat(5000), &secrets);
         assert_eq!(long.chars().count(), MAX_SERVER_TEXT);
+        // Also a secret that the cut would leave a piece of.
+        secrets.remember(vec!["fake-secret".to_owned()]);
+        let quoted = format!("{}fake-secret", "x".repeat(MAX_SERVER_TEXT - 6));
+        assert!(!server_text(&quoted, &secrets).contains("fake"));
     }
 }

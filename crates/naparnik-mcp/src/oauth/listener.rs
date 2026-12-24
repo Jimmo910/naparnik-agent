@@ -2,6 +2,7 @@
 //! `127.0.0.1` with a free port. It takes one answer, the one with the `state` of this sign-in, and is
 //! gone. Everything else gets a short refusal that says nothing about the sign-in.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use reqwest::Url;
@@ -18,6 +19,8 @@ const MAX_HEAD: usize = 16 * 1024;
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 /// Connections served at once.
 const MAX_OPEN: usize = 16;
+/// The pause after a connection that could not be taken.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 
 /// What the authorization server sent the browser back with.
 #[derive(Clone, PartialEq, Eq)]
@@ -27,8 +30,8 @@ pub(super) enum Answer {
         code: String,
         issuer: Option<String>,
     },
-    /// The user or the server said no: the text of the server.
-    Refused(String),
+    /// The user or the server said no: the code of the error and the server's text after it.
+    Refused { error: String, more: String },
 }
 
 /// Why a request is not the answer.
@@ -46,8 +49,14 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) async fn bind() -> std::io::Result<Self> {
-        let inner = TcpListener::bind("127.0.0.1:0").await?;
+    /// Listens at the address `before` of an earlier sign-in if it is one of ours and free, else at a
+    /// free port.
+    pub(super) async fn bind(before: Option<&str>) -> std::io::Result<Self> {
+        let port = before.and_then(|address| Url::parse(address).ok()?.port());
+        let inner = match TcpListener::bind(("127.0.0.1", port.unwrap_or(0))).await {
+            Err(_) if port.is_some() => TcpListener::bind("127.0.0.1:0").await?,
+            bound => bound?,
+        };
         let redirect = format!("http://{}{PATH}", inner.local_addr()?);
         Ok(Self { inner, redirect })
     }
@@ -58,18 +67,28 @@ impl Listener {
     }
 
     /// Waits for the answer with this `state`. A connection that is slow or silent holds up no other.
-    pub(super) async fn wait(self, state: &str) -> std::io::Result<Answer> {
-        let mut open = JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = self.inner.accept(), if open.len() < MAX_OPEN => {
-                    let (stream, _) = accepted?;
-                    open.spawn(serve(stream, state.to_owned()));
-                }
-                Some(served) = open.join_next(), if !open.is_empty() => {
-                    if let Ok(Some(answer)) = served {
-                        return Ok(answer);
-                    }
+    pub(super) async fn wait(self, state: &str) -> Answer {
+        let inner = &self.inner;
+        answer_from(|| inner.accept(), state).await
+    }
+}
+
+/// Serves what `accept` gives until the answer is there. A connection that cannot be taken (the browser
+/// opens some ahead and drops them) is no reason to give up: the caller has a time limit.
+async fn answer_from<F>(accept: impl Fn() -> F, state: &str) -> Answer
+where
+    F: Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    let mut open = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = accept(), if open.len() < MAX_OPEN => match accepted {
+                Ok((stream, _)) => drop(open.spawn(serve(stream, state.to_owned()))),
+                Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+            },
+            Some(served) = open.join_next(), if !open.is_empty() => {
+                if let Ok(Some(answer)) = served {
+                    return answer;
                 }
             }
         }
@@ -140,7 +159,8 @@ fn parse(head: &str, state: &str) -> Result<Answer, Other> {
     }
     if let Some(error) = single("error") {
         let more = single("error_description").map(|more| format!(": {more}"));
-        return Ok(Answer::Refused(error + &more.unwrap_or_default()));
+        let more = more.unwrap_or_default();
+        return Ok(Answer::Refused { error, more });
     }
     let code = single("code").ok_or(Other::Foreign)?;
     Ok(Answer::Code {
@@ -151,6 +171,8 @@ fn parse(head: &str, state: &str) -> Result<Answer, Other> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn get(target: &str) -> Result<Answer, Other> {
@@ -170,7 +192,10 @@ mod tests {
         assert_eq!(get(with_issuer), code(Some("https://example.com")));
         assert_eq!(
             get("/callback?error=access_denied&error_description=no+way&state=s1"),
-            Ok(Answer::Refused("access_denied: no way".to_owned()))
+            Ok(Answer::Refused {
+                error: "access_denied".to_owned(),
+                more: ": no way".to_owned(),
+            })
         );
         for foreign in [
             "/callback",
@@ -206,7 +231,7 @@ mod tests {
     /// nothing, and after the answer nobody listens.
     #[tokio::test]
     async fn the_listener_takes_one_answer_and_closes() {
-        let listener = Listener::bind().await.unwrap();
+        let listener = Listener::bind(None).await.unwrap();
         let redirect = Url::parse(listener.redirect()).unwrap();
         assert_eq!(redirect.host_str(), Some("127.0.0.1"));
         let address = format!("127.0.0.1:{}", redirect.port().unwrap());
@@ -220,8 +245,50 @@ mod tests {
 
         let good = ask(&address, "/callback?code=c&state=s1").await;
         assert!(good.starts_with("HTTP/1.1 200"), "{good}");
-        let answer = waiting.await.unwrap().unwrap();
+        let answer = waiting.await.unwrap();
         assert!(matches!(answer, Answer::Code { code, .. } if code == "c"));
         assert!(TcpStream::connect(&address).await.is_err());
+    }
+
+    /// A connection that is reset before it is taken does not end the sign-in, nor do more silent ones
+    /// than are served at once.
+    #[tokio::test]
+    async fn the_listener_outlives_connections_that_fail() {
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = inner.local_addr().unwrap().to_string();
+        let failures = AtomicUsize::new(3);
+        let accept = || async {
+            let left = failures.load(Ordering::Relaxed);
+            if left > 0 {
+                failures.store(left - 1, Ordering::Relaxed);
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            inner.accept().await
+        };
+        let mut silent = Vec::new();
+        for _ in 0..=MAX_OPEN {
+            silent.push(TcpStream::connect(&address).await.unwrap());
+        }
+        let limit = REQUEST_LIMIT * 4;
+        let waiting = tokio::time::timeout(limit, answer_from(accept, "s1"));
+        let (answer, page) = tokio::join!(waiting, ask(&address, "/callback?code=c&state=s1"));
+        assert!(matches!(answer, Ok(Answer::Code { code, .. }) if code == "c"));
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert_eq!(failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn the_port_of_the_sign_in_before_is_taken_again_if_it_is_free() {
+        let first = Listener::bind(None).await.unwrap();
+        let address = first.redirect().to_owned();
+        let other = Listener::bind(Some(&address)).await.unwrap();
+        assert_ne!(other.redirect(), address);
+        drop(first);
+        let again = Listener::bind(Some(&address)).await.unwrap();
+        assert_eq!(again.redirect(), address);
+        for foreign in ["https://example.com/", "x"] {
+            let own = Listener::bind(Some(foreign)).await.unwrap();
+            assert!(own.redirect().starts_with("http://127.0.0.1:"));
+        }
     }
 }

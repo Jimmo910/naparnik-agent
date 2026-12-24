@@ -23,7 +23,7 @@ use crate::text as common;
 mod sign_in;
 mod text;
 
-pub use sign_in::{cancelled, login, logout, run_login, run_logout};
+pub use sign_in::{Way, login, logout, run_login, run_logout};
 
 /// The user is told after this time what the start of the servers waits for.
 const SLOW: Duration = Duration::from_secs(1);
@@ -199,6 +199,12 @@ pub fn manager_text(manager: &McpManager) -> String {
     status_text(&manager.status(), manager.total_definition_chars())
 }
 
+/// `/mcp`: [`manager_text`] after the servers the user has signed in to elsewhere are connected.
+pub async fn session_text(manager: &McpManager) -> String {
+    manager.pick_up_sign_ins().await;
+    manager_text(manager)
+}
+
 /// One line per server (name, transport, where it is defined, whether it runs in the sandbox, the
 /// names of the variables it gets, state, tool count), under it the tools whose names the model gets
 /// shortened, then the total size of the tool definitions and a warning when it is above
@@ -247,9 +253,12 @@ pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
 
 /// A server that should run but did not start (for `doctor`).
 pub fn has_failures(servers: &[McpServerStatus]) -> bool {
-    servers
-        .iter()
-        .any(|s| matches!(s.state, McpServerState::Failed(_)))
+    servers.iter().any(|s| {
+        matches!(
+            s.state,
+            McpServerState::Failed(_) | McpServerState::NeedsSignIn(_)
+        )
+    })
 }
 
 /// `naparnik mcp list`: starts the servers, prints their status, stops them. Always exit 0.
@@ -321,12 +330,12 @@ mod tests {
             "{big}"
         );
         assert!(!has_failures(&servers));
-        assert!(has_failures(&[server(
-            "x",
-            McpSource::User,
+        for state in [
             McpServerState::Failed("e".into()),
-            0
-        )]));
+            McpServerState::NeedsSignIn("x".into()),
+        ] {
+            assert!(has_failures(&[server("x", McpSource::User, state, 0)]));
+        }
     }
 
     /// At work when the test says so.

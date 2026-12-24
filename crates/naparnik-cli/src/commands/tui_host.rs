@@ -13,7 +13,6 @@ use naparnik_core::config::SystemEnv;
 use naparnik_core::permissions::PathGuard;
 use naparnik_core::session::list_sessions;
 use naparnik_core::slash::CopyWhat;
-use naparnik_core::tool::LateTools;
 use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -63,7 +62,6 @@ pub(super) struct Host {
     /// The server a session deleted from `/resume` must be of.
     base_url: String,
     tools: Vec<String>,
-    late_tools: LateTools,
     mcp: Arc<naparnik_mcp::McpManager>,
     /// Dropped, it ends the sign-in to an MCP server that waits for the browser.
     sign_in: Option<oneshot::Sender<()>>,
@@ -108,7 +106,6 @@ impl Host {
             client: Arc::clone(&session.client),
             base_url: config.settings.base_url.clone(),
             tools: session.tools.clone(),
-            late_tools: session.late_tools(),
             mcp: Arc::clone(&session.mcp),
             sign_in: None,
             hooks: Arc::clone(&session.hooks),
@@ -183,14 +180,16 @@ impl Host {
     fn start_sign_in(&mut self, server: String, replies: UnboundedSender<HostReply>) {
         let (stop, stopped) = oneshot::channel();
         self.sign_in = Some(stop);
-        let (mcp, late) = (Arc::clone(&self.mcp), self.late_tools.clone());
+        let mcp = Arc::clone(&self.mcp);
         tokio::spawn(async move {
-            let say = |address: String| _ = replies.send(HostReply::Text(address));
-            let end = tokio::select! {
-                end = crate::mcp::login(&mcp, Some(&late), &server, true, say) => end,
-                _ = stopped => Err(crate::mcp::cancelled(&server)),
+            let way = crate::mcp::Way {
+                with_browser: true,
+                in_session: true,
             };
-            let _ = replies.send(HostReply::SignInEnded(end));
+            let say = |address: String| _ = replies.send(HostReply::Text(address));
+            let cancel = async { _ = stopped.await };
+            let end = crate::mcp::login(&mcp, &server, way, say, cancel).await;
+            let _ = replies.send(HostReply::SignInEnded(end.map_err(|end| end.why)));
         });
     }
 
@@ -201,12 +200,13 @@ impl Host {
                 Err(e) => HostReply::Error(describe_api_error(&e)),
             },
             HostRequest::Tools => {
-                let tools = self.late_tools.names_with(&self.tools);
+                let tools = self.context.tool_names(&self.tools);
                 HostReply::Text(tools_text(&tools, &self.server_auto_accept))
             }
             // The sign-in and its end are served before this.
             HostRequest::Mcp | HostRequest::McpLogin(_) | HostRequest::McpLoginStop => {
-                HostReply::Text(crate::mcp::manager_text(&self.mcp).trim_end().to_owned())
+                let list = crate::mcp::session_text(&self.mcp).await;
+                HostReply::Text(list.trim_end().to_owned())
             }
             HostRequest::McpLogout(server) => {
                 let end = crate::mcp::logout(&self.mcp, &server).await;

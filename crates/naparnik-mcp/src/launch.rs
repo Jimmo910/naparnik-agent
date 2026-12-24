@@ -383,8 +383,9 @@ mod tests {
             hidden_env: Vec::new(),
             roots: None,
             records: None,
+            tools: naparnik_core::tool::WeakSharedTools::default(),
         };
-        let server = Server::new(config, Arc::new(context));
+        let server = Arc::new(Server::new(config, Arc::new(context)));
         let error = server.start().await.unwrap_err();
         assert!(error.contains(text::START_TIMEOUT), "{error}");
         assert_eq!(server.pid(), None);

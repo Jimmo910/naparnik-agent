@@ -197,7 +197,7 @@ impl Live {
                 let server = &self.ctx.config.settings.server_tools.auto_accept;
                 tui_host::tools_text(&session.tool_names(), server)
             }
-            Command::Mcp(Some(McpCommand::Show)) => crate::mcp::manager_text(&session.mcp),
+            Command::Mcp(Some(McpCommand::Show)) => crate::mcp::session_text(&session.mcp).await,
             Command::Mcp(Some(McpCommand::Login(server))) => text::sign_in(server),
             Command::Mcp(Some(McpCommand::Logout(server))) => {
                 let end = crate::mcp::logout(&session.mcp, server).await;

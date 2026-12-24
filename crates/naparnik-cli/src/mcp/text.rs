@@ -26,6 +26,13 @@ pub const SIGN_IN_CANCELLED: &str = "вход отменён";
 pub fn signed_in(server: &str, tools: usize) -> String {
     format!("Вход на сервер {server} выполнен, инструментов: {tools}")
 }
+/// The server did not start after it.
+pub fn signed_in_not_connected(server: &str, why: &str) -> String {
+    format!("Вы вошли на сервер {server}, вход сохранён, но подключиться не удалось: {why}")
+}
+/// Before the address, when it is the second one of a sign-in.
+pub const SIGN_IN_AGAIN: &str = "Сервер больше не знает прежнюю регистрацию naparnik. Программа \
+     зарегистрировалась заново, войдите ещё раз.";
 /// In a running session.
 pub const SIGNED_IN_SESSION: &str = "Модель получит их со следующим сообщением.";
 pub fn signed_out(server: &str) -> String {

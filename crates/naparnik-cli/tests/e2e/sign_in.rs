@@ -90,6 +90,12 @@ fn a_sign_in_of_the_command_line_serves_the_sessions_until_logout() {
         list.stdout
     );
 
+    // A server that waits for a sign-in did not start: not all is well.
+    expect_budget(&server);
+    let doctor = run(program(), &["doctor"]);
+    assert_eq!(doctor.code, Some(1), "{}", doctor.stdout);
+    assert!(doctor.stdout.contains("/mcp login t"), "{}", doctor.stdout);
+
     let mut child = spawn(program(), &["mcp", "login", "t", "--no-browser"]);
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let seen = sign_in_at(&mut output, &rt);
@@ -112,6 +118,14 @@ fn a_sign_in_of_the_command_line_serves_the_sessions_until_logout() {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = record.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+    // There it has the rights of the profile: nobody but the user, the system and the administrators.
+    #[cfg(windows)]
+    for record in records {
+        let rights = naparnik_winsandbox::sddl(&record.path()).unwrap();
+        for anybody in [";WD)", ";BU)", ";AU)", ";IU)", ";BG)", ";AN)"] {
+            assert!(!rights.contains(anybody), "{anybody}: {rights}");
+        }
     }
 
     // The token is over when the session calls the tool: refreshed on the way.

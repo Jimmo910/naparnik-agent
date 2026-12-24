@@ -26,7 +26,7 @@ use naparnik_core::sandbox::{self, CommandSandbox};
 use naparnik_core::session::{
     JournalSink, JournalWriter, SessionLock, SessionMeta, new_session_id,
 };
-use naparnik_core::tool::{LateTools, ToolRegistry};
+use naparnik_core::tool::ToolRegistry;
 use naparnik_core::workmate::{Catalog, SkillTool};
 use naparnik_mcp::McpManager;
 use naparnik_tools::Checks;
@@ -124,12 +124,7 @@ pub struct Session {
 impl Session {
     /// The names of all client tools offered to the model now.
     pub fn tool_names(&self) -> Vec<String> {
-        self.late_tools().names_with(&self.tools)
-    }
-
-    /// The tools of the MCP servers the user signs in to while the session runs.
-    pub fn late_tools(&self) -> LateTools {
-        self.context.late_tools()
+        self.context.tool_names(&self.tools)
     }
 
     /// The end of an interactive session whose engine was told to stop: stops its background
@@ -354,7 +349,7 @@ pub fn start_retention(ctx: &Context, session: &Session) -> crate::retention::Re
 }
 
 /// The MCP servers of the session (waiting for those still starting; their start warnings go to
-/// `warnings`) with their tools added to `registry` (a tool that does not fit: one warning).
+/// `warnings`); `registry` offers from now on what they offer at the time.
 async fn attach_mcp(
     starting: Result<Arc<McpManager>, tokio::task::JoinHandle<Arc<McpManager>>>,
     registry: &mut ToolRegistry,
@@ -369,11 +364,7 @@ async fn attach_mcp(
             manager
         }
     };
-    for tool in mcp.tools() {
-        if let Err(e) = registry.register(tool) {
-            warnings.push(format!("{}: {e}", text::MCP_TOOL_SKIPPED));
-        }
-    }
+    registry.share(mcp.shared_tools());
     Ok(mcp)
 }
 

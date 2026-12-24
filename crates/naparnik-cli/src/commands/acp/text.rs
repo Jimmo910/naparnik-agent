@@ -45,8 +45,8 @@ pub(super) fn only_in_terminal(name: &str) -> String {
 /// `/mcp login`: the sign-in is not made from the editor.
 pub(super) fn sign_in(server: &str) -> String {
     format!(
-        "Войти отсюда нельзя. Выполните в терминале naparnik mcp login {server}, затем начните здесь новую \
-         сессию."
+        "Войти отсюда нельзя. Выполните в терминале naparnik mcp login {server}, затем здесь /mcp: сервер \
+         подключится."
     )
 }
 
