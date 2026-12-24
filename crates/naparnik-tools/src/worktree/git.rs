@@ -3,7 +3,7 @@ use super::{Error, Result, fields, utf8};
 use naparnik_core::config::{EnvSource, SystemEnv};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -104,6 +104,15 @@ impl<'a> Git<'a> {
         self.execute(args, input(bytes)?).await
     }
 
+    /// [`Self::fed`] for a command that ends with 1 when it has found nothing.
+    pub async fn search(&self, args: &[&str], bytes: &[u8]) -> Result<Vec<u8>> {
+        let output = self.launch(args, input(bytes)?).await?;
+        match output.status.code() {
+            Some(0 | 1) => Ok(output.stdout),
+            _ => Err(failure(&output.stderr)),
+        }
+    }
+
     pub async fn patch(&self, bytes: &[u8], step: Step) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -126,6 +135,16 @@ impl<'a> Git<'a> {
     }
 
     async fn execute(&self, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
+        let output = self.launch(args, input).await?;
+        // config --get-regexp exits 1 when no preferences match.
+        if output.status.success() || (self.settings.is_none() && output.status.code() == Some(1)) {
+            Ok(output.stdout)
+        } else {
+            Err(failure(&output.stderr))
+        }
+    }
+
+    async fn launch(&self, args: &[&str], input: Stdio) -> Result<Output> {
         let mut cmd = Command::new(&self.program);
         cmd.current_dir(&self.root)
             .env_clear()
@@ -187,17 +206,11 @@ impl<'a> Git<'a> {
         #[cfg(windows)]
         cmd.args(["-c", "core.longpaths=true"]);
         cmd.args(args);
-        let output = tokio::select! {
+        tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return Err(Error::Cancelled),
+            () = self.cancel.cancelled() => Err(Error::Cancelled),
             result = tokio::time::timeout(self.timeout, cmd.output()) =>
-                result.map_err(|_| Error::Timeout)??,
-        };
-        // config --get-regexp exits 1 when no preferences match.
-        if output.status.success() || (self.settings.is_none() && output.status.code() == Some(1)) {
-            Ok(output.stdout)
-        } else {
-            Err(failure(&output.stderr))
+                Ok(result.map_err(|_| Error::Timeout)??),
         }
     }
 }

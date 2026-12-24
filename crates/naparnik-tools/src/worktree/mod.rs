@@ -2,12 +2,14 @@
 //! repository as parent. Keep the id for explicit recovery after a crash.
 //! Like all linked Git worktrees these share repository metadata, including refs.
 mod git;
+mod litter;
 pub mod named;
 mod submodules;
 #[cfg(test)]
 mod tests;
 
 use git::{Git, Step};
+pub use litter::Litter;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -112,6 +114,8 @@ pub struct Patch {
     /// Submodules whose changes are not in the patch, `.gitmodules` with them when it differs, then
     /// the ordinary files in the place of a submodule.
     pub submodules: Vec<String>,
+    /// New by-products of tools, which are not in the patch.
+    pub litter: Litter,
 }
 
 /// Renames appear as deletion plus addition. Both counts are None for binary data.
@@ -281,7 +285,7 @@ fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
 }
 
 /// Capture the final files regardless of intermediate agent commits or staging. Changes of
-/// submodules are left out and named.
+/// submodules and new by-products of tools are left out and named.
 pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
     let mut git = Git::open(&wt.root, cancel).await?;
     if git.root.canonicalize()? != wt.root.canonicalize()? {
@@ -289,6 +293,7 @@ pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> 
     }
     let _index = copy_index(&mut git).await?;
     let known = submodules::stage_the_rest(&git).await?;
+    let litter = litter::take_out(&git, &wt.base).await?;
     let left_out = submodules::left_out(&git, &wt.base, &known, cancel).await?;
     let others = left_out.pathspecs();
     let args = [
@@ -314,6 +319,7 @@ pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> 
         bytes,
         files,
         submodules: left_out.names(),
+        litter,
     })
 }
 

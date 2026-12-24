@@ -5,7 +5,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Error, Worktree, apply, check, check_apply, create, fields, finish, git, remove, remove_stale,
+    Error, Patch, Worktree, apply, check, check_apply, create, fields, finish, git, remove,
+    remove_stale,
 };
 
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
@@ -491,6 +492,7 @@ async fn later_edit_in_same_file_survives_and_empty_project_exists() {
 }
 
 mod arrival;
+mod litter;
 mod named;
 mod settings;
 mod submodules;

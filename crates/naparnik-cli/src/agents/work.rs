@@ -63,6 +63,9 @@ impl Work {
         if !self.submodules.is_empty() {
             lines.push(model_text::submodules(&self.submodules));
         }
+        if !self.litter.is_empty() {
+            lines.push(model_text::litter(&self.litter));
+        }
         lines.extend(self.overlaps.iter().map(|(a, f)| model_text::overlap(a, f)));
         lines.extend(for_model(ran));
         if self.untested(ran) {
@@ -98,6 +101,9 @@ impl Work {
         }
         if !self.submodules.is_empty() {
             lines.push(text::submodules(&self.submodules));
+        }
+        if !self.litter.is_empty() {
+            lines.push(text::litter(&self.litter));
         }
         lines.extend(self.overlaps.iter().map(|(a, f)| text::overlap(a, f)));
         lines.extend(for_screen(ran));
