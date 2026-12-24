@@ -80,6 +80,19 @@ fn asked(server: &OAuthMcpServer) -> usize {
     lines.iter().filter(|line| line.starts_with("mcp ")).count()
 }
 
+/// Waits until `seen` says so. After 60 seconds it fails and names what was `awaited` and the requests
+/// `site` has got: a defect or a very slow computer ends in a message, not in a test that hangs.
+async fn wait_for(site: &OAuthMcpServer, awaited: &str, seen: impl Fn() -> bool) {
+    let waiting = async {
+        while !seen() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(60), waiting).await;
+    let log = site.log.lines();
+    assert!(ended.is_ok(), "no {awaited} after 60 s; seen: {log:?}");
+}
+
 #[tokio::test]
 async fn a_401_at_the_start_leads_to_a_sign_in_and_a_working_tool() {
     let tmp = tempfile::tempdir().unwrap();
@@ -563,9 +576,8 @@ async fn a_start_without_a_fresh_token_is_made_again() {
             script.tokens_wait = false;
         });
         if silent {
-            while site.secrets().len() == issued {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            let token = || site.secrets().len() > issued;
+            wait_for(&site, "new token", token).await;
             settle().await;
             assert_eq!(asked(&site), reached, "a start that was given up goes on");
         }
@@ -575,6 +587,60 @@ async fn a_start_without_a_fresh_token_is_made_again() {
         session.shutdown().await;
     }
     assert_eq!(count(&site, "token authorization_code"), 1);
+}
+
+/// A start given up after the handshake, while the request for the stream of events and the list of tools
+/// wait for a token, sends nothing when the token comes but the DELETE that ends the session.
+#[tokio::test]
+async fn a_start_given_up_after_the_handshake_asks_for_no_stream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let mut config = server("demo", &site.url, None);
+    let first = start(config.clone(), tmp.path()).await;
+    sign_in(&first).await.unwrap();
+    first.shutdown().await;
+
+    let posts = || {
+        let lines = site.log.lines();
+        let posts = lines.iter().filter(|line| line.starts_with("mcp Bearer "));
+        posts.count()
+    };
+    let before = posts();
+    // The server holds the last message of the handshake until it is told otherwise: nobody sends "never".
+    site.script(|script| script.together = &["notifications/initialized", "never"]);
+    config.startup_timeout = Duration::from_secs(10);
+    let handshake = async {
+        wait_for(&site, "end of the handshake", || posts() == before + 2).await;
+        // The token is over for the program: whatever follows waits for a new one.
+        age_tokens(tmp.path());
+        site.script(|script| {
+            script.tokens_wait = true;
+            script.together = &[];
+        });
+    };
+    let (session, ()) = tokio::join!(start(config, tmp.path()), handshake);
+    let McpServerState::Failed(shown) = state(&session) else {
+        panic!("{:?}", state(&session));
+    };
+    assert_not_renewed(&shown, "не удалось обновить вход", "не ответил вовремя");
+
+    // The token comes now. The server answers nothing it gets from here on, so the DELETE keeps the tasks
+    // of the connection there for the seconds it has.
+    let reached = site.log.lines().len();
+    site.script(|script| {
+        script.answers = Answers::Stalled;
+        script.tokens_wait = false;
+    });
+    let sent = || {
+        let mut lines = site.log.lines().split_off(reached);
+        lines.retain(|line| line.starts_with("mcp "));
+        lines
+    };
+    let ended = || sent().iter().any(|line| line.starts_with("mcp DELETE "));
+    wait_for(&site, "DELETE", ended).await;
+    settle().await;
+    let sent = sent();
+    assert_eq!(sent.len(), 1, "a start that was given up goes on: {sent:?}");
 }
 
 /// The first request of a session, for the metadata of the sign-in, fails for a while: the sign-in stays,
