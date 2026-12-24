@@ -621,7 +621,7 @@ impl Server {
                     .map_err(|e| format!("{}: {}", text::CONNECT_FAILED, self.said(&e)))?;
                 self.live(service, false, Streams::default())
             }
-            McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
+            McpTransport::Http { url, headers, .. } => return self.http(url, headers, over).await,
         };
         let tools = self.read_tools(live.service.peer(), over).await?;
         Ok((live, tools))

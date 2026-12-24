@@ -8,17 +8,20 @@ use std::sync::{Arc, PoisonError};
 use http::header::AUTHORIZATION;
 use http::{HeaderName, HeaderValue};
 use naparnik_core::config::{EnvTemplate, McpTransport};
+use rmcp::model::Tool;
 use rmcp::service::{ClientInitializeError, ServiceError, ServiceExt as _};
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpClientWorker, StreamableHttpError,
 };
 use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, WorkerTransport};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::stream::Streams;
 use super::{Conn, Live, McpServerState, Server, install_tls_provider};
 use crate::launch::Problem;
+use crate::lists::List;
 use crate::oauth::{self, Address, Records, SignedInClient};
 use crate::text;
 
@@ -107,11 +110,32 @@ impl Server {
         Ok(map)
     }
 
-    /// Connects with the stored sign-in, if there is one for this address.
-    pub(super) async fn connect_http(
+    /// Connects to a server over HTTP and reads its tools; `over`: when the startup timeout is. Given up or
+    /// failed, the attempt sends nothing more for its connection, but for the DELETE of its session. After the
+    /// handshake the transport is not dropped with the attempt, it is closed a while later: hence a signal of
+    /// its own.
+    pub(super) async fn http(
         &self,
         url: &str,
         headers: &BTreeMap<String, EnvTemplate>,
+        over: Instant,
+    ) -> Result<(Live, List<Tool>), Problem> {
+        let closed = CancellationToken::new();
+        let unfinished = closed.clone().drop_guard();
+        let live = self.connect_http(url, headers, closed).await?;
+        let tools = self.read_tools(live.service.peer(), over).await?;
+        // The connection is taken: from here on it ends as its transport does.
+        let _ = unfinished.disarm();
+        Ok((live, tools))
+    }
+
+    /// Connects with the stored sign-in, if there is one for this address. A connection with one ends with
+    /// `closed`, which its transport cancels too.
+    async fn connect_http(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, EnvTemplate>,
+        closed: CancellationToken,
     ) -> Result<Live, Problem> {
         let headers = self.expand_headers(headers)?;
         install_tls_provider();
@@ -126,8 +150,6 @@ impl Server {
         self.set_tried_sign_in(mark.filter(|_| with_sign_in));
         let served = match signed_in {
             Some(signed_in) => {
-                // Given up, the start drops the transport, which cancels this.
-                let closed = CancellationToken::new();
                 let signed_in = signed_in.until(closed.clone());
                 let worker = StreamableHttpClientWorker::new(signed_in, config);
                 client
