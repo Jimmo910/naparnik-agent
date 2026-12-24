@@ -149,6 +149,12 @@ fn probe_without_a_recorded_mode() {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
     }
     assert_eq!((mode(&there), mode(&gone)), (0o640, 0o600));
+    // `restore` refuses a link; one that appeared after that check is replaced and lends no mode.
+    let link = kept.root.join("link");
+    std::os::unix::fs::symlink(&there, &link).unwrap();
+    super::backups::write(&link, b"old", None).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+    assert_eq!(mode(&link), 0o600);
 }
 
 /// A file deleted by a patch, one that was not covered, and an edit that was interrupted.

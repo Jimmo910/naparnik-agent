@@ -171,12 +171,17 @@ fn size_of_files(dir: &Path) -> u64 {
 }
 
 /// Through a temporary file in the same directory and a rename, which never follows a link.
-/// Without a recorded `mode` a file that is there keeps its own, and a new one gets the mode of
-/// any new file.
-fn write(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+/// Without a recorded `mode` a plain file that is there keeps its own; otherwise the result gets
+/// the mode of any new file (a link or a special file lends none).
+pub(super) fn write(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let mode = mode.or_else(|| fs::symlink_metadata(path).ok().and_then(|m| mode_of(&m)));
+    let mode = mode.or_else(|| {
+        let file = fs::symlink_metadata(path)
+            .ok()
+            .filter(fs::Metadata::is_file);
+        file.and_then(|meta| mode_of(&meta))
+    });
     let mut builder = tempfile::Builder::new();
     builder.prefix(".naparnik-").suffix(".tmp");
     let mut tmp = if mode.is_none() {
