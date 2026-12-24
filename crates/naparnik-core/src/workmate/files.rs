@@ -127,5 +127,5 @@ pub(super) fn entries(dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
 
 /// The name of `path` as text, if it is valid Unicode.
 pub(super) fn name_of(path: &Path) -> Option<&str> {
-    path.file_name().and_then(|n| n.to_str())
+    path.file_name().and_then(std::ffi::OsStr::to_str)
 }

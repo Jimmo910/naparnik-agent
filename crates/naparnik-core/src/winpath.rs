@@ -32,7 +32,7 @@ pub fn resolve_windows_command(
         .collect();
     let has_listed_extension = Path::new(command)
         .extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|ext| {
             extensions
                 .iter()

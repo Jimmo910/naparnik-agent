@@ -56,7 +56,7 @@ pub fn hold(dirs: &Dirs, root: &Path) -> anyhow::Result<Option<SessionLock>> {
         return Ok(None);
     }
     let root = root.canonicalize()?;
-    let name = root.file_name().and_then(|name| name.to_str());
+    let name = root.file_name().and_then(std::ffi::OsStr::to_str);
     let (Some(parent), Some(name)) = (root.parent(), name) else {
         return Ok(None);
     };

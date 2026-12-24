@@ -48,7 +48,7 @@ pub struct PresentPlan {
 }
 
 impl PresentPlan {
-    pub const NAME: &'static str = "present_plan";
+    pub const NAME: &str = "present_plan";
 }
 
 #[async_trait]
@@ -115,7 +115,7 @@ impl Tool for PresentPlan {
 pub struct AskUser;
 
 impl AskUser {
-    pub const NAME: &'static str = "ask_user";
+    pub const NAME: &str = "ask_user";
 }
 
 /// The question of the call, or what is wrong with it.

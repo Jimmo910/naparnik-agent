@@ -67,7 +67,7 @@ pub use windows::{Cleaned, WindowsBackend, child_main, clean};
 pub struct RunCommand;
 
 impl RunCommand {
-    pub const NAME: &'static str = "run_command";
+    pub const NAME: &str = "run_command";
 }
 
 /// Validated arguments.

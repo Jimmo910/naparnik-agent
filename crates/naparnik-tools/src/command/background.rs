@@ -107,7 +107,7 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
-    pub const NAME: &'static str = "command_output";
+    pub const NAME: &str = "command_output";
 
     pub fn new(background: Background) -> Self {
         Self { background }
@@ -191,7 +191,7 @@ pub struct CommandStop {
 }
 
 impl CommandStop {
-    pub const NAME: &'static str = "command_stop";
+    pub const NAME: &str = "command_stop";
 
     pub fn new(background: Background) -> Self {
         Self { background }

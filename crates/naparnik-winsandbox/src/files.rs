@@ -232,7 +232,7 @@ impl std::error::Error for NotLabelled {}
 /// `error`, given back by [`apply`], is about the integrity label, not the access list.
 pub fn is_about_label(error: &io::Error) -> bool {
     let inner = error.get_ref();
-    inner.is_some_and(|inner| inner.is::<NotLabelled>())
+    inner.is_some_and(<dyn std::error::Error + Send + Sync>::is::<NotLabelled>)
 }
 
 /// Gives `path` the access list `list`, and then `label` as the label of its own. That takes the

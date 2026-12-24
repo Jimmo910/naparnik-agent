@@ -105,6 +105,58 @@ fn state(sha256: &str) -> FileState {
     }
 }
 
+/// The umask belongs to the whole process, and other tests run in this one: the check runs in
+/// this test binary started again by a shell that has set the umask.
+#[cfg(unix)]
+#[test]
+fn without_a_recorded_mode_a_file_keeps_its_own_or_follows_the_umask() {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "umask 077; exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "rewind::tests::probe_without_a_recorded_mode"])
+        .args(["--ignored", "--nocapture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "did not run: {stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "run under umask 077 by the test above"]
+fn probe_without_a_recorded_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let kept = Kept::new();
+    let backups = kept.backups(100, 100);
+    let there = kept.file("there", "old");
+    let gone = kept.file("gone", "old");
+    let FileState::File { sha256, .. } = backups.keep(&there, &kept.guard) else {
+        panic!("not kept");
+    };
+    kept.file("there", "new");
+    std::fs::set_permissions(&there, PermissionsExt::from_mode(0o640)).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    for path in [&there, &gone] {
+        let change = FileChange {
+            path: path.clone(),
+            now: backups.state(path),
+            then: state(&sha256),
+        };
+        backups.restore(&change, &kept.guard).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+    }
+    assert_eq!((mode(&there), mode(&gone)), (0o640, 0o600));
+    // `restore` refuses a link; one that appeared after that check is replaced and lends no mode.
+    let link = kept.root.join("link");
+    std::os::unix::fs::symlink(&there, &link).unwrap();
+    super::backups::write(&link, b"old", None).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+    assert_eq!(mode(&link), 0o600);
+}
+
 /// A file deleted by a patch, one that was not covered, and an edit that was interrupted.
 #[test]
 fn the_plan_goes_by_the_first_state_since_the_message() {
