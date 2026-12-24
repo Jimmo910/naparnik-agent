@@ -210,7 +210,7 @@ fn set_env(command: &mut Command, start: &Start<'_>) {
 /// Starts `start` as the root of its own process tree with the scrubbed environment plus its own.
 /// Its stderr is read from then on.
 pub(crate) fn spawn(
-    start: Start<'_>,
+    start: &Start<'_>,
 ) -> std::io::Result<(
     ChildGuard,
     tokio::process::ChildStdout,
@@ -219,7 +219,7 @@ pub(crate) fn spawn(
 )> {
     let mut wrap = CommandWrap::with_new(&start.program, |c| {
         c.args(&start.args);
-        set_env(c, &start);
+        set_env(c, start);
         c.current_dir(start.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

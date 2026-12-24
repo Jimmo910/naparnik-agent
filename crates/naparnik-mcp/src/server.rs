@@ -539,7 +539,7 @@ impl Server {
                     launch::command_to_start(command, args, &expanded, &cwd, sandbox).await?;
                 // Last: preparing the sandbox walks the project, which takes seconds in a big one.
                 launch::check_files(self, &self.context)?;
-                let (child, stdout, stdin, stderr) = launch::spawn(start)
+                let (child, stdout, stdin, stderr) = launch::spawn(&start)
                     .map_err(|e| format!("{} {command}: {e}", text::SPAWN_FAILED))?;
                 *self.stderr_slot() = Some(stderr);
                 *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = child.child.id();
