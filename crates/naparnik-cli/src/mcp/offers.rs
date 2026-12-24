@@ -13,7 +13,8 @@ use super::text;
 const SHOWN_OF_EACH: usize = 20;
 const SHOWN_OF_ONE: usize = 200;
 
-/// `; tools: K, resources: N, prompts: M`, the last two where there are some. Nothing about a server that
+/// `; tools: K, resources: N, prompts: M`, the last two where there are some; a list that is still being
+/// read is named, for it is not empty but unknown. Nothing about a server that
 /// waits for a sign-in: what it has is not known, and none of it is offered.
 pub(super) fn counts(server: &McpServerStatus) -> String {
     if matches!(server.state, McpServerState::NeedsSignIn(_)) {
@@ -26,11 +27,17 @@ pub(super) fn counts(server: &McpServerStatus) -> String {
     if server.more_resources {
         out.push_str(text::MCP_NOT_ALL);
     }
+    if server.reading.resources {
+        let _ = write!(out, ", {}", text::MCP_READING_RESOURCES);
+    }
     if server.prompt_count > 0 {
         let _ = write!(out, ", {} {}", text::MCP_PROMPTS, server.prompt_count);
     }
     if server.more_prompts {
         out.push_str(text::MCP_NOT_ALL);
+    }
+    if server.reading.prompts {
+        let _ = write!(out, ", {}", text::MCP_READING_PROMPTS);
     }
     out
 }
@@ -74,7 +81,9 @@ fn list(of: &ServerResources, most: usize) -> String {
     if rest > 0 {
         let _ = writeln!(out, "  {}", text::more_resources(rest));
     }
-    if of.resources.is_empty() {
+    if of.reading {
+        let _ = writeln!(out, "  {}", text::MCP_LIST_READING);
+    } else if of.resources.is_empty() {
         let _ = writeln!(out, "  {}", text::MCP_NONE_LISTED);
     } else if of.cut {
         let _ = writeln!(out, "  {}", text::MCP_RESOURCES_CUT);
@@ -181,6 +190,7 @@ mod tests {
             server: "demo".to_owned(),
             resources: vec![resource("memo://a", false), resource("memo://{id}", true)],
             cut: false,
+            reading: false,
         };
         let whole = "demo:\n  memo://a - Заметка\n  memo://{id} - Заметка (шаблон адреса)\n";
         assert_eq!(list(&of, 5), whole);
@@ -192,6 +202,12 @@ mod tests {
         assert_eq!(
             list(&of, 1),
             format!("demo:\n  {}\n", text::MCP_NONE_LISTED)
+        );
+        // Nobody knows yet what is in it.
+        of.reading = true;
+        assert_eq!(
+            list(&of, 1),
+            format!("demo:\n  {}\n", text::MCP_LIST_READING)
         );
     }
 }

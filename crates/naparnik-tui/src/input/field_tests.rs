@@ -68,6 +68,19 @@ fn a_big_paste_is_a_placeholder_and_is_sent_in_full() {
 }
 
 #[test]
+fn a_long_paste_of_few_lines_is_folded_too() {
+    let mut s = InputState::new();
+    let short = "ж".repeat(2000);
+    s.paste(&short);
+    assert_eq!(s.text(), short);
+    s.clear();
+    let long = format!("{}\n{}", "ж".repeat(2000), "x".repeat(1002));
+    s.paste(&long);
+    assert_eq!(shown(&s), "[вставка 1, 3003 знака]|");
+    assert_eq!(s.expanded_text(), long);
+}
+
+#[test]
 fn a_paste_typed_in_a_burst_is_folded_when_it_ends() {
     let mut s = InputState::new();
     s.burst_key(false);

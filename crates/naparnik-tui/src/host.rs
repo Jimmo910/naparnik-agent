@@ -138,6 +138,9 @@ pub enum HostReply {
     Error(String),
     /// The end of a [`HostRequest::McpLogin`]: what to say about it.
     SignInEnded(Result<String, String>),
+    /// The MCP servers have sent the rest of their lists, which nobody waited for: the completions follow.
+    /// The host sends it unasked.
+    OffersChanged,
     /// The trust question to show and the answer saved for these settings, if any.
     Trust {
         question: String,

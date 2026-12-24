@@ -246,7 +246,7 @@ pub fn draw(app: &App, frame: &mut Frame<'_>) {
     let screen = frame.area();
     let (areas, parts) = paint(app, screen, frame.buffer_mut());
     app.highlight(frame.buffer_mut());
-    app.theme.repaint(frame.buffer_mut());
+    app.finish_screen(frame.buffer_mut());
     if let Some(approval) = &app.approval {
         approval.drawn(usize::from(areas.approval.height) >= parts.approval.len());
     }

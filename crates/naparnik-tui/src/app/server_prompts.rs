@@ -315,6 +315,20 @@ mod tests {
         assert_ne!(chosen, app.input.text());
     }
 
+    /// A list that came after the start of the session is completed too.
+    #[test]
+    fn what_a_server_offers_later_is_completed() {
+        let mut app = app();
+        app.input.set_commands(command_infos(&Catalog::default()));
+        app.input.set_text("/dem");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text(), "/dem");
+        app.handle(AppInput::Host(HostReply::OffersChanged));
+        app.input.set_text("/dem");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text(), "/demo:review ");
+    }
+
     #[test]
     fn a_resource_is_completed_after_the_at_sign() {
         let mut app = app();

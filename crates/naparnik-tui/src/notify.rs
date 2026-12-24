@@ -20,9 +20,12 @@
 //!
 //! The title: `CSI 22 ; 2 t` saves it and `CSI 23 ; 2 t` restores it (XTWINOPS,
 //! <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>). An empty title is set before the
-//! restore: a terminal without the title stack (Windows Terminal,
-//! <https://github.com/microsoft/terminal/issues/14575>) then shows its own title again. The old
-//! title cannot be read: crossterm has no call for it.
+//! restore, for the terminals without the title stack
+//! (<https://github.com/microsoft/terminal/issues/14575>): Windows Terminal then shows the name of the
+//! profile, and the ordinary console of Windows the title its window was opened with
+//! (`ConhostInternalGetSet::SetWindowTitle` in
+//! <https://github.com/microsoft/terminal/blob/main/src/host/outputStream.cpp>). The old title cannot be
+//! read: crossterm has no call for it.
 
 use std::fmt;
 use std::io;

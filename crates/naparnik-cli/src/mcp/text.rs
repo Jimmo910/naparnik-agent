@@ -6,6 +6,8 @@ pub const MCP_TOOLS: &str = "инструментов:";
 pub const MCP_RESOURCES: &str = "ресурсов:";
 pub const MCP_NOT_ALL: &str = " (взяты не все)";
 pub const MCP_PROMPTS: &str = "запросов:";
+pub const MCP_READING_RESOURCES: &str = "список ресурсов ещё читается";
+pub const MCP_READING_PROMPTS: &str = "список запросов ещё читается";
 pub fn prompt_hidden(name: &str) -> String {
     format!("Запрос /{name} скрыт: так же называется ваша команда или навык.")
 }
@@ -16,6 +18,7 @@ pub const MCP_RESOURCES_HINT: &str = "Приложить ресурс к соо�
 pub const MCP_RESOURCES_CUT: &str = "у сервера есть и другие ресурсы, они доступны по адресу";
 pub const MCP_NONE_LISTED: &str =
     "в списке сервера ресурсов нет; если адрес известен, ресурс можно приложить по нему";
+pub const MCP_LIST_READING: &str = "список ещё читается, повторите команду позже";
 pub fn more_resources(rest: usize) -> String {
     format!("и ещё {rest}; больше строк покажет /mcp resources <сервер>")
 }

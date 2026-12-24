@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use naparnik_core::tool::ToolOutput;
 use rmcp::service::{Peer, RoleClient, ServiceError};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::server::Server;
 use crate::{model_text, text};
@@ -50,10 +51,27 @@ impl Server {
         T: Send,
         F: Future<Output = Result<T, ServiceError>> + Send,
     {
-        let limit = self.config.tool_timeout;
-        let answer = tokio::time::timeout(limit, self.request_signed_in(&make)).await;
+        self.request_by(self.call_deadline(), make).await
+    }
+
+    /// When a call that begins now is over.
+    pub(crate) fn call_deadline(&self) -> Instant {
+        sleep(self.config.tool_timeout).deadline()
+    }
+
+    /// [`Self::request`] as a part of a call that is over at `over`.
+    pub(crate) async fn request_by<T, F>(
+        self: &Arc<Self>,
+        over: Instant,
+        make: impl Fn(Peer<RoleClient>) -> F + Send + Sync,
+    ) -> Result<T, Failure>
+    where
+        T: Send,
+        F: Future<Output = Result<T, ServiceError>> + Send,
+    {
+        let answer = timeout_at(over, self.request_signed_in(&make)).await;
         answer.unwrap_or_else(|_| {
-            let (name, secs) = (self.name(), limit.as_secs());
+            let (name, secs) = (self.name(), self.config.tool_timeout.as_secs());
             Err(Failure {
                 model: model_text::call_timeout(name, secs),
                 screen: text::no_answer(name, secs),
@@ -95,6 +113,9 @@ impl Server {
         };
         if self.lost_sign_in(&error, connection).await {
             return Ok(None);
+        }
+        if let Some(texts) = self.why_not_renewed(&error) {
+            return Err(texts.into());
         }
         if let Some(texts) = self.why_lost().await {
             return Err(texts.into());

@@ -7,11 +7,13 @@ use naparnik_core::tool::truncate_middle;
 use naparnik_core::workmate::Invocation;
 use rmcp::model::{ContentBlock, GetPromptRequestParams, PromptMessage, ResourceContents, Role};
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use crate::line::line;
-use crate::offers::{Offers, Prompt};
+use crate::offers::{Offered, Offers, Prompt};
 use crate::request::Failure;
 use crate::resource::not_text;
+use crate::server::Server;
 use crate::{model_text, text};
 
 /// Longest text of a prompt, in characters; the middle of a longer one is left out.
@@ -100,22 +102,42 @@ fn body(server: &str, messages: Vec<PromptMessage>) -> Result<String, Failure> {
     Ok(parts.join("\n\n"))
 }
 
+impl Server {
+    /// The prompt the user calls `typed`. One that is not there while the list is still being read is waited
+    /// for until `over`.
+    async fn prompt_named(&self, typed: &str, over: Instant) -> Result<Prompt, String> {
+        let wanted = key(typed);
+        let find = |offered: &Offered| {
+            let mut prompts = offered.prompts.items.iter();
+            prompts.find(|prompt| key(&prompt.typed) == wanted).cloned()
+        };
+        let enough = |now: &Offered| !now.prompts.reading || find(now).is_some();
+        let in_time = self.lists_until(enough, over).await;
+        find(&self.offered()).ok_or_else(|| {
+            if in_time {
+                text::NO_SUCH_PROMPT.to_owned()
+            } else {
+                text::prompts_not_in_time(self.name(), self.config.tool_timeout.as_secs())
+            }
+        })
+    }
+}
+
 impl Offers {
     pub(crate) async fn call_prompt(&self, call: &Invocation) -> Result<PromptText, String> {
         let unknown = || text::NO_SUCH_PROMPT.to_owned();
         let (name, typed) = call.name.split_once(':').ok_or_else(unknown)?;
         // Names of servers are in lower case.
         let server = self.server(&name.to_lowercase()).ok_or_else(unknown)?;
-        let offered = server.offered();
-        let mut prompts = offered.prompts.iter();
-        let prompt = prompts.find(|prompt| key(&prompt.typed) == key(typed));
-        let prompt = prompt.ok_or_else(unknown)?;
+        // One for the list and the request.
+        let over = server.call_deadline();
+        let prompt = server.prompt_named(typed, over).await?;
         let arguments = prompt.arguments(&call.args).ok_or_else(|| {
             let usage = format!("/{}:{} {}", server.name(), prompt.typed, prompt.usage());
             text::prompt_usage(usage.trim_end(), prompt.is_in_order())
         })?;
         let params = GetPromptRequestParams::new(&prompt.name).with_arguments(arguments);
-        let answer = server.request(|peer| {
+        let answer = server.request_by(over, |peer| {
             let params = params.clone();
             async move { peer.get_prompt(params).await }
         });

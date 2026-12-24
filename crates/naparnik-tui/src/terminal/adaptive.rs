@@ -9,6 +9,7 @@ use futures_util::StreamExt as _;
 use naparnik_core::display::sanitize;
 
 use super::*;
+use crate::marks;
 use crate::notify::Notifier;
 
 /// Owns the alternate screen and raw mode across interactive session switches.
@@ -27,6 +28,7 @@ impl AdaptiveTerminal {
         let guard = Guard::enter_adaptive()?;
         // Not essential: without it the keys still scroll.
         let _ = mouse::capture(&TERMINAL_STATE, app.mouse());
+        app.set_old_font(console::old_font(&SystemEnv));
         let (width, height) = crossterm::terminal::size()?;
         let size = Size::new(width.max(1), height.max(1));
         app.handle(AppInput::Resize(size.width, size.height));
@@ -74,9 +76,7 @@ impl AdaptiveTerminal {
         let (width, height) = (width.max(1), height.max(1));
         app.handle(AppInput::Resize(width, height));
         self.screen.resize(width, height, 0)?;
-        let ticker = crate::ticker::Ticker::start(TICK, now)?;
-        let log = StallLog::open(stall_log, now);
-        Loop { ticker, log }
+        Loop::new(stall_log)?
             .run(
                 &mut self.screen,
                 ops,
@@ -154,18 +154,24 @@ pub(super) fn resize_fullscreen<B: Backend>(
 /// plain text is deliberate: no styling/control escape is copied into shell history.
 pub fn replay_transcript(app: &App) -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    replay_lines(&mut out, app.transcript())?;
+    replay_lines(&mut out, app.transcript(), app.old_font())?;
     out.flush()
 }
 
 fn replay_lines<'a>(
     out: &mut impl Write,
     lines: impl IntoIterator<Item = &'a Line<'static>>,
+    old_font: bool,
 ) -> io::Result<()> {
     for line in lines {
         // As one text: an emoji may be cut between two spans.
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        writeln!(out, "{}", sanitize(&text))?;
+        let text = sanitize(&text);
+        if old_font {
+            writeln!(out, "{}", marks::rewrite(&text))?;
+        } else {
+            writeln!(out, "{text}")?;
+        }
     }
     Ok(())
 }
@@ -183,8 +189,18 @@ mod tests {
             Line::default(),
         ];
         let mut out = Vec::new();
-        replay_lines(&mut out, &lines).unwrap();
+        replay_lines(&mut out, &lines, false).unwrap();
         assert_eq!(out, b"hello world\ncolored\\x1b[2J\n\n");
+    }
+
+    #[test]
+    fn replay_has_the_marks_the_font_of_the_terminal_has() {
+        let line = Line::from("● read ✓");
+        for (old_font, want) in [(false, "● read ✓\n"), (true, "● read √\n")] {
+            let mut out = Vec::new();
+            replay_lines(&mut out, [&line], old_font).unwrap();
+            assert_eq!(out, want.as_bytes());
+        }
     }
 
     #[test]

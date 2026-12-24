@@ -59,6 +59,12 @@ pub trait ServerOffers: std::fmt::Debug + Send + Sync {
     /// The resources and the templates offered now, in the order of the servers.
     fn resources(&self) -> Vec<ResourceHint>;
 
+    /// `name` (`server:prompt`) may be a prompt that [`Self::prompts`] does not have yet: the server is
+    /// still sending its list. [`Self::prompt`] waits for it.
+    fn may_have_prompt(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Asks the server for the prompt of `/server:prompt args`. The error is a text for the user.
     async fn prompt(&self, call: &Invocation) -> Result<PromptText, String>;
 

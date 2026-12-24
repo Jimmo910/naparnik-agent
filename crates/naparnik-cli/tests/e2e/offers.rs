@@ -12,15 +12,19 @@ const ARGS: &str = r#"{"server": "t", "address": "memo://readme"}"#;
 
 /// The server `t` with resources and prompts, and `extra` in the user settings.
 fn site(sb: &Sandbox, extra: &str) -> (Runtime, McpHttpServer) {
+    let script = McpScript {
+        offers: Some(0),
+        ..McpScript::default()
+    };
+    scripted(sb, extra, script)
+}
+
+fn scripted(sb: &Sandbox, extra: &str, script: McpScript) -> (Runtime, McpHttpServer) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let script = McpScript {
-        offers: Some(0),
-        ..McpScript::default()
-    };
     let site = rt.block_on(McpHttpServer::scripted(script)).unwrap();
     std::fs::create_dir_all(sb.config_dir()).unwrap();
     let settings = format!("{extra}\n[mcp_servers.t]\nurl = \"{}\"\n", site.url);
@@ -125,6 +129,46 @@ fn exec_sends_a_prompt_or_says_how_it_is_called() {
     assert!(r.stderr.contains(usage), "{}", r.stderr);
     assert!(user_texts(&server).is_empty());
     assert_eq!(asked(&site).len(), 1);
+}
+
+/// Lists that take longer than a start waits for them: the commands that show them once wait for the
+/// end, and a prompt is called, not sent to the model as it was typed.
+#[test]
+fn lists_that_come_late_are_waited_for() {
+    let sb = Sandbox::new();
+    let script = McpScript {
+        offers: Some(13),
+        page_size: Some(2),
+        page_delay: std::time::Duration::from_millis(1500),
+        ..McpScript::default()
+    };
+    let (_rt, site) = scripted(&sb, "", script);
+    let of_doctor = MockServer::start();
+    expect_budget(&of_doctor);
+    let of_exec = MockServer::start();
+    expect_budget(&of_exec);
+    expect_create(&of_exec);
+    let answer = SseBuilder::answer("u1", "a1", "ок").into_bytes();
+    expect_user_message(&of_exec, answer);
+    expect_budget(&of_exec);
+    let list = sb.command(None, false);
+    let doctor = sb.command(Some(&of_doctor.url()), true);
+    let exec = sb.command(Some(&of_exec.url()), true);
+    let (list, doctor, exec) = std::thread::scope(|threads| {
+        let list = threads.spawn(|| run(list, &["mcp", "list"]));
+        let doctor = threads.spawn(|| run(doctor, &["doctor"]));
+        let exec = run(exec, &["exec", "/t:review src/a.rs"]);
+        (list.join().unwrap(), doctor.join().unwrap(), exec)
+    });
+    for shown in [&list, &doctor] {
+        let counts = "ресурсов: 20, запросов: 19\n";
+        assert!(shown.stdout.contains(counts), "{}", shown.stdout);
+        assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    }
+    assert_eq!(exec.code, Some(0), "{}", exec.stderr);
+    let sent = user_texts(&of_exec);
+    assert!(sent[0].contains("Review src/a.rs, focus: -"), "{sent:?}");
+    assert_eq!(asked(&site), ["prompt review"]);
 }
 
 /// Each run of a loop asks the server anew.

@@ -33,6 +33,7 @@ impl App {
                 self.refresh_offers();
                 self.note_text(&t, fx);
             }
+            HostReply::OffersChanged => self.refresh_offers(),
             HostReply::Prompt { id, end } => self.prompt_answer(id, end, fx),
             HostReply::Config(answer) => self.config_answer(answer, fx),
             HostReply::Trust { question, current } => {

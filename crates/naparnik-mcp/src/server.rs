@@ -19,16 +19,18 @@ use naparnik_core::proxy::ProxyChoice;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
-use rmcp::service::{Peer, RoleClient, RunningService, ServiceError, ServiceExt};
-use tokio::sync::Mutex;
+use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use crate::launch::{self, Problem};
-use crate::oauth::Records;
+use crate::lists::List;
+use crate::oauth::{Records, Renewal};
 use crate::offers::Offered;
 use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
-use crate::{lists, model_text, text};
+use crate::{model_text, text};
 use texts::restart_limit_text;
 
 /// How long a child may take to exit by itself after its stdin is closed.
@@ -37,6 +39,8 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How long a server has to take the news of changed roots, the wait for its connection included.
 const ROOTS_NOTICE_LIMIT: Duration = Duration::from_secs(5);
+/// How long a start waits for the lists of resources and prompts, which may take longer.
+const LISTS_WAIT: Duration = Duration::from_secs(10);
 /// Upper bound of the pages of a list.
 pub(crate) const MAX_LIST_PAGES: usize = 100;
 /// Restarts of one server after crashes, per session; then it stays down.
@@ -188,9 +192,11 @@ pub(crate) struct Server {
     connections: AtomicUsize,
     /// The stored sign-in the server was last asked with ([`Records::mark`]).
     sign_in_tried: StdMutex<Option<String>>,
+    /// How the refreshes of its token end.
+    renewal: Renewal,
     state: StdMutex<McpServerState>,
     /// Its resources and prompts as of the last connection.
-    pub(crate) offered: StdMutex<Arc<Offered>>,
+    pub(crate) offered: watch::Sender<Arc<Offered>>,
     pid: StdMutex<Option<u32>>,
     /// Values of `${VAR}` references, whole expanded `env` / header values and the tokens of a
     /// sign-in, removed from every error text.
@@ -215,8 +221,9 @@ impl Server {
             restarts: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
             sign_in_tried: StdMutex::new(None),
+            renewal: Renewal::default(),
             state: StdMutex::new(McpServerState::Stopped),
-            offered: StdMutex::default(),
+            offered: watch::Sender::default(),
             pid: StdMutex::new(None),
             secrets: Secrets::default(),
         }
@@ -305,44 +312,31 @@ impl Server {
     }
 
     /// Starts the server within its startup timeout, offers its tools and reads the lists of its
-    /// resources and prompts, which has a time of its own. The warnings are about the tools, resources
-    /// and prompts left out.
+    /// resources and prompts, which has a time of its own; after [`LISTS_WAIT`] it goes on by itself. The
+    /// warnings are about the tools, resources and prompts left out.
     pub(crate) async fn start(self: &Arc<Self>) -> Result<Vec<String>, String> {
         let mut conn = self.conn.lock().await;
         self.start_on(&mut conn).await
     }
 
-    /// The new connection is there: its tools take the place of the ones before. Its resources and
-    /// prompts are still to be read ([`Self::read_offers`]).
+    /// The new connection is there: its tools take the place of the ones before; the warnings about them.
+    /// Its resources and prompts are read on a task of their own ([`Self::start_lists`]): a time of its own
+    /// bounds it, and it ends with the connection.
     fn went_live(
         self: &Arc<Self>,
         conn: &mut Conn,
         live: Live,
-        remote: &[rmcp::model::Tool],
-    ) -> Vec<String> {
+        remote: &List<rmcp::model::Tool>,
+    ) -> (Vec<String>, JoinHandle<Vec<String>>) {
+        // Before the state: nobody takes a list that is still to come for an empty one.
+        let lists = self.start_lists(live.peer(), live.id, remote);
         *conn = Conn::Live(live);
         self.set_state(McpServerState::Running);
-        let (tools, warnings) = crate::offer(self, remote);
+        let (tools, warnings) = crate::offer(self, &remote.items);
         if let Some(shared) = self.context.tools.upgrade() {
             shared.replace(self.name(), tools);
         }
-        warnings
-    }
-
-    /// [`Self::read_offers`] of the connection `id` on a task of its own: a short time of its own bounds
-    /// it, and it ends with the connection.
-    fn start_lists(
-        self: &Arc<Self>,
-        peer: &Peer<RoleClient>,
-        id: usize,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        let (server, peer) = (Arc::clone(self), peer.clone());
-        tokio::spawn(async move { server.read_offers(&peer, id).await })
-    }
-
-    /// The connection `id` is the last one made.
-    pub(crate) fn is_last(&self, id: usize) -> bool {
-        self.connections.load(Ordering::Relaxed) == id + 1
+        (warnings, lists)
     }
 
     fn sign_in_needed(&self, conn: &mut Conn) {
@@ -354,20 +348,19 @@ impl Server {
     /// dropped or fails.
     async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
         let result = match self.attempt(conn).await {
-            Some(Ok((live, tools))) => {
-                let (peer, id) = (live.peer(), live.id);
-                let mut warnings = self.went_live(conn, live, &tools);
+            Ok((live, tools)) => {
                 // Whoever gives this up has a working server, and its lists come all the same.
-                let of_lists = self.start_lists(&peer, id).await;
-                warnings.extend(of_lists.unwrap_or_default());
+                let (mut warnings, lists) = self.went_live(conn, live, &tools);
+                let of_lists = tokio::time::timeout(LISTS_WAIT, lists).await;
+                warnings.extend(of_lists.into_iter().flatten().flatten());
                 return Ok(warnings);
             }
-            Some(Err(error)) if error.sign_in => {
+            Err(error) if error.sign_in => {
                 self.sign_in_needed(conn);
                 return Err(text::needs_sign_in(self.name()));
             }
-            Some(Err(error)) => error.screen,
-            None => text::start_timeout(self.config.startup_timeout.as_secs()),
+            Err(error) if error.not_renewed => return Err(self.connect_later(conn, &error)),
+            Err(error) => error.screen,
         };
         // The child of a start that failed or timed out is not left running.
         self.kill_child();
@@ -407,22 +400,22 @@ impl Server {
             _ => return Err(self.down_texts()),
         }
         match self.attempt(&mut conn).await {
-            Some(Ok((live, tools))) => {
+            Ok((live, tools)) => {
                 let (peer, id) = (live.peer(), live.id);
-                self.went_live(&mut conn, live, &tools);
                 // The call does not wait for the lists; `/mcp` shows what is wrong with them.
-                drop(self.start_lists(&peer, id));
+                drop(self.went_live(&mut conn, live, &tools));
                 Ok((peer, id))
             }
-            Some(Err(error)) if error.sign_in => {
+            Err(error) if error.sign_in => {
                 self.sign_in_needed(&mut conn);
                 Err((error.model, error.screen))
             }
-            Some(Err(error)) => Err(self
+            Err(error) if error.not_renewed => {
+                self.connect_later(&mut conn, &error);
+                Err(self.not_renewed_texts(error))
+            }
+            Err(error) => Err(self
                 .restart_failed(&mut conn, &error.screen, &error.model)
-                .await),
-            None => Err(self
-                .restart_failed(&mut conn, text::START_TIMEOUT, model_text::START_TIMEOUT)
                 .await),
         }
     }
@@ -558,7 +551,11 @@ impl Server {
         Ok(expanded)
     }
 
-    async fn connect(&self) -> Result<(Live, Vec<rmcp::model::Tool>), Problem> {
+    /// `over`: when the startup timeout is.
+    async fn connect(
+        &self,
+        over: tokio::time::Instant,
+    ) -> Result<(Live, List<rmcp::model::Tool>), Problem> {
         // Of the child before: a start that fails before a new one must not show it.
         *self.stderr_slot() = None;
         let live = match &self.config.transport {
@@ -598,14 +595,8 @@ impl Server {
             }
             McpTransport::Http { url, headers, .. } => self.connect_http(url, headers).await?,
         };
-        let peer = live.service.peer();
-        let listed = peer.list_all_tools_with_max_pages(MAX_LIST_PAGES).await;
-        match listed {
-            Ok(tools) => Ok((live, tools.items)),
-            // It may serve resources and prompts only.
-            Err(ServiceError::McpError(_)) if !lists::has_tools(peer) => Ok((live, Vec::new())),
-            Err(error) => Err(self.not_listed(&error).await),
-        }
+        let tools = self.read_tools(live.service.peer(), over).await?;
+        Ok((live, tools))
     }
 
     fn live(&self, service: RunningService<RoleClient, Client>, signed_in: bool) -> Live {

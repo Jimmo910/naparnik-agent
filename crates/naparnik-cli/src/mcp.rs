@@ -205,6 +205,13 @@ pub fn manager_text(manager: &McpManager) -> String {
     status_text(&manager.status(), manager.total_definition_chars())
 }
 
+/// [`manager_text`] of a command that shows it once: when the lists of the servers have been read, which
+/// a start does not wait for if they are long.
+pub async fn whole_text(manager: &McpManager) -> String {
+    manager.lists_read().await;
+    manager_text(manager)
+}
+
 /// `/mcp`: [`manager_text`] after the servers the user has signed in to elsewhere are connected, and
 /// the prompts that commands of `commands` hide.
 pub async fn session_text(manager: &McpManager, commands: &Catalog) -> String {
@@ -275,7 +282,7 @@ pub async fn list(ctx: &Context) -> anyhow::Result<u8> {
     for warning in manager.warnings() {
         eprintln!("{}: {warning}", common::WARNING);
     }
-    print!("{}", manager_text(&manager));
+    print!("{}", whole_text(&manager).await);
     manager.shutdown().await;
     Ok(EXIT_OK)
 }
@@ -309,6 +316,7 @@ mod tests {
             more_resources: false,
             prompt_count: 0,
             more_prompts: false,
+            reading: naparnik_mcp::Reading::default(),
             notes: Vec::new(),
             definition_chars: 0,
             shortened: Vec::new(),
@@ -447,6 +455,22 @@ mod tests {
         let shown = status_text(&[its], 0);
         let line = "инструментов: 1, ресурсов: 1000 (взяты не все), запросов: 2\n    \
                     список запросов неполный: нет ответа\nОписания";
+        assert!(shown.contains(line), "{shown}");
+    }
+
+    /// Nothing is said of an empty list, so one that is still to come is named.
+    #[test]
+    fn a_list_that_is_still_being_read_is_named() {
+        let mut its = server("its", McpSource::User, McpServerState::Running, 1);
+        its.reading.resources = true;
+        its.prompt_count = 2;
+        let shown = status_text(std::slice::from_ref(&its), 0);
+        let line = "инструментов: 1, список ресурсов ещё читается, запросов: 2\nОписания";
+        assert!(shown.contains(line), "{shown}");
+        its.reading.resources = false;
+        its.reading.prompts = true;
+        let shown = status_text(&[its], 0);
+        let line = "инструментов: 1, запросов: 2, список запросов ещё читается\nОписания";
         assert!(shown.contains(line), "{shown}");
     }
 

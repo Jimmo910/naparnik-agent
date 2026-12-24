@@ -7,6 +7,7 @@
 
 mod attempt;
 mod listener;
+mod renewal;
 mod requests;
 mod store;
 
@@ -22,6 +23,7 @@ use crate::line::MAX_SAID_CHARS;
 use crate::secrets::Secrets;
 use crate::text;
 pub(crate) use attempt::sign_in;
+pub(crate) use renewal::{Failure, Renewal};
 use requests::GuardedHttp;
 pub(crate) use requests::mcp_client;
 use store::RecordStore;
@@ -134,17 +136,21 @@ pub(crate) async fn is_offered(
 }
 
 /// The HTTP client for the server at `address` with its stored sign-in; `None` when there is none, or
-/// it is not from the authorization server the address names now.
+/// it is not from the authorization server the address names now. `renewal` learns why the metadata did
+/// not come, if this fails for that, and how the refreshes of the token end.
 pub(crate) async fn signed_in(
     address: &Address,
     records: &Records,
     secrets: &Secrets,
     proxy: &Arc<ProxyChoice>,
+    renewal: &Renewal,
 ) -> Result<Option<AuthClient<reqwest::Client>>, String> {
+    renewal.forget();
     let Some(record) = records.load(address)? else {
         return Ok(None);
     };
-    let http = Arc::new(GuardedHttp::new(&address.0, secrets.clone(), proxy)?);
+    let http = GuardedHttp::new(&address.0, secrets.clone(), proxy)?;
+    let http = Arc::new(http.noting(renewal));
     let store = RecordStore {
         records: records.clone(),
         address: address.clone(),

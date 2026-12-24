@@ -32,7 +32,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::tui_host::Host;
+use super::tui_host::{Host, tell_of_lists};
 use crate::retention::Retention;
 
 use crate::cli::{Cli, SessionArgs};
@@ -189,9 +189,12 @@ async fn run_terminal(
         let (reply_tx, mut replies) = unbounded_channel();
         let policy = session.handle.policy.clone();
         let files = send_files(ctx.config.project_root.clone(), policy, reply_tx.clone());
+        let (mcp, tx) = (std::sync::Arc::clone(&session.mcp), reply_tx.clone());
+        let lists = tokio::spawn(async move { tell_of_lists(&mcp, &tx).await });
         let host = tokio::spawn(Host::new(ctx, session).serve(request_rx, reply_tx));
         let exit = run_screen(&mut terminal, session, &requests, &mut replies, app, log).await;
         files.abort();
+        lists.abort();
         finish_removals(&mut terminal, app, &mut replies).await;
         host.abort();
         match exit {
