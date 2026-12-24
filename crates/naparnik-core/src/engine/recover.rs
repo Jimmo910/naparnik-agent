@@ -1,7 +1,8 @@
 //! After a cut stream: the answer the service has saved although it did not arrive. The conversation
 //! is kept on the server (`docs/NAPARNIK_API.md` §4), so before the turn ends with the error the
 //! engine asks for it once and takes the answer, if one is there. Anything doubtful is not taken:
-//! the leaf then stays as it was.
+//! the leaf then stays as it was, and the place is remembered as after a stop by the user
+//! ([`super::diagnostics`]): the service may put the next message behind what it has kept.
 //!
 //! The service saves an unfinished answer too, and nothing in it says so. An answer whose calls are
 //! whole is gone on from. One of text alone may be cut: it is shown and the next message goes under
@@ -149,6 +150,7 @@ impl State {
         let saved = async move { backend.get_conversation(&conversation).await };
         let saved = self.race_answer(saved, &sent).await?;
         let Some(events) = saved.ok().and_then(|saved| sent.missed_events(&saved)) else {
+            self.remember_stop(&sent);
             return Err(error.into());
         };
         let taken = !events.is_empty();

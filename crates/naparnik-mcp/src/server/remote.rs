@@ -111,9 +111,14 @@ impl Server {
     }
 
     /// Connects to a server over HTTP and reads its tools; `over`: when the startup timeout is. Given up or
-    /// failed, the attempt sends nothing more for its connection, but for the DELETE of its session. After the
-    /// handshake the transport is not dropped with the attempt, it is closed a while later: hence a signal of
-    /// its own.
+    /// failed, an attempt with a stored sign-in sends nothing more for its connection, but for the DELETE of
+    /// its session. After the handshake the transport is not dropped with the attempt, it is closed a while
+    /// later: hence a signal of its own.
+    ///
+    /// The DELETE is not sent if the attempt was given up while `notifications/initialized` was still being
+    /// sent, or if the token for the DELETE comes later than 5 s after the attempt was given up: the session
+    /// then stays on the server until it expires there. Without a stored sign-in `rmcp` may still send
+    /// `notifications/cancelled` or the GET for up to 2 s, which is harmless: nothing there waits for a token.
     pub(super) async fn http(
         &self,
         url: &str,

@@ -91,8 +91,8 @@ pub trait JournalSink: Send {
     fn diagnostics(&mut self, _diagnostics: &Diagnostics) -> std::io::Result<()> {
         Ok(())
     }
-    /// The user stopped an answer: `text` is what was shown of it, maybe nothing. A sink may
-    /// ignore it.
+    /// The user stopped an answer or the network cut it: `text` is what was shown of it, maybe
+    /// nothing. A sink may ignore it.
     fn cut_answer(&mut self, _text: &str, _place: &StoppedAt) -> std::io::Result<()> {
         Ok(())
     }

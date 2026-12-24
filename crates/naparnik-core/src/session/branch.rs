@@ -90,7 +90,7 @@ pub fn recap(journal: &Journal) -> Recap {
     }
 }
 
-/// The text of an answer of the model, if the record has one, and whether the user stopped it.
+/// The text of an answer of the model, if the record has one, and whether it was stopped or cut.
 fn answer(record: &JournalRecord) -> Option<(&str, bool)> {
     let (text, cut) = match record {
         JournalRecord::Event {

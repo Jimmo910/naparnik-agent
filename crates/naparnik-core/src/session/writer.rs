@@ -16,7 +16,7 @@ use crate::rewind::Mark;
 
 /// The journal format version written in the header.
 pub const JOURNAL_VERSION: u32 = 1;
-/// The journal keeps at most this many bytes of an answer the user stopped, its beginning. Even with
+/// The journal keeps at most this many bytes of an unfinished answer, its beginning. Even with
 /// every character escaped the line is shorter than
 /// [`SUMMARY_TAIL_BYTES`](super::SUMMARY_TAIL_BYTES): no state line follows it, and the lists of
 /// sessions must still find the one before.
@@ -97,7 +97,7 @@ struct DiagnosticsLine<'a> {
     diagnostics: &'a Diagnostics,
 }
 
-/// Where in the conversation the user stopped an answer.
+/// Where in the conversation the user stopped an answer or the network cut it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppedAt {
     /// The last message the program knew then: the next one is sent under it.
@@ -112,7 +112,7 @@ pub struct StoppedAt {
     pub accepted: Vec<String>,
 }
 
-/// An answer the user stopped: what was shown of it, and its place.
+/// An answer the user stopped or the network cut: what was shown of it, and its place.
 #[derive(Serialize, Deserialize)]
 pub(super) struct CutAnswer {
     pub(super) text: String,
