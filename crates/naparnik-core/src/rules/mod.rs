@@ -60,7 +60,8 @@ struct Sent {
     next: Option<(Vec<InstructionFile>, Vec<InstructionFile>)>,
     /// The model got a message ([`Rules::taken`]).
     given: bool,
-    /// Rules it had were replaced later: an earlier place of the conversation has the old ones.
+    /// Rules it had were replaced later, or may have been since an earlier run of the session: an
+    /// earlier place of the conversation has the old ones.
     replaced: bool,
     /// Refusals the user has seen.
     warned: Vec<String>,
@@ -253,6 +254,11 @@ impl Rules {
             sent.base = base;
             sent.below = below;
         }
+    }
+
+    /// The session goes on from an earlier run: which rules its messages had is not known here.
+    pub(crate) fn resumed(&self) {
+        self.sent().replaced = true;
     }
 
     /// After a rewind the model may have other rules than those known here: it needs a preamble.

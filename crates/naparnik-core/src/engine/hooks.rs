@@ -54,17 +54,25 @@ impl State {
         let _ = self.run_hooks(HookCall::session_start()).await;
     }
 
-    /// What the hooks add to the user's message `input`; empty: nothing.
+    /// What the hooks add to the user's message `input`; empty: nothing. They run once for a
+    /// message: when it is sent again, it gets what they said the first time.
     pub(super) async fn message_hooks(&mut self, input: &str) -> Result<String, Stop> {
         // The words of a concluding turn are the program's.
         if self.closing {
             return Ok(String::new());
         }
-        let answer = self.run_hooks(HookCall::user_message(input)).await?;
-        if answer.texts.is_empty() {
+        let text = match self.steer.hooked(input) {
+            Some(text) => text,
+            None => {
+                let answer = self.run_hooks(HookCall::user_message(input)).await?;
+                let text = answer.texts.join("\n");
+                self.steer.keep_hooked(input, &text);
+                text
+            }
+        };
+        if text.is_empty() {
             return Ok(String::new());
         }
-        let text = answer.texts.join("\n");
         self.emit(Event::Notice {
             message: text::hook_added_text(text.chars().count()),
         });

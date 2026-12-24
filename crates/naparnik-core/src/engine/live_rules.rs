@@ -100,6 +100,13 @@ impl State {
         }
     }
 
+    /// The session goes on from an earlier run ([`crate::rules::Rules::resumed`]).
+    pub(super) fn rules_resumed(&self) {
+        if let Some(rules) = &self.config.rules {
+            rules.resumed();
+        }
+    }
+
     /// Remembers the files a call names until it ends ([`State::add_rules`]).
     pub(super) fn touch(&self, call_id: &str, paths: &[PathAccess]) {
         if let Some(rules) = &self.config.rules {
