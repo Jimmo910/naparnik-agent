@@ -12,8 +12,12 @@ pub(super) struct Target<'a> {
 }
 
 pub(super) enum Place {
-    /// As [`plain_name`] gives it.
-    Name(String),
+    Name {
+        /// As [`plain_name`] gives it.
+        plain: String,
+        /// The same in punycode, for a `*` that stands inside a word of it.
+        ascii: String,
+    },
     /// An IPv4 address inside an IPv6 one is the IPv4 one.
     Address(IpAddr),
 }
@@ -22,7 +26,10 @@ impl<'a> Target<'a> {
     /// `None` for an address without a host.
     pub(super) fn of(url: &'a Url) -> Option<Self> {
         let place = match url.host()? {
-            Host::Domain(name) => Place::Name(plain_name(name)),
+            Host::Domain(name) => Place::Name {
+                plain: plain_name(name),
+                ascii: name.strip_suffix('.').unwrap_or(name).to_owned(),
+            },
             Host::Ipv4(ip) => Place::Address(ip.into()),
             Host::Ipv6(ip) => Place::Address(IpAddr::from(ip).to_canonical()),
         };
@@ -33,13 +40,14 @@ impl<'a> Target<'a> {
         })
     }
 
-    /// Whether it is this computer, or an address that holds only on the link: another computer
-    /// would find something else there, or nothing.
+    /// Whether it is this computer (a connection to `0.0.0.0` or `[::]` ends here too), or an address
+    /// that holds only on the link: another computer would find something else there, or nothing.
     pub(super) fn is_near(&self) -> bool {
         match &self.place {
-            Place::Name(name) => name == "localhost" || name.ends_with(".localhost"),
-            Place::Address(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_link_local(),
-            Place::Address(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unicast_link_local(),
+            Place::Name { plain, .. } => plain == "localhost" || plain.ends_with(".localhost"),
+            Place::Address(ip) if ip.is_loopback() || ip.is_unspecified() => true,
+            Place::Address(IpAddr::V4(ip)) => ip.is_link_local(),
+            Place::Address(IpAddr::V6(ip)) => ip.is_unicast_link_local(),
         }
     }
 }

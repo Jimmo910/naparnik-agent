@@ -37,20 +37,18 @@ fn settings() -> Result<SystemProxy, String> {
 
 #[cfg(windows)]
 fn windows_values() -> std::io::Result<naparnik_core::proxy::WindowsValues> {
-    use naparnik_core::proxy::WindowsValues;
+    use naparnik_core::proxy::{Automatic, WindowsValues};
     use naparnik_winsandbox::{user_bytes, user_number, user_text};
 
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     const CONNECTIONS: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
-    let connection = user_bytes(CONNECTIONS, "DefaultConnectionSettings")?;
-    let script = user_text(KEY, "AutoConfigURL")?;
+    let connection = user_bytes(CONNECTIONS, "DefaultConnectionSettings");
     Ok(WindowsValues {
         enabled: user_number(KEY, "ProxyEnable")?.is_some_and(|number| number != 0),
         server: user_text(KEY, "ProxyServer")?.unwrap_or_default(),
         bypass: user_text(KEY, "ProxyOverride")?.unwrap_or_default(),
-        script: script.is_some_and(|address| !address.trim().is_empty()),
-        detection: WindowsValues::detection_in(&connection.unwrap_or_default()),
+        automatic: Automatic::of_windows(user_text(KEY, "AutoConfigURL"), connection),
     })
 }
 

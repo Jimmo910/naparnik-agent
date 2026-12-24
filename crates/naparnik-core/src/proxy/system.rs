@@ -16,14 +16,54 @@ pub struct SystemProxy {
     /// The proxy for `https` addresses.
     pub https: Option<String>,
     pub bypass: Bypass,
-    /// The system finds its proxy with a script (PAC): not carried out.
-    pub script: bool,
-    /// The system looks for its proxy in the network (WPAD): not carried out.
-    pub detection: bool,
-    /// The settings name a proxy that cannot be used: a SOCKS one, or an address that is not one.
-    pub unusable: bool,
+    pub automatic: Automatic,
+    pub unusable: Unusable,
     /// Why the settings could not be read, in short and for the screen; the rest is empty then.
     pub unread: Option<String>,
+}
+
+/// The ways of a system to find its proxy by itself. They are not carried out, only told of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Automatic {
+    /// With a script (PAC).
+    pub script: bool,
+    /// In the network (WPAD).
+    pub detection: bool,
+    /// Whether one of them is on could not be read.
+    pub unknown: bool,
+}
+
+impl Automatic {
+    /// The value `AutoConfigURL` of `Internet Settings` and the value `DefaultConnectionSettings` of its
+    /// key `Connections`, or the errors of reading them: those must not cost the proxy itself.
+    pub fn of_windows<E>(
+        script: Result<Option<String>, E>,
+        connection: Result<Option<Vec<u8>>, E>,
+    ) -> Self {
+        Self {
+            unknown: script.is_err() || connection.is_err(),
+            script: matches!(script, Ok(Some(address)) if !address.trim().is_empty()),
+            detection: matches!(connection, Ok(Some(settings)) if detects(&settings)),
+        }
+    }
+}
+
+/// Whether "Automatically detect settings" is on: a bit of the flags in `DefaultConnectionSettings`
+/// (`PROXY_TYPE_AUTO_DETECT` of `wininet.h`), which come after two numbers of four bytes. A value too
+/// short for them says nothing.
+fn detects(connection: &[u8]) -> bool {
+    const FLAGS_AT: usize = 8;
+    const AUTO_DETECT: u8 = 0x08;
+    let flags = connection.get(FLAGS_AT);
+    flags.is_some_and(|flags| flags & AUTO_DETECT != 0)
+}
+
+/// The addresses that have a proxy in the settings, but one that cannot be used: a SOCKS one, or an
+/// address that is not one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unusable {
+    pub http: bool,
+    pub https: bool,
 }
 
 impl fmt::Debug for SystemProxy {
@@ -33,8 +73,7 @@ impl fmt::Debug for SystemProxy {
             .field("http", &shown(&self.http))
             .field("https", &shown(&self.https))
             .field("bypass", &self.bypass)
-            .field("script", &self.script)
-            .field("detection", &self.detection)
+            .field("automatic", &self.automatic)
             .field("unusable", &self.unusable)
             .field("unread", &self.unread)
             .finish()
@@ -50,22 +89,7 @@ pub struct WindowsValues {
     pub server: String,
     /// `ProxyOverride`.
     pub bypass: String,
-    /// `AutoConfigURL` is set.
-    pub script: bool,
-    /// [`Self::detection_in`].
-    pub detection: bool,
-}
-
-impl WindowsValues {
-    /// Whether "Automatically detect settings" is on: a bit of the flags in
-    /// `Connections\DefaultConnectionSettings` (`PROXY_TYPE_AUTO_DETECT` of `wininet.h`), which come
-    /// after two numbers of four bytes. A value too short for them says nothing.
-    pub fn detection_in(connection: &[u8]) -> bool {
-        const FLAGS_AT: usize = 8;
-        const AUTO_DETECT: u8 = 0x08;
-        let flags = connection.get(FLAGS_AT);
-        flags.is_some_and(|flags| flags & AUTO_DETECT != 0)
-    }
+    pub automatic: Automatic,
 }
 
 impl SystemProxy {
@@ -79,8 +103,7 @@ impl SystemProxy {
 
     pub fn of_windows(values: &WindowsValues) -> Self {
         let mut found = Self {
-            script: values.script,
-            detection: values.detection,
+            automatic: values.automatic,
             ..Self::default()
         };
         if !values.enabled {
@@ -91,8 +114,7 @@ impl SystemProxy {
         if entries(server).any(|entry| protocol(entry).is_some()) {
             found.take_list(entries(server));
         } else if !server.is_empty() {
-            found.http = found.taken(server);
-            found.https.clone_from(&found.http);
+            found.take(Some(server), Some(server), false);
         }
         found
     }
@@ -100,20 +122,29 @@ impl SystemProxy {
     /// `http=...`, `https=...`, `ftp=...`, `socks=...`; an address without a protocol is for those the
     /// list does not name.
     fn take_list<'a>(&mut self, entries: impl Iterator<Item = &'a str>) {
+        let (mut http, mut https, mut other) = (None, None, None);
         let mut socks = false;
-        let mut other = None;
         for entry in entries {
             match protocol(entry) {
-                Some(("http", address)) => self.http = self.taken(address),
-                Some(("https", address)) => self.https = self.taken(address),
+                Some(("http", address)) => http = Some(address),
+                Some(("https", address)) => https = Some(address),
                 Some(("socks", _)) => socks = true,
                 Some(_) => {}
-                None => other = self.taken(entry),
+                None => other = Some(entry),
             }
         }
-        self.http = self.http.take().or_else(|| other.clone());
-        self.https = self.https.take().or(other);
-        self.note_socks(socks);
+        self.take(http.or(other), https.or(other), socks);
+    }
+
+    /// The settings for `http` and for `https`. One that is not an address is noted, and so is `socks`:
+    /// the system would send there what has no proxy of its own.
+    fn take(&mut self, http: Option<&str>, https: Option<&str>, socks: bool) {
+        self.http = http.and_then(address);
+        self.https = https.and_then(address);
+        self.unusable = Unusable {
+            http: self.http.is_none() && (http.is_some() || socks),
+            https: self.https.is_none() && (https.is_some() || socks),
+        };
     }
 
     /// `text`: the output of `scutil --proxy` on macOS; `None` when it is not that, or not all of it.
@@ -121,11 +152,14 @@ impl SystemProxy {
         let (values, exceptions) = scutil(text)?;
         let on = |name: &str| values.get(name) == Some(&"1");
         let mut found = Self {
-            script: on("ProxyAutoConfigEnable"),
-            detection: on("ProxyAutoDiscoveryEnable"),
+            automatic: Automatic {
+                script: on("ProxyAutoConfigEnable"),
+                detection: on("ProxyAutoDiscoveryEnable"),
+                unknown: false,
+            },
             ..Self::default()
         };
-        let address = |kind: &str| {
+        let place = |kind: &str| {
             let host = *values.get(format!("{kind}Proxy").as_str())?;
             let host = if host.contains(':') && !host.starts_with('[') {
                 format!("[{host}]")
@@ -137,13 +171,9 @@ impl SystemProxy {
                 None => host,
             })
         };
-        if on("HTTPEnable") {
-            found.http = found.taken(&address("HTTP").unwrap_or_default());
-        }
-        if on("HTTPSEnable") {
-            found.https = found.taken(&address("HTTPS").unwrap_or_default());
-        }
-        found.note_socks(on("SOCKSEnable"));
+        let http = on("HTTPEnable").then(|| place("HTTP").unwrap_or_default());
+        let https = on("HTTPSEnable").then(|| place("HTTPS").unwrap_or_default());
+        found.take(http.as_deref(), https.as_deref(), on("SOCKSEnable"));
         let plain = on("ExcludeSimpleHostnames").then_some("<local>");
         found.bypass = Bypass::of_system(exceptions.into_iter().chain(plain));
         Some(found)
@@ -153,16 +183,9 @@ impl SystemProxy {
         self.http.is_some() || self.https.is_some()
     }
 
-    /// The system would send to its SOCKS proxy what has no proxy of its own.
-    fn note_socks(&mut self, is_set: bool) {
-        self.unusable |= is_set && (self.http.is_none() || self.https.is_none());
-    }
-
-    /// The address of the setting `text`; one that is not an address is noted.
-    fn taken(&mut self, text: &str) -> Option<String> {
-        let address = address(text);
-        self.unusable |= address.is_none();
-        address
+    /// Whether the settings name a proxy that cannot be used.
+    pub fn has_unusable(&self) -> bool {
+        self.unusable.http || self.unusable.https
     }
 }
 
@@ -207,31 +230,40 @@ fn address(text: &str) -> Option<String> {
 }
 
 /// The values of the outer dictionary of `scutil --proxy`, and the entries of its
-/// `ExceptionsList`. The dictionaries inside (`__SCOPED__`, one for each interface) are left out.
-/// `None` when the text is not one whole dictionary.
+/// `ExceptionsList`. The dictionaries inside (`__SCOPED__`, one for each interface) are left out, and so
+/// are the lines of a script kept in the settings, braces and all: a value of the dictionary has its
+/// indent and a name of one word. `None` when the text is not one whole dictionary.
 fn scutil(text: &str) -> Option<(HashMap<&str, &str>, Vec<&str>)> {
+    const INDENT: &str = "  ";
+    let inside = text.trim().strip_prefix("<dictionary> {")?;
+    let inside = inside.strip_suffix("\n}")?;
     let mut values = HashMap::new();
     let mut exceptions = Vec::new();
-    // The names of the open dictionaries and arrays.
-    let mut open: Vec<&str> = Vec::new();
-    let mut lines = text.trim().lines().map(str::trim);
-    if lines.next()? != "<dictionary> {" {
-        return None;
-    }
-    open.push("");
-    for line in lines {
-        let (name, value) = line.split_once(" : ").unwrap_or(("", line));
-        if line == "}" {
-            open.pop()?;
-        } else if value.ends_with('{') {
-            open.push(name);
-        } else if open.len() == 1 {
-            values.insert(name, value);
-        } else if open.len() == 2 && open.last() == Some(&"ExceptionsList") {
-            exceptions.push(value);
+    // The name of the open dictionary or array; what is open inside it does not matter.
+    let mut open: Option<&str> = None;
+    for line in inside.lines() {
+        let Some(line) = line.strip_prefix(INDENT) else {
+            continue;
+        };
+        if let Some(name) = open {
+            if line == "}" {
+                open = None;
+            } else if name == "ExceptionsList"
+                && let Some((_, value)) = line.split_once(" : ")
+            {
+                exceptions.push(value.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(" : ")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            if matches!(value, "<dictionary> {" | "<array> {") {
+                open = Some(name);
+            } else {
+                values.insert(name, value.trim());
+            }
         }
     }
-    open.is_empty().then_some((values, exceptions))
+    open.is_none().then_some((values, exceptions))
 }
 
 #[cfg(test)]
@@ -276,7 +308,7 @@ mod tests {
             let found = windows(server, "");
             assert_eq!(found.http.as_deref(), http, "{server}");
             assert_eq!(found.https.as_deref(), https, "{server}");
-            assert!(!found.unusable, "{server}");
+            assert!(!found.has_unusable(), "{server}");
         }
     }
 
@@ -289,7 +321,7 @@ mod tests {
             let found = windows(server, "");
             assert_eq!(found.http.as_deref(), Some(server));
             assert_eq!(found.https, found.http);
-            assert!(!found.unusable, "{server}");
+            assert!(!found.has_unusable(), "{server}");
         }
         let found = windows("ivan:pa=ss@web.example.com:8080", "");
         let expected = "http://ivan:pa=ss@web.example.com:8080";
@@ -309,15 +341,19 @@ mod tests {
 
     #[test]
     fn a_proxy_that_is_off_or_cannot_be_used_is_none() {
+        let automatic = Automatic {
+            script: true,
+            detection: true,
+            unknown: false,
+        };
         let off = SystemProxy::of_windows(&WindowsValues {
             enabled: false,
             server: "web.example.com:8080".to_owned(),
             bypass: "<local>".to_owned(),
-            script: true,
-            detection: true,
+            automatic,
         });
-        assert!(!off.is_set() && !off.unusable);
-        assert!(off.script && off.detection);
+        assert!(!off.is_set() && !off.has_unusable());
+        assert_eq!(off.automatic, automatic);
         for server in [
             "socks=s.example.com:1080",
             "socks5://s.example.com:1080",
@@ -334,22 +370,29 @@ mod tests {
             "a/b:x@web.example.com:1",
         ] {
             let found = windows(server, "");
-            assert!(!found.is_set() && found.unusable, "{server}: {found:?}");
+            assert!(
+                !found.is_set() && found.has_unusable(),
+                "{server}: {found:?}"
+            );
         }
         assert_eq!(windows("", ""), SystemProxy::default());
     }
 
-    /// What has no proxy of its own would go to the SOCKS one.
+    /// It is noted for the addresses it is about. What has no proxy of its own would go to the SOCKS one.
     #[test]
-    fn a_socks_proxy_beside_another_is_noted() {
-        for (server, noted) in [
-            ("http=web.example.com:8080;socks=s.example.com:1080", true),
-            ("https=tls.example.com:3128;socks=s.example.com:1080", true),
-            ("http=a:1;https=b:2;socks=s.example.com:1080", false),
+    fn an_unusable_proxy_is_that_of_some_addresses() {
+        for (server, http, https) in [
+            ("http=a:1;socks=s.example.com:1080", false, true),
+            ("https=a:1;socks=s.example.com:1080", true, false),
+            ("http=a:1;https=b:2;socks=s.example.com:1080", false, false),
+            ("socks=s.example.com:1080", true, true),
+            ("http=a:+1", true, false),
+            ("http=a:+1;https=b:2", true, false),
+            ("http=a:1;b:+2", false, true),
+            ("a:+1", true, true),
         ] {
             let found = windows(server, "");
-            assert!(found.is_set());
-            assert_eq!(found.unusable, noted, "{server}");
+            assert_eq!(found.unusable, Unusable { http, https }, "{server}");
         }
     }
 
@@ -357,10 +400,38 @@ mod tests {
     fn automatic_detection_is_a_bit_of_the_connection_settings() {
         let settings = |flags: u8| [0x46, 0, 0, 0, 7, 0, 0, 0, flags, 0, 0, 0, 0, 0, 0, 0];
         for (flags, on) in [(0x01, false), (0x07, false), (0x09, true), (0x0f, true)] {
-            assert_eq!(WindowsValues::detection_in(&settings(flags)), on, "{flags}");
+            assert_eq!(detects(&settings(flags)), on, "{flags}");
         }
-        assert!(!WindowsValues::detection_in(&[0xff; 8]));
-        assert!(!WindowsValues::detection_in(&[]));
+        assert!(!detects(&[0xff; 8]));
+        assert!(!detects(&[]));
+    }
+
+    #[test]
+    fn automatic_settings_that_cannot_be_read_do_not_cost_the_proxy() {
+        let connection = vec![0xff; 16];
+        let script = |address: &str| Ok(Some(address.to_owned()));
+        for (script, connection, expected) in [
+            (Ok(None), Ok(None), [false, false, false]),
+            (script(" "), Ok(None), [false, false, false]),
+            (script("http://a/x.pac"), Err("closed"), [true, false, true]),
+            (Err("closed"), Ok(Some(connection)), [false, true, true]),
+        ] {
+            let automatic = Automatic::of_windows(script, connection);
+            let Automatic {
+                script,
+                detection,
+                unknown,
+            } = automatic;
+            assert_eq!([script, detection, unknown], expected);
+            let found = SystemProxy::of_windows(&WindowsValues {
+                enabled: true,
+                server: "web.example.com:8080".to_owned(),
+                automatic,
+                ..WindowsValues::default()
+            });
+            assert_eq!(found.https.as_deref(), HTTP);
+            assert_eq!(found.unread, None);
+        }
     }
 
     const MACOS: &str = "<dictionary> {
@@ -400,7 +471,8 @@ mod tests {
         let found = macos(MACOS);
         assert_eq!(found.http.as_deref(), HTTP);
         assert_eq!(found.https.as_deref(), HTTPS);
-        assert!(!found.script && !found.detection && !found.unusable);
+        assert_eq!(found.automatic, Automatic::default());
+        assert!(!found.has_unusable());
         assert_eq!(
             found.bypass.entries(),
             ["*.local", "169.254/16", "example.org", "<local>"]
@@ -415,14 +487,36 @@ mod tests {
         let script = "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  \
                       ProxyAutoConfigURLString : http://example.com/proxy.pac\n}\n";
         let found = macos(script);
-        assert!(found.script && !found.detection && !found.is_set());
+        assert!(found.automatic.script && !found.automatic.detection && !found.is_set());
         let found = macos("<dictionary> {\n  ProxyAutoDiscoveryEnable : 1\n}\n");
-        assert!(found.detection && !found.script);
+        assert!(found.automatic.detection && !found.automatic.script);
         let socks = "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : s.example.com\n}\n";
         let found = macos(socks);
-        assert!(found.unusable && !found.is_set());
+        assert!(found.has_unusable() && !found.is_set());
         let nameless = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 3128\n}\n";
-        assert!(macos(nameless).unusable);
+        assert!(macos(nameless).unusable.https);
+    }
+
+    /// The script itself may be in the settings: it is printed as it is, over many lines.
+    #[test]
+    fn a_script_in_the_settings_of_macos_is_passed_over() {
+        let text = "<dictionary> {
+  HTTPSEnable : 1
+  HTTPSPort : 3128
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigJavaScript : function FindProxyForURL(url, host) {
+  if (isPlainHostName(host)) {
+    return \"DIRECT\";
+  } else {
+    return host == \"a\" ? \"DIRECT\" : \"PROXY inner.example.com:1\";
+  }
+}
+  HTTPSProxy : tls.example.com
+}
+";
+        let found = macos(text);
+        assert_eq!(found.https.as_deref(), HTTPS);
+        assert!(found.automatic.script);
     }
 
     #[test]

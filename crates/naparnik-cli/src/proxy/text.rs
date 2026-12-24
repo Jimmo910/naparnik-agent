@@ -2,7 +2,7 @@
 
 pub(super) const PROXY_NONE: &str = "Прокси не задан (переменные HTTPS_PROXY и ALL_PROXY)";
 pub(super) const PROXY_NONE_IN_SYSTEM: &str =
-    "Прокси не задан: его нет ни в переменных HTTPS_PROXY и ALL_PROXY, ни в системных настройках";
+    "Прокси не задан: его адреса нет ни в переменных среды, ни в системных настройках";
 pub(super) const SEE_DOCTOR: &str = "Прокси в переменных HTTPS_PROXY и ALL_PROXY не задан; прокси из \
      системных настроек показывает naparnik doctor";
 pub(super) const SCRIPT_NOT_USED: &str = "В системе настроен сценарий автонастройки прокси (PAC). naparnik \
@@ -10,6 +10,8 @@ pub(super) const SCRIPT_NOT_USED: &str = "В системе настроен с�
 pub(super) const DETECTION_NOT_USED: &str = "В системе включено автоматическое определение прокси (WPAD). \
      naparnik его не выполняет: если без прокси сервер недоступен, задайте адрес прокси в переменной \
      HTTPS_PROXY";
+pub(super) const AUTOMATIC_UNKNOWN: &str = "Включена ли в системе автонастройка прокси (PAC, WPAD), \
+     узнать не удалось. naparnik её не выполняет";
 pub(super) const UNUSABLE: &str = "В системных настройках есть прокси, который naparnik использовать не \
      может: SOCKS или адрес с ошибкой. Задайте адрес прокси HTTP в переменной HTTPS_PROXY";
 pub(super) const SERVER_DIRECTLY: &str = "К серверу Напарника запросы идут напрямую, без прокси";
@@ -59,9 +61,10 @@ pub(super) fn proxy_exceptions(name: &str, hosts: &str) -> String {
     format!(" (напрямую, по {name}: {hosts})")
 }
 
-pub(super) fn variable_without_https(name: &str) -> String {
+/// `scheme`: that of the server's address.
+pub(super) fn other_variable(scheme: &str, name: &str) -> String {
     format!(
-        "Прокси для https не задан: есть переменная {name}, поэтому системные настройки не читаются"
+        "Прокси для {scheme} не задан: есть переменная {name}, поэтому системные настройки не читаются"
     )
 }
 

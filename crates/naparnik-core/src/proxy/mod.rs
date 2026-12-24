@@ -3,7 +3,7 @@
 //! settings of the system. The choice is made once, at the start of the program.
 //!
 //! Never through the system's proxy: this computer (`localhost`, what is below it, loopback
-//! addresses), link-local addresses, the hosts of `NO_PROXY` and those the system excepts.
+//! addresses, `0.0.0.0` and `[::]`), link-local addresses, the hosts of `NO_PROXY` and those the system excepts.
 
 use url::Url;
 
@@ -15,7 +15,7 @@ mod system;
 mod target;
 
 pub use bypass::{Bypass, variables_except};
-pub use system::{SystemProxy, WindowsValues};
+pub use system::{Automatic, SystemProxy, Unusable, WindowsValues};
 use target::Target;
 
 /// The variables that name a proxy, as the HTTP clients read them.
@@ -89,6 +89,18 @@ impl ProxyChoice {
     /// Whether this address goes past the system's proxy, whatever that is.
     pub fn excepts_address(&self, address: &str) -> bool {
         Url::parse(address.trim()).is_ok_and(|url| self.excepts(&url))
+    }
+
+    /// Whether this address goes directly only because its proxy of the system cannot be used.
+    pub fn is_unusable_for(&self, address: &str) -> bool {
+        Url::parse(address.trim()).is_ok_and(|url| {
+            let unusable = match url.scheme() {
+                "http" => self.system.unusable.http,
+                "https" => self.system.unusable.https,
+                _ => false,
+            };
+            unusable && !self.excepts(&url)
+        })
     }
 
     fn excepts(&self, url: &Url) -> bool {
@@ -180,6 +192,9 @@ mod tests {
             "[0:0:0:0:0:0:0:1]",
             "[::ffff:127.0.0.1]",
             "[::ffff:7f00:2]",
+            "0.0.0.0",
+            "[::]",
+            "[::ffff:0.0.0.0]",
             "169.254.169.254",
             "[::ffff:169.254.1.1]",
             "[fe80::1]",

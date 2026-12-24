@@ -150,13 +150,15 @@ impl Hosts {
 
     fn has(&self, place: &Place) -> bool {
         match (self, place) {
-            (Self::Plain, Place::Name(name)) => !name.contains('.'),
-            (Self::Pattern(pattern), Place::Name(name)) => fits(pattern, name),
+            (Self::Plain, Place::Name { plain, .. }) => !plain.contains('.'),
+            (Self::Pattern(pattern), Place::Name { plain, ascii }) => {
+                fits(pattern, plain) || fits(pattern, ascii)
+            }
             (Self::Pattern(pattern), Place::Address(ip)) => fits(pattern, &ip.to_string()),
-            (Self::Domain(domain), Place::Name(name)) => is_below(domain, name),
+            (Self::Domain(domain), Place::Name { plain, .. }) => is_below(domain, plain),
             (Self::Network(..), Place::Address(ip)) => self.has_address(*ip),
             (Self::Plain | Self::Domain(_), Place::Address(_))
-            | (Self::Network(..), Place::Name(_)) => false,
+            | (Self::Network(..), Place::Name { .. }) => false,
         }
     }
 
@@ -365,7 +367,10 @@ mod tests {
         ] {
             assert_eq!(both(entry, host), [true; 2], "{entry} {host}");
         }
-        assert_eq!(both("*мер.рф", "пример.рф"), [true, false]);
+        // A star inside a word, which only the entries of a system may have.
+        for entry in ["*мер.рф", "xn--e1a*.xn--p1ai", "*xn--p1ai"] {
+            assert_eq!(both(entry, "пример.рф"), [true, false], "{entry}");
+        }
         assert_eq!(both("*.пример.рф", "другой.рф"), [false; 2]);
     }
 
