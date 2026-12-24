@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use naparnik_core::config::{EnvTemplate, McpSource, McpTransport};
-use naparnik_core::tool::{MCP_RESOURCE_TOOL, ToolContext, ToolOutcome, ToolRegistry};
+use naparnik_core::tool::{MCP_RESOURCE_TOOL, Tool, ToolContext, ToolOutcome, ToolRegistry};
 use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn};
 use naparnik_testkit::mcp::McpScript;
+use naparnik_testkit::mcp::offers::SLOW_RESOURCE;
 use naparnik_testkit::oauth::{
     Answers, Challenge, Metadata, OAuthMcpServer, OAuthScript, Registration, answer_of_the_user,
     browse, get,
 };
 use serde_json::json;
-use sign_in::{call, echo, prepare, prepare_all, server, sign_in, sign_in_with, start};
+use sign_in::{call, echo, echo_tool, prepare, prepare_all, server, sign_in, sign_in_with, start};
 
 fn error_of(result: Result<SignedIn, SignInError>) -> String {
     match result.expect_err("the sign-in went through") {
@@ -167,8 +168,7 @@ async fn a_client_refused_at_the_exchange_is_not_tried_again() {
     assert_eq!(count(&site, "authorize fake-client-1"), 2);
 }
 
-/// The way from the terminal into a running session: with the next call, or `/mcp` when the session has
-/// no tool of the server yet.
+/// The way from the terminal into a running session: with `/mcp`, or with a call that has begun.
 #[tokio::test]
 async fn a_sign_in_made_elsewhere_is_picked_up_from_the_disk() {
     let tmp = tempfile::tempdir().unwrap();
@@ -183,27 +183,33 @@ async fn a_sign_in_made_elsewhere_is_picked_up_from_the_disk() {
     assert_eq!(session.tools().len(), 11);
 
     site.revoke();
-    let out = echo(&session).await;
+    let begun = echo_tool(&session);
+    let out = call(&begun).await;
     assert!(out.text.contains("/mcp login demo"), "{}", out.text);
     sign_in(&terminal()).await.unwrap();
-    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    assert_eq!(call(&begun).await.status, ToolOutcome::Ok);
     assert_eq!(state(&session), McpServerState::Running);
     assert_eq!(count(&site, "authorize fake-client-1"), 2);
 }
 
 /// A session whose server refused its old sign-in, while the user has made a new one in a terminal, and
-/// the server is `answers` from now on.
-async fn with_a_new_sign_in(site: &OAuthMcpServer, dir: &Path, answers: Answers) -> McpManager {
+/// the server is `answers` from now on; with a tool from before the refusal.
+async fn with_a_new_sign_in(
+    site: &OAuthMcpServer,
+    dir: &Path,
+    answers: Answers,
+) -> (McpManager, Arc<dyn Tool>) {
     let mut config = server("demo", &site.url, None);
     config.startup_timeout = Duration::from_secs(3);
     let session = start(config.clone(), dir).await;
     sign_in(&session).await.unwrap();
     site.revoke();
-    assert_eq!(echo(&session).await.status, ToolOutcome::Error);
+    let begun = echo_tool(&session);
+    assert_eq!(call(&begun).await.status, ToolOutcome::Error);
     assert_eq!(state(&session), needs_sign_in());
     sign_in(&prepare(config, dir)).await.unwrap();
     site.script(|script| script.answers = answers);
-    session
+    (session, begun)
 }
 
 /// The first connection with a sign-in made elsewhere is interrupted: the sign-in is not lost, the next
@@ -213,9 +219,9 @@ async fn an_interrupted_pick_up_is_made_again() {
     for (interrupted, again) in [("call", "/mcp"), ("/mcp", "call"), ("/mcp", "/mcp")] {
         let tmp = tempfile::tempdir().unwrap();
         let site = site().await;
-        let session = with_a_new_sign_in(&site, tmp.path(), Answers::Stalled).await;
+        let (session, begun) = with_a_new_sign_in(&site, tmp.path(), Answers::Stalled).await;
         let attempt = async |by: &str| match by {
-            "call" => drop(echo(&session).await),
+            "call" => drop(call(&begun).await),
             _ => session.pick_up_sign_ins().await,
         };
         let asked = site.log.lines().len();
@@ -235,7 +241,8 @@ async fn an_interrupted_pick_up_is_made_again() {
     }
 }
 
-/// The same when it times out or the server fails for a while, also several times.
+/// The same when it times out or the server fails for a while, also several times. The tools are offered
+/// again meanwhile: there is a sign-in, and a call connects.
 #[tokio::test]
 async fn a_failed_pick_up_is_made_again() {
     let broken = Answers::Broken(503, "busy".to_owned());
@@ -247,7 +254,7 @@ async fn a_failed_pick_up_is_made_again() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let site = site().await;
-        let session = with_a_new_sign_in(&site, tmp.path(), answers).await;
+        let (session, _) = with_a_new_sign_in(&site, tmp.path(), answers).await;
         let failed = || matches!(state(&session), McpServerState::Failed(_));
         session.pick_up_sign_ins().await;
         assert!(failed(), "{:?}", state(&session));
@@ -406,12 +413,13 @@ async fn a_rejected_refresh_asks_for_a_sign_in_and_removes_nothing() {
     let before = stored(tmp.path());
     assert_eq!(before.len(), 1);
     site.revoke();
-    let out = echo(&manager).await;
+    let begun = echo_tool(&manager);
+    let out = call(&begun).await;
     assert_eq!(out.status, ToolOutcome::Error);
     assert!(out.text.contains("/mcp login demo"), "{}", out.text);
     assert_eq!(state(&manager), needs_sign_in());
     assert_eq!(stored(tmp.path()), before);
-    let again = echo(&manager).await;
+    let again = call(&begun).await;
     assert!(again.text.contains("/mcp login demo"), "{}", again.text);
 
     let next = start(server("demo", &site.url, None), tmp.path()).await;
@@ -615,22 +623,117 @@ async fn logout_forgets_the_sign_in() {
     let manager = start(server("demo", &site.url, None), tmp.path()).await;
     assert_eq!(manager.sign_out("demo").await, Ok(false));
     sign_in(&manager).await.unwrap();
-    let mut tools = manager.tools().into_iter();
-    let echo_tool = tools.find(|t| t.spec().name == "mcp__demo__echo").unwrap();
+    let begun = echo_tool(&manager);
     assert_eq!(manager.sign_out("demo").await, Ok(true));
     assert!(stored(tmp.path()).is_empty());
     assert_eq!(state(&manager), needs_sign_in());
-    let out = call(&echo_tool).await;
+    let calls = count(&site, "call echo");
+    let out = call(&begun).await;
     assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+    assert_eq!(count(&site, "call echo"), calls);
     // The tool of the running session works again after the next sign-in.
     sign_in(&manager).await.unwrap();
-    assert_eq!(call(&echo_tool).await.status, ToolOutcome::Ok);
+    assert_eq!(call(&begun).await.status, ToolOutcome::Ok);
 
     // A sign-in can be removed from a server that may not start, too.
     let mut off = server("demo", &site.url, None);
     off.enabled = false;
     assert_eq!(prepare(off, tmp.path()).sign_out("demo").await, Ok(true));
     assert!(stored(tmp.path()).is_empty());
+}
+
+/// A server with resources and prompts, and a session that is signed in to it.
+async fn with_offers(dir: &Path) -> (OAuthMcpServer, McpManager) {
+    let script = OAuthScript {
+        tools: McpScript {
+            offers: Some(0),
+            ..McpScript::default()
+        },
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let manager = start(server("demo", &site.url, None), dir).await;
+    sign_in(&manager).await.unwrap();
+    (site, manager)
+}
+
+/// While a server waits for a sign-in, whoever ended the one before, nothing of it is offered: neither
+/// to the model nor in `/mcp`. The next sign-in brings all of it back.
+#[tokio::test]
+async fn a_server_that_waits_for_a_sign_in_offers_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (site, manager) = with_offers(tmp.path()).await;
+    let mut registry = ToolRegistry::new();
+    registry.share(manager.shared_tools());
+    let offers = manager.offers();
+    let counts = || {
+        let status = &manager.status()[0];
+        let (tools, chars) = (status.tool_count, status.definition_chars);
+        (tools, chars > 0, status.resource_count, status.prompt_count)
+    };
+    let whole = (registry.names(), counts());
+    assert!(whole.0.contains(&"mcp__demo__echo".to_owned()));
+    assert!(whole.0.contains(&MCP_RESOURCE_TOOL.to_owned()));
+    assert!(whole.1.0 > 0 && whole.1.2 > 0 && whole.1.3 > 0);
+    for by_the_user in [true, false] {
+        if by_the_user {
+            assert_eq!(manager.sign_out("demo").await, Ok(true));
+        } else {
+            site.revoke();
+            assert_eq!(echo(&manager).await.status, ToolOutcome::Error);
+        }
+        assert_eq!(state(&manager), needs_sign_in(), "{by_the_user}");
+        assert_eq!(registry.names(), Vec::<String>::new(), "{by_the_user}");
+        assert!(registry.client_tools().is_empty());
+        assert_eq!(counts(), (0, false, 0, 0), "{by_the_user}");
+        assert_eq!(manager.total_definition_chars(), 0);
+        assert!(manager.resources().is_empty());
+        assert!(offers.prompts().is_empty() && offers.resources().is_empty());
+        // The user who names a resource all the same is told what to do.
+        let attached = offers.attach("@demo:memo://readme", 1000).await;
+        assert!(attached.text.contains("/mcp login demo"), "{attached:?}");
+
+        sign_in(&manager).await.unwrap();
+        assert_eq!((registry.names(), counts()), whole, "{by_the_user}");
+        assert!(!offers.prompts().is_empty() && !offers.resources().is_empty());
+    }
+}
+
+/// The connection is closed under a call and a reading: both end at once and say why.
+#[tokio::test]
+async fn a_logout_ends_the_calls_under_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (site, manager) = with_offers(tmp.path()).await;
+    let tool = |name: &str| {
+        let mut tools = manager.tools().into_iter();
+        tools.find(|tool| tool.spec().name == name).unwrap()
+    };
+    let (slow, reader) = (tool("mcp__demo__slow"), tool(MCP_RESOURCE_TOOL));
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let reading = json!({"server": "demo", "address": SLOW_RESOURCE});
+    let logout = async {
+        for line in ["call slow", &format!("read {SLOW_RESOURCE}")] {
+            while count(&site, line) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(manager.sign_out("demo").await, Ok(true));
+    };
+    let all = async {
+        tokio::join!(
+            slow.run(json!({"seconds": 300}), &ctx),
+            reader.run(reading, &ctx),
+            logout
+        )
+    };
+    // Below the 60 seconds a call may take.
+    let ended = tokio::time::timeout(Duration::from_secs(30), all).await;
+    let (called, read, ()) = ended.unwrap();
+    for out in [called, read] {
+        assert_eq!(out.status, ToolOutcome::Error, "{}", out.text);
+        assert!(out.text.contains("while the call was running"), "{out:?}");
+        assert!(out.display.unwrap().contains("отключён во время вызова"));
+    }
 }
 
 /// The last word of the user counts: a logout ends the sign-in that waits for the browser. A second

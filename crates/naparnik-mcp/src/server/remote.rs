@@ -224,10 +224,16 @@ impl Server {
             .unwrap_or_else(PoisonError::into_inner) = mark;
     }
 
+    /// It waits for a sign-in. Until there is one, nothing of what it said before is offered: neither to
+    /// the model nor to the user.
+    pub(crate) fn wants_sign_in(&self) -> bool {
+        matches!(self.state(), McpServerState::NeedsSignIn(_))
+    }
+
     /// The server waits for a sign-in, and there is one it has not refused: of another `naparnik` or of
     /// `naparnik mcp login`, or one that could not be used while the server did not publish its metadata.
     pub(super) fn has_new_sign_in(&self) -> bool {
-        if !matches!(self.state(), McpServerState::NeedsSignIn(_)) {
+        if !self.wants_sign_in() {
             return false;
         }
         let stored = self.stored_mark();

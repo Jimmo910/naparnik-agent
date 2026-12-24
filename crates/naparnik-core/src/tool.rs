@@ -473,9 +473,11 @@ impl SharedTools {
         self.servers().insert(server.to_owned(), tools);
     }
 
-    /// The tools of `server`.
+    /// The tools of `server` that are offered now.
     pub fn of(&self, server: &str) -> Vec<Arc<dyn Tool>> {
-        self.servers().get(server).cloned().unwrap_or_default()
+        let mut tools = self.servers().get(server).cloned().unwrap_or_default();
+        tools.retain(|tool| tool.offered());
+        tools
     }
 
     /// The tools of all servers that are offered now, in the order of the servers' names.

@@ -154,9 +154,10 @@ fn a_sign_in_of_the_command_line_serves_the_sessions_until_logout() {
     assert_eq!(unknown.code, Some(1), "{}", unknown.stdout);
 }
 
-/// The tools of the server come into the running session: no restart.
+/// The tools of the server come into the running session with the sign-in and leave it with the logout:
+/// no restart.
 #[test]
-fn repl_offers_the_tools_right_after_the_sign_in() {
+fn repl_offers_the_tools_from_the_sign_in_to_the_logout() {
     let sb = Sandbox::new();
     let (rt, site) = site(&sb);
     let server = MockServer::start();
@@ -172,13 +173,17 @@ fn repl_offers_the_tools_right_after_the_sign_in() {
         assert_ne!(output.read_line(&mut seen).unwrap(), 0, "{seen}");
     }
     input
-        .write_all("/tools\nСкажи привет\n/quit\n".as_bytes())
+        .write_all("/tools\nСкажи привет\n/mcp logout t\n/tools\n/mcp\n/quit\n".as_bytes())
         .unwrap();
     drop(input);
     let run = rest_of(child, output, seen);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     server.verify();
-    assert!(run.stdout.contains("  mcp__t__echo\n"), "{}", run.stdout);
+    let (before, after) = run.stdout.split_once("удалён с этого компьютера").unwrap();
+    assert!(before.contains("  mcp__t__echo\n"), "{before}");
+    assert!(!after.contains("mcp__t__echo"), "{after}");
+    assert!(after.contains("нужен вход: /mcp login t"), "{after}");
+    assert!(!after.contains("инструментов: "), "{after}");
     assert!(site.log.lines().contains(&"call echo".to_owned()));
     assert_no_token(&[&run.stdout, &run.stderr]);
 }

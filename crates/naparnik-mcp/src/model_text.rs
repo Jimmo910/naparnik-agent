@@ -115,6 +115,15 @@ pub(crate) fn needs_sign_in(server: &str) -> String {
     )
 }
 
+/// The sign-in ended while the call ran.
+pub(crate) fn signed_out(server: &str) -> String {
+    format!(
+        "{SERVER} {server} was disconnected while the call was running, because the sign-in to it is \
+         over; whether the call took effect is unknown. Only the user can sign in again, with the \
+         command /mcp login {server}"
+    )
+}
+
 /// The `cwd` of a server is not there in its sandbox.
 pub(crate) fn dir_not_visible(dir: &str) -> String {
     format!(

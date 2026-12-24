@@ -317,7 +317,8 @@ impl Offers {
 async fn attach(server: &Arc<Server>, address: &str, max_chars: usize, out: &mut Attached) {
     let what = shown(server.name(), address);
     let refused = |model: &str, screen: String| Err((model.to_owned(), screen).into());
-    let read = if !server.offered().has_resources {
+    // One that waits for a sign-in is asked: the request takes a new sign-in or says that there is none.
+    let read = if !server.wants_sign_in() && !server.offered().has_resources {
         refused(model_text::NO_RESOURCES, text::NO_RESOURCES.to_owned())
     } else if address.chars().count() > MAX_ADDRESS_CHARS {
         let screen = text::address_too_long(MAX_ADDRESS_CHARS);

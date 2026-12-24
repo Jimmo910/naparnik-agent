@@ -212,7 +212,8 @@ pub async fn session_text(manager: &McpManager, commands: &Catalog) -> String {
 }
 
 /// One line per server (name, transport, where it is defined, whether it runs in the sandbox, the
-/// names of the variables it gets, state, the number of tools, resources and prompts), under it what
+/// names of the variables it gets, state, the number of tools, resources and prompts unless it waits
+/// for a sign-in), under it what
 /// is wrong with its lists and the tools whose names the model gets shortened, then the total size of
 /// the tool definitions and a warning when it is above [`DEFINITIONS_WARN_CHARS`].
 pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
@@ -235,11 +236,9 @@ pub fn status_text(servers: &[McpServerStatus], total_chars: usize) -> String {
         let (state, under) = state.split_at(state.find('\n').unwrap_or(state.len()));
         let _ = writeln!(
             out,
-            "  {} ({}, {source}{labels}): {state}; {} {}{}{under}",
+            "  {} ({}, {source}{labels}): {state}{}{under}",
             server.name,
             server.transport,
-            text::MCP_TOOLS,
-            server.tool_count,
             offers::counts(server)
         );
         out.push_str(&offers::notes(server));
@@ -448,6 +447,15 @@ mod tests {
         let line = "инструментов: 1, ресурсов: 1000 (взяты не все), запросов: 2\n    \
                     список запросов неполный: нет ответа\nОписания";
         assert!(shown.contains(line), "{shown}");
+    }
+
+    /// "Needs sign-in" and a number of tools in one line would contradict each other.
+    #[test]
+    fn nothing_is_counted_for_a_server_that_waits_for_a_sign_in() {
+        let waits = McpServerState::NeedsSignIn("its".to_owned());
+        let shown = status_text(&[server("its", McpSource::User, waits.clone(), 1)], 0);
+        let line = format!("): {}\nОписания", waits.describe());
+        assert!(shown.contains(&line), "{shown}");
     }
 
     #[test]

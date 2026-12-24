@@ -1,11 +1,11 @@
-//! Resources and prompts of the MCP servers on the screen: their numbers and hidden prompts in `/mcp`,
-//! and the list of `/mcp resources`.
+//! What the MCP servers offer, on the screen: the numbers of tools, resources and prompts and the hidden
+//! prompts in `/mcp`, and the list of `/mcp resources`.
 
 use std::fmt::Write as _;
 
 use naparnik_core::display::sanitize;
 use naparnik_core::workmate::Catalog;
-use naparnik_mcp::{McpManager, McpServerStatus, Resource, ServerResources};
+use naparnik_mcp::{McpManager, McpServerState, McpServerStatus, Resource, ServerResources};
 
 use super::text;
 
@@ -13,9 +13,13 @@ use super::text;
 const SHOWN_OF_EACH: usize = 20;
 const SHOWN_OF_ONE: usize = 200;
 
-/// `, resources: N, prompts: M`, each where there are some.
+/// `; tools: K, resources: N, prompts: M`, the last two where there are some. Nothing about a server that
+/// waits for a sign-in: what it has is not known, and none of it is offered.
 pub(super) fn counts(server: &McpServerStatus) -> String {
-    let mut out = String::new();
+    if matches!(server.state, McpServerState::NeedsSignIn(_)) {
+        return String::new();
+    }
+    let mut out = format!("; {} {}", text::MCP_TOOLS, server.tool_count);
     if server.resource_count > 0 {
         let _ = write!(out, ", {} {}", text::MCP_RESOURCES, server.resource_count);
     }

@@ -5,12 +5,28 @@ use std::fmt::Display;
 
 use naparnik_core::display::sanitize;
 
-use super::{MAX_RESTARTS, McpServerState, Server};
+use super::{Conn, MAX_RESTARTS, Server};
 use crate::launch::Problem;
 use crate::line::MAX_SAID_CHARS;
 use crate::{model_text, text};
 
 impl Server {
+    /// After a failed call: `(model, screen)` if the connection is gone. The server counts as crashed
+    /// then, unless it was disconnected because the sign-in is over.
+    pub(crate) async fn why_lost(&self) -> Option<(String, String)> {
+        let mut conn = self.conn.lock().await;
+        match &*conn {
+            Conn::Live(live) if live.is_closed() => self.mark_down(&mut conn),
+            Conn::Down { .. } | Conn::Due => {}
+            Conn::Idle => {
+                let name = self.name();
+                return Some((model_text::signed_out(name), text::signed_out(name)));
+            }
+            _ => return None,
+        }
+        Some(self.down_texts())
+    }
+
     /// `message` with every remembered secret value replaced by `***`.
     pub(crate) fn redact(&self, message: &str) -> String {
         self.secrets.redact(message)
@@ -36,7 +52,7 @@ impl Server {
     /// Why a call cannot be made: down, and after the last restart also that it stays down;
     /// `(model, screen)`.
     pub(crate) fn down_texts(&self) -> (String, String) {
-        if matches!(self.state(), McpServerState::NeedsSignIn(_)) {
+        if self.wants_sign_in() {
             let problem = Problem::sign_in(self.name());
             return (problem.model, problem.screen);
         }
