@@ -119,6 +119,21 @@ pub(crate) fn truncate(line: Line<'static>, width: u16) -> Line<'static> {
     Line::from(spans).style(style)
 }
 
+/// [`truncate`] that keeps the last span (the result mark of a call): what is before it is cut.
+/// The span itself is cut only when it alone is wider than `width`.
+pub(crate) fn truncate_keeping_end(mut line: Line<'static>, width: u16) -> Line<'static> {
+    if line.width() <= usize::from(width) {
+        return line;
+    }
+    let Some(end) = line.spans.pop() else {
+        return line;
+    };
+    let room = width.saturating_sub(u16::try_from(end.width()).unwrap_or(u16::MAX));
+    let mut cut = truncate(line, room);
+    cut.spans.push(end);
+    truncate(cut, width)
+}
+
 /// The plain text of `line` (for tests and widths).
 #[cfg(test)]
 pub(crate) fn plain(line: &Line<'_>) -> String {
@@ -145,6 +160,20 @@ mod tests {
         assert_eq!(plain(&truncate(Line::from("abcdef"), 4)), "abc…");
         assert_eq!(plain(&truncate(Line::from("abc"), 4)), "abc");
         assert_eq!(plain(&truncate(Line::from("界界界"), 4)), "界…");
+    }
+
+    #[test]
+    fn the_end_span_survives_the_cut() {
+        let cut = |width| {
+            let line = Line::from(vec![Span::raw("界界界界"), Span::raw(" ✓")]);
+            plain(&truncate_keeping_end(line, width))
+        };
+        assert_eq!(cut(10), "界界界界 ✓");
+        assert_eq!(cut(7), "界界… ✓");
+        assert_eq!(cut(6), "界… ✓");
+        assert_eq!(cut(3), "… ✓");
+        assert_eq!(cut(2), " ✓");
+        assert_eq!(cut(1), "…");
     }
 
     /// An emoji with VS16 is one two-column cluster (not 1 + 0 columns), next to CJK.

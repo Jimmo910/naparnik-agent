@@ -18,7 +18,7 @@ mod command_result;
 
 use self::command_result::{command_result, whole_result};
 use super::history::LayoutHistoryLine;
-use super::lines::{truncate, wrap};
+use super::lines::{truncate, truncate_keeping_end, wrap};
 use super::{App, AppEffect};
 use crate::text;
 use crate::theme::Theme;
@@ -420,13 +420,21 @@ fn header(label: &str, state: &State, width: u16, theme: Theme, spinner: usize) 
             };
             spans.push(Span::styled("● ", bullet));
             spans.push(Span::raw(label.to_owned()));
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(mark, mark_style));
+            spans.push(Span::styled(format!(" {mark}"), mark_style));
         }
         State::Missing => spans.extend(quiet_header(label, text::TOOL_MISSING, theme)),
         State::Interrupted => spans.extend(quiet_header(label, text::TOOL_INTERRUPTED, theme)),
     }
-    truncate(Line::from(spans), width)
+    fit_header(Line::from(spans), state, width)
+}
+
+/// A header cut to `width`: once the call is over, its last span is the mark and stays.
+fn fit_header(line: Line<'static>, state: &State, width: u16) -> Line<'static> {
+    if *state == State::Running {
+        truncate(line, width)
+    } else {
+        truncate_keeping_end(line, width)
+    }
 }
 
 /// The header of a call that ended neither well nor badly: all in the dim style but the label.
