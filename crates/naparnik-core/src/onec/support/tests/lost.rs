@@ -1,0 +1,141 @@
+//! What the names say: an object that has lost its description is no new one, and a name in another
+//! spelling is the same file.
+
+use super::*;
+
+const CATALOG_XML: &str = "Catalogs/Товары.xml";
+const CATALOG_MODULE: &str = "Catalogs/Товары/Ext/ObjectModule.bsl";
+const FORM_XML: &str = "Catalogs/Товары/Forms/Форма.xml";
+const NEW_XML: &str = "Catalogs/Новый.xml";
+
+/// The dump with an editable configuration, which names none of its objects.
+fn place_with(rules: &[(u32, u32)]) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, rules)])));
+    put(&root, CATALOG_MODULE, "");
+    (tmp, root)
+}
+
+fn lose(root: &Path, path: &str) {
+    fs::rename(root.join(path), root.join("old.xml")).unwrap();
+}
+
+fn is_free(root: &Path, path: &str) -> bool {
+    locked(&SupportLock::default(), root, path).is_empty()
+}
+
+#[test]
+fn an_object_with_files_and_no_description_is_not_new() {
+    let unknown = ObjectSupport::Undescribed;
+    let (_tmp, root) = place_with(&[(0, CATALOG)]);
+    lose(&root, CATALOG_XML);
+    for path in [CATALOG_XML, CATALOG_MODULE] {
+        assert_asked(&root, path, "Catalogs/Товары", unknown);
+    }
+    // Nor does a patch bring it as a new one.
+    let files = [CATALOG_MODULE, CATALOG_XML].map(|path| root.join(path));
+    let checked = SupportLock::default().check(&root, &files);
+    assert_eq!(checked.locked.len(), 1);
+
+    // Without files, or with an empty directory, it is one.
+    assert!(is_free(&root, NEW_XML));
+    fs::create_dir(root.join("Catalogs/Новый")).unwrap();
+    assert!(is_free(&root, NEW_XML));
+    put(&root, "Catalogs/Новый/Ext/ObjectModule.bsl", "");
+    assert_asked(&root, NEW_XML, "Catalogs/Новый", unknown);
+}
+
+#[test]
+fn a_description_damaged_at_its_start_is_not_a_missing_one() {
+    let (_tmp, root) = place_with(&[(0, CATALOG)]);
+    for damaged in ["", "<MetaDa", "<<<<<<< HEAD\n<MetaDataObject>"] {
+        put(&root, NEW_XML, damaged);
+        let unknown = ObjectSupport::Undescribed;
+        assert_asked(&root, NEW_XML, "Catalogs/Новый", unknown);
+    }
+}
+
+#[test]
+fn a_form_with_files_and_no_description_is_not_new() {
+    let (_tmp, root) = place_with(&[(1, CATALOG), (0, FORM)]);
+    lose(&root, FORM_XML);
+    let form = "Catalogs/Товары/Forms/Форма";
+    for path in [FORM_XML, "Catalogs/Товары/Forms/Форма/Ext/Form.xml"] {
+        assert_asked(&root, path, form, ObjectSupport::Undescribed);
+    }
+    for new in [
+        "Catalogs/Товары/Forms/Новая.xml",
+        "Catalogs/Товары/Forms/Новая/Ext/Form/Module.bsl",
+    ] {
+        assert!(is_free(&root, new), "{new}");
+    }
+    // Other directories of the object hold no objects.
+    let other = "Catalogs/Товары/Files/images/a/Form.xml";
+    put(&root, other, "");
+    assert!(is_free(&root, other));
+}
+
+/// Such a name opens the file on a file system that ignores more than the case of Latin letters.
+#[test]
+fn another_spelling_of_a_support_file_is_the_support_file() {
+    let (_tmp, root) = place();
+    for (path, name) in [
+        (
+            "src/Configuration/Configuration.di\u{17f}tr",
+            "src/Configuration/Configuration.distr",
+        ),
+        (
+            "src/Configuration/Configuration.di\u{fb06}r",
+            "src/Configuration/Configuration.distr",
+        ),
+        (
+            "src/Con\u{fb01}guration/Con\u{fb01}guration.distr",
+            "src/Configuration/Configuration.distr",
+        ),
+        (
+            "src/Configuration/ParentCon\u{fb01}gurations.bin",
+            "src/Configuration/ParentConfigurations.bin",
+        ),
+        (
+            "E\u{200c}xt/ParentConfigurations.bin",
+            "Ext/ParentConfigurations.bin",
+        ),
+    ] {
+        assert_asked(&root, path, name, ObjectSupport::SupportFile);
+    }
+}
+
+/// The configuration still names the object.
+#[test]
+fn another_spelling_of_a_lost_object_is_that_object() {
+    let (_tmp, root) = place_with(&[(0, CATALOG)]);
+    let id = uuid(CONFIGURATION);
+    let text = format!(
+        "<MetaDataObject><Configuration uuid=\"{id}\"><ChildObjects><Task>Mass</Task>\
+         </ChildObjects></Configuration></MetaDataObject>"
+    );
+    put(&root, "Configuration.xml", &text);
+    for name in ["Tasks/Mass", "Tasks/Ma\u{df}", "Ta\u{17f}ks/mass"] {
+        let path = format!("{name}.xml");
+        assert_asked(&root, &path, name, ObjectSupport::Undescribed);
+    }
+    assert!(is_free(&root, "Tasks/Mast.xml"));
+}
+
+/// A support file written over within the time and the size it had is read again.
+#[test]
+fn a_support_file_that_was_written_is_read_again() {
+    let (_tmp, root) = place_with(&[(1, CATALOG)]);
+    let support = root.join("Ext/ParentConfigurations.bin");
+    let lock = SupportLock::default();
+    assert!(locked(&lock, &root, CATALOG_MODULE).is_empty());
+    let time = fs::metadata(&support).unwrap().modified().unwrap();
+    fs::write(&support, file(&[vendor(1, &[(0, CATALOG)])])).unwrap();
+    let opened = fs::File::options().write(true).open(&support).unwrap();
+    opened.set_modified(time).unwrap();
+    drop(opened);
+    lock.written(&[root.join(CATALOG_MODULE)]);
+    assert!(locked(&lock, &root, CATALOG_MODULE).is_empty());
+    lock.written(&[support]);
+    assert_eq!(locked(&lock, &root, CATALOG_MODULE), ["Catalogs/Товары"]);
+}

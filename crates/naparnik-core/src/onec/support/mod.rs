@@ -235,6 +235,15 @@ impl SupportLock {
         self.memory().agreed.extend(keys);
     }
 
+    /// `files` (resolved paths) have just been written. A support file among them is read again even
+    /// if it has kept its size and time.
+    pub(crate) fn written(&self, files: &[PathBuf]) {
+        let is_input = |file: &PathBuf| support_input(file, Path::new("")).is_some();
+        if files.iter().any(is_input) {
+            self.memory().files.clear();
+        }
+    }
+
     /// What is wrong with the support files of `dumps`, each problem once in a session.
     fn warn_once(&self, dumps: &[(Dump<'_>, Arc<Support>)]) -> Vec<String> {
         let file = |dump: &Dump<'_>| support_file(dump.root, dump.format);

@@ -7,6 +7,7 @@
 //! a locked one: [`ObjectSupport::Undescribed`].
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::super::{DumpFormat, display_path};
@@ -14,7 +15,7 @@ use super::parse::{Rule, Support};
 use super::parts::{Child, Parts, child, described, locked_parts};
 use super::places::{
     configuration_file, description, in_metadata, is_configuration, is_embedded, is_in_collection,
-    is_named, is_of_configuration, is_of_object, object_dirs,
+    is_named, is_of_configuration, is_of_object, is_of_parts, object_dirs,
 };
 use super::{Dump, ObjectId, ObjectSupport, occupied, whole};
 use crate::names::key;
@@ -181,6 +182,7 @@ fn by_place(file: &Path, dirs: &[PathBuf], dump: &Dump<'_>) -> Vec<Owner> {
             // Only its directory is called like one of objects.
             _ if owners.is_empty() && !placed => break,
             Child::Unread => None,
+            Child::Missing if may_be_lost(dir, embedded, dirs, dump) => None,
             // The configuration does not name it. A description written now makes a new object of
             // it; other files of an object nothing describes are not understood.
             Child::Missing if owners.is_empty() && own != file => None,
@@ -198,9 +200,29 @@ fn by_place(file: &Path, dirs: &[PathBuf], dump: &Dump<'_>) -> Vec<Owner> {
     owners
 }
 
+/// The object with the directory `dir`, one of `dirs`, which no description has, is not new if
+/// something of it is there. It may have lost its description, and its name may have been taken out
+/// of the file above by an edit that was free: the support state knows no names.
+fn may_be_lost(dir: &Path, embedded: bool, dirs: &[PathBuf], dump: &Dump<'_>) -> bool {
+    let Some(outermost) = dirs.first() else {
+        return false;
+    };
+    if dir != outermost && !is_of_parts(dir) {
+        return false;
+    }
+    let has_files = match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(_) => occupied(dir),
+    };
+    // A description that is there tells nothing. The directory is written as the dump writes it:
+    // `reports/result.xml` is the project's own.
+    let described = !embedded && is_in_collection(outermost);
+    has_files || (described && occupied(&description(dir, dump.format)))
+}
+
 /// The object with the description `own`. One that describes another object, by its name or kind,
-/// tells nothing about this one. If it describes none, the object is new, unless the description
-/// `above` has it.
+/// tells nothing about this one. If it describes none, the description `above` says whether there
+/// is such an object.
 fn by_own_file(own: &Path, above: &Path, dir: &Path, dump: &Dump<'_>) -> Child {
     let Some(found) = described(own, dump.format) else {
         return child(above, dir, dump.format);

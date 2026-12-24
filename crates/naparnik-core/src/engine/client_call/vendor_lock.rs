@@ -12,28 +12,36 @@ use crate::permissions::protected::resolve_opened;
 use crate::permissions::{PolicyDecision, resolve_path};
 use crate::refusal::{DenyReason, Note};
 
+/// What the files of an edit are at one moment.
+#[derive(Debug, Default)]
+pub(super) struct Seen {
+    /// The files the OS would open, with the links followed.
+    pub(super) targets: Vec<PathBuf>,
+    /// The locked objects they belong to, without those the user agreed to change.
+    pub(super) locked: Vec<LockedObject>,
+}
+
 impl State {
-    /// The locked objects the files belong to, without those the user agreed to change.
-    pub(super) async fn locked_objects(
-        &mut self,
-        files: &[PathBuf],
-    ) -> Result<Vec<LockedObject>, Stop> {
+    pub(super) async fn look_at(&mut self, files: Vec<PathBuf>) -> Result<Seen, Stop> {
         if files.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Seen::default());
         }
         let (support, cwd) = (Arc::clone(&self.config.support), self.config.cwd.clone());
         let project = self.config.project_root.clone();
-        let files = files.to_vec();
         let check = tokio::task::spawn_blocking(move || {
-            let files = files.iter().map(|file| resolve_opened(file, &cwd));
-            let files: Vec<PathBuf> = files.collect();
-            support.check(&resolve_path(&project, &cwd), &files)
+            let targets = files.iter().map(|file| resolve_opened(file, &cwd));
+            let targets: Vec<PathBuf> = targets.collect();
+            let checked = support.check(&resolve_path(&project, &cwd), &targets);
+            (targets, checked)
         });
-        let checked = self.race(check).await?.unwrap_or_default();
+        let (targets, checked) = self.race(check).await?.unwrap_or_default();
         for warning in checked.warnings {
             self.warn(warning);
         }
-        Ok(checked.locked)
+        Ok(Seen {
+            targets,
+            locked: checked.locked,
+        })
     }
 
     /// The decision of the policy with the question about `locked` added.

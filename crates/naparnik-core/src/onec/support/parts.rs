@@ -15,7 +15,7 @@ use super::super::xml::{XmlNode, scan_strict};
 use super::parse::{Rule, uuid};
 use super::places::is_of_kind;
 use super::{head, occupied};
-use crate::names::key;
+use crate::names::{file_key, key};
 
 /// A longer description is not read whole.
 pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -150,8 +150,8 @@ pub(super) fn child(owner: &Path, dir: &Path, format: DumpFormat) -> Child {
     };
     let mut search = Search {
         format,
-        collection: dir.parent().map(last).unwrap_or_default(),
-        name: key(&last(dir)),
+        collection: file_key(&dir.parent().map(last).unwrap_or_default()),
+        name: file_key(&last(dir)),
         id: None,
         found: None,
     };
@@ -168,8 +168,8 @@ pub(super) fn child(owner: &Path, dir: &Path, format: DumpFormat) -> Child {
 
 struct Search {
     format: DumpFormat,
+    /// The [`file_key`]s of the names in the path.
     collection: String,
-    /// The [`key`] of the name.
     name: String,
     /// Of the present element of the collection.
     id: Option<u128>,
@@ -209,7 +209,7 @@ impl Search {
     }
 
     fn named(&mut self, name: &str) {
-        if key(name.trim()) == self.name {
+        if file_key(name.trim()) == self.name {
             let first = self.found.is_none();
             self.found = Some(self.id.filter(|_| first));
         }

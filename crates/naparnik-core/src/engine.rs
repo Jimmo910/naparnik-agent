@@ -102,6 +102,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
+use client_call::{Edit, Planned};
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
 pub use tool_host::{ToolHost, ToolQuestion};
 
@@ -520,6 +521,8 @@ struct Run {
     unsandboxed: bool,
     /// The files an edit writes, for `/rewind`.
     changes: Vec<PathBuf>,
+    /// For the second look at an edit.
+    edit: Option<Edit>,
 }
 
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender
@@ -1179,20 +1182,17 @@ impl State {
             return Ok(self.results(calls));
         }
         let ctx = self.tool_context(cancel.clone());
-        let mut runs = Vec::new();
+        let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
             match self.tools.get(&call.name) {
-                Some(tool) => {
-                    if let Some(run) = self.decide_client(call, tool, &ctx, stats).await? {
-                        runs.push(run);
-                    }
-                }
+                Some(tool) => match self.plan_client(call, tool, &ctx, stats).await? {
+                    Some(Planned::Allowed(run)) if run.concurrent => parallel.push(run),
+                    planned => in_order.extend(planned),
+                },
                 None => self.decide_server(call, stats).await?,
             }
         }
 
-        let (parallel, sequential): (Vec<Run>, Vec<Run>) =
-            runs.into_iter().partition(|r| r.concurrent);
         let batch = futures_util::stream::iter(parallel.into_iter().map(|run| {
             let mut ctx = ctx.for_call(&run.call_id);
             ctx.unsandboxed = run.unsandboxed;
@@ -1213,23 +1213,10 @@ impl State {
                 }
             }
         }
-        for run in sequential {
-            let tool = Arc::clone(&run.tool);
-            let mut run_ctx = ctx.for_call(&run.call_id);
-            run_ctx.unsandboxed = run.unsandboxed;
-            self.keep_before(&run.changes).await;
-            match self.race(tool.run(run.args, &run_ctx)).await {
-                Ok(output) => {
-                    self.note_after(&run.changes).await;
-                    self.finish_run(&run.call_id, output, stats);
-                }
-                Err(stop) => {
-                    cancel.cancel();
-                    return Err(stop);
-                }
-            }
+        if let Err(stop) = self.run_in_order(in_order, &ctx, stats).await {
+            cancel.cancel();
+            return Err(stop);
         }
-
         Ok(self.results(calls))
     }
 

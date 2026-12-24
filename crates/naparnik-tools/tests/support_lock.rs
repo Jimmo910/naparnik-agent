@@ -6,16 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use naparnik_api::{Budget, BudgetLimits, OutgoingContent, ToolStatus};
 use naparnik_core::config::{PermissionMode, PermissionRules, SupportMode};
 use naparnik_core::engine::{Engine, EngineConfig};
 use naparnik_core::onec::support::SupportLock;
 use naparnik_core::permissions::{Confirmations, PermissionPolicy};
-use naparnik_core::protocol::{Decision, Event, Op};
-use naparnik_core::tool::{Tool, ToolContext, ToolRegistry};
+use naparnik_core::protocol::{Decision, Event, Op, Risk};
+use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use naparnik_tools::onec::MetadataObject;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
 const CONFIGURATION: &str = "00000000-0000-4000-8000-000000000001";
@@ -159,26 +160,100 @@ impl Setup {
 /// What the user was asked: the reason and whether "always" was offered.
 type Question = (String, bool);
 
+const PATCH: &str = "apply_patch";
+
+/// An edit by a patch, which is there once the file `stored` is.
+struct Patch {
+    stored: &'static str,
+    files: Vec<&'static str>,
+    apply: Box<dyn Fn(&Path) + Send + Sync>,
+}
+
+impl Patch {
+    /// One that is there from the start.
+    fn ready(file: &'static str, apply: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+        Self {
+            stored: "Configuration.xml",
+            files: vec![file],
+            apply: Box::new(apply),
+        }
+    }
+
+    fn is_stored(&self, ctx: &ToolContext) -> bool {
+        ctx.cwd.join(self.stored).exists()
+    }
+}
+
+#[async_trait]
+impl Tool for Patch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: PATCH.to_owned(),
+            description: "d".to_owned(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
+        Risk::Edit
+    }
+
+    fn summary(&self, _: &Value, _: &ToolContext) -> String {
+        PATCH.to_owned()
+    }
+
+    fn paths(&self, _: &Value, ctx: &ToolContext) -> Vec<PathAccess> {
+        let files = self.files.iter().filter(|_| self.is_stored(ctx));
+        files.map(|file| PathAccess::Write(file.into())).collect()
+    }
+
+    fn waits_for_earlier(&self, _: &Value, ctx: &ToolContext) -> bool {
+        !self.is_stored(ctx)
+    }
+
+    async fn precheck(&self, _: &Value, ctx: &ToolContext) -> Option<ToolOutput> {
+        (!self.is_stored(ctx)).then(|| ToolOutput::error("no patch"))
+    }
+
+    async fn run(&self, _: Value, ctx: &ToolContext) -> ToolOutput {
+        (self.apply)(&ctx.cwd);
+        ToolOutput::ok("applied")
+    }
+}
+
+/// The questions of a turn and the results of its calls.
+type Outcome = (Vec<Question>, Vec<(ToolStatus, String)>);
+
 /// One turn that writes the new files `paths` in one message; every question gets `decision`.
+async fn write(root: &Path, setup: &Setup, paths: &[&str], decision: &Decision) -> Outcome {
+    turn(root, setup, None, paths, decision).await
+}
+
+/// [`write`], where the path [`PATCH`] is a call of `patch` instead.
 #[allow(clippy::panic)] // test helper: panicking fails the test
-async fn write(
+async fn turn(
     root: &Path,
     setup: &Setup,
+    patch: Option<Patch>,
     paths: &[&str],
     decision: &Decision,
-) -> (Vec<Question>, Vec<(ToolStatus, String)>) {
+) -> Outcome {
     let mut tools = ToolRegistry::new();
     naparnik_tools::register_all(&mut tools).unwrap();
-    let args: Vec<(String, String)> = (0..)
+    if let Some(patch) = patch {
+        tools.register(Arc::new(patch)).unwrap();
+    }
+    let args: Vec<(String, &str, String)> = (0..)
         .zip(paths)
         .map(|(n, path): (usize, _)| {
             let args = json!({"path": path, "content": "x"});
-            (format!("w{n}"), args.to_string())
+            let tool = if *path == PATCH { PATCH } else { "write_file" };
+            (format!("w{n}"), tool, args.to_string())
         })
         .collect();
     let calls: Vec<(&str, &str, &str)> = args
         .iter()
-        .map(|(id, args)| (id.as_str(), "write_file", args.as_str()))
+        .map(|(id, tool, args)| (id.as_str(), *tool, args.as_str()))
         .collect();
     let script = ScriptedBackend::new();
     script
@@ -464,6 +539,136 @@ async fn a_support_file_of_the_other_format_unlocks_nothing() {
     let other = "src/Catalogs/Товары/ManagerModule.bsl";
     let (_, results) = write(&root, &exec(), &[other], &Decision::Allow).await;
     assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+}
+
+const LOCK: &str = "on vendor support and locked: Catalogs/Товары.";
+
+/// All calls of a message are decided before any of them runs, when there is no patch yet.
+#[tokio::test]
+async fn a_patch_is_checked_when_it_is_applied() {
+    let patch = || Patch {
+        stored: "a.patch",
+        files: vec![LOCKED_FILE],
+        apply: Box::new(|root| fs::write(root.join(LOCKED_FILE), "x").unwrap()),
+    };
+    let auto = || Setup::new(PermissionMode::FullAuto);
+    let by_rule = Setup {
+        rules: PermissionRules {
+            deny: vec![format!("{PATCH}({LOCKED_FILE})")],
+            ..PermissionRules::default()
+        },
+        ..auto()
+    };
+    let no = Decision::Deny { comment: None };
+    for (setup, decision, asked, refused) in [
+        (exec(), Decision::Allow, 0, Some(LOCK)),
+        (auto(), no, 1, Some(LOCK)),
+        (auto(), Decision::Allow, 1, None),
+        (by_rule, Decision::Allow, 0, Some("denied by the rule")),
+    ] {
+        let (_tmp, root) = dump();
+        let paths = ["a.patch", PATCH];
+        let (questions, results) = turn(&root, &setup, Some(patch()), &paths, &decision).await;
+        assert_eq!(questions.len(), asked, "{questions:?}");
+        let (status, text) = &results[1];
+        let expected = refused.map_or(ToolStatus::Ok, |_| ToolStatus::Rejected);
+        assert_eq!(*status, expected, "{text}");
+        assert!(text.contains(refused.unwrap_or_default()), "{text}");
+        assert_eq!(root.join(LOCKED_FILE).exists(), refused.is_none());
+    }
+
+    // Nobody is asked about a patch that does not come.
+    let (_tmp, root) = dump();
+    let setup = Setup::new(PermissionMode::Ask);
+    let decision = Decision::Allow;
+    let (questions, results) = turn(&root, &setup, Some(patch()), &[PATCH], &decision).await;
+    assert!(questions.is_empty(), "{questions:?}");
+    assert_eq!(results, [(ToolStatus::Error, "no patch".to_owned())]);
+}
+
+/// A link that an earlier call of the message has brought leads the write to another file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_is_checked_again_right_before_it_is_written() {
+    let link = |target: PathBuf| {
+        Patch::ready("notes/m", move |root| {
+            fs::create_dir(root.join("notes")).unwrap();
+            std::os::unix::fs::symlink(&target, root.join("notes/m")).unwrap();
+        })
+    };
+    let into_object = || link("../Catalogs/Товары/Ext".into());
+    let paths = [PATCH, "notes/m/ManagerModule.bsl"];
+    let written = "Catalogs/Товары/Ext/ManagerModule.bsl";
+    let allow = Decision::Allow;
+
+    let (_tmp, root) = dump();
+    let (_, results) = turn(&root, &exec(), Some(into_object()), &paths, &allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+    assert_eq!(results[1].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[1].1.contains(LOCK), "{results:?}");
+    assert!(!root.join(written).exists());
+
+    let (_tmp, root) = dump();
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let (questions, results) = turn(&root, &setup, Some(into_object()), &paths, &allow).await;
+    let [(reason, always)] = questions.as_slice() else {
+        unreachable!("{questions:?}")
+    };
+    assert!(reason.contains("на замке: Catalogs/Товары."), "{reason}");
+    assert!(!always);
+    assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
+    assert!(root.join(written).exists());
+
+    // The other rules of the policy see the file it is now too.
+    let (_tmp, root) = dump();
+    let outside = tempfile::tempdir().unwrap();
+    let link = link(outside.path().to_owned());
+    let (_, results) = turn(&root, &exec(), Some(link), &paths, &allow).await;
+    assert_eq!(results[1].0, ToolStatus::Rejected, "{results:?}");
+    assert!(!outside.path().join("ManagerModule.bsl").exists());
+}
+
+/// An earlier call of the message has locked the object, in a file of the same size and time.
+#[tokio::test]
+async fn the_support_state_is_read_again_right_before_an_edit() {
+    let lock = Patch::ready(SUPPORT_FILE, |root| {
+        let path = root.join(SUPPORT_FILE);
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let after = before.replace(&format!(",1,0,{EDITABLE}"), &format!(",0,0,{EDITABLE}"));
+        assert_ne!(after, before);
+        fs::write(&path, after).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    });
+    let (_tmp, root) = dump();
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let paths = [PATCH, "Catalogs/Склады/Ext/ObjectModule.bsl"];
+    let (questions, results) = turn(&root, &setup, Some(lock), &paths, &Decision::Allow).await;
+    let [(of_file, _), (of_module, _)] = questions.as_slice() else {
+        unreachable!("{questions:?}")
+    };
+    assert!(of_file.contains("может снять замки"), "{of_file}");
+    let locked = "на замке: Catalogs/Склады.";
+    assert!(of_module.contains(locked), "{of_module}");
+    assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
+}
+
+/// Windows takes `..` out of the path before it follows the link.
+#[cfg(windows)]
+#[tokio::test]
+async fn dots_after_a_link_do_not_hide_a_locked_object() {
+    let (_tmp, root) = dump();
+    // As a session has it: under the prefix the path would be changed before the tool sees it.
+    let root = PathBuf::from(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let archive = root.join(r"docs\archive\2024");
+    fs::create_dir_all(&archive).unwrap();
+    naparnik_testkit::link_dir(&archive, &root.join(r"docs\latest")).unwrap();
+    let path = format!("docs/latest/../../{LOCKED_FILE}");
+    let (_, results) = write(&root, &exec(), &[&path], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[0].1.contains(LOCK), "{results:?}");
+    assert!(!root.join(LOCKED_FILE).exists());
 }
 
 /// Windows opens the locked files by these names too.

@@ -430,6 +430,36 @@ fn an_object_of_a_project_that_is_not_described_is_asked_about() {
     }
 }
 
+/// The configuration does not name the catalog, nor the catalog the form whose directory is there.
+#[test]
+fn an_object_of_a_project_with_files_and_no_description_is_not_new() {
+    let (_tmp, root) = place();
+    let rules: &[(u32, &str)] = &[
+        (CONFIGURATION, ALLOWED),
+        (CATALOG, ALLOWED),
+        (FORM, USED),
+        (COMMON_FORM, ALLOWED),
+    ];
+    project(&root, Some(&support("", &[rules])));
+    let unknown = ObjectSupport::Undescribed;
+    let old = "src/Catalogs/Товары/Forms/Старая";
+    let form = format!("{old}/Form.form");
+    assert!(locked(&SupportLock::default(), &root, &form).is_empty());
+    put(&root, &form, "");
+    assert_asked(&root, &format!("{old}/Module.bsl"), old, unknown);
+    // The directories of a form with settings of its attributes are no objects.
+    let settings = "src/CommonForms/Общая/Attributes/Список/ExtInfo/ListSettings.dcss";
+    put(&root, settings, "");
+    assert!(locked(&SupportLock::default(), &root, settings).is_empty());
+
+    put(&root, MODULE_OF_CATALOG, "");
+    let description = "src/Catalogs/Товары/Товары.mdo";
+    fs::rename(root.join(description), root.join("old.mdo")).unwrap();
+    for path in [description, MODULE_OF_CATALOG] {
+        assert_asked(&root, path, "src/Catalogs/Товары", unknown);
+    }
+}
+
 #[test]
 fn a_part_of_a_project_is_found_by_the_file_of_its_owner() {
     const STRAY: u32 = 50;

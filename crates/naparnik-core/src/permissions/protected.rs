@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use super::{PathGuard, components_under};
 
 /// `path` resolved against `cwd`, with symlinks followed for every existing prefix and `.`/`..`
-/// applied in order; components that do not exist yet are appended as they are.
+/// applied in order (on Windows before any link is followed, as the system does); components that
+/// do not exist yet are appended as they are.
 pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
     resolve_links(path, cwd, |_| {})
 }
@@ -34,6 +35,26 @@ fn opened(path: &Path, windows: bool) -> PathBuf {
     names.collect()
 }
 
+/// `path` without `.` and `..` where the OS takes them out of the text before it looks at any link
+/// (`windows`): `link\..\x` is `x` beside the link there. On Unix `..` is the directory above the one
+/// the link leads to, and the path stays as it is.
+fn without_dots(path: PathBuf, windows: bool) -> PathBuf {
+    if !windows {
+        return path;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(component),
+        }
+    }
+    out
+}
+
 /// [`resolve_path`], telling `link` every path it replaces by another one (a link, another
 /// spelling of the name), as it was before.
 fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBuf {
@@ -42,6 +63,7 @@ fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBu
     } else {
         cwd.join(path)
     };
+    let joined = without_dots(joined, cfg!(windows));
     let mut out = PathBuf::new();
     for component in joined.components() {
         match component {
