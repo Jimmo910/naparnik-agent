@@ -540,13 +540,6 @@ async fn a_start_without_a_fresh_token_is_made_again() {
             script.refresh = Refresh::Normally;
             script.tokens_wait = false;
         });
-        // The refreshes that were given up here still come to their end, and each takes the token of the
-        // one before away.
-        let mut lines = 0;
-        while silent && site.log.lines().len() != lines {
-            lines = site.log.lines().len();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
         session.pick_up_sign_ins().await;
         assert_eq!(state(&session), McpServerState::Running, "{why}");
         assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
@@ -660,18 +653,103 @@ async fn a_refresh_that_hangs_at_the_list_of_tools_is_made_again() {
     assert!(shown.contains("Подключиться снова: /mcp"), "{shown}");
     assert_eq!(stored(tmp.path()), before);
 
-    // Until the server has noticed that nobody waits for the refresh: it would take the stored token away.
-    let noticed = async {
-        while count(&site, "token given up") == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let limit = Duration::from_secs(30);
-    tokio::time::timeout(limit, noticed).await.unwrap();
+    // The refresh goes on without the start that began it: the next one takes its token.
     site.script(|script| script.tokens_wait = false);
     session.pick_up_sign_ins().await;
     assert_eq!(state(&session), McpServerState::Running);
     assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    assert_eq!(count(&site, "token refresh_token"), 1);
+}
+
+/// A call of `echo` on a task of its own, as the engine makes it.
+fn begin_echo(session: &McpManager) -> tokio::task::JoinHandle<naparnik_core::tool::ToolOutput> {
+    let echo = echo_tool(session);
+    tokio::spawn(async move { call(&echo).await })
+}
+
+/// The server has replaced the tokens for a call of `session`, but holds back the answer with the new ones.
+async fn begin_renewal(
+    site: &OAuthMcpServer,
+    session: &McpManager,
+) -> tokio::task::JoinHandle<naparnik_core::tool::ToolOutput> {
+    site.expire_access();
+    site.script(|script| script.refresh = Refresh::HeldBack);
+    let begun = begin_echo(session);
+    while count(site, "token refresh_token") == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    begun
+}
+
+/// Lets whatever goes on come to a standstill. Only a defect needs the time to show: nothing here has to
+/// happen within it.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// A call that is stopped (Esc, its time is over) does not take the renewal with it that it has begun: the
+/// refresh token is used up by then. Who waits and who comes later goes on with the new token.
+#[tokio::test]
+async fn a_renewal_outlives_the_call_that_began_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&session).await.unwrap();
+    let stopped = begin_renewal(&site, &session).await;
+    let waiting = begin_echo(&session);
+    stopped.abort();
+    assert!(stopped.await.unwrap_err().is_cancelled());
+    settle().await;
+    site.script(|script| script.refresh = Refresh::Normally);
+    let waited = waiting.await.unwrap();
+    assert_eq!(waited.status, ToolOutcome::Ok, "{}", waited.text);
+    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    assert_eq!(state(&session), McpServerState::Running);
+    assert_eq!(count(&site, "token refresh_token"), 1);
+    assert_eq!(count(&site, "token given up"), 0);
+}
+
+/// The session ends during a renewal: the new sign-in is stored for the next one.
+#[tokio::test]
+async fn the_end_of_a_session_stores_a_renewal_under_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&session).await.unwrap();
+    let stopped = begin_renewal(&site, &session).await;
+    stopped.abort();
+    let answered = async {
+        settle().await;
+        site.script(|script| script.refresh = Refresh::Normally);
+    };
+    tokio::join!(session.shutdown(), answered);
+    drop(session);
+
+    let next = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&next), McpServerState::Running);
+    assert_eq!(echo(&next).await.status, ToolOutcome::Ok);
+    assert_eq!(count(&site, "token refresh_token"), 1);
+}
+
+/// Two programs with one sign-in: while one renews it, the other waits for the new token and takes that.
+#[tokio::test]
+async fn a_session_waits_for_the_renewal_of_another_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let one = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&one).await.unwrap();
+    let other = start(server("demo", &site.url, None), tmp.path()).await;
+    let first = begin_renewal(&site, &one).await;
+    let second = begin_echo(&other);
+    settle().await;
+    site.script(|script| script.refresh = Refresh::Normally);
+    for called in [first, second] {
+        let out = called.await.unwrap();
+        assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    }
+    assert_eq!(state(&one), McpServerState::Running);
+    assert_eq!(state(&other), McpServerState::Running);
+    assert_eq!(count(&site, "token refresh_token"), 1);
 }
 
 /// A sign-in that is over in the middle of any list is over for the server: nothing of it is offered, also
@@ -710,6 +788,9 @@ async fn a_refusal_within_a_list_asks_for_a_sign_in() {
     }
 }
 
+/// The lists that are read at the same time.
+const LISTS: &[&str] = &["resources/list", "resources/templates/list", "prompts/list"];
+
 /// Several lists are refused at once for a token that is over. It is renewed once for all of them: with more
 /// renewals each would end the token of the one before, and the good sign-in would look refused.
 #[tokio::test]
@@ -718,10 +799,11 @@ async fn lists_refused_at_once_share_one_new_token() {
     let site = with_pages(tmp.path()).await;
     site.script(|script| {
         script.over_at = Some(("resources/list", 0));
-        // So that a second renewal ends the first token before it is looked at.
-        script.latency = Duration::from_millis(300);
+        script.together = LISTS;
     });
+    let refused = site.refusals();
     let session = start(server("demo", &site.url, None), tmp.path()).await;
+    assert!(site.refusals() - refused >= LISTS.len());
     assert_eq!(state(&session), McpServerState::Running);
     let status = &session.status()[0];
     assert!(status.notes.iter().all(|note| !note.contains("вход")));
@@ -733,7 +815,6 @@ async fn lists_refused_at_once_share_one_new_token() {
 /// and the lists are named with what helps.
 #[tokio::test]
 async fn a_list_that_wants_a_sign_in_takes_no_tools_away() {
-    const LISTS: &[&str] = &["resources/list", "resources/templates/list", "prompts/list"];
     for challenge in [Challenge::Full, Challenge::Missing] {
         let tmp = tempfile::tempdir().unwrap();
         let script = OAuthScript {
@@ -760,6 +841,42 @@ async fn a_list_that_wants_a_sign_in_takes_no_tools_away() {
         let status = &session.status()[0];
         assert_eq!((status.resource_count, status.prompt_count), (7, 6));
         assert!(status.notes.iter().all(|note| !note.contains("вход")));
+    }
+}
+
+/// The same where a sign-in does not help: nobody is sent to one, and what is wrong is said.
+#[tokio::test]
+async fn a_refused_list_names_a_sign_in_only_if_there_is_one() {
+    for (key, why) in [
+        (None, "Задайте верный ключ в headers"),
+        (Some("Bearer wrong-key"), "сервер отклонил ключ"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = OAuthScript {
+            metadata: Metadata::Missing,
+            challenge: Challenge::Missing,
+            protected: LISTS,
+            tools: McpScript {
+                offers: Some(0),
+                ..McpScript::default()
+            },
+            ..OAuthScript::default()
+        };
+        let site = OAuthMcpServer::start(script).await.unwrap();
+        let mut config = server("demo", &site.url, None);
+        if let (McpTransport::Http { headers, .. }, Some(key)) = (&mut config.transport, key) {
+            headers.insert("Authorization".to_owned(), EnvTemplate::new(key));
+        }
+        let session = start(config, tmp.path()).await;
+        assert_eq!(state(&session), McpServerState::Running, "{key:?}");
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        let notes = session.status()[0].notes.clone();
+        for list in ["ресурсов", "шаблонов адресов", "запросов"] {
+            let begin = format!("не удалось получить список {list}: ");
+            let mut of_list = notes.iter().filter(|note| note.starts_with(&begin));
+            assert!(of_list.any(|note| note.contains(why)), "{notes:?}");
+        }
+        assert!(!notes.concat().contains("/mcp login"), "{notes:?}");
     }
 }
 

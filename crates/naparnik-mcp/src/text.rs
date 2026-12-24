@@ -182,11 +182,9 @@ pub(crate) fn needs_sign_in(server: &str) -> String {
          сессии потом /mcp)"
     )
 }
-/// Why a list was not given; `login`: the name of the server, if one can try to sign in to it.
-pub(crate) fn list_wants_sign_in(login: Option<&str>) -> String {
-    let how = login.map(|server| format!(": /mcp login {server}"));
-    let how = how.unwrap_or_default();
-    format!("сервер отдаёт его только после входа{how}")
+/// Why a list was not given by a server one can sign in to.
+pub(crate) fn list_wants_sign_in(server: &str) -> String {
+    format!("сервер отдаёт его только после входа: /mcp login {server}")
 }
 /// The sign-in ended while a call ran.
 pub(crate) fn signed_out(server: &str) -> String {

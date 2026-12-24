@@ -157,12 +157,15 @@ impl Server {
         self.refused(refusal, error).await
     }
 
-    /// Why there is no list if the server has refused it with `error` and the connection was made without a
-    /// sign-in. Nothing else is over then: a server may let anybody use its tools and not its lists.
-    pub(crate) fn wants_sign_in_for_list(&self, error: &ServiceError) -> Option<String> {
-        Refusal::later(error)?;
-        let login = self.sign_in_address().map(|_| self.name());
-        Some(text::list_wants_sign_in(login))
+    /// Why there is no list if the server has refused it with `error`, with the sign-in if one can help.
+    /// Nothing else is over when the connection was made without one: a server may let anybody use its tools
+    /// and not its lists.
+    pub(crate) async fn why_list_refused(&self, error: &ServiceError) -> Option<String> {
+        let refusal = Refusal::later(error)?;
+        Some(match self.sign_in_helps(&refusal).await {
+            Ok(()) => text::list_wants_sign_in(self.name()),
+            Err(why) => why,
+        })
     }
 
     /// The refresh failed of which `rmcp` has `said` so.

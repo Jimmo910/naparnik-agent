@@ -7,9 +7,12 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use http::StatusCode;
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio::time::timeout;
 
 use crate::secrets::Secrets;
 use crate::{model_text, text};
@@ -20,6 +23,8 @@ const MAX_ANSWER_CHARS: usize = 200;
 const MARK: &str = "naparnik-refresh-";
 /// So many of the last failures are kept until somebody asks for them.
 const MAX_KEPT: usize = 32;
+/// How long the end of a session waits for a renewal.
+const END_LIMIT: Duration = Duration::from_secs(3);
 
 /// What went wrong with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +142,20 @@ struct State {
 
 /// The requests one server's stored sign-in needs. The clones share it.
 #[derive(Clone, Default)]
-pub(crate) struct Renewal(Arc<Mutex<State>>);
+pub(crate) struct Renewal {
+    state: Arc<Mutex<State>>,
+    /// How many tasks may still store a new token.
+    running: watch::Sender<usize>,
+}
+
+/// A task that may store a new token, until it is dropped.
+pub(super) struct Running(watch::Sender<usize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.send_modify(|running| *running -= 1);
+    }
+}
 
 /// A request that waits for its answer, until it is dropped.
 pub(super) struct UnderWay {
@@ -177,7 +195,21 @@ impl Drop for UnderWay {
 
 impl Renewal {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A task that may store a new token begins.
+    pub(super) fn run(&self) -> Running {
+        self.running.send_modify(|running| *running += 1);
+        Running(self.running.clone())
+    }
+
+    /// Waits for the tasks that may store a new token, at most [`END_LIMIT`]: the session ends, and a refresh
+    /// token the server has replaced is of no use to the next one.
+    pub(crate) async fn ended(&self) {
+        let mut running = self.running.subscribe();
+        let none = running.wait_for(|running| *running == 0);
+        let _ = timeout(END_LIMIT, none).await;
     }
 
     /// A new connection begins: the metadata are asked for again.
@@ -252,6 +284,29 @@ mod tests {
         assert!(silent.contains("example.com"), "{silent}");
         drop(first);
         assert_eq!(renewal.silent(), None);
+    }
+
+    /// The end of a session waits for every renewal, but not for one that hangs.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_waits_for_a_renewal_for_a_while() {
+        let renewal = Renewal::default();
+        let begun = tokio::time::Instant::now();
+        renewal.ended().await;
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+
+        let (one, two) = (renewal.run(), renewal.clone().run());
+        let tasks = async {
+            drop(one);
+            tokio::time::sleep(END_LIMIT / 2).await;
+            drop(two);
+        };
+        tokio::join!(renewal.ended(), tasks);
+        assert_eq!(begun.elapsed(), END_LIMIT / 2);
+
+        let _hangs = renewal.run();
+        let begun = tokio::time::Instant::now();
+        renewal.ended().await;
+        assert!(begun.elapsed() >= END_LIMIT && begun.elapsed() < END_LIMIT * 2);
     }
 
     /// Whoever asks late, when other refreshes have begun, failed or gone well meanwhile, gets the cause of

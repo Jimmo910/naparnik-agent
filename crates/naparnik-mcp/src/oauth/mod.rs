@@ -172,7 +172,9 @@ pub(crate) async fn signed_in(
         configured.map_err(|e| failed(&e, secrets))?;
     }
     let client = mcp_client(proxy)?;
-    Ok(Some(SignedInClient::new(client, manager)))
+    let (records, address) = (records.clone(), address.clone());
+    let client = SignedInClient::new(client, manager, records, address, renewal.clone());
+    Ok(Some(client))
 }
 
 #[cfg(test)]
