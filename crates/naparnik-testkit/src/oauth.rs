@@ -47,6 +47,8 @@ pub struct OAuthScript {
     pub quoting: bool,
     /// The token endpoint does not answer until this changes.
     pub tokens_wait: bool,
+    /// What the token endpoint does with a refresh; the refresh token stays good.
+    pub refresh: Refresh,
     /// What `/mcp` does with a request, whoever asks.
     pub answers: Answers,
     /// What a 401 of `/mcp` says about the way to sign in.
@@ -72,6 +74,16 @@ pub enum Registration {
     Public,
     /// They get a secret and have to show it for a token.
     WithSecret,
+}
+
+/// How a refresh ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    Normally,
+    /// With this status and OAuth error.
+    Fails(u16, &'static str),
+    /// The connection is closed without an answer.
+    Dropped,
 }
 
 /// How `/mcp` answers.
@@ -109,6 +121,7 @@ impl Default for OAuthScript {
             token_endpoint: None,
             quoting: false,
             tokens_wait: false,
+            refresh: Refresh::Normally,
             answers: Answers::Normally,
             challenge: Challenge::Full,
             tools: McpScript::default(),
@@ -283,11 +296,15 @@ impl Site {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn answer(&self, request: Request<Incoming>, mcp: Mcp) -> Result<Answer, Infallible> {
+    /// An error closes the connection.
+    async fn answer(&self, request: Request<Incoming>, mcp: Mcp) -> std::io::Result<Answer> {
         let path = request.uri().path().to_owned();
         let metadata = self.state().script.metadata;
         Ok(match (request.method(), path.as_str()) {
-            (_, "/mcp") => return self.mcp(request, mcp).await,
+            (_, "/mcp") => {
+                let answer = self.mcp(request, mcp).await;
+                return answer.map_err(|never| match never {});
+            }
             (_, path) if path.starts_with("/.well-known/") && metadata != Metadata::Published => {
                 let failing = metadata == Metadata::Failing;
                 answer(if failing { 503 } else { 404 }, &[], String::new())
@@ -306,7 +323,24 @@ impl Site {
                 request.uri().query().unwrap_or_default().as_bytes(),
             )),
             (&Method::POST, "/register") => self.register(&body_of(request).await),
-            (&Method::POST, "/token") => self.token(&fields(&body_of(request).await)).await,
+            (&Method::POST, "/token") => {
+                let form = fields(&body_of(request).await);
+                let refresh = self.state().script.refresh;
+                let refreshes = field(&form, "grant_type") == "refresh_token";
+                match refresh {
+                    Refresh::Fails(status, error) if refreshes => {
+                        self.log.push("token refresh_token");
+                        let why = "try\nagain \u{1b}[31mlater";
+                        let body = json!({"error": error, "error_description": why});
+                        json_answer(status, &body)
+                    }
+                    Refresh::Dropped if refreshes => {
+                        self.log.push("token refresh_token");
+                        return Err(std::io::ErrorKind::ConnectionAborted.into());
+                    }
+                    _ => self.token(&form).await,
+                }
+            }
             _ => answer(404, &[], String::new()),
         })
     }

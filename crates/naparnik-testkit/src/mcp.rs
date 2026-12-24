@@ -74,6 +74,12 @@ pub struct McpScript {
     pub offers: Option<usize>,
     /// What is wrong with their lists.
     pub lists: OfferLists,
+    /// What is wrong with the list of tools.
+    pub tool_lists: OfferLists,
+    /// Items on a page of a list; `None`: [`offers::PAGE`].
+    pub page_size: Option<usize>,
+    /// How long each page takes.
+    pub page_delay: Duration,
     /// These resources too, listed first.
     pub resources: Vec<rmcp::model::Resource>,
     /// These prompts too, listed first.
@@ -84,7 +90,7 @@ pub struct McpScript {
     pub restart_delay: Duration,
 }
 
-/// The lists of resources, templates and prompts.
+/// The lists of tools, or those of resources, templates and prompts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OfferLists {
     #[default]
@@ -95,6 +101,10 @@ pub enum OfferLists {
     Broken,
     /// The same, but the first page comes.
     BrokenLater,
+    /// The first page has everything and names a second one, which never comes.
+    StalledLater,
+    /// Every page has everything and names the same next one.
+    Repeating,
 }
 
 impl McpScript {
@@ -177,21 +187,42 @@ impl ScriptedMcpServer {
 
     /// The page `request` asks for of a list of resources, templates or prompts, which `all` gives with
     /// so many extra ones; an error without the capability and where the script wants one.
-    fn offer_page<T>(
+    async fn offer_page<T>(
         &self,
         list: &str,
         request: Option<PaginatedRequestParams>,
         all: impl FnOnce(usize) -> Vec<T>,
+        context: &RequestContext<RoleServer>,
     ) -> Result<(Vec<T>, Option<String>), ErrorData> {
         self.log.push(&format!("list {list}"));
         let refused = || ErrorData::invalid_request("not offered", None);
-        let extra = self.script.offers.ok_or_else(refused)?;
+        let all = all(self.script.offers.ok_or_else(refused)?);
+        self.page(self.script.lists, request, all, context).await
+    }
+
+    /// The page `request` asks for of the list `all`, with what is wrong with it.
+    async fn page<T>(
+        &self,
+        lists: OfferLists,
+        request: Option<PaginatedRequestParams>,
+        all: Vec<T>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<(Vec<T>, Option<String>), ErrorData> {
+        tokio::time::sleep(self.script.page_delay).await;
         let later = request.as_ref().is_some_and(|page| page.cursor.is_some());
-        match self.script.lists {
+        match lists {
             OfferLists::Empty => Ok((Vec::new(), None)),
             OfferLists::Broken => Err(offers::long_error()),
             OfferLists::BrokenLater if later => Err(offers::long_error()),
-            OfferLists::BrokenLater | OfferLists::Whole => Ok(offers::page(all(extra), request)),
+            OfferLists::StalledLater if later => {
+                self.never("list", context).await;
+                Err(offers::long_error())
+            }
+            OfferLists::StalledLater | OfferLists::Repeating => Ok((all, Some("next".to_owned()))),
+            OfferLists::BrokenLater | OfferLists::Whole => {
+                let size = self.script.page_size.unwrap_or(offers::PAGE);
+                Ok(offers::page(all, request, size))
+            }
         }
     }
 
@@ -302,13 +333,14 @@ impl ServerHandler for ScriptedMcpServer {
     async fn list_resources(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         let all = |extra| {
             let own = self.script.resources.iter().cloned();
             own.chain(offers::resources(extra)).collect()
         };
-        let (items, next) = self.offer_page("resources", request, all)?;
+        let page = self.offer_page("resources", request, all, &context);
+        let (items, next) = page.await?;
         let mut result = ListResourcesResult::with_all_items(items);
         result.next_cursor = next;
         Ok(result)
@@ -317,10 +349,13 @@ impl ServerHandler for ScriptedMcpServer {
     async fn list_resource_templates(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        let (items, _) = self.offer_page("templates", request, offers::templates)?;
-        Ok(ListResourceTemplatesResult::with_all_items(items))
+        let page = self.offer_page("templates", request, offers::templates, &context);
+        let (items, next) = page.await?;
+        let mut result = ListResourceTemplatesResult::with_all_items(items);
+        result.next_cursor = next;
+        Ok(result)
     }
 
     async fn read_resource(
@@ -338,13 +373,14 @@ impl ServerHandler for ScriptedMcpServer {
     async fn list_prompts(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
         let all = |extra| {
             let own = self.script.prompts.iter().cloned();
             own.chain(offers::prompts(extra)).collect()
         };
-        let (items, next) = self.offer_page("prompts", request, all)?;
+        let page = self.offer_page("prompts", request, all, &context);
+        let (items, next) = page.await?;
         let mut result = ListPromptsResult::with_all_items(items);
         result.next_cursor = next;
         Ok(result)
@@ -364,8 +400,8 @@ impl ServerHandler for ScriptedMcpServer {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         if let Some(message) = &self.script.list_error {
             return Err(ErrorData::internal_error(message.clone(), None));
@@ -373,7 +409,11 @@ impl ServerHandler for ScriptedMcpServer {
         if self.script.no_tools {
             return Err(ErrorData::method_not_found::<ListToolsRequestMethod>());
         }
-        Ok(ListToolsResult::with_all_items(self.tools()))
+        let page = self.page(self.script.tool_lists, request, self.tools(), &context);
+        let (items, next) = page.await?;
+        let mut result = ListToolsResult::with_all_items(items);
+        result.next_cursor = next;
+        Ok(result)
     }
 
     async fn call_tool(

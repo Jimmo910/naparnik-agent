@@ -96,6 +96,9 @@ impl Server {
         if self.lost_sign_in(&error, connection).await {
             return Ok(None);
         }
+        if let Some(texts) = self.why_not_renewed(&error) {
+            return Err(texts.into());
+        }
         if let Some(texts) = self.why_lost().await {
             return Err(texts.into());
         }

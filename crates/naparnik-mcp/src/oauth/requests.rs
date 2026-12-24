@@ -16,6 +16,7 @@ use rmcp::transport::auth::{
 };
 use serde_json::Value;
 
+use super::renewal::{Cause, Renewal};
 use super::{allowed, is_loopback};
 use crate::secrets::Secrets;
 use crate::server::install_tls_provider;
@@ -47,6 +48,16 @@ const RECEIVED_SECRETS: [&str; 5] = [
 ];
 /// What a server answers that does not know the client (RFC 6749, 5.2).
 const CLIENT_REFUSED: [&str; 2] = ["invalid_client", "unauthorized_client"];
+/// The other refusals of a refresh that the same request would get again. We send no `scope` with it, so
+/// `invalid_scope` is about the rights the token was given with. Only a new sign-in helps.
+const REFRESH_REFUSED: [&str; 4] = [
+    "invalid_request",
+    "invalid_scope",
+    "invalid_target",
+    "unsupported_grant_type",
+];
+/// The only refusal of a refresh that `rmcp` takes for one.
+const INVALID_GRANT: &str = "invalid_grant";
 
 /// Whether `error`, a code of an authorization server, is about the client and not about the user.
 pub(super) fn is_client_refused(error: &str) -> bool {
@@ -67,6 +78,7 @@ pub(super) struct GuardedHttp {
     policy: OAuthAddressPolicy,
     secrets: Secrets,
     client_refused: Arc<AtomicBool>,
+    renewal: Renewal,
 }
 
 impl GuardedHttp {
@@ -90,7 +102,14 @@ impl GuardedHttp {
             policy,
             secrets,
             client_refused: Arc::default(),
+            renewal: Renewal::default(),
         })
+    }
+
+    /// Notes in `renewal` why a refresh failed.
+    pub(super) fn noting(mut self, renewal: &Renewal) -> Self {
+        self.renewal = renewal.clone();
+        self
     }
 
     /// Set when the server has said that it does not know the client.
@@ -108,11 +127,44 @@ impl GuardedHttp {
         request: http::Request<Vec<u8>>,
     ) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
         let request = reqwest::Request::try_from(request)?;
+        let form = Form::of(&request);
+        if !form.is_refresh() {
+            return self.exchange(request, &form).await;
+        }
+        let _under_way = self.renewal.begin();
+        let answer = self.exchange(request, &form).await;
+        if let Some(cause) = self.no_token(&answer) {
+            self.renewal.failed(cause);
+        }
+        answer
+    }
+
+    /// Why `answer`, to a refresh, brings no token; `None`: it does, or the server refuses for good.
+    fn no_token(
+        &self,
+        answer: &Result<http::Response<Vec<u8>>, OAuthHttpClientError>,
+    ) -> Option<Cause> {
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => return Some(Cause::of(error.as_ref())),
+        };
+        let body: Value = serde_json::from_slice(answer.body()).unwrap_or_default();
+        if answer.status().is_success() {
+            return body["access_token"].is_null().then_some(Cause::Unusable);
+        }
+        let refused = body["error"] == INVALID_GRANT;
+        (!refused).then(|| Cause::answered(answer.status(), &body, &self.secrets))
+    }
+
+    async fn exchange(
+        &self,
+        request: reqwest::Request,
+        form: &Form,
+    ) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
         if !self.allows(request.url()) {
             return Err(text::unsafe_endpoint(request.url().as_str()).into());
         }
         let posted = request.method() == Method::POST;
-        let form = Form::of(&request);
         self.secrets.remember(form.secrets());
         let mut response = self.client.execute(request).await?;
         let status = response.status();
@@ -129,26 +181,29 @@ impl GuardedHttp {
             body = if status.is_success() {
                 without_other_fields(body)
             } else {
-                self.refusal(&body, &form)
+                self.refusal(&body, form)
             };
         }
         Ok(answer.body(body)?)
     }
 
     /// The answer `body`, an error, without the secrets the server quotes. That the client is unknown
-    /// is noted; `rmcp` takes it for a passing failure of a refresh, so there it reads that the tokens
-    /// are not accepted, which has the same end: the user signs in again.
+    /// is noted. `rmcp` takes that and the [`REFRESH_REFUSED`] for a passing failure of a refresh, so there
+    /// it reads that the tokens are not accepted, which has the same end: the user signs in again.
     fn refusal(&self, body: &[u8], form: &Form) -> Vec<u8> {
         let Ok(mut error) = serde_json::from_slice::<Value>(body) else {
             let clean = self.secrets.redact(&String::from_utf8_lossy(body));
             return clean.into_bytes();
         };
         mask(&mut error, &self.secrets);
-        if error["error"].as_str().is_some_and(is_client_refused) {
+        let code = error["error"].as_str().unwrap_or_default();
+        let of_client = is_client_refused(code);
+        let for_good = of_client || REFRESH_REFUSED.contains(&code);
+        if of_client {
             self.client_refused.store(true, Ordering::Relaxed);
-            if form.field("grant_type") == Some("refresh_token") {
-                error["error"] = "invalid_grant".into();
-            }
+        }
+        if for_good && form.is_refresh() {
+            error["error"] = INVALID_GRANT.into();
         }
         error.to_string().into_bytes()
     }
@@ -217,6 +272,10 @@ impl Form {
     fn field(&self, wanted: &str) -> Option<&str> {
         let found = self.fields.iter().find(|(name, _)| name == wanted);
         found.map(|(_, value)| value.as_str())
+    }
+
+    fn is_refresh(&self) -> bool {
+        self.field("grant_type") == Some("refresh_token")
     }
 
     fn secrets(&self) -> Vec<String> {
@@ -436,6 +495,15 @@ mod tests {
         let refresh = request("grant_type=refresh_token&refresh_token=fake-refresh");
         let refused = br#"{"error":"invalid_grant"}"#;
         assert_eq!(http.refusal(unknown, &refresh), refused);
+        for code in REFRESH_REFUSED {
+            let answer = format!(r#"{{"error":"{code}"}}"#).into_bytes();
+            assert_eq!(http.refusal(&answer, &refresh), refused, "{code}");
+            assert_eq!(http.refusal(&answer, &exchange), answer, "{code}");
+        }
+        for passing in ["server_error", "temporarily_unavailable"] {
+            let answer = format!(r#"{{"error":"{passing}"}}"#).into_bytes();
+            assert_eq!(http.refusal(&answer, &refresh), answer, "{passing}");
+        }
         assert_eq!(http.refusal(b"<html>", &refresh), b"<html>");
         let received = received_secrets(br#"{"client_id":"c","client_secret":"fake-secret"}"#);
         assert_eq!(received, ["fake-secret"]);

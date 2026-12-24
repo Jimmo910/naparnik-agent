@@ -17,6 +17,7 @@ use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use process_wrap::tokio::{CreationFlags, JobObject};
 use tokio::process::Command;
 
+use crate::oauth::Cause;
 use crate::server::{ChildGuard, Server, StartContext};
 use crate::stderr::Stderr;
 use crate::{model_text, text};
@@ -34,6 +35,8 @@ pub(crate) struct Problem {
     pub(crate) screen: String,
     /// The user has to sign in to the server first.
     pub(crate) sign_in: bool,
+    /// The stored sign-in could not be renewed for now: the next connection may be made with it.
+    pub(crate) not_renewed: bool,
 }
 
 impl Problem {
@@ -42,6 +45,26 @@ impl Problem {
             model,
             screen,
             sign_in: false,
+            not_renewed: false,
+        }
+    }
+
+    /// The start timeout of `secs` seconds is over.
+    pub(crate) fn start_timeout(secs: u64) -> Self {
+        Self::new(
+            model_text::START_TIMEOUT.to_owned(),
+            text::start_timeout(secs),
+        )
+    }
+
+    /// The sign-in to `server` could not be renewed because of `cause`, which may pass.
+    pub(crate) fn not_renewed(server: &str, cause: &Cause) -> Self {
+        Self {
+            not_renewed: true,
+            ..Self::new(
+                model_text::not_renewed(server, &cause.for_model()),
+                text::not_renewed(server, &cause.for_screen()),
+            )
         }
     }
 
@@ -51,6 +74,7 @@ impl Problem {
             model: model_text::needs_sign_in(server),
             screen: format!("{} {server}: {}", text::SERVER, text::needs_sign_in(server)),
             sign_in: true,
+            not_renewed: false,
         }
     }
 }

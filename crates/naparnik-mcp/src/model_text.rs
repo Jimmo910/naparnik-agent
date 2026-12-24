@@ -115,6 +115,20 @@ pub(crate) fn needs_sign_in(server: &str) -> String {
     )
 }
 
+/// The sign-in could not be renewed because of `why`, which may pass.
+pub(crate) fn not_renewed(server: &str, why: &str) -> String {
+    format!(
+        "{SERVER} {server}: the sign-in to it could not be renewed ({why}); the call was not made. A later \
+         call may work. If this repeats, only the user can help, with the command /mcp login {server}: \
+         tell them and go on without this tool"
+    )
+}
+
+pub(crate) const AUTH_UNREACHABLE: &str = "no connection to the authorization server";
+pub(crate) const AUTH_SILENT: &str = "the authorization server did not answer in time";
+pub(crate) const AUTH_ANSWERED: &str = "the authorization server answered with an error:";
+pub(crate) const AUTH_UNUSABLE: &str = "the answer of the authorization server cannot be used";
+
 /// The sign-in ended while the call ran.
 pub(crate) fn signed_out(server: &str) -> String {
     format!(

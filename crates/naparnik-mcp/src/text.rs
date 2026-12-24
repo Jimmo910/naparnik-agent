@@ -63,6 +63,11 @@ pub(crate) const NO_PROMPT_LIST: &str = "не удалось получить с
 pub(crate) const PART_OF_RESOURCES: &str = "список ресурсов неполный";
 pub(crate) const PART_OF_TEMPLATES: &str = "список шаблонов адресов неполный";
 pub(crate) const PART_OF_PROMPTS: &str = "список запросов неполный";
+pub(crate) const PART_OF_TOOLS: &str = "список инструментов неполный";
+/// Why it is not whole: each page came in time, all of them did not.
+pub(crate) const LIST_NOT_IN_TIME: &str = "сервер не успел передать его целиком";
+/// In place of the first lists, while they are read.
+pub(crate) const LISTS_TO_COME: &str = "списки ресурсов и запросов ещё читаются, итог покажет /mcp";
 /// A mention of a resource of a server that has none.
 pub(crate) const NO_RESOURCES: &str =
     "у этого сервера нет ресурсов или он не подключён (состояние покажет /mcp)";
@@ -73,6 +78,9 @@ pub(crate) const EMPTY_PROMPT: &str = "сервер вернул пустой з
 
 pub(crate) fn no_list_in(secs: u64) -> String {
     format!("сервер не ответил за {secs} с")
+}
+pub(crate) fn endless_list(pages: usize) -> String {
+    format!("сервер не закончил его за {pages} страниц")
 }
 pub(crate) fn resources_cut(resources: usize, templates: usize) -> String {
     format!(
@@ -149,6 +157,16 @@ pub(crate) fn signed_out(server: &str) -> String {
          неизвестно. Войти снова: /mcp login {server}"
     )
 }
+/// The sign-in could not be renewed because of `why`, which may pass.
+pub(crate) fn not_renewed(server: &str, why: &str) -> String {
+    format!(
+        "не удалось обновить вход: {why}. Если это повторится, войдите заново: /mcp login {server}"
+    )
+}
+pub(crate) const AUTH_UNREACHABLE: &str = "нет связи с сервером авторизации";
+pub(crate) const AUTH_SILENT: &str = "сервер авторизации не ответил вовремя";
+pub(crate) const AUTH_ANSWERED: &str = "сервер авторизации ответил ошибкой:";
+pub(crate) const AUTH_UNUSABLE: &str = "ответ сервера авторизации не подходит";
 // Why a server that refused the program (401) cannot be signed in to.
 pub(crate) const NOT_LET_IN: &str = "сервер не пустил программу (401)";
 pub(crate) const NOT_LET_IN_NO_OAUTH: &str = "сервер не пустил программу (401), а вход через браузер не \

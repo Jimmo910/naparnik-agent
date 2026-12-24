@@ -15,8 +15,8 @@ use naparnik_mcp::{McpManager, McpServerState, SignInError, SignedIn, SignedOut}
 use naparnik_testkit::mcp::McpScript;
 use naparnik_testkit::mcp::offers::SLOW_RESOURCE;
 use naparnik_testkit::oauth::{
-    Answers, Challenge, Metadata, OAuthMcpServer, OAuthScript, Registration, answer_of_the_user,
-    browse, get,
+    Answers, Challenge, Metadata, OAuthMcpServer, OAuthScript, Refresh, Registration,
+    answer_of_the_user, browse, get,
 };
 use serde_json::json;
 use sign_in::{call, echo, echo_tool, prepare, prepare_all, server, sign_in, sign_in_with, start};
@@ -435,6 +435,132 @@ async fn a_rejected_refresh_asks_for_a_sign_in_and_removes_nothing() {
     assert!(out.text.contains("/mcp login demo"), "{}", out.text);
     assert_eq!(state(&manager), needs_sign_in());
     manager.shutdown().await;
+}
+
+/// `text` is one line that says that the sign-in was not renewed, why and what helps, in our words.
+fn assert_not_renewed(text: &str, begin: &str, why: &str) {
+    for part in [begin, why, "/mcp login demo"] {
+        assert!(text.contains(part), "no {part}: {text}");
+    }
+    for inner in ["rmcp", "Transport", "OAuth token refresh", "\n", "\u{1b}"] {
+        assert!(!text.contains(inner), "{inner:?}: {text}");
+    }
+}
+
+/// The authorization server fails for a while: the sign-in stays, the call says what happened, and each
+/// call asks once more until the server is well again.
+#[tokio::test]
+async fn a_refresh_that_fails_for_now_is_tried_by_the_next_call() {
+    let later = "try again \\x1b[31mlater";
+    let internal = format!("HTTP 500: server_error: {later}");
+    let busy = format!("HTTP 503: temporarily_unavailable: {later}");
+    for (refresh, screen, model) in [
+        (Refresh::Fails(500, "server_error"), &*internal, &*internal),
+        (Refresh::Fails(503, "temporarily_unavailable"), &busy, &busy),
+        (
+            Refresh::Dropped,
+            "нет связи с сервером авторизации",
+            "no connection to the authorization server",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (site, manager) = with_offers(tmp.path()).await;
+        let before = stored(tmp.path());
+        site.expire_access();
+        site.script(|script| script.refresh = refresh);
+        for times in 1..=5 {
+            let out = echo(&manager).await;
+            assert_eq!(out.status, ToolOutcome::Error);
+            assert_not_renewed(&out.text, "could not be renewed", model);
+            let shown = out.display.unwrap();
+            assert_not_renewed(&shown, "сервер MCP demo: не удалось обновить вход", screen);
+            if refresh != Refresh::Dropped {
+                assert_eq!(count(&site, "token refresh_token"), times);
+            }
+        }
+        let read = manager.offers().attach("@demo:memo://readme", 1000).await;
+        assert!(read.text.contains("could not be renewed"), "{read:?}");
+        assert_eq!(count(&site, "call echo"), 0);
+        assert_eq!(state(&manager), McpServerState::Running);
+        assert_eq!(stored(tmp.path()), before);
+
+        site.script(|script| script.refresh = Refresh::Normally);
+        assert_eq!(echo(&manager).await.status, ToolOutcome::Ok);
+    }
+}
+
+/// The same when a session starts with a token that is over: `/mcp` connects later, without a sign-in.
+#[tokio::test]
+async fn a_start_without_a_fresh_token_is_made_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        expires_in: 0,
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let mut config = server("demo", &site.url, None);
+    let first = start(config.clone(), tmp.path()).await;
+    sign_in(&first).await.unwrap();
+    first.shutdown().await;
+    config.startup_timeout = Duration::from_secs(3);
+    for (refresh, silent, why) in [
+        (Refresh::Fails(500, "server_error"), false, "HTTP 500"),
+        (Refresh::Dropped, false, "нет связи"),
+        (Refresh::Normally, true, "не ответил вовремя"),
+    ] {
+        let before = stored(tmp.path());
+        site.script(|script| {
+            script.refresh = refresh;
+            script.tokens_wait = silent;
+        });
+        let session = start(config.clone(), tmp.path()).await;
+        let McpServerState::Failed(shown) = state(&session) else {
+            panic!("{:?}", state(&session));
+        };
+        assert_not_renewed(&shown, "не удалось обновить вход", why);
+        assert_eq!(stored(tmp.path()), before);
+        session.pick_up_sign_ins().await;
+        assert!(matches!(state(&session), McpServerState::Failed(_)));
+
+        // The server hears that nobody waits for the last answer.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        site.script(|script| {
+            script.refresh = Refresh::Normally;
+            script.tokens_wait = false;
+        });
+        session.pick_up_sign_ins().await;
+        assert_eq!(state(&session), McpServerState::Running, "{why}");
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        session.shutdown().await;
+    }
+    assert_eq!(count(&site, "token authorization_code"), 1);
+}
+
+/// What the same request would get again is no passing failure: only a sign-in helps. The old one stays
+/// until then.
+#[tokio::test]
+async fn a_refresh_refused_for_good_asks_for_a_sign_in() {
+    for error in [
+        "invalid_grant",
+        "invalid_client",
+        "unauthorized_client",
+        "invalid_request",
+        "invalid_scope",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = site().await;
+        let manager = start(server("demo", &site.url, None), tmp.path()).await;
+        sign_in(&manager).await.unwrap();
+        site.expire_access();
+        site.script(|script| script.refresh = Refresh::Fails(400, error));
+        let out = echo(&manager).await;
+        assert!(out.text.contains("/mcp login demo"), "{}", out.text);
+        assert_eq!(state(&manager), needs_sign_in(), "{error}");
+        assert_eq!(stored(tmp.path()).len(), 1);
+        assert_eq!(count(&site, "token refresh_token"), 1, "{error}");
+        sign_in(&manager).await.unwrap();
+        assert_eq!(echo(&manager).await.status, ToolOutcome::Ok, "{error}");
+    }
 }
 
 #[tokio::test]
