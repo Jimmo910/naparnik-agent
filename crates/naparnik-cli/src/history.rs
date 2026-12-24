@@ -108,7 +108,7 @@ pub fn one_line(text: &str, max: usize) -> String {
 pub fn heading(s: &JournalSummary) -> String {
     let first = || s.first_user_message.as_deref().map(named_files);
     let unread = || {
-        s.message_unread()
+        s.message_unread
             .then(|| text::SESSION_LONG_START.to_owned())
     };
     let name = s.title().map(str::to_owned).or_else(first).or_else(unread);
@@ -294,6 +294,7 @@ mod tests {
             first_user_message: first.map(str::to_owned),
             turns,
             turns_complete: true,
+            message_unread: false,
             last_state: None,
             path: PathBuf::from("/x.jsonl"),
             modified: SystemTime::now(),
@@ -480,6 +481,8 @@ mod tests {
         let mut old = summary("a1", None, 0);
         assert_eq!(heading(&old), "");
         old.turns_complete = false;
+        assert_eq!(heading(&old), "");
+        old.message_unread = true;
         assert!(label(&old).ends_with(text::SESSION_LONG_START));
         assert!(table(&[old]).contains(text::SESSION_LONG_START));
     }

@@ -7,9 +7,10 @@ use super::reader::{JournalRecord, Line, parse_line};
 use crate::prompts::{named_files, shown};
 use crate::protocol::{Event, Op};
 
-/// A message of more bytes than this has its beginning in front of it. Even with every character
-/// escaped a shorter one fits into [`SUMMARY_HEAD_BYTES`](super::SUMMARY_HEAD_BYTES), so the lists
-/// read it whole.
+/// A message of more bytes than this has its beginning in front of it. A shorter one takes at most
+/// 192 KiB with every character escaped, so the lists, which read
+/// [`SUMMARY_HEAD_BYTES`](super::SUMMARY_HEAD_BYTES), have it whole only if it starts within about
+/// the first 64 KiB of the journal. One that starts further may be cut.
 const LONG_MESSAGE_BYTES: usize = 32 * 1024;
 /// How many characters of a long message stand in front of it.
 const BEGINS_CHARS: usize = 200;
@@ -40,6 +41,16 @@ pub(super) fn beginning_in(cut: &[u8]) -> Option<String> {
     start.push(b'}');
     let start: Start = serde_json::from_slice(&start).ok()?;
     Some(start.begins)
+}
+
+/// `true` if the line `cut` is a `user_input` op with nothing between `ts` and `op`, so without a
+/// [`beginning`] in front of it.
+pub(super) fn is_input_without_beginning(cut: &[u8]) -> bool {
+    // The writer puts the fields, and the tag of the op, in this order.
+    const OP: &[u8] = b",\"op\":{\"type\":\"user_input\",";
+    let ts = cut.strip_prefix(b"{\"ts\":\"");
+    let after_ts = ts.and_then(|rest| rest.splitn(2, |b| *b == b'"').nth(1));
+    after_ts.is_some_and(|rest| rest.starts_with(OP))
 }
 
 /// The message whose `UserMessage` is after the part read of a journal, because the message is

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::*;
-use crate::protocol::{Decision, ToolCallInfo};
+use crate::protocol::{CallStatus, Decision, ToolCallInfo};
 
 const ID_A: &str = "20261201T080000Z-aaaaaa";
 const ID_B: &str = "20261210T080000Z-bbbbbb";
@@ -969,7 +969,7 @@ fn a_very_long_first_message_is_found_in_the_part_read() {
         assert!(reader.read <= SUMMARY_HEAD_BYTES + SUMMARY_TAIL_BYTES);
         assert_eq!(first(&summary), expected, "{lines} {old}");
         assert_eq!((summary.turns, summary.turns_complete), (turns, false));
-        assert_eq!(summary.message_unread(), turns == 0);
+        assert_eq!(summary.message_unread, turns == 0, "{lines} {old}");
         // The message itself is whole, and nothing in the journal is a warning.
         let journal = read_journal(&path).unwrap();
         assert!(journal.warnings.is_empty(), "{:?}", journal.warnings);
@@ -1007,6 +1007,31 @@ fn a_long_message_that_was_refused_is_not_the_first() {
     let message = "x".repeat(usize::try_from(SUMMARY_HEAD_BYTES).unwrap());
     w.event(&Event::Warning { message }).unwrap();
     let summary = summarize(w.path().unwrap()).unwrap();
+    assert!(!summary.message_unread);
+    assert_eq!((summary.turns, summary.first_user_message), (0, None));
+}
+
+/// The part read has no message, but not because a message is long.
+#[test]
+fn a_long_output_of_a_command_is_not_a_long_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p")).unwrap();
+    let command = "cat big.log".to_owned();
+    w.op(&Op::UserCommand { command }).unwrap();
+    w.event(&Event::TurnStarted).unwrap();
+    w.event(&Event::ToolCallFinished {
+        call_id: "c1".into(),
+        status: CallStatus::Ok,
+        output_preview: "x".repeat(usize::try_from(SUMMARY_HEAD_BYTES).unwrap()),
+        missing: false,
+    })
+    .unwrap();
+    let text = "Что в журнале?".to_owned();
+    w.op(&Op::UserInput { text: text.clone() }).unwrap();
+    w.event(&Event::UserMessage { text }).unwrap();
+    let summary = summarize(w.path().unwrap()).unwrap();
+    assert!(!summary.turns_complete);
+    assert!(!summary.message_unread);
     assert_eq!((summary.turns, summary.first_user_message), (0, None));
 }
 

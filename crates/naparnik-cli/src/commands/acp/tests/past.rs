@@ -326,7 +326,8 @@ fn the_list_has_a_session_with_a_very_long_first_message() {
     let place = Place::new();
     let id = place.save(&place.project(), BASE, &[]);
     let path = place.journal(&id);
-    let op = json!({"ts": "2026-12-18T10:20:30.045Z", "op": Op::UserInput { text: text.clone() }});
+    let op = serde_json::to_string(&Op::UserInput { text: text.clone() }).unwrap();
+    let op = format!(r#"{{"ts":"2026-12-18T10:20:30.045Z","op":{op}}}"#);
     let journal = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{journal}{op}\n")).unwrap();
     let mut writer = JournalWriter::append(&path).unwrap();
