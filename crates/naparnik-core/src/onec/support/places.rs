@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::super::{CONFIGURATION_XML, DumpFormat, display_path, label};
+use crate::names::file_key;
 
 pub(super) const EXT: &str = "Ext";
 
@@ -60,8 +61,25 @@ pub const METADATA_DIRS: &[&str] = &[
     "XDTOPackages",
 ];
 
+/// The directories inside that of an object with objects of their own.
+const PARTS: [&str; 9] = [
+    "Commands",
+    "Cubes",
+    "DimensionTables",
+    "Forms",
+    "Functions",
+    "Recalculations",
+    "Subsystems",
+    "Tables",
+    "Templates",
+];
+
+/// Some file system may take `part` for `name`.
 pub(super) fn is_named(part: Option<&OsStr>, name: &str) -> bool {
-    part.is_some_and(|part| part.eq_ignore_ascii_case(name))
+    part.is_some_and(|part| {
+        part.eq_ignore_ascii_case(name)
+            || (!part.is_ascii() && file_key(&part.to_string_lossy()) == file_key(name))
+    })
 }
 
 /// The first part of `path` below `root`.
@@ -117,17 +135,6 @@ pub(super) fn object_dirs(file: &Path, root: &Path, format: DumpFormat) -> Vec<P
 /// else lies in the directories of a dump, but in the root of a repository a directory of the
 /// project may be called like one of them: `tasks/2026/plan.md`, `Reports/Sales/readme.md`.
 pub(super) fn is_of_object(file: &Path, root: &Path, format: DumpFormat) -> bool {
-    const PARTS: [&str; 9] = [
-        "Commands",
-        "Cubes",
-        "DimensionTables",
-        "Forms",
-        "Functions",
-        "Recalculations",
-        "Subsystems",
-        "Tables",
-        "Templates",
-    ];
     let inside = file.strip_prefix(root).unwrap_or(Path::new(""));
     let parts: Vec<&OsStr> = inside.iter().collect();
     let [_, _, rest @ ..] = parts.as_slice() else {
@@ -138,11 +145,18 @@ pub(super) fn is_of_object(file: &Path, root: &Path, format: DumpFormat) -> bool
     }
     let (pairs, single) = rest.as_chunks::<2>();
     let ext = pairs.iter().any(|[dir, _]| is_named(Some(dir), EXT));
-    let described = pairs.last().is_none_or(|[collection, _]| {
-        let mut known = PARTS.iter();
-        known.any(|part| is_named(Some(collection), part))
-    });
+    let described = pairs.last();
+    let described = described.is_none_or(|[collection, _]| is_part_collection(Some(collection)));
     ext || (described && single.is_empty() && is_named(file.extension(), "xml"))
+}
+
+fn is_part_collection(name: Option<&OsStr>) -> bool {
+    PARTS.iter().any(|part| is_named(name, part))
+}
+
+/// The directory `dir`, inside that of an object, is where an object of its own would be.
+pub(super) fn is_of_parts(dir: &Path) -> bool {
+    is_part_collection(dir.parent().and_then(Path::file_name))
 }
 
 /// The class of the objects in `collection`, one of [`METADATA_DIRS`], as descriptions call it.

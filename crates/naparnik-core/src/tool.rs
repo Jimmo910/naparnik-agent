@@ -370,7 +370,8 @@ pub trait Tool: Send + Sync {
     /// What the call with these arguments may change.
     fn risk(&self, args: &Value, ctx: &ToolContext) -> Risk;
 
-    /// Paths the call reads or writes, for the path guard. Default: none.
+    /// Paths the call reads or writes, for the path guard. Of an edit they are asked for again right
+    /// before it runs. Default: none.
     fn paths(&self, _args: &Value, _ctx: &ToolContext) -> Vec<PathAccess> {
         Vec::new()
     }
@@ -400,6 +401,13 @@ pub trait Tool: Send + Sync {
     /// Quick, never blocks the engine. Default: `None`.
     fn must_ask(&self, _args: &Value, _ctx: &ToolContext) -> Option<String> {
         None
+    }
+
+    /// What the call would do is not known yet, but an earlier call of the same message may still
+    /// settle it (the patch of an agent that has not run). Such a call is decided, and asked about,
+    /// when its turn to run comes, not with the other calls. Default: no.
+    fn waits_for_earlier(&self, _args: &Value, _ctx: &ToolContext) -> bool {
+        false
     }
 
     /// The call starts an agent: the question about it offers more answers. Default: `None`.

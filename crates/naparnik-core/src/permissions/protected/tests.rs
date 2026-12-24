@@ -25,6 +25,40 @@ fn a_name_is_taken_as_the_os_takes_it() {
     assert_eq!(opened(Path::new("../a/..."), true), Path::new("../a/..."));
 }
 
+/// Windows takes `..` out of the text of a path, Unix goes up from where the link before it leads.
+#[test]
+fn dots_after_a_link_are_taken_as_the_os_takes_them() {
+    for (typed, opened) in [
+        ("/a/link/../b", "/a/b"),
+        ("/a/./b/../../c", "/c"),
+        ("/../b", "/b"),
+        ("/a/b", "/a/b"),
+    ] {
+        let found = |windows| without_dots(PathBuf::from(typed), windows);
+        assert_eq!(found(true), Path::new(opened), "{typed}");
+        assert_eq!(found(false), Path::new(typed));
+    }
+
+    let place = place();
+    let project = place.project();
+    // Without the prefix under which Windows takes the names as they are, as a session has it.
+    let plain = |path: &Path| {
+        let text = path.to_str().unwrap();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    };
+    let (target, cwd) = (plain(&place.base.join("other")), plain(&project));
+    naparnik_testkit::link_dir(&target, &cwd.join("link")).unwrap();
+    let typed = Path::new("link/../new.txt");
+    fs::write(cwd.join(typed), "x").unwrap();
+    let written = if cfg!(windows) {
+        project.join("new.txt")
+    } else {
+        place.base.join("new.txt")
+    };
+    assert!(written.exists());
+    assert_eq!(resolve_path(typed, &cwd), written);
+}
+
 struct Place {
     _tmp: tempfile::TempDir,
     base: PathBuf,

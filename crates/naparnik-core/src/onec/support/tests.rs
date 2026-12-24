@@ -4,6 +4,8 @@ use super::*;
 #[cfg(test)]
 mod edt;
 #[cfg(test)]
+mod lost;
+#[cfg(test)]
 mod parts;
 
 const CONFIGURATION: u32 = 1;

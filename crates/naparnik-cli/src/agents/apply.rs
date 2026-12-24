@@ -21,6 +21,11 @@ impl ApplyAgentPatch {
     fn record(&self, args: &Value) -> Option<Record> {
         self.0.load(args.get("agent")?.as_str()?.trim())
     }
+
+    fn no_patch(&self) -> ToolOutput {
+        let known: Vec<String> = self.0.unapplied().into_iter().map(|r| r.agent).collect();
+        ToolOutput::error(model_text::no_patch(&known)).with_display(text::NO_PATCH)
+    }
 }
 
 /// Where git puts the files of a patch now: the top of the repository of the session's project.
@@ -135,6 +140,16 @@ impl Tool for ApplyAgentPatch {
             .collect()
     }
 
+    /// The agent may be started by the same message: what its patch changes is not known before it
+    /// is there, and a decision about no files would let it in unseen.
+    fn waits_for_earlier(&self, args: &Value, _ctx: &ToolContext) -> bool {
+        self.record(args).is_none()
+    }
+
+    async fn precheck(&self, args: &Value, _ctx: &ToolContext) -> Option<ToolOutput> {
+        self.record(args).is_none().then(|| self.no_patch())
+    }
+
     fn must_ask(&self, args: &Value, ctx: &ToolContext) -> Option<String> {
         let record = self.record(args).filter(|record| !record.applied)?;
         made_elsewhere(&record, ctx).map(text::made_elsewhere)
@@ -155,8 +170,7 @@ impl Tool for ApplyAgentPatch {
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let Some(record) = self.record(&args) else {
-            let known: Vec<String> = self.0.unapplied().into_iter().map(|r| r.agent).collect();
-            return ToolOutput::error(model_text::no_patch(&known)).with_display(text::NO_PATCH);
+            return self.no_patch();
         };
         if record.applied {
             return ToolOutput::error(model_text::ALREADY_APPLIED)

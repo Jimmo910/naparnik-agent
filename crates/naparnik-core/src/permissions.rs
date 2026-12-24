@@ -85,7 +85,8 @@
 //!
 //! A path is resolved against the call's working directory and walked component by component:
 //! after each component the path so far is canonicalised if it exists (so symlinks are followed
-//! before a later `..` is applied, as the OS does), the rest is kept lexically. The result is
+//! before a later `..` is applied, as the OS does; Windows takes `..` out of the text first, and so
+//! does the guard there), the rest is kept lexically. The result is
 //! compared with the canonicalised project root by whole components (on Windows ignoring case,
 //! `/` vs `\` and the `\\?\` prefix that `canonicalize` adds). A protected path (a key file, a home
 //! secret) is compared ignoring case on macOS too, and a link that lies in one is refused even

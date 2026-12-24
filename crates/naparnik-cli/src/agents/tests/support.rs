@@ -2,7 +2,7 @@
 
 #![cfg(test)]
 
-use super::code::{calls, coder, git, repository, write};
+use super::code::{apply, calls, coder, git, repository, write};
 use super::*;
 
 const CONFIGURATION: &str = "00000000-0000-4000-8000-000000000001";
@@ -17,6 +17,12 @@ const EDITABLE_MODULE: &str = "Catalogs/Stores/Ext/ObjectModule.bsl";
 
 /// Commits a dump whose catalog `Goods` is locked and `Stores` editable to the repository at `root`.
 pub(super) fn locked_dump(root: &std::path::Path) {
+    write_dump(root);
+    git(root, &["add", "Ext", "Catalogs", "Configuration.xml"]);
+    git(root, &["commit", "-q", "-m", "dump"]);
+}
+
+fn write_dump(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("Ext")).unwrap();
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     for (dir, name, class, id) in [
@@ -35,8 +41,6 @@ pub(super) fn locked_dump(root: &std::path::Path) {
          1,0,{EDITABLE},0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}}"
     );
     std::fs::write(root.join("Ext/ParentConfigurations.bin"), support).unwrap();
-    git(root, &["add", "Ext", "Catalogs", "Configuration.xml"]);
-    git(root, &["commit", "-q", "-m", "dump"]);
 }
 
 #[tokio::test]
@@ -77,5 +81,38 @@ async fn an_agent_asks_about_a_locked_object_and_its_patch_does_not_ask_again() 
     for (module, text) in [(MODULE, "x\n"), (EDITABLE_MODULE, "y\n")] {
         let written = std::fs::read_to_string(session.root().join(module)).unwrap();
         assert_eq!(written, text);
+    }
+}
+
+/// One message starts the agent and applies its patch, which is not there yet when the calls are
+/// decided. The agent does not see the locks: git does not track the support file.
+#[tokio::test]
+async fn a_patch_made_by_the_same_message_is_asked_about() {
+    for allowed in [false, true] {
+        let tmp = repository();
+        let root = tmp.path().join("proj");
+        write_dump(&root);
+        git(&root, &["add", "Catalogs", "Configuration.xml"]);
+        git(&root, &["commit", "-q", "-m", "dump"]);
+        let both = calls(vec![coder("c1", "task-1"), apply("p1", "agent-1")]);
+        let agent = vec![calls(vec![write("w1", MODULE, "x\n")]), say("Сделал.")];
+        let fake = Fake::new(vec![(PARENT, vec![both, say("Итог.")]), ("task-1", agent)]);
+        let options = Options {
+            consent: Some(AgentConsent::WithoutSandbox),
+            ..Options::default()
+        };
+        let mut session = Session::start_in(tmp, fake, &options);
+        let (decision, expected) = if allowed {
+            (Decision::Allow, ToolStatus::Ok)
+        } else {
+            (no(), ToolStatus::Rejected)
+        };
+        let asked = session.asked(decision).await;
+        let why = "объект на поддержке поставщика и на замке: Catalogs/Goods.";
+        assert!(asked.reason.contains(why), "{}", asked.reason);
+        assert!(asked.preview.is_some_and(|diff| diff.contains("+x")));
+        assert_eq!(questions(&session.turn().await), 0);
+        assert_eq!(session.fake.results(PARENT, 0)[1].status, expected);
+        assert_eq!(root.join(MODULE).exists(), allowed);
     }
 }

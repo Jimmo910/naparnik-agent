@@ -1,6 +1,7 @@
 //! Policy and approval of one client tool call: from the model's call to a [`Run`] (or a
 //! rejection). The question carries the tool's [`Tool::preview`] of the call.
 
+mod in_order;
 mod only_reads;
 mod vendor_lock;
 
@@ -17,7 +18,8 @@ use crate::protocol::{AgentQuestion, ApprovalKind, Decision, Event, Risk, ToolKi
 use crate::refusal::Note;
 use crate::tool::{PathAccess, Tool, ToolContext};
 use crate::{danger, model_text, text};
-use vendor_lock::refused_texts;
+pub(super) use in_order::{Edit, Planned};
+use vendor_lock::{Seen, refused_texts};
 
 /// The call being decided, with what the tool said about it.
 struct Asked<'a> {
@@ -69,7 +71,6 @@ impl State {
         let summary = tool.summary(&args, ctx);
         let paths = tool.paths(&args, ctx);
         self.touch(&call.id, &paths);
-        let writes = paths.iter().any(|p| matches!(p, PathAccess::Write(_)));
         self.emit(Event::ToolCallStarted {
             call_id: call.id.clone(),
             name: call.name.clone(),
@@ -79,8 +80,8 @@ impl State {
         // Before the decision: the policy may change meanwhile.
         let failed = self.race(tool.precheck(&args, ctx)).await?;
         let decided_as = tool.decided_as(&args);
-        let name = decided_as.as_deref().unwrap_or(&call.name);
-        let decision = self.decide_call(name, risk, &summary, &paths);
+        let name = decided_as.unwrap_or_else(|| call.name.clone());
+        let decision = self.decide_call(&name, risk, &summary, &paths);
         if let Some(output) = failed
             && !matches!(decision, PolicyDecision::Deny { .. })
         {
@@ -88,13 +89,31 @@ impl State {
             self.finish(&call.id, ToolStatus::Error, text, shown);
             return Ok(None);
         }
-        if let Some(refusal) = self.client_hook_refusal(&decision, name, &args).await? {
+        if let Some(refusal) = self.client_hook_refusal(&decision, &name, &args).await? {
             self.reject(&call.id, refusal, stats);
             return Ok(None);
         }
+        self.decide_effect(call, tool, args, ctx, stats).await
+    }
+
+    /// Decides about what the call would do now, with the questions it needs; `Some` if it may run.
+    async fn decide_effect(
+        &mut self,
+        call: &ToolCall,
+        tool: Arc<dyn Tool>,
+        args: Value,
+        ctx: &ToolContext,
+        stats: &mut TurnStats,
+    ) -> Result<Option<Run>, Stop> {
+        let risk = tool.risk(&args, ctx);
+        let summary = tool.summary(&args, ctx);
+        let paths = tool.paths(&args, ctx);
+        let decided_as = tool.decided_as(&args);
+        let name = decided_as.as_deref().unwrap_or(&call.name);
+        let writes = paths.iter().any(|p| matches!(p, PathAccess::Write(_)));
         let changes = written_files(risk, paths.clone());
-        let locked = self.locked_objects(&changes).await?;
-        // The mode may have changed while the hooks ran.
+        let Seen { targets, locked } = self.look_at(changes.clone()).await?;
+        // After what was waited for: the mode may have changed meanwhile.
         let decision = self.decide_call(name, risk, &summary, &paths);
         let own_question = tool.must_ask(&args, ctx);
         let must_ask = own_question.is_some();
@@ -143,12 +162,18 @@ impl State {
                 None,
             ) => self.ask_tool(&asked, reason, reads_outside, stats).await?,
         };
+        let edit = (risk == Risk::Edit).then(|| Edit {
+            call: call.clone(),
+            tool: Arc::clone(&tool),
+            targets,
+        });
         Ok(allowed.then(|| Run {
             call_id: call.id.clone(),
             args,
             concurrent: (risk == Risk::ReadOnly && !writes) || tool.parallel(),
             unsandboxed,
             changes,
+            edit,
             tool: self.hooked(name, tool),
         }))
     }
