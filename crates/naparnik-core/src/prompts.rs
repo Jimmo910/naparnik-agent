@@ -129,11 +129,15 @@ fn file_at(message: &str, start: usize) -> Option<Attached<'_>> {
     })
 }
 
-/// The message without what [`schema_task`] put after the task.
+/// The message without what [`schema_task`] put after the task. A mark with the closing mark of a
+/// file after it is a part of that file's text.
 fn without_schema(message: &str) -> &str {
-    message
-        .rsplit_once(model_text::SCHEMA_MARK)
-        .map_or(message, |(task, _)| task)
+    let outside_files = |at: &usize| {
+        let rest = message.get(*at..).unwrap_or_default();
+        !rest.contains(model_text::FILE_CLOSE)
+    };
+    let mark = message.rfind(model_text::SCHEMA_MARK).filter(outside_files);
+    mark.and_then(|at| message.get(..at)).unwrap_or(message)
 }
 
 /// The line shown for a command's or a repair's message; `None` for any other text.

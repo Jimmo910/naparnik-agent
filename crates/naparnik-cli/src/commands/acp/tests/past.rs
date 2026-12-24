@@ -305,6 +305,27 @@ fn a_history_names_an_attached_file_and_keeps_the_question() {
     assert_eq!(title, "[вложение garden.txt] Сколько груш в файле?");
 }
 
+/// The mark of the schema of `exec --output-schema` inside a file does not cut the message there.
+#[test]
+fn a_file_with_the_schema_mark_is_still_named_only() {
+    let named = "[вложение garden.txt] Сколько груш?";
+    // The second file ends with the line of the mark: its line break begins the closing mark.
+    for text in [
+        "3 груши\n\n[naparnik output schema]\n5 слив",
+        "3 груши\n\n[naparnik output schema]",
+    ] {
+        let place = Place::new();
+        let file = naparnik_core::attached_file("/p/garden.txt", text);
+        let events = [user(&format!("{file} Сколько груш?"))];
+        let id = place.save(&place.project(), "https://example.invalid", &events);
+        let journal = read_journal(&place.journal(&id)).unwrap();
+        let updates = replay(&journal, &place.project(), MAX_HISTORY);
+        assert_eq!(updates[0]["content"]["text"], named, "{text:?}");
+        let listed = list(&place.data(), None);
+        assert_eq!(listed["sessions"][0]["title"], named, "{text:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_history_shows_the_typed_command_and_nothing_rewound() {
     const BASE: &str = "https://example.invalid";
