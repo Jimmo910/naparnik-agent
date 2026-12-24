@@ -502,12 +502,15 @@ async fn a_start_without_a_fresh_token_is_made_again() {
     let first = start(config.clone(), tmp.path()).await;
     sign_in(&first).await.unwrap();
     first.shutdown().await;
-    config.startup_timeout = Duration::from_secs(3);
     for (refresh, silent, why) in [
         (Refresh::Fails(500, "server_error"), false, "HTTP 500"),
         (Refresh::Dropped, false, "нет связи"),
         (Refresh::Normally, true, "не ответил вовремя"),
     ] {
+        if silent {
+            // Its end is waited for twice.
+            config.startup_timeout = Duration::from_secs(5);
+        }
         let before = stored(tmp.path());
         site.script(|script| {
             script.refresh = refresh;
@@ -522,18 +525,105 @@ async fn a_start_without_a_fresh_token_is_made_again() {
         session.pick_up_sign_ins().await;
         assert!(matches!(state(&session), McpServerState::Failed(_)));
 
-        // The server hears that nobody waits for the last answer.
-        tokio::time::sleep(Duration::from_millis(300)).await;
         site.script(|script| {
             script.refresh = Refresh::Normally;
             script.tokens_wait = false;
         });
+        // The refreshes that were given up here still come to their end, and each takes the token of the
+        // one before away.
+        let mut lines = 0;
+        while silent && site.log.lines().len() != lines {
+            lines = site.log.lines().len();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         session.pick_up_sign_ins().await;
         assert_eq!(state(&session), McpServerState::Running, "{why}");
         assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
         session.shutdown().await;
     }
     assert_eq!(count(&site, "token authorization_code"), 1);
+}
+
+/// The first request of a session, for the metadata of the sign-in, fails for a while: the sign-in stays,
+/// though the token is good, and `/mcp` connects when the server is well again.
+#[tokio::test]
+async fn a_start_that_cannot_check_the_sign_in_is_made_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let mut config = server("demo", &site.url, None);
+    let first = start(config.clone(), tmp.path()).await;
+    sign_in(&first).await.unwrap();
+    first.shutdown().await;
+    let before = stored(tmp.path());
+    for (metadata, why) in [
+        (Metadata::Failing, "HTTP 503"),
+        (Metadata::Dropped, "нет связи"),
+        (Metadata::Stalled, "нет ответа"),
+    ] {
+        if metadata == Metadata::Stalled {
+            // Its end is waited for three times.
+            config.startup_timeout = Duration::from_secs(5);
+        }
+        site.script(|script| script.metadata = metadata);
+        let session = start(config.clone(), tmp.path()).await;
+        for _ in 0..2 {
+            let McpServerState::Failed(shown) = state(&session) else {
+                panic!("{metadata:?}: {:?}", state(&session));
+            };
+            let begin = "не удалось проверить сохранённый вход: 127.0.0.1 - ";
+            let end = "Вход сохранён. Подключиться снова: /mcp";
+            assert_eq!(shown, format!("{begin}{why}. {end}"));
+            session.pick_up_sign_ins().await;
+        }
+        assert!(session.warnings()[0].contains(why));
+        assert_eq!(stored(tmp.path()), before);
+
+        site.script(|script| script.metadata = Metadata::Published);
+        session.pick_up_sign_ins().await;
+        assert_eq!(state(&session), McpServerState::Running, "{metadata:?}");
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        session.shutdown().await;
+    }
+    assert_eq!(count(&site, "token authorization_code"), 1);
+}
+
+/// The token is over between two pages of a list and is not renewed: what is said about the list is in
+/// our words too.
+#[tokio::test]
+async fn a_refresh_that_fails_within_a_list_is_explained() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        tools: McpScript {
+            offers: Some(0),
+            page_size: Some(2),
+            page_delay: Duration::from_millis(500),
+            ..McpScript::default()
+        },
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let config = server("demo", &site.url, None);
+    let first = start(config.clone(), tmp.path()).await;
+    sign_in(&first).await.unwrap();
+    first.shutdown().await;
+    let asked = count(&site, "list resources");
+    let token_ends = async {
+        while count(&site, "list resources") == asked {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        site.script(|script| script.refresh = Refresh::Fails(500, "server_error"));
+        site.expire_access();
+    };
+    let (session, ()) = tokio::join!(start(config, tmp.path()), token_ends);
+    session.lists_read().await;
+    let notes = session.status()[0].notes.clone();
+    let of_resources = notes.iter().find(|note| note.contains("список ресурсов"));
+    let of_resources = of_resources.unwrap_or_else(|| panic!("{notes:?}"));
+    let begin = "список ресурсов неполный: не удалось обновить вход";
+    assert_not_renewed(of_resources, begin, "HTTP 500");
+    for text in notes.iter().chain(session.warnings()) {
+        assert!(!text.contains("OAuth"), "{text}");
+    }
 }
 
 /// What the same request would get again is no passing failure: only a sign-in helps. The old one stays

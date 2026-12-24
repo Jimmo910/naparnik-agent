@@ -90,6 +90,8 @@ impl Live {
     /// Sends the prompt to the model or carries out the command its first block is, if that is
     /// text: the other blocks are attached to the command.
     pub(super) async fn input(&mut self, mut blocks: Vec<Block>, commands: &mut Commands) {
+        // A long list of a server may have come since the last time.
+        self.tell_commands();
         let command = match blocks.first() {
             Some(Block::Text(text)) => self.recognized(text),
             _ => None,

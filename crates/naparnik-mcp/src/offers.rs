@@ -2,14 +2,16 @@
 //! when it was connected (`lists.rs`). Only the address of a resource and the names of a prompt and
 //! its arguments are kept as the server gave them, to be sent back; they are made safe where shown.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use naparnik_core::server_offers::{
     Attached, PromptCommand, PromptText, ResourceHint, ServerOffers,
 };
 use naparnik_core::workmate::Invocation;
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::McpManager;
+use crate::lists::LIST_LIMIT;
 use crate::server::Server;
 
 /// A resource, or a template of addresses.
@@ -31,6 +33,8 @@ pub struct ServerResources {
     pub resources: Vec<Resource>,
     /// The server has more than is taken from it, or not all of its list could be read.
     pub cut: bool,
+    /// The list is still being read.
+    pub reading: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,19 +56,65 @@ pub(crate) struct Prompt {
     pub(crate) arguments: Vec<Argument>,
 }
 
+/// What was taken of a list of a server.
+#[derive(Debug, Clone)]
+pub(crate) struct Taken<T> {
+    pub(crate) items: Vec<T>,
+    /// There are more.
+    pub(crate) cut: bool,
+    /// The list is still being read. The items are those of the connection before, if there was one: that
+    /// one of them is missing says nothing yet.
+    pub(crate) reading: bool,
+    /// What the user should know about the list.
+    pub(crate) notes: Vec<String>,
+}
+
+impl<T> Default for Taken<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            cut: false,
+            reading: false,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl<T> Taken<T> {
+    /// A new connection: the list is read again, if the server says that it has one.
+    fn begin(&mut self, declared: bool) {
+        if declared {
+            self.reading = true;
+            self.notes.clear();
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 /// What a server said it offers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Offered {
+    /// The connection whose lists these are, or will be.
+    pub(crate) connection: Option<usize>,
     /// The server declares resources: it can be asked for one, whatever its list says.
     pub(crate) has_resources: bool,
-    pub(crate) resources: Vec<Resource>,
-    pub(crate) prompts: Vec<Prompt>,
-    /// There are more resources or templates.
-    pub(crate) cut: bool,
-    /// There are more prompts.
-    pub(crate) more_prompts: bool,
+    /// With the templates, which come last.
+    pub(crate) resources: Taken<Resource>,
+    pub(crate) prompts: Taken<Prompt>,
+    /// What the user should know about the list of tools.
+    pub(crate) tool_notes: Vec<String>,
+}
+
+impl Offered {
     /// What the user should know about the lists.
-    pub(crate) notes: Vec<String>,
+    pub(crate) fn notes(&self) -> Vec<String> {
+        [&self.tool_notes, &self.resources.notes, &self.prompts.notes]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
 }
 
 impl Server {
@@ -73,7 +123,47 @@ impl Server {
         if self.wants_sign_in() {
             return Arc::default();
         }
-        Arc::clone(&self.offered.lock().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.offered.borrow())
+    }
+
+    /// The connection `id` is there; its lists are read from now on.
+    pub(crate) fn lists_begin(
+        &self,
+        id: usize,
+        resources: bool,
+        prompts: bool,
+        tools: Vec<String>,
+    ) {
+        self.offered.send_modify(|now| {
+            let now = Arc::make_mut(now);
+            now.connection = Some(id);
+            now.has_resources = resources;
+            now.resources.begin(resources);
+            now.prompts.begin(prompts);
+            now.tool_notes = tools;
+        });
+    }
+
+    /// A list of the connection `id` has been read. The lists of a later one are the ones that count.
+    pub(crate) fn list_came(&self, id: usize, change: impl FnOnce(&mut Offered)) {
+        self.offered.send_if_modified(|now| {
+            let counts = now.connection == Some(id);
+            if counts {
+                change(Arc::make_mut(now));
+            }
+            counts
+        });
+    }
+
+    /// Waits until the lists are as far as `enough` wants them, at most until `over`; whether they are.
+    pub(crate) async fn lists_until(
+        &self,
+        mut enough: impl FnMut(&Offered) -> bool + Send,
+        over: Instant,
+    ) -> bool {
+        let mut offered = self.offered.subscribe();
+        let come = offered.wait_for(|now| enough(now));
+        matches!(timeout_at(over, come).await, Ok(Ok(_)))
     }
 }
 
@@ -111,7 +201,7 @@ impl ServerOffers for Offers {
         let mut out = Vec::new();
         for server in &self.0 {
             let offered = server.offered();
-            out.extend(offered.prompts.iter().map(|prompt| PromptCommand {
+            out.extend(offered.prompts.items.iter().map(|prompt| PromptCommand {
                 name: format!("{}:{}", server.name(), prompt.typed),
                 args: prompt.usage(),
                 about: prompt.about.clone(),
@@ -124,9 +214,18 @@ impl ServerOffers for Offers {
         let mut out = Vec::new();
         for server in &self.0 {
             let offered = server.offered();
-            out.extend(offered.resources.iter().map(|r| hint(server.name(), r)));
+            let resources = offered.resources.items.iter();
+            out.extend(resources.map(|r| hint(server.name(), r)));
         }
         out
+    }
+
+    fn may_have_prompt(&self, name: &str) -> bool {
+        let Some((server, _)) = name.split_once(':') else {
+            return false;
+        };
+        let server = self.server(&server.to_lowercase());
+        server.is_some_and(|server| server.offered().prompts.reading)
     }
 
     async fn prompt(&self, call: &Invocation) -> Result<PromptText, String> {
@@ -150,10 +249,21 @@ impl McpManager {
             let offered = server.offered();
             offered.has_resources.then(|| ServerResources {
                 server: server.name().to_owned(),
-                resources: offered.resources.clone(),
-                cut: offered.cut,
+                resources: offered.resources.items.clone(),
+                cut: offered.resources.cut,
+                reading: offered.resources.reading,
             })
         };
         self.servers.iter().filter_map(of).collect()
+    }
+
+    /// Waits for the lists of resources and prompts that [`Self::start_servers`] has left to be read in the
+    /// background: for a front end that shows them once. The time of a list bounds it.
+    pub async fn lists_read(&self) {
+        let over = sleep(LIST_LIMIT).deadline();
+        for server in &self.servers {
+            let read = |now: &Offered| !now.resources.reading && !now.prompts.reading;
+            server.lists_until(read, over).await;
+        }
     }
 }

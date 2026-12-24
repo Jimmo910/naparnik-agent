@@ -66,15 +66,20 @@ pub(crate) const PART_OF_PROMPTS: &str = "список запросов непо
 pub(crate) const PART_OF_TOOLS: &str = "список инструментов неполный";
 /// Why it is not whole: each page came in time, all of them did not.
 pub(crate) const LIST_NOT_IN_TIME: &str = "сервер не успел передать его целиком";
-/// In place of the first lists, while they are read.
-pub(crate) const LISTS_TO_COME: &str = "списки ресурсов и запросов ещё читаются, итог покажет /mcp";
 /// A mention of a resource of a server that has none.
 pub(crate) const NO_RESOURCES: &str =
     "у этого сервера нет ресурсов или он не подключён (состояние покажет /mcp)";
 /// What the refusal of a picture in a prompt is about.
 pub(crate) const PROMPT_PART: &str = "часть запроса";
-pub(crate) const NO_SUCH_PROMPT: &str = "у сервера больше нет такого запроса";
+pub(crate) const NO_SUCH_PROMPT: &str = "у сервера нет такого запроса (список покажет /help)";
 pub(crate) const EMPTY_PROMPT: &str = "сервер вернул пустой запрос, отправлять нечего";
+/// The list of prompts is still being read, and the one the user calls is not in it yet.
+pub(crate) fn prompts_not_in_time(server: &str, secs: u64) -> String {
+    format!(
+        "список запросов ещё читается: {SERVER} {server} за {secs} с не передал его целиком, а такого \
+         запроса в нём пока нет. Повторите команду позже"
+    )
+}
 
 pub(crate) fn no_list_in(secs: u64) -> String {
     format!("сервер не ответил за {secs} с")
@@ -163,6 +168,18 @@ pub(crate) fn not_renewed(server: &str, why: &str) -> String {
         "не удалось обновить вход: {why}. Если это повторится, войдите заново: /mcp login {server}"
     )
 }
+/// `host`, asked about the stored sign-in before the server is, did not say anything because of `why`,
+/// which may pass.
+pub(crate) fn not_checked(host: &str, why: &str) -> String {
+    format!("не удалось проверить сохранённый вход: {host} - {why}. Вход сохранён")
+}
+/// `why` there is no connection, and how the user makes it.
+pub(crate) fn connect_again(why: &str) -> String {
+    format!("{why}. Подключиться снова: /mcp")
+}
+pub(crate) const UNREACHABLE: &str = "нет связи";
+pub(crate) const SILENT: &str = "нет ответа";
+pub(crate) const UNUSABLE: &str = "ответ не подходит";
 pub(crate) const AUTH_UNREACHABLE: &str = "нет связи с сервером авторизации";
 pub(crate) const AUTH_SILENT: &str = "сервер авторизации не ответил вовремя";
 pub(crate) const AUTH_ANSWERED: &str = "сервер авторизации ответил ошибкой:";

@@ -9,7 +9,6 @@ use tokio::time::{sleep, timeout_at};
 use super::{Conn, Live, Server};
 use crate::launch::Problem;
 use crate::lists::List;
-use crate::oauth::Cause;
 
 struct Attempt<'a> {
     server: &'a Server,
@@ -45,12 +44,11 @@ impl Server {
         let mut connect = pin!(self.connect(over));
         let end = timeout_at(over, &mut connect).await;
         attempt.ended = true;
-        // Asked while `connect` is still there: a refresh is no longer under way without it.
+        // Asked while `connect` is still there: a request of the sign-in is no longer under way without it.
         end.unwrap_or_else(|_| {
-            Err(if self.renewal.is_under_way() {
-                Problem::not_renewed(self.name(), &Cause::Silent)
-            } else {
-                Problem::start_timeout(limit.as_secs())
+            Err(match self.renewal.silent() {
+                Some(failure) => Problem::not_renewed(self.name(), &failure),
+                None => Problem::start_timeout(limit.as_secs()),
             })
         })
     }

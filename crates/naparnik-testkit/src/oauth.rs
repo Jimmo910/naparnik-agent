@@ -65,6 +65,10 @@ pub enum Metadata {
     Missing,
     /// 503.
     Failing,
+    /// The connection is closed without an answer.
+    Dropped,
+    /// No answer until this changes.
+    Stalled,
 }
 
 /// Whether the server registers clients.
@@ -299,13 +303,20 @@ impl Site {
     /// An error closes the connection.
     async fn answer(&self, request: Request<Incoming>, mcp: Mcp) -> std::io::Result<Answer> {
         let path = request.uri().path().to_owned();
+        let published = path.starts_with("/.well-known/");
+        while published && self.state().script.metadata == Metadata::Stalled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let metadata = self.state().script.metadata;
+        if published && metadata == Metadata::Dropped {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
         Ok(match (request.method(), path.as_str()) {
             (_, "/mcp") => {
                 let answer = self.mcp(request, mcp).await;
                 return answer.map_err(|never| match never {});
             }
-            (_, path) if path.starts_with("/.well-known/") && metadata != Metadata::Published => {
+            _ if published && metadata != Metadata::Published => {
                 let failing = metadata == Metadata::Failing;
                 answer(if failing { 503 } else { 404 }, &[], String::new())
             }

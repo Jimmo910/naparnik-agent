@@ -78,8 +78,10 @@ pub struct McpScript {
     pub tool_lists: OfferLists,
     /// Items on a page of a list; `None`: [`offers::PAGE`].
     pub page_size: Option<usize>,
-    /// How long each page takes.
+    /// How long each page of resources, templates and prompts takes.
     pub page_delay: Duration,
+    /// Those of prompts come at once all the same.
+    pub quick_prompts: bool,
     /// These resources too, listed first.
     pub resources: Vec<rmcp::model::Resource>,
     /// These prompts too, listed first.
@@ -197,6 +199,9 @@ impl ScriptedMcpServer {
         self.log.push(&format!("list {list}"));
         let refused = || ErrorData::invalid_request("not offered", None);
         let all = all(self.script.offers.ok_or_else(refused)?);
+        if list != "prompts" || !self.script.quick_prompts {
+            tokio::time::sleep(self.script.page_delay).await;
+        }
         self.page(self.script.lists, request, all, context).await
     }
 
@@ -208,7 +213,6 @@ impl ScriptedMcpServer {
         all: Vec<T>,
         context: &RequestContext<RoleServer>,
     ) -> Result<(Vec<T>, Option<String>), ErrorData> {
-        tokio::time::sleep(self.script.page_delay).await;
         let later = request.as_ref().is_some_and(|page| page.cursor.is_some());
         match lists {
             OfferLists::Empty => Ok((Vec::new(), None)),

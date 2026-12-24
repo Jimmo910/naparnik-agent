@@ -1,19 +1,21 @@
-//! The lists of a server, read once per connection: its tools, then its resources, templates and prompts.
+//! The lists of a server, read once per connection: its tools, then its resources, templates and prompts,
+//! all three at once.
 //! A server that does not declare resources or prompts is not asked for them, and one that cannot list
 //! them keeps its tools. Everything in the lists is the server's own text: it is limited in number and
 //! length here and made one safe line where it is to be shown.
 
 use std::collections::HashSet;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use naparnik_core::names;
 use rmcp::model::{PaginatedRequestParams, ServerCapabilities, Tool};
 use rmcp::service::{Peer, RoleClient, ServiceError};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::launch::Problem;
-use crate::offers::{Argument, Offered, Prompt, Resource};
+use crate::offers::{Argument, Prompt, Resource, Taken};
 use crate::server::{MAX_LIST_PAGES, Server};
 use crate::text;
 
@@ -35,7 +37,7 @@ const MAX_ARGUMENT_CHARS: usize = 40;
 /// How long one page of a list may take, and how long a whole list. Both come on top of the start
 /// timeout: a server that does not answer here has started all the same.
 const PAGE_LIMIT: Duration = Duration::from_secs(5);
-const LIST_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(60);
 
 /// How the reading of a list ended.
 #[derive(Debug)]
@@ -239,15 +241,13 @@ impl Server {
             End::Whole | End::Cut => return None,
             End::Endless => text::endless_list(MAX_LIST_PAGES),
             End::Late(why) => why.clone(),
-            End::Failed(error) => self.said(error),
+            End::Failed(error) => match self.not_renewed(error) {
+                Some(problem) => problem.screen,
+                None => self.said(error),
+            },
         };
         let what = if list.items.is_empty() { none } else { part };
         Some(format!("{what}: {why}"))
-    }
-
-    /// What the tools lack ([`Self::missing`]).
-    pub(crate) fn missing_tools(&self, tools: &List<Tool>) -> Option<String> {
-        self.missing(tools, text::LIST_FAILED, text::PART_OF_TOOLS)
     }
 
     /// The tools of a server that is starting until `over`, the end of its start timeout, however long a
@@ -289,7 +289,7 @@ impl Server {
         Ok(list)
     }
 
-    async fn read_resources(&self, peer: &Peer<RoleClient>, offered: &mut Offered) {
+    async fn read_resources(&self, peer: &Peer<RoleClient>) -> Taken<Resource> {
         let page = |params| async move {
             let page = peer.list_resources(params).await?;
             Ok((page.resources, page.next_cursor))
@@ -301,7 +301,7 @@ impl Server {
         };
         let templates = offers_listed(MAX_TEMPLATES, |t| t.uri_template.as_str(), page);
         let (resources, templates) = tokio::join!(resources, templates);
-        let notes = &mut offered.notes;
+        let mut notes = Vec::new();
         notes.extend(self.missing(&resources, text::NO_RESOURCE_LIST, text::PART_OF_RESOURCES));
         // Many servers with resources know no templates: that is no problem to tell.
         let known = Some(&templates).filter(|list| !list.items.is_empty());
@@ -309,30 +309,31 @@ impl Server {
         if matches!(resources.end, End::Cut) || matches!(templates.end, End::Cut) {
             notes.push(text::resources_cut(MAX_RESOURCES, MAX_TEMPLATES));
         }
-        offered.cut = resources.is_part() || templates.is_part();
+        let cut = resources.is_part() || templates.is_part();
         let found = resources.items.into_iter().map(|r| self.resource(r));
-        offered.resources = found
+        let mut items: Vec<Resource> = found
             .chain(templates.items.into_iter().map(|t| self.template(t)))
             .collect();
-        let before = offered.resources.len();
-        offered.resources.retain(|r| usable(&r.address));
-        if offered.resources.len() < before {
-            notes.push(text::bad_addresses(before - offered.resources.len()));
+        let before = items.len();
+        items.retain(|r| usable(&r.address));
+        if items.len() < before {
+            notes.push(text::bad_addresses(before - items.len()));
         }
+        self.taken(items, cut, &notes)
     }
 
-    async fn read_prompts(&self, peer: &Peer<RoleClient>, offered: &mut Offered) {
+    async fn read_prompts(&self, peer: &Peer<RoleClient>) -> Taken<Prompt> {
         let page = |params| async move {
             let page = peer.list_prompts(params).await?;
             Ok((page.prompts, page.next_cursor))
         };
         let prompts = offers_listed(MAX_PROMPTS, |p| p.name.as_str(), page).await;
-        let notes = &mut offered.notes;
+        let mut notes = Vec::new();
         notes.extend(self.missing(&prompts, text::NO_PROMPT_LIST, text::PART_OF_PROMPTS));
         if matches!(prompts.end, End::Cut) {
             notes.push(text::prompts_cut(MAX_PROMPTS));
         }
-        offered.more_prompts = prompts.is_part();
+        let cut = prompts.is_part();
         let found = prompts.items.into_iter().map(|p| self.prompt(p));
         let (mut whole, too_long): (Vec<_>, Vec<_>) =
             found.partition(|prompt| prompt.arguments.len() <= MAX_ARGUMENTS);
@@ -347,53 +348,60 @@ impl Server {
         if left_out > 0 {
             notes.push(text::same_prompts(left_out));
         }
-        offered.prompts = whole;
+        self.taken(whole, cut, &notes)
     }
 
-    /// Says that the first lists are still to come, if they are. Later the ones before stay until then.
-    fn announce(&self, offered: &Offered) {
-        let mut now = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
-        if **now == Offered::default() {
-            let mut coming = offered.clone();
-            coming.notes.push(text::LISTS_TO_COME.to_owned());
-            *now = Arc::new(coming);
+    /// A list that has been read.
+    fn taken<T>(&self, items: Vec<T>, cut: bool, notes: &[String]) -> Taken<T> {
+        Taken {
+            items,
+            cut,
+            reading: false,
+            notes: notes.iter().map(|note| self.clean(note)).collect(),
         }
     }
 
-    /// Asks what the server offers now on its connection `id`; the warnings name the server. `tools`:
-    /// what is wrong with the list of its tools.
-    pub(crate) async fn read_offers(
-        &self,
-        peer: &Peer<RoleClient>,
+    /// Asks what the server offers now on its connection `id`, which gave `tools`, on a task of its own.
+    /// The lists are [`Taken::reading`] at once and come independently: a long one holds up no other. The
+    /// task gives the warnings about them, which name the server.
+    pub(crate) fn start_lists(
+        self: &Arc<Self>,
+        peer: Peer<RoleClient>,
         id: usize,
-        tools: Option<String>,
-    ) -> Vec<String> {
-        let declared = capabilities(peer);
-        let mut offered = Offered {
-            has_resources: declared.resources.is_some(),
-            notes: tools.into_iter().collect(),
-            ..Offered::default()
-        };
-        if declared.resources.is_some() || declared.prompts.is_some() {
-            self.announce(&offered);
-        }
-        if declared.resources.is_some() {
-            self.read_resources(peer, &mut offered).await;
-        }
-        if declared.prompts.is_some() {
-            self.read_prompts(peer, &mut offered).await;
-        }
-        if !self.is_last(id) {
-            // The lists of the next connection are the ones that count.
+        tools: &List<Tool>,
+    ) -> JoinHandle<Vec<String>> {
+        let missing = self.missing(tools, text::LIST_FAILED, text::PART_OF_TOOLS);
+        let missing = missing.iter().map(|note| self.clean(note)).collect();
+        let declared = capabilities(&peer);
+        let (resources, prompts) = (declared.resources.is_some(), declared.prompts.is_some());
+        self.lists_begin(id, resources, prompts, missing);
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            let resources = async {
+                if resources {
+                    let list = server.read_resources(&peer).await;
+                    server.list_came(id, |offered| offered.resources = list);
+                }
+            };
+            let prompts = async {
+                if prompts {
+                    let list = server.read_prompts(&peer).await;
+                    server.list_came(id, |offered| offered.prompts = list);
+                }
+            };
+            tokio::join!(resources, prompts);
+            server.list_warnings(id)
+        })
+    }
+
+    /// What is wrong with the lists of the connection `id`, if there is no later one.
+    fn list_warnings(&self, id: usize) -> Vec<String> {
+        let offered = Arc::clone(&self.offered.borrow());
+        if offered.connection != Some(id) {
             return Vec::new();
         }
-        for note in &mut offered.notes {
-            *note = self.clean(note);
-        }
-        let named = |note: &String| format!("{} {}: {note}", text::SERVER, self.name());
-        let warnings = offered.notes.iter().map(named).collect();
-        *self.offered.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(offered);
-        warnings
+        let named = |note: String| format!("{} {}: {note}", text::SERVER, self.name());
+        offered.notes().into_iter().map(named).collect()
     }
 }
 

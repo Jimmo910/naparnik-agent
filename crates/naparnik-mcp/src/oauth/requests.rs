@@ -16,7 +16,7 @@ use rmcp::transport::auth::{
 };
 use serde_json::Value;
 
-use super::renewal::{Cause, Renewal};
+use super::renewal::{Cause, Renewal, Step};
 use super::{allowed, is_loopback};
 use crate::secrets::Secrets;
 use crate::server::install_tls_provider;
@@ -106,7 +106,7 @@ impl GuardedHttp {
         })
     }
 
-    /// Notes in `renewal` why a refresh failed.
+    /// Notes in `renewal` why a request for the metadata or for a new token failed.
     pub(super) fn noting(mut self, renewal: &Renewal) -> Self {
         self.renewal = renewal.clone();
         self
@@ -128,15 +128,46 @@ impl GuardedHttp {
     ) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
         let request = reqwest::Request::try_from(request)?;
         let form = Form::of(&request);
-        if !form.is_refresh() {
+        let refresh = form.is_refresh();
+        let step = if refresh {
+            Step::Refresh
+        } else if request.method() == Method::GET {
+            Step::Metadata(request.url().host_str().unwrap_or_default().to_owned())
+        } else {
             return self.exchange(request, &form).await;
-        }
-        let _under_way = self.renewal.begin();
+        };
+        let under_way = self.renewal.begin(step);
         let answer = self.exchange(request, &form).await;
-        if let Some(cause) = self.no_token(&answer) {
-            self.renewal.failed(cause);
+        let cause = if refresh {
+            self.no_token(&answer)
+        } else {
+            self.no_metadata(&answer)
+        };
+        if let Some(cause) = cause {
+            under_way.failed(cause);
         }
         answer
+    }
+
+    /// Why `answer`, to a request for the metadata, says nothing about them, if that may pass: as `rmcp`
+    /// sees it, which goes on after any other status.
+    fn no_metadata(
+        &self,
+        answer: &Result<http::Response<Vec<u8>>, OAuthHttpClientError>,
+    ) -> Option<Cause> {
+        let status = match answer {
+            Ok(answer) => answer.status(),
+            // An address that is not asked is refused the next time too.
+            Err(error) => {
+                return Some(Cause::of(error.as_ref())).filter(|cause| *cause != Cause::Unusable);
+            }
+        };
+        let passing = status.is_server_error()
+            || matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+            );
+        passing.then(|| Cause::answered(status, &Value::Null, &self.secrets))
     }
 
     /// Why `answer`, to a refresh, brings no token; `None`: it does, or the server refuses for good.
@@ -189,7 +220,8 @@ impl GuardedHttp {
 
     /// The answer `body`, an error, without the secrets the server quotes. That the client is unknown
     /// is noted. `rmcp` takes that and the [`REFRESH_REFUSED`] for a passing failure of a refresh, so there
-    /// it reads that the tokens are not accepted, which has the same end: the user signs in again.
+    /// it reads that the tokens are not accepted, which has the same end: the user signs in again. It reads
+    /// nothing else then: with a description it cannot parse, a refusal would be a passing failure too.
     fn refusal(&self, body: &[u8], form: &Form) -> Vec<u8> {
         let Ok(mut error) = serde_json::from_slice::<Value>(body) else {
             let clean = self.secrets.redact(&String::from_utf8_lossy(body));
@@ -198,12 +230,12 @@ impl GuardedHttp {
         mask(&mut error, &self.secrets);
         let code = error["error"].as_str().unwrap_or_default();
         let of_client = is_client_refused(code);
-        let for_good = of_client || REFRESH_REFUSED.contains(&code);
+        let for_good = of_client || code == INVALID_GRANT || REFRESH_REFUSED.contains(&code);
         if of_client {
             self.client_refused.store(true, Ordering::Relaxed);
         }
         if for_good && form.is_refresh() {
-            error["error"] = INVALID_GRANT.into();
+            error = serde_json::json!({ "error": INVALID_GRANT });
         }
         error.to_string().into_bytes()
     }
@@ -495,6 +527,9 @@ mod tests {
         let refresh = request("grant_type=refresh_token&refresh_token=fake-refresh");
         let refused = br#"{"error":"invalid_grant"}"#;
         assert_eq!(http.refusal(unknown, &refresh), refused);
+        // `rmcp` could not read this one, which would make a passing failure of it.
+        let odd = br#"{"error":"invalid_grant","error_description":{"en":"over"}}"#;
+        assert_eq!(http.refusal(odd, &refresh), refused);
         for code in REFRESH_REFUSED {
             let answer = format!(r#"{{"error":"{code}"}}"#).into_bytes();
             assert_eq!(http.refusal(&answer, &refresh), refused, "{code}");

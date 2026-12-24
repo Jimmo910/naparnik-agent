@@ -29,6 +29,10 @@ pub(crate) const MORE_RESOURCES: &str =
     "(there are more resources than listed; one that is not listed can be read by its address)";
 pub(crate) const NO_RESOURCES: &str = "the server offers no resources or is not connected";
 pub(crate) const NONE_LISTED: &str = "(none listed; a resource can be read by its address)";
+pub(crate) const LIST_CANCELLED: &str = "the call was interrupted by the user";
+/// The server did not send the list within the time of a call.
+pub(crate) const STILL_READ: &str = "(the server is still sending this list: resources may be missing \
+     here. Ask for the list again later, or read a resource by its address)";
 /// An address the model made up.
 pub(crate) const BAD_ADDRESS: &str =
     "the address is too long or has control characters; nothing was asked of the server";
@@ -124,6 +128,17 @@ pub(crate) fn not_renewed(server: &str, why: &str) -> String {
     )
 }
 
+/// `host`, asked about the stored sign-in, did not say anything because of `why`, which may pass.
+pub(crate) fn not_checked(server: &str, host: &str, why: &str) -> String {
+    format!(
+        "{SERVER} {server}: the sign-in to it could not be checked ({host}: {why}); the call was not made. \
+         A later call may work. If this repeats, tell the user and go on without this tool"
+    )
+}
+
+pub(crate) const UNREACHABLE: &str = "no connection";
+pub(crate) const SILENT: &str = "no answer";
+pub(crate) const UNUSABLE: &str = "the answer cannot be used";
 pub(crate) const AUTH_UNREACHABLE: &str = "no connection to the authorization server";
 pub(crate) const AUTH_SILENT: &str = "the authorization server did not answer in time";
 pub(crate) const AUTH_ANSWERED: &str = "the authorization server answered with an error:";

@@ -40,12 +40,17 @@ impl Catalog {
         prompts.into_iter().map(|prompt| prompt.name).collect()
     }
 
-    /// `/name` calls a prompt of a server.
+    /// `/name` calls a prompt of a server, also one whose server is still sending the list of them: whether
+    /// there is such a prompt turns out with the call.
     pub fn has_prompt(&self, name: &str) -> bool {
         // No server is asked for a name that cannot be one of a prompt.
-        name.contains(':')
-            && !self.knows(name)
-            && self
+        if !name.contains(':') || self.knows(name) {
+            return false;
+        }
+        // In this order: the list may come between the two questions.
+        let offers = self.offers.as_ref();
+        offers.is_some_and(|offers| offers.may_have_prompt(name))
+            || self
                 .all_prompts()
                 .iter()
                 .any(|prompt| key(&prompt.name) == key(name))

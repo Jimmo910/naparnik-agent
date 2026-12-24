@@ -155,11 +155,11 @@ impl Server {
     }
 
     fn renewal_failed(&self) -> Problem {
-        Problem::not_renewed(self.name(), &self.renewal.cause())
+        Problem::not_renewed(self.name(), &self.renewal.failed_refresh())
     }
 
     /// `error` of a request that was not sent, because the sign-in could not be renewed for now.
-    fn not_renewed(&self, error: &ServiceError) -> Option<Problem> {
+    pub(crate) fn not_renewed(&self, error: &ServiceError) -> Option<Problem> {
         let failed = matches!(error, ServiceError::TransportSend(error) if is_not_renewed(error));
         failed.then(|| self.renewal_failed())
     }
@@ -177,11 +177,12 @@ impl Server {
         Some(self.not_renewed_texts(problem))
     }
 
-    /// No connection for now, because the sign-in could not be renewed: the next call or `/mcp` connects,
-    /// with one request to the authorization server each. The new state in words.
+    /// No connection for now, because the sign-in could not be checked or renewed: the next call or `/mcp`
+    /// connects, once each. A server that has not been connected yet has offered nothing to call, so the new
+    /// state names `/mcp`; it in words.
     pub(super) fn connect_later(&self, conn: &mut Conn, problem: &Problem) -> String {
         *conn = Conn::Due;
-        let why = self.clean(&problem.screen);
+        let why = text::connect_again(&self.clean(&problem.screen));
         self.set_state(McpServerState::Failed(why.clone()));
         why
     }
@@ -224,14 +225,18 @@ impl Server {
     async fn stored_sign_in(
         &self,
         url: &str,
-    ) -> Result<Option<rmcp::transport::auth::AuthClient<reqwest::Client>>, String> {
+    ) -> Result<Option<rmcp::transport::auth::AuthClient<reqwest::Client>>, Problem> {
         let (Some(records), Ok(address), false) =
             (&self.context.records, Address::of(url), self.has_own_key())
         else {
             return Ok(None);
         };
         let (secrets, proxy) = (&self.secrets, &self.context.proxy);
-        oauth::signed_in(&address, records, secrets, proxy, &self.renewal).await
+        let signed_in = oauth::signed_in(&address, records, secrets, proxy, &self.renewal).await;
+        signed_in.map_err(|why| match self.renewal.failure() {
+            Some(failure) => Problem::not_renewed(self.name(), &failure),
+            None => why.into(),
+        })
     }
 
     /// Signs the user in at `address`, which is this server's; what is sent and received for it is masked

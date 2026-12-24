@@ -20,7 +20,8 @@ use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use naparnik_core::tool::WeakSharedTools;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use crate::launch::{self, Problem};
 use crate::lists::List;
@@ -195,7 +196,7 @@ pub(crate) struct Server {
     renewal: Renewal,
     state: StdMutex<McpServerState>,
     /// Its resources and prompts as of the last connection.
-    pub(crate) offered: StdMutex<Arc<Offered>>,
+    pub(crate) offered: watch::Sender<Arc<Offered>>,
     pid: StdMutex<Option<u32>>,
     /// Values of `${VAR}` references, whole expanded `env` / header values and the tokens of a
     /// sign-in, removed from every error text.
@@ -222,7 +223,7 @@ impl Server {
             sign_in_tried: StdMutex::new(None),
             renewal: Renewal::default(),
             state: StdMutex::new(McpServerState::Stopped),
-            offered: StdMutex::default(),
+            offered: watch::Sender::default(),
             pid: StdMutex::new(None),
             secrets: Secrets::default(),
         }
@@ -318,39 +319,24 @@ impl Server {
         self.start_on(&mut conn).await
     }
 
-    /// The new connection is there: its tools take the place of the ones before. Its resources and
-    /// prompts are still to be read ([`Self::read_offers`]).
+    /// The new connection is there: its tools take the place of the ones before; the warnings about them.
+    /// Its resources and prompts are read on a task of their own ([`Self::start_lists`]): a time of its own
+    /// bounds it, and it ends with the connection.
     fn went_live(
         self: &Arc<Self>,
         conn: &mut Conn,
         live: Live,
-        remote: &[rmcp::model::Tool],
-    ) -> Vec<String> {
+        remote: &List<rmcp::model::Tool>,
+    ) -> (Vec<String>, JoinHandle<Vec<String>>) {
+        // Before the state: nobody takes a list that is still to come for an empty one.
+        let lists = self.start_lists(live.peer(), live.id, remote);
         *conn = Conn::Live(live);
         self.set_state(McpServerState::Running);
-        let (tools, warnings) = crate::offer(self, remote);
+        let (tools, warnings) = crate::offer(self, &remote.items);
         if let Some(shared) = self.context.tools.upgrade() {
             shared.replace(self.name(), tools);
         }
-        warnings
-    }
-
-    /// [`Self::read_offers`] of the connection `id`, which gave `tools`, on a task of its own: a time of
-    /// its own bounds it, and it ends with the connection.
-    fn start_lists(
-        self: &Arc<Self>,
-        peer: &Peer<RoleClient>,
-        id: usize,
-        tools: &List<rmcp::model::Tool>,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        let (server, peer) = (Arc::clone(self), peer.clone());
-        let missing = self.missing_tools(tools);
-        tokio::spawn(async move { server.read_offers(&peer, id, missing).await })
-    }
-
-    /// The connection `id` is the last one made.
-    pub(crate) fn is_last(&self, id: usize) -> bool {
-        self.connections.load(Ordering::Relaxed) == id + 1
+        (warnings, lists)
     }
 
     fn sign_in_needed(&self, conn: &mut Conn) {
@@ -363,10 +349,8 @@ impl Server {
     async fn start_on(self: &Arc<Self>, conn: &mut Conn) -> Result<Vec<String>, String> {
         let result = match self.attempt(conn).await {
             Ok((live, tools)) => {
-                let (peer, id) = (live.peer(), live.id);
-                let mut warnings = self.went_live(conn, live, &tools.items);
                 // Whoever gives this up has a working server, and its lists come all the same.
-                let lists = self.start_lists(&peer, id, &tools);
+                let (mut warnings, lists) = self.went_live(conn, live, &tools);
                 let of_lists = tokio::time::timeout(LISTS_WAIT, lists).await;
                 warnings.extend(of_lists.into_iter().flatten().flatten());
                 return Ok(warnings);
@@ -418,9 +402,8 @@ impl Server {
         match self.attempt(&mut conn).await {
             Ok((live, tools)) => {
                 let (peer, id) = (live.peer(), live.id);
-                self.went_live(&mut conn, live, &tools.items);
                 // The call does not wait for the lists; `/mcp` shows what is wrong with them.
-                drop(self.start_lists(&peer, id, &tools));
+                drop(self.went_live(&mut conn, live, &tools));
                 Ok((peer, id))
             }
             Err(error) if error.sign_in => {
