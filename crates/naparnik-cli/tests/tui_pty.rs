@@ -343,8 +343,19 @@ fn the_mouse_setting_leaves_the_mouse_to_the_terminal() {
     server.verify();
 }
 
-/// The line dialogue at a terminal: what is typed during a turn reaches the model within it and
-/// does not answer the approval question.
+/// The trust question of the line dialogue: the `y` at the end of a pasted text does not trust.
+#[test]
+#[ignore = "needs python3 with pyte (NAPARNIK_PTY_PYTHON); run by scripts/pty-smoke.sh"]
+fn the_end_of_a_paste_does_not_trust_the_project_in_the_line_dialogue() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    sb.drive(&server, "line-trust");
+    server.verify();
+    assert!(server.received().is_empty());
+}
+
+/// The line dialogue at a terminal: what is typed or pasted during a turn reaches the model within
+/// it and does not answer the approval question.
 #[test]
 #[ignore = "needs python3 with pyte (NAPARNIK_PTY_PYTHON); run by scripts/pty-smoke.sh"]
 fn lines_typed_during_a_turn_reach_the_model_in_the_line_dialogue() {
