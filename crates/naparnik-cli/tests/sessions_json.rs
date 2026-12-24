@@ -101,6 +101,33 @@ fn sessions_json_lists_only_metadata_in_last_activity_order() -> anyhow::Result<
     Ok(())
 }
 
+#[test]
+fn a_session_with_a_very_long_first_message_is_named_in_the_table() -> anyhow::Result<()> {
+    use naparnik_core::protocol::{Event, Op};
+    use naparnik_core::session::{JournalSink, JournalWriter, SessionMeta};
+
+    let home = tempfile::tempdir()?;
+    let file = naparnik_core::attached_file("/p/garden.txt", &"3 груши\n".repeat(30_000));
+    let text = format!("{file} Сколько груш?");
+    let meta = SessionMeta::new("/p".into(), "/p".into(), "https://example.invalid".into());
+    let mut journal = JournalWriter::create(&home.path().join("data"), &meta)?;
+    journal.op(&Op::UserInput { text: text.clone() })?;
+    journal.event(&Event::TurnStarted)?;
+    journal.event(&Event::UserMessage { text })?;
+    drop(journal);
+
+    let r = run(home.path(), &["sessions"])?;
+    assert!(r.status.success(), "{:?}", r.stderr);
+    let table = String::from_utf8(r.stdout)?;
+    let row = table.lines().nth(1).unwrap_or_default();
+    assert!(row.starts_with(&meta.session_id), "{table}");
+    assert!(
+        row.ends_with("[вложение garden.txt] Сколько груш?"),
+        "{table}"
+    );
+    Ok(())
+}
+
 fn write_inventory_journal(
     home: &Path,
     id: &str,

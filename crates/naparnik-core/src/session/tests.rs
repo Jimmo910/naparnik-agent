@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::*;
-use crate::protocol::{Decision, ToolCallInfo};
+use crate::protocol::{CallStatus, Decision, ToolCallInfo};
 
 const ID_A: &str = "20261201T080000Z-aaaaaa";
 const ID_B: &str = "20261210T080000Z-bbbbbb";
@@ -920,6 +920,119 @@ fn a_summary_of_a_long_journal_reads_only_its_head_and_tail() {
         Some("первый вопрос")
     );
     assert!(!from_file.turns_complete);
+}
+
+/// A message with an attached file of `lines` lines, in the order the engine journals it. The
+/// session is written at `day(0)`; `old` leaves out what earlier versions did not write.
+fn write_long_message(data: &Path, lines: usize, old: bool) -> (PathBuf, String) {
+    let file = crate::attached_file("/p/garden.txt", &"3 груши\n".repeat(lines));
+    let text = format!("{file} Сколько груш?");
+    let mut w = JournalWriter::create(data, &meta(ID_A, "/p")).unwrap();
+    w.op(&Op::UserInput { text: text.clone() }).unwrap();
+    w.event(&Event::TurnStarted).unwrap();
+    w.event(&Event::UserMessage { text: text.clone() }).unwrap();
+    w.state(&state(Some("c"), Some("leaf"))).unwrap();
+    let path = w.path().unwrap().to_path_buf();
+    drop(w);
+    if old {
+        let journal = fs::read_to_string(&path).unwrap();
+        let (before, rest) = journal.split_once(r#""begins":"#).unwrap();
+        let (_, after) = rest.split_once(r#","op":"#).unwrap();
+        fs::write(&path, format!(r#"{before}"op":{after}"#)).unwrap();
+    }
+    (path, text)
+}
+
+/// 12 000 lines: the op is in the part read, its event is not. 30 000 lines: the op is cut too.
+#[test]
+fn a_very_long_first_message_is_found_in_the_part_read() {
+    let first = |summary: &JournalSummary| {
+        let message = summary.first_user_message.as_deref();
+        message.map(crate::named_files)
+    };
+    let named = Some("[вложение garden.txt] Сколько груш?".to_owned());
+    for (lines, old, expected, turns) in [
+        (12_000, false, named.clone(), 1),
+        (12_000, true, named.clone(), 1),
+        (30_000, false, named, 1),
+        (30_000, true, None, 0),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, text) = write_long_message(tmp.path(), lines, old);
+        let bytes = fs::read(&path).unwrap();
+        let len = bytes.len() as u64;
+        let mut reader = Counting {
+            inner: io::Cursor::new(bytes),
+            read: 0,
+        };
+        let summary = super::reader::summarize_from(&mut reader, len, &path, day(0)).unwrap();
+        assert!(reader.read <= SUMMARY_HEAD_BYTES + SUMMARY_TAIL_BYTES);
+        assert_eq!(first(&summary), expected, "{lines} {old}");
+        assert_eq!((summary.turns, summary.turns_complete), (turns, false));
+        assert_eq!(summary.message_unread, turns == 0, "{lines} {old}");
+        // The message itself is whole, and nothing in the journal is a warning.
+        let journal = read_journal(&path).unwrap();
+        assert!(journal.warnings.is_empty(), "{:?}", journal.warnings);
+        assert_eq!(journal.user_messages(), [text.as_str()]);
+    }
+}
+
+#[test]
+fn only_a_long_message_has_its_beginning_in_front() {
+    let line = |text: String| {
+        let mut w = JournalWriter::from_writer(Vec::new()).with_clock(fixed_clock);
+        w.op(&Op::UserInput { text }).unwrap();
+        String::from_utf8(w.into_inner()).unwrap()
+    };
+    assert!(!line("я".repeat(16 * 1024)).contains("begins"));
+    let long = line(format!("a \"b\",\"op\":\n{}", "я".repeat(16 * 1024)));
+    let start = r#"{"ts":"2026-12-18T10:20:30.045Z","begins":"a \"b\",\"op\": яяя"#;
+    assert!(long.starts_with(start));
+    let whole: serde_json::Value = serde_json::from_str(&long).unwrap();
+    let begins = whole["begins"].as_str().unwrap();
+    assert_eq!(begins.chars().count(), 200);
+    let cut = &long.as_bytes()[..long.len() / 2];
+    assert_eq!(super::beginning::beginning_in(cut).as_deref(), Some(begins));
+}
+
+/// The budget gate refused it: it was never sent, though the journal goes on far beyond.
+#[test]
+fn a_long_message_that_was_refused_is_not_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p")).unwrap();
+    let text = "refused ".repeat(5_000);
+    w.op(&Op::UserInput { text }).unwrap();
+    w.event(&Event::TurnStarted).unwrap();
+    w.event(&Event::TurnInterrupted).unwrap();
+    let message = "x".repeat(usize::try_from(SUMMARY_HEAD_BYTES).unwrap());
+    w.event(&Event::Warning { message }).unwrap();
+    let summary = summarize(w.path().unwrap()).unwrap();
+    assert!(!summary.message_unread);
+    assert_eq!((summary.turns, summary.first_user_message), (0, None));
+}
+
+/// The part read has no message, but not because a message is long.
+#[test]
+fn a_long_output_of_a_command_is_not_a_long_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p")).unwrap();
+    let command = "cat big.log".to_owned();
+    w.op(&Op::UserCommand { command }).unwrap();
+    w.event(&Event::TurnStarted).unwrap();
+    w.event(&Event::ToolCallFinished {
+        call_id: "c1".into(),
+        status: CallStatus::Ok,
+        output_preview: "x".repeat(usize::try_from(SUMMARY_HEAD_BYTES).unwrap()),
+        missing: false,
+    })
+    .unwrap();
+    let text = "Что в журнале?".to_owned();
+    w.op(&Op::UserInput { text: text.clone() }).unwrap();
+    w.event(&Event::UserMessage { text }).unwrap();
+    let summary = summarize(w.path().unwrap()).unwrap();
+    assert!(!summary.turns_complete);
+    assert!(!summary.message_unread);
+    assert_eq!((summary.turns, summary.first_user_message), (0, None));
 }
 
 // ---- archive ------------------------------------------------------------------------------

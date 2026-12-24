@@ -384,6 +384,8 @@ pub const SESSIONS_HEADER: [&str; 5] = [
     "Проект",
     "Название или первое сообщение",
 ];
+/// In place of the name of a session whose first message the lists do not read.
+pub const SESSION_LONG_START: &str = "(первое сообщение слишком длинное)";
 pub const RECAP_TITLE: &str = "Продолжение сессии";
 pub const RECAP_USER: &str = "Вы:";
 pub const RECAP_ASSISTANT: &str = "Напарник:";

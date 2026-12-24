@@ -30,7 +30,7 @@ const AGENT: &str = "agent_message_chunk";
 pub(super) fn list(data_dir: &Path, cwd: Option<&Path>) -> Value {
     let mut sessions = list_sessions(data_dir);
     let here = |s: &JournalSummary| cwd.is_none_or(|cwd| same_dir(&s.cwd, cwd));
-    sessions.retain(|s| s.first_user_message.is_some() && here(s));
+    sessions.retain(|s| (s.first_user_message.is_some() || s.message_unread) && here(s));
     let info = |s: &JournalSummary| {
         json!({
             "sessionId": s.session_id, "cwd": s.cwd.to_string_lossy(),

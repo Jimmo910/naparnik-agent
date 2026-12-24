@@ -10,6 +10,7 @@ use naparnik_api::Diagnostics;
 use serde::{Deserialize, Serialize};
 
 mod archive;
+mod beginning;
 mod branch;
 mod export;
 mod fork;

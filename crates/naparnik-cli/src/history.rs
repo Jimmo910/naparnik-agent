@@ -103,10 +103,15 @@ pub fn one_line(text: &str, max: usize) -> String {
     cut
 }
 
-/// What names a session in the lists: its title (`RenameChat`), else its first user message.
+/// What names a session in the lists: its title (`RenameChat`), else its first user message, else
+/// that this message is too long for a list to read.
 pub fn heading(s: &JournalSummary) -> String {
     let first = || s.first_user_message.as_deref().map(named_files);
-    let name = s.title().map(str::to_owned).or_else(first);
+    let unread = || {
+        s.message_unread
+            .then(|| text::SESSION_LONG_START.to_owned())
+    };
+    let name = s.title().map(str::to_owned).or_else(first).or_else(unread);
     name.map(|m| one_line(&m, FIRST_MESSAGE_CHARS))
         .unwrap_or_default()
 }
@@ -289,6 +294,7 @@ mod tests {
             first_user_message: first.map(str::to_owned),
             turns,
             turns_complete: true,
+            message_unread: false,
             last_state: None,
             path: PathBuf::from("/x.jsonl"),
             modified: SystemTime::now(),
@@ -445,6 +451,40 @@ mod tests {
         assert!(label(&sessions[0]).ends_with(named));
         let out = recap_text(&read_journal(&sessions[0].path).unwrap());
         assert!(out.contains(&format!("Вы: {named}\n")), "{out}");
+    }
+
+    /// In `/resume` of the full screen (`label`) and of the line dialogue (`numbered`).
+    #[test]
+    fn a_session_with_a_very_long_first_message_is_named_in_resume() {
+        use naparnik_core::protocol::Op;
+        use naparnik_core::session::{JournalSink, JournalWriter, summarize};
+
+        let data = tempfile::tempdir().unwrap();
+        let file = naparnik_core::attached_file("/p/garden.txt", &"3 груши\n".repeat(30_000));
+        let text = format!("{file} Сколько груш?");
+        let meta = SessionMeta::new("/p".into(), "/p".into(), "http://x".into());
+        let mut writer = JournalWriter::create(data.path(), &meta).unwrap();
+        writer.op(&Op::UserInput { text: text.clone() }).unwrap();
+        writer.event(&Event::TurnStarted).unwrap();
+        writer.event(&Event::UserMessage { text }).unwrap();
+        let session = summarize(writer.path().unwrap()).unwrap();
+        assert!(!session.turns_complete);
+        let ending = "ходов: 1+  [вложение garden.txt] Сколько груш?";
+        let shown = label(&session);
+        assert!(shown.ends_with(ending), "{shown}");
+        let offered = resumable(vec![session], Path::new("/p"), "current");
+        let shown = numbered(&offered);
+        assert!(shown.contains("[вложение garden.txt] Сколько груш?"));
+        assert!(!shown.contains("груши"), "{shown}");
+
+        // Written by an earlier version: the message is not known, the session is still named.
+        let mut old = summary("a1", None, 0);
+        assert_eq!(heading(&old), "");
+        old.turns_complete = false;
+        assert_eq!(heading(&old), "");
+        old.message_unread = true;
+        assert!(label(&old).ends_with(text::SESSION_LONG_START));
+        assert!(table(&[old]).contains(text::SESSION_LONG_START));
     }
 
     /// The title `RenameChat` gave (kept in the journal's state line) names the session
