@@ -115,6 +115,19 @@ impl CommandSandbox {
         bwrap::view::hidden_path(&policy, &places, other, output)
     }
 
+    /// The hint line for the model when git of a failed sandboxed command, run in `cwd`, said in its
+    /// `output` that there is no repository, and one lies above, outside what commands see
+    /// ([`bwrap::view::git_above`]). `asks` as for [`Self::denial_hint`].
+    pub fn git_above_hint(&self, output: &str, cwd: &Path, asks: bool) -> Option<String> {
+        if !bwrap::view::says_no_repository(output) {
+            return None;
+        }
+        let places = self.places(&self.policy())?;
+        let git = bwrap::view::git_above(&places, cwd)?;
+        let is_seen = places.iter().any(|place| git.starts_with(place));
+        Some(model_text::git_above_hint(is_seen, asks))
+    }
+
     /// The preamble facts of this sandbox (`None` unless active).
     pub fn preamble(&self) -> Option<PreambleSandbox> {
         let policy = self.policy();
