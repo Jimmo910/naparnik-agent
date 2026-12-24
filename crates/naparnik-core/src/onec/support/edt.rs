@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 
 use super::super::xml::{XmlNode, scan};
 use super::super::{DumpFormat, display_path};
-use super::parse::uuid;
+use super::parts::{MAX_BYTES, id_of};
 use super::places::own_dir;
 use super::{Described, Dump, HEAD_BYTES, SUPPORT_FILE, head};
 
 /// The support in the versions of EDT that do not write [`SUPPORT_FILE`].
 pub(super) const DISTR: &str = "Configuration.distr";
-/// A longer description is not searched for forms.
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The support file of the project with its sources at `root`.
 pub(super) fn support_file(root: &Path) -> PathBuf {
@@ -56,9 +54,7 @@ pub(super) fn objects(file: &Path, root: &Path) -> Vec<Described> {
         .collect()
 }
 
-/// `X/X.mdo` in the directory `X` of an object. A change of it asks only by the lock of `X`: what
-/// else is described there (attributes, tabular sections, forms) has a lock of its own, which is
-/// not looked at, as it is not known what the change touches.
+/// `X/X.mdo` in the directory `X` of an object.
 fn description(dir: &Path) -> Option<PathBuf> {
     let mut name = dir.file_name()?.to_owned();
     name.push(".mdo");
@@ -115,9 +111,4 @@ fn part(dir: &Path) -> Option<(String, Option<u128>)> {
         ControlFlow::Continue(())
     });
     found
-}
-
-fn id_of(attributes: &[(String, String)]) -> Option<u128> {
-    let id = attributes.iter().find(|(name, _)| name == "uuid");
-    id.and_then(|(_, id)| uuid(id))
 }

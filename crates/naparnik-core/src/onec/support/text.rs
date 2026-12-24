@@ -2,26 +2,57 @@
 
 use std::path::Path;
 
-/// The question about an edit of locked objects, and its refusal.
-pub(crate) fn vendor_lock(objects: &[&str], closed: bool) -> String {
-    let state = if closed {
-        "конфигурация на поддержке поставщика, возможность её изменения выключена"
-    } else if objects.len() > 1 {
-        "объекты на поддержке поставщика и на замке"
-    } else {
-        "объект на поддержке поставщика и на замке"
-    };
-    let objects = objects.join(", ");
+use super::{LockedObject, ObjectSupport, by_state};
+
+/// The question about an edit of `objects`, also what is shown after a "no".
+pub(crate) fn vendor_lock(objects: &[LockedObject]) -> String {
+    let states = by_state(objects).into_iter();
+    let states = states.map(|(state, names)| {
+        let what = vendor_lock_state(state, names.len() > 1);
+        format!("{what}: {}", names.join(", "))
+    });
+    let states: Vec<String> = states.collect();
     format!(
-        "{state}: {objects}. Правка может не загрузиться в конфигурацию, а при обновлении \
-         конфигурации поставщика пропадёт. Обычно такие объекты меняют через расширение"
+        "{}. Правка того, что на замке, может не загрузиться в конфигурацию, а при обновлении \
+         конфигурации поставщика пропадёт. Обычно такие объекты меняют через расширение",
+        states.join("; ")
     )
+}
+
+fn vendor_lock_state(state: ObjectSupport, several: bool) -> &'static str {
+    match state {
+        ObjectSupport::Closed => {
+            "конфигурация на поддержке поставщика, возможность её изменения выключена"
+        }
+        ObjectSupport::Unknown => {
+            "файл поддержки поставщика не удалось прочитать, на замке ли объект, неизвестно"
+        }
+        ObjectSupport::PartsLocked => {
+            "в файле объекта описаны и его части на замке (реквизиты, табличные части, команды), \
+             затронет ли их правка, неизвестно"
+        }
+        _ if several => "объекты на поддержке поставщика и на замке",
+        _ => "объект на поддержке поставщика и на замке",
+    }
+}
+
+/// The refusal of an edit of `objects` nobody was asked about.
+pub(crate) fn vendor_lock_refused(objects: &[LockedObject]) -> String {
+    let mut out = vendor_lock(objects);
+    if super::unsure(objects) {
+        out.push_str(
+            ". Разрешить такую правку можно в обычном диалоге (не в exec), ответив на вопрос. \
+             Проверку поддержки целиком отключает support = \"off\" в разделе [onec] \
+             пользовательского config.toml",
+        );
+    }
+    out
 }
 
 pub(crate) fn support_unknown(file: &Path) -> String {
     format!(
-        "не удалось разобрать {}: программа не знает, какие объекты на замке, и не спросит перед \
-         их правкой",
+        "не удалось прочитать файл поддержки {}: неизвестно, какие объекты на замке. Программа \
+         спросит перед правкой любого объекта конфигурации, а в exec такую правку отклонит",
         file.display()
     )
 }
@@ -54,12 +85,45 @@ pub(crate) const SUPPORT_NOT_CHECKED: &str = "; правки не проверя
 mod tests {
     use super::*;
 
+    fn object(name: &str, state: ObjectSupport) -> LockedObject {
+        LockedObject {
+            key: (std::path::PathBuf::new(), 1),
+            name: name.to_owned(),
+            state,
+        }
+    }
+
     #[test]
     fn one_object_and_several() {
-        let one = vendor_lock(&["Catalogs/A"], false);
+        let [a, b] = ["Catalogs/A", "Catalogs/B"].map(|name| object(name, ObjectSupport::Locked));
+        let one = vendor_lock(std::slice::from_ref(&a));
         assert!(one.starts_with("объект на поддержке"), "{one}");
-        let two = vendor_lock(&["Catalogs/A", "Catalogs/B"], false);
+        let two = vendor_lock(&[a.clone(), b.clone()]);
         assert!(two.starts_with("объекты на поддержке"), "{two}");
         assert!(two.contains("на замке: Catalogs/A, Catalogs/B."), "{two}");
+        assert_eq!(vendor_lock_refused(&[a, b]), two);
+    }
+
+    #[test]
+    fn every_state_is_told_and_an_unsure_refusal_names_the_way_out() {
+        let locked = object("Catalogs/A", ObjectSupport::Locked);
+        for (state, what) in [
+            (ObjectSupport::Unknown, "не удалось прочитать"),
+            (ObjectSupport::PartsLocked, "части на замке"),
+        ] {
+            let objects = [locked.clone(), object("Catalogs/B", state)];
+            let asked = vendor_lock(&objects);
+            let parts = ["и на замке: Catalogs/A; ", what, "неизвестно: Catalogs/B."];
+            for part in parts {
+                assert!(asked.contains(part), "{part}: {asked}");
+            }
+            assert!(!asked.contains("[onec]"), "{asked}");
+            let screen = vendor_lock_refused(&objects);
+            let model = crate::model_text::vendor_lock(&objects);
+            for refused in [screen, model] {
+                assert!(refused.contains("support = \"off\""), "{refused}");
+                assert!(refused.contains("[onec]"), "{refused}");
+            }
+        }
     }
 }

@@ -1,8 +1,9 @@
 //! A tolerant reader of `ParentConfigurations.bin`, which the Configurator and old versions of
 //! 1C:EDT write. 1C does not document the format; the reader is written from the public description
 //! <https://github.com/Nikolay-Shirokov/cc-1c-skills/blob/main/docs/1c-support-state-spec.md>:
-//! text in one pair of braces, `{6,closed,vendors,<vendor>,0,0,<vendor>...}`, where a vendor is
-//! `id,closed,id,"version","vendor","name",count` and `count` records `rule,0,uuid[,uuid]`.
+//! text in one pair of braces, `{6,closed,vendors,<vendor>,0,0,<vendor>...,<tail>}`, where a vendor
+//! is `id,closed,id,"version","vendor","name",count` and `count` records `rule,0,uuid[,uuid]`. The
+//! tail is plain numbers of an unknown meaning, more of them with more vendors.
 
 use std::collections::HashMap;
 
@@ -73,11 +74,12 @@ fn container(text: &str) -> Option<Support> {
         }
         left -= tokens.vendor(&mut rules, left)?;
     }
-    // Without the brace the file is cut, or it has more than was counted.
-    tokens.ended.then_some(Support::Rules(rules))
+    // Without the brace the file is cut; anything but numbers is more than was counted.
+    tokens.numbers()?;
+    Some(Support::Rules(rules))
 }
 
-/// The values between the commas; nothing is left after the closing brace.
+/// The values between the commas; nothing may follow the closing brace.
 #[derive(Clone, Copy)]
 struct Tokens<'a> {
     rest: &'a str,
@@ -97,7 +99,7 @@ impl<'a> Tokens<'a> {
         let tail = tail.trim_start();
         self.rest = match tail.strip_prefix(',') {
             Some(next) => next,
-            None if tail.starts_with('}') => {
+            None if tail == "}" => {
                 self.ended = true;
                 ""
             }
@@ -109,6 +111,17 @@ impl<'a> Tokens<'a> {
     fn skip(&mut self, count: usize) -> Option<()> {
         for _ in 0..count {
             self.take()?;
+        }
+        Some(())
+    }
+
+    /// Numbers up to the closing brace, however many.
+    fn numbers(&mut self) -> Option<()> {
+        while !self.ended {
+            let token = self.take()?;
+            if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
         }
         Some(())
     }

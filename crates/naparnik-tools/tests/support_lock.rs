@@ -40,12 +40,65 @@ fn dump() -> (tempfile::TempDir, PathBuf) {
         );
         fs::write(root.join(format!("{name}.xml")), text).unwrap();
     }
-    let support = format!(
-        "\u{feff}{{6,0,1,{CONFIGURATION},0,{CONFIGURATION},\"1.0\",\"Фирма\",\"Демо\",3,\
-         1,0,{CONFIGURATION},0,0,{LOCKED},{LOCKED},1,0,{EDITABLE},{EDITABLE}}}"
-    );
-    fs::write(root.join("Ext/ParentConfigurations.bin"), support).unwrap();
+    let rules = [(1, CONFIGURATION), (0, LOCKED), (1, EDITABLE)];
+    fs::write(root.join(SUPPORT_FILE), support(&[&rules])).unwrap();
     (tmp, root)
+}
+
+const SUPPORT_FILE: &str = "Ext/ParentConfigurations.bin";
+
+/// A support file with the rules of each vendor, `(rule, object)`, and the numbers after them.
+fn support(vendors: &[&[(u32, &str)]]) -> String {
+    let blocks: Vec<String> = vendors
+        .iter()
+        .map(|rules| {
+            let records = rules.iter();
+            let records = records.map(|(rule, id)| format!(",{rule},0,{id},{id}"));
+            let records: String = records.collect();
+            format!(
+                "{CONFIGURATION},0,{CONFIGURATION},\"1.0\",\"Фирма\",\"Демо\",{}{records}",
+                rules.len()
+            )
+        })
+        .collect();
+    let tail = ",1,0,0,2,0".repeat(1 + 2 * vendors.len());
+    format!(
+        "\u{feff}{{6,0,{},{}{tail}}}",
+        vendors.len(),
+        blocks.join(",0,0,")
+    )
+}
+
+/// The dump with a command in each catalog: an editable one in the locked `Товары`, a locked one in
+/// the editable `Склады`. Returns the files of their modules.
+fn with_commands(root: &Path) -> [&'static str; 2] {
+    let (of_locked, of_editable) = (
+        "00000000-0000-4000-8000-000000000004",
+        "00000000-0000-4000-8000-000000000005",
+    );
+    for (name, id, command) in [
+        ("Товары", LOCKED, of_locked),
+        ("Склады", EDITABLE, of_editable),
+    ] {
+        let text = format!(
+            "<MetaDataObject><Catalog uuid=\"{id}\"><Properties><Name>{name}</Name></Properties>\
+             <ChildObjects><Command uuid=\"{command}\"><Properties><Name>Печать</Name></Properties>\
+             </Command></ChildObjects></Catalog></MetaDataObject>"
+        );
+        fs::write(root.join(format!("Catalogs/{name}.xml")), text).unwrap();
+    }
+    let rules = [
+        (1, CONFIGURATION),
+        (0, LOCKED),
+        (1, EDITABLE),
+        (1, of_locked),
+        (0, of_editable),
+    ];
+    fs::write(root.join(SUPPORT_FILE), support(&[&rules])).unwrap();
+    [
+        "Catalogs/Товары/Commands/Печать/Ext/CommandModule.bsl",
+        "Catalogs/Склады/Commands/Печать/Ext/CommandModule.bsl",
+    ]
 }
 
 /// The same configuration as a 1C:EDT project.
@@ -301,6 +354,92 @@ async fn a_comment_does_not_replace_the_reason() {
     for part in ["не сейчас", "locked: Catalogs/Товары.", "extension"] {
         assert!(text.contains(part), "{text}");
     }
+}
+
+fn exec() -> Setup {
+    Setup {
+        non_interactive: true,
+        ..Setup::new(PermissionMode::FullAuto)
+    }
+}
+
+#[tokio::test]
+async fn exec_reads_the_rules_of_several_vendors() {
+    let (_tmp, root) = dump();
+    let vendors: [&[(u32, &str)]; 3] = [
+        &[(1, CONFIGURATION), (1, LOCKED)],
+        &[(0, LOCKED)],
+        &[(1, EDITABLE)],
+    ];
+    fs::write(root.join(SUPPORT_FILE), support(&vendors)).unwrap();
+    let paths = [LOCKED_FILE, "Catalogs/Склады/Ext/ObjectModule.bsl"];
+    let (_, results) = write(&root, &exec(), &paths, &Decision::Allow).await;
+    let statuses: Vec<ToolStatus> = results.iter().map(|(status, _)| *status).collect();
+    let expected = [ToolStatus::Rejected, ToolStatus::Ok];
+    assert_eq!(statuses, expected, "{results:?}");
+}
+
+#[tokio::test]
+async fn exec_follows_the_rule_of_a_command() {
+    let (_tmp, root) = dump();
+    let paths = with_commands(&root);
+    let (_, results) = write(&root, &exec(), &paths, &Decision::Allow).await;
+    let [(free, _), (locked, why)] = results.as_slice() else {
+        unreachable!("{results:?}")
+    };
+    assert_eq!(*free, ToolStatus::Ok, "{results:?}");
+    assert_eq!(*locked, ToolStatus::Rejected, "{results:?}");
+    let command = "on vendor support and locked: Catalogs/Склады/Commands/Печать.";
+    assert!(why.contains(command), "{why}");
+    assert!(!root.join(paths[1]).exists());
+
+    let roots = naparnik_core::onec::detect(&root);
+    let tool = MetadataObject::new(roots.detection.roots().to_vec());
+    let ctx = ToolContext::new(root.clone(), root);
+    let output = tool.run(json!({"name": "Справочник.Склады"}), &ctx).await;
+    let state = "Vendor support: may be changed, but some of its parts";
+    assert!(output.text.contains(state), "{}", output.text);
+}
+
+#[tokio::test]
+async fn an_unreadable_support_file_opens_nothing() {
+    let good = support(&[&[(1, CONFIGURATION), (1, LOCKED), (1, EDITABLE)]]);
+    let cut = &good[..good.len() - 1];
+    let garbage = format!("{cut},x}}");
+    for text in [cut, garbage.as_str()] {
+        let (_tmp, root) = dump();
+        fs::write(root.join(SUPPORT_FILE), text).unwrap();
+        let (questions, results) = write(&root, &exec(), &[LOCKED_FILE], &Decision::Allow).await;
+        assert!(questions.is_empty(), "{questions:?}");
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+        for part in [
+            "cannot be read",
+            "Catalogs/Товары.",
+            "interactive session",
+            "support = \"off\"",
+        ] {
+            assert!(results[0].1.contains(part), "{part}: {results:?}");
+        }
+        assert!(!root.join(LOCKED_FILE).exists());
+
+        let setup = Setup::new(PermissionMode::FullAuto);
+        let (questions, results) = write(&root, &setup, &[LOCKED_FILE], &Decision::Allow).await;
+        let [(reason, always)] = questions.as_slice() else {
+            unreachable!("{questions:?}")
+        };
+        assert!(reason.contains("не удалось прочитать"), "{reason}");
+        assert!(!always);
+        assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_support_file_is_no_question() {
+    let (_tmp, root) = dump();
+    fs::rename(root.join(SUPPORT_FILE), root.join("other.bin")).unwrap();
+    let (questions, results) = write(&root, &exec(), &[LOCKED_FILE], &Decision::Allow).await;
+    assert!(questions.is_empty(), "{questions:?}");
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
 }
 
 #[tokio::test]

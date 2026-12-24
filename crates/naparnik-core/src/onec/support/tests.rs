@@ -3,6 +3,8 @@ use super::*;
 
 #[cfg(test)]
 mod edt;
+#[cfg(test)]
+mod parts;
 
 const CONFIGURATION: u32 = 1;
 const CATALOG: u32 = 2;
@@ -32,9 +34,19 @@ fn vendor(root: u32, objects: &[(u32, u32)]) -> String {
     out
 }
 
+/// A file as the Configurator writes it: with numbers after the records.
 fn file(vendors: &[String]) -> String {
+    file_with_tail(vendors, 5 + 10 * vendors.len())
+}
+
+fn file_with_tail(vendors: &[String], numbers: usize) -> String {
     let blocks = vendors.join(",0,0,");
-    format!("\u{feff}{{6,0,{},{blocks}}}", vendors.len())
+    let tail: String = [",1", ",0", ",0", ",2"]
+        .into_iter()
+        .cycle()
+        .take(numbers)
+        .collect();
+    format!("\u{feff}{{6,0,{},{blocks}{tail}}}", vendors.len())
 }
 
 fn describing(class: &str, n: u32) -> String {
@@ -107,11 +119,48 @@ fn the_strictest_vendor_wins() {
 }
 
 #[test]
+fn the_numbers_after_the_records_are_skipped() {
+    let one = vec![vendor(1, &[(0, CATALOG), (1, FORM), (2, MODULE)])];
+    let mut three = one.clone();
+    three.push(vendor(1, &[(2, CATALOG)]));
+    three.push(vendor(1, &[]));
+    let expected = [
+        (CONFIGURATION, Rule::Editable),
+        (CATALOG, Rule::Locked),
+        (FORM, Rule::Editable),
+        (MODULE, Rule::Removed),
+    ];
+    let expected = Support::Rules(expected.map(|(n, rule)| (id(n), rule)).into());
+    for vendors in [one, three] {
+        for numbers in [0, 1, 2, 7, 15, 25, 35, 36] {
+            let text = file_with_tail(&vendors, numbers);
+            assert_eq!(parse(&text), expected, "{numbers}: {text}");
+        }
+        let good = file(&vendors);
+        let body = good.strip_suffix('}').unwrap();
+        for end in [
+            "", ",", ",x}", ",}", ",\"1\"}", ",{1}}", "}}", "},1}", "} x",
+        ] {
+            let text = format!("{body}{end}");
+            assert_eq!(parse(&text), Support::Unknown, "{end}");
+        }
+    }
+
+    let locked = "{6,0,1,00000000-0000-4000-8000-000000000001,0,\
+                  00000000-0000-4000-8000-000000000001,\"1.0\",\"Фирма\",\"Демо\",1,\
+                  0,0,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000002,\
+                  0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}";
+    let expected = Support::Rules([(id(CATALOG), Rule::Locked)].into());
+    assert_eq!(parse(locked), expected);
+}
+
+#[test]
 fn nothing_else_is_taken_for_rules() {
     for empty in ["", "\u{feff}", " \r\n", "\u{feff}{6,0,0}", "{6,0,0,0,0,0}"] {
         assert_eq!(parse(empty), Support::Absent, "{empty:?}");
     }
     let good = file(&[vendor(0, &[(0, CATALOG)])]);
+    let bare = file_with_tail(&[vendor(0, &[(0, CATALOG)])], 0);
     assert_eq!(parse(&good.replacen("{6,0,", "{6,1,", 1)), Support::Closed);
     let broken = [
         "x".to_owned(),
@@ -125,7 +174,7 @@ fn nothing_else_is_taken_for_rules() {
         good.replacen("{6,0,1,", "{6,0,99999999999999999999,", 1),
         "{6,0,0,".to_owned(),
         // Cut between the two uuids of the last record.
-        good[..=good.rfind(',').unwrap()].to_owned(),
+        bare[..=bare.rfind(',').unwrap()].to_owned(),
         good.replace("\"Демо\",2,", "\"Демо\",1,"),
         good.replace("\"Демо\",2,", "\"Демо\",3,"),
         good.replace("\"Демо\",2,", "\"Демо\",4294967295,"),
@@ -135,8 +184,10 @@ fn nothing_else_is_taken_for_rules() {
         assert_eq!(parse(&text), Support::Unknown, "{text}");
     }
     // Cut anywhere, it is refused and never panics.
-    for (end, _) in good.char_indices().skip(2) {
-        assert_eq!(parse(&good[..end]), Support::Unknown, "{end}");
+    for text in [good, bare] {
+        for (end, _) in text.char_indices().skip(2) {
+            assert_eq!(parse(&text[..end]), Support::Unknown, "{end}");
+        }
     }
 }
 
@@ -211,7 +262,7 @@ fn a_closed_configuration_is_locked_as_a_whole() {
         &[root.join("CommonModules/Configuration/Ext/Module.bsl")],
     );
     assert_eq!(checked.locked.len(), 1);
-    assert!(checked.locked[0].closed);
+    assert_eq!(checked.locked[0].state, ObjectSupport::Closed);
     let state = lock.object(&root.join("Catalogs/Товары.xml"));
     assert_eq!(state, Some(ObjectSupport::Closed));
     assert!(locked(&lock, &root, "docs/readme.md").is_empty());
@@ -314,13 +365,52 @@ fn no_question_without_support_or_with_the_check_off() {
 }
 
 #[test]
+fn an_unreadable_support_file_opens_nothing() {
+    let good = file(&[vendor(1, &[(1, CATALOG), (1, FORM)])]);
+    let garbage = good.replace('}', ",x}");
+    let cut = &good[..good.len() - 1];
+    for support in ["{8,0,1}", garbage.as_str(), cut] {
+        let (_tmp, root) = place();
+        dump(&root, Some(support));
+        let lock = SupportLock::default();
+        let form = "Catalogs/Товары/Forms/Форма";
+        for (path, name) in [
+            ("Catalogs/Товары.xml", "Catalogs/Товары"),
+            ("Catalogs/Товары/Ext/ObjectModule.bsl", "Catalogs/Товары"),
+            ("Catalogs/Товары/Forms/Форма/Ext/Form.xml", form),
+            ("Catalogs/Новый/Ext/ObjectModule.bsl", "Configuration"),
+            ("Catalogs/Новый.xml", "Configuration"),
+            ("Configuration.xml", "Configuration"),
+            (
+                "Ext/ParentConfigurations.bin",
+                "Ext/ParentConfigurations.bin",
+            ),
+        ] {
+            let checked = lock.check(&root, &[root.join(path)]);
+            let [object] = checked.locked.as_slice() else {
+                unreachable!("{path}: {checked:?}")
+            };
+            assert_eq!(object.name, name, "{path}");
+            assert_eq!(object.state, ObjectSupport::Unknown, "{path}");
+        }
+        assert!(locked(&lock, &root, "docs/readme.md").is_empty());
+        // One yes is enough for an object here too.
+        let module = "Catalogs/Товары/Ext/ObjectModule.bsl";
+        lock.agree(&lock.check(&root, &[root.join(module)]).locked);
+        assert!(locked(&lock, &root, module).is_empty());
+        assert_eq!(locked(&lock, &root, &format!("{form}.xml")), [form]);
+        let off = SupportLock::new(SupportMode::Off);
+        assert!(locked(&off, &root, module).is_empty());
+    }
+}
+
+#[test]
 fn a_problem_is_told_once() {
     let (_tmp, root) = place();
     dump(&root, Some("{8,0,1}"));
     let lock = SupportLock::default();
     let module = root.join("Catalogs/Товары/Ext/ObjectModule.bsl");
     let first = lock.check(&root, std::slice::from_ref(&module));
-    assert!(first.locked.is_empty());
     assert_eq!(first.warnings.len(), 1);
     assert!(first.warnings[0].contains("ParentConfigurations.bin"));
     assert!(lock.check(&root, &[module]).warnings.is_empty());
@@ -382,6 +472,13 @@ fn the_status_is_one_line_per_configuration() {
     assert_eq!(line(&lock), [expected]);
     let off = SupportLock::new(SupportMode::Off);
     assert!(line(&off)[0].ends_with("(onec.support = \"off\")"));
+    let three = [
+        vendor(1, &[(0, CATALOG)]),
+        vendor(1, &[(0, FORM)]),
+        vendor(1, &[(2, MODULE)]),
+    ];
+    put(&root, "Ext/ParentConfigurations.bin", &file(&three));
+    assert_eq!(line(&lock), [expected]);
 
     // Several dumps are told apart.
     let (_tmp, root) = place();

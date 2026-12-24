@@ -23,7 +23,8 @@ pub(super) fn locked_dump(root: &std::path::Path) {
         std::fs::write(root.join(name), text).unwrap();
     }
     let support = format!(
-        "{{6,0,1,{CATALOG},0,{CATALOG},\"1\",\"V\",\"N\",2,1,0,{CONFIGURATION},0,0,{CATALOG}}}"
+        "{{6,0,1,{CATALOG},0,{CATALOG},\"1\",\"V\",\"N\",2,1,0,{CONFIGURATION},0,0,{CATALOG},\
+         0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}}"
     );
     std::fs::write(root.join("Ext/ParentConfigurations.bin"), support).unwrap();
     git(root, &["add", "Ext", "Catalogs", "Configuration.xml"]);

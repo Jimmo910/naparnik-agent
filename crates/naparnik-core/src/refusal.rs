@@ -35,7 +35,7 @@ struct Words {
     plan_mcp: &'static str,
     plan_read_only: &'static str,
     outside: &'static str,
-    vendor_lock: fn(&[&str], bool) -> String,
+    vendor_lock: fn(&[LockedObject]) -> String,
     review_read_only: &'static str,
 }
 
@@ -55,7 +55,7 @@ const SCREEN: Words = Words {
     plan_mcp: text::PLAN_MCP_NOT_ALLOWED,
     plan_read_only: text::PLAN_READ_ONLY,
     outside: text::OUTSIDE_PROJECT,
-    vendor_lock: support::text::vendor_lock,
+    vendor_lock: support::text::vendor_lock_refused,
     review_read_only: text::REVIEW_READ_ONLY,
 };
 
@@ -82,11 +82,7 @@ impl DenyReason {
             Self::PlanMcp => words.plan_mcp.to_owned(),
             Self::PlanReadOnly => words.plan_read_only.to_owned(),
             Self::Outside(path) => format!("{}: {}", words.outside, path.display()),
-            Self::VendorLock(objects) => {
-                let names: Vec<&str> = objects.iter().map(|o| o.name.as_str()).collect();
-                let closed = objects.iter().any(|object| object.closed);
-                (words.vendor_lock)(&names, closed)
-            }
+            Self::VendorLock(objects) => (words.vendor_lock)(objects),
             Self::ReviewReadOnly => words.review_read_only.to_owned(),
         }
     }

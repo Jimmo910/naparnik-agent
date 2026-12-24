@@ -2,6 +2,7 @@
 //! refusal reasons, notes in tool results and the refresh notes. Everything the user sees is in
 //! `text.rs` (Russian). `scripts/selfcheck.sh` keeps Cyrillic letters out of this file.
 
+use crate::onec::support::{self, LockedObject, ObjectSupport};
 use crate::permissions::{SECRET_NAMES, SecretName};
 use crate::sandbox::{HOME_SECRETS, HOME_WRITE_DENY, PreambleSandbox, Reads};
 
@@ -442,26 +443,51 @@ pub(crate) const PLAN_MCP_NOT_ALLOWED: &str = "in plan mode MCP tools run only w
 pub(crate) const OUTSIDE_PROJECT: &str = "outside the project directory";
 
 // Vendor support of a 1C configuration (`onec::support`).
-pub(crate) fn vendor_lock(objects: &[&str], closed: bool) -> String {
-    let state = if closed {
-        "the configuration is on vendor support and closed for changes"
-    } else {
-        "on vendor support and locked"
-    };
-    let objects = objects.join(", ");
-    format!(
-        "{state}: {objects}. The change is not made: it may fail to load, and a vendor update would \
-         overwrite it. Do not work around this with a command. Make the change in a configuration \
-         extension, or ask the user what to do"
-    )
+pub(crate) fn vendor_lock(objects: &[LockedObject]) -> String {
+    let states = support::by_state(objects).into_iter();
+    let states =
+        states.map(|(state, names)| format!("{}: {}", vendor_lock_state(state), names.join(", ")));
+    let states: Vec<String> = states.collect();
+    let mut out = format!(
+        "{}. The change is not made: a change of what is locked may fail to load, and a vendor \
+         update would overwrite it. Do not work around this with a command. Make the change in a \
+         configuration extension, or ask the user what to do",
+        states.join("; ")
+    );
+    if support::unsure(objects) {
+        out.push_str(
+            ". The user can allow such a change by answering the question in an interactive \
+             session (not in `exec`), or switch the whole check off with support = \"off\" in the \
+             [onec] section of the user's config.toml",
+        );
+    }
+    out
 }
+fn vendor_lock_state(state: ObjectSupport) -> &'static str {
+    match state {
+        ObjectSupport::Closed => "the configuration is on vendor support and closed for changes",
+        ObjectSupport::Unknown => {
+            "the vendor support file cannot be read, so it is not known whether this is locked"
+        }
+        ObjectSupport::PartsLocked => {
+            "the file of the object also describes parts of it that are on vendor support and \
+             locked (attributes, tabular sections, commands), and it is not known whether the \
+             change touches them"
+        }
+        _ => "on vendor support and locked",
+    }
+}
+pub(crate) const SUPPORT_PARTS_LOCKED: &str = "may be changed, but some of its parts (attributes, \
+     tabular sections, commands) are locked, so a change of the file that describes it needs the \
+     consent of the user";
 pub(crate) const SUPPORT_LOCKED: &str = "locked; change it through a configuration extension";
 pub(crate) const SUPPORT_CLOSED: &str = "locked, the whole configuration is closed for changes; \
      change it through a configuration extension";
 pub(crate) const SUPPORT_EDITABLE: &str = "on support, may be changed";
 pub(crate) const SUPPORT_REMOVED: &str = "removed from support, may be changed";
 pub(crate) const SUPPORT_OWN: &str = "not an object of the vendor, may be changed";
-pub(crate) const SUPPORT_UNKNOWN: &str = "unknown, the vendor support file is not readable";
+pub(crate) const SUPPORT_UNKNOWN: &str = "unknown, the vendor support file is not readable; a \
+     change needs the consent of the user";
 
 /// Replaces the middle of a long tool result (`tool::truncate_middle`).
 pub(crate) fn omitted(chars: usize) -> String {

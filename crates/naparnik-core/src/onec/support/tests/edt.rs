@@ -254,6 +254,37 @@ fn a_file_belongs_to_the_nearest_object_with_a_rule() {
 }
 
 #[test]
+fn a_locked_part_is_asked_about_in_the_mdo() {
+    const LANGUAGE: u32 = 21;
+    // The attribute, the form, the template and the command of the catalog.
+    for part in [20, FORM, TEMPLATE, COMMAND] {
+        let (_tmp, root) = place();
+        let rules: &[(u32, &str)] = &[
+            (CONFIGURATION, ALLOWED),
+            (LANGUAGE, USED),
+            (CATALOG, ALLOWED),
+            (part, USED),
+        ];
+        project(&root, Some(&support("", &[rules])));
+        let languages = [("languages", LANGUAGE, "Русский")];
+        let configuration = mdo("Configuration", CONFIGURATION, &languages);
+        put(&root, "src/Configuration/Configuration.mdo", &configuration);
+        let lock = SupportLock::default();
+        let description = root.join("src/Catalogs/Товары/Товары.mdo");
+        let checked = lock.check(&root, &[description]);
+        let [object] = checked.locked.as_slice() else {
+            unreachable!("{part}: {checked:?}")
+        };
+        assert_eq!(object.name, "src/Catalogs/Товары");
+        assert_eq!(object.state, ObjectSupport::PartsLocked);
+        assert!(locked(&lock, &root, MODULE_OF_CATALOG).is_empty());
+        // Every new object is added there: the languages in it are no reason to ask.
+        let of_configuration = locked(&lock, &root, "src/Configuration/Configuration.mdo");
+        assert!(of_configuration.is_empty());
+    }
+}
+
+#[test]
 fn the_distr_is_read_before_the_bin() {
     let bin = file(&[vendor(0, &[(0, CATALOG)])]);
     let distr = support("", &[&[(CATALOG, ALLOWED)]]);
@@ -277,7 +308,7 @@ fn a_closed_project_is_locked_with_its_new_objects() {
     }
     let checked = lock.check(&root, &[root.join(MODULE_OF_CATALOG)]);
     assert_eq!(checked.locked.len(), 1);
-    assert!(checked.locked[0].closed);
+    assert_eq!(checked.locked[0].state, ObjectSupport::Closed);
     lock.agree(&checked.locked);
     assert!(locked(&lock, &root, MODULE_OF_CATALOG).is_empty());
     let form = locked(&lock, &root, &format!("{FORM_DIR}/Module.bsl"));
@@ -349,7 +380,8 @@ fn a_problem_of_a_project_is_told_once() {
     let lock = SupportLock::default();
     let module = root.join(MODULE_OF_CATALOG);
     let first = lock.check(&root, std::slice::from_ref(&module));
-    assert!(first.locked.is_empty());
+    assert_eq!(first.locked.len(), 1);
+    assert_eq!(first.locked[0].state, ObjectSupport::Unknown);
     assert_eq!(first.warnings.len(), 1);
     assert!(first.warnings[0].contains("Configuration.distr"));
     assert!(lock.check(&root, &[module]).warnings.is_empty());
