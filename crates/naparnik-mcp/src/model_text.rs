@@ -39,6 +39,10 @@ pub(crate) const BAD_ADDRESS: &str =
 /// An address the user typed.
 pub(crate) const ADDRESS_TOO_LONG: &str = "the address is too long";
 
+/// An address the user typed that ends with a punctuation mark.
+pub(crate) const ADDRESS_UNCLEAR: &str = "the server is still sending the list of its resources, so it is \
+     not known whether the last punctuation mark is a part of the address";
+
 pub(crate) fn resources_of(server: &str) -> String {
     format!("Resources of the {SERVER} {server} (address | name | type):")
 }

@@ -457,6 +457,17 @@ async fn a_refresh_that_fails_for_now_is_tried_by_the_next_call() {
     for (refresh, screen, model) in [
         (Refresh::Fails(500, "server_error"), &*internal, &*internal),
         (Refresh::Fails(503, "temporarily_unavailable"), &busy, &busy),
+        // The status says that it passes: neither the sign-in nor the client is refused.
+        (
+            Refresh::Fails(503, "invalid_client"),
+            "HTTP 503: invalid_client",
+            "HTTP 503: invalid_client",
+        ),
+        (
+            Refresh::Fails(429, "invalid_grant"),
+            "HTTP 429: invalid_grant",
+            "HTTP 429: invalid_grant",
+        ),
         (
             Refresh::Dropped,
             "нет связи с сервером авторизации",
@@ -557,6 +568,7 @@ async fn a_start_that_cannot_check_the_sign_in_is_made_again() {
     let before = stored(tmp.path());
     for (metadata, why) in [
         (Metadata::Failing, "HTTP 503"),
+        (Metadata::FailingAtLength, "HTTP 503"),
         (Metadata::Dropped, "нет связи"),
         (Metadata::Stalled, "нет ответа"),
     ] {
@@ -587,34 +599,34 @@ async fn a_start_that_cannot_check_the_sign_in_is_made_again() {
     assert_eq!(count(&site, "token authorization_code"), 1);
 }
 
-/// The token is over between two pages of a list and is not renewed: what is said about the list is in
-/// our words too.
-#[tokio::test]
-async fn a_refresh_that_fails_within_a_list_is_explained() {
-    let tmp = tempfile::tempdir().unwrap();
+/// A server whose lists come in pages of five, and to which the user has signed in before.
+async fn with_pages(dir: &Path) -> OAuthMcpServer {
     let script = OAuthScript {
         tools: McpScript {
             offers: Some(0),
-            page_size: Some(2),
-            page_delay: Duration::from_millis(500),
+            page_size: Some(5),
             ..McpScript::default()
         },
         ..OAuthScript::default()
     };
     let site = OAuthMcpServer::start(script).await.unwrap();
-    let config = server("demo", &site.url, None);
-    let first = start(config.clone(), tmp.path()).await;
+    let first = start(server("demo", &site.url, None), dir).await;
     sign_in(&first).await.unwrap();
     first.shutdown().await;
-    let asked = count(&site, "list resources");
-    let token_ends = async {
-        while count(&site, "list resources") == asked {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        site.script(|script| script.refresh = Refresh::Fails(500, "server_error"));
-        site.expire_access();
-    };
-    let (session, ()) = tokio::join!(start(config, tmp.path()), token_ends);
+    site
+}
+
+/// The token is over between two pages of a list and is not renewed: what is said about the list is in
+/// our words too, whatever other requests ask for a new token meanwhile.
+#[tokio::test]
+async fn a_refresh_that_fails_within_a_list_is_explained() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = with_pages(tmp.path()).await;
+    site.script(|script| {
+        script.over_at = Some(("resources/list", 1));
+        script.refresh = Refresh::Fails(500, "server_error");
+    });
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
     session.lists_read().await;
     let notes = session.status()[0].notes.clone();
     let of_resources = notes.iter().find(|note| note.contains("список ресурсов"));
@@ -624,6 +636,103 @@ async fn a_refresh_that_fails_within_a_list_is_explained() {
     for text in notes.iter().chain(session.warnings()) {
         assert!(!text.contains("OAuth"), "{text}");
     }
+}
+
+/// The new token does not come while the server is asked for its tools, the first request that needs one:
+/// that is no failure of the server, and `/mcp` connects when the authorization server is well again.
+#[tokio::test]
+async fn a_refresh_that_hangs_at_the_list_of_tools_is_made_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = with_pages(tmp.path()).await;
+    let before = stored(tmp.path());
+    site.script(|script| {
+        script.over_at = Some(("tools/list", 0));
+        script.tokens_wait = true;
+    });
+    let mut config = server("demo", &site.url, None);
+    config.startup_timeout = Duration::from_secs(4);
+    let session = start(config, tmp.path()).await;
+    let McpServerState::Failed(shown) = state(&session) else {
+        panic!("{:?}", state(&session));
+    };
+    assert_not_renewed(&shown, "не удалось обновить вход", "не ответил вовремя");
+    assert!(shown.contains("Подключиться снова: /mcp"), "{shown}");
+    assert_eq!(stored(tmp.path()), before);
+
+    // Until the server has noticed that nobody waits for the refresh: it would take the stored token away.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    site.script(|script| script.tokens_wait = false);
+    session.pick_up_sign_ins().await;
+    assert_eq!(state(&session), McpServerState::Running);
+    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+}
+
+/// A sign-in that is over in the middle of any list is over for the server: nothing of it is offered, also
+/// what came before, and the state says what helps. So with a 401 that does not say how to sign in.
+#[tokio::test]
+async fn a_refusal_within_a_list_asks_for_a_sign_in() {
+    for (method, pages) in [
+        ("tools/list", 1),
+        ("resources/list", 1),
+        ("resources/templates/list", 0),
+        ("prompts/list", 1),
+    ] {
+        for challenge in [Challenge::Full, Challenge::Missing] {
+            let tmp = tempfile::tempdir().unwrap();
+            let site = with_pages(tmp.path()).await;
+            let before = stored(tmp.path());
+            site.script(|script| {
+                script.over_at = Some((method, pages));
+                script.refresh = Refresh::Fails(400, "invalid_grant");
+                script.challenge = challenge;
+            });
+            let session = start(server("demo", &site.url, None), tmp.path()).await;
+            assert_eq!(state(&session), needs_sign_in(), "{method} {challenge:?}");
+            assert!(session.tools().is_empty(), "{method} {challenge:?}");
+            let offers = session.offers();
+            assert!(offers.prompts().is_empty() && offers.resources().is_empty());
+            let warnings = session.warnings();
+            assert!(warnings[0].contains("/mcp login demo"), "{warnings:?}");
+            assert_eq!(stored(tmp.path()), before);
+
+            site.script(|script| script.refresh = Refresh::Normally);
+            sign_in(&session).await.unwrap();
+            assert_eq!(state(&session), McpServerState::Running);
+            assert!(!offers.prompts().is_empty() && !offers.resources().is_empty());
+        }
+    }
+}
+
+/// The tools of a server that has just been connected work while its long lists are read.
+#[tokio::test]
+async fn a_call_does_not_wait_for_the_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        tools: McpScript {
+            offers: Some(40),
+            page_size: Some(2),
+            page_delay: Duration::from_secs(1),
+            ..McpScript::default()
+        },
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let session = start(server("demo", &site.url, None), tmp.path()).await;
+    let calls = async {
+        while state(&session) != McpServerState::Running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let connected = std::time::Instant::now();
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        let read = session.offers().attach("@demo:memo://readme", 1000).await;
+        assert!(read.text.contains("The readme"), "{read:?}");
+        assert!(session.status()[0].reading.resources);
+        // The one who connects it waits for ten seconds.
+        let waited = connected.elapsed();
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+    };
+    let (signed_in, ()) = tokio::join!(sign_in(&session), calls);
+    assert_eq!(signed_in.unwrap().connected, Ok(11));
 }
 
 /// What the same request would get again is no passing failure: only a sign-in helps. The old one stays

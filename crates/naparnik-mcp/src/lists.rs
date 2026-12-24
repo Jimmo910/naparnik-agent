@@ -5,6 +5,7 @@
 //! length here and made one safe line where it is to be shown.
 
 use std::collections::HashSet;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,9 +16,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::launch::Problem;
+use crate::oauth::Failure;
 use crate::offers::{Argument, Prompt, Resource, Taken};
 use crate::server::{MAX_LIST_PAGES, Server};
-use crate::text;
+use crate::tool::{has_usable_schema, tool_name};
+use crate::{MAX_TOOLS_PER_SERVER, text};
 
 /// Resources taken from one server at most; the user and the model can still name another one.
 pub const MAX_RESOURCES: usize = 1000;
@@ -47,10 +50,46 @@ enum End {
     Cut,
     /// There was still a next page after [`MAX_LIST_PAGES`].
     Endless,
-    /// The time was over, in words.
-    Late(String),
+    /// The time was over, in words; the request of the sign-in the page was waiting for, if there was one.
+    Late(String, Option<Failure>),
     /// Why there is no next page.
     Failed(ServiceError),
+}
+
+/// What an item of a list is for the limit of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Left out: it is there already, or it cannot be used.
+    Out,
+    /// Taken, but not counted: something is to be said about it.
+    Beside,
+    Counted,
+}
+
+/// The limits of a reading.
+struct Limits<'a> {
+    /// How long the first page may take, and how long each one after it.
+    first: Duration,
+    page: Duration,
+    /// The end of the whole reading.
+    over: Instant,
+    /// How many counted items are taken.
+    most: usize,
+    /// The request of the sign-in that is still without an answer. Asked while the page is waited for.
+    silent: &'a (dyn Fn() -> Option<Failure> + Sync),
+}
+
+impl<'a> Limits<'a> {
+    /// Of a list that is read after the start.
+    fn after_start(most: usize, silent: &'a (dyn Fn() -> Option<Failure> + Sync)) -> Self {
+        Self {
+            first: PAGE_LIMIT,
+            page: PAGE_LIMIT,
+            over: sleep(LIST_LIMIT).deadline(),
+            most,
+            silent,
+        }
+    }
 }
 
 /// What was read of a list, also when a later page failed.
@@ -66,81 +105,156 @@ impl<T> List<T> {
         match self.end {
             End::Whole => false,
             End::Cut => true,
-            End::Endless | End::Late(_) | End::Failed(_) => !self.items.is_empty(),
+            End::Endless | End::Late(..) | End::Failed(_) => !self.items.is_empty(),
         }
+    }
+
+    /// Its end was not reached, also when nothing came at all.
+    fn is_unread(&self) -> bool {
+        matches!(self.end, End::Endless | End::Late(..) | End::Failed(_))
     }
 }
 
-/// Adds the pages of a list to `items` up to `most`, each within `limit`; of the items with one `key`
-/// only the first. No page is asked for once there are enough.
+/// Adds the pages of a list to `items`, each within its time, until there are enough of those that
+/// `place` counts; no page is asked for then.
 async fn fill<T, F>(
     items: &mut Vec<T>,
-    limit: Duration,
-    most: usize,
-    key: fn(&T) -> &str,
+    limits: &Limits<'_>,
+    mut place: impl FnMut(&T) -> Place,
     mut page: impl FnMut(Option<PaginatedRequestParams>) -> F,
 ) -> End
 where
     F: Future<Output = Result<(Vec<T>, Option<String>), ServiceError>>,
 {
-    let mut known = HashSet::new();
+    let mut counted = 0;
     let mut params = None;
+    let mut limit = limits.first;
     for _ in 0..MAX_LIST_PAGES {
-        let (found, next) = match timeout(limit, page(params)).await {
+        // Kept to the end of the turn: without it nothing waits for the sign-in any more.
+        let mut asked = pin!(page(params));
+        let (found, next) = match timeout(limit, asked.as_mut()).await {
             Ok(Ok(read)) => read,
             Ok(Err(error)) => return End::Failed(error),
-            Err(_) => return End::Late(text::no_list_in(limit.as_secs())),
+            Err(_) => return End::Late(text::no_list_in(limit.as_secs()), (limits.silent)()),
         };
         for item in found {
-            if !known.insert(key(&item).to_owned()) {
-                continue;
-            }
-            if items.len() == most {
-                return End::Cut;
+            match place(&item) {
+                Place::Out => continue,
+                Place::Beside => {}
+                Place::Counted if counted == limits.most => return End::Cut,
+                Place::Counted => counted += 1,
             }
             items.push(item);
         }
         if next.is_none() {
             return End::Whole;
         }
-        if items.len() == most {
+        if counted == limits.most {
             return End::Cut;
         }
         params = Some(PaginatedRequestParams::default().with_cursor(next));
+        limit = limits.page;
     }
     End::Endless
 }
 
-/// The first `most` items of a list that comes in pages ([`fill`]), read until `over`.
+/// What is taken of a list that comes in pages ([`fill`]) until its time is over.
 async fn listed<T, F>(
-    over: impl Future<Output = ()>,
-    limit: Duration,
-    most: usize,
-    key: fn(&T) -> &str,
+    limits: Limits<'_>,
+    place: impl FnMut(&T) -> Place,
     page: impl FnMut(Option<PaginatedRequestParams>) -> F,
 ) -> List<T>
 where
     F: Future<Output = Result<(Vec<T>, Option<String>), ServiceError>>,
 {
     let mut items = Vec::new();
+    let over = async {
+        sleep_until(limits.over).await;
+        (limits.silent)()
+    };
     let end = tokio::select! {
         biased;
-        end = fill(&mut items, limit, most, key, page) => end,
-        () = over => End::Late(text::LIST_NOT_IN_TIME.to_owned()),
+        end = fill(&mut items, &limits, place, page) => end,
+        silent = over => End::Late(text::LIST_NOT_IN_TIME.to_owned(), silent),
     };
     List { items, end }
 }
 
-/// [`listed`] for what comes after the start.
-async fn offers_listed<T, F>(
-    most: usize,
-    key: fn(&T) -> &str,
-    page: impl FnMut(Option<PaginatedRequestParams>) -> F,
-) -> List<T>
-where
-    F: Future<Output = Result<(Vec<T>, Option<String>), ServiceError>>,
-{
-    listed(sleep(LIST_LIMIT), PAGE_LIMIT, most, key, page).await
+/// Of the items with one `key` only the first; it counts.
+fn once<T>(key: fn(&T) -> &str) -> impl FnMut(&T) -> Place {
+    let mut known = HashSet::new();
+    move |item| {
+        if known.insert(key(item).to_owned()) {
+            Place::Counted
+        } else {
+            Place::Out
+        }
+    }
+}
+
+/// Which tools count: those that [`crate::offer`] offers. The others stay in the list for what it says
+/// about them.
+struct Usable<'a> {
+    server: &'a Server,
+    /// The names as the server gives them.
+    known: HashSet<String>,
+    /// The names of the counted ones, as the model gets them.
+    counted: HashSet<String>,
+}
+
+impl<'a> Usable<'a> {
+    fn new(server: &'a Server) -> Self {
+        Self {
+            server,
+            known: HashSet::new(),
+            counted: HashSet::new(),
+        }
+    }
+
+    fn place(&mut self, tool: &Tool) -> Place {
+        if !self.known.insert(tool.name.to_string()) {
+            return Place::Out;
+        }
+        let counts = self.counted.len() < MAX_TOOLS_PER_SERVER
+            && self.server.config.tool_enabled(&tool.name)
+            && has_usable_schema(tool)
+            && self
+                .counted
+                .insert(tool_name(self.server.name(), &tool.name));
+        if counts {
+            Place::Counted
+        } else {
+            Place::Beside
+        }
+    }
+}
+
+/// Which prompts count: those that become commands. Commands are looked up by [`names::key`], so the first
+/// prompt with a key is the one that is taken.
+#[derive(Default)]
+struct Commands {
+    /// The names as the server gives them.
+    known: HashSet<String>,
+    keys: HashSet<String>,
+    /// Prompts without a name or with the key of another one.
+    left_out: usize,
+}
+
+impl Commands {
+    /// The place of the prompt `name`, which is typed as `typed` and has so many arguments.
+    fn place(&mut self, name: &str, typed: &str, arguments: usize) -> Place {
+        if !self.known.insert(name.to_owned()) {
+            return Place::Out;
+        }
+        if arguments > MAX_ARGUMENTS {
+            return Place::Beside;
+        }
+        if typed.is_empty() || !self.keys.insert(names::key(typed)) {
+            self.left_out += 1;
+            return Place::Out;
+        }
+        Place::Counted
+    }
 }
 
 /// An address that can be shown and sent back.
@@ -167,15 +281,6 @@ fn typed_name(name: &str) -> String {
         .take(MAX_NAME_CHARS)
         .map(plain)
         .collect()
-}
-
-/// Leaves out the prompts without a name and those whose command another one has ([`names::key`], by
-/// which commands are looked up); how many.
-fn distinct(prompts: &mut Vec<Prompt>) -> usize {
-    let before = prompts.len();
-    let mut taken = HashSet::new();
-    prompts.retain(|p| !p.typed.is_empty() && taken.insert(names::key(&p.typed)));
-    before - prompts.len()
 }
 
 fn capabilities(peer: &Peer<RoleClient>) -> ServerCapabilities {
@@ -217,6 +322,11 @@ impl Server {
         }
     }
 
+    /// What the user types for the prompt `name`.
+    fn typed(&self, name: &str) -> String {
+        typed_name(&self.redact(name))
+    }
+
     fn prompt(&self, found: rmcp::model::Prompt) -> Prompt {
         let arguments = found.arguments.unwrap_or_default().into_iter();
         let argument = |argument: rmcp::model::PromptArgument| Argument {
@@ -225,7 +335,7 @@ impl Server {
             name: argument.name,
         };
         Prompt {
-            typed: typed_name(&self.redact(&found.name)),
+            typed: self.typed(&found.name),
             about: self.first_line([found.description.as_deref(), found.title.as_deref()]),
             // One more than counts tells that there are too many.
             arguments: arguments.take(MAX_ARGUMENTS + 1).map(argument).collect(),
@@ -240,7 +350,8 @@ impl Server {
         let why = match &list.end {
             End::Whole | End::Cut => return None,
             End::Endless => text::endless_list(MAX_LIST_PAGES),
-            End::Late(why) => why.clone(),
+            End::Late(_, Some(silent)) => silent.for_screen(self.name()),
+            End::Late(why, None) => why.clone(),
             End::Failed(error) => match self.not_renewed(error) {
                 Some(problem) => problem.screen,
                 None => self.said(error),
@@ -250,9 +361,9 @@ impl Server {
         Some(format!("{what}: {why}"))
     }
 
-    /// The tools of a server that is starting until `over`, the end of its start timeout, however long a
-    /// page takes. How many of them are offered is decided later ([`crate::offer`]). An error: none came,
-    /// or the server wants a sign-in.
+    /// The tools of a server that is starting. The first page has until `over`, the end of its start timeout;
+    /// each later one also no more than [`PAGE_LIMIT`]. How many of them are offered is decided later
+    /// ([`crate::offer`]). An error: none came, or the server wants a sign-in.
     pub(crate) async fn read_tools(
         &self,
         peer: &Peer<RoleClient>,
@@ -262,45 +373,60 @@ impl Server {
             let page = peer.list_tools(Some(params.unwrap_or_default())).await?;
             Ok((page.tools, page.next_cursor))
         };
-        let list = listed(
-            sleep_until(over),
-            Duration::MAX,
-            usize::MAX,
-            |tool| tool.name.as_ref(),
-            page,
-        );
-        let mut list = list.await;
+        let limits = Limits {
+            first: Duration::MAX,
+            page: PAGE_LIMIT,
+            over,
+            most: MAX_TOOLS_PER_SERVER,
+            silent: &|| self.silent_sign_in(),
+        };
+        let mut usable = Usable::new(self);
+        let mut list = listed(limits, |tool| usable.place(tool), page).await;
         let none = list.items.is_empty();
         match &list.end {
             // It may serve resources and prompts only.
             End::Failed(ServiceError::McpError(_)) if none && !has_tools(peer) => {
                 list.end = End::Whole;
             }
-            End::Failed(error) if none || error.is_authorization_required() => {
-                return Err(self.not_listed(error).await);
+            End::Failed(error) => {
+                let problem = self.not_listed(error).await;
+                // The tools read so far are of no use without a sign-in.
+                if none || problem.sign_in {
+                    return Err(problem);
+                }
             }
-            End::Late(_) if none => {
-                return Err(Problem::start_timeout(
-                    self.config.startup_timeout.as_secs(),
-                ));
-            }
+            End::Late(_, silent) if none => return Err(self.start_timeout(silent.as_ref())),
             _ => {}
         }
         Ok(list)
     }
 
-    async fn read_resources(&self, peer: &Peer<RoleClient>) -> Taken<Resource> {
+    /// The server has refused to go on with `list` of the connection `id`, and a sign-in helps: the
+    /// connection is closed then, as after a call.
+    async fn check_refusal<T>(&self, list: &List<T>, id: usize) {
+        if let End::Failed(error) = &list.end {
+            self.lost_sign_in(error, id).await;
+        }
+    }
+
+    async fn read_resources(&self, peer: &Peer<RoleClient>, id: usize) -> Taken<Resource> {
+        let silent = || self.silent_sign_in();
         let page = |params| async move {
             let page = peer.list_resources(params).await?;
             Ok((page.resources, page.next_cursor))
         };
-        let resources = offers_listed(MAX_RESOURCES, |r| r.uri.as_str(), page);
+        let limits = Limits::after_start(MAX_RESOURCES, &silent);
+        let resources = listed(limits, once(|r: &rmcp::model::Resource| &r.uri), page);
         let page = |params| async move {
             let page = peer.list_resource_templates(params).await?;
             Ok((page.resource_templates, page.next_cursor))
         };
-        let templates = offers_listed(MAX_TEMPLATES, |t| t.uri_template.as_str(), page);
+        let limits = Limits::after_start(MAX_TEMPLATES, &silent);
+        let address = once(|t: &rmcp::model::ResourceTemplate| &t.uri_template);
+        let templates = listed(limits, address, page);
         let (resources, templates) = tokio::join!(resources, templates);
+        self.check_refusal(&resources, id).await;
+        self.check_refusal(&templates, id).await;
         let mut notes = Vec::new();
         notes.extend(self.missing(&resources, text::NO_RESOURCE_LIST, text::PART_OF_RESOURCES));
         // Many servers with resources know no templates: that is no problem to tell.
@@ -322,20 +448,28 @@ impl Server {
         self.taken(items, cut, &notes)
     }
 
-    async fn read_prompts(&self, peer: &Peer<RoleClient>) -> Taken<Prompt> {
+    async fn read_prompts(&self, peer: &Peer<RoleClient>, id: usize) -> Taken<Prompt> {
         let page = |params| async move {
             let page = peer.list_prompts(params).await?;
             Ok((page.prompts, page.next_cursor))
         };
-        let prompts = offers_listed(MAX_PROMPTS, |p| p.name.as_str(), page).await;
+        let mut commands = Commands::default();
+        let place = |found: &rmcp::model::Prompt| {
+            let arguments = found.arguments.as_ref().map_or(0, Vec::len);
+            commands.place(&found.name, &self.typed(&found.name), arguments)
+        };
+        let silent = || self.silent_sign_in();
+        let limits = Limits::after_start(MAX_PROMPTS, &silent);
+        let prompts = listed(limits, place, page).await;
+        self.check_refusal(&prompts, id).await;
         let mut notes = Vec::new();
         notes.extend(self.missing(&prompts, text::NO_PROMPT_LIST, text::PART_OF_PROMPTS));
         if matches!(prompts.end, End::Cut) {
             notes.push(text::prompts_cut(MAX_PROMPTS));
         }
-        let cut = prompts.is_part();
+        let (cut, unread) = (prompts.is_part(), prompts.is_unread());
         let found = prompts.items.into_iter().map(|p| self.prompt(p));
-        let (mut whole, too_long): (Vec<_>, Vec<_>) =
+        let (whole, too_long): (Vec<_>, Vec<_>) =
             found.partition(|prompt| prompt.arguments.len() <= MAX_ARGUMENTS);
         if !too_long.is_empty() {
             let names: Vec<&str> = too_long.iter().map(|p| p.typed.as_str()).collect();
@@ -344,11 +478,13 @@ impl Server {
                 MAX_ARGUMENTS,
             ));
         }
-        let left_out = distinct(&mut whole);
-        if left_out > 0 {
-            notes.push(text::same_prompts(left_out));
+        if commands.left_out > 0 {
+            notes.push(text::same_prompts(commands.left_out));
         }
-        self.taken(whole, cut, &notes)
+        Taken {
+            unread,
+            ..self.taken(whole, cut, &notes)
+        }
     }
 
     /// A list that has been read.
@@ -356,6 +492,7 @@ impl Server {
         Taken {
             items,
             cut,
+            unread: false,
             reading: false,
             notes: notes.iter().map(|note| self.clean(note)).collect(),
         }
@@ -371,7 +508,9 @@ impl Server {
         tools: &List<Tool>,
     ) -> JoinHandle<Vec<String>> {
         let missing = self.missing(tools, text::LIST_FAILED, text::PART_OF_TOOLS);
-        let missing = missing.iter().map(|note| self.clean(note)).collect();
+        let cut = matches!(tools.end, End::Cut).then(|| text::tools_cut(MAX_TOOLS_PER_SERVER));
+        let missing = missing.iter().chain(&cut);
+        let missing = missing.map(|note| self.clean(note)).collect();
         let declared = capabilities(&peer);
         let (resources, prompts) = (declared.resources.is_some(), declared.prompts.is_some());
         self.lists_begin(id, resources, prompts, missing);
@@ -379,13 +518,13 @@ impl Server {
         tokio::spawn(async move {
             let resources = async {
                 if resources {
-                    let list = server.read_resources(&peer).await;
+                    let list = server.read_resources(&peer, id).await;
                     server.list_came(id, |offered| offered.resources = list);
                 }
             };
             let prompts = async {
                 if prompts {
-                    let list = server.read_prompts(&peer).await;
+                    let list = server.read_prompts(&peer, id).await;
                     server.list_came(id, |offered| offered.prompts = list);
                 }
             };
@@ -424,21 +563,33 @@ mod tests {
         }
     }
 
-    /// Names that a lookup cannot tell apart are one name.
+    /// Names that a lookup cannot tell apart are one name. One with too many arguments is no command: it
+    /// takes the name from nobody.
     #[test]
     fn prompts_are_told_apart_as_commands_are() {
-        let named = |typed: &str| Prompt {
-            name: typed.to_owned(),
-            typed: typed.to_owned(),
-            about: String::new(),
-            arguments: Vec::new(),
-        };
-        let mut prompts = ["\u{439}", "\u{438}\u{306}", "\u{419}", "", "b"]
-            .map(named)
-            .to_vec();
-        assert_eq!(distinct(&mut prompts), 3);
-        let left: Vec<&str> = prompts.iter().map(|p| p.typed.as_str()).collect();
-        assert_eq!(left, ["\u{439}", "b"]);
+        let mut commands = Commands::default();
+        let mut place = |name: &str, arguments| commands.place(name, name, arguments);
+        assert_eq!(place("B", MAX_ARGUMENTS + 1), Place::Beside);
+        for counted in ["\u{439}", "b"] {
+            assert_eq!(place(counted, 0), Place::Counted, "{counted}");
+        }
+        for out in ["\u{438}\u{306}", "\u{419}", "", "b"] {
+            assert_eq!(place(out, 0), Place::Out, "{out}");
+        }
+        // The same name again is no other prompt.
+        assert_eq!(commands.left_out, 3);
+    }
+
+    /// [`listed`] with the limits of what comes after the start.
+    async fn offers_listed<F>(
+        most: usize,
+        page: impl FnMut(Option<PaginatedRequestParams>) -> F,
+    ) -> List<String>
+    where
+        F: Future<Output = Result<(Vec<String>, Option<String>), ServiceError>>,
+    {
+        let limits = Limits::after_start(most, &|| None);
+        listed(limits, once(|n: &String| n), page).await
     }
 
     /// Items `from`, `from + 1`, ..., so many.
@@ -455,21 +606,17 @@ mod tests {
     async fn an_endless_list_ends() {
         for (new, read) in [(1, MAX_LIST_PAGES), (0, 1)] {
             let mut asked = 0;
-            let endless = offers_listed(
-                1000,
-                |n: &String| n,
-                |_| {
-                    asked += 1;
-                    std::future::ready(Ok((numbers(asked * new, 1), next())))
-                },
-            );
+            let endless = offers_listed(1000, |_| {
+                asked += 1;
+                std::future::ready(Ok((numbers(asked * new, 1), next())))
+            });
             let list = endless.await;
             assert_eq!((list.items.len(), asked), (read, MAX_LIST_PAGES));
             assert!(matches!(list.end, End::Endless), "{:?}", list.end);
             assert!(list.is_part());
         }
         let big = |_| std::future::ready(Ok((numbers(0, 100_000), None)));
-        let list = offers_listed(10, |n: &String| n, big).await;
+        let list = offers_listed(10, big).await;
         assert_eq!(list.items.len(), 10);
         assert!(matches!(list.end, End::Cut), "{:?}", list.end);
     }
@@ -480,15 +627,11 @@ mod tests {
     async fn a_list_stops_at_its_limit() {
         for more in [true, false] {
             let mut asked = 0;
-            let list = offers_listed(
-                10,
-                |n: &String| n,
-                |_| {
-                    asked += 1;
-                    let twice = [numbers(0, 10), numbers(0, 10)].concat();
-                    std::future::ready(Ok((twice, next().filter(|_| more))))
-                },
-            );
+            let list = offers_listed(10, |_| {
+                asked += 1;
+                let twice = [numbers(0, 10), numbers(0, 10)].concat();
+                std::future::ready(Ok((twice, next().filter(|_| more))))
+            });
             let list = list.await;
             assert_eq!((list.items, asked), (numbers(0, 10), 1));
             assert_eq!(matches!(list.end, End::Cut), more, "{:?}", list.end);
@@ -507,7 +650,7 @@ mod tests {
                 Ok((numbers(from, 2), next))
             }
         };
-        offers_listed(1000, |n: &String| n, pages).await
+        offers_listed(1000, pages).await
     }
 
     /// The time is that of a page; a list as a whole has a larger one.
@@ -520,7 +663,8 @@ mod tests {
         let none = ten_pages(PAGE_LIMIT.mul_f64(1.1)).await;
         assert!(none.items.is_empty());
         let late = text::no_list_in(PAGE_LIMIT.as_secs());
-        assert!(matches!(&none.end, End::Late(why) if *why == late));
+        assert!(matches!(&none.end, End::Late(why, None) if *why == late));
+        assert!(!none.is_part() && none.is_unread());
     }
 
     /// The pages read before one fails or does not come, or before the time of the whole list is over, are
@@ -549,14 +693,41 @@ mod tests {
                     Err(ServiceError::TransportClosed)
                 }
             };
-            let list = listed(sleep(over), limit, 10, |n: &String| n, pages).await;
+            let limits = Limits {
+                first: Duration::MAX,
+                page: limit,
+                over: sleep(over).deadline(),
+                ..Limits::after_start(10, &|| None)
+            };
+            let list = listed(limits, once(|n: &String| n), pages).await;
             assert_eq!(list.items, numbers(1, 2));
             assert!(list.is_part(), "{:?}", list.end);
             let why = match list.end {
-                End::Late(why) => Some(why),
+                End::Late(why, _) => Some(why),
                 _ => None,
             };
             assert_eq!(why, late);
         }
+    }
+
+    /// What is taken beside the count neither fills the list nor ends it.
+    #[tokio::test]
+    async fn only_what_counts_fills_a_list() {
+        let mut asked = 0;
+        let pages = |_| {
+            asked += 1;
+            std::future::ready(Ok((numbers(asked * 10, 10), next())))
+        };
+        // One of ten counts.
+        let place = |n: &String| {
+            if n.ends_with('0') {
+                Place::Counted
+            } else {
+                Place::Beside
+            }
+        };
+        let list = listed(Limits::after_start(3, &|| None), place, pages).await;
+        assert_eq!((list.items.len(), asked), (30, 3));
+        assert!(matches!(list.end, End::Cut), "{:?}", list.end);
     }
 }

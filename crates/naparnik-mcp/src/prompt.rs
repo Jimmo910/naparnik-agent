@@ -1,6 +1,8 @@
 //! `/server:prompt arguments`: the messages a server returns for a prompt, as one text of the user's
 //! message, marked as the server's.
 
+use std::sync::Arc;
+
 use naparnik_core::names::key;
 use naparnik_core::server_offers::PromptText;
 use naparnik_core::tool::truncate_middle;
@@ -103,23 +105,45 @@ fn body(server: &str, messages: Vec<PromptMessage>) -> Result<String, Failure> {
 }
 
 impl Server {
-    /// The prompt the user calls `typed`. One that is not there while the list is still being read is waited
-    /// for until `over`.
-    async fn prompt_named(&self, typed: &str, over: Instant) -> Result<Prompt, String> {
+    /// The prompt the user calls `typed`. For one that is not known the server is connected, if it is not,
+    /// and the end of a list that is still being read is waited for, all until `over`.
+    async fn prompt_named(self: &Arc<Self>, typed: &str, over: Instant) -> Result<Prompt, String> {
         let wanted = key(typed);
         let find = |offered: &Offered| {
             let mut prompts = offered.prompts.items.iter();
             prompts.find(|prompt| key(&prompt.typed) == wanted).cloned()
         };
+        if let Some(prompt) = find(&self.offered()) {
+            return Ok(prompt);
+        }
+        if self.connected_by(over).await.is_err() {
+            return Err(self.state_line());
+        }
         let enough = |now: &Offered| !now.prompts.reading || find(now).is_some();
         let in_time = self.lists_until(enough, over).await;
-        find(&self.offered()).ok_or_else(|| {
-            if in_time {
-                text::NO_SUCH_PROMPT.to_owned()
-            } else {
-                text::prompts_not_in_time(self.name(), self.config.tool_timeout.as_secs())
-            }
-        })
+        let offered = self.offered();
+        find(&offered).ok_or_else(|| self.why_no_prompt(&offered, in_time))
+    }
+
+    /// Why a prompt is not in the list `offered`; `in_time`: the list was read to its end, wherever that is.
+    fn why_no_prompt(&self, offered: &Offered, in_time: bool) -> String {
+        if self.wants_sign_in() {
+            return self.state_line();
+        }
+        if !in_time {
+            return text::prompts_not_in_time(self.name(), self.config.tool_timeout.as_secs());
+        }
+        let why = offered.prompts.notes.first();
+        match why.filter(|_| offered.prompts.is_part()) {
+            Some(why) => text::prompt_not_found(self.name(), why),
+            None => text::NO_SUCH_PROMPT.to_owned(),
+        }
+    }
+
+    /// Its state on one line, without what it wrote to stderr.
+    fn state_line(&self) -> String {
+        let state = self.state().describe();
+        text::server_state(self.name(), state.lines().next().unwrap_or_default())
     }
 }
 

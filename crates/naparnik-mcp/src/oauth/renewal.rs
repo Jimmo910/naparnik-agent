@@ -1,8 +1,11 @@
 //! Why a stored sign-in could not be used, when that may pass: the network, or a failure of the server that
 //! was asked, either for the metadata before the first request or for a new token. `rmcp` reports it in its
 //! own words, a refresh even without the cause, so it is noted here, where the request is made
-//! ([`super::requests`]). The stored sign-in stays.
+//! ([`super::requests`]). Several requests may need a new token at the same time, one after the other: what
+//! `rmcp` says about a refresh that failed has a mark in it by which its own cause is found. The stored
+//! sign-in stays.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use http::StatusCode;
@@ -13,6 +16,10 @@ use crate::{model_text, text};
 
 /// Longest answer of the authorization server in a text, in characters.
 const MAX_ANSWER_CHARS: usize = 200;
+/// The mark of a refresh that failed is this and its number.
+const MARK: &str = "naparnik-refresh-";
+/// So many of the last failures are kept until somebody asks for them.
+const MAX_KEPT: usize = 32;
 
 /// What went wrong with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +127,12 @@ impl Failure {
 struct State {
     /// The requests that wait for an answer.
     under_way: Vec<Step>,
-    failure: Option<Failure>,
+    /// Why the metadata did not come for the last connection.
+    no_metadata: Option<Failure>,
+    /// How many refreshes have failed so far.
+    failed: u64,
+    /// The last of them: their numbers and causes.
+    causes: VecDeque<(u64, Cause)>,
 }
 
 /// The requests one server's stored sign-in needs. The clones share it.
@@ -134,11 +146,23 @@ pub(super) struct UnderWay {
 }
 
 impl UnderWay {
-    /// It failed, which may pass. Of several requests for the metadata the first failure counts.
-    pub(super) fn failed(&self, cause: Cause) {
+    /// The metadata did not come, which may pass. Of several requests the first failure counts.
+    pub(super) fn no_metadata(&self, cause: Cause) {
         let step = self.step.clone();
         let failure = Failure { step, cause };
-        self.renewal.state().failure.get_or_insert(failure);
+        self.renewal.state().no_metadata.get_or_insert(failure);
+    }
+
+    /// The refresh failed, which may pass; its mark.
+    pub(super) fn no_token(&self, cause: Cause) -> String {
+        let mut state = self.renewal.state();
+        state.failed += 1;
+        let number = state.failed;
+        state.causes.push_back((number, cause));
+        if state.causes.len() > MAX_KEPT {
+            state.causes.pop_front();
+        }
+        format!("{MARK}{number}")
     }
 }
 
@@ -156,18 +180,13 @@ impl Renewal {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Forgets the failure before.
+    /// A new connection begins: the metadata are asked for again.
     pub(super) fn forget(&self) {
-        self.state().failure = None;
+        self.state().no_metadata = None;
     }
 
     pub(super) fn begin(&self, step: Step) -> UnderWay {
-        let mut state = self.state();
-        if step == Step::Refresh {
-            state.failure = None;
-        }
-        state.under_way.push(step.clone());
-        drop(state);
+        self.state().under_way.push(step.clone());
         UnderWay {
             renewal: self.clone(),
             step,
@@ -181,17 +200,22 @@ impl Renewal {
         Some(Failure { step, cause })
     }
 
-    /// The failure noted since the last refresh or connection began.
-    pub(crate) fn failure(&self) -> Option<Failure> {
-        self.state().failure.clone()
+    /// Why the metadata did not come for the last connection, if that may pass.
+    pub(crate) fn no_metadata(&self) -> Option<Failure> {
+        self.state().no_metadata.clone()
     }
 
-    /// Of the refresh that has just failed.
-    pub(crate) fn failed_refresh(&self) -> Failure {
-        self.failure().unwrap_or(Failure {
+    /// The refresh of which `rmcp` has `said` that it failed. Without a mark `rmcp` could not read the
+    /// answer.
+    pub(crate) fn failed_refresh(&self, said: &str) -> Failure {
+        let number = said.rsplit_once(MARK).and_then(|(_, n)| n.parse().ok());
+        let state = self.state();
+        let mut causes = state.causes.iter();
+        let own = causes.find(|(kept, _)| Some(*kept) == number);
+        Failure {
             step: Step::Refresh,
-            cause: Cause::Unusable,
-        })
+            cause: own.map_or(Cause::Unusable, |(_, cause)| cause.clone()),
+        }
     }
 }
 
@@ -230,15 +254,28 @@ mod tests {
         assert_eq!(renewal.silent(), None);
     }
 
-    /// A refresh that ends without a cause of its own does not get the one of a refresh before it.
+    /// Whoever asks late, when other refreshes have begun, failed or gone well meanwhile, gets the cause of
+    /// the own one; a failure without a mark gets none of another.
     #[test]
-    fn the_cause_is_of_the_last_refresh() {
+    fn each_failed_refresh_has_its_own_cause() {
         let renewal = Renewal::default();
-        renewal.begin(Step::Refresh).failed(Cause::Unreachable);
-        let failed = renewal.failed_refresh();
-        assert_eq!(failed.cause, Cause::Unreachable);
+        let fail = |cause: Cause| {
+            let mark = renewal.begin(Step::Refresh).no_token(cause);
+            format!("Server returned error response: {mark}")
+        };
+        let first = fail(Cause::Unreachable);
+        let second = fail(Cause::Silent);
         drop(renewal.begin(Step::Refresh));
-        assert_eq!(renewal.failure(), None);
-        assert_eq!(renewal.failed_refresh().cause, Cause::Unusable);
+        renewal.forget();
+        assert_eq!(renewal.failed_refresh(&first).cause, Cause::Unreachable);
+        assert_eq!(renewal.failed_refresh(&second).cause, Cause::Silent);
+        let unread = renewal.failed_refresh("Failed to parse server response");
+        assert_eq!(unread.cause, Cause::Unusable);
+
+        for _ in 0..MAX_KEPT {
+            fail(Cause::Silent);
+        }
+        assert_eq!(renewal.state().causes.len(), MAX_KEPT);
+        assert_eq!(renewal.failed_refresh(&first).cause, Cause::Unusable);
     }
 }

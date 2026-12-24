@@ -15,6 +15,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
 
+use super::stream::Streams;
 use super::{Conn, Live, McpServerState, Server, install_tls_provider};
 use crate::launch::Problem;
 use crate::oauth::{self, Address, Records};
@@ -74,13 +75,13 @@ fn is_bare_401(error: &DynamicTransportError) -> bool {
     answer.is_some_and(|answer| answer.starts_with(BARE_401))
 }
 
-/// The token could not be refreshed, which may pass. (A refusal is a 401 or
+/// The token could not be refreshed, which may pass: what `rmcp` says about it. (A refusal is a 401 or
 /// [`AuthError::AuthorizationRequired`].)
-fn is_not_renewed(error: &DynamicTransportError) -> bool {
-    let failed = |error: &(dyn Error + 'static)| {
-        matches!(error.downcast_ref(), Some(AuthError::TokenRefreshFailed(_)))
-    };
-    chain(error).any(failed)
+fn not_renewed(error: &DynamicTransportError) -> Option<&str> {
+    chain(error).find_map(|error| match error.downcast_ref() {
+        Some(AuthError::TokenRefreshFailed(said)) => Some(said.as_str()),
+        _ => None,
+    })
 }
 
 impl Server {
@@ -113,7 +114,9 @@ impl Server {
     ) -> Result<Live, Problem> {
         let headers = self.expand_headers(headers)?;
         install_tls_provider();
-        let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
+        let streams = Streams::default();
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
+        config.retry_config = Arc::new(streams.clone());
         let client = self.client.clone();
         // Before the sign-in is read: a newer one written meanwhile counts as not tried.
         let mark = self.stored_mark();
@@ -132,11 +135,11 @@ impl Server {
             }
         };
         match served {
-            Ok(service) => Ok(self.live(service, with_sign_in)),
-            Err(error) if of_transport(&error).is_some_and(is_not_renewed) => {
-                Err(self.renewal_failed())
-            }
+            Ok(service) => Ok(self.live(service, with_sign_in, streams)),
             Err(error) => {
+                if let Some(said) = of_transport(&error).and_then(not_renewed) {
+                    return Err(self.renewal_failed(said));
+                }
                 let refusal = Refusal::at_start(&error);
                 let error = format!("{}: {}", text::CONNECT_FAILED, self.said(&error));
                 Err(self.refused(refusal, error).await)
@@ -154,14 +157,17 @@ impl Server {
         self.refused(refusal, error).await
     }
 
-    fn renewal_failed(&self) -> Problem {
-        Problem::not_renewed(self.name(), &self.renewal.failed_refresh())
+    /// The refresh failed of which `rmcp` has `said` so.
+    fn renewal_failed(&self, said: &str) -> Problem {
+        Problem::not_renewed(self.name(), &self.renewal.failed_refresh(said))
     }
 
     /// `error` of a request that was not sent, because the sign-in could not be renewed for now.
     pub(crate) fn not_renewed(&self, error: &ServiceError) -> Option<Problem> {
-        let failed = matches!(error, ServiceError::TransportSend(error) if is_not_renewed(error));
-        failed.then(|| self.renewal_failed())
+        let ServiceError::TransportSend(error) = error else {
+            return None;
+        };
+        not_renewed(error).map(|said| self.renewal_failed(said))
     }
 
     /// `problem`, that the sign-in could not be renewed for now, for a call: `(model, screen)`.
@@ -181,7 +187,7 @@ impl Server {
     /// connects, once each. A server that has not been connected yet has offered nothing to call, so the new
     /// state names `/mcp`; it in words.
     pub(super) fn connect_later(&self, conn: &mut Conn, problem: &Problem) -> String {
-        *conn = Conn::Due;
+        *conn = Conn::Due { signed_in: true };
         let why = text::connect_again(&self.clean(&problem.screen));
         self.set_state(McpServerState::Failed(why.clone()));
         why
@@ -233,7 +239,7 @@ impl Server {
         };
         let (secrets, proxy) = (&self.secrets, &self.context.proxy);
         let signed_in = oauth::signed_in(&address, records, secrets, proxy, &self.renewal).await;
-        signed_in.map_err(|why| match self.renewal.failure() {
+        signed_in.map_err(|why| match self.renewal.no_metadata() {
             Some(failure) => Problem::not_renewed(self.name(), &failure),
             None => why.into(),
         })
@@ -313,7 +319,7 @@ impl Server {
     pub(super) fn signed_out_elsewhere(&self, conn: &mut Conn) -> bool {
         let with_sign_in = match conn {
             Conn::Live(live) => live.signed_in,
-            Conn::Due => true,
+            Conn::Due { signed_in } => *signed_in,
             _ => false,
         };
         if !with_sign_in {
@@ -329,32 +335,48 @@ impl Server {
         gone
     }
 
-    /// There is a sign-in to connect with; the connection before it. Nothing here waits, so whoever gives
-    /// up the connection that follows leaves this state.
-    pub(super) fn connection_due(&self, conn: &mut Conn) -> Conn {
+    /// A new connection is to be made, with the stored sign-in or without; the connection before it. Nothing
+    /// here waits, so whoever gives up the connection that follows leaves this state.
+    pub(super) fn connection_due(&self, conn: &mut Conn, signed_in: bool) -> Conn {
         self.set_state(McpServerState::Disconnected);
         self.restarts.store(0, Ordering::Relaxed);
-        std::mem::replace(conn, Conn::Due)
+        std::mem::replace(conn, Conn::Due { signed_in })
     }
 
-    /// Connects now if the next call would because of a sign-in: after one made elsewhere, or when the
-    /// connection after a sign-in was given up or failed. Disconnects after a logout made elsewhere.
+    /// The live connection has lost its stream of events for good ([`super::stream`]): a new one is due. It
+    /// is no restart that counts, the server may have been out of reach for a while. The calls under way on
+    /// the old connection may still end.
+    pub(super) fn stream_lost(&self, conn: &mut Conn) {
+        let signed_in = matches!(&*conn, Conn::Live(live) if live.signed_in);
+        if let Conn::Live(live) = self.connection_due(conn, signed_in) {
+            let calls_end = tokio::time::sleep(self.config.tool_timeout);
+            tokio::spawn(async move {
+                calls_end.await;
+                live.stop().await;
+            });
+        }
+    }
+
+    /// Connects now if the next call would without a crash: after a sign-in made elsewhere, when the
+    /// connection after a sign-in was given up or failed, or when the stream of events is lost. Disconnects
+    /// after a logout made elsewhere.
     pub(crate) async fn pick_up(self: &Arc<Self>) {
-        if self.sign_in_address().is_none() {
-            // Not a server to sign in to: a restart that holds its connection is not waited for.
+        if !matches!(self.config.transport, McpTransport::Http { .. }) {
+            // Only a call restarts it: a restart that holds its connection is not waited for.
             return;
         }
         let mut conn = self.conn.lock().await;
         if self.signed_out_elsewhere(&mut conn) {
             return;
         }
-        match *conn {
-            Conn::Due => {}
-            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn)),
+        match &*conn {
+            Conn::Due { .. } => {}
+            Conn::Live(live) if live.streams.are_lost() => self.stream_lost(&mut conn),
+            Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn, true)),
             _ => return,
         }
         // The state says how it ended.
-        let _ = self.start_on(&mut conn).await;
+        let _ = self.start_on(conn).await;
     }
 
     /// After a failed call on the connection `connection`: `true` if the server wants a sign-in. That
@@ -380,10 +402,10 @@ impl Server {
         if matches!(*conn, Conn::Stopped) {
             return Err(text::KILLED.to_owned());
         }
-        if let Conn::Live(live) = self.connection_due(&mut conn) {
+        if let Conn::Live(live) = self.connection_due(&mut conn, true) {
             live.stop().await;
         }
-        self.start_on(&mut conn).await
+        self.start_on(conn).await
     }
 
     /// A logout that finds no stored sign-in: `true` if this session still had one and is disconnected now.
@@ -479,5 +501,52 @@ mod tests {
         assert_eq!(server.peer().await.unwrap().1, now);
         assert!(server.lost_sign_in(&refused(), now).await);
         assert!(matches!(server.state(), McpServerState::NeedsSignIn(_)));
+    }
+
+    /// The library has given up the stream of events: the next call or `/mcp` connects anew, as often as
+    /// it takes, and a call under way on the old connection still ends.
+    #[tokio::test]
+    async fn a_connection_that_has_lost_its_stream_is_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = naparnik_testkit::mcp::McpHttpServer::start().await.unwrap();
+        let mut manager = manager(&site.url, tmp.path().join("mcp-auth"));
+        manager.start_servers().await;
+        let server = &manager.servers[0];
+        let lose = async || match &*server.conn.lock().await {
+            Conn::Live(live) => live.streams.lose(),
+            _ => panic!("{:?}", server.state()),
+        };
+        let (old, mut last) = server.peer().await.unwrap();
+        let slow = rmcp::model::CallToolRequestParams::new("slow")
+            .with_arguments(rmcp::object!({"seconds": 1}));
+        let slow = tokio::spawn(async move { old.call_tool(slow).await });
+        while !site.log.lines().contains(&"call slow".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for by_call in [true, false, true, true, true] {
+            lose().await;
+            if !by_call {
+                server.pick_up().await;
+                assert_eq!(server.state(), McpServerState::Running);
+            }
+            let (_, now) = server.peer().await.unwrap();
+            assert_ne!(now, last);
+            assert_eq!(server.peer().await.unwrap().1, now, "one new connection");
+            assert_eq!(server.state(), McpServerState::Running);
+            last = now;
+        }
+        assert!(slow.await.unwrap().is_ok());
+
+        // Out of reach: no attempt is the last one.
+        drop(site);
+        lose().await;
+        for _ in 0..5 {
+            assert!(server.peer().await.is_err());
+            assert!(matches!(server.state(), McpServerState::Failed(_)));
+            assert!(matches!(
+                &*server.conn.lock().await,
+                Conn::Due { signed_in: false }
+            ));
+        }
     }
 }

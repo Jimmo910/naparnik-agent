@@ -72,6 +72,19 @@ pub(crate) const NO_RESOURCES: &str =
 /// What the refusal of a picture in a prompt is about.
 pub(crate) const PROMPT_PART: &str = "часть запроса";
 pub(crate) const NO_SUCH_PROMPT: &str = "у сервера нет такого запроса (список покажет /help)";
+/// The prompt the user calls is not among those the server gave, but the list has no end: `why`.
+pub(crate) fn prompt_not_found(server: &str, why: &str) -> String {
+    format!(
+        "такого запроса нет среди тех, что передал {SERVER} {server}, но и список не полон: {why}"
+    )
+}
+/// `server` in its state `state`.
+pub(crate) fn server_state(server: &str, state: &str) -> String {
+    format!("{SERVER} {server} - {state}")
+}
+/// Whether the punctuation mark at the end of an address is a part of it only the list says.
+pub(crate) const ADDRESS_UNCLEAR: &str = "список ресурсов ещё читается, и пока неизвестно, входит ли \
+     знак в конце в адрес. Возьмите адрес в кавычки: @\"сервер:адрес\"";
 pub(crate) const EMPTY_PROMPT: &str = "сервер вернул пустой запрос, отправлять нечего";
 /// The list of prompts is still being read, and the one the user calls is not in it yet.
 pub(crate) fn prompts_not_in_time(server: &str, secs: u64) -> String {
@@ -97,6 +110,12 @@ pub(crate) fn bad_addresses(count: usize) -> String {
     format!(
         "пропущено ресурсов с недопустимым адресом: {count} (адрес слишком длинный или с невидимыми \
          символами)"
+    )
+}
+pub(crate) fn tools_cut(most: usize) -> String {
+    format!(
+        "инструментов слишком много, взяты первые {most}; нужные можно выбрать через tools_allow и \
+         tools_deny"
     )
 }
 pub(crate) fn prompts_cut(most: usize) -> String {

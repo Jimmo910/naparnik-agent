@@ -17,7 +17,7 @@ impl Server {
         let mut conn = self.conn.lock().await;
         match &*conn {
             Conn::Live(live) if live.is_closed() => self.mark_down(&mut conn),
-            Conn::Down { .. } | Conn::Due => {}
+            Conn::Down { .. } | Conn::Due { .. } => {}
             Conn::Idle => {
                 let name = self.name();
                 return Some((model_text::signed_out(name), text::signed_out(name)));

@@ -84,6 +84,8 @@ pub struct McpScript {
     pub quick_prompts: bool,
     /// These resources too, listed first.
     pub resources: Vec<rmcp::model::Resource>,
+    /// And these, listed last.
+    pub last_resources: Vec<rmcp::model::Resource>,
     /// These prompts too, listed first.
     pub prompts: Vec<rmcp::model::Prompt>,
     /// The server has no tools and does not say that it has.
@@ -341,7 +343,8 @@ impl ServerHandler for ScriptedMcpServer {
     ) -> Result<ListResourcesResult, ErrorData> {
         let all = |extra| {
             let own = self.script.resources.iter().cloned();
-            own.chain(offers::resources(extra)).collect()
+            let last = self.script.last_resources.iter().cloned();
+            own.chain(offers::resources(extra)).chain(last).collect()
         };
         let page = self.offer_page("resources", request, all, &context);
         let (items, next) = page.await?;
