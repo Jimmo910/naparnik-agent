@@ -41,6 +41,13 @@ pub(super) fn file_closed(name: &str) -> String {
     format!("Файл закрыт как секретный, его содержимое модели не отправлено: {name}")
 }
 
+/// A file attached to a message, in the history. `address`: its path, or an address of the editor.
+pub(super) fn attachment(address: &str) -> String {
+    let name = address.rsplit(['/', '\\']).next();
+    let name = name.filter(|name| !name.is_empty()).unwrap_or(address);
+    format!("[вложение {name}]")
+}
+
 /// `name`: with the slash.
 pub(super) fn only_in_terminal(name: &str) -> String {
     format!("Команда {name} работает только в терминале.")

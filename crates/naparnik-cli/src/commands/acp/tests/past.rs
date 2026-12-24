@@ -277,6 +277,30 @@ fn a_long_history_loses_its_beginning_and_says_so() {
     assert_eq!(shown(MAX_HISTORY).last(), Some(&new));
 }
 
+/// The text of a file is long, the question about it is short.
+#[test]
+fn a_history_names_an_attached_file_and_keeps_the_question() {
+    let place = Place::new();
+    let garden = naparnik_core::attached_file("/p/garden.txt", &"3 груши\n".repeat(100));
+    let other = naparnik_core::attached_file("https://example.com/", "x");
+    let events = [
+        user(&format!("{garden} Сколько груш в файле?")),
+        user(&format!("Сравни {garden} и {other}")),
+    ];
+    let id = place.save(&place.project(), "https://example.invalid", &events);
+    let journal = read_journal(&place.journal(&id)).unwrap();
+    let updates = replay(&journal, &place.project(), MAX_HISTORY);
+    let text = |u: &Value| u["content"]["text"].as_str().unwrap().to_owned();
+    let shown: Vec<String> = updates.iter().map(text).collect();
+    assert_eq!(
+        shown,
+        [
+            "[вложение garden.txt] Сколько груш в файле?",
+            "Сравни [вложение garden.txt] и [вложение https://example.com/]",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_history_shows_the_typed_command_and_nothing_rewound() {
     const BASE: &str = "https://example.invalid";

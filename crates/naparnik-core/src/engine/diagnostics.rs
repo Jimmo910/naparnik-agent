@@ -4,7 +4,8 @@
 //!
 //! One report is expected and gives no warning: the first message after an answer the user stopped
 //! went behind what the service kept of that very answer. That is so when the service names the
-//! uuid it announced for the answer. For any other uuid the conversation is looked at once: only an
+//! uuid it announced for the answer. The report has only the beginnings of the uuids
+//! ([`is_named`]). For any other uuid the conversation is looked at once: only an
 //! answer of the model right under our message is the stopped one. The answer to a `/btw` or to a
 //! message of a fork or of another client stands under a message of its own. When the turn was
 //! stopped while the service ran a server tool, the tail is the result of that call, right under the
@@ -22,6 +23,15 @@ use super::recover::Sent;
 use super::{BUDGET_TIMEOUT, Pending, State, Stop};
 use crate::session::StoppedAt;
 
+/// A report names a message by the first characters of its uuid, so many of them.
+const SHORT_UUID: usize = 8;
+
+/// Whether `named`, an `anchor` or a `branch_tail`, is the message `uuid`: its beginning or all of
+/// it. A value shorter than the service sends names nothing.
+fn is_named(uuid: &str, named: &str) -> bool {
+    named.len() >= SHORT_UUID && uuid.starts_with(named)
+}
+
 /// The warnings given in this turn, and the calls a report may name.
 #[derive(Debug, Default)]
 pub(super) struct Reported {
@@ -38,7 +48,9 @@ pub(super) struct Reported {
 /// A message sent under `anchor` went behind `tail`.
 #[derive(Debug)]
 struct Moved {
+    /// The whole uuid.
     anchor: String,
+    /// As the service names it ([`is_named`]).
     tail: String,
     /// The server calls of the anchor that were running when the user stopped the turn.
     accepted: Vec<String>,
@@ -49,7 +61,7 @@ impl Moved {
     /// or the result of a server call accepted in it.
     fn behind_stopped(&self, saved: &[ConversationMessage]) -> bool {
         saved.iter().any(|m| {
-            m.uuid == self.tail
+            is_named(&m.uuid, &self.tail)
                 && m.parent_uuid.as_ref() == Some(&self.anchor)
                 && (m.role == "assistant" || self.is_accepted_result(m))
         })
@@ -82,15 +94,18 @@ impl Reported {
         let Some(stopped) = &self.stopped else {
             return true;
         };
-        let (Some(anchor), Some(tail)) = (&report.anchor, &report.branch_tail) else {
+        let (Some(leaf), Some(anchor), Some(tail)) =
+            (&stopped.leaf, &report.anchor, &report.branch_tail)
+        else {
             return true;
         };
-        if stopped.leaf.as_ref() != Some(anchor) {
+        if !is_named(leaf, anchor) {
             return true;
         }
-        if stopped.answer.as_ref() != Some(tail) {
+        let answer = stopped.answer.as_ref();
+        if !answer.is_some_and(|answer| is_named(answer, tail)) {
             self.unsure = Some(Moved {
-                anchor: anchor.clone(),
+                anchor: leaf.clone(),
                 tail: tail.clone(),
                 accepted: stopped.accepted.clone(),
             });

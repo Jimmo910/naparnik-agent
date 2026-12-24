@@ -330,7 +330,9 @@ mod tests {
         let out = table_in(&sessions, &plus7());
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "{out}");
-        assert!(lines[0].starts_with("Сессия"), "{out}");
+        // The time below is local.
+        let header: Vec<&str> = lines[0].split_whitespace().take(3).collect();
+        assert_eq!(header, ["Сессия", "Начата", "Ходов"]);
         assert!(lines[1].starts_with("20261217T154328Z-aaaaaa  2026-12-17 22:43  3"));
         assert!(lines[1].contains("/work/проект"), "{out}");
         assert!(lines[1].contains("Исправь опечатку x"), "{out}");

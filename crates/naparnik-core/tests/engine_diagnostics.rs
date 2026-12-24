@@ -37,13 +37,24 @@ async fn start_with(script: ScriptedBackend, data: &Path, mut config: EngineConf
     Harness::start(script, registry(vec![tool]), ask, config).await
 }
 
+/// The uuid of the message the tests call `name`.
+fn id(name: &str) -> String {
+    format!("{name:0<8}-0000-4000-8000-000000000000")
+}
+
+/// What a report calls that message: the first 8 characters of its uuid.
+fn short(name: &str) -> String {
+    id(name).chars().take(8).collect()
+}
+
 /// The echo of the user message `user` with these `diagnostics`, and the answer `assistant`.
 fn answer(parent: Option<&str>, diagnostics: Value, user: &str, assistant: &str) -> SseBuilder {
+    let (user, assistant) = (id(user), id(assistant));
     SseBuilder::new()
         .diagnostics(diagnostics)
-        .user_echo(user, parent)
-        .assistant_start(assistant, user)
-        .assistant_final(assistant, user, "Готово.", &[], "stop", None)
+        .user_echo(&user, parent.map(id).as_deref())
+        .assistant_start(&assistant, &user)
+        .assistant_final(&assistant, &user, "Готово.", &[], "stop", None)
 }
 
 /// The answer to a user message: the model calls `read_file`.
@@ -52,10 +63,11 @@ fn call_stream() -> SseBuilder {
 }
 
 fn calls(call: (&str, &str, &str)) -> SseBuilder {
+    let (user, assistant) = (id("u1"), id("a1"));
     SseBuilder::new()
-        .user_echo("u1", None)
-        .assistant_start("a1", "u1")
-        .assistant_final("a1", "u1", "", &[call], "tool_calls", None)
+        .user_echo(&user, None)
+        .assistant_start(&assistant, &user)
+        .assistant_final(&assistant, &user, "", &[call], "tool_calls", None)
 }
 
 /// The echo of the result of [`CALL`] with these `diagnostics`, and the answer.
@@ -117,7 +129,7 @@ async fn a_moved_message_is_one_warning_and_a_journal_record() {
     // The next message goes under the leaf, not under what the service named.
     h.input("дальше");
     assert_eq!(warnings(&h.turn().await), Vec::<&str>::new());
-    assert_eq!(h.sent()[1].parent_uuid.as_deref(), Some("a1"));
+    assert_eq!(h.sent()[1].parent_uuid, Some(id("a1")));
     h.finish().await;
     let expected = Diagnostics {
         reanchored: true,
@@ -130,22 +142,23 @@ async fn a_moved_message_is_one_warning_and_a_journal_record() {
 
 /// An answer that begins and goes on for ever.
 fn endless(parent: Option<&str>, user: &str, assistant: &str) -> ScriptedStream {
+    let (user, assistant) = (id(user), id(assistant));
     let begin = SseBuilder::new()
-        .user_echo(user, parent)
-        .assistant_start(assistant, user)
-        .text(assistant, "Нача");
+        .user_echo(&user, parent.map(id).as_deref())
+        .assistant_start(&assistant, &user)
+        .text(&assistant, "Нача");
     ScriptedStream::sse(begin).hang()
 }
 
-/// The message sent under `anchor` went behind `tail`.
+/// The message sent under `anchor` went behind `tail`; both are shortened, as the service does it.
 fn moved(anchor: &str, tail: &str) -> Value {
-    json!({"reanchored": true, "anchor": anchor, "branch_tail": tail})
+    json!({"reanchored": true, "anchor": short(anchor), "branch_tail": short(tail)})
 }
 
-fn saved(uuid: &str, parent: Option<&str>, role: &str) -> ConversationMessage {
+fn saved(name: &str, parent: Option<&str>, role: &str) -> ConversationMessage {
     ConversationMessage {
-        uuid: uuid.to_owned(),
-        parent_uuid: parent.map(str::to_owned),
+        uuid: id(name),
+        parent_uuid: parent.map(id),
         role: role.to_owned(),
         content: Value::Null,
         create_time: None,
@@ -180,9 +193,46 @@ async fn a_message_behind_a_stopped_answer_is_no_warning_but_a_later_move_is() {
     h.input("три");
     assert_eq!(warnings(&h.turn().await).len(), 1);
     let parents: Vec<_> = h.sent().into_iter().map(|m| m.parent_uuid).collect();
-    assert_eq!(parents, [None, Some("u1".into()), Some("a2".into())]);
+    assert_eq!(parents, [None, Some(id("u1")), Some(id("a2"))]);
     h.finish().await;
     assert_eq!(journaled(tmp.path()).len(), 2);
+}
+
+/// A whole uuid names its message too; a value shorter than the service sends names none.
+#[tokio::test]
+async fn a_whole_uuid_is_recognised_and_a_cut_one_is_not() {
+    let cut = |name: &str| -> String { id(name).chars().take(7).collect() };
+    // The anchor, the tail, whether the conversation is looked at, the number of warnings.
+    let cases = [
+        (id("u1"), id("a1"), false, 0),
+        (cut("u1"), short("a1"), false, 1),
+        (String::new(), short("a1"), false, 1),
+        (short("u1"), cut("a1"), true, 1),
+        (short("u1"), String::new(), true, 1),
+    ];
+    for (anchor, tail, looked_up, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = ScriptedBackend::new();
+        let report = json!({"reanchored": true, "anchor": anchor, "branch_tail": tail});
+        script
+            .expect_create("conv-1")
+            .expect_send(endless(None, "u1", "a1"))
+            .expect_send(answer(Some("a1"), report, "u2", "a2"));
+        if looked_up {
+            script.expect_saved(vec![
+                saved("u1", None, "user"),
+                saved("a1", Some("u1"), "assistant"),
+            ]);
+        }
+        let mut h = start(script, tmp.path()).await;
+        h.input("раз");
+        stop_the_answer(&mut h).await;
+        h.input("два");
+        let events = h.turn().await;
+        assert!(completed(&events), "{events:?}");
+        assert_eq!(warnings(&events).len(), expected, "{anchor:?} {tail:?}");
+        h.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -217,6 +267,16 @@ async fn an_unknown_tail_after_a_stopped_answer_is_looked_up_once() {
             Ok(vec![
                 question(),
                 other(),
+                saved("x1", Some("x0"), "assistant"),
+            ]),
+            1,
+        ),
+        // The stopped answer is there, but the tail is the beginning of another message.
+        (
+            Ok(vec![
+                question(),
+                saved("a1", Some("u1"), "assistant"),
+                saved("x0", Some("a1"), "user"),
                 saved("x1", Some("x0"), "assistant"),
             ]),
             1,
@@ -308,7 +368,7 @@ async fn a_message_behind_the_result_of_a_stopped_server_call_is_no_warning() {
         let events = h.turn().await;
         assert!(completed(&events), "{events:?}");
         assert_eq!(warnings(&events).len(), expected, "{found}");
-        assert_eq!(h.sent()[2].parent_uuid.as_deref(), Some("a1"));
+        assert_eq!(h.sent()[2].parent_uuid, Some(id("a1")));
         h.finish().await;
     }
 }
@@ -320,9 +380,9 @@ async fn a_moved_message_that_is_stopped_too_is_a_warning_without_a_look() {
     let script = ScriptedBackend::new();
     let second = SseBuilder::new()
         .diagnostics(moved("u1", "x1"))
-        .user_echo("u2", Some("x1"))
-        .assistant_start("a2", "u2")
-        .text("a2", "Нача");
+        .user_echo(&id("u2"), Some(&id("x1")))
+        .assistant_start(&id("a2"), &id("u2"))
+        .text(&id("a2"), "Нача");
     script
         .expect_create("conv-1")
         .expect_send(endless(None, "u1", "a1"))
@@ -365,12 +425,14 @@ async fn an_interrupt_of_the_look_does_not_interrupt_a_finished_answer() {
 async fn an_interrupt_of_the_look_stops_the_calls_of_the_answer() {
     let tmp = tempfile::tempdir().unwrap();
     let script = ScriptedBackend::new();
+    let (user, assistant, result) = (id("u2"), id("a2"), id("t1"));
     let second = SseBuilder::new()
         .diagnostics(moved("u1", "x1"))
-        .user_echo("u2", Some("x1"))
-        .assistant_start("a2", "u2")
-        .assistant_final("a2", "u2", "", &[CALL], "tool_calls", None);
-    let closed = SseBuilder::new().tool_message("t1", "a2", "c1", "read_file", "rejected", None);
+        .user_echo(&user, Some(&id("x1")))
+        .assistant_start(&assistant, &user)
+        .assistant_final(&assistant, &user, "", &[CALL], "tool_calls", None);
+    let closed =
+        SseBuilder::new().tool_message(&result, &assistant, "c1", "read_file", "rejected", None);
     script
         .expect_create("conv-1")
         .expect_send(endless(None, "u1", "a1"))
@@ -428,7 +490,7 @@ fn back_to_the_first_answer() -> Op {
         message: 1,
         to: Some(Place {
             conversation: "conv-1".into(),
-            parent: Some("a1".into()),
+            parent: Some(id("a1")),
             preamble: false,
         }),
         files: Vec::new(),
@@ -545,7 +607,7 @@ async fn a_resume_after_a_stop_and_a_rewind_still_warns() {
     // Before the echo the leaf is `a1` already, so only the rewind says that the stop is over.
     for echoed in [true, false] {
         let state = left_after_a_stop(echoed, Some(back_to_the_first_answer())).await;
-        assert_eq!(state.leaf_uuid.as_deref(), Some("a1"));
+        assert_eq!(state.leaf_uuid, Some(id("a1")));
         assert_eq!(state.stopped, None, "echoed: {echoed}");
         let events = first_after_resume(state, "a2", Vec::new()).await;
         assert_eq!(warnings(&events).len(), 1, "{events:?}");
@@ -563,7 +625,9 @@ async fn a_resume_after_a_stop_of_the_results_still_warns() {
         error_type: Some("conflict".into()),
         message: "занято".into(),
     };
-    let closed = SseBuilder::new().tool_message("t1", "a1", "c1", "read_file", "ok", Some("r"));
+    let (result, assistant) = (id("t1"), id("a1"));
+    let closed =
+        SseBuilder::new().tool_message(&result, &assistant, "c1", "read_file", "ok", Some("r"));
     script
         .expect_create("conv-1")
         .expect_send(call_stream())
@@ -578,7 +642,7 @@ async fn a_resume_after_a_stop_of_the_results_still_warns() {
     h.finish().await;
 
     let state = state_left(tmp.path());
-    assert_eq!(state.leaf_uuid.as_deref(), Some("t1"));
+    assert_eq!(state.leaf_uuid, Some(id("t1")));
     assert_eq!(state.stopped, None);
     let events = first_after_resume(state, "x1", Vec::new()).await;
     assert_eq!(warnings(&events).len(), 1, "{events:?}");
@@ -591,7 +655,7 @@ async fn a_resumed_session_remembers_the_stopped_server_call() {
     let h = stopped_server_call(tmp.path(), |_| {}).await;
     h.finish().await;
     let state = state_left(tmp.path());
-    assert_eq!(state.leaf_uuid.as_deref(), Some("a1"));
+    assert_eq!(state.leaf_uuid, Some(id("a1")));
     let result = saved_result("t1", "a1", "s1");
     let events = first_after_resume(state, "t1", vec![result]).await;
     assert_eq!(warnings(&events), Vec::<&str>::new());
@@ -601,7 +665,7 @@ async fn a_resumed_session_remembers_the_stopped_server_call() {
 #[tokio::test]
 async fn a_resumed_session_remembers_the_stopped_answer() {
     let state = left_after_a_stop(true, None).await;
-    assert_eq!(state.leaf_uuid.as_deref(), Some("u2"));
+    assert_eq!(state.leaf_uuid, Some(id("u2")));
     let events = first_after_resume(state, "a2", Vec::new()).await;
     assert_eq!(warnings(&events), Vec::<&str>::new());
 }
