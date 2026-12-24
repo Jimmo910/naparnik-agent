@@ -12,7 +12,9 @@
     "rust-std/miniz_oxide@0.9.1",
     "rust-std/object@0.39.1",
     "rust-std/rustc-demangle@0.1.28",
-    "bat@0.27.0"
+    "bat@0.27.0",
+    "Adobe-Glyph-List@2.0",
+    "Adobe-Core14-AFM@1997"
   ],
   "aarch64-unknown-linux-musl": [
     "rust-std@1.100.1",
@@ -28,6 +30,8 @@
     "rust-std/object@0.39.1",
     "rust-std/rustc-demangle@0.1.28",
     "bat@0.27.0",
+    "Adobe-Glyph-List@2.0",
+    "Adobe-Core14-AFM@1997",
     "LLVM-libunwind@23.1.5",
     "musl@1.2.5",
     "GCC-runtime@9.4.0",
@@ -46,7 +50,9 @@
     "rust-std/miniz_oxide@0.9.1",
     "rust-std/object@0.39.1",
     "rust-std/rustc-demangle@0.1.28",
-    "bat@0.27.0"
+    "bat@0.27.0",
+    "Adobe-Glyph-List@2.0",
+    "Adobe-Core14-AFM@1997"
   ],
   "x86_64-pc-windows-gnu": [
     "rust-std@1.100.1",
@@ -62,6 +68,8 @@
     "rust-std/object@0.39.1",
     "rust-std/rustc-demangle@0.1.28",
     "bat@0.27.0",
+    "Adobe-Glyph-List@2.0",
+    "Adobe-Core14-AFM@1997",
     "IANA-tzdata@2026f",
     "GCC-runtime@12.2.0",
     "mingw-w64@10.0.0-3"
@@ -80,6 +88,8 @@
     "rust-std/object@0.39.1",
     "rust-std/rustc-demangle@0.1.28",
     "bat@0.27.0",
+    "Adobe-Glyph-List@2.0",
+    "Adobe-Core14-AFM@1997",
     "LLVM-libunwind@23.1.5",
     "musl@1.2.5",
     "GCC-runtime@9.4.0"
