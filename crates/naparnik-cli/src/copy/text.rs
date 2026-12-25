@@ -20,6 +20,12 @@ pub(crate) fn no_worktree(error: &Error) -> String {
     match error {
         Error::Program(error) => program(error),
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
+        Error::Untrusted(directory) => crate::text::git_untrusted(&sanitize(directory)),
+        Error::Nested(directory) => format!(
+            "в каталоге {} есть вложенный .git, который повреждён или в котором нет коммитов, \
+             поэтому git не может взять этот каталог в патч",
+            sanitize(directory)
+        ),
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
             "в репозитории git нет ни одного коммита (нужен хотя бы один)".to_owned()

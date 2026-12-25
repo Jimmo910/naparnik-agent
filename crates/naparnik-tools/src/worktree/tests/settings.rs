@@ -88,7 +88,10 @@ async fn check_ownership(reset: bool) {
         assert_eq!(opened.unwrap().root.canonicalize().unwrap(), root);
     } else {
         let result = opened.map(|_| ());
-        assert!(matches!(result, Err(Error::NotRepository)), "{result:?}");
+        // The path of the test has a space: Git writes it in quotes for a shell.
+        let quoted = format!("'{}'", root.display());
+        let is_named = matches!(&result, Err(Error::Untrusted(it)) if *it == quoted);
+        assert!(is_named, "{result:?}");
     }
 }
 

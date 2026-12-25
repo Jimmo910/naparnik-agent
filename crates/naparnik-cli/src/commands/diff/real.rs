@@ -537,6 +537,37 @@ async fn without_a_sandbox_a_foreign_common_dir_is_refused() {
     assert!(!mark.exists());
 }
 
+/// Git does not trust a repository of another user. `/diff` says so and what to do, with the sandbox
+/// and without it. Only the git of this test sees another owner.
+#[tokio::test]
+async fn a_repository_of_another_user_is_named_as_such() {
+    let r = repo();
+    // In the project, which the sandbox shows to the commands.
+    let program = r.project.join("git-of-the-test");
+    naparnik_testkit::write_executable(
+        &program,
+        "#!/bin/sh\nexport HOME=\"${0%/*}\" GIT_TEST_ASSUME_DIFFERENT_OWNER=1\n\
+         unset XDG_CONFIG_HOME\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    let off = CommandSandbox::off();
+    let on = sandbox(&r, "a_repository_of_another_user_is_named_as_such");
+    for sandbox in std::iter::once(&off).chain(&on) {
+        let of = Project {
+            path: None,
+            cwd: &r.project,
+            root: &r.project,
+            sandbox,
+            limit: Duration::from_secs(20),
+        };
+        let expected = common::git_untrusted(&r.project.display().to_string());
+        let expected = Refused::Error(expected);
+        let mut git = Some(program.clone());
+        assert_eq!(changes(&mut git, &of).await, Err(expected.clone()));
+        assert_eq!(stat(&mut git, &of).await, Err(expected));
+    }
+}
+
 /// A bare repository made at the project root (what a sandboxed command can do on Linux in
 /// a project without `.git`: `git init --bare .`, then `core.bare false`, `core.worktree` and a
 /// `core.fsmonitor` program in its config; made here with plain git on every system). `/diff`

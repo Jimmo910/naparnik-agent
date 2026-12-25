@@ -52,7 +52,7 @@ pub fn find(
     if link != found {
         check(&found, project_root, writable)?;
     }
-    if found.ends_with("mise") || found.ends_with("mise.exe") {
+    if is_mise(&link, &found) {
         let outside = Outside::new(project_root, writable, &[project_root.to_owned()])
             .map_err(|_| ProgramError::Mise)?;
         return mise_git(&outside, &file, &link, &found).ok_or(ProgramError::Mise);
@@ -74,6 +74,41 @@ fn check(found: &Path, project_root: &Path, writable: &[PathBuf]) -> Result<(), 
     Ok(())
 }
 
+/// Whether the git at `link`, which leads to `found`, is mise. On Unix a shim is a link to mise; on
+/// Windows it may be a program of its own under the name of git, known only by its directory.
+fn is_mise(link: &Path, found: &Path) -> bool {
+    let is_shim = |file: &Path| file.parent().is_some_and(is_shims_of_mise);
+    let is_copy = cfg!(windows) && (is_shim(link) || is_shim(found));
+    is_copy || found.ends_with("mise") || found.ends_with("mise.exe")
+}
+
+/// mise marks its directory of shims with the file `.mode`. An older one has none, but the directory
+/// of the installations is beside it. Other programs keep a `shims` too, without either.
+fn is_shims_of_mise(dir: &Path) -> bool {
+    let name = dir.file_name();
+    let is_named = name.is_some_and(|name| name.eq_ignore_ascii_case("shims"));
+    dir.join(".mode").is_file() || (is_named && dir.with_file_name("installs").is_dir())
+}
+
+/// Where an installation may have git; the first one there counts. Git for Windows has it in both
+/// directories.
+const PLACES: &[&str] = if cfg!(windows) {
+    &["cmd", "bin"]
+} else {
+    &["bin"]
+};
+
+/// The git of the installation `version`. `None`: the way to it is not safe.
+fn installed_git(outside: &Outside, base: &Path, version: &Path) -> Option<Found> {
+    for place in PLACES {
+        let found = outside.find(base, &version.join(place).join(NAME))?;
+        if found != Found::Nothing {
+            return Some(found);
+        }
+    }
+    Some(Found::Nothing)
+}
+
 /// A shim named git dispatches according to the current directory. Do not run that dispatcher
 /// in a repository. Take the installed executable directly when the choice is unambiguous.
 /// Several version names can point to the same installation.
@@ -91,8 +126,7 @@ fn mise_git(outside: &Outside, file: &Path, link: &Path, target: &Path) -> Optio
         if !version.metadata().ok()?.is_dir() {
             continue;
         }
-        let path = version.join("bin").join(NAME);
-        let Found::File(real) = outside.find(base, &path)? else {
+        let Found::File(real) = installed_git(outside, base, &version)? else {
             continue;
         };
         if !real.ends_with(NAME) || git.as_ref().is_some_and(|other| *other != real) {
@@ -105,3 +139,6 @@ fn mise_git(outside: &Outside, file: &Path, link: &Path, target: &Path) -> Optio
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests;

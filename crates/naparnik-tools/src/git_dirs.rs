@@ -35,6 +35,19 @@ pub fn variables<'a>(
     ]
 }
 
+/// The command git advises when it refuses a repository that belongs to another user. The same in every
+/// language of git.
+const TRUST: &str = "git config --global --add safe.directory ";
+
+/// The directory in that advice, written as git writes it for a shell, when `stderr` is such a refusal.
+/// `None` also when the advice is there more than once: then a part of it is the name of a directory.
+pub fn untrusted(stderr: &[u8]) -> Option<String> {
+    let message = String::from_utf8_lossy(stderr);
+    let (_, rest) = message.split_once(TRUST)?;
+    let directory = rest.lines().next()?.trim_end();
+    (!rest.contains(TRUST)).then(|| directory.to_owned())
+}
+
 /// Whether the file [`OF_WORKTREE`] of a git directory is there.
 pub struct WorktreeSettings {
     file: PathBuf,
@@ -91,6 +104,27 @@ fn reads_worktree_settings(entry: &Entry<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_of_the_owner_is_known_by_the_advice_of_git() {
+        let refusal = |directory: &str| {
+            format!(
+                "fatal: detected dubious ownership in repository at '/work/a b'\n\
+                 To add an exception for this directory, call:\n\n\t{TRUST}{directory}\n"
+            )
+        };
+        let directory = |message: &str| untrusted(message.as_bytes());
+        assert_eq!(directory(&refusal("'/work/a b'")).unwrap(), "'/work/a b'");
+        let older = format!("fatal: unsafe repository\n\n\t{TRUST}C:/work\r\n");
+        assert_eq!(directory(&older).unwrap(), "C:/work");
+        for other in [
+            "fatal: not a git repository (or any of the parent directories): .git\n",
+            "fatal: not a git repository: /work/safe.directory\n",
+            &refusal(&format!("'/work\n\t{TRUST}*'")),
+        ] {
+            assert_eq!(directory(other), None, "{other}");
+        }
+    }
 
     /// Only the repository can tell git to read the file, by any value but a "no".
     #[test]

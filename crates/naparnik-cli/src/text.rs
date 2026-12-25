@@ -414,8 +414,15 @@ pub const REPL_RESUME_FAILED: &str = "не удалось открыть сес�
 pub const ONEC_STATUS: &str = "1С:";
 pub const PROJECT_TRUSTED: &str = "доверенный";
 pub const PROJECT_NOT_TRUSTED: &str = "не доверенный";
-pub const GIT_MISE: &str = "Напарник не смог выбрать git по ссылке mise. Поставьте каталог с нужной \
-     версией git перед каталогом shims в PATH.";
+pub const GIT_MISE: &str = "Напарник не смог выбрать git, установленный через mise. Поставьте каталог \
+     с нужной версией git перед каталогом shims в PATH.";
+/// `directory`: written by git for a shell.
+pub fn git_untrusted(directory: &str) -> String {
+    format!(
+        "git не доверяет репозиторию: его каталог принадлежит другому пользователю. Если вы доверяете \
+         этому каталогу, выполните команду git config --global --add safe.directory {directory}"
+    )
+}
 pub const REPL_DIFF_NOT_GIT: &str =
     "Каталог проекта не в репозитории git: /diff показывать нечего.";
 /// Seconds, after a number.

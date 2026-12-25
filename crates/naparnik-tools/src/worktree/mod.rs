@@ -34,6 +34,12 @@ pub enum Error {
     Program(#[from] ProgramError),
     #[error("not a Git repository")]
     NotRepository,
+    /// The directory as in [`crate::git_dirs::untrusted`].
+    #[error(
+        "Git does not trust the repository because its directory belongs to another user. Tell the \
+         user: only if they trust it, they can run git config --global --add safe.directory {0}"
+    )]
+    Untrusted(String),
     #[error("bare Git repository")]
     Bare,
     #[error("repository has no commits")]
@@ -89,6 +95,12 @@ pub enum Error {
     /// The patch would put that file or link where the project has the submodule.
     #[error("a directory above the submodule {0} was replaced by a file or a link")]
     CutOff(String),
+    /// Git takes a directory in the copy for a repository of its own, but it has no commit to name.
+    #[error(
+        "the directory {0} has a nested .git that is broken or has no commits, so Git cannot put it \
+         into the patch; {0}/.git has to be removed or repaired in the copy"
+    )]
+    Nested(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -52,6 +52,7 @@ use crate::text as common;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
+use naparnik_tools::git_dirs::untrusted;
 use naparnik_tools::git_place;
 use naparnik_tools::git_program::{self, ProgramError};
 use naparnik_tools::git_settings::{
@@ -295,14 +296,23 @@ pub fn overrides_command(
     sandbox: &CommandSandbox,
     overrides: &[String],
 ) -> Result<tokio::process::Command, String> {
-    let argv = config_argv(git, overrides, LIST_SETTINGS);
+    asking_command(&config_argv(git, overrides, LIST_SETTINGS), root, sandbox)
+}
+
+/// `argv`, a git that only answers, as a command: under `sandbox` when it is active, plain
+/// otherwise. `Err`: the sandbox refused it.
+fn asking_command(
+    argv: &[String],
+    root: &Path,
+    sandbox: &CommandSandbox,
+) -> Result<tokio::process::Command, String> {
     if !sandbox.is_active() {
-        return Ok(git_command(&argv, root, |_| false));
+        return Ok(git_command(argv, root, |_| false));
     }
-    match sandbox.prepare(&argv) {
+    match sandbox.prepare(argv) {
         Prepared::Wrapped(wrapped) => Ok(wrapped_command(&wrapped, root, sandbox)),
         Prepared::Refused(refusal) => Err(refusal.screen),
-        Prepared::Plain { .. } => Ok(git_command(&argv, root, |_| false)),
+        Prepared::Plain { .. } => Ok(git_command(argv, root, |_| false)),
     }
 }
 
@@ -538,7 +548,45 @@ async fn stdout_of(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// What git has said for `show`. When it has not worked, git is asked whether the owner of the
+/// repository is the cause: `git diff` itself does not name it.
 async fn output_of(
+    git: &mut Option<PathBuf>,
+    of: &Project<'_>,
+    show: Show,
+) -> Result<Output, Refused> {
+    let result = launched(git, of, show).await;
+    let has_failed = match &result {
+        Ok(output) => !output.status.success(),
+        Err(refused) => *refused != Refused::NotGit,
+    };
+    if has_failed && let Some(git) = git.as_deref() {
+        let trusted = check_owner(git, of.root, of.sandbox).await;
+        trusted.map_err(Refused::Error)?;
+    }
+    result
+}
+
+/// An error when git does not trust the repository at `root` because of its owner. Any other answer is
+/// not looked at here.
+async fn check_owner(git: &Path, root: &Path, sandbox: &CommandSandbox) -> Result<(), String> {
+    let argv = config_argv(git, &[], ["rev-parse", "--git-dir"]);
+    let Ok(mut cmd) = asking_command(&argv, root, sandbox) else {
+        return Ok(());
+    };
+    cmd.env("LC_ALL", "C");
+    let Some(Ok(output)) = output_within(cmd, CHECK_TIMEOUT).await else {
+        return Ok(());
+    };
+    match untrusted(&output.stderr) {
+        Some(directory) if !output.status.success() => {
+            Err(common::git_untrusted(&sanitize(&directory)))
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn launched(
     git: &mut Option<PathBuf>,
     of: &Project<'_>,
     show: Show,

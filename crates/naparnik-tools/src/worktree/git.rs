@@ -374,6 +374,9 @@ fn failure(stderr: &[u8]) -> Error {
     if lazy.iter().any(|sign| message.contains(sign)) {
         return Error::MissingObjects;
     }
+    if let Some(directory) = git_dirs::untrusted(stderr) {
+        return Error::Untrusted(directory);
+    }
     Error::Git(message.into_owned())
 }
 
