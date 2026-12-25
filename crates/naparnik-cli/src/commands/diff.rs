@@ -268,7 +268,7 @@ pub async fn filter_overrides(
     let output = match output_within(cmd, CHECK_TIMEOUT).await {
         Some(Ok(output)) => output,
         Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        None => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
+        None => return Err(timed_out(CHECK_TIMEOUT)),
     };
     parse_overrides(&output)
 }
@@ -407,7 +407,7 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
             ));
         }
         Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        None => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
+        None => return Err(timed_out(CHECK_TIMEOUT)),
     };
     let named = String::from_utf8_lossy(&output.stdout);
     let common = root.join(named.trim_end_matches(['\n', '\r']));
