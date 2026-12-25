@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::Duration;
 use std::{fs, io};
 
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
 const STEP: Duration = Duration::from_millis(50);
@@ -33,18 +34,21 @@ pub async fn wait_until_gone(pid: u32) -> io::Result<()> {
 
 /// The id of a running process on a finished line of the file at `path`, waited for.
 pub async fn running_pid(path: &Path) -> io::Result<u32> {
-    let read = || fs::read_to_string(path).unwrap_or_default();
+    let mut text = String::new();
     let written = async {
         loop {
-            if let Some(Ok(pid)) = read().strip_suffix('\n').map(|line| line.trim().parse()) {
-                return pid;
+            let file = path.to_owned();
+            // Not there yet, or not to be read while it is written: once more.
+            text = spawn_blocking(move || fs::read_to_string(file).unwrap_or_default()).await?;
+            if let Some(Ok(pid)) = text.strip_suffix('\n').map(|line| line.trim().parse()) {
+                return Ok::<u32, io::Error>(pid);
             }
             sleep(STEP).await;
         }
     };
     let pid = timeout(Duration::from_secs(30), written)
         .await
-        .map_err(|_| io::Error::other(format!("no process id: {:?}", read())))?;
+        .map_err(|_| io::Error::other(format!("no process id: {text:?}")))??;
     if is_gone(pid)? {
         return Err(io::Error::other(format!("{pid} has ended by itself")));
     }
