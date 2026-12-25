@@ -25,12 +25,13 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use crate::text;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
+use naparnik_tools::command::git_output;
 
 /// The arguments of `git` for `/diff`, in this order ([`filter_overrides`] go between the
 /// [`GIT_OPTIONS`] and `diff`).
@@ -151,14 +152,19 @@ const GIT_OPTIONS: [&str; 7] = [
 /// How long the common-directory check may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A console of its own without a window ([`git_command`]).
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The output of `cmd`, or `None` when it has not ended within `limit`: it is stopped then, as when
+/// the future is dropped. Every git of `/diff` runs through it: on Windows with a console of its own
+/// (a filter of the user's config would otherwise change the one of the program) and in a job
+/// ([`git_output`]).
+async fn output_within(
+    cmd: tokio::process::Command,
+    limit: Duration,
+) -> Option<std::io::Result<Output>> {
+    tokio::time::timeout(limit, git_output(cmd)).await.ok()
+}
 
 /// `argv` as a command in `root` with the `/diff` environment: without `NAPARNIK_*` and without
-/// the variables `hidden` names, plus [`DIFF_ENV`]. On Windows with a console of its own: a filter
-/// of the user's config would otherwise change the one of the program. The output goes through
-/// the pipes either way.
+/// the variables `hidden` names, plus [`DIFF_ENV`].
 fn git_command(
     argv: &[String],
     root: &Path,
@@ -169,10 +175,7 @@ fn git_command(
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::piped());
     for (name, _) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
         if name_text.starts_with("NAPARNIK_") || hidden(&name_text) {
@@ -261,11 +264,11 @@ pub async fn filter_overrides(
     root: &Path,
     sandbox: &CommandSandbox,
 ) -> Result<Vec<String>, String> {
-    let mut cmd = overrides_command(git, root, sandbox)?;
-    let output = match tokio::time::timeout(CHECK_TIMEOUT, cmd.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        Err(_) => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
+    let cmd = overrides_command(git, root, sandbox)?;
+    let output = match output_within(cmd, CHECK_TIMEOUT).await {
+        Some(Ok(output)) => output,
+        Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
+        None => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
     };
     parse_overrides(&output)
 }
@@ -392,10 +395,10 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
         .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
         .chain(["rev-parse", "--git-common-dir"].map(str::to_owned))
         .collect();
-    let mut cmd = git_command(&argv, root, |_| false);
-    let output = match tokio::time::timeout(CHECK_TIMEOUT, cmd.output()).await {
-        Ok(Ok(output)) if output.status.success() => output,
-        Ok(Ok(output)) => {
+    let cmd = git_command(&argv, root, |_| false);
+    let output = match output_within(cmd, CHECK_TIMEOUT).await {
+        Some(Ok(output)) if output.status.success() => output,
+        Some(Ok(output)) => {
             let why = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
                 "{} {}",
@@ -403,8 +406,8 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
                 sanitize(why.trim())
             ));
         }
-        Ok(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        Err(_) => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
+        Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
+        None => return Err(text::REPL_DIFF_CHECK_FAILED.to_owned()),
     };
     let named = String::from_utf8_lossy(&output.stdout);
     let common = root.join(named.trim_end_matches(['\n', '\r']));
@@ -455,28 +458,42 @@ pub async fn changes(git: &mut Option<PathBuf>, of: &Project<'_>) -> Result<Chan
     })
 }
 
+/// What `/diff stat` prints: the summary, or what a git that failed has said.
+pub async fn stat(git: &mut Option<PathBuf>, of: &Project<'_>) -> Result<String, Refused> {
+    let output = output_of(git, of, Show::Stat).await?;
+    Ok(diff_text(&output))
+}
+
 async fn stdout_of(
     git: &mut Option<PathBuf>,
     of: &Project<'_>,
     show: Show,
 ) -> Result<String, Refused> {
-    let mut cmd = match start(git, of.path, of.cwd, of.root, of.sandbox, show).await {
-        Start::Run(cmd) => cmd,
-        Start::NotGit => return Err(Refused::NotGit),
-        Start::Error(message) => return Err(Refused::Error(message)),
-    };
-    let output = tokio::time::timeout(of.limit, cmd.output())
-        .await
-        .map_err(|_| Refused::Error(timed_out(of.limit)))?
-        .map_err(|e| Refused::Error(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)))?;
+    let output = output_of(git, of, show).await?;
     if !output.status.success() {
         return Err(Refused::Error(diff_text(&output)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+async fn output_of(
+    git: &mut Option<PathBuf>,
+    of: &Project<'_>,
+    show: Show,
+) -> Result<Output, Refused> {
+    let cmd = match start(git, of.path, of.cwd, of.root, of.sandbox, show).await {
+        Start::Run(cmd) => cmd,
+        Start::NotGit => return Err(Refused::NotGit),
+        Start::Error(message) => return Err(Refused::Error(message)),
+    };
+    output_within(cmd, of.limit)
+        .await
+        .ok_or_else(|| Refused::Error(timed_out(of.limit)))?
+        .map_err(|e| Refused::Error(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)))
+}
+
 /// The message about a git that did not finish within `limit`.
-pub fn timed_out(limit: Duration) -> String {
+fn timed_out(limit: Duration) -> String {
     format!(
         "{} {} {}",
         text::REPL_DIFF_TIMEOUT,
@@ -534,6 +551,41 @@ pub fn diff_text(output: &std::process::Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's git in `cwd`, for the tests of `/diff` with a real repository.
+    pub(super) fn git(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A `git` that hangs does not hold `/diff` (and every later command) forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_does_not_finish_is_given_up_after_the_limit() {
+        let mut slow = tokio::process::Command::new("sleep");
+        slow.arg("30");
+        let started = std::time::Instant::now();
+        assert!(
+            output_within(slow, Duration::from_millis(200))
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let quick = tokio::process::Command::new("true");
+        let output = output_within(quick, Duration::from_secs(10)).await;
+        assert!(matches!(output, Some(Ok(o)) if o.status.success()));
+    }
 
     #[test]
     fn the_command_has_the_exact_arguments_and_environment() {

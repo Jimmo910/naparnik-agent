@@ -4,7 +4,9 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use naparnik_testkit::{running_pid, wait_until_gone};
 
 use super::*;
 
@@ -48,32 +50,6 @@ async fn git_in_this_console() {
     assert!(page.contains("65001"), "{page}");
 }
 
-/// Whether the process `pid` is gone.
-fn gone(pid: u32) -> bool {
-    let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
-    std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &look])
-        .status()
-        .unwrap()
-        .success()
-}
-
-/// The number on a finished line of the file at `path`, waited for.
-async fn written_pid(path: &Path) -> u32 {
-    let start = Instant::now();
-    loop {
-        let text = fs::read_to_string(path).unwrap_or_default();
-        if let Some(Ok(pid)) = text.strip_suffix('\n').map(|line| line.trim().parse()) {
-            return pid;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "no process id: {text:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 #[tokio::test]
 async fn a_cancelled_git_leaves_nothing_of_it_running() {
     // It ends by itself after a minute, also when the test fails. The batch file writes the id to
@@ -86,16 +62,11 @@ async fn a_cancelled_git_leaves_nothing_of_it_running() {
     let cancel = CancellationToken::new();
     let git = scripted(dir.path(), SCRIPT, &cancel);
     let stop = async {
-        let pid = written_pid(&dir.path().join("pid.txt")).await;
-        assert!(!gone(pid), "{pid}");
+        let pid = running_pid(&dir.path().join("pid.txt")).await;
         cancel.cancel();
-        pid
+        pid.unwrap()
     };
     let (result, pid) = tokio::join!(git.run(&["status"]), stop);
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-    let start = Instant::now();
-    while !gone(pid) {
-        assert!(start.elapsed() < Duration::from_secs(10), "{pid} survived");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until_gone(pid).await.unwrap();
 }

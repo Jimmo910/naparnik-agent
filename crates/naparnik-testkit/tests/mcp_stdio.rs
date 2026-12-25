@@ -459,12 +459,7 @@ fn alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
-    let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &look])
-        .status()
-        .unwrap();
-    !out.success()
+    !naparnik_testkit::is_gone(pid).unwrap()
 }
 
 async fn server_and_grandchild(f: &Fixture) -> (McpManager, u32, u32) {
