@@ -225,7 +225,7 @@ pub async fn diff_command(
     sandbox: &CommandSandbox,
     show: Show,
 ) -> Result<tokio::process::Command, String> {
-    let (overrides, listed) = checked_overrides(git, root, sandbox).await?;
+    let (overrides, listed) = filter_overrides(git, root, sandbox).await?;
     if sandbox.is_active() {
         match sandbox.prepare(&diff_argv(git, &overrides, show)) {
             Prepared::Wrapped(argv) => return Ok(wrapped_command(&argv, root, sandbox)),
@@ -242,20 +242,10 @@ pub async fn diff_command(
 /// (scopes `local` and `worktree`, with the files they include; [`switched_off`]). Listed with
 /// [`LIST_SETTINGS`], which runs nothing; under `sandbox` when it is active (git reads the
 /// repository's config, which a command may have written). A second list, of a git with these
-/// options, shows that it has taken them all. `Err`: the message to print (git failed, refused by
-/// the sandbox, a name that a `-c` option cannot carry exactly, too many names, or an option git
-/// has not taken).
+/// options, shows that it has taken them all; it is given back too. `Err`: the message to print
+/// (git failed, refused by the sandbox, a name that a `-c` option cannot carry exactly, too many
+/// names, or an option git has not taken).
 pub async fn filter_overrides(
-    git: &Path,
-    root: &Path,
-    sandbox: &CommandSandbox,
-) -> Result<Vec<String>, String> {
-    let checked = checked_overrides(git, root, sandbox).await;
-    checked.map(|(overrides, _)| overrides)
-}
-
-/// [`filter_overrides`] with the second list.
-async fn checked_overrides(
     git: &Path,
     root: &Path,
     sandbox: &CommandSandbox,
@@ -592,6 +582,16 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// The options of [`filter_overrides`] alone.
+    pub(super) async fn overrides_of(
+        git: &Path,
+        root: &Path,
+        sandbox: &CommandSandbox,
+    ) -> Result<Vec<String>, String> {
+        let checked = filter_overrides(git, root, sandbox).await;
+        checked.map(|(overrides, _)| overrides)
     }
 
     /// A `git` that hangs does not hold `/diff` (and every later command) forever.

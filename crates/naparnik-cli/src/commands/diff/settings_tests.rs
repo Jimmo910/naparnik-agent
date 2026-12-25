@@ -14,8 +14,8 @@ use naparnik_tools::git_settings::{
     KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING, check_includes,
 };
 
-use super::tests::git;
-use super::{Show, diff_command, diff_text, filter_overrides, output_within, resolve_git, text};
+use super::tests::{git, overrides_of};
+use super::{Show, diff_command, diff_text, output_within, resolve_git, text};
 
 struct Repo {
     tmp: tempfile::TempDir,
@@ -355,7 +355,7 @@ async fn too_many_names_are_refused() {
 async fn an_option_git_has_not_taken_is_a_refusal() {
     let r = changed();
     let off = CommandSandbox::off();
-    let taken = filter_overrides(&r.git, &r.project, &off).await;
+    let taken = overrides_of(&r.git, &r.project, &off).await;
     assert_eq!(taken, Ok(Vec::new()));
     let quotes = "'".repeat(60);
     let options: Vec<String> = (0..160)

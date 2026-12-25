@@ -12,7 +12,7 @@ use std::sync::Arc;
 use naparnik_core::config::{Dirs, SandboxMode, SandboxSettings};
 use naparnik_core::sandbox::{CommandSandbox, PolicyInputs, SandboxPolicy};
 
-use super::tests::git;
+use super::tests::{git, overrides_of};
 use super::*;
 
 struct Repo {
@@ -162,7 +162,7 @@ async fn filter_overrides_name_the_repository_drivers() {
     )
     .unwrap();
     let off = CommandSandbox::off();
-    let overrides = filter_overrides(&r.git, &r.project, &off).await.unwrap();
+    let overrides = overrides_of(&r.git, &r.project, &off).await.unwrap();
     let expected: Vec<String> = ["mark", "in.cluded"]
         .iter()
         .flat_map(|d| {
@@ -177,9 +177,7 @@ async fn filter_overrides_name_the_repository_drivers() {
         "[filter \"a=b\"]\n\tclean = x\n",
     )
     .unwrap();
-    let err = filter_overrides(&r.git, &r.project, &off)
-        .await
-        .unwrap_err();
+    let err = overrides_of(&r.git, &r.project, &off).await.unwrap_err();
     assert!(err.starts_with(text::REPL_DIFF_BAD_NAME), "{err}");
 }
 
@@ -228,9 +226,7 @@ async fn filter_overrides_run_under_the_sandbox() {
     assert_ne!(cmd.as_std().get_program(), r.git.as_os_str());
     let plain = overrides_command(&r.git, &r.project, &CommandSandbox::off(), &[]).unwrap();
     assert_eq!(plain.as_std().get_program(), r.git.as_os_str());
-    let overrides = filter_overrides(&r.git, &r.project, &sandbox)
-        .await
-        .unwrap();
+    let overrides = overrides_of(&r.git, &r.project, &sandbox).await.unwrap();
     assert!(
         overrides.contains(&"filter.mark.clean=".to_owned()),
         "{overrides:?}"

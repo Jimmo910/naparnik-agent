@@ -386,8 +386,8 @@ pub async fn top(
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
     let program = git::program(project_root, closed)?;
-    let git = Git::open(&program, project_root, cancel).await?;
-    Ok(git.root.canonicalize()?)
+    let top = Git::top(&program, project_root, cancel).await?;
+    Ok(top.canonicalize()?)
 }
 
 pub async fn check_apply(

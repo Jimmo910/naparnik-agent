@@ -75,6 +75,31 @@ impl<'a> Git<'a> {
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
+        let (git, own) = Self::find(program, project, cancel).await?;
+        git.check_place().await?;
+        // The list of the settings in the places just checked. Only now something is done with the
+        // files.
+        settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
+        Ok(git)
+    }
+
+    /// The top of the work tree of `project`, where [`Self::open`] would go on. By its settings that
+    /// may be a directory without a repository.
+    pub async fn top(
+        program: &Program,
+        project: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<PathBuf> {
+        let (git, _) = Self::find(program, project, cancel).await?;
+        Ok(git.root)
+    }
+
+    /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
+    async fn find(
+        program: &Program,
+        project: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<(Self, Vec<String>)> {
         let mut git = Self {
             root: project.to_owned(),
             index: None,
@@ -93,17 +118,16 @@ impl<'a> Git<'a> {
             }
         }
         git.root = git.line(&["rev-parse", "--show-toplevel"]).await?.into();
-        git.check_place().await?;
-        // The list of the settings in the places just checked. Only now something is done with the
-        // files.
-        settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
-        Ok(git)
+        Ok((git, own))
     }
 
     /// Whether the settings of the repository lie where they may ([`git_place::check`]).
     async fn check_place(&self) -> Result<()> {
         let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
-        let dirs = self.line(&args).await?;
+        let dirs = self.line(&args).await.map_err(|error| match error {
+            Error::Git(_) => Error::NotRepository,
+            other => other,
+        })?;
         let two = dirs.split_once('\n').filter(|(_, own)| !own.contains('\n'));
         // A line feed in a name.
         let (common, own) = two.ok_or_else(|| SettingsError::Elsewhere(dirs.as_str().into()))?;
