@@ -40,7 +40,11 @@ pub fn variables<'a>(
 /// How git begins what it says when it stops.
 const STOPPED: &str = "fatal: ";
 
-const NOT_A_REPOSITORY: &str = "fatal: not a git repository";
+/// The second is of newer git, about a `.git` file that leads to no repository.
+const NOT_A_REPOSITORY: [&str; 2] = [
+    "fatal: not a git repository",
+    "fatal: gitfile does not point to a valid repository",
+];
 
 /// What git writes before and after the directory of a repository that belongs to another user; the
 /// second is of git before 2.38.
@@ -64,7 +68,7 @@ pub enum Refusal {
 pub fn refusal(stderr: &[u8], project: &Path) -> Option<Refusal> {
     let message = String::from_utf8_lossy(stderr);
     let line = message.lines().find(|line| line.starts_with(STOPPED))?;
-    if line.starts_with(NOT_A_REPOSITORY) {
+    if NOT_A_REPOSITORY.iter().any(|it| line.starts_with(it)) {
         return Some(Refusal::NotRepository);
     }
     let mut forms = OF_ANOTHER_USER.iter();
@@ -187,6 +191,7 @@ mod tests {
             newer("a\nb"),
             format!("fatal: not a git repository: x\n{}", older(&own)),
             "fatal: not a git repository (or any of the parent directories): .git\n".to_owned(),
+            format!("fatal: gitfile does not point to a valid repository: {own}/.git\n"),
         ] {
             assert_eq!(ask(&message), Some(Refusal::NotRepository), "{message}");
         }
