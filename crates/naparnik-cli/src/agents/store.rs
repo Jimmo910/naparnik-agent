@@ -95,7 +95,7 @@ impl Store {
     pub(super) async fn copy(&self) -> worktree::Result<Worktree> {
         self.open().await?;
         let closed = self.closed();
-        fs::write(self.dir.join(CLOSED), written(&closed))?;
+        keep_closed(&self.dir, &closed)?;
         worktree::create(&self.project, &self.dir, &closed, &Default::default()).await
     }
 
@@ -184,10 +184,10 @@ impl Store {
     }
 }
 
-/// What [`CLOSED`] holds.
-fn written(closed: &[PathBuf]) -> String {
+/// Writes [`CLOSED`] for [`closed_of`].
+fn keep_closed(dir: &Path, closed: &[PathBuf]) -> io::Result<()> {
     let paths = closed.iter().map(|path| path.to_string_lossy());
-    Value::from_iter(paths).to_string()
+    fs::write(dir.join(CLOSED), Value::from_iter(paths).to_string())
 }
 
 /// [`Store::closed`] of the session with the directory `dir`, for the removal of its copies. Commands
