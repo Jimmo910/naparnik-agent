@@ -22,8 +22,8 @@ use crate::server::{ChildGuard, Server, StartContext};
 use crate::stderr::Stderr;
 use crate::{model_text, text};
 
-/// For a server in the Windows sandbox: a console of its own without a window. In ours it could type
-/// into our input.
+/// A console of its own without a window. In ours a server could read our keys and type into our input,
+/// and the font and the code page it sets would stay after it. It talks to us through pipes only.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -189,9 +189,6 @@ pub(crate) struct Start<'a> {
     /// What the sandbox gives its programs for the server inside.
     launcher_env: Vec<(String, OsString)>,
     cwd: &'a Path,
-    /// `program` is the start of a sandbox.
-    #[cfg(windows)]
-    in_sandbox: bool,
 }
 
 /// What to start for `command` with `args`, in the sandbox of `sandbox` when it is given.
@@ -226,8 +223,6 @@ pub(crate) async fn command_to_start<'a>(
             .map(|context| context.sandbox.launcher_env())
             .unwrap_or_default(),
         cwd,
-        #[cfg(windows)]
-        in_sandbox: sandbox.is_some(),
     })
 }
 
@@ -265,13 +260,9 @@ pub(crate) fn spawn(
     });
     #[cfg(unix)]
     wrap.wrap(ProcessGroup::leader());
-    // Before the job, which adds its own flag to these.
+    // The job adds its own flag to these.
     #[cfg(windows)]
-    if start.in_sandbox {
-        wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
-    }
-    #[cfg(windows)]
-    wrap.wrap(JobObject);
+    wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
     wrap.wrap(KillOnDrop);
     let mut child = ChildGuard {
         child: wrap.spawn()?,
@@ -436,8 +427,6 @@ mod tests {
             hidden_env: &hidden,
             launcher_env: vec![("CARRIED".to_owned(), OsString::from("/p/a.so"))],
             cwd: Path::new("."),
-            #[cfg(windows)]
-            in_sandbox: true,
         };
         let mut command = Command::new(&start.program);
         set_env(&mut command, &start);

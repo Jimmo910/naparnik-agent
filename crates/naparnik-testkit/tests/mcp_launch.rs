@@ -217,6 +217,49 @@ async fn without_a_sandbox_a_sandboxed_server_is_refused() {
     assert!(!log.exists());
 }
 
+/// What a server does to its console is not seen in the one of the program.
+#[cfg(windows)]
+#[test]
+fn a_server_leaves_the_console_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    naparnik_testkit::check_console_is_left_alone(dir.path(), "a_server_in_this_console").unwrap();
+}
+
+/// The server is started by a script, as `npx` is, and Windows PowerShell runs there first and changes
+/// the code page of the console it shares with the server.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "run by a_server_leaves_the_console_as_it_was in a console of its own"]
+async fn a_server_in_this_console() {
+    const SCRIPT: &str = "@echo off\r\n\
+        powershell -NoProfile -NonInteractive -Command \
+        \"[Console]::OutputEncoding = [Text.Encoding]::UTF8\" <nul >nul\r\n\
+        chcp >\"%PAGE%\"\r\n\
+        \"%SERVER%\"\r\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (script, page) = (root.join("server.cmd"), root.join("page.txt"));
+    std::fs::write(&script, SCRIPT).unwrap();
+    let mut started = server("s", &[], &root.join("s.log"), false);
+    started.startup_timeout = Duration::from_secs(60);
+    if let McpTransport::Stdio { command, env, .. } = &mut started.transport {
+        *command = script.to_str().unwrap().to_owned();
+        let server = EnvTemplate::new(SERVER_EXE);
+        env.insert("SERVER".to_owned(), server);
+        let page = EnvTemplate::new(page.to_str().unwrap());
+        env.insert("PAGE".to_owned(), page);
+    }
+    let manager = start(&[started], options(root)).await;
+    assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
+    let out = call(&manager, root, "mcp__s__echo", json!({"text": "привет"})).await;
+    assert_eq!(out.text, "привет");
+    manager.shutdown().await;
+    // The change was made, in the console of the server.
+    let page = std::fs::read(&page).unwrap();
+    let page = String::from_utf8_lossy(&page);
+    assert!(page.contains("65001"), "{page}");
+}
+
 /// A project with the real sandbox of this OS.
 #[cfg(unix)]
 struct Place {

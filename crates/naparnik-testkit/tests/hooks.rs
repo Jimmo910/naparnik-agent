@@ -252,6 +252,48 @@ async fn a_refusal_stops_the_call_before_the_user_is_asked() {
     );
 }
 
+/// The line of README that reads the call in a hook on Windows PowerShell gets the Russian text whatever
+/// the code page of the hook's console is, from a file and from the command line.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_powershell_hook_reads_russian_text() {
+    let readme = include_str!("../../../README.md");
+    let line = "[IO.StreamReader]::new([Console]::OpenStandardInput()).ReadToEnd()";
+    assert!(readme.contains(line));
+    let keep = |file: &str| format!("[IO.File]::WriteAllText('{file}', {line})");
+    let project = Project::new();
+    project.write("hook.ps1", &keep("file.json"));
+    let powershell = |rest: &[&str]| {
+        let start = ["powershell", "-NoProfile", "-NonInteractive"];
+        let command = start.iter().chain(rest).map(|word| (*word).to_owned());
+        Hook {
+            command: command.collect(),
+            // Its warning comes before the end of [`WAIT`].
+            timeout_sec: 25,
+            ..before(&[])
+        }
+    };
+    let hooks = [
+        powershell(&["-ExecutionPolicy", "Bypass", "-File", "hook.ps1"]),
+        powershell(&["-Command", &keep("command.json")]),
+    ];
+    let hooks = Hooks::new(&hooks, HookTrust::default(), "s1");
+    let text = "Процедура Привет() № 1";
+    let script = script_of("write_file", &json!({"path": "a.txt", "content": text}));
+    let mut engine = start(&project.root(), &script, hooks, PermissionMode::FullAuto);
+    let turn = finish_turn(&mut engine, &script).await;
+    engine.ops.send(Op::Shutdown).unwrap();
+    (&mut engine.task).await.unwrap();
+
+    let read = ["file.json", "command.json"].map(|file| {
+        let call = std::fs::read_to_string(project.root().join(file)).unwrap_or_default();
+        let call: Value = serde_json::from_str(&call).unwrap_or_default();
+        call["arguments"]["content"].clone()
+    });
+    assert_eq!(read, [json!(text), json!(text)], "{:?}", turn.warnings);
+    assert_eq!(turn.warnings, Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_hook_that_lets_a_call_pass_does_not_allow_it() {
     let project = Project::new();
