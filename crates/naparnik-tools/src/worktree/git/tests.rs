@@ -38,6 +38,7 @@ fn only_the_project_and_its_original_count_as_the_project() {
     let closed = Closed {
         writable: vec![open.clone()],
         original: Some(original.clone()),
+        ..Closed::default()
     };
     let found = program(&project, &closed).unwrap();
     assert_eq!(found.projects, [project.clone(), original.clone()]);

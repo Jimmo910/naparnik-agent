@@ -83,10 +83,14 @@ pub enum SettingsError {
     /// `filter.<name>` of the repository, for a git whose files would be wrong without it.
     #[error("git settings: the repository defines {0}")]
     Filter(String),
-    /// The repository includes this file, and what git finds there may change after the check
-    /// ([`crate::git_include`]).
+    /// The repository includes this file: what git finds there may change after the check, or would be
+    /// another file in a copy ([`crate::git_include`]).
     #[error("git settings: the repository includes {0}")]
     Include(String),
+    /// More includes than [`crate::git_include::MAX_INCLUDES`], or files that include each other
+    /// deeper than [`crate::git_include::MAX_DEPTH`].
+    #[error("git settings: the repository includes too many files, or too deep")]
+    ManyIncludes,
     /// The repository keeps its settings in this directory ([`crate::git_place`]), or the way there
     /// leads through this place.
     #[error("git settings: they are not in the .git of the project but in {}", .0.display())]
@@ -94,6 +98,17 @@ pub enum SettingsError {
     /// A link in place of a file with settings.
     #[error("git settings: {} is a link", .0.display())]
     Linked(PathBuf),
+    /// This file with settings, an included one too, or one that leads to them has another name (a
+    /// hard link).
+    #[error("git settings: {} has another name (a hard link)", .0.display())]
+    Shared(PathBuf),
+    /// How many names this file has is not known: what the system said instead is `error`.
+    #[error("git settings: the names of {} are not known: {}", .file.display(), .error)]
+    Unread { file: PathBuf, error: String },
+    /// The common directory of the repository is in the directory for temporary files
+    /// ([`crate::git_place::check_temp`]).
+    #[error("git settings: they are in the temporary directory: {}", .0.display())]
+    Temporary(PathBuf),
     /// The repository keeps its settings in this directory on a network drive.
     #[error("git settings: they are on a network drive: {}", .0.display())]
     Network(PathBuf),

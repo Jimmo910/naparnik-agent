@@ -209,13 +209,43 @@ async fn settings_that_include_a_file_are_refused_by_its_name() {
     assert!(!error.contains("~/.gitconfig"), "{error}");
 }
 
+#[tokio::test]
+async fn a_file_in_the_data_of_the_program_is_not_included() {
+    let place = Place::new();
+    let include = |file: &Path| {
+        let file = file.to_str().unwrap();
+        git(&place.project, &["config", "include.path", file]);
+    };
+    include(&place.dirs.data.join("shared.cfg"));
+    let error = place.open("fix").await.unwrap_err().to_string();
+    assert!(error.contains("(include)"), "{error}");
+    include(&place.tmp.path().join("shared.cfg"));
+    let copy = place.open("fix").await.unwrap();
+    assert!(copy.close().await.contains("удалены"));
+}
+
+#[test]
+fn a_refusal_of_many_includes_names_the_limits() {
+    let message = text::no_worktree(&Error::Settings(SettingsError::ManyIncludes));
+    for part in ["(include)", "16 подключений", "10 уровней"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+}
+
 /// A session without a copy works in such a repository, so the message is about copies and patches.
 #[test]
 fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
     let place = PathBuf::from("store");
+    let unread = SettingsError::Unread {
+        file: place.clone(),
+        error: "no such request".to_owned(),
+    };
     for error in [
         SettingsError::Elsewhere(place.clone()),
+        SettingsError::Shared(place.clone()),
+        SettingsError::Temporary(place.clone()),
         SettingsError::Network(place),
+        unread,
     ] {
         let message = text::no_worktree(&Error::Settings(error));
         for part in ["копий такого репозитория", "патчи в него не", ": store"]
@@ -224,6 +254,24 @@ fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
         }
         assert!(!message.contains("не работает"), "{message}");
     }
+}
+
+/// What to do about a repository in the temporary directory; what the system said about a file,
+/// without the claim that it has a second name.
+#[test]
+fn a_refusal_says_what_to_do_or_what_the_system_said() {
+    let message = |error| text::no_worktree(&Error::Settings(error));
+    let temporary = message(SettingsError::Temporary(PathBuf::from("store")));
+    let advice = "Перенесите основной репозиторий из этого каталога";
+    assert!(temporary.contains(advice), "{temporary}");
+    let unread = message(SettingsError::Unread {
+        file: PathBuf::from("config"),
+        error: "no such request".to_owned(),
+    });
+    for part in ["Файл: config", "ошибка системы: no such request"] {
+        assert!(unread.contains(part), "{part}: {unread}");
+    }
+    assert!(!unread.contains("есть второе имя"), "{unread}");
 }
 
 /// `[sandbox] writable` of the user is known before the session: no git is taken from there.

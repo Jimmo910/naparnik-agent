@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
+use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree::Error;
@@ -47,6 +48,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
                 .to_owned()
         }
         Error::Settings(error) => settings(error),
+        Error::OtherTop(top) => format!("git считает корнем репозитория {}", shown(top)),
         Error::Cancelled => "прервано".to_owned(),
         other => other.to_string(),
     }
@@ -87,10 +89,16 @@ fn settings(error: &SettingsError) -> String {
         ),
         SettingsError::Include(file) => naming(
             "настройки репозитория подключают другой файл (include). Он может измениться уже после \
-             проверки, поэтому копий такого репозитория Напарник не делает и патчи в него не \
-             записывает. Посмотрите, что в этом файле. Если вы доверяете этим настройкам и они нужны, \
-             запишите их прямо в .git/config, а строку с include уберите. Файл",
+             проверки, или в копии на его месте был бы другой, поэтому копий такого репозитория \
+             Напарник не делает и патчи в него не записывает. Посмотрите, что в этом файле. Если вы \
+             доверяете этим настройкам и они нужны, запишите их прямо в .git/config, а строку с include \
+             уберите. Файл",
             file,
+        ),
+        SettingsError::ManyIncludes => format!(
+            "настройки репозитория подключают слишком много файлов (include). Напарник проверяет не \
+             больше {MAX_INCLUDES} подключений и не больше {MAX_DEPTH} уровней вложенности, поэтому \
+             копий такого репозитория не делает и патчи в него не записывает"
         ),
         SettingsError::Elsewhere(place) => naming(
             "настройки репозитория лежат не в .git проекта, а там, где их могут изменить команды, или \
@@ -103,6 +111,28 @@ fn settings(error: &SettingsError) -> String {
              измениться уже после проверки. Замените ссылку обычным файлом, если доверяете этим \
              настройкам. Ссылка",
             &file.to_string_lossy(),
+        ),
+        SettingsError::Shared(file) => naming(
+            "у файла с настройками репозитория есть второе имя (жёсткая ссылка), и через него \
+             настройки могут измениться уже после проверки, поэтому копий такого репозитория Напарник \
+             не делает и патчи в него не записывает. Если доверяете этим настройкам, замените файл \
+             его копией. Файл",
+            &file.to_string_lossy(),
+        ),
+        SettingsError::Unread { file, error } => {
+            let message = naming(
+                "не удалось узнать, нет ли у файла с настройками репозитория второго имени (жёсткой \
+                 ссылки), поэтому копий такого репозитория Напарник не делает и патчи в него не \
+                 записывает. Файл",
+                &file.to_string_lossy(),
+            );
+            format!("{message}; ошибка системы: {}", sanitize(error))
+        }
+        SettingsError::Temporary(place) => naming(
+            "основной репозиторий лежит в каталоге временных файлов (TMPDIR), где настройки могут \
+             изменить команды, поэтому копий такого репозитория Напарник не делает и патчи в него не \
+             записывает. Перенесите основной репозиторий из этого каталога. Каталог git",
+            &place.to_string_lossy(),
         ),
         SettingsError::Network(place) => naming(
             "настройки репозитория лежат на сетевом диске, а сам проект не на нём. Они могут измениться \

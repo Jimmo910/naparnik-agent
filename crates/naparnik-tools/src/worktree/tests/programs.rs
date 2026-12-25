@@ -8,7 +8,7 @@ use std::io::Write as _;
 use super::super::{git::program, verify};
 use super::named::{find, partial_clone};
 use super::{Closed, Command, Error, Path, PathBuf, Repo, Result};
-use super::{apply, create, finish, fs, git, remove};
+use super::{apply, check_apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
 mod includes;
@@ -79,7 +79,23 @@ fn is_include(result: &Result<()>, file: &str) -> bool {
     matches!(result, Err(Error::Settings(SettingsError::Include(found))) if found == file)
 }
 
-/// Hooks of the settings are known to git 2.54 and later.
+/// Whether a control has to show that hooks of the settings run: git knows them from 2.54 on. With an
+/// older one it says that the control of `test` is skipped.
+fn knows_hooks(test: &str) -> bool {
+    let version = String::from_utf8(git(Path::new("."), &["version"])).unwrap();
+    let numbers = version.split(|c: char| !c.is_ascii_digit());
+    let mut numbers = numbers.filter_map(|it| it.parse::<u32>().ok());
+    let is_new = (numbers.next(), numbers.next()) >= (Some(2), Some(54));
+    if !is_new {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: the control of {test}: no hooks in the settings of {}",
+            version.trim()
+        );
+    }
+    is_new
+}
+
 #[tokio::test]
 async fn hooks_of_the_settings_do_not_run() {
     const EVENTS: [&str; 3] = [
@@ -98,13 +114,10 @@ async fn hooks_of_the_settings_do_not_run() {
     for event in EVENTS {
         assert!(!repo.mark(event).exists(), "{event}");
     }
-    repo.add_control(&[]);
-    for event in EVENTS {
-        if !repo.mark(event).exists() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "not proven: this git runs no {event} hook of the settings"
-            );
+    if knows_hooks("hooks_of_the_settings_do_not_run") {
+        repo.add_control(&[]);
+        for event in EVENTS {
+            assert!(repo.mark(event).exists(), "{event}");
         }
     }
 }
@@ -207,11 +220,11 @@ async fn an_applied_patch_is_not_compared_under_new_settings() {
     let patch = patch_with_attributes(&repo, "text\n").await;
     apply(&repo.root, &patch, &repo.token).await.unwrap();
     let program = program(&repo.root, &Closed::default()).unwrap();
-    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let verified = verify(&program, &repo.root, &repo.root, &patch, &repo.token).await;
     verified.unwrap();
     let clean = format!("{}; cat", repo.touch("clean"));
     repo.config("filter.mark.clean", &clean);
-    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let verified = verify(&program, &repo.root, &repo.root, &patch, &repo.token).await;
     let Err(Error::Unverified(why)) = verified else {
         panic!("{verified:?}");
     };

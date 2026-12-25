@@ -105,18 +105,18 @@ impl Left {
 
 /// Looks for the copy `name` in the existing directory `parent`; changes nothing. A directory or
 /// a branch of that name that is not such a copy is an error. `start`: the project, in the
-/// repository `original` or in a copy of it. `writable`: [`Closed::writable`].
+/// repository `original` or in a copy of it, whatever `closed` says about the original.
 pub async fn find(
     start: &Path,
     original: &Path,
     parent: &Path,
     name: &str,
-    writable: &[PathBuf],
+    closed: &Closed,
 ) -> Result<Named> {
     let cancel = CancellationToken::new();
     let closed = Closed {
-        writable: writable.to_owned(),
         original: Some(original.to_owned()),
+        ..closed.clone()
     };
     let source = Source::open(start, parent, &closed, &cancel).await?;
     let (git, branch) = (source.git, branch(name));

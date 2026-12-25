@@ -96,14 +96,36 @@ fn only_a_file_is_found() {
     assert_eq!(place.find_from_git(""), None);
 }
 
-/// Where the file system does not tell capital letters from small ones.
+/// Where the file system tells capital letters from small ones, it is another one, which is not there.
 #[test]
 fn another_spelling_of_a_directory_is_the_same_directory() {
     let place = Place::new();
     for name in ["TOP/file", "TOP/none", "OPEN/file", "OPEN/none"] {
-        if place.base.join(name).parent().unwrap().exists() {
-            assert_eq!(place.find(name), None, "{name}");
-        }
+        let is_same = place.base.join(name).parent().unwrap().exists();
+        let expected = (!is_same).then_some(Found::Nothing);
+        assert_eq!(place.find(name), expected, "{name}");
+    }
+}
+
+/// A relative path begins in the project. Above it every directory on the way counts.
+#[test]
+fn a_way_up_leads_through_no_directory_that_commands_may_write() {
+    let place = Place::new();
+    let top = place.base.join("open/top");
+    fs::create_dir_all(top.join(".git")).unwrap();
+    let there = place.file("other/file");
+    let open = [place.base.join("open")];
+    for (writable, expected) in [(&[][..], &there), (&open[..], &None)] {
+        let outside = Outside::new(&top, writable, &[]).unwrap();
+        let found = outside.find(&top.join(".git"), Path::new("../../../other/file"));
+        assert_eq!(found, *expected);
+        // The settings of a copy are in its original.
+        let (copy, original) = (place.base.join("other"), [top.clone()]);
+        let closed = [writable, &original[..]].concat();
+        let outside = Outside::new(&copy, &closed, &original).unwrap();
+        let found = outside.find(&top.join(".git"), Path::new("../../../file"));
+        let expected = expected.as_ref().map(|_| Found::Nothing);
+        assert_eq!(found, expected);
     }
 }
 
@@ -190,14 +212,6 @@ mod links {
         ] {
             assert_eq!(place.find(name), None, "{name}");
         }
-    }
-
-    /// Its other name may be anywhere.
-    #[test]
-    fn a_file_with_two_names_is_not_found() {
-        let place = Place::new();
-        fs::hard_link(place.base.join("other/file"), place.base.join("top/second")).unwrap();
-        assert_eq!(place.find("other/file"), None);
     }
 
     /// For each process they are other files.

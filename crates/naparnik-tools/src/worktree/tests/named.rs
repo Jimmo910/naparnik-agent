@@ -7,7 +7,7 @@ use std::time::Duration;
 use naparnik_testkit::link_dir;
 
 use super::super::named::{Left, Named, is_name};
-use super::{Error, Path, Repo, Result, fs, git};
+use super::{Closed, Error, Path, Repo, Result, fs, git};
 
 const NOTHING: Left = Left {
     files: 0,
@@ -26,7 +26,7 @@ pub(super) async fn find(
     parent: &Path,
     name: &str,
 ) -> Result<Named> {
-    super::super::named::find(start, original, parent, name, &[]).await
+    super::super::named::find(start, original, parent, name, &Closed::default()).await
 }
 
 impl Repo {

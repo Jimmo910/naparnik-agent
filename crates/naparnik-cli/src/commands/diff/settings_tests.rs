@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, SystemTime};
 
-use naparnik_core::sandbox::CommandSandbox;
+use naparnik_core::config::SandboxMode;
+use naparnik_core::sandbox::{CommandSandbox, SandboxPolicy};
+use naparnik_tools::command::command_sandbox;
+use naparnik_tools::git_include::MAX_INCLUDES;
 use naparnik_tools::git_settings::{
     KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING,
 };
@@ -388,28 +391,82 @@ async fn an_included_file_outside_of_the_project_is_accepted() {
     assert!(mark.exists(), "{}", diff_text(&out));
 }
 
-/// The directories that commands may write in a session with a sandbox are closed without it too.
+/// Without a sandbox too: what commands may write in a session with one, and the data of the program.
 #[tokio::test]
-async fn an_included_file_that_commands_may_write_is_refused() {
+async fn an_included_file_in_a_closed_directory_is_refused() {
     let r = changed();
-    let open = r.mark("open");
-    fs::create_dir(&open).unwrap();
-    fs::write(open.join("shared"), "[core]\n\tabbrev = 12\n").unwrap();
-    let off = CommandSandbox::off();
-    for file in ["../../open/shared", "../../open/none"] {
+    let dir = r.mark("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("shared"), "[core]\n\tabbrev = 12\n").unwrap();
+    let writable = SandboxPolicy {
+        write_roots: vec![dir.clone()],
+        ..SandboxPolicy::default()
+    };
+    let data = SandboxPolicy {
+        data_dir: dir,
+        ..SandboxPolicy::default()
+    };
+    for file in ["../../dir/shared", "../../dir/none"] {
         git(&r.project, &["config", "include.path", file]);
-        let (overrides, listed) = super::filter_overrides(&r.git, &r.project, &off)
-            .await
-            .unwrap();
-        for (writable, accepted) in [(vec![], true), (vec![open.clone()], false)] {
-            let overrides = overrides.clone();
-            let checked =
-                super::with_includes(&r.git, &r.project, &writable, overrides, &listed).await;
-            let refused = Err(format!("{} {file}", text::REPL_DIFF_INCLUDE));
-            let expected = if accepted { Ok(Vec::new()) } else { refused };
-            assert_eq!(checked, expected);
+        let refused = format!("{} {file}", text::REPL_DIFF_INCLUDE);
+        for (policy, expected) in [
+            (SandboxPolicy::default(), None),
+            (writable.clone(), Some(&refused)),
+            (data.clone(), Some(&refused)),
+        ] {
+            let off = command_sandbox(SandboxMode::Off, policy);
+            let made = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+            assert_eq!(made.err().as_ref(), expected, "{file}");
         }
     }
+}
+
+/// The same file twice counts twice, and none of them has to be there.
+#[tokio::test]
+async fn too_many_includes_are_refused() {
+    let r = changed();
+    let include = "[include]\n\tpath = ../../none\n";
+    add_settings(&r, &include.repeat(MAX_INCLUDES));
+    let off = CommandSandbox::off();
+    let made = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+    assert_eq!(made.err(), None);
+    add_settings(&r, include);
+    let made = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+    assert_eq!(made.err(), Some(text::many_includes()));
+}
+
+/// The other name may be anywhere, here in the project.
+#[tokio::test]
+async fn an_included_file_with_another_name_is_refused() {
+    let r = changed();
+    let (shared, other) = (r.mark("shared"), r.project.join("notes"));
+    fs::write(&shared, "[core]\n\tabbrev = 12\n").unwrap();
+    git(&r.project, &["config", "include.path", "../../shared"]);
+    let off = CommandSandbox::off();
+    let made = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+    assert_eq!(made.err(), None);
+    fs::hard_link(&shared, &other).unwrap();
+    let made = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+    let err = made.expect_err("not refused");
+    assert!(err.starts_with(text::REPL_DIFF_SHARED_SETTINGS), "{err}");
+}
+
+/// Without a sandbox: what is written to a file by one of its names is there by the other too.
+#[tokio::test]
+async fn settings_with_another_name_are_refused() {
+    let r = changed();
+    let other = r.project.join("notes");
+    fs::hard_link(r.project.join(".git/config"), &other).unwrap();
+    let off = CommandSandbox::off();
+    for show in [Show::Patch, Show::Stat, Show::Untracked] {
+        let refused = diff_command(&r.git, &r.project, &off, show).await;
+        let err = refused.expect_err("not refused");
+        assert!(err.starts_with(text::REPL_DIFF_SHARED_SETTINGS), "{err}");
+    }
+    fs::remove_file(&other).unwrap();
+    let out = r.diff(Show::Stat, &r.mark("none")).await;
+    let shown = diff_text(&out);
+    assert!(out.status.success() && shown.contains("a.txt"), "{shown}");
 }
 
 /// More names than git is sure to keep are a refusal.

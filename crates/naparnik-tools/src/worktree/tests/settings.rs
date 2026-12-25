@@ -77,7 +77,7 @@ async fn an_included_file_in_the_home_directory_is_looked_at() {
     remove(&repo.create().await, &repo.token).await.unwrap();
     let closed = Closed {
         writable: vec![home.clone()],
-        original: None,
+        ..Closed::default()
     };
     let made = crate::worktree::create(&repo.root, &repo.parent, &closed, &repo.token).await;
     is_refused(made.map(|_| ()), &SettingsError::Include(FILE.to_owned()));
@@ -195,7 +195,7 @@ async fn no_git_of_the_project_or_of_the_commands_is_started() {
     let planted = plant(&bin, &mark);
     let closed = Closed {
         writable: vec![bin],
-        original: None,
+        ..Closed::default()
     };
     let made = crate::worktree::create(&root, &parent, &closed, &token).await;
     let refused =

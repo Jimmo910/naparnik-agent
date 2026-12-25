@@ -2,6 +2,8 @@
 //! Files that the settings of a repository include, with a real Git. The includes that are accepted
 //! and those that are refused differ only in the place or in what the file holds.
 use super::*;
+use crate::git_include::MAX_INCLUDES;
+use crate::worktree::{self, git::Git, named};
 
 /// Holds in a copy, not in the project.
 const OF_COPIES: &str = "includeIf.gitdir:worktrees/*.path";
@@ -61,30 +63,64 @@ async fn a_file_outside_of_the_project_is_accepted() {
     }
 }
 
-/// The includes that GitHub Actions and GitLab CI write: a file beside the project, for the project
-/// and for its worktrees, and one in a container that is not there.
+/// Asserts that a plain Git in `dir` takes `value` for `key` from an included file.
+fn holds(dir: &Path, key: &str, value: &str) {
+    let found = git(dir, &["config", "--get", key]);
+    assert_eq!(String::from_utf8(found).unwrap().trim(), value);
+}
+
+/// What `actions/checkout` writes: a file in the temporary directory of the runner, for the project
+/// and for its worktrees, and the same for a container, where these paths are others.
 #[tokio::test]
-async fn the_includes_of_ci_are_accepted() {
+async fn the_includes_of_github_actions_are_accepted() {
+    const NAME: &str = "git-credentials-00000000-0000-4000-8000-000000000001.config";
     let repo = Repo::new();
+    let temp = repo.mark("_temp");
+    fs::create_dir(&temp).unwrap();
+    let file = temp.join(NAME);
     let access = "[http \"https://example.com/\"]\n\textraheader = X-Test: none\n";
-    let shared = repo.outside("access.config", access);
-    let git_dir = repo.root.join(".git").to_str().unwrap().replace('\\', "/");
+    fs::write(&file, access).unwrap();
+    let git_dir = git(&repo.root, &["rev-parse", "--absolute-git-dir"]);
+    let git_dir = String::from_utf8(git_dir).unwrap().replace('\\', "/");
+    let in_container = format!("/github/runner_temp/{NAME}");
     for (dir, file) in [
-        (git_dir.as_str(), shared.as_str()),
-        (
-            "/github/workspace/.git",
-            "/github/runner_temp/access.config",
-        ),
+        (git_dir.trim(), file.to_str().unwrap()),
+        ("/github/workspace/.git", in_container.as_str()),
     ] {
         repo.config(&format!("includeIf.gitdir:{dir}.path"), file);
         repo.config(&format!("includeIf.gitdir:{dir}/worktrees/*.path"), file);
     }
-    repo.config("include.path", &shared);
     repo.use_copies().await;
+    let key = "http.https://example.com/.extraheader";
+    holds(&repo.root, key, "X-Test: none");
+    holds(&repo.add_control(&[]), key, "X-Test: none");
 }
 
-/// Hooks of the settings are known to git 2.54 and later. The file holds only for the copy, and Git
-/// starts itself there while it makes one.
+/// What the runner of GitLab CI writes: a file in a directory beside the project.
+#[tokio::test]
+async fn the_include_of_gitlab_ci_is_accepted() {
+    let repo = Repo::new();
+    let mut dir = repo.root.clone().into_os_string();
+    dir.push(".tmp");
+    let dir = PathBuf::from(dir);
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join(".gitlab-runner.ext.conf");
+    let access = "[credential \"https://example.com\"]\n\tusername = ci\n";
+    fs::write(&file, access).unwrap();
+    repo.config("include.path", file.to_str().unwrap());
+    repo.use_copies().await;
+    let key = "credential.https://example.com.username";
+    holds(&repo.root, key, "ci");
+    // Where commands may write there, it is not.
+    let closed = Closed {
+        writable: vec![dir],
+        ..Closed::default()
+    };
+    let made = repo.create_with(&closed).await;
+    assert!(is_include(&made, file.to_str().unwrap()), "{made:?}");
+}
+
+/// The file holds only for the copy, and Git starts itself there while it makes one.
 #[tokio::test]
 async fn hooks_of_an_included_file_do_not_run() {
     let repo = Repo::new();
@@ -95,12 +131,13 @@ async fn hooks_of_an_included_file_do_not_run() {
     repo.config(OF_COPIES, &shared);
     repo.use_copies().await;
     assert!(!repo.mark("ran").exists());
-    repo.add_control(&[]);
-    if !repo.mark("ran").exists() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "not proven: this git runs no hooks of the settings"
-        );
+    let program = program(&repo.root, &Closed::default()).unwrap();
+    let opened = Git::open(&program, &repo.root, &repo.token).await.unwrap();
+    let enabled = opened.line(&["config", "--get", "hook.mark.enabled"]).await;
+    assert_eq!(enabled.unwrap(), "false");
+    if knows_hooks("hooks_of_an_included_file_do_not_run") {
+        repo.add_control(&[]);
+        assert!(repo.mark("ran").exists());
     }
 }
 
@@ -152,11 +189,11 @@ async fn an_included_file_that_commands_may_write_is_refused() {
     fs::write(open.join("shared.cfg"), ORDINARY).unwrap();
     let writable = Closed {
         writable: vec![open.clone()],
-        original: None,
+        ..Closed::default()
     };
     let original = Closed {
-        writable: Vec::new(),
         original: Some(open),
+        ..Closed::default()
     };
     for file in ["../../open/shared.cfg", "../../open/none.cfg"] {
         repo.config("include.path", file);
@@ -173,6 +210,102 @@ async fn an_included_file_that_commands_may_write_is_refused() {
     assert!(is_include(&made, among), "{made:?}");
 }
 
+/// Everything that is done with a repository and its copies has the data of the program closed.
+#[tokio::test]
+async fn an_included_file_in_the_data_of_the_program_is_refused_by_all() {
+    let repo = Repo::new();
+    let (root, parent, token) = (&repo.root, &repo.parent, &repo.token);
+    let data = repo.mark("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("shared.cfg"), ORDINARY).unwrap();
+    let closed = Closed {
+        data,
+        ..Closed::default()
+    };
+    let wt = worktree::create(root, parent, &closed, token).await;
+    let wt = wt.unwrap();
+    let copy = named::find(root, root, parent, "fix", &closed).await;
+    let copy = copy.unwrap();
+    copy.make(pending()).await.unwrap();
+    for file in ["../../data/shared.cfg", "../../data/none.cfg"] {
+        repo.config("include.path", file);
+        repo.create_with(&Closed::default()).await.unwrap();
+        let checked = worktree::check(root, parent, &closed).await;
+        let found = named::find(root, root, parent, "fix", &closed).await;
+        let fits = worktree::check_apply(root, root, b"", &closed, token).await;
+        let applied = worktree::apply(root, root, b"", &closed, token).await;
+        let stale = worktree::remove_stale(root, parent, wt.id(), &closed, token).await;
+        for (step, result) in [
+            ("check", checked),
+            ("create", repo.create_with(&closed).await),
+            ("find", found.map(|_| ())),
+            ("check_apply", fits),
+            ("apply", applied),
+            ("finish", finish(&wt, token).await.map(|_| ())),
+            ("remove", remove(&wt, token).await),
+            ("remove_stale", stale),
+            ("left", copy.left().await.map(|_| ())),
+            ("remove of a named copy", copy.remove().await.map(|_| ())),
+        ] {
+            assert!(is_include(&result, file), "{step}: {result:?}");
+        }
+        repo.drop_config("include.path");
+    }
+    remove(&wt, token).await.unwrap();
+    assert!(copy.remove().await.unwrap());
+}
+
+/// Git copies these settings into the copy, where a relative path begins elsewhere.
+#[tokio::test]
+async fn a_relative_include_in_the_settings_of_a_worktree_is_refused() {
+    let repo = Repo::new();
+    let shared = repo.outside("shared.cfg", ORDINARY);
+    repo.config("extensions.worktreeConfig", "true");
+    let include = |file: &str| {
+        let args = ["config", "--worktree", "include.path", file];
+        git(&repo.root, &args);
+    };
+    include(&shared);
+    holds(&repo.root, "core.abbrev", "12");
+    repo.use_copies().await;
+    for file in ["../../shared.cfg", "../../none.cfg"] {
+        include(file);
+        let expected = SettingsError::Include(file.to_owned());
+        repo.is_refused(|error| *error == expected).await;
+    }
+    include("../../shared.cfg");
+    holds(&repo.root, "core.abbrev", "12");
+}
+
+/// Also when none of the files is there, and when only Git knows where they would be.
+#[tokio::test]
+async fn a_repository_with_too_many_includes_is_refused() {
+    let include = |file: &str, count| format!("[include]\n\tpath = {file}\n").repeat(count);
+    let repo = Repo::new();
+    repo.add_settings(&include("../../none.cfg", MAX_INCLUDES));
+    repo.create_with(&Closed::default()).await.unwrap();
+    repo.add_settings(&include("../../none.cfg", 1));
+    let is_many = |error: &SettingsError| *error == SettingsError::ManyIncludes;
+    repo.is_refused(is_many).await;
+    let repo = Repo::new();
+    repo.add_settings(&include("~/none.cfg", 2_000));
+    repo.is_refused(is_many).await;
+}
+
+/// The other name is in the project, where commands may write.
+#[tokio::test]
+async fn an_included_file_with_another_name_is_refused() {
+    let repo = Repo::new();
+    let shared = repo.outside("shared.cfg", ORDINARY);
+    let other = repo.root.join("notes");
+    repo.config("include.path", &shared);
+    fs::hard_link(&shared, &other).unwrap();
+    let expected = SettingsError::Shared(Path::new(&shared).canonicalize().unwrap());
+    repo.is_refused(|error| *error == expected).await;
+    fs::remove_file(&other).unwrap();
+    repo.create_with(&Closed::default()).await.unwrap();
+}
+
 /// The included file is read again before the files of an applied patch are compared with it.
 #[tokio::test]
 async fn an_applied_patch_is_not_compared_under_new_included_settings() {
@@ -182,10 +315,10 @@ async fn an_applied_patch_is_not_compared_under_new_included_settings() {
     repo.config("include.path", &shared);
     apply(&repo.root, &patch, &repo.token).await.unwrap();
     let program = program(&repo.root, &Closed::default()).unwrap();
-    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let verified = verify(&program, &repo.root, &repo.root, &patch, &repo.token).await;
     verified.unwrap();
     repo.outside("shared.cfg", &repo.filter());
-    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let verified = verify(&program, &repo.root, &repo.root, &patch, &repo.token).await;
     let Err(Error::Unverified(why)) = verified else {
         panic!("{verified:?}");
     };

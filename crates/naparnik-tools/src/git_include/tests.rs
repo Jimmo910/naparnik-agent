@@ -34,15 +34,36 @@ impl Place {
     }
 
     fn find(&self, listed: &[(&str, &str, &str)]) -> Result<Option<Includes>, SettingsError> {
+        self.find_in(&listing(listed), &Closed::default(), false)
+    }
+
+    fn find_in(
+        &self,
+        listing: &[u8],
+        closed: &Closed,
+        is_copied: bool,
+    ) -> Result<Option<Includes>, SettingsError> {
         let git_dir = self.top.join(".git");
-        let dirs = [git_dir.as_path(), git_dir.as_path()];
-        Includes::find(&listing(listed), &self.top, dirs, &[], &[])
+        let repository = Repository {
+            top: &self.top,
+            common_dir: &git_dir,
+            git_dir: &git_dir,
+            closed,
+            projects: &[],
+            is_copied,
+        };
+        Includes::find(listing, repository)
     }
 
     /// The question about the settings in `file`, a path from `.git`.
     fn list_of(&self, file: &str) -> Vec<String> {
         let path = self.top.join(".git").join(file);
         list_of(&path)
+    }
+
+    /// The setting that includes the file `name` by its absolute path.
+    fn include(&self, name: &str) -> String {
+        format!("include.path\n{}", self.base.join(name).display())
     }
 }
 
@@ -145,40 +166,164 @@ fn an_include_that_names_no_file_is_refused() {
         assert_eq!(found.map(|_| ()), refused(file));
     }
     let bytes = b"local\0file:.git/config\0include.path\nx\xff\0";
-    let git_dir = place.top.join(".git");
-    let dirs = [git_dir.as_path(), git_dir.as_path()];
-    let found = Includes::find(bytes, &place.top, dirs, &[], &[]);
+    let found = place.find_in(bytes, &Closed::default(), false);
     assert_eq!(found.map(|_| ()), refused("x\u{fffd}"));
 }
 
-/// Each file is asked for once, also when files include each other, and there is an end to it.
+/// What commands may write, the data of the program and the project, whether the file is there or not.
 #[test]
-fn the_questions_come_to_an_end() {
-    let place = Place::new(&["one", "two"]);
-    let text = |name: &str| format!("include.path\n{}", place.base.join(name).display());
-    let (one, two) = (text("one"), text("two"));
-    let mut includes = place.find(&[("local", CONFIG, &one)]).unwrap().unwrap();
-    for (name, next) in [("one", &two), ("two", &one)] {
-        assert_eq!(includes.question(), Some(list_of(&place.base.join(name))));
-        includes
-            .answer(&listing(&[("command", "file:x", next)]))
-            .unwrap();
+fn a_file_in_a_closed_directory_is_refused() {
+    let place = Place::new(&[]);
+    let dir = place.base.join("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("file"), "").unwrap();
+    let writable = Closed {
+        writable: vec![dir.clone()],
+        ..Closed::default()
+    };
+    let data = Closed {
+        data: dir,
+        ..Closed::default()
+    };
+    for file in ["../../dir/file", "../../dir/none"] {
+        let text = format!("include.path\n{file}");
+        let listed = listing(&[("local", CONFIG, &text)]);
+        let find = |closed: &Closed| place.find_in(&listed, closed, true).map(|_| ());
+        assert_eq!(find(&Closed::default()), Ok(()));
+        assert_eq!(find(&writable), refused(file));
+        assert_eq!(find(&data), refused(file));
     }
-    assert_eq!(includes.question(), None);
+    let found = place.find(&[("local", CONFIG, "include.path\n../file")]);
+    assert_eq!(found.map(|_| ()), refused("../file"));
+}
 
-    // The path of the same file gets longer each time.
+/// The other name may be anywhere.
+#[test]
+fn a_file_with_another_name_is_refused() {
+    let place = Place::new(&["file"]);
+    let find = || {
+        let found = place.find(&[("local", CONFIG, "include.path\n../../file")]);
+        found.map(|_| ())
+    };
+    assert_eq!(find(), Ok(()));
+    let file = place.base.join("file");
+    fs::hard_link(&file, place.top.join("second")).unwrap();
+    let real = file.canonicalize().unwrap();
+    assert_eq!(find(), Err(SettingsError::Shared(real)));
+}
+
+/// Git copies the settings of a worktree into a new one, and there the path would begin elsewhere.
+#[test]
+fn a_relative_include_of_a_worktree_is_refused_for_copies() {
+    const OF_WORKTREE: &str = "file:.git/config.worktree";
+    let place = Place::new(&["file", "top/.git/config.worktree"]);
+    let absolute = place.base.join("file");
+    let absolute = absolute.to_str().unwrap();
+    for (file, is_relative) in [
+        ("../../file", true),
+        ("../../none", true),
+        (absolute, false),
+        ("~/file", false),
+    ] {
+        let text = format!("include.path\n{file}");
+        for (origin, is_copied) in [(OF_WORKTREE, true), (OF_WORKTREE, false), (CONFIG, true)] {
+            let listed = listing(&[("worktree", origin, &text)]);
+            let found = place.find_in(&listed, &Closed::default(), is_copied);
+            let is_refused = is_relative && is_copied && origin == OF_WORKTREE;
+            let expected = if is_refused { refused(file) } else { Ok(()) };
+            assert_eq!(found.map(|_| ()), expected, "{origin} {file} {is_copied}");
+        }
+    }
+}
+
+/// Whether the files are there or not, are the same one, or only git knows their paths.
+#[test]
+fn every_include_counts() {
+    let place = Place::new(&["file"]);
+    for text in [
+        "include.path\n../../none",
+        "include.path\n../../file",
+        "include.path\n~/none",
+        "includeif.onbranch:none.path\n%(prefix)/none",
+    ] {
+        let entry = ("local", CONFIG, text);
+        assert!(place.find(&[entry; MAX_INCLUDES]).is_ok(), "{text}");
+        let found = place.find(&[entry; MAX_INCLUDES + 1]).map(|_| ());
+        assert_eq!(found, Err(SettingsError::ManyIncludes), "{text}");
+        // One is the include of the file itself.
+        for (count, expected) in [
+            (MAX_INCLUDES - 1, Ok(())),
+            (MAX_INCLUDES, Err(SettingsError::ManyIncludes)),
+        ] {
+            let outer = place.include("file");
+            let mut includes = place.find(&[("local", CONFIG, &outer)]).unwrap().unwrap();
+            let inner = text.replace("../../file", "none");
+            let printed = vec![("command", "file:x", inner.as_str()); count];
+            assert_eq!(includes.answer(&listing(&printed)), expected, "{text}");
+        }
+    }
+}
+
+/// Git ends with an error at the next one.
+#[test]
+fn files_include_each_other_only_as_deep_as_git_allows() {
+    let names: Vec<String> = (0..=MAX_DEPTH).map(|it| format!("file-{it}")).collect();
+    let place = Place::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let first = place.include(&names[0]);
+    for (depth, expected) in [
+        (MAX_DEPTH, Ok(())),
+        (MAX_DEPTH + 1, Err(SettingsError::ManyIncludes)),
+    ] {
+        let mut includes = place.find(&[("local", CONFIG, &first)]).unwrap().unwrap();
+        let mut last = Ok(());
+        for at in 1..depth {
+            assert_eq!(last, Ok(()));
+            let file = place.base.join(&names[at - 1]);
+            assert_eq!(includes.question(), Some(list_of(&file)));
+            let next = place.include(&names[at]);
+            last = includes.answer(&listing(&[("command", "file:x", &next)]));
+        }
+        assert_eq!(last, expected);
+    }
+}
+
+/// Files that include each other, and a file whose path gets longer each time.
+#[test]
+fn a_circle_of_includes_is_refused() {
+    let place = Place::new(&["one", "two"]);
+    let (one, two) = (place.include("one"), place.include("two"));
+    let mut includes = place.find(&[("local", CONFIG, &one)]).unwrap().unwrap();
+    for (name, next, expected) in [
+        ("one", &two, Ok(())),
+        ("two", &one, Err(SettingsError::ManyIncludes)),
+    ] {
+        assert_eq!(includes.question(), Some(list_of(&place.base.join(name))));
+        let printed = listing(&[("command", "file:x", next)]);
+        assert_eq!(includes.answer(&printed), expected);
+    }
+
     let next = format!("../{}/one", place.base.file_name().unwrap().display());
     let include = format!("include.path\n{next}");
     let mut includes = place.find(&[("local", CONFIG, &one)]).unwrap().unwrap();
     let printed = listing(&[("command", "file:x", &include)]);
-    let mut answers = 0;
-    let end = loop {
-        match includes.answer(&printed) {
-            Ok(()) => answers += 1,
-            Err(error) => break error,
-        }
-        assert!(answers < 100);
-    };
-    assert_eq!(answers, MAX_FILES - 1);
-    assert_eq!(end, SettingsError::Include(next));
+    for _ in 1..MAX_DEPTH {
+        includes.answer(&printed).unwrap();
+    }
+    let end = includes.answer(&printed);
+    assert_eq!(end, Err(SettingsError::ManyIncludes));
+}
+
+/// A file that is included twice is asked for once.
+#[test]
+fn a_file_is_read_once() {
+    let place = Place::new(&["one", "two"]);
+    let (one, two) = (place.include("one"), place.include("two"));
+    let entry = ("local", CONFIG, one.as_str());
+    let mut includes = place.find(&[entry, entry]).unwrap().unwrap();
+    assert_eq!(includes.question(), Some(list_of(&place.base.join("one"))));
+    let printed = listing(&[("command", "file:x", &two)]);
+    includes.answer(&printed).unwrap();
+    assert_eq!(includes.question(), Some(list_of(&place.base.join("two"))));
+    includes.answer(b"").unwrap();
+    assert_eq!(includes.question(), None);
 }

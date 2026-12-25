@@ -5,22 +5,48 @@
 //! nothing is there yet. What the files hold is checked like the settings of the repository itself.
 //!
 //! [`Includes`] starts nothing: the caller runs git with [`Includes::question`] and gives what it has
-//! printed to [`Includes::answer`]. These questions run nothing of the settings.
+//! printed to [`Includes::answer`]. These questions run nothing of the settings. There is an end to
+//! them ([`MAX_INCLUDES`], [`MAX_DEPTH`]), and the caller stops them after [`TIME_LIMIT`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::Duration;
 
+use crate::git_place::check_names;
 use crate::git_place::outside::{Found, Outside};
 use crate::git_settings::{Entry, SettingsError, entries};
+use crate::worktree::Closed;
 
-/// How many files one repository may include.
-const MAX_FILES: usize = 32;
+/// How many includes are looked at for one repository, whether the file is there or not. Those of a
+/// file that is included again count again: git reads them again too.
+pub const MAX_INCLUDES: usize = 16;
+
+/// How deep files may include each other, as in git.
+pub const MAX_DEPTH: usize = 10;
+
+/// How long all the questions about one repository may take together.
+pub const TIME_LIMIT: Duration = Duration::from_secs(3);
 
 /// The form of what git prints, as in [`crate::git_settings::LIST_SETTINGS`].
 const FORM: [&str; 3] = ["--null", "--show-scope", "--show-origin"];
 
 /// The setting with which git is asked what a path is that begins with `~` or `%(prefix)`.
 const EXPANDED: &str = "naparnik.path";
+
+/// A repository whose includes are looked at.
+#[derive(Clone, Copy)]
+pub struct Repository<'a> {
+    /// The top of the work tree, where git is started.
+    pub top: &'a Path,
+    pub common_dir: &'a Path,
+    pub git_dir: &'a Path,
+    pub closed: &'a Closed,
+    /// As for [`crate::git_place::check`].
+    pub projects: &'a [PathBuf],
+    /// It gets new worktrees. Git copies `config.worktree` into each of them, where a relative path
+    /// stands for another file: such an include is refused.
+    pub is_copied: bool,
+}
 
 /// The included files of one repository.
 pub struct Includes {
@@ -30,6 +56,8 @@ pub struct Includes {
     /// The files that git reads without an include, canonical.
     own: Vec<PathBuf>,
     todo: Vec<Include>,
+    /// How many there have been in [`Self::todo`].
+    count: usize,
     question: Option<Question>,
     files: Vec<Included>,
     /// Each include looked at: the canonical path of the file it is in, and its text.
@@ -42,59 +70,76 @@ struct Include {
     from: PathBuf,
     /// The file it names, as it is written there.
     file: String,
+    /// 1 in a file that git reads without an include.
+    depth: usize,
 }
 
 /// A file that is there and may be included.
-#[derive(Clone)]
 struct Included {
     /// As git puts it together.
     path: PathBuf,
     real: PathBuf,
+    /// The files it includes, as they are written there.
+    includes: Vec<String>,
 }
 
 enum Question {
     /// Which path the include names.
     Expand(Include),
-    /// The settings in this file.
-    List(Included),
+    /// The settings in the last one of [`Includes::files`], which is included at this depth.
+    List(usize),
+}
+
+/// The directories where no included file may lie, whoever asks: those that commands may write, the
+/// data of the program with the copies of all sessions, and the projects.
+fn closed_dirs(repository: &Repository<'_>) -> Vec<PathBuf> {
+    let Closed { writable, data, .. } = repository.closed;
+    let data = std::slice::from_ref(data);
+    [writable.as_slice(), data, repository.projects].concat()
 }
 
 impl Includes {
     /// The includes in `listing`, the output of [`crate::git_settings::LIST_SETTINGS`] of a git
-    /// started in `top`. `None`: the repository includes no file; the includes of the user are no
-    /// matter. `dirs`: the common directory and the git directory. The other arguments are those of
-    /// [`crate::git_place::check`], which has to come first.
-    pub fn find(
-        listing: &[u8],
-        top: &Path,
-        dirs: [&Path; 2],
-        writable: &[PathBuf],
-        projects: &[PathBuf],
-    ) -> Result<Option<Self>, SettingsError> {
+    /// started at the top of `repository`, for which [`crate::git_place::check`] has to come first.
+    /// `None`: it includes no file; the includes of the user are no matter.
+    pub fn find(listing: &[u8], repository: Repository<'_>) -> Result<Option<Self>, SettingsError> {
         let listed = of_repository(listing)?;
-        if !listed.iter().any(Entry::includes) {
+        let listed: Vec<&Entry<'_>> = listed.iter().filter(|entry| entry.includes()).collect();
+        if listed.is_empty() {
             return Ok(None);
         }
-        let [common_dir, git_dir] = dirs;
-        let own = [common_dir.join("config"), git_dir.join("config.worktree")];
-        let own = own.iter().filter_map(|file| file.canonicalize().ok());
+        if listed.len() > MAX_INCLUDES {
+            return Err(SettingsError::ManyIncludes);
+        }
+        let top = repository.top;
+        let real = |dir: &Path, file: &str| dir.join(file).canonicalize().ok();
+        let config = real(repository.common_dir, "config");
+        let of_worktree = real(repository.git_dir, "config.worktree");
+        let closed = closed_dirs(&repository);
         let mut includes = Self {
-            outside: Outside::new(top, writable, projects)?,
+            outside: Outside::new(top, &closed, repository.projects)?,
             top: top.to_owned(),
-            own: own.collect(),
+            own: config.into_iter().chain(of_worktree.clone()).collect(),
             todo: Vec::new(),
+            count: 0,
             question: None,
             files: Vec::new(),
             seen: HashSet::new(),
             settings: Vec::new(),
         };
-        for entry in listed.iter().filter(|entry| entry.includes()) {
+        for entry in listed {
             let from = includes.place(entry);
-            let from = from.ok_or_else(|| entry.refused_include())?;
+            let (path, real) = from.ok_or_else(|| entry.refused_include())?;
             // One in an included file is found when that is read.
-            if includes.own.contains(&from.real) {
-                includes.add(&from, entry)?;
+            if !includes.own.contains(&real) {
+                continue;
             }
+            let is_moved = repository.is_copied && of_worktree.as_ref() == Some(&real);
+            let include = includes.note(path, real, entry, 1)?;
+            if is_moved && include.is_relative() {
+                return Err(include.refused());
+            }
+            includes.add(include)?;
         }
         includes.go_on()?;
         Ok(Some(includes))
@@ -110,8 +155,8 @@ impl Includes {
                 let start = start.chain(FORM);
                 strings(start.chain(["--type=path", "--get", EXPANDED]))
             }
-            Question::List(file) => {
-                let path = file.path.to_string_lossy();
+            Question::List(_) => {
+                let path = self.files.last()?.path.to_string_lossy();
                 let start = ["config", "--file", &*path, "--no-includes"];
                 strings(start.into_iter().chain(FORM).chain(["--list"]))
             }
@@ -127,7 +172,7 @@ impl Includes {
                 let path = expanded(&listed).ok_or_else(|| include.refused())?;
                 self.look(&include, Path::new(path))?;
             }
-            Some(Question::List(file)) => self.read(&file, &listed)?,
+            Some(Question::List(depth)) => self.read(&listed, depth)?,
             None => return Err(SettingsError::Listing),
         }
         self.go_on()
@@ -148,7 +193,9 @@ impl Includes {
             let place = places
                 .entry(entry.file())
                 .or_insert_with(|| self.place(entry));
-            let is_known = place.as_ref().is_some_and(|it| self.knows(&it.real, entry));
+            let is_known = place
+                .as_ref()
+                .is_some_and(|(_, real)| self.knows(real, entry));
             if !is_known {
                 return Err(unknown(entry));
             }
@@ -163,23 +210,39 @@ impl Includes {
         files.any(|file| file == real) && (!entry.includes() || self.seen.contains(&include))
     }
 
-    /// The file that `entry` is in.
-    fn place(&self, entry: &Entry<'_>) -> Option<Included> {
+    /// The file that `entry` is in: its path as git names it, and the canonical one.
+    fn place(&self, entry: &Entry<'_>) -> Option<(PathBuf, PathBuf)> {
         let path = self.top.join(entry.file()?);
         let real = path.canonicalize().ok()?;
-        Some(Included { path, real })
+        Some((path, real))
     }
 
-    /// Notes the include `entry` of the file `from`.
-    fn add(&mut self, from: &Included, entry: &Entry<'_>) -> Result<(), SettingsError> {
+    /// Writes down that `entry`, an include in the file `path` (`real`), is looked at.
+    fn note(
+        &mut self,
+        path: PathBuf,
+        real: PathBuf,
+        entry: &Entry<'_>,
+        depth: usize,
+    ) -> Result<Include, SettingsError> {
         let file = entry.value().and_then(|it| std::str::from_utf8(it).ok());
         let file = file.filter(|it| !it.is_empty());
-        self.todo.push(Include {
-            from: from.path.clone(),
-            file: file.ok_or_else(|| entry.refused_include())?.to_owned(),
-        });
-        let text = entry.text().to_owned();
-        self.seen.insert((from.real.clone(), text));
+        let file = file.ok_or_else(|| entry.refused_include())?.to_owned();
+        self.seen.insert((real, entry.text().to_owned()));
+        Ok(Include {
+            from: path,
+            file,
+            depth,
+        })
+    }
+
+    /// Puts `include` on the list of those to look at.
+    fn add(&mut self, include: Include) -> Result<(), SettingsError> {
+        self.count += 1;
+        if self.count > MAX_INCLUDES || include.depth > MAX_DEPTH {
+            return Err(SettingsError::ManyIncludes);
+        }
+        self.todo.push(include);
         Ok(())
     }
 
@@ -206,28 +269,57 @@ impl Includes {
         let Found::File(real) = found.ok_or_else(|| include.refused())? else {
             return Ok(());
         };
+        check_names(real.clone())?;
         let path = base.join(path);
-        if self.files.iter().any(|file| file.path == path) {
-            return Ok(());
+        let known = self.files.iter().find(|file| file.path == path);
+        if let Some(files) = known.map(|file| file.includes.clone()) {
+            return self.add_again(files, &path, include.depth + 1);
         }
-        if self.files.len() == MAX_FILES || path.to_str().is_none() {
+        if path.to_str().is_none() {
             return Err(include.refused());
         }
-        let file = Included { path, real };
-        self.files.push(file.clone());
-        self.question = Some(Question::List(file));
+        self.files.push(Included {
+            path,
+            real,
+            includes: Vec::new(),
+        });
+        self.question = Some(Question::List(include.depth));
         Ok(())
     }
 
-    /// Takes the settings `listed` of the included `file`.
-    fn read(&mut self, file: &Included, listed: &[Entry<'_>]) -> Result<(), SettingsError> {
+    /// Adds the includes `files` of the file `path`, which was read before, at another `depth`.
+    fn add_again(
+        &mut self,
+        files: Vec<String>,
+        path: &Path,
+        depth: usize,
+    ) -> Result<(), SettingsError> {
+        files.into_iter().try_for_each(|file| {
+            self.add(Include {
+                from: path.to_owned(),
+                file,
+                depth,
+            })
+        })
+    }
+
+    /// Takes the settings `listed` of the last file, which is included at `depth`.
+    fn read(&mut self, listed: &[Entry<'_>], depth: usize) -> Result<(), SettingsError> {
+        let last = self.files.last().ok_or(SettingsError::Listing)?;
+        let (path, real) = (last.path.clone(), last.real.clone());
+        let mut files = Vec::new();
         for entry in listed {
             self.settings.extend_from_slice(b"local\0file:\0");
             self.settings.extend_from_slice(entry.text());
             self.settings.push(0);
             if entry.includes() {
-                self.add(file, entry)?;
+                let include = self.note(path.clone(), real.clone(), entry, depth + 1)?;
+                files.push(include.file.clone());
+                self.add(include)?;
             }
+        }
+        if let Some(last) = self.files.last_mut() {
+            last.includes = files;
         }
         Ok(())
     }
@@ -243,6 +335,11 @@ impl Include {
     fn needs_git(&self) -> bool {
         let starts = |with: &str| self.file.starts_with(with);
         starts("~") || starts("%(prefix)/") || (cfg!(windows) && starts("/"))
+    }
+
+    /// Whether the name stands for a path from the file it is written in.
+    fn is_relative(&self) -> bool {
+        !self.needs_git() && !Path::new(&self.file).has_root()
     }
 }
 

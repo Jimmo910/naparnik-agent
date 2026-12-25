@@ -3,7 +3,7 @@ mod settings;
 
 use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
-use crate::git_include::Includes;
+use crate::git_include::{Includes, Repository, TIME_LIMIT};
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
 use crate::{git_place, git_program};
 use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
@@ -34,6 +34,8 @@ pub(super) struct Program {
     closed: Vec<PathBuf>,
     /// The project and what it is a copy of, for [`git_place::check`].
     projects: Vec<PathBuf>,
+    /// What [`program`] was given, for the files that the settings include.
+    given: Closed,
 }
 
 /// What [`Git::patch`] does with a patch.
@@ -59,12 +61,14 @@ pub(super) fn program_on(path: &str, project: &Path, closed: &Closed) -> Result<
     let project = find_project_root(project);
     let mut projects = vec![project.clone()];
     projects.extend(closed.original.clone());
+    let given = closed.clone();
     let closed = [closed.writable.as_slice(), projects.as_slice()].concat();
     let path = git_program::find(Some(path.as_ref()), &cwd, &project, &closed)?;
     Ok(Program {
         path,
         closed,
         projects,
+        given,
     })
 }
 
@@ -84,7 +88,28 @@ impl<'a> Git<'a> {
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
-        let (mut git, mut own) = Self::find(program, project, cancel).await?;
+        let found = Self::find(program, project, cancel).await?;
+        Self::checked(found).await
+    }
+
+    /// [`Self::open`] for files that belong into `top`: an error when Git has another top. By the
+    /// settings of the repository that may be any directory, also one without a repository.
+    pub async fn open_at(
+        program: &Program,
+        project: &Path,
+        top: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let found = Self::find(program, project, cancel).await?;
+        let own = found.0.root.canonicalize()?;
+        if own != top.canonicalize()? {
+            return Err(Error::OtherTop(own));
+        }
+        Self::checked(found).await
+    }
+
+    /// The Git of [`Self::find`] after the checks of [`Self::open`].
+    async fn checked((mut git, mut own): (Self, Vec<String>)) -> Result<Self> {
         let dirs = git.check_place().await?;
         // The list of the settings in the places just checked. Only now something is done with the
         // files.
@@ -102,30 +127,27 @@ impl<'a> Git<'a> {
     /// The files that the settings `listed` of the repository include, all looked at; `dirs` are those
     /// of [`Self::check_place`].
     async fn includes(&self, listed: &[u8], dirs: &[PathBuf; 2]) -> Result<Option<Includes>> {
-        let Program {
-            closed, projects, ..
-        } = &self.program;
-        let [common, own] = dirs;
-        let found = Includes::find(listed, &self.root, [common, own], closed, projects)?;
-        let Some(mut includes) = found else {
+        let [common_dir, git_dir] = dirs;
+        let repository = Repository {
+            top: &self.root,
+            common_dir,
+            git_dir,
+            closed: &self.program.given,
+            projects: &self.program.projects,
+            is_copied: true,
+        };
+        let Some(mut includes) = Includes::find(listed, repository)? else {
             return Ok(None);
         };
-        while let Some(question) = includes.question() {
-            let args: Vec<&str> = question.iter().map(String::as_str).collect();
-            includes.answer(&self.run(&args).await?)?;
-        }
-        Ok(Some(includes))
-    }
-
-    /// The top of the work tree of `project`, where [`Self::open`] would go on. By its settings that
-    /// may be a directory without a repository.
-    pub async fn top(
-        program: &Program,
-        project: &Path,
-        cancel: &'a CancellationToken,
-    ) -> Result<PathBuf> {
-        let (git, _) = Self::find(program, project, cancel).await?;
-        Ok(git.root)
+        let answers = async {
+            while let Some(question) = includes.question() {
+                let args: Vec<&str> = question.iter().map(String::as_str).collect();
+                includes.answer(&self.run(&args).await?)?;
+            }
+            Ok::<_, Error>(Some(includes))
+        };
+        let answers = tokio::time::timeout(TIME_LIMIT, answers).await;
+        answers.map_err(|_| Error::Timeout)?
     }
 
     /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
@@ -171,6 +193,7 @@ impl<'a> Git<'a> {
             closed, projects, ..
         } = &self.program;
         git_place::check(&self.root, &own, &common, closed, projects)?;
+        git_place::check_temp(&common, closed, projects)?;
         Ok([common, own])
     }
 

@@ -654,6 +654,35 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     assert!(!locked());
 }
 
+/// No step of the agents takes a file from there: a copy, a patch, and the removal of what is left.
+#[tokio::test]
+async fn an_included_file_in_the_data_of_the_program_is_refused() {
+    use naparnik_tools::git_settings::SettingsError;
+    use naparnik_tools::worktree::{self, Error};
+
+    const LEFT: &str = "naparnik-aaaaaaaaaaaaaaaa";
+    let tmp = repository();
+    let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, SESSION, &root, &root, off);
+    let dir = data.join("agents").join(SESSION);
+    git(&root, &["config", "include.path", "../../beside.cfg"]);
+    assert!(store.obstacle().await.is_none());
+    for file in ["../../data/none.cfg", "../../data/worktrees/none.cfg"] {
+        git(&root, &["config", "include.path", file]);
+        let expected = SettingsError::Include(file.to_owned());
+        let (closed, kept, never) = (store.closed(), store::closed_of(&dir), Default::default());
+        let copied = store.copy().await.map(|_| ());
+        let applied = worktree::apply(&root, &root, b"", &closed, &never).await;
+        let removed = worktree::remove_stale(&root, &dir, LEFT, &kept, &never).await;
+        let looked = store.obstacle().await.map_or(Ok(()), Err);
+        for result in [looked, copied, applied, removed] {
+            let refused = matches!(&result, Err(Error::Settings(error)) if *error == expected);
+            assert!(refused, "{file}: {result:?}");
+        }
+    }
+}
+
 /// Sweeps until `gone` is removed. A process another test starts at this moment holds an inherited
 /// lock until its `exec`, and a sweep leaves a locked session alone.
 async fn swept(data: &std::path::Path, gone: &std::path::Path) {

@@ -1,9 +1,11 @@
 //! Where a file may lie that the settings of a repository include. Git goes the whole way to it each
 //! time it is started. So the file, every directory and every link on the way have to be outside of
-//! everything that commands may write, and on a disk of this computer. Here a `.git` is no exception.
+//! everything that commands may write, and in Windows on a disk of this computer or on the network
+//! drive of the project. A `.git` is no exception. A relative path begins at the settings: it may go
+//! up from there out of the project, and from the first directory above the project on the rule holds.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Metadata};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -24,6 +26,7 @@ pub(crate) struct Outside {
     /// Directories that commands may write once they are there: the one above, and the first name
     /// that is missing in it.
     missing: Vec<(PathBuf, OsString)>,
+    /// Canonical.
     projects: Vec<PathBuf>,
 }
 
@@ -32,7 +35,7 @@ pub(crate) struct Outside {
 pub(crate) enum Found {
     /// An ordinary file: its canonical path.
     File(PathBuf),
-    /// Nothing yet. Only the user can put a file there.
+    /// Nothing yet, and commands cannot put a file there.
     Nothing,
 }
 
@@ -59,8 +62,10 @@ impl Outside {
 
     /// Goes to `file`, a relative path from the directory `base`, which has to be a place that was
     /// checked before. `None`: the way is not all outside, or there is something else than a file.
+    /// How many names the file has is not looked at ([`super::check_names`]).
     pub(crate) fn find(&self, base: &Path, file: &Path) -> Option<Found> {
         let mut way = Way::new(base, file)?;
+        self.leave_project(&mut way)?;
         while let Some(step) = way.rest.pop() {
             if !self.is_closed(&way.at) {
                 return None;
@@ -79,9 +84,24 @@ impl Outside {
                 Err(_) => return None,
             }
         }
-        let is_file = way.at.metadata().is_ok_and(|meta| is_one_file(&meta));
+        let is_file = way.at.metadata().is_ok_and(|meta| meta.is_file());
         let real = way.at.canonicalize().ok()?;
         (is_file && self.is_closed(&real)).then_some(Found::File(real))
+    }
+
+    /// Takes the first steps of `way` when they lead up from settings that lie in the work tree or in
+    /// a project, till the way is out of it: these are the directories the settings are in themselves.
+    fn leave_project(&self, way: &mut Way) -> Option<()> {
+        let own = self.projects.iter().chain([&self.open.top]);
+        let own = own.filter(|dir| way.at.starts_with(dir));
+        let Some(own) = own.max_by_key(|dir| dir.components().count()) else {
+            return Some(());
+        };
+        while way.at.starts_with(own) && matches!(way.rest.last(), Some(Step::Up)) {
+            way.rest.pop();
+            way.up()?;
+        }
+        Some(())
     }
 
     /// Whether `path` is there, on a disk of this computer and not among what commands may write.
@@ -143,20 +163,14 @@ impl Way {
     fn new(base: &Path, file: &Path) -> Option<Self> {
         let (start, rest) = steps(file)?;
         let links = base.ancestors().filter(|dir| dir.is_symlink()).count();
-        let mut way = match start {
+        Some(match start {
             Some(at) => Self { at, rest, links: 0 },
             None => Self {
                 at: base.canonicalize().ok()?,
                 rest,
                 links,
             },
-        };
-        // These are the directories that the settings with the include are in themselves.
-        while matches!(way.rest.last(), Some(Step::Up)) {
-            way.rest.pop();
-            way.up()?;
-        }
-        Some(way)
+        })
     }
 
     /// Goes to the directory above. On Windows `..` after a link is not the directory above the place
@@ -246,18 +260,6 @@ fn is_same(one: &Path, other: &Path) -> bool {
     let real = |path: &Path| path.canonicalize().ok();
     let id_of_one = id(one);
     real(one) == real(other) || (id_of_one.is_some() && id_of_one == id(other))
-}
-
-/// Whether it is an ordinary file with one name.
-#[cfg(unix)]
-fn is_one_file(meta: &Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    meta.is_file() && meta.nlink() == 1
-}
-
-#[cfg(not(unix))]
-fn is_one_file(meta: &Metadata) -> bool {
-    meta.is_file()
 }
 
 #[cfg(test)]

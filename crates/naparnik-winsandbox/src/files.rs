@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, Prefix};
 use std::ptr;
 
@@ -19,9 +20,10 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetVolumeInformationW,
-    GetVolumePathNameW, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+    GetFileInformationByHandle, GetVolumeInformationW, GetVolumePathNameW, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 
 use crate::acl::{self, Rule};
@@ -442,6 +444,22 @@ pub fn hold(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// How many names the file `path` has (hard links). A link in its place counts by itself.
+pub fn names(path: &Path) -> io::Result<u32> {
+    let file = OpenOptions::new()
+        // Enough to ask about the file, also when others have it open.
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open while `file` lives; `about` is valid.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut about) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(about.nNumberOfLinks)
+}
+
 /// The access list of `path` as text (SDDL), and after it each integrity label.
 pub fn sddl(path: &Path) -> io::Result<String> {
     let descriptor = Descriptor::of(path)?;
@@ -570,6 +588,18 @@ mod tests {
         let now = State::with_list(path)?;
         let list = acl::with(&now.list, &[may_read(sid)])?;
         write(path, &list, now.protected)
+    }
+
+    #[test]
+    fn the_names_of_a_file_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, other) = (dir.path().join("файл.txt"), dir.path().join("other"));
+        let missing = names(&file).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(names(&file).unwrap(), 1);
+        std::fs::hard_link(&file, &other).unwrap();
+        assert_eq!(names(&file).unwrap(), 2);
     }
 
     /// Everything a project may hold: our entries and labels reach the files below, and after they are taken
