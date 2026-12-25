@@ -155,9 +155,9 @@ fn settings(error: &SettingsError) -> String {
             "не удалось разобрать список настроек от git config".to_owned()
         }
         SettingsError::TooLong => {
-            "слишком много настроек для передачи git (больше 8000 байт). Проверьте, нет ли в репозитории \
-             лишних хуков. В своих настройках git сократите длинные пути в core.excludesFile или \
-             core.attributesFile"
+            "слишком много настроек для передачи git (больше 8000 байт). Проверьте, нет ли в настройках \
+             репозитория (.git/config) лишних записей hook.<имя>. В своих настройках git сократите \
+             длинные пути в core.excludesFile или core.attributesFile"
                 .to_owned()
         }
         SettingsError::NotInForce(setting) => {

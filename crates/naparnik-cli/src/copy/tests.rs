@@ -236,7 +236,7 @@ fn a_refusal_of_many_includes_names_the_limits() {
 fn a_refusal_of_long_settings_names_what_to_shorten() {
     let message = text::no_worktree(&Error::Settings(SettingsError::TooLong));
     assert!(message.contains("core.excludesFile"), "{message}");
-    assert!(message.contains("хуков"), "{message}");
+    assert!(message.contains("hook.<имя>"), "{message}");
     assert!(!message.contains("safe.directory"), "{message}");
 }
 
