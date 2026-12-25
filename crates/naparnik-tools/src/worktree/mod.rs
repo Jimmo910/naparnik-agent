@@ -127,6 +127,17 @@ pub struct Closed {
     pub data: PathBuf,
 }
 
+impl Closed {
+    /// Keep all earlier roots, including the directory of the copies.
+    pub fn add_writable(&mut self, roots: &[PathBuf]) {
+        for root in roots {
+            if !self.writable.contains(root) {
+                self.writable.push(root.clone());
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Worktree {
     root: PathBuf,
@@ -327,7 +338,7 @@ pub async fn create(
         untracked_names,
     };
     if let Err(error) = make_project(&wt.root, &relative) {
-        remove(&wt, &CancellationToken::new()).await?;
+        remove(&wt, &[], &CancellationToken::new()).await?;
         return Err(error.into());
     }
     Ok(wt)
@@ -363,9 +374,16 @@ fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
 }
 
 /// Capture the final files regardless of intermediate agent commits or staging. Changes of
-/// submodules and new by-products of tools are left out and named.
-pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
-    let program = git::program(&wt.source, &wt.closed)?;
+/// submodules and new by-products of tools are left out and named. `writable` comes from the
+/// session at the time the patch is made.
+pub async fn finish(
+    wt: &Worktree,
+    writable: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<Patch> {
+    let mut closed = wt.closed.clone();
+    closed.add_writable(writable);
+    let program = git::program(&wt.source, &closed)?;
     let mut git = Git::open(&program, &wt.root, cancel).await?;
     if git.root.canonicalize()? != wt.root.canonicalize()? {
         return Err(Error::Ownership);
@@ -468,9 +486,12 @@ async fn verify(
     })
 }
 
-pub async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
+/// Check Git against the roots of creation and those writable at removal.
+pub async fn remove(wt: &Worktree, writable: &[PathBuf], cancel: &CancellationToken) -> Result<()> {
     let parent = wt.root.parent().ok_or(Error::Ownership)?;
-    remove_stale(&wt.source, parent, &wt.id, &wt.closed, cancel).await
+    let mut closed = wt.closed.clone();
+    closed.add_writable(writable);
+    remove_stale(&wt.source, parent, &wt.id, &closed, cancel).await
 }
 
 /// The session owner creates this record beside the copy only after saving its work.

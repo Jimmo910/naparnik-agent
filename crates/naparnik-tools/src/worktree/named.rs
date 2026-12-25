@@ -259,6 +259,11 @@ async fn reflog(git: &Git<'_>, name: &str) -> Result<Vec<u8>> {
 }
 
 impl Named {
+    /// Include the session's write roots in both the final inspection and removal.
+    pub fn add_writable(&mut self, roots: &[PathBuf]) {
+        self.closed.add_writable(roots);
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

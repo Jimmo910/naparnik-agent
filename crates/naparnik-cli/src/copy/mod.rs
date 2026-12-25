@@ -9,6 +9,7 @@ mod tests;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, bail};
 use naparnik_core::config::{Dirs, SettingsLayer, SystemEnv, find_project_root};
@@ -26,11 +27,32 @@ use crate::text as common;
 /// A copy with more files than this is warned about.
 const MANY_FILES: usize = 20_000;
 
+/// One run in a named copy may switch sessions. Each leaves its final write roots here.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Roots(Arc<Mutex<Vec<PathBuf>>>);
+
+impl Roots {
+    pub(crate) fn remember(&self, roots: &[PathBuf]) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for root in roots {
+            if !all.contains(root) {
+                all.push(root.clone());
+            }
+        }
+    }
+
+    fn apply(&self, tree: &mut Named) {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tree.add_writable(&all);
+    }
+}
+
 /// The copy the session works in; no other session gets it meanwhile.
 #[derive(Debug)]
 pub struct SessionCopy {
     name: String,
     tree: Named,
+    roots: Roots,
     original: PathBuf,
     /// The program's data directory.
     data: PathBuf,
@@ -111,7 +133,7 @@ impl SessionCopy {
         closed.extend(args.add_dir.iter().map(|dir| shell.join(dir)));
         let copy = Self::open(&dirs, &cwd, &shell, &name, &closed).await?;
         args.cwd = Some(copy.tree.project());
-        cli.copy_is_held = true;
+        cli.copy_roots = Some(copy.roots.clone());
         Ok(Some(copy))
     }
 
@@ -169,6 +191,7 @@ impl SessionCopy {
         Ok(Self {
             name,
             tree,
+            roots: Roots::default(),
             original,
             data: dirs.data.clone(),
             inside,
@@ -177,14 +200,15 @@ impl SessionCopy {
     }
 
     /// The end of the session: says what became of the copy.
-    pub async fn leave(self, interrupted: impl Future<Output = ()>) {
+    pub async fn leave(mut self, interrupted: impl Future<Output = ()>) {
         eprintln!("{}", self.end(interrupted).await);
     }
 
     /// Removes the copy if there is no work of its own and no ignored file in it, and no patch of an
     /// agent is still to be put into it. `interrupted` while it is looked at leaves it as it is; a
     /// removal that has begun is not cut off, which would leave half of it.
-    async fn end(&self, interrupted: impl Future<Output = ()>) -> String {
+    async fn end(&mut self, interrupted: impl Future<Output = ()>) -> String {
+        self.roots.apply(&mut self.tree);
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let patches = agents::unapplied_from(&self.data, root);
         let left = tokio::select! {

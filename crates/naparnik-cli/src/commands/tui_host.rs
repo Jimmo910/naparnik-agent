@@ -369,7 +369,8 @@ impl Host {
             },
             HostRequest::DeleteSession(path) => {
                 let server = self.client.as_ref();
-                session_admin::delete_listed(&self.data, &self.base_url, server, path).await
+                let roots = &self.command_sandbox.policy().write_roots;
+                session_admin::delete_listed(&self.data, &self.base_url, server, path, roots).await
             }
             HostRequest::ArchiveSession(path) => session_admin::archive_listed(&self.data, path),
         }

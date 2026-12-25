@@ -4,7 +4,7 @@ use std::process::Command;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use super::{Closed, Error, Patch, Result, Worktree, fields, finish, git, remove};
+use super::{Closed, Error, Patch, Result, Worktree, fields, git};
 use crate::git_program::ProgramError;
 use naparnik_core::config::find_project_root;
 
@@ -17,6 +17,14 @@ async fn check(project: &Path, parent: &Path) -> Result<()> {
 
 async fn create(project: &Path, parent: &Path, cancel: &CancellationToken) -> Result<Worktree> {
     super::create(project, parent, &Closed::default(), cancel).await
+}
+
+async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
+    super::finish(wt, &[], cancel).await
+}
+
+async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
+    super::remove(wt, &[], cancel).await
 }
 
 async fn check_apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
