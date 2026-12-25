@@ -127,6 +127,70 @@ async fn an_answer_cut_by_the_network_has_one_note_in_the_history() {
     server.verify();
 }
 
+/// The first words of the answer to the first message.
+fn first_words() -> SseBuilder {
+    SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Начал")
+}
+
+/// The answer is taken from the saved conversation: the history has it whole, with one note that it
+/// may not be.
+#[tokio::test]
+async fn an_answer_taken_after_a_cut_has_one_note_in_the_history() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let begun = first_words().into_bytes();
+    let cut = MockResponse::sse_chunks(vec![begun], Duration::ZERO);
+    expect_message(&server, cut.abort_after_body());
+    let answer = json!({"content": "Начало и конец."});
+    let kept = json!({"uuid": CONVERSATION, "messages": [
+        {"uuid": "u1", "parent_uuid": null, "role": "user", "content": "рассказ"},
+        {"uuid": "a1", "parent_uuid": "u1", "role": "assistant", "content": answer},
+    ]});
+    let conversation = format!("/public/v1/conversations/{CONVERSATION}");
+    let found = MockResponse::json(200, &kept);
+    server.expect_request(Expectation::get(&conversation).respond(found));
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.say(3, &session, "рассказ");
+        let reply = client.reply().await;
+        assert!(reply["error"].is_object(), "{reply}");
+        let live = client.shown();
+        assert!(live.contains("Начало и конец."), "{live}");
+
+        let history = client.reopened(&server, &session).await;
+        let texts: Vec<&str> = history.iter().map(text_of).collect();
+        let note = "\n\n> Связь оборвалась, ответ может быть неполным.";
+        assert_eq!(texts, ["рассказ", "Начало и конец.", note]);
+    })
+    .await;
+    server.verify();
+}
+
+/// An error of the service in the middle of the answer: nothing is asked of it, and the history has
+/// what was shown with the note.
+#[tokio::test]
+async fn an_answer_that_ended_with_an_error_has_one_note_in_the_history() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let failed = first_words().error("llm", "модель недоступна");
+    expect_message(&server, MockResponse::sse(failed.into_bytes()));
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.say(3, &session, "рассказ");
+        let reply = client.reply().await;
+        assert!(reply["error"].is_object(), "{reply}");
+
+        let history = client.reopened(&server, &session).await;
+        let texts: Vec<&str> = history.iter().map(text_of).collect();
+        assert_eq!(texts, ["рассказ", "Начал", STOPPED]);
+    })
+    .await;
+    server.verify();
+}
+
 /// A session written record by record.
 struct Written {
     place: Place,
@@ -187,10 +251,11 @@ fn every_cut_turn_has_its_note_wherever_its_record_stands() {
     assert_eq!(session.texts(), first);
     session.network_error();
     session.turn("два");
-    // Nothing of the answer was shown.
+    // Nothing of the answer was shown: the record alone gives the note.
     session.cut("");
-    session.event(&Event::TurnInterrupted);
     let both = ["раз", "Нача", STOPPED, "два", STOPPED];
+    assert_eq!(session.texts(), both);
+    session.event(&Event::TurnInterrupted);
     assert_eq!(session.texts(), both);
 
     let back = rewind::Request {
