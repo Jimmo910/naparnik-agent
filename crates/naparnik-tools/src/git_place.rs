@@ -29,7 +29,8 @@ const INNER: [&str; 2] = ["modules", "worktrees"];
 /// - a directory that commands may write, except a `.git` (of `top` only its own);
 /// - a common directory that is not the one of a linked worktree (`<common>/worktrees/<name>`);
 /// - a link in place of a file with settings, and one that commands may replace on the way there;
-/// - a file with settings, or one that leads to them, with a second name (a hard link).
+/// - a file with settings, or one that leads to them, with a second name (a hard link), and one
+///   about whose names the system says nothing.
 pub fn check(
     top: &Path,
     git_dir: &Path,
@@ -92,9 +93,7 @@ fn check_own_by(
 }
 
 /// Refuses a common directory in the directory for temporary files, when that is one of `writable`
-/// and no other of them, nor one of `projects`, holds it. The sandbox on Linux keeps commands from
-/// changing the `.git` directories of the project and of the directories the user has opened, and it
-/// does not look for others.
+/// and no other of them, nor one of `projects`, holds it. Commands may write there.
 pub fn check_temp(
     common_dir: &Path,
     writable: &[PathBuf],
@@ -119,7 +118,7 @@ fn check_temp_at(
     let is_temp = |dir: &PathBuf| dir.canonicalize().is_ok_and(|dir| dir == temp);
     let mut holders = writable.iter().filter(|dir| holds(dir)).peekable();
     if holders.peek().is_some() && holders.all(is_temp) && !projects.iter().any(holds) {
-        return Err(elsewhere(&common_dir));
+        return Err(SettingsError::Temporary(common_dir));
     }
     Ok(())
 }
@@ -148,15 +147,25 @@ fn check_files(top: &Path, git_dir: &Path, common_dir: &Path) -> Result<(), Sett
     }
     let pointer = Some(top.join(GIT)).filter(|file| file.is_file());
     let mut files = settings.into_iter().chain(pointer);
-    let shared = files.find(|file| has_other_names(file));
-    shared.map_or(Ok(()), |file| Err(SettingsError::Shared(file)))
+    files.try_for_each(|file| {
+        let count = names(&file);
+        one_name(file, count)
+    })
 }
 
-/// Whether the file `path` has more names than this one (hard links), also when that is not known.
-fn has_other_names(path: &Path) -> bool {
-    match names(path) {
-        Ok(count) => count > 1,
-        Err(error) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+/// Refuses the file `path` when it has more names than this one (hard links), and when the system
+/// gives an error in place of their `count`. A file that is not there is accepted.
+fn one_name(path: PathBuf, count: io::Result<u64>) -> Result<(), SettingsError> {
+    match count {
+        Ok(count) if count <= 1 => Ok(()),
+        Ok(_) => Err(SettingsError::Shared(path)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(())
+        }
+        Err(error) => Err(SettingsError::Unread {
+            file: path,
+            error: error.to_string(),
+        }),
     }
 }
 

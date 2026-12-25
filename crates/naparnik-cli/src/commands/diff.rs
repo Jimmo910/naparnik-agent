@@ -337,9 +337,18 @@ fn refusal(error: &SettingsError) -> String {
             naming(text::REPL_DIFF_BAD_NAME, name)
         }
         SettingsError::Include(file) => naming(text::REPL_DIFF_INCLUDE, file),
-        SettingsError::Elsewhere(place) => placed(text::REPL_DIFF_FOREIGN_COMMON_DIR, place),
+        // Only the copies of a repository refuse the temporary directory.
+        SettingsError::Elsewhere(place) | SettingsError::Temporary(place) => {
+            placed(text::REPL_DIFF_FOREIGN_COMMON_DIR, place)
+        }
         SettingsError::Linked(file) => placed(text::REPL_DIFF_LINKED_SETTINGS, file),
         SettingsError::Shared(file) => placed(text::REPL_DIFF_SHARED_SETTINGS, file),
+        SettingsError::Unread { file, error } => format!(
+            "{}{} {}",
+            placed(text::REPL_DIFF_UNREAD_SETTINGS, file),
+            text::REPL_DIFF_SYSTEM_ERROR,
+            sanitize(error)
+        ),
         SettingsError::Network(place) => placed(text::REPL_DIFF_NETWORK_SETTINGS, place),
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),

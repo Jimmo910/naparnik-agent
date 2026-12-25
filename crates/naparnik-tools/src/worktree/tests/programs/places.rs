@@ -130,8 +130,9 @@ async fn a_repository_in_the_temporary_directory_is_refused_unless_it_is_the_pro
         original: None,
     };
     let made = crate::worktree::create(&linked, &repo.parent, &closed, &repo.token).await;
-    let common = repo.root.join(".git");
-    let refused = matches!(&made, Err(Error::Settings(error)) if is_elsewhere(error, &common));
+    let common = repo.root.join(".git").canonicalize().unwrap();
+    let expected = SettingsError::Temporary(common);
+    let refused = matches!(&made, Err(Error::Settings(error)) if *error == expected);
     assert!(refused, "{made:?}");
     assert!(repo.has_no_copies());
     let made = crate::worktree::create(&repo.root, &repo.parent, &closed, &repo.token).await;

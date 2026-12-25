@@ -91,6 +91,13 @@ pub enum SettingsError {
     /// This file with settings, or one that leads to them, has another name (a hard link).
     #[error("git settings: {} has another name (a hard link)", .0.display())]
     Shared(PathBuf),
+    /// How many names this file has is not known: what the system said instead is `error`.
+    #[error("git settings: the names of {} are not known: {}", .file.display(), .error)]
+    Unread { file: PathBuf, error: String },
+    /// The common directory of the repository is in the directory for temporary files
+    /// ([`crate::git_place::check_temp`]).
+    #[error("git settings: they are in the temporary directory: {}", .0.display())]
+    Temporary(PathBuf),
     /// The repository keeps its settings in this directory on a network drive.
     #[error("git settings: they are on a network drive: {}", .0.display())]
     Network(PathBuf),

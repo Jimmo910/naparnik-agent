@@ -347,7 +347,8 @@ async fn settings_with_another_name_are_refused() {
     }
     fs::remove_file(&other).unwrap();
     let out = r.diff(Show::Stat, &r.mark("none")).await;
-    assert!(out.status.success(), "{}", diff_text(&out));
+    let shown = diff_text(&out);
+    assert!(out.status.success() && shown.contains("a.txt"), "{shown}");
 }
 
 /// More names than git is sure to keep are a refusal.

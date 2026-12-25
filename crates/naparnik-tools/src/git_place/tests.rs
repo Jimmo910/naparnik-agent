@@ -128,6 +128,22 @@ fn a_file_with_another_name_is_refused() {
     assert_eq!(place.whole("other/store"), refused);
 }
 
+/// An error in place of the number of names is a refusal of its own, not a second name.
+#[test]
+fn a_file_is_accepted_only_when_it_is_known_to_have_no_other_name() {
+    let file = PathBuf::from("config");
+    let at = |count: io::Result<u64>| one_name(file.clone(), count);
+    assert_eq!(at(Ok(1)), Ok(()));
+    assert_eq!(at(Err(ErrorKind::NotFound.into())), Ok(()));
+    assert_eq!(at(Ok(2)), Err(SettingsError::Shared(file.clone())));
+    let failed = io::Error::new(ErrorKind::Unsupported, "no such request");
+    let refused = SettingsError::Unread {
+        file: file.clone(),
+        error: "no such request".to_owned(),
+    };
+    assert_eq!(at(Err(failed)), Err(refused));
+}
+
 /// Some disks have no canonical paths: only an ordinary `.git` is accepted there.
 #[test]
 fn a_project_without_a_canonical_path_has_everything_in_its_git_directory() {
@@ -168,7 +184,7 @@ fn a_repository_that_only_the_temporary_directory_holds_is_refused() {
         check_temp_at(&temp, common, writable, projects)
     };
     let writable = [project.clone(), temp.clone(), opened];
-    let refused = Err(elsewhere(&main));
+    let refused = Err(SettingsError::Temporary(main.clone()));
     for projects in [&[][..], std::slice::from_ref(&project)] {
         assert_eq!(at(&main, &writable, projects), refused);
     }
