@@ -14,17 +14,20 @@
 //! `.git/info/attributes`) cannot be switched off as a whole, and `git diff` runs the clean
 //! filter on changed files. So [`filter_overrides`] first lists (with `git config`, which runs
 //! nothing) every driver the repository's own config defines and switches each off by name with
-//! `-c`: that config may have been written by a sandboxed command (on Linux a command can create
-//! a `.git` where there was none), and `/diff` then runs nothing it names.
+//! `-c` ([`naparnik_tools::git_settings`]): that config may have been written by a sandboxed command
+//! (on Linux a command can create a `.git` where there was none), and `/diff` then runs nothing it
+//! names. A name that `-c` cannot carry exactly is a refusal.
 //! Drivers of the user's global config are kept (out of reach of sandboxed commands; git-lfs
-//! lives there). The hooks a config names itself (`hook.<name>.command`, git 2.54 and later) are
+//! lives there), unless the repository sets extensions of git-lfs. A driver of the user reads the
+//! settings of the repository by its own rules. The hooks a config names itself
+//! (`hook.<name>.command`, git 2.54 and later) are
 //! not files, `core.hooksPath` does not concern them, and `git diff` may refresh the index, which
 //! has a hook: they are switched off by name in the same way.
 //!
 //! Nothing is fetched: in a partial clone git would get missing objects from the remote by the
 //! settings of the repository (`core.sshCommand`, a credential helper). [`DIFF_ENV`] switches
-//! that off, and for a git before 2.45, which does not know `GIT_NO_LAZY_FETCH`, a value of
-//! `fetch.parallel` that `git fetch` refuses ends it before it reads anything else.
+//! that off, and for a git before 2.45.1, which may not know `GIT_NO_LAZY_FETCH`, a value of
+//! `fetch.parallel` that `git fetch` refuses ends it before it connects anywhere.
 //!
 //! On top of that, when the session's sandbox is active git runs under
 //! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
@@ -37,10 +40,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use crate::text;
+use crate::text as common;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
+use naparnik_tools::git_settings::{
+    LIST_SETTINGS, NO_FETCH_ENV, NO_FETCH_SETTING, SettingsError, switched_off,
+};
+
+mod text;
 
 /// The arguments of `git` for `/diff`, in this order ([`filter_overrides`] go between the
 /// [`GIT_OPTIONS`] and `diff`).
@@ -53,7 +61,7 @@ pub const DIFF_ARGS: [&str; 14] = [
     "-c",
     "safe.bareRepository=explicit",
     "-c",
-    "fetch.parallel=-1",
+    NO_FETCH_SETTING,
     "diff",
     "--stat",
     "--no-ext-diff",
@@ -89,14 +97,13 @@ pub enum Show {
     Untracked,
 }
 
-/// The environment `git` gets on top of the inherited one (without `NAPARNIK_*`).
-/// `GIT_ALLOW_PROTOCOL` lists the protocols allowed, and there is none of that name.
+/// The environment `git` gets on top of the inherited one (without `NAPARNIK_*` and `GIT_CONFIG`).
 pub const DIFF_ENV: [(&str, &str); 5] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_PAGER", "cat"),
-    ("GIT_NO_LAZY_FETCH", "1"),
-    ("GIT_ALLOW_PROTOCOL", "none"),
+    NO_FETCH_ENV[0],
+    NO_FETCH_ENV[1],
 ];
 
 /// The file names `git` may have on this OS.
@@ -152,8 +159,8 @@ pub fn resolve_git(
 /// The options before the subcommand of every git call of `/diff` (the first nine of
 /// [`DIFF_ARGS`]). `safe.bareRepository=explicit`: git does not take a directory
 /// for a bare repository unless told so, so a bare repository a command planted at the project
-/// root (its `config` naming programs) is refused, not used. `fetch.parallel=-1`: `git fetch`
-/// refuses to work (only it reads this setting).
+/// root (its `config` naming programs) is refused, not used. [`NO_FETCH_SETTING`]: nothing is
+/// fetched.
 const GIT_OPTIONS: [&str; 9] = [
     "--no-optional-locks",
     "-c",
@@ -163,7 +170,7 @@ const GIT_OPTIONS: [&str; 9] = [
     "-c",
     "safe.bareRepository=explicit",
     "-c",
-    "fetch.parallel=-1",
+    NO_FETCH_SETTING,
 ];
 
 /// How long the common-directory check may take.
@@ -181,7 +188,8 @@ async fn output_within(
 }
 
 /// `argv` as a command in `root` with the `/diff` environment: without `NAPARNIK_*` and without
-/// the variables `hidden` names, plus [`DIFF_ENV`].
+/// the variables `hidden` names, plus [`DIFF_ENV`]. Without `GIT_CONFIG` too: it names the file to
+/// list for `git config` alone, and the list is to be of the settings `git diff` reads.
 fn git_command(
     argv: &[String],
     root: &Path,
@@ -199,7 +207,7 @@ fn git_command(
             cmd.env_remove(&name);
         }
     }
-    cmd.envs(DIFF_ENV);
+    cmd.env_remove("GIT_CONFIG").envs(DIFF_ENV);
     cmd
 }
 
@@ -265,17 +273,11 @@ pub async fn diff_command(
     Ok(plain_diff_command(git, root, &overrides, show))
 }
 
-/// Config scopes whose filter drivers and hooks `/diff` keeps: the user's own (`git config
-/// --show-scope` names; the system config is not read at all, [`DIFF_ENV`]).
-const KEPT_SCOPES: [&str; 3] = ["global", "system", "command"];
-
 /// The `-c` options that switch off every filter driver and hook the repository's config defines
-/// (scopes `local` and `worktree`, with the files they include). A driver: `clean`, `smudge` and
-/// `process` empty (git then runs no filter) and `required` false (else git stops on a file the
-/// driver would have filtered). A hook: `enabled` false. Listed with `git config --show-scope
-/// --name-only --get-regexp`, which runs nothing; under `sandbox` when it is active (git reads the
+/// (scopes `local` and `worktree`, with the files they include; [`switched_off`]). Listed with
+/// [`LIST_SETTINGS`], which runs nothing; under `sandbox` when it is active (git reads the
 /// repository's config, which a command may have written). `Err`: the message to print (git
-/// failed, refused by the sandbox, or a name with `=` that a `-c` option cannot name).
+/// failed, refused by the sandbox, or a name that a `-c` option cannot carry exactly).
 pub async fn filter_overrides(
     git: &Path,
     root: &Path,
@@ -299,16 +301,7 @@ pub fn overrides_command(
 ) -> Result<tokio::process::Command, String> {
     let argv: Vec<String> = std::iter::once(git.display().to_string())
         .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
-        .chain(
-            [
-                "config",
-                "--show-scope",
-                "--name-only",
-                "--get-regexp",
-                "^(filter|hook)\\.",
-            ]
-            .map(str::to_owned),
-        )
+        .chain(LIST_SETTINGS.map(str::to_owned))
         .collect();
     if !sandbox.is_active() {
         return Ok(git_command(&argv, root, |_| false));
@@ -322,9 +315,7 @@ pub fn overrides_command(
 
 /// The `-c` options of [`filter_overrides`] from what `git config` printed.
 fn parse_overrides(output: &std::process::Output) -> Result<Vec<String>, String> {
-    let listed = String::from_utf8_lossy(&output.stdout);
-    // Exit code 1 with nothing listed: no filter drivers and no hooks at all.
-    if !output.status.success() && !(output.status.code() == Some(1) && listed.trim().is_empty()) {
+    if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "{} {}",
@@ -332,37 +323,12 @@ fn parse_overrides(output: &std::process::Output) -> Result<Vec<String>, String>
             sanitize(why.trim())
         ));
     }
-    // `filter.<name>` and `hook.<name>`, without the key.
-    let mut found: Vec<&str> = Vec::new();
-    for line in listed.lines() {
-        let Some((scope, key)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some((name, _)) = key.rsplit_once('.').filter(|(name, _)| name.contains('.')) else {
-            continue;
-        };
-        if KEPT_SCOPES.contains(&scope) || found.contains(&name) {
-            continue;
-        }
-        if name.contains('=') {
-            return Err(format!("{} {}", text::REPL_DIFF_BAD_NAME, sanitize(name)));
-        }
-        found.push(name);
-    }
-    Ok(found.into_iter().flat_map(switched_off).collect())
-}
-
-/// The `-c` options that switch off `name` (`filter.<name>` or `hook.<name>`).
-fn switched_off(name: &str) -> Vec<String> {
-    let settings: &[&str] = if name.starts_with("hook.") {
-        &["enabled=false"]
-    } else {
-        &["clean=", "smudge=", "process=", "required=false"]
-    };
-    settings
-        .iter()
-        .flat_map(|setting| ["-c".to_owned(), format!("{name}.{setting}")])
-        .collect()
+    let settings = switched_off(&output.stdout).map_err(|error| match error {
+        SettingsError::Name(name) => format!("{} {}", text::REPL_DIFF_BAD_NAME, sanitize(&name)),
+        SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
+    })?;
+    let options = settings.into_iter();
+    Ok(options.flat_map(|it| ["-c".to_owned(), it]).collect())
 }
 
 /// What `/diff` starts, or says instead.
@@ -515,7 +481,7 @@ fn timed_out(limit: Duration) -> String {
         "{} {} {}",
         text::REPL_DIFF_TIMEOUT,
         limit.as_secs(),
-        text::SECONDS_SHORT
+        common::SECONDS_SHORT
     )
 }
 
@@ -533,10 +499,10 @@ pub fn printed(changes: &Changes, limit: usize) -> String {
         .collect();
     let left = changes.patch.lines().count().saturating_sub(limit);
     if left > 0 {
-        out.push(text::diff_cut(left));
+        out.push(common::diff_cut(left));
     }
     if !changes.untracked.is_empty() {
-        out.push(text::DIFF_UNTRACKED.to_owned());
+        out.push(common::DIFF_UNTRACKED.to_owned());
         let names = changes.untracked.iter().take(limit);
         out.extend(names.map(|name| format!("  {}", sanitize(name))));
     }
@@ -557,7 +523,13 @@ pub fn diff_text(output: &std::process::Output) -> String {
         .status
         .code()
         .map_or_else(|| "?".to_owned(), |c| c.to_string());
-    let body = format!("{}\n{}", stdout.trim_end(), stderr.trim_end());
+    // Git blames the value `/diff` has given the setting. What it wanted to fetch is not there.
+    let said = if stderr.contains("fetch.parallel") {
+        text::REPL_DIFF_MISSING_OBJECTS
+    } else {
+        stderr.trim_end()
+    };
+    let body = format!("{}\n{said}", stdout.trim_end());
     format!(
         "{}\n{} {code}",
         sanitize(body.trim()),
@@ -687,8 +659,8 @@ mod tests {
             shown,
             format!(
                 "+a\n+b\\x1b[2J\n{}\n{}\n  новый.bsl",
-                text::diff_cut(1),
-                text::DIFF_UNTRACKED
+                common::diff_cut(1),
+                common::DIFF_UNTRACKED
             )
         );
         let clean = Changes {

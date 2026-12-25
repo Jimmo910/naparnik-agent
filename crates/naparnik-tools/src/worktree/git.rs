@@ -174,7 +174,8 @@ impl<'a> Git<'a> {
         cmd.envs([
             ("GIT_TERMINAL_PROMPT", "0"),
             // A partial clone would fetch missing objects by the settings of the project
-            // (`core.sshCommand`), also before it is trusted. Git before 2.45 knows only the second.
+            // (`core.sshCommand`), also before it is trusted. Git before 2.45.1 may know only the
+            // second.
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_ALLOW_PROTOCOL", "none"),
             ("GIT_EDITOR", "false"),

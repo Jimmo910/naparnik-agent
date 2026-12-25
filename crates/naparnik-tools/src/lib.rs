@@ -4,6 +4,7 @@ pub mod checks;
 pub mod command;
 pub mod dialog;
 pub mod fs;
+pub mod git_settings;
 pub mod hooks;
 pub mod loops;
 mod model_text;
