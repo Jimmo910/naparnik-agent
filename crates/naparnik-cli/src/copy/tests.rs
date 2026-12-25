@@ -244,6 +244,7 @@ fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
         SettingsError::Elsewhere(place.clone()),
         SettingsError::Shared(place.clone()),
         SettingsError::Temporary(place.clone()),
+        SettingsError::NoWorktreeFile(place.clone()),
         SettingsError::Network(place),
         unread,
     ] {
@@ -264,6 +265,8 @@ fn a_refusal_says_what_to_do_or_what_the_system_said() {
     let temporary = message(SettingsError::Temporary(PathBuf::from("store")));
     let advice = "Перенесите основной репозиторий из этого каталога";
     assert!(temporary.contains(advice), "{temporary}");
+    let missing = message(SettingsError::NoWorktreeFile(PathBuf::from("store")));
+    assert!(missing.contains("Создайте пустой файл"), "{missing}");
     let unread = message(SettingsError::Unread {
         file: PathBuf::from("config"),
         error: "no such request".to_owned(),

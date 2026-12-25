@@ -40,7 +40,8 @@
 //! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
 //! by an earlier command), on a disk of this computer, not through a link and in a file with one
 //! name ([`naparnik_tools::git_place`]). A file that the repository's config includes has to lie outside
-//! of the project then ([`naparnik_tools::git_include`]), as for the copies of a repository.
+//! of the project then ([`naparnik_tools::git_include`]), as for the copies of a repository. After this
+//! check git is started with the directories that were checked ([`Checked`]).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -58,9 +59,11 @@ use naparnik_tools::git_settings::{
     switched_off,
 };
 
+mod checked;
 mod includes;
 mod text;
 
+use checked::Checked;
 use includes::with_includes;
 
 /// The subcommand of the summary.
@@ -219,8 +222,9 @@ pub fn plain_diff_command(
 
 /// The `/diff` command for `git` (absolute) in `root`, the repository's filter drivers off
 /// ([`filter_overrides`]): under `sandbox` when it is active (the variables the sandbox hides
-/// are removed as for a command of the model), otherwise plain after [`check_common_dir`] and a look
-/// at the files the repository's config includes ([`with_includes`]).
+/// are removed as for a command of the model), otherwise plain, with the directories that
+/// [`check_common_dir`] has checked ([`Checked`]), after a look at the files the repository's config
+/// includes ([`with_includes`]).
 /// `Err`: the message to print (refused by the sandbox, or a check).
 pub async fn diff_command(
     git: &Path,
@@ -228,7 +232,7 @@ pub async fn diff_command(
     sandbox: &CommandSandbox,
     show: Show,
 ) -> Result<tokio::process::Command, String> {
-    let (overrides, listed) = filter_overrides(git, root, sandbox).await?;
+    let overrides = filter_overrides(git, root, sandbox).await?;
     if sandbox.is_active() {
         match sandbox.prepare(&diff_argv(git, &overrides, show)) {
             Prepared::Wrapped(argv) => return Ok(wrapped_command(&argv, root, sandbox)),
@@ -236,28 +240,28 @@ pub async fn diff_command(
             Prepared::Plain { .. } => {}
         }
     }
-    check_common_dir(git, root).await?;
-    let overrides = with_includes(git, root, &sandbox.policy(), overrides, &listed).await?;
-    Ok(plain_diff_command(git, root, &overrides, show))
+    let (checked, listed) = Checked::new(git, root, &overrides).await?;
+    let overrides = with_includes(&checked, &sandbox.policy(), overrides, &listed).await?;
+    Ok(checked.with_dirs(plain_diff_command(git, root, &overrides, show)))
 }
 
 /// The `-c` options that switch off every filter driver and hook the repository's config defines
 /// (scopes `local` and `worktree`, with the files they include; [`switched_off`]). Listed with
 /// [`LIST_SETTINGS`], which runs nothing; under `sandbox` when it is active (git reads the
 /// repository's config, which a command may have written). A second list, of a git with these
-/// options, shows that it has taken them all; it is given back too. `Err`: the message to print
+/// options, shows that it has taken them all. `Err`: the message to print
 /// (git failed, refused by the sandbox, a name that a `-c` option cannot carry exactly, too many
 /// names, or an option git has not taken).
 pub async fn filter_overrides(
     git: &Path,
     root: &Path,
     sandbox: &CommandSandbox,
-) -> Result<(Vec<String>, Output), String> {
+) -> Result<Vec<String>, String> {
     let listed = settings_list(overrides_command(git, root, sandbox, &[])?).await?;
     let overrides = parse_overrides(&listed)?;
     let listed = settings_list(overrides_command(git, root, sandbox, &overrides)?).await?;
     check_overrides(&listed, &overrides)?;
-    Ok((overrides, listed))
+    Ok(overrides)
 }
 
 /// The output of an [`overrides_command`].
@@ -367,6 +371,7 @@ fn refusal(error: &SettingsError) -> String {
             text::REPL_DIFF_SYSTEM_ERROR,
             sanitize(error)
         ),
+        SettingsError::NoWorktreeFile(file) => placed(text::REPL_DIFF_NO_WORKTREE_FILE, file),
         SettingsError::Network(place) => placed(text::REPL_DIFF_NETWORK_SETTINGS, place),
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
@@ -413,16 +418,15 @@ pub async fn start(
     }
 }
 
-/// `Ok` when `git rev-parse --git-common-dir` in `root` names `<root>/.git` (compared
-/// canonical) and the config there is in a place of its own ([`git_place::check_own`]). Otherwise the
+/// The top of the work tree, when `git rev-parse --git-common-dir` in `root` names `<root>/.git`
+/// (compared canonical) and the config there is in a place of its own ([`git_place::check_own`]).
+/// Git finds the repository itself here, and checks whose it is. Otherwise the
 /// config and hooks git would use come from elsewhere (a `commondir` file, a `.git` file, a link, a
 /// network drive, `GIT_DIR`/`GIT_COMMON_DIR`) or the config has another name, and `/diff` does not run
 /// git there without a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
-pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
-    let argv: Vec<String> = std::iter::once(git.display().to_string())
-        .chain(git_options().map(str::to_owned))
-        .chain(["rev-parse", "--git-common-dir"].map(str::to_owned))
-        .collect();
+pub async fn check_common_dir(git: &Path, root: &Path) -> Result<PathBuf, String> {
+    let args = ["rev-parse", "--git-common-dir", "--show-toplevel"];
+    let argv = config_argv(git, &[], args);
     let cmd = git_command(&argv, root, |_| false);
     let output = match output_within(cmd, CHECK_TIMEOUT).await {
         Some(Ok(output)) if output.status.success() => output,
@@ -437,13 +441,15 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
         Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
         None => return Err(timed_out(CHECK_TIMEOUT)),
     };
-    let named = String::from_utf8_lossy(&output.stdout);
-    let common = root.join(named.trim_end_matches(['\n', '\r']));
+    let (named, top) = two_lines(&output.stdout);
+    let named = String::from_utf8_lossy(named);
+    let common = root.join(named.trim_end_matches('\r'));
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let own = root.join(".git");
     if canonical(&common) == canonical(&own) {
         // Without a sandbox commands may write everywhere: no directory is closed to them.
-        git_place::check_own(root).map_err(|error| refusal(&error))
+        let checked = git_place::check_own(root).map(|()| printed_path(top));
+        checked.map_err(|error| refusal(&error))
     } else {
         Err(format!(
             "{} {}",
@@ -451,6 +457,27 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
             sanitize(&common.display().to_string())
         ))
     }
+}
+
+/// The first line of `printed` and the rest, without the line feed at its end: the rest is one path,
+/// which may have line feeds of its own.
+fn two_lines(printed: &[u8]) -> (&[u8], &[u8]) {
+    let printed = printed.strip_suffix(b"\n").unwrap_or(printed);
+    let end = printed.iter().position(|&byte| byte == b'\n');
+    let end = end.unwrap_or(printed.len());
+    (&printed[..end], printed.get(end + 1..).unwrap_or_default())
+}
+
+/// The path that git has printed as `bytes`.
+#[cfg(unix)]
+fn printed_path(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    OsStr::from_bytes(bytes).into()
+}
+
+#[cfg(windows)]
+fn printed_path(bytes: &[u8]) -> PathBuf {
+    String::from_utf8_lossy(bytes).into_owned().into()
 }
 
 /// Where `/diff` runs git, and for how long at most.
@@ -618,8 +645,7 @@ mod tests {
         root: &Path,
         sandbox: &CommandSandbox,
     ) -> Result<Vec<String>, String> {
-        let checked = filter_overrides(git, root, sandbox).await;
-        checked.map(|(overrides, _)| overrides)
+        filter_overrides(git, root, sandbox).await
     }
 
     /// A `git` that hangs does not hold `/diff` (and every later command) forever.

@@ -27,6 +27,10 @@ pub const REPL_DIFF_UNREAD_SETTINGS: &str = "/diff не запускает git �
      нет ли у файла с настройками репозитория второго имени (жёсткой ссылки). Файл:";
 /// Followed by what the system said.
 pub const REPL_DIFF_SYSTEM_ERROR: &str = "; ошибка системы:";
+/// Followed by the file.
+pub const REPL_DIFF_NO_WORKTREE_FILE: &str = "/diff не запускает git без песочницы: в настройках \
+     репозитория включено extensions.worktreeConfig, а файла, который git тогда читает, нет, и проверить \
+     его настройки нельзя. Создайте пустой файл с этим именем. Файл:";
 /// Followed by the directory.
 pub const REPL_DIFF_NETWORK_SETTINGS: &str =
     "/diff не запускает git без песочницы: настройки репозитория лежат на сетевом диске:";

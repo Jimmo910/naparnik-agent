@@ -11,6 +11,7 @@ use super::{Closed, Command, Error, Path, PathBuf, Repo, Result};
 use super::{apply, check_apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
+mod dirs;
 mod includes;
 mod places;
 

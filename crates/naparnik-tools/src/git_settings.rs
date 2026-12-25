@@ -105,6 +105,10 @@ pub enum SettingsError {
     /// How many names this file has is not known: what the system said instead is `error`.
     #[error("git settings: the names of {} are not known: {}", .file.display(), .error)]
     Unread { file: PathBuf, error: String },
+    /// Git is told to read this file with the settings of the work tree, and it is not there
+    /// ([`crate::git_dirs::WorktreeSettings`]).
+    #[error("git settings: extensions.worktreeConfig is set, but there is no {}", .0.display())]
+    NoWorktreeFile(PathBuf),
     /// The common directory of the repository is in the directory for temporary files
     /// ([`crate::git_place::check_temp`]).
     #[error("git settings: they are in the temporary directory: {}", .0.display())]
