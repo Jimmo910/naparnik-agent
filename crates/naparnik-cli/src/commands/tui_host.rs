@@ -2,9 +2,7 @@
 //! the engine (the server's limits, the session list, `git diff`) are served here, on a task of
 //! their own, so the TUI stays responsive meanwhile. The texts are the line REPL's.
 
-use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,18 +29,10 @@ use crate::session::Session;
 use crate::status::StatusFacts;
 use crate::text;
 
-/// `/diff` gives up on a `git` that has not finished by then (it is killed): the host answers
-/// one request at a time, and a hung `git` must not leave every later command unanswered.
+/// `/diff` of both front ends gives up on a `git` that has not finished by then (it is killed): the
+/// host answers one request at a time, and a hung `git` must not leave every later command
+/// unanswered. A filter may wait for an answer in a console nobody sees.
 pub(super) const DIFF_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// The output of `cmd`, or `None` when it has not finished within `limit` (dropping the future
-/// kills a `kill_on_drop` child).
-async fn output_within(
-    mut cmd: tokio::process::Command,
-    limit: Duration,
-) -> Option<std::io::Result<Output>> {
-    tokio::time::timeout(limit, cmd.output()).await.ok()
-}
 
 /// `/tools`: the client tools and the server tools accepted without a question (both front ends).
 pub(super) fn tools_text(tools: &[String], server_auto_accept: &[String]) -> String {
@@ -410,41 +400,28 @@ impl Host {
     /// files (see [`diff`] for the hardening).
     async fn diff(&mut self, files: bool) -> HostReply {
         let path = std::env::var_os("PATH");
-        if files {
-            return self.diff_files(path.as_deref()).await;
-        }
-        let (root, sandbox) = (&self.project_root, &self.command_sandbox);
-        let show = diff::Show::Stat;
-        let git = &mut self.git;
-        let start = diff::start(git, path.as_deref(), &self.cwd, root, sandbox, show);
-        let cmd = match start.await {
-            diff::Start::Run(cmd) => cmd,
-            diff::Start::NotGit => return HostReply::Text(text::REPL_DIFF_NOT_GIT.to_owned()),
-            diff::Start::Error(message) => return HostReply::Error(message),
-        };
-        match output_within(cmd, DIFF_TIMEOUT).await {
-            Some(Ok(output)) => HostReply::Text(diff::diff_text(&output)),
-            Some(Err(e)) => HostReply::Error(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-            None => HostReply::Error(diff::timed_out(DIFF_TIMEOUT)),
-        }
-    }
-
-    async fn diff_files(&mut self, path: Option<&OsStr>) -> HostReply {
         let of = diff::Project {
-            path,
+            path: path.as_deref(),
             cwd: &self.cwd,
             root: &self.project_root,
             sandbox: &self.command_sandbox,
             limit: DIFF_TIMEOUT,
         };
-        match diff::changes(&mut self.git, &of).await {
-            Ok(changes) => HostReply::Diff {
-                patch: changes.patch,
-                untracked: changes.untracked,
-            },
-            Err(diff::Refused::NotGit) => HostReply::Text(text::REPL_DIFF_NOT_GIT.to_owned()),
-            Err(diff::Refused::Error(message)) => HostReply::Error(message),
-        }
+        let git = &mut self.git;
+        let reply = if files {
+            diff::changes(git, &of)
+                .await
+                .map(|changes| HostReply::Diff {
+                    patch: changes.patch,
+                    untracked: changes.untracked,
+                })
+        } else {
+            diff::stat(git, &of).await.map(HostReply::Text)
+        };
+        reply.unwrap_or_else(|refused| match refused {
+            diff::Refused::NotGit => HostReply::Text(text::REPL_DIFF_NOT_GIT.to_owned()),
+            diff::Refused::Error(message) => HostReply::Error(message),
+        })
     }
 
     async fn fork(&self) -> HostReply {
@@ -694,23 +671,5 @@ mod tests {
         told(24).await.unwrap();
         host.abort();
         session.mcp.shutdown().await;
-    }
-
-    /// A `git` that hangs does not hold `/diff` (and every later command) forever.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_command_that_does_not_finish_is_given_up_after_the_limit() {
-        let mut slow = tokio::process::Command::new("sleep");
-        slow.arg("30").kill_on_drop(true);
-        let started = std::time::Instant::now();
-        assert!(
-            output_within(slow, Duration::from_millis(200))
-                .await
-                .is_none()
-        );
-        assert!(started.elapsed() < Duration::from_secs(10));
-        let quick = tokio::process::Command::new("true");
-        let output = output_within(quick, Duration::from_secs(10)).await;
-        assert!(matches!(output, Some(Ok(o)) if o.status.success()));
     }
 }

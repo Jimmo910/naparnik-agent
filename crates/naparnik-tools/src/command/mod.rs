@@ -38,6 +38,7 @@ pub(crate) mod model_text;
 mod output;
 mod probe;
 mod process;
+mod program_git;
 mod sandboxed;
 #[cfg(windows)]
 mod windows;
@@ -58,6 +59,7 @@ pub use background::{CommandOutput, CommandStop, SessionCommand};
 /// The first line of the result of a command that exited with `code` (`exit code: 0`).
 pub use model_text::exit_code_line;
 pub use probe::{SystemProbeRunner, command_sandbox, platform_backend};
+pub use program_git::git_output;
 pub use sandboxed::hidden_variables;
 #[cfg(windows)]
 pub use windows::{Cleaned, WindowsBackend, child_main, clean};

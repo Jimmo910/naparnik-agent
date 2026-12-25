@@ -16,6 +16,8 @@ mod links;
 pub mod mcp;
 mod mock;
 pub mod oauth;
+#[cfg(windows)]
+mod process;
 mod sse;
 pub mod text;
 
@@ -24,4 +26,6 @@ pub use backend::{BackendCall, ScriptedBackend, ScriptedStream};
 pub use console::check_console_is_left_alone;
 pub use links::link_dir;
 pub use mock::{Expectation, MockResponse, MockServer, RecordedRequest};
+#[cfg(windows)]
+pub use process::{is_gone, running_pid, wait_until_gone};
 pub use sse::{SseBuilder, split_every};

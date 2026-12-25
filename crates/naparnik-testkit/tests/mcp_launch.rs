@@ -257,7 +257,8 @@ async fn a_server_in_this_console() {
     let out = call(&manager, root, "mcp__s__echo", json!({"text": "привет"})).await;
     assert_eq!(out.text, "привет");
     manager.shutdown().await;
-    // The change was made, in the console of the server. Not asked of `chcp`: it did not show it.
+    // The change was made, in the console of the server. Not asked of `chcp`: it shows the input page,
+    // and PowerShell changes the output page.
     let page = std::fs::read(&page).unwrap();
     let page = String::from_utf8_lossy(&page);
     assert!(page.contains("65001"), "{page}");

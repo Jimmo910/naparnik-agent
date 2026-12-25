@@ -1,0 +1,56 @@
+//! Windows: whether a process that a test has started, known by its id, still runs.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+use std::{fs, io};
+
+use tokio::task::spawn_blocking;
+use tokio::time::{sleep, timeout};
+
+const STEP: Duration = Duration::from_millis(50);
+
+/// Whether the process `pid` is gone.
+pub fn is_gone(pid: u32) -> io::Result<bool> {
+    let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &look])
+        .status()?;
+    Ok(status.success())
+}
+
+/// Waits until the process `pid` is gone.
+pub async fn wait_until_gone(pid: u32) -> io::Result<()> {
+    let gone = async {
+        while !is_gone(pid)? {
+            sleep(STEP).await;
+        }
+        Ok::<(), io::Error>(())
+    };
+    timeout(Duration::from_secs(10), gone)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::other(format!("{pid} survived"))))
+}
+
+/// The id of a running process on a finished line of the file at `path`, waited for.
+pub async fn running_pid(path: &Path) -> io::Result<u32> {
+    let mut text = String::new();
+    let written = async {
+        loop {
+            let file = path.to_owned();
+            // Not there yet, or not to be read while it is written: once more.
+            text = spawn_blocking(move || fs::read_to_string(file).unwrap_or_default()).await?;
+            if let Some(Ok(pid)) = text.strip_suffix('\n').map(|line| line.trim().parse()) {
+                return Ok::<u32, io::Error>(pid);
+            }
+            sleep(STEP).await;
+        }
+    };
+    let pid = timeout(Duration::from_secs(30), written)
+        .await
+        .map_err(|_| io::Error::other(format!("no process id: {text:?}")))??;
+    if is_gone(pid)? {
+        return Err(io::Error::other(format!("{pid} has ended by itself")));
+    }
+    Ok(pid)
+}

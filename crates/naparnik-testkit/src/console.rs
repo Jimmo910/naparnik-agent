@@ -43,6 +43,8 @@ $last = [Runtime.InteropServices.Marshal]
 $zero = [IntPtr]::Zero
 $screen = $k::CreateFileW('CONOUT$', 3221225472, 3, $zero, 3, 0, $zero)
 $report = New-Object IO.StreamWriter $env:REPORT
+# Each line at once: after a timeout the file is read as it is.
+$report.AutoFlush = $true
 
 function Check($done, $what) {
   if (-not $done) { throw "${what}: error $($last::GetLastWin32Error())" }
@@ -132,15 +134,17 @@ pub fn check_console_is_left_alone(dir: &Path, test: &str) -> io::Result<()> {
         .env("TEST", test)
         .env("REPORT", &file)
         .creation_flags(CREATE_NO_WINDOW);
-    let out = output_in_time(&mut driver)?;
+    let out = output_in_time(&mut driver);
     let report = fs::read_to_string(&file).unwrap_or_default();
+    // Not `println!`: the log of a green run too tells what the control did to the font. Before the
+    // `?`: after a timeout the log tells how far the check got.
+    writeln!(io::stdout(), "\n{report}")?;
+    let out = out?;
     let said = format!(
         "{report}\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    // Not `println!`: the log of a green run too tells what the control did to the font.
-    writeln!(io::stdout(), "\n{report}")?;
     for page in ["866", "65001"] {
         let state = |when: &str| value(&report, &format!("{page} {when}"));
         assert_eq!(state("exit"), Some("0"), "{said}");

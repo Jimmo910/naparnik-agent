@@ -1,5 +1,6 @@
 //! One launch path for all Git commands. Only explicit environment entries reach Git.
 use super::{Error, Result, fields, utf8};
+use crate::command::git_output;
 use naparnik_core::config::{EnvSource, SystemEnv};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -146,10 +147,7 @@ impl<'a> Git<'a> {
 
     async fn launch(&self, args: &[&str], input: Stdio) -> Result<Output> {
         let mut cmd = Command::new(&self.program);
-        cmd.current_dir(&self.root)
-            .env_clear()
-            .stdin(input)
-            .kill_on_drop(true);
+        cmd.current_dir(&self.root).env_clear().stdin(input);
         for key in [
             "PATH",
             "HOME",
@@ -206,10 +204,13 @@ impl<'a> Git<'a> {
         #[cfg(windows)]
         cmd.args(["-c", "core.longpaths=true"]);
         cmd.args(args);
+        // On Windows this waits for all that Git has started, not for Git alone. Nothing of it goes on
+        // after Git here: hooks, fsmonitor, maintenance and gc are off, no protocol is allowed, and
+        // `open` refuses filter drivers. What is switched on above must end with Git too.
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(self.timeout, cmd.output()) =>
+            result = tokio::time::timeout(self.timeout, git_output(cmd)) =>
                 Ok(result.map_err(|_| Error::Timeout)??),
         }
     }
@@ -231,3 +232,6 @@ fn failure(stderr: &[u8]) -> Error {
     }
     Error::Git(message.into_owned())
 }
+
+#[cfg(test)]
+mod tests;

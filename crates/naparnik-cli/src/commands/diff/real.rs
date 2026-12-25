@@ -12,6 +12,7 @@ use std::sync::Arc;
 use naparnik_core::config::{Dirs, SandboxMode, SandboxSettings};
 use naparnik_core::sandbox::{CommandSandbox, PolicyInputs, SandboxPolicy};
 
+use super::tests::git;
 use super::*;
 
 struct Repo {
@@ -19,22 +20,6 @@ struct Repo {
     base: PathBuf,
     project: PathBuf,
     git: PathBuf,
-}
-
-fn git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 /// A repository with one committed file, then a clean filter in its config (applied to every
