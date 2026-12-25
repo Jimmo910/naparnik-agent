@@ -82,9 +82,10 @@ async fn hooks_of_the_settings_do_not_run() {
     ];
     let repo = Repo::new();
     for event in EVENTS {
-        repo.config(&format!("hook.{event}.event"), event);
+        // Git takes no name of an event for the name of a hook.
+        repo.config(&format!("hook.mark-{event}.event"), event);
         let command = format!("{}; true", repo.touch(event));
-        repo.config(&format!("hook.{event}.command"), &command);
+        repo.config(&format!("hook.mark-{event}.command"), &command);
     }
     repo.use_copies().await;
     for event in EVENTS {
