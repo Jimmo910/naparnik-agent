@@ -20,6 +20,7 @@ pub use litter::Litter;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+pub use submodules::Nested;
 use tokio_util::sync::CancellationToken;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -97,12 +98,10 @@ pub enum Error {
     /// The patch would put that file or link where the project has the submodule.
     #[error("a directory above the submodule {0} was replaced by a file or a link")]
     CutOff(String),
-    /// Git takes a directory in the copy for a repository of its own, but it has no commit to name.
-    #[error(
-        "the directory {0} has a nested .git that is broken or has no commits, so Git cannot put it \
-         into the patch; {0}/.git has to be removed or repaired in the copy"
-    )]
-    Nested(String),
+    /// Git takes directories in the copy for repositories of their own, but they have no commit to
+    /// name.
+    #[error("{0}")]
+    Nested(Nested),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
