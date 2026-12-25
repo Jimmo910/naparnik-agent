@@ -6,8 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Closed, Error, Patch, Result, Worktree, fields, finish, git, remove};
 use crate::git_program::ProgramError;
+use naparnik_core::config::find_project_root;
 
-// The functions without other directories that no Git is taken from.
+// The functions without other directories that no Git is taken from. A patch goes into the directory
+// with the `.git`.
 
 async fn check(project: &Path, parent: &Path) -> Result<()> {
     super::check(project, parent, &Closed::default()).await
@@ -18,11 +20,13 @@ async fn create(project: &Path, parent: &Path, cancel: &CancellationToken) -> Re
 }
 
 async fn check_apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
-    super::check_apply(project, patch, &Closed::default(), cancel).await
+    let top = find_project_root(project);
+    super::check_apply(project, &top, patch, &Closed::default(), cancel).await
 }
 
 async fn apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
-    super::apply(project, patch, &Closed::default(), cancel).await
+    let top = find_project_root(project);
+    super::apply(project, &top, patch, &Closed::default(), cancel).await
 }
 
 async fn remove_stale(

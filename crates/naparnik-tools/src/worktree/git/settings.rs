@@ -9,7 +9,10 @@ use crate::git_settings::{
 use crate::worktree::{Result, utf8};
 
 /// Besides [`FIXED_SETTINGS`].
-const OWN_SETTINGS: [&str; 7] = [
+const OWN_SETTINGS: [&str; 9] = [
+    // Git writes no file whose name some file system takes for `.git`, whatever the repository says.
+    "core.protectNTFS=true",
+    "core.protectHFS=true",
     // Otherwise Git takes the files of a new copy for unchanged for ever.
     "core.ignoreStat=false",
     "core.quotePath=false",

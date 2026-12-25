@@ -88,6 +88,9 @@ pub enum SettingsError {
     /// A link in place of a file with settings.
     #[error("git settings: {} is a link", .0.display())]
     Linked(PathBuf),
+    /// This file with settings, or one that leads to them, has another name (a hard link).
+    #[error("git settings: {} has another name (a hard link)", .0.display())]
+    Shared(PathBuf),
     /// The repository keeps its settings in this directory on a network drive.
     #[error("git settings: they are on a network drive: {}", .0.display())]
     Network(PathBuf),

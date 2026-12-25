@@ -47,6 +47,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
                 .to_owned()
         }
         Error::Settings(error) => settings(error),
+        Error::OtherTop(top) => format!("git считает корнем репозитория {}", shown(top)),
         Error::Cancelled => "прервано".to_owned(),
         other => other.to_string(),
     }
@@ -102,6 +103,13 @@ fn settings(error: &SettingsError) -> String {
             "вместо файла с настройками репозитория стоит ссылка, а то, на что она указывает, может \
              измениться уже после проверки. Замените ссылку обычным файлом, если доверяете этим \
              настройкам. Ссылка",
+            &file.to_string_lossy(),
+        ),
+        SettingsError::Shared(file) => naming(
+            "у файла с настройками репозитория есть второе имя (жёсткая ссылка), и через него \
+             настройки могут измениться уже после проверки, поэтому копий такого репозитория Напарник \
+             не делает и патчи в него не записывает. Если доверяете этим настройкам, замените файл \
+             его копией. Файл",
             &file.to_string_lossy(),
         ),
         SettingsError::Network(place) => naming(

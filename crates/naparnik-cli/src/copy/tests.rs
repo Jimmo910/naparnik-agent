@@ -215,6 +215,7 @@ fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
     let place = PathBuf::from("store");
     for error in [
         SettingsError::Elsewhere(place.clone()),
+        SettingsError::Shared(place.clone()),
         SettingsError::Network(place),
     ] {
         let message = text::no_worktree(&Error::Settings(error));

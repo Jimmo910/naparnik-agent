@@ -16,6 +16,10 @@ pub const REPL_DIFF_FOREIGN_COMMON_DIR: &str = "/diff не запускает gi
 /// Followed by the file that is a link.
 pub const REPL_DIFF_LINKED_SETTINGS: &str = "/diff не запускает git без песочницы: вместо файла с \
      настройками репозитория стоит ссылка:";
+/// Followed by the file.
+pub const REPL_DIFF_SHARED_SETTINGS: &str = "/diff не запускает git без песочницы: у файла с \
+     настройками репозитория есть второе имя (жёсткая ссылка), и через него настройки могут измениться \
+     уже после проверки. Если доверяете этим настройкам, замените файл его копией. Файл:";
 /// Followed by the directory.
 pub const REPL_DIFF_NETWORK_SETTINGS: &str =
     "/diff не запускает git без песочницы: настройки репозитория лежат на сетевом диске:";

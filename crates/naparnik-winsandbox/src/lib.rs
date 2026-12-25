@@ -6,6 +6,7 @@
 //!   [`is_about_label`]: the access list (DACL) and the integrity label of a file or directory.
 //! - [`hold`]: a directory that cannot be renamed or removed while we have it open.
 //! - [`volume`]: whether a path lies on a volume with access lists.
+//! - [`names`]: how many names a file has; for the settings of a git repository, here because of `unsafe`.
 //! - [`run`]: a program under a write-restricted copy of our token at the low integrity level, with only its
 //!   standard handles.
 //! - [`protect_this_process`]: other processes of the user cannot read our memory any more.
@@ -40,8 +41,8 @@ pub use acl::Rule;
 pub use console::{clipboard_text, in_console_window, in_pseudo_console};
 #[cfg(windows)]
 pub use files::{
-    Volume, apply, can_change, close_if_open, hold, is_about_label, is_open, is_set, remove, sddl,
-    volume,
+    Volume, apply, can_change, close_if_open, hold, is_about_label, is_open, is_set, names, remove,
+    sddl, volume,
 };
 #[cfg(windows)]
 pub use keyboard::plain_characters;
