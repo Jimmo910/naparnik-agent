@@ -20,6 +20,11 @@ pub const REPL_DIFF_BAD_NAME: &str = "/diff не показывает измен
      или хук, который нельзя отключить по имени (в имени знак \"=\" или символы не в UTF-8):";
 pub const REPL_DIFF_BAD_LISTING: &str =
     "/diff не показывает изменения: не удалось разобрать список настроек от git config";
+pub const REPL_DIFF_TOO_MANY_NAMES: &str = "/diff не показывает изменения: в настройках git \
+     слишком много фильтров и хуков или у них слишком длинные имена, и отключить их все не получится";
+/// Followed by the setting.
+pub const REPL_DIFF_NOT_IN_FORCE: &str =
+    "/diff не показывает изменения: git не принял настройку, с которой /diff его запускает:";
 /// In place of what an older git says when it may not fetch.
 pub const REPL_DIFF_MISSING_OBJECTS: &str = "Прежнего текста некоторых изменённых файлов нет на \
      диске (частичный клон), а /diff ничего не скачивает.";

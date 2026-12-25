@@ -64,10 +64,10 @@ fn a_name_that_cannot_be_passed_back_exactly_is_refused() {
     }
 }
 
-/// The user's filters are off when the repository has a setting git-lfs may take for an extension,
-/// the user's hooks stay on.
+/// The user's filters are off when the repository has a setting git-lfs may take for an extension
+/// or for its storage, the user's hooks stay on.
 #[test]
-fn extensions_of_git_lfs_in_the_repository_switch_the_filters_of_the_user_off() {
+fn settings_of_git_lfs_in_the_repository_switch_the_filters_of_the_user_off() {
     let own: [(&str, &[u8]); 3] = [
         ("global", b"filter.lfs.clean\ngit-lfs clean -- %f"),
         ("global", b"hook.own.command\nx"),
@@ -84,6 +84,9 @@ fn extensions_of_git_lfs_in_the_repository_switch_the_filters_of_the_user_off() 
         &b"lfs.extension.x.clean\nx"[..],
         b"lfs.Extension.x.priority\n0",
         b"some.text\nfirst\nlfs.extension.x.clean=x",
+        b"lfs.extens\xc4\xb0on.x.clean\nx",
+        b"lfs.storage\n../x",
+        b"some.text\nfirst\nLFS.storage=../x",
     ] {
         assert_eq!(switched_off(&with(text)).unwrap(), off, "{text:?}");
     }
@@ -97,5 +100,62 @@ fn extensions_of_git_lfs_in_the_repository_switch_the_filters_of_the_user_off() 
 fn a_listing_of_another_form_is_refused() {
     for listed in [&b"local"[..], b"local\0", b"local\0a.b\0local\0", b"\0"] {
         assert_eq!(switched_off(listed), Err(SettingsError::Listing));
+        assert_eq!(check_in_force(listed, []), Err(SettingsError::Listing));
     }
+}
+
+/// The length is that of what git writes: `'a.b'='c' `, and `'\''` for a `'`.
+#[test]
+fn too_many_settings_are_refused() {
+    assert_eq!(written("a.b=c"), r"'a.b'='c' ".len());
+    assert_eq!(written("a.b='!"), r"'a.b'=''\'''\!'' ".len());
+    let long = format!("a.b={}", "c".repeat(MAX_LENGTH - "a.b=".len() - 5));
+    assert_eq!(check_length([long.as_str()]), Ok(()));
+    assert_eq!(
+        check_length([long.as_str(), "a.c="]),
+        Err(SettingsError::TooLong)
+    );
+    let quotes = format!("filter.{}.clean=", "'".repeat(MAX_LENGTH / 4));
+    assert_eq!(check_length([quotes.as_str()]), Err(SettingsError::TooLong));
+    let names: Vec<String> = (0..500)
+        .map(|it| format!("hook.{it}.enabled=false"))
+        .collect();
+    let names = names.iter().map(String::as_str);
+    assert_eq!(check_length(names), Err(SettingsError::TooLong));
+}
+
+/// Every setting has to be in the second list, from `-c` and after any other of its key.
+#[test]
+fn a_setting_git_has_not_taken_is_named() {
+    let given = ["core.hooksPath=/dev/null", "filter.A.b.clean="];
+    let of_repository: [(&str, &[u8]); 2] = [
+        ("local", b"core.hookspath\nhooks"),
+        ("local", b"filter.A.b.clean\nx"),
+    ];
+    let hooks: (&str, &[u8]) = ("command", b"core.hookspath\n/dev/null");
+    let clean: (&str, &[u8]) = ("command", b"filter.A.b.clean\n");
+    let check = |more: &[(&str, &[u8])]| {
+        let listed = listing(&[of_repository.as_slice(), more].concat());
+        let off = ["filter.A.b.smudge=", "filter.A.b.process="];
+        let off = off.into_iter().chain(["filter.A.b.required=false"]);
+        // The other settings of the filter are in the list each time.
+        let others: Vec<u8> = off
+            .clone()
+            .flat_map(|it| listing(&[("command", it.replacen('=', "\n", 1).as_bytes())]))
+            .collect();
+        check_in_force(&[listed, others].concat(), given.into_iter().chain(off))
+    };
+    let missing = |setting: &str| Err(SettingsError::NotInForce(setting.to_owned()));
+    assert_eq!(check(&[hooks, clean]), Ok(()));
+    assert_eq!(check(&[clean]), missing(given[0]));
+    assert_eq!(check(&[hooks]), missing(given[1]));
+    assert_eq!(check(&[hooks, clean, of_repository[0]]), missing(given[0]));
+    let other: (&str, &[u8]) = ("command", b"filter.A.b.clean\ny");
+    assert_eq!(check(&[hooks, clean, other]), missing(given[1]));
+    // A hook that was not there when the first list was made.
+    let new: (&str, &[u8]) = ("local", b"hook.new.command\nx");
+    assert_eq!(
+        check(&[new, hooks, clean]),
+        missing("hook.new.enabled=false")
+    );
 }
