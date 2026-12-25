@@ -17,7 +17,16 @@
 //! `-c`: that config may have been written by a sandboxed command (on Linux a command can create
 //! a `.git` where there was none), and `/diff` then runs nothing it names.
 //! Drivers of the user's global config are kept (out of reach of sandboxed commands; git-lfs
-//! lives there). On top of that, when the session's sandbox is active git runs under
+//! lives there). The hooks a config names itself (`hook.<name>.command`, git 2.54 and later) are
+//! not files, `core.hooksPath` does not concern them, and `git diff` may refresh the index, which
+//! has a hook: they are switched off by name in the same way.
+//!
+//! Nothing is fetched: in a partial clone git would get missing objects from the remote by the
+//! settings of the repository (`core.sshCommand`, a credential helper). [`DIFF_ENV`] switches
+//! that off, and for a git before 2.45, which does not know `GIT_NO_LAZY_FETCH`, a value of
+//! `fetch.parallel` that `git fetch` refuses ends it before it reads anything else.
+//!
+//! On top of that, when the session's sandbox is active git runs under
 //! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
 //! --git-common-dir` and refuses unless the repository keeps its config and hooks in
 //! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
@@ -35,7 +44,7 @@ use naparnik_tools::command::git_output;
 
 /// The arguments of `git` for `/diff`, in this order ([`filter_overrides`] go between the
 /// [`GIT_OPTIONS`] and `diff`).
-pub const DIFF_ARGS: [&str; 12] = [
+pub const DIFF_ARGS: [&str; 14] = [
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -43,6 +52,8 @@ pub const DIFF_ARGS: [&str; 12] = [
     "core.hooksPath=/dev/null",
     "-c",
     "safe.bareRepository=explicit",
+    "-c",
+    "fetch.parallel=-1",
     "diff",
     "--stat",
     "--no-ext-diff",
@@ -79,10 +90,13 @@ pub enum Show {
 }
 
 /// The environment `git` gets on top of the inherited one (without `NAPARNIK_*`).
-pub const DIFF_ENV: [(&str, &str); 3] = [
+/// `GIT_ALLOW_PROTOCOL` lists the protocols allowed, and there is none of that name.
+pub const DIFF_ENV: [(&str, &str); 5] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_PAGER", "cat"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", "none"),
 ];
 
 /// The file names `git` may have on this OS.
@@ -135,11 +149,12 @@ pub fn resolve_git(
     Err(text::REPL_DIFF_NO_GIT.to_owned())
 }
 
-/// The options before the subcommand of every git call of `/diff` (the first seven of
+/// The options before the subcommand of every git call of `/diff` (the first nine of
 /// [`DIFF_ARGS`]). `safe.bareRepository=explicit`: git does not take a directory
 /// for a bare repository unless told so, so a bare repository a command planted at the project
-/// root (its `config` naming programs) is refused, not used.
-const GIT_OPTIONS: [&str; 7] = [
+/// root (its `config` naming programs) is refused, not used. `fetch.parallel=-1`: `git fetch`
+/// refuses to work (only it reads this setting).
+const GIT_OPTIONS: [&str; 9] = [
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -147,6 +162,8 @@ const GIT_OPTIONS: [&str; 7] = [
     "core.hooksPath=/dev/null",
     "-c",
     "safe.bareRepository=explicit",
+    "-c",
+    "fetch.parallel=-1",
 ];
 
 /// How long the common-directory check may take.
@@ -248,17 +265,17 @@ pub async fn diff_command(
     Ok(plain_diff_command(git, root, &overrides, show))
 }
 
-/// Config scopes whose filter drivers `/diff` keeps: the user's own (`git config --show-scope`
-/// names; the system config is not read at all, [`DIFF_ENV`]).
+/// Config scopes whose filter drivers and hooks `/diff` keeps: the user's own (`git config
+/// --show-scope` names; the system config is not read at all, [`DIFF_ENV`]).
 const KEPT_SCOPES: [&str; 3] = ["global", "system", "command"];
 
-/// The `-c` options that switch off every filter driver the repository's config defines
-/// (scopes `local` and `worktree`, with the files they include): `clean`, `smudge` and
+/// The `-c` options that switch off every filter driver and hook the repository's config defines
+/// (scopes `local` and `worktree`, with the files they include). A driver: `clean`, `smudge` and
 /// `process` empty (git then runs no filter) and `required` false (else git stops on a file the
-/// driver would have filtered). Listed with `git config --show-scope --name-only --get-regexp`,
-/// which runs nothing; under `sandbox` when it is active (git reads the
+/// driver would have filtered). A hook: `enabled` false. Listed with `git config --show-scope
+/// --name-only --get-regexp`, which runs nothing; under `sandbox` when it is active (git reads the
 /// repository's config, which a command may have written). `Err`: the message to print (git
-/// failed, refused by the sandbox, or a driver name with `=` that a `-c` option cannot name).
+/// failed, refused by the sandbox, or a name with `=` that a `-c` option cannot name).
 pub async fn filter_overrides(
     git: &Path,
     root: &Path,
@@ -288,7 +305,7 @@ pub fn overrides_command(
                 "--show-scope",
                 "--name-only",
                 "--get-regexp",
-                "^filter\\.",
+                "^(filter|hook)\\.",
             ]
             .map(str::to_owned),
         )
@@ -306,7 +323,7 @@ pub fn overrides_command(
 /// The `-c` options of [`filter_overrides`] from what `git config` printed.
 fn parse_overrides(output: &std::process::Output) -> Result<Vec<String>, String> {
     let listed = String::from_utf8_lossy(&output.stdout);
-    // Exit code 1 with nothing listed: no filter drivers at all.
+    // Exit code 1 with nothing listed: no filter drivers and no hooks at all.
     if !output.status.success() && !(output.status.code() == Some(1) && listed.trim().is_empty()) {
         let why = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -315,37 +332,37 @@ fn parse_overrides(output: &std::process::Output) -> Result<Vec<String>, String>
             sanitize(why.trim())
         ));
     }
-    let mut drivers: Vec<&str> = Vec::new();
+    // `filter.<name>` and `hook.<name>`, without the key.
+    let mut found: Vec<&str> = Vec::new();
     for line in listed.lines() {
-        let Some((scope, name)) = line.split_once('\t') else {
+        let Some((scope, key)) = line.split_once('\t') else {
             continue;
         };
-        let Some((driver, _key)) = name
-            .strip_prefix("filter.")
-            .and_then(|rest| rest.rsplit_once('.'))
-        else {
+        let Some((name, _)) = key.rsplit_once('.').filter(|(name, _)| name.contains('.')) else {
             continue;
         };
-        if KEPT_SCOPES.contains(&scope) || drivers.contains(&driver) {
+        if KEPT_SCOPES.contains(&scope) || found.contains(&name) {
             continue;
         }
-        if driver.contains('=') {
-            return Err(format!(
-                "{} {}",
-                text::REPL_DIFF_BAD_FILTER,
-                sanitize(driver)
-            ));
+        if name.contains('=') {
+            return Err(format!("{} {}", text::REPL_DIFF_BAD_NAME, sanitize(name)));
         }
-        drivers.push(driver);
+        found.push(name);
     }
-    Ok(drivers
+    Ok(found.into_iter().flat_map(switched_off).collect())
+}
+
+/// The `-c` options that switch off `name` (`filter.<name>` or `hook.<name>`).
+fn switched_off(name: &str) -> Vec<String> {
+    let settings: &[&str] = if name.starts_with("hook.") {
+        &["enabled=false"]
+    } else {
+        &["clean=", "smudge=", "process=", "required=false"]
+    };
+    settings
         .iter()
-        .flat_map(|driver| {
-            ["clean=", "smudge=", "process=", "required=false"]
-                .map(|key| ["-c".to_owned(), format!("filter.{driver}.{key}")])
-        })
-        .flatten()
-        .collect())
+        .flat_map(|setting| ["-c".to_owned(), format!("{name}.{setting}")])
+        .collect()
 }
 
 /// What `/diff` starts, or says instead.
@@ -611,6 +628,8 @@ mod tests {
                 "-c",
                 "safe.bareRepository=explicit",
                 "-c",
+                "fetch.parallel=-1",
+                "-c",
                 "filter.x.clean=",
                 "diff",
                 "--stat",
@@ -625,7 +644,9 @@ mod tests {
         assert_eq!(
             envs,
             [
+                ("GIT_ALLOW_PROTOCOL", "none"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_NO_LAZY_FETCH", "1"),
                 ("GIT_PAGER", "cat"),
                 ("GIT_TERMINAL_PROMPT", "0"),
             ]

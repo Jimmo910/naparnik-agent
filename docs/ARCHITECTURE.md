@@ -859,13 +859,17 @@ bwrap защищает существующие пути. Настройки з�
   git идёт через `CommandSandbox::prepare` (как команда модели, без скрытых переменных); без
   неё `check_common_dir` спрашивает `git rev-parse --git-common-dir` и отказывает, если это не
   `<корень>/.git`. В обоих случаях `filter_overrides` сначала перечисляет (`git config --show-scope
-  --name-only --get-regexp '^filter\.'`, ничего не запускает; при активной песочнице - в ней)
-  драйверы фильтров из настроек самого
+  --name-only --get-regexp '^(filter|hook)\.'`, ничего не запускает; при активной песочнице - в ней)
+  драйверы фильтров и хуки из настроек самого
   репозитория (области `local` и `worktree` с подключёнными файлами) и выключает каждый (`-c
-  filter.<имя>.clean=`, `smudge=`, `process=`, `required=false`); имя с `=` - отказ; драйверы
-  глобальных настроек (git-lfs) остаются. Плюс `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+  filter.<имя>.clean=`, `smudge=`, `process=`, `required=false`; `-c hook.<имя>.enabled=false`); имя с `=` -
+  отказ; драйверы (git-lfs) и хуки глобальных настроек остаются. Хуки в настройках есть в git 2.54 и новее,
+  `core.hooksPath` на них не действует, а `git diff` может обновить индекс и вызвать `post-index-change`. Плюс `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
   `safe.bareRepository=explicit` (голый репозиторий в корне проекта не берётся),
-  `--no-ext-diff`, `--no-textconv`, `--ignore-submodules=all`, `GIT_CONFIG_NOSYSTEM=1`. Так `/diff`
+  `--no-ext-diff`, `--no-textconv`, `--ignore-submodules=all`, `GIT_CONFIG_NOSYSTEM=1`. Недостающие объекты
+  частичного клона git не скачивает (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=none`): соединение он открывал бы
+  по настройкам репозитория. Git до 2.45 первой переменной не знает, для него `fetch.parallel=-1`: `git fetch`
+  отказывается от такого значения, пока ещё ничего не начал. Тесты: `commands/diff/settings_tests.rs`. Так `/diff`
   ничего не выполняет и из `.git`, который команда создала в Linux. `resolve_git` не берёт `git` из
   каталога проекта и других корней записи песочницы. Корень проекта
   (`config::find_project_root`) определяется только по файловой системе - ближайший каталог с `.git`,

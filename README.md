@@ -482,20 +482,26 @@ $env:HTTPS_PROXY = "http://proxy.example.com:3128"       # Windows PowerShell
     Это фиксированные команды только для чтения, правила разрешений для них не применяются; вне
     репозитория - пояснение. Запускаются без оболочки: сводка -
     `git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c
-    safe.bareRepository=explicit diff --stat --no-ext-diff --no-textconv --ignore-submodules=all`, сам diff -
+    safe.bareRepository=explicit -c fetch.parallel=-1 diff --stat --no-ext-diff --no-textconv --ignore-submodules=all`, сам diff -
     с теми же настройками и `-c core.quotePath=false diff --no-color --src-prefix=a/ --dst-prefix=b/`
     вместо `diff --stat`, новые файлы - `ls-files --others --exclude-standard -z`; все с
-    `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat` (`safe.bareRepository=explicit`:
-    голый репозиторий, подложенный в корень проекта рядом с испорченным `.git`, git не берёт);
+    `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `GIT_NO_LAZY_FETCH=1`,
+    `GIT_ALLOW_PROTOCOL=none` (`safe.bareRepository=explicit`:
+    голый репозиторий, подложенный в корень проекта рядом с испорченным `.git`, git не берёт;
+    две последние переменные и `fetch.parallel=-1`: git ничего не скачивает). Если в частичном клоне
+    (`git clone --filter=...`) нет прежнего текста изменённого файла, `/diff` не обращается за ним к серверу:
+    он показывает сообщение git, а в полном diff ещё и правки файлов, до которых git успел дойти;
+    недостающее скачает обычный `git diff` в терминале;
     `git` ищется в `PATH` один раз и запускается по абсолютному пути, а `git`, найденный внутри
     каталога проекта (например, `git.exe` в его корне) или в другом каталоге, куда могут писать
     команды песочницы (временный каталог, `[sandbox] writable`), не запускается. Фильтры (`filter.<имя>.clean`, `.smudge`, `.process`), заданные в настройках самого
     репозитория (`.git/config`, `config.worktree` и подключённые ими файлы), отключаются по имени
-    (`-c filter.<имя>.clean=`, `.smudge=`, `.process=` и `.required=false`; их список даёт
-    `git config`, который ничего не запускает), так что `/diff` не выполняет ничего из настроек
+    (`-c filter.<имя>.clean=`, `.smudge=`, `.process=` и `.required=false`), как и хуки, заданные там же
+    (`hook.<имя>.command` в git 2.54 и новее; `-c hook.<имя>.enabled=false`). Список тех и других даёт
+    `git config`, который ничего не запускает, так что `/diff` не выполняет ничего из настроек
     репозитория: ни хуков, ни fsmonitor, ни фильтров, ни внешних diff и textconv, в подмодули не
-    заглядывает. Фильтры из ваших глобальных настроек git (`~/.gitconfig`, например git-lfs)
-    работают как обычно; фильтр репозитория, имя которого нельзя передать через `-c` (в имени есть
+    заглядывает. Фильтры и хуки из ваших глобальных настроек git (`~/.gitconfig`, например git-lfs)
+    работают как обычно; фильтр или хук репозитория, имя которого нельзя передать через `-c` (в имени есть
     `=`), - отказ `/diff`. При включённой песочнице git запускается в ней (как команда модели, без
     скрытых переменных окружения), и `git config`, который перечисляет фильтры, тоже. Без песочницы `/diff` сначала спрашивает `git rev-parse
     --git-common-dir` и отказывается запускать git, если настройки и хуки репозитория лежат не в

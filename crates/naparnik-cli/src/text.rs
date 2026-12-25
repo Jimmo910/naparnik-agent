@@ -433,9 +433,9 @@ pub const REPL_DIFF_FOREIGN_COMMON_DIR: &str = "/diff не запускает gi
      хуки этого репозитория лежат не в <проект>/.git, а в";
 /// Followed by what git said.
 pub const REPL_DIFF_CHECK_FAILED: &str = "/diff не смог проверить каталог git репозитория:";
-/// Followed by the name of the filter driver.
-pub const REPL_DIFF_BAD_FILTER: &str = "/diff не запускает git: в настройках репозитория фильтр, \
-     который нельзя отключить по имени:";
+/// Followed by `filter.<name>` or `hook.<name>`.
+pub const REPL_DIFF_BAD_NAME: &str = "/diff не запускает git: в настройках репозитория фильтр \
+     или хук, который нельзя отключить по имени:";
 pub const BAD_RULES: &str = "ошибка в правилах разрешений";
 pub const BAD_CHECKS: &str = "ошибка в настройках [[checks]]";
 

@@ -180,7 +180,7 @@ async fn filter_overrides_name_the_repository_drivers() {
     let err = filter_overrides(&r.git, &r.project, &off)
         .await
         .unwrap_err();
-    assert!(err.starts_with(text::REPL_DIFF_BAD_FILTER), "{err}");
+    assert!(err.starts_with(text::REPL_DIFF_BAD_NAME), "{err}");
 }
 
 /// With the sandbox active the `git config` of [`filter_overrides`] runs under it (the

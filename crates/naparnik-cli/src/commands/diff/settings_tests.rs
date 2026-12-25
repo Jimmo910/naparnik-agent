@@ -111,10 +111,54 @@ async fn missing_objects_of_a_partial_clone_are_not_fetched() {
             assert!(shown.contains("+added to a"), "{shown}");
         }
     }
+    // Each of the two that a git before 2.45 knows is enough alone.
+    let refused_fetch = ["-c", "fetch.parallel=-1"];
+    let no_protocol = [("GIT_ALLOW_PROTOCOL", "none")];
+    let mark = r.mark("alone");
+    for out in [
+        r.bare_diff(&refused_fetch, &[], &mark).await,
+        r.bare_diff(&[], &no_protocol, &mark).await,
+    ] {
+        let shown = diff_text(&out);
+        assert!(!out.status.success() && !mark.exists(), "{shown}");
+    }
     // The program does start when git is not told otherwise.
     let mark = r.mark("control");
     let out = r.bare_diff(&[], &[], &mark).await;
     assert!(mark.exists(), "{}", diff_text(&out));
+}
+
+/// Filter drivers and hooks of the repository are switched off by name, those of the user are
+/// kept; a key without a name is not one.
+#[test]
+fn hooks_and_filters_of_the_repository_are_switched_off_by_name() {
+    use std::os::unix::process::ExitStatusExt;
+    let listed = |stdout: &str| Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    };
+    let lines = "global\thook.own.command\nlocal\thook.jobs\nlocal\thook.a.b.command\n\
+        worktree\thook.a.b.event\nlocal\tfilter.f.clean\n";
+    let options = super::parse_overrides(&listed(lines)).unwrap();
+    let settings: Vec<&str> = options.iter().map(String::as_str).collect();
+    assert_eq!(
+        settings,
+        [
+            "-c",
+            "hook.a.b.enabled=false",
+            "-c",
+            "filter.f.clean=",
+            "-c",
+            "filter.f.smudge=",
+            "-c",
+            "filter.f.process=",
+            "-c",
+            "filter.f.required=false",
+        ]
+    );
+    let err = super::parse_overrides(&listed("local\thook.a=b.command\n")).unwrap_err();
+    assert_eq!(err, format!("{} hook.a=b", text::REPL_DIFF_BAD_NAME));
 }
 
 /// A hook of the repository's settings (git 2.54 and later) is not a file, so `core.hooksPath`
