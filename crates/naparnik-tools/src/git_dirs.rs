@@ -63,8 +63,8 @@ pub enum Refusal {
 
 /// The refusal in `stderr` of a git that has looked for the repository of `project` itself, with
 /// `LC_ALL=C`. `None`: it has failed for another reason. Only the first line that begins with
-/// [`STOPPED`] counts, and an owner is the cause only when the line names `project` or a directory
-/// above it.
+/// [`STOPPED`] counts. An owner is the cause only when this is also the first line of `stderr` that
+/// is not empty, and it names the root of the repository ([`root_named`]).
 pub fn refusal(stderr: &[u8], project: &Path) -> Option<Refusal> {
     let message = String::from_utf8_lossy(stderr);
     let line = message.lines().find(|line| line.starts_with(STOPPED))?;
@@ -74,18 +74,22 @@ pub fn refusal(stderr: &[u8], project: &Path) -> Option<Refusal> {
     let mut forms = OF_ANOTHER_USER.iter();
     let (named, after) =
         forms.find_map(|(before, after)| Some((line.strip_prefix(before)?, after)))?;
-    let directory = named.strip_suffix(after);
-    let directory = directory.and_then(|named| directory_around(project, Path::new(named)));
+    let is_first = message.lines().find(|it| !it.is_empty()) == Some(line);
+    let directory = named.strip_suffix(after).filter(|_| is_first);
+    let directory = directory.and_then(|named| root_named(project, Path::new(named)));
     Some(directory.map_or(Refusal::NotRepository, |it| {
         Refusal::Untrusted(for_safe_directory(&it))
     }))
 }
 
-/// The canonical path of `named` when it is `project` or a directory above it.
-fn directory_around(project: &Path, named: &Path) -> Option<PathBuf> {
-    let named = named.is_absolute().then(|| named.canonicalize().ok())??;
+/// The root of the repository of `project` when `named` is that directory: the nearest one with a
+/// `.git`, `project` itself or one above it. The canonical path comes from `project`.
+fn root_named(project: &Path, named: &Path) -> Option<PathBuf> {
     let project = project.canonicalize().ok()?;
-    project.starts_with(&named).then_some(named)
+    let mut dirs = project.ancestors();
+    let root = dirs.find(|dir| dir.join(".git").symlink_metadata().is_ok())?;
+    let named = named.is_absolute().then(|| named.canonicalize().ok())??;
+    (named == root).then(|| root.to_path_buf())
 }
 
 /// The canonical `directory` as a value of `safe.directory`. On Windows git wants forward slashes, and
@@ -157,32 +161,37 @@ fn reads_worktree_settings(entry: &Entry<'_>) -> bool {
 mod tests {
     use super::*;
 
-    /// The directory comes from the project; git only says which of those around it.
+    /// The directory comes from the project; git only confirms it.
     #[test]
-    fn a_refusal_of_the_owner_names_a_directory_around_the_project() {
+    fn a_refusal_of_the_owner_names_the_root_of_the_repository() {
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().join("мой проект");
         let (project, beside) = (top.join("src"), tmp.path().join("beside"));
-        for dir in [&project, &beside] {
+        for dir in [&top.join(".git"), &project, &beside] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let ask = |message: &str| refusal(message.as_bytes(), &project);
         let newer = |named: &str| {
             let first = "fatal: detected dubious ownership in repository at";
-            format!("warning: x\n{first} '{named}'\nTo add an exception, call:\n\n\tgit config\n")
+            format!("{first} '{named}'\nTo add an exception, call:\n\n\tgit config\n")
         };
         let older = |named: &str| {
             format!("fatal: unsafe repository ('{named}' is owned by someone else)\r\nTo add\r\n")
         };
-        for dir in [&top, &project] {
-            let expected = shown_root(&dir.canonicalize().unwrap());
-            for message in [newer(&dir.to_string_lossy()), older(&expected)] {
-                let expected = Refusal::Untrusted(PathBuf::from(&expected));
-                assert_eq!(ask(&message), Some(expected), "{message}");
+        let own = top.to_string_lossy();
+        let root = shown_root(&top.canonicalize().unwrap());
+        let untrusted = Some(Refusal::Untrusted(PathBuf::from(&root)));
+        // The project is the root of the repository, or a directory in it.
+        for from in [&top, &project] {
+            for message in [newer(&own), older(&root), format!("\n{}", newer(&own))] {
+                assert_eq!(refusal(message.as_bytes(), from), untrusted, "{message}");
             }
         }
-        let own = top.to_string_lossy();
         for message in [
+            newer(&tmp.path().to_string_lossy()),
+            newer(&project.to_string_lossy()),
+            format!("error: x\n{}", newer(&own)),
+            format!("warning: x\n{}", older(&own)),
             newer(&beside.to_string_lossy()),
             newer(&tmp.path().join("missing").to_string_lossy()),
             newer(&format!("{own}' or '{own}")),
@@ -202,6 +211,9 @@ mod tests {
         ] {
             assert_eq!(ask(&message), None, "{message}");
         }
+        // A `.git` nearer to the project: what is above it is no longer the root.
+        std::fs::write(project.join(".git"), "").unwrap();
+        assert_eq!(ask(&newer(&own)), Some(Refusal::NotRepository));
     }
 
     #[cfg(windows)]
