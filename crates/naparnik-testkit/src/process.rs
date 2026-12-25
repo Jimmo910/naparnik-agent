@@ -1,4 +1,4 @@
-//! Whether a process that a test has started, known by its id, still runs.
+//! Writing test scripts and checking whether a process still runs.
 
 use std::path::Path;
 use std::process::Command;
@@ -9,6 +9,34 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
 const STEP: Duration = Duration::from_millis(50);
+
+/// A child shell owns the write descriptor. Otherwise a concurrent fork in another test can
+/// inherit it and make execution fail with "Text file busy".
+#[cfg(unix)]
+pub fn write_executable(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no stdin for sh"))?
+        .write_all(content.as_bytes());
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "writing {}: {status}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 /// Whether the process `pid` is gone.
 #[cfg(windows)]
@@ -26,6 +54,10 @@ pub fn is_gone(pid: u32) -> io::Result<bool> {
     let state = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()?;
+    if state.stdout.is_empty() && !state.stderr.is_empty() {
+        let reason = String::from_utf8_lossy(&state.stderr);
+        return Err(io::Error::other(reason.into_owned()));
+    }
     let state = String::from_utf8_lossy(&state.stdout);
     let state = state.trim();
     Ok(state.is_empty() || state.starts_with('Z'))

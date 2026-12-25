@@ -39,6 +39,71 @@ fn apply_only() -> Fake {
     Fake::new(vec![(PARENT, vec![calls(vec![apply]), say("Итог.")])])
 }
 
+fn apply_error(events: &[Event]) -> &str {
+    let shown = events.iter().find_map(|event| match event {
+        Event::ToolCallFinished {
+            call_id,
+            status: CallStatus::Error,
+            output_preview,
+            ..
+        } if call_id == "p1" => Some(output_preview),
+        _ => None,
+    });
+    shown.expect("error mark for p1")
+}
+
+fn marked_applied(session: &Session) -> bool {
+    let data = session.tmp.path().join("data");
+    let root = session.root();
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, SESSION, &root, &root, off);
+    store.load("agent-1").unwrap().applied
+}
+
+/// The dry run succeeds. Git writes the edit before it fails to create the second file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_error_leaves_the_project_in_doubt_and_the_patch_unmarked() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = repository();
+    let root = tmp.path().join("proj").canonicalize().unwrap();
+    let dir = root.join("ro");
+    fs::create_dir(&dir).unwrap();
+    let allow = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    if fs::write(dir.join("probe"), "").is_ok() {
+        // A privileged user can still write here.
+        allow(0o755);
+        return;
+    }
+    let patch = format!(
+        "{EDIT}diff --git a/ro/new b/ro/new\nnew file mode 100644\n--- /dev/null\n+++ b/ro/new\n\
+         @@ -0,0 +1 @@\n+new\n"
+    );
+    saved_files(tmp.path(), &root, &["src/a.rs", "ro/new"], &patch);
+    let mut session = Session::start_in(tmp, apply_only(), &Options::default());
+    let events = session.turn().await;
+    allow(0o755);
+    assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), b"one\npatched\n");
+    assert!(!dir.join("new").exists());
+    let answer = result(&session);
+    assert_eq!(answer.status, ToolStatus::Error, "{answer:?}");
+    let model = text_of(&answer);
+    let shown = apply_error(&events);
+    assert!(model.contains("may have written"), "{model}");
+    assert!(model.contains("Inspect the files"), "{model}");
+    assert!(shown.contains("состояние проекта неизвестно"), "{shown}");
+    assert!(shown.contains("Проверьте файлы"), "{shown}");
+    for message in [model, shown] {
+        assert!(message.contains("src/a.rs, ro/new"), "{message}");
+        // Git's own diagnostic names the failed file too. Its wording varies by version.
+        assert!(message.matches("ro/new").count() >= 2, "{message}");
+    }
+    assert!(!marked_applied(&session));
+}
+
 /// Git writes from the top. The patch replaces the session's subdirectory with a file, so Git
 /// cannot start there again to verify the write.
 #[tokio::test]
@@ -68,25 +133,12 @@ async fn an_unverified_patch_is_reported_as_an_error_and_marked_applied() {
     ] {
         assert!(model.contains(part), "{part}: {model}");
     }
-    let shown = events.iter().find_map(|event| match event {
-        Event::ToolCallFinished {
-            call_id,
-            status: CallStatus::Error,
-            output_preview,
-            ..
-        } if call_id == "p1" => Some(output_preview),
-        _ => None,
-    });
-    let shown = shown.expect("error mark for p1");
+    let shown = apply_error(&events);
     assert!(
         shown.contains("уже в проекте") && shown.contains("не проверил"),
         "{shown}"
     );
-    let data = session.tmp.path().join("data");
-    let root = session.root();
-    let off = Arc::new(CommandSandbox::off());
-    let store = store::Store::new(&data, SESSION, &root, &root, off);
-    assert!(store.load("agent-1").unwrap().applied);
+    assert!(marked_applied(&session));
 }
 
 /// The question names the other project also when nothing else is asked; a rule about a file of the

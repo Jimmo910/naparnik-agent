@@ -33,8 +33,9 @@ pub(super) const NO_CODE_ROLE: &str = "No role edits files here now: that needs 
      project, so a git repository with at least one commit.";
 
 pub(super) const APPLY_DESC: &str = "Applies the patch of a code agent to the project. Use it only \
-     when the user wants the changes in the project. All files or none: after a conflict nothing \
-     is changed. After applying run the project's tests if the user asked for them.";
+     when the user wants the changes in the project. A conflict leaves the files unchanged. If the \
+     project state is unknown, inspect the files before retrying. After applying run the project's \
+     tests if the user asked for them.";
 pub(super) const AGENT: &str = "The name from the agent's result, e.g. agent-1";
 
 pub(super) const BAD_ARGUMENTS: &str =
@@ -272,8 +273,12 @@ pub(super) fn partly_applied(why: &str) -> String {
     )
 }
 
-pub(super) const APPLY_TIMEOUT: &str = "git apply timed out. The project state is unknown. Git may \
-    have written some files and the changes were not verified. Inspect the files before retrying.";
+pub(super) fn unknown_state(why: &str, files: &str) -> String {
+    format!(
+        "The project state is unknown. Git may have written some files and the changes were not \
+         verified. Inspect the files before retrying.\n{why}\n{files}"
+    )
+}
 
 pub(super) fn unverified(why: &str) -> String {
     format!(

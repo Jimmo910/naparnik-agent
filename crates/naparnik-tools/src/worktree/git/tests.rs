@@ -1,5 +1,6 @@
 //! A script stands for Git. On Windows it starts a child, like the `git.exe` of `cmd`.
 
+#[cfg(windows)]
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -12,12 +13,10 @@ use super::*;
 /// [`Git`] in `dir` with `script` for its program.
 fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<'a> {
     let path = dir.join("git.cmd");
+    #[cfg(windows)]
     fs::write(&path, script).unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    naparnik_testkit::write_executable(&path, script).unwrap();
     let program = Program {
         path,
         closed: Vec::new(),
@@ -34,7 +33,7 @@ fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<
 }
 
 #[tokio::test]
-async fn only_a_timeout_while_writing_leaves_the_patch_in_doubt() {
+async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
     let script = if cfg!(windows) {
         "@powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep 10\"\r\n"
     } else {
@@ -48,6 +47,7 @@ async fn only_a_timeout_while_writing_leaves_the_patch_in_doubt() {
     assert!(matches!(check, Error::Timeout), "{check}");
     let write = git.patch(b"patch", Step::Apply).await.unwrap_err();
     assert!(write.to_string().contains("may have written"), "{write}");
+    assert!(write.to_string().contains("git timed out"), "{write}");
 }
 
 /// Settings on a network drive are for the project and its original there, not for a directory that
