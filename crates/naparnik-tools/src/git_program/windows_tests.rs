@@ -3,6 +3,7 @@
 
 use super::*;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt as _;
 
 /// `mise` in a temporary directory with a shim for git, and a project beside it.
 struct Layout {
@@ -81,5 +82,46 @@ fn a_marked_directory_without_installations_is_refused() {
     let look = || find(Some(shims.as_os_str()), project, project, &[]);
     assert_eq!(look(), Ok(git));
     fs::write(shims.join(".mode"), "exe").unwrap();
+    assert_eq!(look(), Err(ProgramError::Mise));
+}
+
+/// A directory the user has renamed is known by what mise writes into its mark. One of another program
+/// with a file of that name is not taken for it.
+#[test]
+fn a_directory_of_another_name_is_of_mise_only_by_the_text_of_its_mark() {
+    let layout = Layout::new();
+    let dir = layout.project.with_file_name("other").join("tools");
+    fs::create_dir_all(&dir).unwrap();
+    let git = dir.join(NAME);
+    fs::write(&git, "git").unwrap();
+    let project = &layout.project;
+    let look = || find(Some(dir.as_os_str()), project, project, &[]);
+    for text in ["", "release", "exe2"] {
+        fs::write(dir.join(".mode"), text).unwrap();
+        assert_eq!(look(), Ok(git.clone()), "{text}");
+    }
+    for mode in ["exe", "file", "hardlink", "symlink", "incomplete\n"] {
+        fs::write(dir.join(".mode"), mode).unwrap();
+        assert_eq!(look(), Err(ProgramError::Mise), "{mode}");
+    }
+}
+
+/// A mark that cannot be read may be of mise. Of a long one only the start is read.
+#[test]
+fn a_mark_that_cannot_be_read_is_taken_for_one_of_mise() {
+    let layout = Layout::new();
+    let dir = layout.project.with_file_name("other").join("tools");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(NAME), "git").unwrap();
+    let project = &layout.project;
+    let look = || find(Some(dir.as_os_str()), project, project, &[]);
+    let mark = dir.join(".mode");
+    // What stands past the start does not count.
+    fs::write(&mark, format!("exe{}release", " ".repeat(64))).unwrap();
+    assert_eq!(look(), Err(ProgramError::Mise));
+    fs::write(&mark, "release").unwrap();
+    // While it is open and shared with no one, it cannot be opened again.
+    let mut alone = fs::OpenOptions::new();
+    let _held = alone.read(true).share_mode(0).open(&mark).unwrap();
     assert_eq!(look(), Err(ProgramError::Mise));
 }

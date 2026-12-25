@@ -6,8 +6,8 @@ use naparnik_core::display::sanitize;
 use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES, MAX_PATH_BYTES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
-use naparnik_tools::worktree::Error;
 use naparnik_tools::worktree::named::Left;
+use naparnik_tools::worktree::{Error, Nested};
 
 /// Ignored files named at most.
 const NAMES: usize = 3;
@@ -21,11 +21,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Program(error) => program(error),
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Untrusted(directory) => crate::text::git_untrusted(directory),
-        Error::Nested(directory) => format!(
-            "в каталоге {} есть вложенный .git, который повреждён или в котором нет коммитов, \
-             поэтому git не может взять этот каталог в патч",
-            sanitize(directory)
-        ),
+        Error::Nested(nested) => nested_repositories(nested),
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
             "в репозитории git нет ни одного коммита (нужен хотя бы один)".to_owned()
@@ -59,6 +55,25 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Timeout => "git не ответил вовремя".to_owned(),
         other => other.to_string(),
     }
+}
+
+/// The directories with a nested `.git` that keep a patch from being made.
+fn nested_repositories(nested: &Nested) -> String {
+    if let ([only], 0) = (nested.shown.as_slice(), nested.more) {
+        return format!(
+            "в каталоге {} есть вложенный .git, который повреждён или в котором нет коммитов, \
+             поэтому git не может взять этот каталог в патч",
+            sanitize(only)
+        );
+    }
+    let mut named = sanitize(&nested.shown.join(", ")).into_owned();
+    if nested.more > 0 {
+        named.push_str(&format!(" и ещё в {}", nested.more));
+    }
+    format!(
+        "в каталогах {named} есть вложенные .git, которые повреждены или в которых нет коммитов, \
+         поэтому git не может взять эти каталоги в патч"
+    )
 }
 
 /// Why there is no git to start.

@@ -2,9 +2,9 @@
 //! takes a changed commit of a submodule, ends with success and leaves the submodule as it was. So
 //! [`super::finish`] leaves them out of the patch and names those that have changed. And Git must
 //! not look into them on its own: it would run by their settings.
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::{fmt, fs};
 
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +15,7 @@ use super::{Error, Result, fields, utf8};
 /// The file that describes the submodules. Its change goes with theirs.
 const LIST: &str = ".gitmodules";
 
-/// Files named in an error.
+/// Files, directories or lines of Git named in an error.
 const NAMED: usize = 10;
 
 /// The index with the flags of its entries.
@@ -98,24 +98,84 @@ pub(super) async fn stage_the_rest(git: &Git<'_>) -> Result<Vec<Submodule>> {
         .partition(|submodule| is_replaced(&git.root.join(&submodule.path)));
     update(git, "--force-remove", &replaced).await?;
     update(git, PASS_BY, &submodules).await?;
-    let added = git.run(&["add", "-A", "--", "."]).await;
+    // Git goes on after a directory that it cannot add and fails at the end: its message has all
+    // of them.
+    let added = git.run(&["add", "-A", "--ignore-errors", "--", "."]).await;
     added.map_err(naming_nested)?;
     Ok(submodules)
 }
 
-/// The error of `git add` with the directory of a nested repository when that is the cause.
-fn naming_nested(error: Error) -> Error {
-    match &error {
-        Error::Git(message) => nested(message).map_or(error, Error::Nested),
-        _ => error,
+/// The error of `git add` with the directories of nested repositories when they are the cause.
+/// Otherwise its message, cut short when it is long.
+pub(super) fn naming_nested(error: Error) -> Error {
+    match error {
+        Error::Git(message) => match Nested::in_message(&message) {
+            Some(nested) => Error::Nested(nested),
+            None => Error::Git(shortened(message)),
+        },
+        other => other,
     }
 }
 
-/// The directory that `git add` refuses in `message` as a repository without a commit.
-fn nested(message: &str) -> Option<String> {
-    let (before, _) = message.rsplit_once("' does not have a commit checked out")?;
-    let name = before.lines().next_back()?.strip_prefix("error: '")?;
+/// `git add` has a line or two for each file that it cannot add. Of a long `message` these are the
+/// first lines and how many more there are. The causes go first: before them may be many warnings.
+fn shortened(message: String) -> String {
+    let count = message.lines().count();
+    if count <= NAMED {
+        return message;
+    }
+    let is_cause = |line: &&str| line.starts_with("error: ") || line.starts_with("fatal: ");
+    let (mut lines, others): (Vec<&str>, Vec<&str>) = message.lines().partition(is_cause);
+    lines.extend(others);
+    lines.truncate(NAMED);
+    format!("{}\n... more lines: {}", lines.join("\n"), count - NAMED)
+}
+
+/// The directories of [`Error::Nested`]: the first of them, and how many there are besides. It is
+/// written as the text for the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nested {
+    pub shown: Vec<String>,
+    pub more: usize,
+}
+
+impl Nested {
+    /// The directories that `git add` refuses in `message` as repositories without a commit.
+    fn in_message(message: &str) -> Option<Self> {
+        let mut found = message.lines().filter_map(refused_directory);
+        let shown: Vec<String> = found.by_ref().take(NAMED).collect();
+        let more = found.count();
+        (!shown.is_empty()).then_some(Self { shown, more })
+    }
+}
+
+/// The directory in a `line` of `git add` about a repository without a commit.
+fn refused_directory(line: &str) -> Option<String> {
+    let name = line.strip_prefix("error: '")?;
+    let name = name.strip_suffix("' does not have a commit checked out")?;
     Some(name.trim_end_matches('/').to_owned())
+}
+
+impl fmt::Display for Nested {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let ([only], 0) = (self.shown.as_slice(), self.more) {
+            return write!(
+                out,
+                "the directory {only} has a nested .git that is broken or has no commits, so Git \
+                 cannot put it into the patch; {only}/.git has to be removed or repaired in the copy"
+            );
+        }
+        write!(
+            out,
+            "these directories have a nested .git that is broken or has no commits, so Git cannot \
+             put them into the patch: {}",
+            self.shown.join(", ")
+        )?;
+        if self.more > 0 {
+            write!(out, ", and {} more", self.more)?;
+        }
+        out.write_str("; the .git of each of them has to be removed or repaired in the copy")
+    }
 }
 
 /// What is not in the patch of an agent.
