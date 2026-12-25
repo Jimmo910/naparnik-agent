@@ -69,7 +69,10 @@ async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
     let mut git = scripted(dir.path(), SLOW_GIT, &cancel);
     git.timeout = Duration::from_millis(100);
     let check = git.patch(b"patch", Step::Check).await.unwrap_err();
-    assert!(matches!(check, Error::Timeout(limit)) if limit == git.timeout, "{check}");
+    assert!(
+        matches!(check, Error::Timeout(limit) if limit == git.timeout),
+        "{check}"
+    );
     let write = git.patch(b"patch", Step::Apply).await.unwrap_err();
     assert!(write.to_string().contains("may have written"), "{write}");
     assert!(write.to_string().contains("git timed out"), "{write}");
