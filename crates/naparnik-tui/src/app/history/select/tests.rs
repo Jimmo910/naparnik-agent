@@ -42,6 +42,7 @@ impl Ui {
             uuid: "synthetic".into(),
             text: text.into(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         });
         ui
     }

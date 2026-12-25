@@ -21,6 +21,12 @@ pub(crate) const EXPORT_NEW: &str = "Начат новый диалог.";
 pub(crate) const EXPORT_USER: &str = "Вы";
 pub(crate) const EXPORT_ASSISTANT: &str = "Напарник";
 pub(crate) const EXPORT_CUT_ANSWER: &str = "Напарник (ответ прерван)";
+/// Of an answer taken from the saved conversation after a cut.
+pub(crate) const EXPORT_PERHAPS_CUT: &str = "Напарник (ответ может быть неполным)";
+
+/// Behind the last answer in the recap ([`super::AnswerEnd::note`]).
+pub(crate) const RECAP_CUT: &str = " (прервано)";
+pub(crate) const RECAP_PERHAPS_CUT: &str = " (может быть неполным)";
 
 /// A file attached to a message, where past messages are shown. `address`: its path, or an address
 /// of the editor.

@@ -758,6 +758,7 @@ mod tests {
             uuid: "synthetic".to_owned(),
             text: "replacement".to_owned(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }));
         app.handle(AppInput::Engine(Event::TurnCompleted {
             last_message_uuid: None,
@@ -876,6 +877,7 @@ mod tests {
             uuid: "synthetic".to_owned(),
             text: text.to_owned(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }));
         app.handle(AppInput::Engine(Event::TurnCompleted {
             last_message_uuid: None,

@@ -256,15 +256,11 @@ pub fn recap_text(journal: &Journal) -> String {
         ));
     }
     if let Some(answer) = &recap.assistant_text {
-        let cut = if recap.answer_cut {
-            text::RECAP_CUT
-        } else {
-            ""
-        };
         out.push_str(&format!(
-            "  {} {}{cut}\n",
+            "  {} {}{}\n",
             text::RECAP_ASSISTANT,
-            one_line(answer, RECAP_ASSISTANT_CHARS)
+            one_line(answer, RECAP_ASSISTANT_CHARS),
+            recap.answer_end.note()
         ));
     }
     out
@@ -396,6 +392,7 @@ mod tests {
                 uuid: "a".into(),
                 text: t.into(),
                 tool_calls: Vec::new(),
+                perhaps_cut: false,
             },
         };
         let journal = Journal {

@@ -7,7 +7,10 @@
 //! The service saves an unfinished answer too, and nothing in it says so. An answer whose calls are
 //! whole is gone on from. One of text alone may be cut: it is shown and the next message goes under
 //! it, but the user is told so and the turn ends with the error, as an answer that nobody knows to be
-//! whole must not count as done.
+//! whole must not count as done. Its event has the mark `perhaps_cut`, for the history.
+//!
+//! After an error of the service itself nothing is asked, but what has been shown of the answer is
+//! kept and its place remembered too.
 
 mod text;
 
@@ -48,6 +51,11 @@ impl Sent {
 
     pub(super) fn begun(&self) -> Option<&String> {
         self.begun.as_ref()
+    }
+
+    /// An answer has begun and is not finished.
+    fn has_begun(&self) -> bool {
+        self.begun.is_some() || !self.shown.is_empty()
     }
 
     /// The server calls this message accepted, if it was sent under `leaf` and nothing of the
@@ -143,6 +151,10 @@ impl State {
     ) -> Result<(), Stop> {
         let cut = matches!(error, ApiError::Network { .. } | ApiError::Timeout { .. });
         if !cut || sent.message.no_generate {
+            // The service may keep a part of an answer that ended with an error of its own too.
+            if sent.has_begun() {
+                self.remember_stop(&sent);
+            }
             return Err(error.into());
         }
         let backend = Arc::clone(&self.backend);
@@ -155,10 +167,14 @@ impl State {
         };
         let taken = !events.is_empty();
         for event in events {
-            if let StreamEvent::AssistantMessage(answer) = &event {
-                self.show_rest(&std::mem::take(&mut sent.shown), &answer.text);
+            match self.tools.with_real_names(event) {
+                StreamEvent::AssistantMessage(answer) => {
+                    self.show_rest(&std::mem::take(&mut sent.shown), &answer.text);
+                    let perhaps_cut = answer.tool_calls.is_empty();
+                    self.on_answer(answer, perhaps_cut);
+                }
+                event => self.on_stream_event(event),
             }
-            self.on_stream_event(self.tools.with_real_names(event));
         }
         self.sync_state();
         if !taken {

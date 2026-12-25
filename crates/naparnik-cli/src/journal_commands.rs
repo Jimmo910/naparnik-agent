@@ -171,6 +171,7 @@ mod tests {
                 uuid: "a".into(),
                 text: answer.into(),
                 tool_calls: Vec::new(),
+                perhaps_cut: false,
             })
             .unwrap();
         writer.path().unwrap().to_path_buf()

@@ -88,6 +88,7 @@ fn write_session(
             uuid: format!("a{i}"),
             text: format!("answer to {text}"),
             tool_calls: vec![],
+            perhaps_cut: false,
         })
         .unwrap();
     }
@@ -184,6 +185,7 @@ fn deltas_and_non_journal_ops_are_not_written() {
         uuid: "a1".into(),
         text: "итог".into(),
         tool_calls: vec![],
+        perhaps_cut: false,
     })
     .unwrap();
     for op in [
@@ -344,6 +346,7 @@ fn reader_returns_header_records_and_the_last_state() {
         uuid: "a1".into(),
         text: String::new(),
         tool_calls: vec![call.clone()],
+        perhaps_cut: false,
     })
     .unwrap();
     w.state(&state(Some("conv"), Some("second"))).unwrap();
@@ -365,6 +368,7 @@ fn reader_returns_header_records_and_the_last_state() {
                     uuid: "a1".into(),
                     text: String::new(),
                     tool_calls: vec![call],
+                    perhaps_cut: false,
                 },
             },
         ]
@@ -570,6 +574,7 @@ fn recap_has_the_last_three_user_messages_and_the_last_assistant_text() {
         uuid: "a9".into(),
         text: " ".into(),
         tool_calls: vec![],
+        perhaps_cut: false,
     })
     .unwrap();
     let r = recap(&read_journal(&path).unwrap());
@@ -588,7 +593,7 @@ fn recap_has_the_last_three_user_messages_and_the_last_assistant_text() {
         Recap {
             user_messages: vec!["only".into()],
             assistant_text: None,
-            answer_cut: false,
+            answer_end: AnswerEnd::Whole,
         }
     );
     assert_eq!(j.summary(day(0)).turns, 1);
@@ -627,12 +632,43 @@ fn a_cut_answer_is_kept_for_the_recap_and_the_export() {
     assert!(journal.warnings.is_empty(), "{:?}", journal.warnings);
     let last = recap(&journal);
     assert_eq!(last.assistant_text.as_deref(), Some("Нача"));
-    assert!(last.answer_cut);
+    assert_eq!(last.answer_end, AnswerEnd::Cut);
     let exported = markdown(&journal);
     assert!(
         exported.ends_with("## Напарник (ответ прерван)\n\nНача\n"),
         "{exported}"
     );
+}
+
+/// The mark is a field of the event: a journal without it is read as before.
+#[test]
+fn an_answer_that_may_be_cut_is_marked_in_the_recap_and_the_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p")).unwrap();
+    let path = w.path().unwrap().to_path_buf();
+    let line = |mark: &str| {
+        let event = r#""type":"assistant_message","uuid":"a1","text":"Ответ","tool_calls":[]"#;
+        format!("{{\"ts\":\"2026-12-18T10:20:30.045Z\",\"event\":{{{event}{mark}}}}}\n")
+    };
+    w.event(&Event::UserMessage { text: "q".into() }).unwrap();
+    let begin = fs::read_to_string(&path).unwrap();
+    for (mark, end, heading) in [
+        ("", AnswerEnd::Whole, "## Напарник\n\nОтвет\n"),
+        (
+            r#","perhaps_cut":true"#,
+            AnswerEnd::PerhapsCut,
+            "## Напарник (ответ может быть неполным)\n\nОтвет\n",
+        ),
+    ] {
+        fs::write(&path, format!("{begin}{}", line(mark))).unwrap();
+        let journal = read_journal(&path).unwrap();
+        assert_eq!(journal.records.len(), 2, "{:?}", journal.warnings);
+        let last = recap(&journal);
+        assert_eq!(last.assistant_text.as_deref(), Some("Ответ"));
+        assert_eq!(last.answer_end, end);
+        let exported = markdown(&journal);
+        assert!(exported.ends_with(heading), "{exported}");
+    }
 }
 
 /// No state line follows a cut answer: the lists must find the one before it.
@@ -882,6 +918,7 @@ fn a_summary_of_a_long_journal_reads_only_its_head_and_tail() {
             uuid: format!("a{i}"),
             text: answer.clone(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         })
         .unwrap();
     }

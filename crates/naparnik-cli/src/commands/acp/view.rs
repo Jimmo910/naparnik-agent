@@ -419,6 +419,7 @@ mod tests {
             uuid: "a1".into(),
             text: "целиком".into(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         };
         let cut = [
             Event::TurnInterrupted,

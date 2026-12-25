@@ -492,6 +492,7 @@ mod tests {
                     uuid: "a".into(),
                     text: "ответ".into(),
                     tool_calls: Vec::new(),
+                    perhaps_cut: false,
                 }),
                 event(Event::UserMessage {
                     text: "второй\nстрокой".into(),

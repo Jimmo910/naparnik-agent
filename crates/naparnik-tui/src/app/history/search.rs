@@ -365,6 +365,7 @@ mod tests {
             uuid: "synthetic".to_owned(),
             text: text.to_owned(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }));
         app.find_transcript("needle");
         let at = Instant::now();
@@ -400,6 +401,7 @@ mod tests {
             text: "| Left | Right |\n| --- | --- |\n| one two three four five six seven needle | needle |"
                 .to_owned(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }));
         app.find_transcript("needle");
         let at = Instant::now();
@@ -427,6 +429,7 @@ mod tests {
             uuid: "synthetic".to_owned(),
             text: "intro words before **Unicode 東京** match".to_owned(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }));
         app.find_transcript("東京");
         for width in [50, 22, 32] {

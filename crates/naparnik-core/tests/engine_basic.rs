@@ -73,7 +73,8 @@ async fn plain_answer() {
             Event::AssistantMessage {
                 uuid: "a1".into(),
                 text: "Готово.".into(),
-                tool_calls: vec![]
+                tool_calls: vec![],
+                perhaps_cut: false,
             },
             Event::Budget {
                 sliding_5h_percent: 12.5,
@@ -155,7 +156,8 @@ async fn one_client_tool_round() {
             id: "c1".into(),
             name: "read_file".into(),
             arguments: r#"{"path":"a.txt"}"#.into()
-        }]
+        }],
+        perhaps_cut: false,
     }));
     assert!(events.contains(&Event::ToolCallStarted {
         call_id: "c1".into(),

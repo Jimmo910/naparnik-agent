@@ -113,6 +113,7 @@ mod tests {
             uuid: "a".into(),
             text: "- a\n  - b\n    - c\n\n> d\n\n| x | y |\n|---|---|\n| 1 | 2 |\n".into(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         }));
         call(&mut app, "1", Some(CallStatus::Ok));
         call(&mut app, "2", Some(CallStatus::Error));

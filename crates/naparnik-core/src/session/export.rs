@@ -58,8 +58,17 @@ fn is_call(event: &Event) -> bool {
 fn event_block(event: &Event) -> Option<String> {
     match event {
         Event::UserMessage { text } => Some(said(text::EXPORT_USER, shown(text))),
-        Event::AssistantMessage { text, .. } if !text.trim().is_empty() => {
-            Some(said(text::EXPORT_ASSISTANT, text))
+        Event::AssistantMessage {
+            text: answer,
+            perhaps_cut,
+            ..
+        } if !answer.trim().is_empty() => {
+            let who = if *perhaps_cut {
+                text::EXPORT_PERHAPS_CUT
+            } else {
+                text::EXPORT_ASSISTANT
+            };
+            Some(said(who, answer))
         }
         Event::ToolCallStarted {
             name,
@@ -207,6 +216,7 @@ mod tests {
             uuid: "a".into(),
             text: text.into(),
             tool_calls: Vec::new(),
+            perhaps_cut: false,
         })
     }
 

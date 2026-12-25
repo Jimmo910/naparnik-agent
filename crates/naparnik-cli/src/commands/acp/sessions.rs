@@ -117,7 +117,7 @@ struct Replay {
     calls: HashMap<String, usize>,
     /// How many updates there were before the turn.
     before_turn: usize,
-    /// The turn has its note of a stop.
+    /// The turn has its note.
     noted: bool,
     /// The call whose plan the user has not approved or sent back.
     open_plan: Option<String>,
@@ -133,7 +133,7 @@ impl Replay {
                 self.open_plan = None;
             }
             // Leaving a plan stops the turn too: the call says so.
-            Event::TurnInterrupted if self.open_plan.is_none() => self.mark_stopped(),
+            Event::TurnInterrupted if self.open_plan.is_none() => self.note(text::STOPPED),
             Event::Question {
                 call_id: Some(call_id),
                 ..
@@ -144,8 +144,15 @@ impl Replay {
                 }
             }
             Event::UserMessage { text } => self.say(USER, &said(text)),
-            Event::AssistantMessage { text, .. } if !text.trim().is_empty() => {
-                self.say(AGENT, text);
+            Event::AssistantMessage {
+                text: answer,
+                perhaps_cut,
+                ..
+            } if !answer.trim().is_empty() => {
+                self.say(AGENT, answer);
+                if *perhaps_cut {
+                    self.note(text::PERHAPS_CUT);
+                }
             }
             Event::ToolCallStarted { call_id, .. } => {
                 if let Some(update) = update {
@@ -174,16 +181,16 @@ impl Replay {
         if !text.trim().is_empty() {
             self.say(AGENT, text);
         }
-        self.mark_stopped();
+        self.note(text::STOPPED);
     }
 
-    /// The note of a stop, one a turn. Nothing is said of a turn that shows nothing: it was stopped
-    /// before its message was sent. The line breaks are for a client that does not keep two
-    /// messages in a row apart.
-    fn mark_stopped(&mut self) {
+    /// The note of how the turn ended, one a turn. Nothing is said of a turn that shows nothing: it
+    /// was stopped before its message was sent. The line breaks are for a client that does not keep
+    /// two messages in a row apart.
+    fn note(&mut self, note: &str) {
         if !self.noted && self.updates.len() > self.before_turn {
             self.noted = true;
-            self.say(AGENT, &format!("\n\n> {}", text::STOPPED));
+            self.say(AGENT, &format!("\n\n> {note}"));
         }
     }
 

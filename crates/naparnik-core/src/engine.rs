@@ -74,8 +74,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use naparnik_api::{
-    ApiError, Budget, BudgetLimit, ConversationParams, ErrorKind, EventStream, OutgoingMessage,
-    Role, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
+    ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, EventStream,
+    OutgoingMessage, Role, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -1013,42 +1013,43 @@ impl State {
             StreamEvent::ServerToolProgress { name, .. } => self.emit(Event::ServerToolProgress {
                 name: name.unwrap_or_default(),
             }),
-            StreamEvent::AssistantMessage(m) => {
-                self.leaf = Some(m.uuid.clone());
-                self.pending = (!m.tool_calls.is_empty()).then(|| Pending {
-                    parent: m.uuid.clone(),
-                    calls: m.tool_calls.clone(),
-                    done: HashMap::new(),
-                    restored: false,
-                });
-                if let Some(usage) = &m.usage {
-                    let (used, max) = (
-                        usage.total_tokens.unwrap_or(0),
-                        m.max_context_length.unwrap_or(0),
-                    );
-                    self.last_usage = Some((used, max));
-                    self.update_compact_hold(used, max);
-                    self.emit(Event::usage(usage, m.max_context_length));
-                }
-                self.emit(Event::AssistantMessage {
-                    uuid: m.uuid,
-                    text: m.text,
-                    tool_calls: m
-                        .tool_calls
-                        .into_iter()
-                        .map(|c| ToolCallInfo {
-                            id: c.id,
-                            name: c.name,
-                            arguments: c.arguments,
-                        })
-                        .collect(),
-                });
-            }
+            StreamEvent::AssistantMessage(m) => self.on_answer(m, false),
             StreamEvent::Diagnostics(report) => self.on_diagnostics(&report),
             StreamEvent::AssistantStarted { .. }
             | StreamEvent::ToolCallDelta { .. }
             | StreamEvent::StreamError { .. } => {}
         }
+    }
+
+    /// `perhaps_cut`: as in [`Event::AssistantMessage`].
+    fn on_answer(&mut self, m: AssistantMessage, perhaps_cut: bool) {
+        self.leaf = Some(m.uuid.clone());
+        self.pending = (!m.tool_calls.is_empty()).then(|| Pending {
+            parent: m.uuid.clone(),
+            calls: m.tool_calls.clone(),
+            done: HashMap::new(),
+            restored: false,
+        });
+        if let Some(usage) = &m.usage {
+            let (used, max) = (
+                usage.total_tokens.unwrap_or(0),
+                m.max_context_length.unwrap_or(0),
+            );
+            self.last_usage = Some((used, max));
+            self.update_compact_hold(used, max);
+            self.emit(Event::usage(usage, m.max_context_length));
+        }
+        let info = |c: ToolCall| ToolCallInfo {
+            id: c.id,
+            name: c.name,
+            arguments: c.arguments,
+        };
+        self.emit(Event::AssistantMessage {
+            uuid: m.uuid,
+            text: m.text,
+            tool_calls: m.tool_calls.into_iter().map(info).collect(),
+            perhaps_cut,
+        });
     }
 
     /// Decides, asks about and runs the calls of one assistant message; returns the results in
