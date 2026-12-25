@@ -6,6 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -40,24 +41,43 @@ fn live_response_reflows_and_normal_exit_restores_the_console() {
     assert!(!serialized.contains("draft-keXep"));
 }
 
-/// The first frame is due 0.5 s after the answer; the other half is the margin of a slow runner.
+/// A start that waits for nothing shows its first frame sooner, one that waits for a server later.
 const FIRST_FRAME_MS: u64 = 1000;
+/// A busy computer may hold up one start; a wait of the program holds up every one.
+const ATTEMPTS: usize = 3;
 
+/// The API server takes connections and never answers: a start that waited for an answer would show no
+/// frame in the 10 s of the driver.
 #[test]
 fn the_session_appears_right_after_the_trust_answer() {
-    let server = MockServer::start();
-    let gate = Notify::new();
+    let silent = TcpListener::bind("127.0.0.1:0").expect("silent API server");
+    let url = format!("http://{}", silent.local_addr().expect("its address"));
     let tmp = tempfile::tempdir().expect("temporary ConPTY test root");
     for split in [false, true] {
-        let root = tmp.path().join(format!("split-{split}"));
-        fs::create_dir(&root).expect("root of one project");
-        for question in [true, false] {
-            let run = json!({
-                "startup": true, "question": question, "split": split, "limit": FIRST_FRAME_MS
-            });
-            passes(&root, &server.url(), &gate, &run);
-        }
+        let in_time = (1..=ATTEMPTS).any(|attempt| {
+            let root = tmp.path().join(format!("split-{split}-{attempt}"));
+            fs::create_dir(&root).expect("root of one project");
+            // The second start finds the answer of the first.
+            [true, false].into_iter().all(|question| {
+                let run = json!({"startup": true, "question": question, "split": split});
+                let log = passes(&root, &url, &Notify::new(), &run);
+                first_frame_ms(&log) <= FIRST_FRAME_MS
+            })
+        });
+        assert!(
+            in_time,
+            "split={split}: a first frame later than {FIRST_FRAME_MS} ms in each of {ATTEMPTS} attempts"
+        );
     }
+}
+
+/// The time of the first frame in the log of a "startup" run.
+fn first_frame_ms(log: &str) -> u64 {
+    let (_, rest) = log
+        .split_once("first session frame after ")
+        .expect("the driver tells the time of the first frame");
+    let (number, _) = rest.split_once(" ms").expect("milliseconds");
+    number.parse().expect("a number")
 }
 
 /// The trusted project's server never answers: its start is waited for, and the screen says so.
@@ -71,7 +91,9 @@ fn a_slow_mcp_server_is_named_while_the_start_waits_for_it() {
                   startup_timeout_sec = 2\n";
     fs::write(settings.join("settings_naparnik.toml"), silent).expect("project settings");
     let run = json!({"startup": true, "question": true, "notice": "MCP: silent"});
-    passes(tmp.path(), &server.url(), &Notify::new(), &run);
+    let log = passes(tmp.path(), &server.url(), &Notify::new(), &run);
+    // The same measure sees this wait of 2 s, so it would see one in the test above.
+    assert!(first_frame_ms(&log) > FIRST_FRAME_MS, "{log}");
 }
 
 /// The title of the window while no turn runs.
@@ -107,8 +129,8 @@ fn vim_of_git_edits_the_text_and_gives_it_back() {
     passes(tmp.path(), &server.url(), &Notify::new(), &run);
 }
 
-/// One run of the driver in a directory of its own below `root` passes.
-fn passes(root: &Path, url: &str, gate: &Notify, scenario: &Value) {
+/// One run of the driver in a directory of its own below `root` passes; its log.
+fn passes(root: &Path, url: &str, gate: &Notify, scenario: &Value) -> String {
     let work = tempfile::tempdir_in(root).expect("directory of one run");
     let output = drive(root, work.path(), url, gate, scenario);
     let log = fs::read(work.path().join("driver.log")).unwrap_or_default();
@@ -119,6 +141,7 @@ fn passes(root: &Path, url: &str, gate: &Notify, scenario: &Value) {
         output.as_ref().is_ok_and(ExitStatus::success),
         "ConPTY driver did not pass ({output:?}): {diagnostics}"
     );
+    diagnostics.into_owned()
 }
 
 fn expect_stream(server: &MockServer, gate: Arc<Notify>) {
