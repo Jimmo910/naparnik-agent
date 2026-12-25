@@ -38,7 +38,9 @@
 //! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
 //! --git-common-dir` and refuses unless the repository keeps its config and hooks in
 //! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
-//! by an earlier command).
+//! by an earlier command), on a disk of this computer and not through a link
+//! ([`naparnik_tools::git_place`]). Without the sandbox it also refuses a repository whose config
+//! includes another file, as the copies of a repository do.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -49,10 +51,11 @@ use crate::text as common;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
+use naparnik_tools::git_place;
 use naparnik_tools::git_program::{self, ProgramError};
 use naparnik_tools::git_settings::{
-    FIXED_SETTINGS, LIST_SETTINGS, NO_FETCH_ENV, SettingsError, check_in_force, check_length,
-    switched_off,
+    FIXED_SETTINGS, LIST_SETTINGS, NO_FETCH_ENV, SettingsError, check_in_force, check_includes,
+    check_length, switched_off,
 };
 
 mod text;
@@ -213,7 +216,8 @@ pub fn plain_diff_command(
 
 /// The `/diff` command for `git` (absolute) in `root`, the repository's filter drivers off
 /// ([`filter_overrides`]): under `sandbox` when it is active (the variables the sandbox hides
-/// are removed as for a command of the model), otherwise plain after [`check_common_dir`].
+/// are removed as for a command of the model), otherwise plain after [`check_common_dir`] and
+/// without an include in the repository's config ([`check_includes`]).
 /// `Err`: the message to print (refused by the sandbox, or a check).
 pub async fn diff_command(
     git: &Path,
@@ -221,18 +225,16 @@ pub async fn diff_command(
     sandbox: &CommandSandbox,
     show: Show,
 ) -> Result<tokio::process::Command, String> {
-    let overrides = filter_overrides(git, root, sandbox).await?;
+    let (overrides, listed) = checked_overrides(git, root, sandbox).await?;
     if sandbox.is_active() {
-        return match sandbox.prepare(&diff_argv(git, &overrides, show)) {
-            Prepared::Wrapped(argv) => Ok(wrapped_command(&argv, root, sandbox)),
-            Prepared::Refused(refusal) => Err(refusal.screen),
-            Prepared::Plain { .. } => {
-                check_common_dir(git, root).await?;
-                Ok(plain_diff_command(git, root, &overrides, show))
-            }
-        };
+        match sandbox.prepare(&diff_argv(git, &overrides, show)) {
+            Prepared::Wrapped(argv) => return Ok(wrapped_command(&argv, root, sandbox)),
+            Prepared::Refused(refusal) => return Err(refusal.screen),
+            Prepared::Plain { .. } => {}
+        }
     }
     check_common_dir(git, root).await?;
+    check_includes(listing(&listed)?).map_err(|error| refusal(&error))?;
     Ok(plain_diff_command(git, root, &overrides, show))
 }
 
@@ -248,11 +250,21 @@ pub async fn filter_overrides(
     root: &Path,
     sandbox: &CommandSandbox,
 ) -> Result<Vec<String>, String> {
+    let checked = checked_overrides(git, root, sandbox).await;
+    checked.map(|(overrides, _)| overrides)
+}
+
+/// [`filter_overrides`] with the second list.
+async fn checked_overrides(
+    git: &Path,
+    root: &Path,
+    sandbox: &CommandSandbox,
+) -> Result<(Vec<String>, Output), String> {
     let listed = settings_list(overrides_command(git, root, sandbox, &[])?).await?;
     let overrides = parse_overrides(&listed)?;
     let listed = settings_list(overrides_command(git, root, sandbox, &overrides)?).await?;
     check_overrides(&listed, &overrides)?;
-    Ok(overrides)
+    Ok((overrides, listed))
 }
 
 /// The output of an [`overrides_command`].
@@ -328,11 +340,16 @@ fn refusal(error: &SettingsError) -> String {
         let name: String = name.chars().take(SHOWN_NAME).collect();
         format!("{message} {}", sanitize(&name))
     };
+    let placed = |message: &str, place: &Path| naming(message, &place.display().to_string());
     match error {
-        // Only the copies of a repository refuse a filter that can be switched off, and an include.
-        SettingsError::Name(name) | SettingsError::Filter(name) | SettingsError::Include(name) => {
+        // Only the copies of a repository refuse a filter that can be switched off.
+        SettingsError::Name(name) | SettingsError::Filter(name) => {
             naming(text::REPL_DIFF_BAD_NAME, name)
         }
+        SettingsError::Include(file) => naming(text::REPL_DIFF_INCLUDE, file),
+        SettingsError::Elsewhere(place) => placed(text::REPL_DIFF_FOREIGN_COMMON_DIR, place),
+        SettingsError::Linked(file) => placed(text::REPL_DIFF_LINKED_SETTINGS, file),
+        SettingsError::Network(place) => placed(text::REPL_DIFF_NETWORK_SETTINGS, place),
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
         SettingsError::TooLong => text::REPL_DIFF_TOO_MANY_NAMES.to_owned(),
@@ -379,8 +396,9 @@ pub async fn start(
 }
 
 /// `Ok` when `git rev-parse --git-common-dir` in `root` names `<root>/.git` (compared
-/// canonical). Otherwise the config and hooks git would use come from elsewhere (a `commondir`
-/// file, a `.git` file, `GIT_DIR`/`GIT_COMMON_DIR`), and `/diff` does not run git there without
+/// canonical) and the config there is in a place of its own ([`git_place::check`]). Otherwise the
+/// config and hooks git would use come from elsewhere (a `commondir` file, a `.git` file, a link, a
+/// network drive, `GIT_DIR`/`GIT_COMMON_DIR`), and `/diff` does not run git there without
 /// a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
 pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
     let argv: Vec<String> = std::iter::once(git.display().to_string())
@@ -404,8 +422,10 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
     let named = String::from_utf8_lossy(&output.stdout);
     let common = root.join(named.trim_end_matches(['\n', '\r']));
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    if canonical(&common) == canonical(&root.join(".git")) {
-        Ok(())
+    let own = root.join(".git");
+    if canonical(&common) == canonical(&own) {
+        // Without a sandbox commands may write everywhere: no directory is closed to them.
+        git_place::check(root, &own, &own, &[]).map_err(|error| refusal(&error))
     } else {
         Err(format!(
             "{} {}",

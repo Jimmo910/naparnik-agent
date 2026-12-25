@@ -201,9 +201,11 @@ async fn settings_that_include_a_file_are_refused_by_its_name() {
     let place = Place::new();
     git(&place.project, &["config", "include.path", "../shared.cfg"]);
     let error = place.open("fix").await.unwrap_err().to_string();
-    for part in ["(include)", "~/.gitconfig", "Файл: ../shared.cfg"] {
+    for part in ["(include)", ".git/config", "Файл: ../shared.cfg"] {
         assert!(error.contains(part), "{part}: {error}");
     }
+    // The settings of the user are no place for a file of a repository.
+    assert!(!error.contains("~/.gitconfig"), "{error}");
 }
 
 /// `[sandbox] writable` of the user is known before the session: no git is taken from there.

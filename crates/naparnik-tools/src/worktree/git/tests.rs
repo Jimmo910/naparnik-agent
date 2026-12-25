@@ -12,8 +12,12 @@ use super::*;
 
 /// [`Git`] in `dir` with the batch file `script` for its program.
 fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<'a> {
-    let program = dir.join("git.cmd");
-    fs::write(&program, script).unwrap();
+    let path = dir.join("git.cmd");
+    fs::write(&path, script).unwrap();
+    let program = Program {
+        path,
+        closed: Vec::new(),
+    };
     Git {
         root: dir.to_owned(),
         index: None,

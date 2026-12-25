@@ -2,9 +2,9 @@
 //! repository as parent. Keep the id for explicit recovery after a crash.
 //! Like all linked Git worktrees these share repository metadata, including refs.
 //!
-//! `closed` in the functions here: directories that no Git is taken from, those that sandboxed commands
-//! may write and the original of a project that is itself a copy. The project and the directory of
-//! the copies are closed anyway.
+//! `closed` in the functions here: directories that no Git is taken from, nor the settings of a
+//! repository outside of a `.git`: those that sandboxed commands may write and the original of a
+//! project that is itself a copy. The project and the directory of the copies are closed anyway.
 mod git;
 mod litter;
 pub mod named;
@@ -14,7 +14,7 @@ mod tests;
 
 use crate::git_program::ProgramError;
 use crate::git_settings::SettingsError;
-use git::{Git, Step};
+use git::{Git, Program, Step};
 pub use litter::Litter;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -420,7 +420,7 @@ pub async fn apply(
 /// Whether all of an applied `patch` is there. Its files are new to the Git that applied it, so the
 /// settings are looked at again.
 async fn verify(
-    program: &Path,
+    program: &Program,
     project_root: &Path,
     patch: &[u8],
     cancel: &CancellationToken,

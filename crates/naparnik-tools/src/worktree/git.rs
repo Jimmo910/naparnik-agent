@@ -3,8 +3,8 @@ mod settings;
 
 use super::{Error, Result, utf8};
 use crate::command::git_output;
-use crate::git_program;
-use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV};
+use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
+use crate::{git_place, git_program};
 use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -19,10 +19,18 @@ pub(super) struct Git<'a> {
     /// For each command.
     pub timeout: Duration,
     /// From [`program`].
-    pub program: PathBuf,
+    pub program: Program,
     /// For `-c`, after [`settings::fixed`]. Without them Git reads the settings of the user.
     settings: Option<Vec<String>>,
     cancel: &'a CancellationToken,
+}
+
+/// The Git to start, with the directories that neither it nor the settings of a repository may be
+/// taken from: the project and those closed to [`program`].
+#[derive(Debug, Clone)]
+pub(super) struct Program {
+    path: PathBuf,
+    closed: Vec<PathBuf>,
 }
 
 /// What [`Git::patch`] does with a patch.
@@ -39,15 +47,16 @@ pub(super) enum Step {
 /// The Git for `project` and all its copies, by the rule of `/diff` ([`git_program::find`]): one in the
 /// project or in `closed` is an error. For a copy too it is looked for from the original: a program
 /// of the project is outside of the copy.
-pub(super) fn program(project: &Path, closed: &[PathBuf]) -> Result<PathBuf> {
+pub(super) fn program(project: &Path, closed: &[PathBuf]) -> Result<Program> {
     program_on(&SystemEnv.var("PATH").unwrap_or_default(), project, closed)
 }
 
-pub(super) fn program_on(path: &str, project: &Path, closed: &[PathBuf]) -> Result<PathBuf> {
+pub(super) fn program_on(path: &str, project: &Path, closed: &[PathBuf]) -> Result<Program> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| project.to_owned());
     let project = find_project_root(project);
-    let found = git_program::find(Some(path.as_ref()), &cwd, &project, closed);
-    Ok(found?)
+    let path = git_program::find(Some(path.as_ref()), &cwd, &project, closed)?;
+    let closed = [closed, &[project]].concat();
+    Ok(Program { path, closed })
 }
 
 /// `paths` of the repository as the input of a command with `-z --stdin`. With `./` in front, which
@@ -58,10 +67,11 @@ pub(super) fn names<'p>(paths: impl IntoIterator<Item = &'p str>) -> Vec<u8> {
 }
 
 impl<'a> Git<'a> {
-    /// Checks the settings that hold in `project`. They hold for this Git alone as long as nothing has
-    /// written files since: after a patch or a command it has to be opened again.
+    /// Checks the settings that hold in `project`, and that they lie where no command changes them.
+    /// They hold for this Git alone as long as nothing has written files since: after a patch or a
+    /// command it has to be opened again.
     pub async fn open(
-        program: &Path,
+        program: &Program,
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
@@ -70,7 +80,7 @@ impl<'a> Git<'a> {
             index: None,
             timeout: Duration::from_secs(120),
             settings: None,
-            program: program.to_owned(),
+            program: program.clone(),
             cancel,
         };
         let own = settings::of(&git.run(&LIST_SETTINGS).await?)?;
@@ -83,9 +93,23 @@ impl<'a> Git<'a> {
             }
         }
         git.root = git.line(&["rev-parse", "--show-toplevel"]).await?.into();
-        // Only now something is done with the files.
+        git.check_place().await?;
+        // The list of the settings in the places just checked. Only now something is done with the
+        // files.
         settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
         Ok(git)
+    }
+
+    /// Whether the settings of the repository lie where they may ([`git_place::check`]).
+    async fn check_place(&self) -> Result<()> {
+        let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
+        let dirs = self.line(&args).await?;
+        let two = dirs.split_once('\n').filter(|(_, own)| !own.contains('\n'));
+        // A line feed in a name.
+        let (common, own) = two.ok_or_else(|| SettingsError::Elsewhere(dirs.as_str().into()))?;
+        let [common, own] = [common, own].map(|dir| self.root.join(dir));
+        git_place::check(&self.root, &own, &common, &self.program.closed)?;
+        Ok(())
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {
@@ -143,7 +167,7 @@ impl<'a> Git<'a> {
     }
 
     async fn launch(&self, args: &[&str], input: Stdio) -> Result<Output> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = Command::new(&self.program.path);
         cmd.current_dir(&self.root).env_clear().stdin(input);
         for key in [
             "PATH",

@@ -11,6 +11,8 @@ use super::{Command, Error, Path, PathBuf, Repo, Result};
 use super::{apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
+mod places;
+
 /// What the protections of a copy need in the environment of the programs Git starts.
 const UNSET: &str = "GIT_CONFIG_PARAMETERS,GIT_CONFIG_GLOBAL,GIT_NO_LAZY_FETCH,GIT_ALLOW_PROTOCOL";
 

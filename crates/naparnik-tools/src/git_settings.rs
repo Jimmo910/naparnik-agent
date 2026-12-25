@@ -8,6 +8,7 @@
 //! that has them, shows [`check_in_force`] whether it has taken them.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// A partial clone gets missing objects from its remote by the settings of the repository. Git from
 /// 2.45.1 on (and the security releases of older versions) knows the first variable. The second
@@ -80,6 +81,16 @@ pub enum SettingsError {
     /// holds may change after the check.
     #[error("git settings: the repository includes {0}")]
     Include(String),
+    /// The repository keeps its settings in this directory ([`crate::git_place`]), or the way there
+    /// leads through this place.
+    #[error("git settings: they are not in the .git of the project but in {}", .0.display())]
+    Elsewhere(PathBuf),
+    /// A link in place of a file with settings.
+    #[error("git settings: {} is a link", .0.display())]
+    Linked(PathBuf),
+    /// The repository keeps its settings in this directory on a network drive.
+    #[error("git settings: they are on a network drive: {}", .0.display())]
+    Network(PathBuf),
     /// The repository sets `core.virtualfilesystem`.
     #[error("git settings: the repository sets core.virtualfilesystem")]
     VirtualFiles,
@@ -115,11 +126,14 @@ impl<'a> Entry<'a> {
         self.text.get(self.key().len() + 1..)
     }
 
-    /// Whether it includes another file, also under a condition. Git lists it in any case: when the
-    /// file is not there, and when the condition does not hold.
-    pub(crate) fn includes(&self) -> bool {
+    /// The refusal of an include of another file, also under a condition. Git lists it in any case:
+    /// when the file is not there, and when the condition does not hold.
+    pub(crate) fn include(&self) -> Option<SettingsError> {
         let key = self.key();
-        key == b"include.path" || (key.starts_with(b"includeif.") && key.ends_with(b".path"))
+        let includes =
+            key == b"include.path" || (key.starts_with(b"includeif.") && key.ends_with(b".path"));
+        let file = String::from_utf8_lossy(self.value().unwrap_or(key));
+        includes.then(|| SettingsError::Include(file.into_owned()))
     }
 
     fn sets_virtual_files(&self) -> bool {
@@ -186,6 +200,14 @@ pub fn switched_off(listing: &[u8]) -> Result<Vec<String>, SettingsError> {
         }
     }
     Ok(settings)
+}
+
+/// Refuses a repository whose settings include another file. `listing` is the output of
+/// [`LIST_SETTINGS`]. The user's own includes are no reason.
+pub fn check_includes(listing: &[u8]) -> Result<(), SettingsError> {
+    let listed = entries(listing)?;
+    let mut own = listed.iter().filter(|entry| !entry.of_user());
+    own.find_map(Entry::include).map_or(Ok(()), Err)
 }
 
 /// The settings that switch off `name` (`filter.<name>` or `hook.<name>`). A driver without commands

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::git::{Git, program};
+use super::git::{Git, Program, program};
 use super::{Error, REGISTRATIONS, Result, Source, fields, registration, utf8};
 
 /// Longer than for an agent's copy: a big dump on a slow disk, and nobody works meanwhile.
@@ -190,7 +190,7 @@ pub(super) async fn changes(git: &Git<'_>) -> Result<usize> {
 
 /// The worktree at `root`, and no other repository around it, with the Git of the original.
 pub(super) async fn open_copy<'a>(
-    program: &Path,
+    program: &Program,
     root: &Path,
     cancel: &'a CancellationToken,
 ) -> Result<Git<'a>> {

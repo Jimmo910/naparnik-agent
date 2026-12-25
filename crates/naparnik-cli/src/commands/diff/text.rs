@@ -13,6 +13,16 @@ pub const REPL_DIFF_FAILED: &str = "git завершился с кодом";
 /// Followed by the directory git named.
 pub const REPL_DIFF_FOREIGN_COMMON_DIR: &str = "/diff не запускает git без песочницы: настройки и \
      хуки этого репозитория лежат не в <проект>/.git, а в";
+/// Followed by the file that is a link.
+pub const REPL_DIFF_LINKED_SETTINGS: &str = "/diff не запускает git без песочницы: вместо файла с \
+     настройками репозитория стоит ссылка:";
+/// Followed by the directory.
+pub const REPL_DIFF_NETWORK_SETTINGS: &str =
+    "/diff не запускает git без песочницы: настройки репозитория лежат на сетевом диске:";
+/// Followed by the file.
+pub const REPL_DIFF_INCLUDE: &str = "/diff не запускает git без песочницы: настройки репозитория \
+     подключают другой файл (include), и он может измениться уже после проверки. Включите песочницу \
+     или, если вы доверяете репозиторию, посмотрите изменения командой git diff в терминале. Файл:";
 /// Followed by what git said.
 pub const REPL_DIFF_CHECK_FAILED: &str = "/diff не смог проверить каталог git репозитория:";
 /// Followed by `filter.<name>` or `hook.<name>`.

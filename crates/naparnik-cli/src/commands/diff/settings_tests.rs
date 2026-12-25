@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_tools::git_settings::{
-    KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING,
+    KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING, check_includes,
 };
 
 use super::tests::git;
@@ -305,6 +305,32 @@ async fn a_repository_with_virtual_files_is_refused() {
         let err = refused.expect_err("not refused");
         assert_eq!(err, text::REPL_DIFF_VIRTUAL_FILES);
     }
+}
+
+/// Without a sandbox, whether the file is there or not and whether the condition holds or not. An
+/// include of the user is followed.
+#[tokio::test]
+async fn an_include_of_the_repository_settings_is_refused() {
+    let r = changed();
+    let off = CommandSandbox::off();
+    fs::write(r.project.join("shared"), "[core]\n\tabbrev = 12\n").unwrap();
+    for (key, file) in [
+        ("include.path", "../shared"),
+        ("include.path", "none"),
+        ("includeIf.onbranch:none.path", "../shared"),
+    ] {
+        git(&r.project, &["config", key, file]);
+        for show in [Show::Patch, Show::Stat, Show::Untracked] {
+            let refused = diff_command(&r.git, &r.project, &off, show).await;
+            let err = refused.expect_err("not refused");
+            assert_eq!(err, format!("{} {file}", text::REPL_DIFF_INCLUDE));
+        }
+        git(&r.project, &["config", "--unset", key]);
+    }
+    let listed = b"global\0include.path\nshared\0local\0core.bare\nfalse\0";
+    assert_eq!(check_includes(listed), Ok(()));
+    let out = r.diff(Show::Stat, &r.mark("none")).await;
+    assert!(out.status.success(), "{}", diff_text(&out));
 }
 
 /// More names than git is sure to keep are a refusal.

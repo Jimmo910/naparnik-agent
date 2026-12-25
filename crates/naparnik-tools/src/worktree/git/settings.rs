@@ -69,14 +69,11 @@ fn refuse<'a, 'b: 'a>(mut listed: impl Iterator<Item = &'a Entry<'b>>) -> Result
 
 fn refusal(entry: &Entry<'_>) -> Option<SettingsError> {
     let key = entry.key();
-    let shown = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     if key.starts_with(b"filter.") {
-        return Some(SettingsError::Filter(shown(entry.driver().unwrap_or(key))));
+        let name = String::from_utf8_lossy(entry.driver().unwrap_or(key));
+        return Some(SettingsError::Filter(name.into_owned()));
     }
-    let file = entry.value().unwrap_or(key);
-    entry
-        .includes()
-        .then(|| SettingsError::Include(shown(file)))
+    entry.include()
 }
 
 /// A value of the repository is not passed on: Git reads it itself, and it takes no room here.

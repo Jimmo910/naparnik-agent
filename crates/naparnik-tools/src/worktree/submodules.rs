@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use super::git::{Git, names};
+use super::git::{Git, Program, names};
 use super::named::{changes, is_hidden, is_submodule, open_copy};
 use super::{Error, Result, fields, utf8};
 
@@ -252,7 +252,7 @@ async fn touched(git: &Git<'_>, submodule: &Submodule, cancel: &CancellationToke
 /// The submodules of the repository at `dir` when it has `commit` checked out without changes, also
 /// without files whose changes Git does not show.
 async fn clean_checkout(
-    program: &Path,
+    program: &Program,
     dir: &Path,
     commit: &str,
     cancel: &CancellationToken,
