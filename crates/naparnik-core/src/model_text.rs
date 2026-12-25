@@ -344,6 +344,16 @@ pub(crate) fn sandbox_git_symlink(path: &std::path::Path) -> String {
     )
 }
 
+/// The refusal when a `.git` file or a `commondir` cannot be read.
+pub(crate) fn sandbox_git_path_file(path: &std::path::Path) -> String {
+    format!(
+        "{} is not a regular file of at most 256 KiB that the program can read, so the sandbox \
+         does not know which git directory to protect and no sandboxed command runs while it is \
+         there. The user can replace it with a regular file holding one line, as git writes it",
+        path.display()
+    )
+}
+
 /// The refusal when a symlink inside a write root lies on the way to a protected path.
 pub(crate) fn sandbox_protected_symlink(path: &std::path::Path) -> String {
     format!(

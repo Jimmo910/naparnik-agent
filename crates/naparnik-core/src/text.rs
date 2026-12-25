@@ -508,16 +508,6 @@ pub(crate) fn sandbox_protected_path_gone(path: &std::path::Path) -> String {
         path.display()
     )
 }
-/// The refusal when a `.git` under the write roots is a symlink
-/// ([`crate::sandbox::SandboxError::GitSymlink`]).
-pub(crate) fn sandbox_git_symlink(path: &std::path::Path) -> String {
-    format!(
-        "{} - символическая ссылка: песочница Linux защищает каталог, на который она ведёт, но \
-         не саму ссылку (команда могла бы подменить её своим репозиторием); замените ссылку \
-         файлом .git с одной строкой \"gitdir: <каталог репозитория>\" или выключите песочницу",
-        path.display()
-    )
-}
 pub(crate) const SEATBELT_MISSING: &str = "нет программы sandbox-exec";
 pub(crate) const SEATBELT_PROBE_FAILED: &str = "sandbox-exec не запускает команды";
 pub(crate) const SEATBELT_PROFILE_REJECTED: &str =

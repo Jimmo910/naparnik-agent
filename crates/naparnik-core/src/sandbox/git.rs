@@ -24,7 +24,8 @@
 //!   everywhere). So every existing `.git` found by [`git_entries`] is bound read-only as a
 //!   whole (it is then also a mount point: renaming or removing it fails), including the
 //!   directories named by `gitdir:` and `commondir` inside write roots. A `.git` that is
-//!   a symlink refuses the command (the link itself cannot be mounted over).
+//!   a symlink refuses the command (the link itself cannot be mounted over), and so does a
+//!   `.git` file or `commondir` the program cannot read ([`SandboxError::GitPathFile`]).
 //!   Git commands that write the repository (`add`,
 //!   `commit`, `checkout`) fail in the sandbox on Linux; reading works. Not prevented on Linux:
 //!   a new `.git` where there was none, at the project root too, or a directory made a bare
@@ -41,6 +42,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{SandboxError, ScanLimits, git_config};
+
+pub(super) mod text;
 
 /// The name of a git directory (or of a `gitdir:` file).
 pub const GIT_DIR: &str = ".git";
@@ -91,7 +94,9 @@ pub const GIT_KEEP_TREES: &[&str] = &["refs", "logs"];
 /// Past `limits.max_entries` directory entries the result is an error: the caller refuses the
 /// sandbox rather than run the command with a repository left writable. So it is for a `.git`
 /// that is a symlink ([`SandboxError::GitSymlink`]): bwrap can bind its target but not the
-/// link, which a command could replace with a repository of its own.
+/// link, which a command could replace with a repository of its own. And so it is for a `.git`
+/// file or a `commondir` that is not a regular file the program can read, of at most 256 KiB
+/// ([`SandboxError::GitPathFile`]).
 pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
     let mut seen = 0usize;
@@ -121,7 +126,7 @@ pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>
                 if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
                     return Err(SandboxError::GitSymlink(path));
                 }
-                for target in git_paths(&path) {
+                for target in git_paths(&path)? {
                     if !found.contains(&target) {
                         found.push(target);
                     }
@@ -183,12 +188,18 @@ pub fn head_dirs(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, 
 }
 
 /// The entry itself, the worktree's own directory and its common directory. Each backend
-/// decides which of these paths are in its write roots.
-fn git_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
-    const PATH_FILE_MAX: u64 = 4096;
-    let own = git_config::gitfile_dir(path, PATH_FILE_MAX);
-    let common = git_config::common_dir(own.as_deref().unwrap_or(path), PATH_FILE_MAX);
-    fs::canonicalize(path).into_iter().chain(own).chain(common)
+/// decides which of these paths are in its write roots. An error: the `.git` file or `commondir`
+/// is not one the sandbox can read ([`SandboxError::GitPathFile`]).
+fn git_paths(path: &Path) -> Result<impl Iterator<Item = PathBuf>, SandboxError> {
+    let own = if path.is_dir() {
+        None
+    } else {
+        git_config::gitfile_dir(path).map_err(|_| SandboxError::GitPathFile(path.to_path_buf()))?
+    };
+    let git = own.as_deref().unwrap_or(path);
+    let common = git_config::common_dir(git)
+        .map_err(|_| SandboxError::GitPathFile(git.join(git_config::COMMON_DIR)))?;
+    Ok(fs::canonicalize(path).into_iter().chain(own).chain(common))
 }
 
 #[cfg(test)]
@@ -278,14 +289,21 @@ mod tests {
         assert_eq!(scan(&[module, tree]), expected);
     }
 
-    #[test]
-    fn only_one_short_line_naming_a_directory_counts_as_commondir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(tmp.path()).unwrap();
-        let project = base.join("project");
+    /// `project/.git` (returned) beside a directory `project/store`.
+    fn project_with_store(base: &Path) -> (PathBuf, PathBuf) {
+        let project = fs::canonicalize(base).unwrap().join("project");
         let git = project.join(".git");
         fs::create_dir_all(&git).unwrap();
         fs::create_dir(project.join("store")).unwrap();
+        (project, git)
+    }
+
+    /// The directory git takes from `commondir` is found: all line ends at the end are dropped,
+    /// the path ends at a NUL, the length of the file does not matter up to the limit.
+    #[test]
+    fn commondir_is_read_as_git_reads_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, git) = project_with_store(tmp.path());
         fs::write(project.join("file"), "x").unwrap();
         let scan = |text: &str| {
             fs::write(git.join("commondir"), text).unwrap();
@@ -294,16 +312,85 @@ mod tests {
         for text in [
             "",
             "\n",
+            "\0../store",
             "../missing",
             "../file",
-            "../store\n\n",
             "../store\nother",
         ] {
             assert_eq!(scan(text), std::slice::from_ref(&git), "{text:?}");
         }
-        let huge = format!("../store{}\n", " ".repeat(8192));
-        assert_eq!(scan(&huge), std::slice::from_ref(&git));
-        assert_eq!(scan("../store\r\n"), [git, project.join("store")]);
+        let found = [git.clone(), project.join("store")];
+        let long = format!("../store{}", "\n".repeat(8192));
+        for text in [
+            "../store",
+            "../store\n",
+            "../store\r\n",
+            "../store\n\n",
+            "../store\n\r\n",
+            "../store\0x",
+            "../store\0x\n",
+            long.as_str(),
+        ] {
+            assert_eq!(scan(text), found, "{text:?}");
+        }
+    }
+
+    /// A line end inside the name of the common directory and a space at its end are part of it.
+    #[cfg(unix)]
+    #[test]
+    fn line_ends_and_spaces_in_the_name_in_commondir_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, git) = project_with_store(tmp.path());
+        let common = project.join("two\nlines ");
+        fs::create_dir(&common).unwrap();
+        fs::write(git.join("commondir"), "../two\nlines \n").unwrap();
+        let found = git_entries(&[project], ScanLimits::default()).unwrap();
+        assert_eq!(found, [git, common]);
+    }
+
+    /// A `commondir` or a `.git` file past the limit, or a `commondir` that is no regular file,
+    /// refuses the command.
+    #[test]
+    fn a_git_path_file_that_cannot_be_read_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, git) = project_with_store(tmp.path());
+        let scan = || git_entries(std::slice::from_ref(&project), ScanLimits::default());
+        let refused = |path: &Path| Err(SandboxError::GitPathFile(path.to_path_buf()));
+        let ends = "\n".repeat(256 * 1024);
+        let commondir = git.join("commondir");
+
+        fs::write(&commondir, format!("../store{ends}")).unwrap();
+        assert_eq!(scan(), refused(&commondir));
+        fs::rename(&commondir, project.join("long")).unwrap();
+        fs::create_dir(&commondir).unwrap();
+        assert_eq!(scan(), refused(&commondir));
+        fs::rename(&commondir, project.join("directory")).unwrap();
+        assert_eq!(scan(), Ok(vec![git]), "control");
+
+        let entry = project.join("store/.git");
+        fs::write(&entry, format!("gitdir: ../.git{ends}")).unwrap();
+        assert_eq!(scan(), refused(&entry));
+    }
+
+    /// The same for a `commondir` that is a symlink or a FIFO; the FIFO is not waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_commondir_that_is_a_symlink_or_a_fifo_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, git) = project_with_store(tmp.path());
+        let commondir = git.join("commondir");
+        let refused = Err(SandboxError::GitPathFile(commondir.clone()));
+        let scan = || git_entries(std::slice::from_ref(&project), ScanLimits::default());
+
+        fs::write(project.join("path"), "../store\n").unwrap();
+        std::os::unix::fs::symlink("../path", &commondir).unwrap();
+        assert_eq!(scan(), refused);
+        fs::rename(&commondir, project.join("link")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&commondir)
+            .status();
+        assert!(made.unwrap().success());
+        assert_eq!(scan(), refused);
     }
 
     /// Directories holding an entry named `HEAD` (any case, a file or a symlink) outside
