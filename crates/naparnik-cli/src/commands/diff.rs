@@ -689,7 +689,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod console;
+mod console_tests;
 
 #[cfg(test)]
 mod real;

@@ -12,7 +12,7 @@ use super::{Show, diff_command, diff_text, resolve_git};
 #[test]
 fn a_filter_of_the_user_leaves_the_console_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
-    let test = "commands::diff::console::a_diff_in_this_console";
+    let test = "commands::diff::console_tests::a_diff_in_this_console";
     naparnik_testkit::check_console_is_left_alone(dir.path(), test).unwrap();
 }
 
