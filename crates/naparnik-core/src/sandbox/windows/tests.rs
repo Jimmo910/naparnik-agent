@@ -142,6 +142,32 @@ fn git_metadata_and_project_settings_stay_closed() {
     assert_eq!(plan.roots_of(&git).count(), 1);
 }
 
+#[test]
+fn the_common_directory_gets_the_git_rules_inside_a_write_root() {
+    let f = Fixture::new();
+    let common = f.base.join("cache/shared");
+    fs::create_dir_all(common.join("worktrees/topic")).unwrap();
+    fs::write(common.join("config"), "[core]\n").unwrap();
+    fs::write(common.join("worktrees/topic/commondir"), "../..\n").unwrap();
+    fs::write(
+        f.project().join(".git"),
+        "gitdir: ../../cache/shared/worktrees/topic\n",
+    )
+    .unwrap();
+    let inside = f.plan(&f.project(), &["cache"]).unwrap();
+    let config = common.join("config");
+    assert!(inside.protected.contains(&(config, Closed::Whole)));
+    assert!(inside.protected.contains(&(common.clone(), Closed::Name)));
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("config", common.join("config.worktree")).unwrap();
+    let outside = f.plan(&f.project(), &[]).unwrap();
+    assert_eq!(
+        outside.protected,
+        [(f.project().join(".git"), Closed::Whole)]
+    );
+}
+
 /// A write root inside another one, and the way to it, cannot be renamed by a command.
 #[test]
 fn a_nested_root_stays_in_its_place() {

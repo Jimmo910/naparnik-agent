@@ -22,9 +22,10 @@
 //! - bwrap (Linux) can only mount over paths that exist, and a mount point it creates stays in
 //!   the user's tree as an empty file or directory (an empty `commondir` would break git
 //!   everywhere). So every existing `.git` found by [`git_entries`] is bound read-only as a
-//!   whole (it is then also a mount point: renaming or removing it fails), a `gitdir:` file
-//!   with the directory it names; a `.git` that is a symlink refuses the command (the link
-//!   itself cannot be mounted over). Git commands that write the repository (`add`,
+//!   whole (it is then also a mount point: renaming or removing it fails), including the
+//!   directories named by `gitdir:` and `commondir` inside write roots. A `.git` that is
+//!   a symlink refuses the command (the link itself cannot be mounted over).
+//!   Git commands that write the repository (`add`,
 //!   `commit`, `checkout`) fail in the sandbox on Linux; reading works. Not prevented on Linux:
 //!   a new `.git` where there was none, at the project root too, or a directory made a bare
 //!   repository (a mount over a missing path would leave an empty `.git` or `HEAD` in the
@@ -35,12 +36,11 @@
 //!   calls run nothing a repository's config names (`/diff`: hooks, fsmonitor, filters, diff
 //!   drivers, submodules off), and the project root is found by the file system alone
 //!   (`config::find_project_root`: the nearest directory with a `.git`, git is not run).
-//!   Repositories in the system temp directory are neither searched nor watched.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{SandboxError, ScanLimits};
+use super::{SandboxError, ScanLimits, git_config};
 
 /// The name of a git directory (or of a `gitdir:` file).
 pub const GIT_DIR: &str = ".git";
@@ -83,8 +83,8 @@ pub const GIT_KEEP_DIRS: &[&str] = &["objects", "refs", "logs"];
 /// `HEAD` file (`refs/remotes/origin/HEAD`, the reflog) out of the `.git`.
 pub const GIT_KEEP_TREES: &[&str] = &["refs", "logs"];
 
-/// The existing `.git` entries (directories, or `gitdir:` files and the existing directory each
-/// names) under `roots`, canonical, sorted, without duplicates. Symlinks are not followed while
+/// The existing `.git` entries under `roots` and the directories named by `gitdir:` and
+/// `commondir`, canonical, sorted, without duplicates. Symlinks are not followed while
 /// walking; a `.git` directory is not entered (it is protected whole). A root inside another
 /// root is walked once.
 ///
@@ -121,7 +121,7 @@ pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>
                 if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
                     return Err(SandboxError::GitSymlink(path));
                 }
-                for target in fs::canonicalize(&path).into_iter().chain(gitdir_of(&path)) {
+                for target in git_paths(&path) {
                     if !found.contains(&target) {
                         found.push(target);
                     }
@@ -182,19 +182,13 @@ pub fn head_dirs(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, 
     Ok(found)
 }
 
-/// The longest `gitdir:` file read.
-const GITDIR_FILE_MAX: u64 = 4096;
-
-/// The directory a `.git` file names (`gitdir: <path>`, relative to the file's directory),
-/// canonical, when `path` is such a file and the directory exists.
-fn gitdir_of(path: &Path) -> Option<PathBuf> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > GITDIR_FILE_MAX {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    let named = text.strip_prefix("gitdir:")?.trim();
-    fs::canonicalize(path.parent()?.join(named)).ok()
+/// The entry itself, the worktree's own directory and its common directory. Each backend
+/// decides which of these paths are in its write roots.
+fn git_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
+    const PATH_FILE_MAX: u64 = 4096;
+    let own = git_config::gitfile_dir(path, PATH_FILE_MAX);
+    let common = git_config::common_dir(own.as_deref().unwrap_or(path), PATH_FILE_MAX);
+    fs::canonicalize(path).into_iter().chain(own).chain(common)
 }
 
 #[cfg(test)]
@@ -254,6 +248,62 @@ mod tests {
                 Err(SandboxError::GitSymlink(root.join("linked/.git")))
             );
         }
+    }
+
+    #[test]
+    fn a_submodule_and_its_worktree_share_one_git_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let module = base.join("main/lib");
+        let common = base.join("main/.git/modules/lib");
+        let own = common.join("worktrees/topic");
+        let tree = base.join("topic");
+        for dir in [&module, &own, &tree] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(module.join(".git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        fs::write(
+            tree.join(".git"),
+            "gitdir: ../main/.git/modules/lib/worktrees/topic\n",
+        )
+        .unwrap();
+        fs::write(own.join("commondir"), "../..\n").unwrap();
+
+        let scan = |roots: &[PathBuf]| git_entries(roots, ScanLimits::default()).unwrap();
+        let mut expected = vec![tree.join(".git"), own, common];
+        expected.sort();
+        assert_eq!(scan(std::slice::from_ref(&tree)), expected);
+        expected.push(module.join(".git"));
+        expected.sort();
+        assert_eq!(scan(&[module, tree]), expected);
+    }
+
+    #[test]
+    fn only_one_short_line_naming_a_directory_counts_as_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let project = base.join("project");
+        let git = project.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::create_dir(project.join("store")).unwrap();
+        fs::write(project.join("file"), "x").unwrap();
+        let scan = |text: &str| {
+            fs::write(git.join("commondir"), text).unwrap();
+            git_entries(std::slice::from_ref(&project), ScanLimits::default()).unwrap()
+        };
+        for text in [
+            "",
+            "\n",
+            "../missing",
+            "../file",
+            "../store\n\n",
+            "../store\nother",
+        ] {
+            assert_eq!(scan(text), std::slice::from_ref(&git), "{text:?}");
+        }
+        let huge = format!("../store{}\n", " ".repeat(8192));
+        assert_eq!(scan(&huge), std::slice::from_ref(&git));
+        assert_eq!(scan("../store\r\n"), [git, project.join("store")]);
     }
 
     /// Directories holding an entry named `HEAD` (any case, a file or a symlink) outside

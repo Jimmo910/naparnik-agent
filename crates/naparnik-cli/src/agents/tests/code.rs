@@ -505,6 +505,31 @@ fn the_original_keeps_its_files() {
     assert!(sandbox.policy().delete_deny.contains(&original));
 }
 
+/// The project is itself a linked worktree. Its copy names the same common directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_agent_protects_the_common_git_directory_of_the_project() {
+    use naparnik_core::sandbox::{ScanLimits, bwrap};
+
+    let tmp = repository();
+    let base = tmp.path().canonicalize().unwrap();
+    let main = base.join("proj");
+    let project = base.join("linked");
+    let copy = base.join("data/agents/copy");
+    git(&main, &["worktree", "add", "--detach", "../linked"]);
+    git(
+        &project,
+        &["worktree", "add", "--detach", "../data/agents/copy"],
+    );
+    let sandbox = real_sandbox(&base.join("config"), &base)(&copy, &project);
+    let policy = sandbox.policy();
+    assert_eq!(policy.git_roots, [copy]);
+    assert!(main.starts_with(&policy.temp_dir));
+    let mounts = bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
+    assert!(mounts.read_only.contains(&project));
+    assert!(mounts.read_only.contains(&main.join(".git")));
+}
+
 /// The command sandbox of the copy: the copy is writable, the original project is not and cannot
 /// be read either; git still works.
 #[cfg(unix)]
