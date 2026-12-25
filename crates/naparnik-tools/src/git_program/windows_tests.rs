@@ -83,3 +83,24 @@ fn a_marked_directory_without_installations_is_refused() {
     fs::write(shims.join(".mode"), "exe").unwrap();
     assert_eq!(look(), Err(ProgramError::Mise));
 }
+
+/// A directory the user has renamed is known by what mise writes into its mark. One of another program
+/// with a file of that name is not taken for it.
+#[test]
+fn a_directory_of_another_name_is_of_mise_only_by_the_text_of_its_mark() {
+    let layout = Layout::new();
+    let dir = layout.project.with_file_name("other").join("tools");
+    fs::create_dir_all(&dir).unwrap();
+    let git = dir.join(NAME);
+    fs::write(&git, "git").unwrap();
+    let project = &layout.project;
+    let look = || find(Some(dir.as_os_str()), project, project, &[]);
+    for text in ["", "release", "exe2"] {
+        fs::write(dir.join(".mode"), text).unwrap();
+        assert_eq!(look(), Ok(git.clone()), "{text}");
+    }
+    for mode in ["exe", "file", "hardlink", "symlink", "incomplete\n"] {
+        fs::write(dir.join(".mode"), mode).unwrap();
+        assert_eq!(look(), Err(ProgramError::Mise), "{mode}");
+    }
+}

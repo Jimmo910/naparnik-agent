@@ -82,12 +82,22 @@ fn is_mise(link: &Path, found: &Path) -> bool {
     is_copy || found.ends_with("mise") || found.ends_with("mise.exe")
 }
 
+/// What mise writes into the `.mode` of its directory of shims on Windows: how it has made them, or
+/// that it has not finished.
+const SHIM_MODES: [&str; 5] = ["exe", "file", "hardlink", "symlink", "incomplete"];
+
 /// mise marks its directory of shims with the file `.mode`. An older one has none, but the directory
-/// of the installations is beside it. Other programs keep a `shims` too, without either.
+/// of the installations is beside it. Other programs keep a `shims` too, without either. The user may
+/// give the directory of mise another name (`shims_dir`): then only the text of the mark tells it from
+/// a `.mode` of another program.
 fn is_shims_of_mise(dir: &Path) -> bool {
     let name = dir.file_name();
     let is_named = name.is_some_and(|name| name.eq_ignore_ascii_case("shims"));
-    dir.join(".mode").is_file() || (is_named && dir.with_file_name("installs").is_dir())
+    let mark = dir.join(".mode");
+    if is_named {
+        return mark.is_file() || dir.with_file_name("installs").is_dir();
+    }
+    std::fs::read_to_string(mark).is_ok_and(|mode| SHIM_MODES.contains(&mode.trim()))
 }
 
 /// Where an installation may have git; the first one there counts. Git for Windows has it in both

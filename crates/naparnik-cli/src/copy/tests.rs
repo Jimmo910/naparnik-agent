@@ -1,6 +1,7 @@
 use super::*;
 use naparnik_core::session::{JournalWriter, SessionMeta};
 use naparnik_tools::git_settings::SettingsError;
+use naparnik_tools::worktree::Nested;
 use serde_json::json;
 use std::process::Command;
 
@@ -253,10 +254,24 @@ fn an_untrusted_or_nested_repository_is_named_with_its_directory() {
     };
     assert!(untrusted.ends_with(command), "{untrusted}");
     assert!(!untrusted.contains("git init"), "{untrusted}");
-    let nested = text::no_worktree(&Error::Nested("lib/inner".to_owned()));
+    let nested = text::no_worktree(&nested_error(&["lib/inner"], 0));
     for part in ["lib/inner", "вложенный .git", "нет коммитов"] {
         assert!(nested.contains(part), "{part}: {nested}");
     }
+}
+
+fn nested_error(shown: &[&str], more: usize) -> Error {
+    let shown = shown.iter().map(|&it| it.to_owned()).collect();
+    Error::Nested(Nested { shown, more })
+}
+
+#[test]
+fn several_nested_repositories_are_all_named() {
+    let two = text::no_worktree(&nested_error(&["lib/a", "lib/b"], 0));
+    assert!(two.contains("в каталогах lib/a, lib/b есть"), "{two}");
+    assert!(!two.contains("и ещё"), "{two}");
+    let many = text::no_worktree(&nested_error(&["lib/a", "lib/b"], 3));
+    assert!(many.contains("lib/a, lib/b и ещё 3 есть"), "{many}");
 }
 
 /// A session without a copy works in such a repository, so the message is about copies and patches.

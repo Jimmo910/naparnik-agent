@@ -125,7 +125,10 @@ async fn a_nested_repository_without_a_commit_is_named() {
             fs::write(dir.join(".git/HEAD"), "ref: refs/heads/none\n").unwrap();
         }
         let refused = finish(&wt, &repo.token).await.map(|_| ());
-        let is_named = matches!(&refused, Err(Error::Nested(it)) if it == "новый dir/inner");
+        let is_named = matches!(
+            &refused,
+            Err(Error::Nested(it)) if it.shown == ["новый dir/inner"] && it.more == 0
+        );
         assert!(is_named, "{refused:?}");
         assert_eq!(fs::read(dir.join("work")).unwrap(), b"agent\n");
 
@@ -133,6 +136,35 @@ async fn a_nested_repository_without_a_commit_is_named() {
         fs::rename(dir.join(".git"), aside).unwrap();
         let patch = finish(&wt, &repo.token).await.unwrap();
         assert_eq!(patch.files[0].path, "новый dir/inner/work");
+        remove(&wt, &repo.token).await.unwrap();
+    }
+}
+
+/// All of them are in one refusal, so that they can be dealt with at once. Of many, the first are
+/// named and the others counted.
+#[tokio::test]
+async fn all_nested_repositories_without_a_commit_are_named_at_once() {
+    let repo = Repo::new();
+    for count in [2_usize, 10, 12] {
+        let wt = repo.create().await;
+        let names: Vec<String> = (0..count).map(|it| format!("новый {it:02}")).collect();
+        for name in &names {
+            let dir = wt.root().join(name);
+            fs::create_dir(&dir).unwrap();
+            git(&dir, &["init", "-q"]);
+            fs::write(dir.join("work"), "agent\n").unwrap();
+        }
+        let error = finish(&wt, &repo.token).await.map(|_| ()).unwrap_err();
+        let Error::Nested(nested) = &error else {
+            panic!("{error:?}");
+        };
+        let shown = count.min(10);
+        assert_eq!(nested.shown, names[..shown]);
+        assert_eq!(nested.more, count - shown);
+        // The text for the model has them too.
+        let said = error.to_string();
+        assert!(said.contains(&names[..shown].join(", ")), "{said}");
+        assert_eq!(said.contains("and 2 more"), count == 12, "{said}");
         remove(&wt, &repo.token).await.unwrap();
     }
 }
