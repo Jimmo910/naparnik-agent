@@ -9,8 +9,9 @@
 //!   terminal (under the macOS sandbox it also cannot open any terminal device).
 //! - Windows: `powershell -NoProfile -NonInteractive -Command …` (or `cmd /C` when
 //!   PowerShell cannot be spawned), or the program of [`Program::Argv`], inside a Job Object;
-//!   killing terminates the whole job. It has a console of its own without a window, so it cannot
-//!   change ours (font, code page, modes) or read its keys.
+//!   killing terminates the whole job. It has a console of its own without a window, so what it
+//!   does to its console (font, code page, modes) does not touch ours. Without the sandbox it
+//!   could still attach to ours on purpose.
 //! - Both: `KillOnDrop`, and a guard that kills the tree if the run future is dropped midway.
 //!
 //! stdout and stderr are the same OS pipe, so their order is exactly the order of the writes.
