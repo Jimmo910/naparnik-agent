@@ -177,7 +177,7 @@ fn a_repository_that_only_the_temporary_directory_holds_is_refused() {
     }
     // The project is that directory itself; the user has opened the one above; it is not open.
     assert_eq!(at(&main, &writable, std::slice::from_ref(&temp)), Ok(()));
-    let above = [temp.clone(), place.base.clone()];
+    let above = [temp.clone(), place.base];
     assert_eq!(at(&main, &above, &[]), Ok(()));
     assert_eq!(at(&main, &[project], &[]), Ok(()));
 }
