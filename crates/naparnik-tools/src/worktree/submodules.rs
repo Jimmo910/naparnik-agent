@@ -98,8 +98,24 @@ pub(super) async fn stage_the_rest(git: &Git<'_>) -> Result<Vec<Submodule>> {
         .partition(|submodule| is_replaced(&git.root.join(&submodule.path)));
     update(git, "--force-remove", &replaced).await?;
     update(git, PASS_BY, &submodules).await?;
-    git.run(&["add", "-A", "--", "."]).await?;
+    let added = git.run(&["add", "-A", "--", "."]).await;
+    added.map_err(naming_nested)?;
     Ok(submodules)
+}
+
+/// The error of `git add` with the directory of a nested repository when that is the cause.
+fn naming_nested(error: Error) -> Error {
+    match &error {
+        Error::Git(message) => nested(message).map_or(error, Error::Nested),
+        _ => error,
+    }
+}
+
+/// The directory that `git add` refuses in `message` as a repository without a commit.
+fn nested(message: &str) -> Option<String> {
+    let (before, _) = message.rsplit_once("' does not have a commit checked out")?;
+    let name = before.lines().next_back()?.strip_prefix("error: '")?;
+    Some(name.trim_end_matches('/').to_owned())
 }
 
 /// What is not in the patch of an agent.

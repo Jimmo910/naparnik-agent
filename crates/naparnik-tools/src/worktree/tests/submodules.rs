@@ -109,6 +109,34 @@ async fn another_commit_of_a_submodule_is_named() {
     }
 }
 
+/// Git takes a `.git` with a `HEAD` alone, or a new repository, for a nested one and finds no commit
+/// there. The directory is named and the work stays; without that `.git` there is a patch.
+#[tokio::test]
+async fn a_nested_repository_without_a_commit_is_named() {
+    let repo = Repo::new();
+    for is_whole in [false, true] {
+        let wt = repo.create().await;
+        let dir = wt.root().join("новый dir").join("inner");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("work"), "agent\n").unwrap();
+        if is_whole {
+            git(&dir, &["init", "-q"]);
+        } else {
+            fs::write(dir.join(".git/HEAD"), "ref: refs/heads/none\n").unwrap();
+        }
+        let refused = finish(&wt, &repo.token).await.map(|_| ());
+        let is_named = matches!(&refused, Err(Error::Nested(it)) if it == "новый dir/inner");
+        assert!(is_named, "{refused:?}");
+        assert_eq!(fs::read(dir.join("work")).unwrap(), b"agent\n");
+
+        let aside = repo.parent.join(format!("moved-{is_whole}"));
+        fs::rename(dir.join(".git"), aside).unwrap();
+        let patch = finish(&wt, &repo.token).await.unwrap();
+        assert_eq!(patch.files[0].path, "новый dir/inner/work");
+        remove(&wt, &repo.token).await.unwrap();
+    }
+}
+
 /// With this setting Git shows no change of the submodule at all.
 #[tokio::test]
 async fn another_commit_is_named_when_the_repository_ignores_the_submodule() {

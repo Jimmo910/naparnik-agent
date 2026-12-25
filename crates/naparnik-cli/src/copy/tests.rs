@@ -240,6 +240,25 @@ fn a_refusal_of_long_settings_names_what_to_shorten() {
     assert!(!message.contains("safe.directory"), "{message}");
 }
 
+#[test]
+fn an_untrusted_or_nested_repository_is_named_with_its_directory() {
+    let untrusted = text::no_worktree(&Error::Untrusted("/work/мой проект".into()));
+    for part in ["другому пользователю", "Если вы доверяете"] {
+        assert!(untrusted.contains(part), "{part}: {untrusted}");
+    }
+    let command = if cfg!(windows) {
+        "git config --global --add safe.directory \"/work/мой проект\""
+    } else {
+        "git config --global --add safe.directory '/work/мой проект'"
+    };
+    assert!(untrusted.ends_with(command), "{untrusted}");
+    assert!(!untrusted.contains("git init"), "{untrusted}");
+    let nested = text::no_worktree(&Error::Nested("lib/inner".to_owned()));
+    for part in ["lib/inner", "вложенный .git", "нет коммитов"] {
+        assert!(nested.contains(part), "{part}: {nested}");
+    }
+}
+
 /// A session without a copy works in such a repository, so the message is about copies and patches.
 #[test]
 fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {

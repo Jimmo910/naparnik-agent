@@ -3,7 +3,7 @@ mod settings;
 
 use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
-use crate::git_dirs::WorktreeSettings;
+use crate::git_dirs::{Refusal, WorktreeSettings};
 use crate::git_include::{Includes, Repository, TIME_LIMIT};
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
 use crate::{git_dirs, git_place, git_program};
@@ -257,7 +257,19 @@ impl<'a> Git<'a> {
         let output = self.launch(args, input(bytes)?).await?;
         match output.status.code() {
             Some(0 | 1) => Ok(output.stdout),
-            _ => Err(failure(&output.stderr)),
+            _ => Err(self.failure(&output.stderr)),
+        }
+    }
+
+    /// The error of a Git that has said `stderr`. Only while it looks for the repository itself does it
+    /// refuse one.
+    fn failure(&self, stderr: &[u8]) -> Error {
+        let looks = self.dirs.is_none();
+        let refusal = looks.then(|| git_dirs::refusal(stderr, &self.root));
+        match refusal.flatten() {
+            Some(Refusal::NotRepository) => Error::NotRepository,
+            Some(Refusal::Untrusted(directory)) => Error::Untrusted(directory),
+            None => failure(stderr),
         }
     }
 
@@ -288,7 +300,7 @@ impl<'a> Git<'a> {
         if output.status.success() {
             Ok(output.stdout)
         } else {
-            Err(failure(&output.stderr))
+            Err(self.failure(&output.stderr))
         }
     }
 

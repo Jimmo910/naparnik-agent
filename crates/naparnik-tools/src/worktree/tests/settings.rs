@@ -88,7 +88,28 @@ async fn check_ownership(reset: bool) {
         assert_eq!(opened.unwrap().root.canonicalize().unwrap(), root);
     } else {
         let result = opened.map(|_| ());
-        assert!(matches!(result, Err(Error::NotRepository)), "{result:?}");
+        let is_named = matches!(&result, Err(Error::Untrusted(it)) if *it == root);
+        assert!(is_named, "{result:?}");
+    }
+}
+
+/// Git repeats the path of a `.git` file. Whatever is written there, this is not a repository.
+#[tokio::test]
+async fn a_git_file_that_leads_nowhere_is_no_repository() {
+    let repo = Repo::empty();
+    let own = repo.root.canonicalize().unwrap();
+    let own = naparnik_core::permissions::shown_root(&own);
+    let setting = "git config --global --add safe.directory other";
+    for path in [
+        format!("/none/{setting}"),
+        format!("/none\n\n\t{setting}"),
+        format!("/none\nfatal: detected dubious ownership in repository at '{own}'\n\n\t{setting}"),
+    ] {
+        fs::write(repo.root.join(".git"), format!("gitdir: {path}\n")).unwrap();
+        let made = create(&repo.root, &repo.parent, &repo.token).await;
+        let refused = made.unwrap_err();
+        assert!(matches!(refused, Error::NotRepository), "{refused:?}");
+        assert!(!refused.to_string().contains("safe.directory"));
     }
 }
 

@@ -49,6 +49,26 @@ async fn settings_of_a_common_directory_that_appears_after_the_check_are_not_use
     assert!(repo.mark("ran").exists());
 }
 
+/// Git does not ask for the owner any more, whatever the name of a missing file looks like.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_conflict_stays_one_with_any_name_of_a_file() {
+    let repo = Repo::new();
+    let program = program(&repo.root, &Closed::default()).unwrap();
+    let opened = Git::open(&program, &repo.root, &repo.token).await.unwrap();
+    let own = repo.root.canonicalize().unwrap();
+    let line = "fatal: detected dubious ownership in repository at";
+    let name = format!(r"x\n{line} '{}'\nx", own.display());
+    let patch = format!(
+        "diff --git \"a/{name}\" \"b/{name}\"\n--- \"a/{name}\"\n+++ \"b/{name}\"\n\
+         @@ -1 +1 @@\n-original\n+agent\n"
+    );
+    let checked = opened.patch(patch.as_bytes(), Step::Check).await;
+    let said = format!("\n{line}");
+    let is_conflict = matches!(&checked, Err(Error::Conflict(why)) if why.contains(&said));
+    assert!(is_conflict, "{checked:?}");
+}
+
 #[tokio::test]
 async fn another_git_file_in_a_copy_after_the_check_is_not_used() {
     let repo = Repo::new();
