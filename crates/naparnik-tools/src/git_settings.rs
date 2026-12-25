@@ -1,0 +1,213 @@
+//! The settings of a repository name programs. What a git that the program starts itself is given so
+//! that they do not run: the filter drivers and the hooks of the settings switched off by name, and
+//! no fetch of missing objects.
+//!
+//! [`LIST_SETTINGS`] lists the settings, [`switched_off`] makes the `-c` settings of that list. A name
+//! may have any byte but a line feed and has to be passed back exactly, so the list is read as bytes.
+//! [`check_length`] looks at all the `-c` settings before git gets them. A second list, from a git
+//! that has them, shows [`check_in_force`] whether it has taken them.
+
+use std::collections::{HashMap, HashSet};
+
+/// A partial clone gets missing objects from its remote by the settings of the repository. Git from
+/// 2.45.1 on (and the security releases of older versions) knows the first variable. The second
+/// lists the protocols allowed, and git itself has none of that name.
+pub const NO_FETCH_ENV: [(&str, &str); 2] =
+    [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")];
+
+/// The `-c` setting for a git that does not know the first of [`NO_FETCH_ENV`]: `git fetch`, the
+/// only one to read it, refuses the value before it connects anywhere.
+pub const NO_FETCH_SETTING: &str = "fetch.parallel=-1";
+
+/// The `-c` setting that leaves the environment of what git starts as it is: on Windows git takes
+/// out the variables named here, by default this one alone. Other systems do not read it.
+pub const KEEP_ENV_SETTING: &str = "core.unsetenvvars=PERL5LIB";
+
+/// The git command for [`switched_off`]; it runs nothing. It lists the values too: some versions of
+/// git-lfs find extensions there. All settings, not `--get-regexp`, which depends on the locale.
+/// `--show-scope` needs git 2.26.
+pub const LIST_SETTINGS: [&str; 4] = ["config", "--null", "--show-scope", "--list"];
+
+/// How many bytes the `-c` settings of one git may take together ([`written`]). Git keeps them all in
+/// one variable, and systems limit its length. An ordinary repository needs a few hundred.
+const MAX_LENGTH: usize = 8_000;
+
+/// The scope of what `-c` sets.
+const COMMAND_SCOPE: &[u8] = b"command";
+
+/// The scopes of `--show-scope` that are the user's own. Any other is the repository's.
+const USER_SCOPES: [&[u8]; 3] = [b"global", b"system", COMMAND_SCOPE];
+
+/// The settings of git-lfs that only the user may give it: the programs of its extensions and the
+/// directory it writes to.
+const LFS_SETTINGS: [&str; 2] = ["lfs.extension.", "lfs.storage"];
+
+/// Why git is not to be started.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsError {
+    /// `filter.<name>` or `hook.<name>` that a `-c` option cannot name exactly: it is not UTF-8, or
+    /// has a `=`, where git ends the name.
+    #[error("git settings: {0} cannot be switched off by name")]
+    Name(String),
+    #[error("git settings: unexpected listing")]
+    Listing,
+    #[error("git settings: too many to switch off")]
+    TooLong,
+    /// The setting git has not taken.
+    #[error("git settings: {0} is not in force")]
+    NotInForce(String),
+}
+
+/// One setting of the list.
+struct Entry<'a> {
+    scope: &'a [u8],
+    /// The key, then the value after a line feed if there is one.
+    text: &'a [u8],
+}
+
+impl<'a> Entry<'a> {
+    fn of_user(&self) -> bool {
+        USER_SCOPES.contains(&self.scope)
+    }
+
+    fn key(&self) -> &'a [u8] {
+        let end = self.text.iter().position(|&byte| byte == b'\n');
+        &self.text[..end.unwrap_or(self.text.len())]
+    }
+
+    /// `filter.<name>` or `hook.<name>` of a key with such a name.
+    fn driver(&self) -> Option<&'a [u8]> {
+        let key = self.key();
+        let name = &key[..key.iter().rposition(|&byte| byte == b'.')?];
+        (name.starts_with(b"filter.") || name.starts_with(b"hook.")).then_some(name)
+    }
+
+    /// Whether git-lfs may take one of [`LFS_SETTINGS`] from it. Some versions read the list by
+    /// lines, and the oldest lower the case of all letters: of those outside ASCII only `U+0130`
+    /// becomes one of these names.
+    fn concerns_lfs(&self) -> bool {
+        self.text.split(|&byte| byte == b'\n').any(|line| {
+            let line = String::from_utf8_lossy(line).replace('\u{130}', "i");
+            let line = line.to_ascii_lowercase();
+            LFS_SETTINGS.iter().any(|start| line.starts_with(start))
+        })
+    }
+}
+
+fn entries(listing: &[u8]) -> Result<Vec<Entry<'_>>, SettingsError> {
+    if listing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listing = listing.strip_suffix(b"\0").ok_or(SettingsError::Listing)?;
+    let fields: Vec<&[u8]> = listing.split(|&byte| byte == 0).collect();
+    fields
+        .chunks(2)
+        .map(|pair| match *pair {
+            [scope, text] => Ok(Entry { scope, text }),
+            _ => Err(SettingsError::Listing),
+        })
+        .collect()
+}
+
+/// The settings (`<key>=<value>`, one for each `-c`) that switch off every filter driver and hook the
+/// repository defines, in the order of `listing`, the output of [`LIST_SETTINGS`]. A setting of `-c`
+/// is read last and wins.
+///
+/// The user's own stay on. But git-lfs, a filter of the user, takes [`LFS_SETTINGS`] from the
+/// repository: when there are any, the user's filters are switched off too.
+pub fn switched_off(listing: &[u8]) -> Result<Vec<String>, SettingsError> {
+    let entries = entries(listing)?;
+    let for_lfs = entries.iter().any(|it| !it.of_user() && it.concerns_lfs());
+    let mut seen = HashSet::new();
+    let mut settings = Vec::new();
+    for entry in &entries {
+        let Some(name) = entry.driver() else {
+            continue;
+        };
+        let kept = entry.of_user() && !(for_lfs && name.starts_with(b"filter."));
+        if !kept && seen.insert(name) {
+            settings.extend(off(name)?);
+        }
+    }
+    Ok(settings)
+}
+
+/// The settings that switch off `name` (`filter.<name>` or `hook.<name>`). A driver without commands
+/// filters nothing; `required` would make that an error.
+fn off(name: &[u8]) -> Result<Vec<String>, SettingsError> {
+    let name = std::str::from_utf8(name)
+        .ok()
+        .filter(|name| !name.contains('='))
+        .ok_or_else(|| SettingsError::Name(String::from_utf8_lossy(name).into_owned()))?;
+    let values: &[&str] = if name.starts_with("hook.") {
+        &["enabled=false"]
+    } else {
+        &["clean=", "smudge=", "process=", "required=false"]
+    };
+    Ok(values
+        .iter()
+        .map(|value| format!("{name}.{value}"))
+        .collect())
+}
+
+/// Refuses more `-c` settings than git is sure to keep. `settings` are all that one git gets, not
+/// only those of [`switched_off`].
+pub fn check_length<'a>(settings: impl IntoIterator<Item = &'a str>) -> Result<(), SettingsError> {
+    let length: usize = settings.into_iter().map(written).sum();
+    if length > MAX_LENGTH {
+        return Err(SettingsError::TooLong);
+    }
+    Ok(())
+}
+
+/// The bytes of `setting` as git writes it down: `'<key>'='<value>'` and a space, with four for a
+/// `'` or a `!`.
+fn written(setting: &str) -> usize {
+    let quoted = setting.bytes().filter(|it| matches!(it, b'\'' | b'!'));
+    setting.len() + 5 + 3 * quoted.count()
+}
+
+/// Whether git has taken `settings` (`<key>=<value>`, no key twice). `listing` is the output of
+/// [`LIST_SETTINGS`] of a git started with them. Each has to be the last of its key there and to come
+/// from `-c`, and whatever [`switched_off`] finds in this list has to be among them.
+pub fn check_in_force<'a>(
+    listing: &[u8],
+    settings: impl IntoIterator<Item = &'a str>,
+) -> Result<(), SettingsError> {
+    let last: HashMap<&[u8], Entry<'_>> = entries(listing)?
+        .into_iter()
+        .map(|entry| (entry.key(), entry))
+        .collect();
+    let settings: Vec<&str> = settings.into_iter().collect();
+    for &setting in &settings {
+        let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
+        let key = listed_key(key);
+        let text = format!("{key}\n{value}");
+        let taken = last
+            .get(key.as_bytes())
+            .is_some_and(|it| it.scope == COMMAND_SCOPE && it.text == text.as_bytes());
+        if !taken {
+            return Err(SettingsError::NotInForce(setting.to_owned()));
+        }
+    }
+    let left = switched_off(listing)?
+        .into_iter()
+        .find(|it| !settings.contains(&it.as_str()));
+    left.map_or(Ok(()), |it| Err(SettingsError::NotInForce(it)))
+}
+
+/// `key` as git lists it: the section and the last part in lower case, the name between them as it
+/// is.
+fn listed_key(key: &str) -> String {
+    let Some((section, rest)) = key.split_once('.') else {
+        return key.to_ascii_lowercase();
+    };
+    let section = section.to_ascii_lowercase();
+    match rest.rsplit_once('.') {
+        Some((name, last)) => format!("{section}.{name}.{}", last.to_ascii_lowercase()),
+        None => format!("{section}.{}", rest.to_ascii_lowercase()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

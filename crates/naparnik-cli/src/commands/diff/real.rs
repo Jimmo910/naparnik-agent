@@ -180,7 +180,7 @@ async fn filter_overrides_name_the_repository_drivers() {
     let err = filter_overrides(&r.git, &r.project, &off)
         .await
         .unwrap_err();
-    assert!(err.starts_with(text::REPL_DIFF_BAD_FILTER), "{err}");
+    assert!(err.starts_with(text::REPL_DIFF_BAD_NAME), "{err}");
 }
 
 /// With the sandbox active the `git config` of [`filter_overrides`] runs under it (the
@@ -191,9 +191,9 @@ async fn filter_overrides_run_under_the_sandbox() {
     let Some(sandbox) = sandbox(&r, "filter_overrides_run_under_the_sandbox") else {
         return;
     };
-    let cmd = overrides_command(&r.git, &r.project, &sandbox).unwrap();
+    let cmd = overrides_command(&r.git, &r.project, &sandbox, &[]).unwrap();
     assert_ne!(cmd.as_std().get_program(), r.git.as_os_str());
-    let plain = overrides_command(&r.git, &r.project, &CommandSandbox::off()).unwrap();
+    let plain = overrides_command(&r.git, &r.project, &CommandSandbox::off(), &[]).unwrap();
     assert_eq!(plain.as_std().get_program(), r.git.as_os_str());
     let overrides = filter_overrides(&r.git, &r.project, &sandbox)
         .await

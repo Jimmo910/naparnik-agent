@@ -14,10 +14,26 @@
 //! `.git/info/attributes`) cannot be switched off as a whole, and `git diff` runs the clean
 //! filter on changed files. So [`filter_overrides`] first lists (with `git config`, which runs
 //! nothing) every driver the repository's own config defines and switches each off by name with
-//! `-c`: that config may have been written by a sandboxed command (on Linux a command can create
-//! a `.git` where there was none), and `/diff` then runs nothing it names.
+//! `-c` ([`naparnik_tools::git_settings`]): that config may have been written by a sandboxed command
+//! (on Linux a command can create a `.git` where there was none), and `/diff` then runs nothing it
+//! names. A name that `-c` cannot carry exactly is a refusal, and so are more names than git is sure
+//! to keep. The list is then made once more with these options: `/diff` goes on only when git has
+//! taken every one of them.
 //! Drivers of the user's global config are kept (out of reach of sandboxed commands; git-lfs
-//! lives there). On top of that, when the session's sandbox is active git runs under
+//! lives there), unless the repository sets extensions or the storage of git-lfs. A driver of the
+//! user is a program of its own: which settings and files of the repository it reads is not up to
+//! `/diff`. The hooks a config names itself
+//! (`hook.<name>.command`, git 2.54 and later) are
+//! not files, `core.hooksPath` does not concern them, and `git diff` may refresh the index, which
+//! has a hook: they are switched off by name in the same way.
+//!
+//! Nothing is fetched: in a partial clone git would get missing objects from the remote by the
+//! settings of the repository (`core.sshCommand`, a credential helper). [`DIFF_ENV`] switches
+//! that off, and for a git before 2.45.1, which may not know `GIT_NO_LAZY_FETCH`, a value of
+//! `fetch.parallel` that `git fetch` refuses ends it before it connects anywhere. What git starts
+//! gets these variables and options too ([`KEEP_ENV_SETTING`]).
+//!
+//! On top of that, when the session's sandbox is active git runs under
 //! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
 //! --git-common-dir` and refuses unless the repository keeps its config and hooks in
 //! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
@@ -28,14 +44,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use crate::text;
+use crate::text as common;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
+use naparnik_tools::git_settings::{
+    KEEP_ENV_SETTING, LIST_SETTINGS, NO_FETCH_ENV, NO_FETCH_SETTING, SettingsError, check_in_force,
+    check_length, switched_off,
+};
+
+mod text;
 
 /// The arguments of `git` for `/diff`, in this order ([`filter_overrides`] go between the
 /// [`GIT_OPTIONS`] and `diff`).
-pub const DIFF_ARGS: [&str; 12] = [
+pub const DIFF_ARGS: [&str; 16] = [
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -43,6 +65,10 @@ pub const DIFF_ARGS: [&str; 12] = [
     "core.hooksPath=/dev/null",
     "-c",
     "safe.bareRepository=explicit",
+    "-c",
+    NO_FETCH_SETTING,
+    "-c",
+    KEEP_ENV_SETTING,
     "diff",
     "--stat",
     "--no-ext-diff",
@@ -78,11 +104,13 @@ pub enum Show {
     Untracked,
 }
 
-/// The environment `git` gets on top of the inherited one (without `NAPARNIK_*`).
-pub const DIFF_ENV: [(&str, &str); 3] = [
+/// The environment `git` gets on top of the inherited one (without `NAPARNIK_*` and `GIT_CONFIG`).
+pub const DIFF_ENV: [(&str, &str); 5] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_PAGER", "cat"),
+    NO_FETCH_ENV[0],
+    NO_FETCH_ENV[1],
 ];
 
 /// The file names `git` may have on this OS.
@@ -135,11 +163,12 @@ pub fn resolve_git(
     Err(text::REPL_DIFF_NO_GIT.to_owned())
 }
 
-/// The options before the subcommand of every git call of `/diff` (the first seven of
+/// The options before the subcommand of every git call of `/diff` (the first eleven of
 /// [`DIFF_ARGS`]). `safe.bareRepository=explicit`: git does not take a directory
 /// for a bare repository unless told so, so a bare repository a command planted at the project
-/// root (its `config` naming programs) is refused, not used.
-const GIT_OPTIONS: [&str; 7] = [
+/// root (its `config` naming programs) is refused, not used. [`NO_FETCH_SETTING`]: nothing is
+/// fetched. [`KEEP_ENV_SETTING`]: what git starts gets the same environment.
+const GIT_OPTIONS: [&str; 11] = [
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -147,7 +176,14 @@ const GIT_OPTIONS: [&str; 7] = [
     "core.hooksPath=/dev/null",
     "-c",
     "safe.bareRepository=explicit",
+    "-c",
+    NO_FETCH_SETTING,
+    "-c",
+    KEEP_ENV_SETTING,
 ];
+
+/// How much of a name or a setting a message shows, in characters.
+const SHOWN_NAME: usize = 200;
 
 /// How long the common-directory check may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -164,7 +200,8 @@ async fn output_within(
 }
 
 /// `argv` as a command in `root` with the `/diff` environment: without `NAPARNIK_*` and without
-/// the variables `hidden` names, plus [`DIFF_ENV`].
+/// the variables `hidden` names, plus [`DIFF_ENV`]. Without `GIT_CONFIG` too: it names the file to
+/// list for `git config` alone, and the list is to be of the settings `git diff` reads.
 fn git_command(
     argv: &[String],
     root: &Path,
@@ -182,7 +219,7 @@ fn git_command(
             cmd.env_remove(&name);
         }
     }
-    cmd.envs(DIFF_ENV);
+    cmd.env_remove("GIT_CONFIG").envs(DIFF_ENV);
     cmd
 }
 
@@ -248,50 +285,46 @@ pub async fn diff_command(
     Ok(plain_diff_command(git, root, &overrides, show))
 }
 
-/// Config scopes whose filter drivers `/diff` keeps: the user's own (`git config --show-scope`
-/// names; the system config is not read at all, [`DIFF_ENV`]).
-const KEPT_SCOPES: [&str; 3] = ["global", "system", "command"];
-
-/// The `-c` options that switch off every filter driver the repository's config defines
-/// (scopes `local` and `worktree`, with the files they include): `clean`, `smudge` and
-/// `process` empty (git then runs no filter) and `required` false (else git stops on a file the
-/// driver would have filtered). Listed with `git config --show-scope --name-only --get-regexp`,
-/// which runs nothing; under `sandbox` when it is active (git reads the
-/// repository's config, which a command may have written). `Err`: the message to print (git
-/// failed, refused by the sandbox, or a driver name with `=` that a `-c` option cannot name).
+/// The `-c` options that switch off every filter driver and hook the repository's config defines
+/// (scopes `local` and `worktree`, with the files they include; [`switched_off`]). Listed with
+/// [`LIST_SETTINGS`], which runs nothing; under `sandbox` when it is active (git reads the
+/// repository's config, which a command may have written). A second list, of a git with these
+/// options, shows that it has taken them all. `Err`: the message to print (git failed, refused by
+/// the sandbox, a name that a `-c` option cannot carry exactly, too many names, or an option git
+/// has not taken).
 pub async fn filter_overrides(
     git: &Path,
     root: &Path,
     sandbox: &CommandSandbox,
 ) -> Result<Vec<String>, String> {
-    let cmd = overrides_command(git, root, sandbox)?;
-    let output = match output_within(cmd, CHECK_TIMEOUT).await {
-        Some(Ok(output)) => output,
-        Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        None => return Err(timed_out(CHECK_TIMEOUT)),
-    };
-    parse_overrides(&output)
+    let listed = settings_list(overrides_command(git, root, sandbox, &[])?).await?;
+    let overrides = parse_overrides(&listed)?;
+    let listed = settings_list(overrides_command(git, root, sandbox, &overrides)?).await?;
+    check_overrides(&listed, &overrides)?;
+    Ok(overrides)
 }
 
-/// The `git config` command of [`filter_overrides`]: under `sandbox` when it is active (the
-/// variables it hides removed), plain otherwise. `Err`: the sandbox refused it.
+/// The output of an [`overrides_command`].
+async fn settings_list(cmd: tokio::process::Command) -> Result<Output, String> {
+    match output_within(cmd, CHECK_TIMEOUT).await {
+        Some(Ok(output)) => Ok(output),
+        Some(Err(e)) => Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
+        None => Err(timed_out(CHECK_TIMEOUT)),
+    }
+}
+
+/// The `git config` command of [`filter_overrides`] with `overrides`: under `sandbox` when it is
+/// active (the variables it hides removed), plain otherwise. `Err`: the sandbox refused it.
 pub fn overrides_command(
     git: &Path,
     root: &Path,
     sandbox: &CommandSandbox,
+    overrides: &[String],
 ) -> Result<tokio::process::Command, String> {
     let argv: Vec<String> = std::iter::once(git.display().to_string())
         .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
-        .chain(
-            [
-                "config",
-                "--show-scope",
-                "--name-only",
-                "--get-regexp",
-                "^filter\\.",
-            ]
-            .map(str::to_owned),
-        )
+        .chain(overrides.iter().cloned())
+        .chain(LIST_SETTINGS.map(str::to_owned))
         .collect();
     if !sandbox.is_active() {
         return Ok(git_command(&argv, root, |_| false));
@@ -304,48 +337,54 @@ pub fn overrides_command(
 }
 
 /// The `-c` options of [`filter_overrides`] from what `git config` printed.
-fn parse_overrides(output: &std::process::Output) -> Result<Vec<String>, String> {
-    let listed = String::from_utf8_lossy(&output.stdout);
-    // Exit code 1 with nothing listed: no filter drivers at all.
-    if !output.status.success() && !(output.status.code() == Some(1) && listed.trim().is_empty()) {
-        let why = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "{} {}",
-            text::REPL_DIFF_CHECK_FAILED,
-            sanitize(why.trim())
-        ));
+fn parse_overrides(output: &Output) -> Result<Vec<String>, String> {
+    let settings = switched_off(listing(output)?).map_err(|error| refusal(&error))?;
+    let options = settings.into_iter();
+    let overrides: Vec<String> = options.flat_map(|it| ["-c".to_owned(), it]).collect();
+    check_length(settings_with(&overrides)).map_err(|error| refusal(&error))?;
+    Ok(overrides)
+}
+
+/// Whether a git started with `overrides` has taken them and [`GIT_OPTIONS`], from what `git config`
+/// printed with the same options.
+fn check_overrides(output: &Output, overrides: &[String]) -> Result<(), String> {
+    check_in_force(listing(output)?, settings_with(overrides)).map_err(|error| refusal(&error))
+}
+
+/// The settings of all the `-c` options of a git with `overrides`: of the options only they have a
+/// `=`.
+fn settings_with(overrides: &[String]) -> impl Iterator<Item = &str> {
+    let options = GIT_OPTIONS.into_iter();
+    options
+        .chain(overrides.iter().map(String::as_str))
+        .filter(|it| it.contains('='))
+}
+
+/// The list `git config` printed, or the message about one that failed.
+fn listing(output: &Output) -> Result<&[u8], String> {
+    if output.status.success() {
+        return Ok(&output.stdout);
     }
-    let mut drivers: Vec<&str> = Vec::new();
-    for line in listed.lines() {
-        let Some((scope, name)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some((driver, _key)) = name
-            .strip_prefix("filter.")
-            .and_then(|rest| rest.rsplit_once('.'))
-        else {
-            continue;
-        };
-        if KEPT_SCOPES.contains(&scope) || drivers.contains(&driver) {
-            continue;
-        }
-        if driver.contains('=') {
-            return Err(format!(
-                "{} {}",
-                text::REPL_DIFF_BAD_FILTER,
-                sanitize(driver)
-            ));
-        }
-        drivers.push(driver);
+    let why = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "{} {}",
+        text::REPL_DIFF_CHECK_FAILED,
+        sanitize(why.trim())
+    ))
+}
+
+/// The message about settings that cannot be switched off.
+fn refusal(error: &SettingsError) -> String {
+    let naming = |message: &str, name: &str| {
+        let name: String = name.chars().take(SHOWN_NAME).collect();
+        format!("{message} {}", sanitize(&name))
+    };
+    match error {
+        SettingsError::Name(name) => naming(text::REPL_DIFF_BAD_NAME, name),
+        SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
+        SettingsError::TooLong => text::REPL_DIFF_TOO_MANY_NAMES.to_owned(),
+        SettingsError::NotInForce(setting) => naming(text::REPL_DIFF_NOT_IN_FORCE, setting),
     }
-    Ok(drivers
-        .iter()
-        .flat_map(|driver| {
-            ["clean=", "smudge=", "process=", "required=false"]
-                .map(|key| ["-c".to_owned(), format!("filter.{driver}.{key}")])
-        })
-        .flatten()
-        .collect())
 }
 
 /// What `/diff` starts, or says instead.
@@ -498,7 +537,7 @@ fn timed_out(limit: Duration) -> String {
         "{} {} {}",
         text::REPL_DIFF_TIMEOUT,
         limit.as_secs(),
-        text::SECONDS_SHORT
+        common::SECONDS_SHORT
     )
 }
 
@@ -516,10 +555,10 @@ pub fn printed(changes: &Changes, limit: usize) -> String {
         .collect();
     let left = changes.patch.lines().count().saturating_sub(limit);
     if left > 0 {
-        out.push(text::diff_cut(left));
+        out.push(common::diff_cut(left));
     }
     if !changes.untracked.is_empty() {
-        out.push(text::DIFF_UNTRACKED.to_owned());
+        out.push(common::DIFF_UNTRACKED.to_owned());
         let names = changes.untracked.iter().take(limit);
         out.extend(names.map(|name| format!("  {}", sanitize(name))));
     }
@@ -540,12 +579,25 @@ pub fn diff_text(output: &std::process::Output) -> String {
         .status
         .code()
         .map_or_else(|| "?".to_owned(), |c| c.to_string());
-    let body = format!("{}\n{}", stdout.trim_end(), stderr.trim_end());
+    // Git blames the value `/diff` has given the setting. What it wanted to fetch is not there.
+    let said = if stderr.lines().any(refuses_to_fetch) {
+        text::REPL_DIFF_MISSING_OBJECTS
+    } else {
+        stderr.trim_end()
+    };
+    let body = format!("{}\n{said}", stdout.trim_end());
     format!(
         "{}\n{} {code}",
         sanitize(body.trim()),
         text::REPL_DIFF_FAILED
     )
+}
+
+/// Whether `line` is what `git fetch` says about [`NO_FETCH_SETTING`]: "fatal: fetch.parallel cannot
+/// be negative", all but the key in the user's language. A file may have the same name.
+fn refuses_to_fetch(line: &str) -> bool {
+    line.split_once(": ")
+        .is_some_and(|(_, said)| said.starts_with("fetch.parallel "))
 }
 
 #[cfg(test)]
@@ -611,6 +663,10 @@ mod tests {
                 "-c",
                 "safe.bareRepository=explicit",
                 "-c",
+                "fetch.parallel=-1",
+                "-c",
+                "core.unsetenvvars=PERL5LIB",
+                "-c",
                 "filter.x.clean=",
                 "diff",
                 "--stat",
@@ -625,7 +681,9 @@ mod tests {
         assert_eq!(
             envs,
             [
+                ("GIT_ALLOW_PROTOCOL", "none"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_NO_LAZY_FETCH", "1"),
                 ("GIT_PAGER", "cat"),
                 ("GIT_TERMINAL_PROMPT", "0"),
             ]
@@ -666,8 +724,8 @@ mod tests {
             shown,
             format!(
                 "+a\n+b\\x1b[2J\n{}\n{}\n  новый.bsl",
-                text::diff_cut(1),
-                text::DIFF_UNTRACKED
+                common::diff_cut(1),
+                common::DIFF_UNTRACKED
             )
         );
         let clean = Changes {
@@ -745,3 +803,6 @@ mod console_tests;
 
 #[cfg(test)]
 mod real;
+
+#[cfg(test)]
+mod settings_tests;

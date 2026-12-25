@@ -1,0 +1,30 @@
+//! What `/diff` says (Russian).
+
+pub const REPL_DIFF_CLEAN: &str = "Изменений нет.";
+pub const REPL_DIFF_GIT_IN_PROJECT: &str =
+    "git найден внутри каталога проекта, /diff не запускает программы из проекта:";
+pub const REPL_DIFF_GIT_IN_WRITE_ROOT: &str =
+    "git найден в каталоге, куда могут писать команды, /diff не запускает программы оттуда:";
+pub const REPL_DIFF_NO_GIT: &str = "git не найден в PATH";
+pub const REPL_DIFF_RUN_FAILED: &str = "не удалось запустить git";
+/// "git diff не закончился за 20 с".
+pub const REPL_DIFF_TIMEOUT: &str = "git diff не закончился за";
+pub const REPL_DIFF_FAILED: &str = "git завершился с кодом";
+/// Followed by the directory git named.
+pub const REPL_DIFF_FOREIGN_COMMON_DIR: &str = "/diff не запускает git без песочницы: настройки и \
+     хуки этого репозитория лежат не в <проект>/.git, а в";
+/// Followed by what git said.
+pub const REPL_DIFF_CHECK_FAILED: &str = "/diff не смог проверить каталог git репозитория:";
+/// Followed by `filter.<name>` or `hook.<name>`.
+pub const REPL_DIFF_BAD_NAME: &str = "/diff не показывает изменения: в настройках git есть фильтр \
+     или хук, который нельзя отключить по имени (в имени знак \"=\" или символы не в UTF-8):";
+pub const REPL_DIFF_BAD_LISTING: &str =
+    "/diff не показывает изменения: не удалось разобрать список настроек от git config";
+pub const REPL_DIFF_TOO_MANY_NAMES: &str = "/diff не показывает изменения: в настройках git \
+     слишком много фильтров и хуков или у них слишком длинные имена, и отключить их все не получится";
+/// Followed by the setting.
+pub const REPL_DIFF_NOT_IN_FORCE: &str =
+    "/diff не показывает изменения: git не принял настройку, с которой /diff его запускает:";
+/// In place of what an older git says when it may not fetch.
+pub const REPL_DIFF_MISSING_OBJECTS: &str = "Прежнего текста некоторых изменённых файлов нет на \
+     диске (частичный клон), а /diff ничего не скачивает.";
