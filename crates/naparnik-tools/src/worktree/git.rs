@@ -1,6 +1,10 @@
 //! One launch path for all Git commands. Only explicit environment entries reach Git.
 use super::{Error, Result, fields, utf8};
+#[cfg(windows)]
+use crate::command::own_console_and_job;
 use naparnik_core::config::{EnvSource, SystemEnv};
+#[cfg(windows)]
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -209,10 +213,33 @@ impl<'a> Git<'a> {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(self.timeout, cmd.output()) =>
+            result = tokio::time::timeout(self.timeout, output(cmd)) =>
                 Ok(result.map_err(|_| Error::Timeout)??),
         }
     }
+}
+
+/// The finished `cmd`; dropped before that, it is stopped.
+#[cfg(not(windows))]
+async fn output(mut cmd: Command) -> std::io::Result<Output> {
+    cmd.output().await
+}
+
+/// The finished `cmd`, with a console of its own: what Git starts cannot change the one of the
+/// program. Ctrl+C of the terminal does not reach it there, and `git.exe` may only start the real
+/// one, so dropped before the end, all of its job is stopped.
+#[cfg(windows)]
+async fn output(cmd: Command) -> std::io::Result<Output> {
+    Box::into_pin(start(cmd)?.wait_with_output()).await
+}
+
+#[cfg(windows)]
+fn start(mut cmd: Command) -> std::io::Result<Box<dyn ChildWrapper>> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut wrap = CommandWrap::from(cmd);
+    own_console_and_job(&mut wrap);
+    wrap.wrap(KillOnDrop);
+    wrap.spawn()
 }
 
 /// `bytes` as the standard input of a child.
@@ -231,3 +258,6 @@ fn failure(stderr: &[u8]) -> Error {
     }
     Error::Git(message.into_owned())
 }
+
+#[cfg(test)]
+mod tests;

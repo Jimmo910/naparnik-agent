@@ -5,7 +5,7 @@
 //! Tools: `echo {text}`, `fail` (`isError`), `slow {seconds}` (sleeps; logs `cancelled slow` when
 //! the client cancels), `crash` (exits the process), `image` (text, image, text), `env {name}`
 //! (the value of a variable of the server's environment, or `<unset>`), `pid` (the server's
-//! process id), `sleeper` (Unix: starts `sleep 300` as a child and returns its pid), `big {chars}`,
+//! process id), `sleeper` (starts a child that lives for 300 s and returns its pid), `big {chars}`,
 //! `described` (a 1500-character description and a fixed schema), `roots` (the roots capability
 //! the client declared and, with it, the URIs of `roots/list`, one per line).
 //!
@@ -25,6 +25,7 @@ pub mod offers;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -457,7 +458,7 @@ impl ServerHandler for ScriptedMcpServer {
                 text_result(std::env::var(str_arg("name")).unwrap_or_else(|_| "<unset>".to_owned()))
             }
             "pid" => text_result(std::process::id().to_string()),
-            "sleeper" => match std::process::Command::new("sleep").arg("300").spawn() {
+            "sleeper" => match sleeper().spawn() {
                 Ok(child) => text_result(child.id().to_string()),
                 Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]).into(),
             },
@@ -481,6 +482,28 @@ impl ServerHandler for ScriptedMcpServer {
     async fn on_roots_list_changed(&self, _context: NotificationContext<RoleServer>) {
         self.log.push("notification roots/list_changed");
     }
+}
+
+/// The child of the tool `sleeper`: `sleep`, on Windows (which has no such program) PowerShell. It
+/// gets no pipe of the server there: PowerShell would read the requests.
+fn sleeper() -> std::process::Command {
+    let windows = cfg!(windows);
+    let mut command = std::process::Command::new(if windows { "powershell" } else { "sleep" });
+    if windows {
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep 300",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        command.arg("300");
+    }
+    command
 }
 
 /// What the tool `roots` answers: `capability: none`, or `capability: listChanged=<bool>` and the

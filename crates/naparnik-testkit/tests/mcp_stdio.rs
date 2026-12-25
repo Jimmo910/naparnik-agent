@@ -457,7 +457,16 @@ fn alive(pid: u32) -> bool {
     !state.is_empty() && !state.starts_with('Z')
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &look])
+        .status()
+        .unwrap();
+    !out.success()
+}
+
 async fn server_and_grandchild(f: &Fixture) -> (McpManager, u32, u32) {
     let manager =
         McpManager::start(&servers(vec![f.server("t", &[])]), f.options(false, &[])).await;
@@ -468,7 +477,6 @@ async fn server_and_grandchild(f: &Fixture) -> (McpManager, u32, u32) {
     (manager, server, grandchild)
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn shutdown_stops_the_process_tree() {
     let f = Fixture::new();
@@ -481,7 +489,6 @@ async fn shutdown_stops_the_process_tree() {
     assert_eq!(manager.status()[0].state, McpServerState::Stopped);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn drop_stops_the_process_tree() {
     let f = Fixture::new();

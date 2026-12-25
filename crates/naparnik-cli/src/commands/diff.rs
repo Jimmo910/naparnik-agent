@@ -151,8 +151,14 @@ const GIT_OPTIONS: [&str; 7] = [
 /// How long the common-directory check may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A console of its own without a window ([`git_command`]).
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// `argv` as a command in `root` with the `/diff` environment: without `NAPARNIK_*` and without
-/// the variables `hidden` names, plus [`DIFF_ENV`].
+/// the variables `hidden` names, plus [`DIFF_ENV`]. On Windows with a console of its own: a filter
+/// of the user's config would otherwise change the one of the program. The output goes through
+/// the pipes either way.
 fn git_command(
     argv: &[String],
     root: &Path,
@@ -165,6 +171,8 @@ fn git_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     for (name, _) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
         if name_text.starts_with("NAPARNIK_") || hidden(&name_text) {
@@ -679,6 +687,9 @@ mod tests {
         assert!(err.starts_with(text::REPL_DIFF_GIT_IN_WRITE_ROOT), "{err}");
     }
 }
+
+#[cfg(test)]
+mod console;
 
 #[cfg(test)]
 mod real;

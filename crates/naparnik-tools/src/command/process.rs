@@ -318,12 +318,13 @@ fn spawn_argv(
     wrap.spawn().map_err(RunError::Spawn)
 }
 
-/// The tree of a command: a job, and a console apart from ours. In a shared one a command could type
-/// into our input, and what it does to the console stays after it: Windows PowerShell started where the
-/// code page is 65001 is known to leave a raster font (<https://github.com/microsoft/terminal/issues/280>),
-/// and [`POWERSHELL_PRELUDE`] changes the code page. The output goes through the pipe either way.
+/// The tree of a command (and of the git of worktrees): a job, and a console apart from ours. In a
+/// shared one a command could type into our input, and what it does to the console stays after it:
+/// Windows PowerShell started where the code page is 65001 is known to leave a raster font
+/// (<https://github.com/microsoft/terminal/issues/280>), and [`POWERSHELL_PRELUDE`] changes the code
+/// page. The output goes through the pipe either way.
 #[cfg(windows)]
-fn own_console_and_job(wrap: &mut CommandWrap) {
+pub(crate) fn own_console_and_job(wrap: &mut CommandWrap) {
     // The flags before the job, which adds its own to them.
     wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
 }
