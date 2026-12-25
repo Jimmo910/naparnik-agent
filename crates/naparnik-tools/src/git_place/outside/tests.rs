@@ -17,7 +17,7 @@ impl Place {
         } else {
             tmp.path().to_owned()
         };
-        for dir in ["top/.git", "open", "other"] {
+        for dir in ["top", "top/.git", "open", "other"] {
             fs::create_dir_all(base.join(dir)).unwrap();
             fs::write(base.join(dir).join("file"), "").unwrap();
         }
@@ -129,22 +129,12 @@ fn a_directory_is_known_by_its_number_too() {
 #[cfg(target_os = "macos")]
 #[test]
 fn another_way_to_a_directory_leads_to_the_same_directory() {
-    use std::io::Write as _;
-
     let place = Place::new();
     let again = |name: &str| {
         let base = place.base.strip_prefix("/").unwrap();
         Path::new("/System/Volumes/Data").join(base).join(name)
     };
-    let second = again("top/file");
-    if !second.is_file() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "not proven: there is no {}",
-            second.display()
-        );
-        return;
-    }
+    assert!(again("top/file").is_file());
     for (name, accepted) in [
         ("top/file", false),
         ("open/none", false),
