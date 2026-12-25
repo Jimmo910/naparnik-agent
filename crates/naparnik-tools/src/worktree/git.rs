@@ -3,9 +3,10 @@ mod settings;
 
 use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
+use crate::git_dirs::WorktreeSettings;
 use crate::git_include::{Includes, Repository, TIME_LIMIT};
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
-use crate::{git_place, git_program};
+use crate::{git_dirs, git_place, git_program};
 use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,18 @@ pub(super) struct Git<'a> {
     pub program: Program,
     /// For `-c`, after [`settings::fixed`]. Without them Git reads the settings of the user.
     settings: Option<Vec<String>>,
+    /// From [`Self::check_place`]. Without them Git looks for the repository itself, and checks whose
+    /// it is.
+    dirs: Option<Dirs>,
     cancel: &'a CancellationToken,
+}
+
+/// The directories of the repository of a [`Git`], as Git has named them.
+#[derive(Clone)]
+struct Dirs {
+    /// Absolute.
+    common: PathBuf,
+    own: PathBuf,
 }
 
 /// The Git to start, with the directories that neither it nor the settings of a repository may be
@@ -82,14 +94,30 @@ pub(super) fn names<'p>(paths: impl IntoIterator<Item = &'p str>) -> Vec<u8> {
 impl<'a> Git<'a> {
     /// Checks the settings that hold in `project`, and that they lie where no command changes them.
     /// They hold for this Git alone as long as nothing has written files since: after a patch or a
-    /// command it has to be opened again.
+    /// command it has to be opened again. Until then it takes the settings, the index and the objects
+    /// from the directories checked here ([`git_dirs`]).
     pub async fn open(
         program: &Program,
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
         let found = Self::find(program, project, cancel).await?;
-        Self::checked(found).await
+        Self::checked(found, false).await
+    }
+
+    /// [`Self::open`] for the copy at `root` right after the `worktree add` of the program, and for no
+    /// other repository around it. Git before 2.36 does not carry `config.worktree` into a new copy:
+    /// an empty one is made there when Git is to read it.
+    pub async fn open_new(
+        program: &Program,
+        root: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let found = Self::find(program, root, cancel).await?;
+        if found.0.root.canonicalize()? != root.canonicalize()? {
+            return Err(Error::Ownership);
+        }
+        Self::checked(found, true).await
     }
 
     /// [`Self::open`] for files that belong into `top`: an error when Git has another top. By the
@@ -105,15 +133,22 @@ impl<'a> Git<'a> {
         if own != top.canonicalize()? {
             return Err(Error::OtherTop(own));
         }
-        Self::checked(found).await
+        Self::checked(found, false).await
     }
 
-    /// The Git of [`Self::find`] after the checks of [`Self::open`].
-    async fn checked((mut git, mut own): (Self, Vec<String>)) -> Result<Self> {
-        let dirs = git.check_place().await?;
+    /// The Git of [`Self::find`] after the checks of [`Self::open`]. `is_new` is for
+    /// [`Self::open_new`].
+    async fn checked((mut git, mut own): (Self, Vec<String>), is_new: bool) -> Result<Self> {
+        let (dirs, mut of_worktree) = git.check_place().await?;
+        // From here on Git does not look for the repository again.
+        git.dirs = Some(dirs.clone());
         // The list of the settings in the places just checked. Only now something is done with the
         // files.
         let mut listed = git.run(&LIST_SETTINGS).await?;
+        if is_new {
+            of_worktree.make_missing(&listed)?;
+        }
+        of_worktree.check(&listed)?;
         if let Some(includes) = git.includes(&listed, &dirs).await? {
             settings::add(&mut own, includes.settings())?;
             git.settings = Some(own.clone());
@@ -126,12 +161,11 @@ impl<'a> Git<'a> {
 
     /// The files that the settings `listed` of the repository include, all looked at; `dirs` are those
     /// of [`Self::check_place`].
-    async fn includes(&self, listed: &[u8], dirs: &[PathBuf; 2]) -> Result<Option<Includes>> {
-        let [common_dir, git_dir] = dirs;
+    async fn includes(&self, listed: &[u8], dirs: &Dirs) -> Result<Option<Includes>> {
         let repository = Repository {
             top: &self.root,
-            common_dir,
-            git_dir,
+            common_dir: &dirs.common,
+            git_dir: &dirs.own,
             closed: &self.program.given,
             projects: &self.program.projects,
             is_copied: true,
@@ -161,6 +195,7 @@ impl<'a> Git<'a> {
             index: None,
             timeout: Duration::from_secs(120),
             settings: None,
+            dirs: None,
             program: program.clone(),
             cancel,
         };
@@ -177,9 +212,9 @@ impl<'a> Git<'a> {
         Ok((git, own))
     }
 
-    /// The common directory and the Git directory. The settings of the repository there have to lie
-    /// where they may ([`git_place::check`]).
-    async fn check_place(&self) -> Result<[PathBuf; 2]> {
+    /// The directories of the repository, and whether the work tree has settings of its own. All of
+    /// them have to lie where they may ([`git_place::check`]).
+    async fn check_place(&self) -> Result<(Dirs, WorktreeSettings)> {
         let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
         let dirs = self.line(&args).await.map_err(|error| match error {
             Error::Git(_) => Error::NotRepository,
@@ -192,9 +227,13 @@ impl<'a> Git<'a> {
         let Program {
             closed, projects, ..
         } = &self.program;
+        let of_worktree = WorktreeSettings::of(&own);
         git_place::check(&self.root, &own, &common, closed, projects)?;
         git_place::check_temp(&common, closed, projects)?;
-        Ok([common, own])
+        // Git compares the two as text, and the joined one may be written in another way.
+        let is_one = common.canonicalize()? == own.canonicalize()?;
+        let common = if is_one { own.clone() } else { common };
+        Ok((Dirs { common, own }, of_worktree))
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {
@@ -282,6 +321,9 @@ impl<'a> Git<'a> {
             ("GIT_COMMITTER_NAME", "Naparnik"),
             ("GIT_COMMITTER_EMAIL", "agent@example.invalid"),
         ]);
+        if let Some(dirs) = &self.dirs {
+            cmd.envs(git_dirs::variables(&dirs.own, &dirs.common, &self.root));
+        }
         if let Some(index) = &self.index {
             cmd.env("GIT_INDEX_FILE", index);
         }

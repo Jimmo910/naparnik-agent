@@ -469,6 +469,68 @@ async fn settings_with_another_name_are_refused() {
     assert!(out.status.success() && shown.contains("a.txt"), "{shown}");
 }
 
+/// Without a sandbox git works with the directories that were checked. The other one is the same
+/// repository with a filter in its settings.
+#[tokio::test]
+async fn a_common_directory_that_appears_after_the_check_is_not_used() {
+    let r = changed();
+    fs::write(r.project.join(".gitattributes"), "a.txt filter=own\n").unwrap();
+    let store = r.mark("store");
+    let clone = ["clone", "-q", "--bare", ".", store.to_str().unwrap()];
+    git(&r.project, &clone);
+    git(&store, &["config", "core.bare", "false"]);
+    let config = store.join("config");
+    let ordinary = fs::read_to_string(&config).unwrap();
+    fs::write(&config, ordinary + &marking("own")).unwrap();
+    let off = CommandSandbox::off();
+    let started = diff_command(&r.git, &r.project, &off, Show::Patch).await;
+    let mut cmd = started.unwrap();
+    fs::write(r.project.join(".git/commondir"), "../../store\n").unwrap();
+    let mark = r.mark("checked");
+    cmd.env("MARK", &mark);
+    let out = finished(cmd).await;
+    let shown = diff_text(&out);
+    assert!(out.status.success() && !mark.exists(), "{shown}");
+    assert!(shown.contains("+added to a"), "{shown}");
+    let mark = r.mark("control");
+    let out = r.bare_diff(&[], &[], &mark).await;
+    assert!(mark.exists(), "{}", diff_text(&out));
+}
+
+/// Without a sandbox: git is told to read a file that is not there.
+#[tokio::test]
+async fn settings_of_a_work_tree_that_git_would_read_have_to_be_there() {
+    let r = changed();
+    git(&r.project, &["config", "extensions.worktreeConfig", "true"]);
+    let off = CommandSandbox::off();
+    for show in [Show::Patch, Show::Stat, Show::Untracked] {
+        let refused = diff_command(&r.git, &r.project, &off, show).await;
+        let err = refused.expect_err("not refused");
+        assert!(err.starts_with(text::REPL_DIFF_NO_WORKTREE_FILE), "{err}");
+        assert!(err.ends_with("config.worktree"), "{err}");
+    }
+    fs::write(r.project.join(".git/config.worktree"), "").unwrap();
+    let out = r.diff(Show::Stat, &r.mark("none")).await;
+    let shown = diff_text(&out);
+    assert!(out.status.success() && shown.contains("a.txt"), "{shown}");
+}
+
+/// As for a plain git, whether the project lies in that directory or not.
+#[tokio::test]
+async fn the_work_tree_is_the_one_the_repository_names() {
+    let r = changed();
+    let tree = r.mark("tree");
+    fs::create_dir(&tree).unwrap();
+    for dir in [tree.as_path(), r.tmp.path()] {
+        fs::write(dir.join("a.txt"), "first\nadded elsewhere\n").unwrap();
+        let dir = dir.to_str().unwrap();
+        git(&r.project, &["config", "core.worktree", dir]);
+        let out = r.diff(Show::Patch, &r.mark("none")).await;
+        let shown = diff_text(&out);
+        assert!(shown.contains("+added elsewhere"), "{dir}: {shown}");
+    }
+}
+
 /// More names than git is sure to keep are a refusal.
 #[tokio::test]
 async fn too_many_names_are_refused() {

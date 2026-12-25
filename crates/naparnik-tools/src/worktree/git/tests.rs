@@ -29,6 +29,7 @@ fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<
         timeout: Duration::from_secs(60),
         program,
         settings: None,
+        dirs: None,
         cancel,
     }
 }
