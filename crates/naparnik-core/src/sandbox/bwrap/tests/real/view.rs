@@ -386,6 +386,35 @@ fn the_repository_of_a_worktree_is_visible() {
     assert!(!out.lines().any(|line| line == "main"), "{out}");
 }
 
+/// A worktree and its main repository in different write roots. Commands can read the
+/// repository and write beside it. Only git outside the sandbox can commit.
+#[test]
+fn a_worktree_keeps_the_common_git_directory_read_only() {
+    let Some(b) = backend() else { return };
+    let f = fixture("proj", "tmp");
+    let main = f.temp.join("main");
+    fs::create_dir(&main).unwrap();
+    git(&f, &main, &["init", "-q"]);
+    git(&f, &main, &["commit", "--allow-empty", "-qm", "one"]);
+    let tree = f.base.join("tree");
+    let target = tree.to_str().unwrap();
+    git(&f, &main, &["worktree", "add", "-q", "--detach", target]);
+
+    let p = policy_in(&f, &tree);
+    let script = format!("touch '{}/note' && git log -1 --oneline", main.display());
+    let (ok, out) = run(&b, &p, &tree, &script);
+    assert!(ok && out.contains("one"), "{out}");
+    let (ok, out) = run(&b, &p, &tree, "git config --local user.name test");
+    assert!(!ok && out.contains("Read-only"), "{out}");
+
+    let commit = "git -c user.name=t -c user.email=t@example.org commit --allow-empty -qm two";
+    for dir in [&main, &tree] {
+        let (ok, out) = run(&b, &policy_in(&f, dir), dir, commit);
+        assert!(!ok && out.contains("Read-only"), "{out}");
+    }
+    git(&f, &tree, &["commit", "--allow-empty", "-qm", "two"]);
+}
+
 /// A failed command that named a hidden path: what to add to the settings; nothing for a secret, a
 /// visible path or one that does not exist. `doctor` lists the places.
 #[test]

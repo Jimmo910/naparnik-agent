@@ -360,7 +360,9 @@ fn protect_git(plan: &mut Plan, entry: &Path) -> Result<(), SandboxError> {
         if let Some(dir) = parent {
             plan.protect(dir.to_path_buf(), Closed::Name);
         }
-        plan.close(path)?;
+        if plan.roots_of(&path).next().is_some() {
+            plan.close(path)?;
+        }
     }
     Ok(())
 }

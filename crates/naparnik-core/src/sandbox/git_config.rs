@@ -80,7 +80,11 @@ pub const SAFE_KEYS: &[(&str, &str)] = &[
 /// The config files of a git directory.
 const CONFIG_FILES: &[&str] = &["config", "config.worktree"];
 
-/// The largest config file read; a larger one is a finding itself.
+/// The file of a git directory that names its common directory.
+pub(super) const COMMON_DIR: &str = "commondir";
+
+/// The largest config, `.git` or `commondir` file read; a larger config is a finding itself, and
+/// the sandbox refuses a command for the other two ([`super::SandboxError::GitPathFile`]).
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 /// How deep `modules/` and `worktrees/` are searched, and how many directories at most.
@@ -207,25 +211,25 @@ pub(super) fn read_small_bytes(path: &Path) -> Result<Option<Vec<u8>>, &'static 
     if !meta.is_file() {
         return Err("not a regular file");
     }
-    read_regular(path).map(Some)
+    read_regular(path, MAX_CONFIG_BYTES).map(Some)
 }
 
 /// The bytes of `path`, which was a regular file a moment ago. A command that still runs can put a
 /// FIFO there: opening it must not wait for a writer, and it is refused by what was opened.
-fn read_regular(path: &Path) -> Result<Vec<u8>, &'static str> {
+fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
     let file = open_without_waiting(path).map_err(|_| "unreadable")?;
     let meta = file.metadata().map_err(|_| "unreadable")?;
     if !meta.is_file() {
         return Err("not a regular file");
     }
-    if meta.len() > MAX_CONFIG_BYTES {
+    if meta.len() > limit {
         return Err("too large to check");
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "unreadable")?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+    if bytes.len() as u64 > limit {
         return Err("too large to check");
     }
     Ok(bytes)
@@ -341,26 +345,57 @@ pub fn git_dir_of(location: &Path) -> Option<PathBuf> {
     if meta.file_type().is_symlink() {
         return fs::canonicalize(location).ok().filter(|t| t.is_dir());
     }
-    let named = gitfile_target(&read_small_bytes(location).ok()??)?;
-    fs::canonicalize(location.parent()?.join(named))
-        .ok()
-        .filter(|t| t.is_dir())
+    gitfile_dir(location).ok().flatten()
+}
+
+/// The existing directory a `.git` file names. `Ok(None)`: there is no file, or it names none. An
+/// error: the file cannot be read as [`read_small_bytes`] reads.
+pub(super) fn gitfile_dir(path: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let content = read_small_bytes(path)?;
+    let named = content.and_then(|content| gitfile_target(&content));
+    Ok(named.and_then(|named| existing_dir(&path.parent()?.join(named))))
+}
+
+/// The existing common directory the file `commondir` of the git directory `git` names, relative
+/// to `git` unless absolute. `Ok(None)`: there is no file, or it names no other directory. An
+/// error: the file cannot be read as [`read_small_bytes`] reads, or its path is not one here.
+pub(super) fn common_dir(git: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let Some(content) = read_small_bytes(&git.join(COMMON_DIR))? else {
+        return Ok(None);
+    };
+    let named = path_bytes(&content);
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let named = path_from_bytes(named.to_vec()).ok_or("not UTF-8")?;
+    Ok(existing_dir(&git.join(named)))
+}
+
+/// `path`, canonical, when it is a directory.
+fn existing_dir(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().filter(|dir| dir.is_dir())
 }
 
 /// The path a `.git` file's `content` names, as git reads it: the content starts with exactly
-/// `gitdir: `, only trailing line ends (`\n`, `\r`) are dropped, then the path ends at a NUL byte,
-/// and spaces and any other bytes are part of it. `None`: not that form, or an empty path.
+/// `gitdir: `, the rest is read by [`path_bytes`]. `None`: not that form, or an empty path.
 fn gitfile_target(content: &[u8]) -> Option<PathBuf> {
-    let mut named = content.strip_prefix(b"gitdir: ")?;
-    while let [head @ .., b'\n' | b'\r'] = named {
-        named = head;
-    }
-    let end = named.iter().position(|&b| b == 0).unwrap_or(named.len());
-    let named = &named[..end];
+    let named = path_bytes(content.strip_prefix(b"gitdir: ")?);
     if named.is_empty() {
         return None;
     }
     path_from_bytes(named.to_vec())
+}
+
+/// The path in `content` as git reads it from a `.git` file (after `gitdir: `) and from
+/// `commondir`: all trailing line ends (`\n`, `\r`) are dropped, then the path ends at a NUL byte;
+/// spaces and any other bytes are part of it.
+fn path_bytes(content: &[u8]) -> &[u8] {
+    let mut named = content;
+    while let [head @ .., b'\n' | b'\r'] = named {
+        named = head;
+    }
+    let end = named.iter().position(|&b| b == 0).unwrap_or(named.len());
+    &named[..end]
 }
 
 /// `bytes` as a path: any bytes on Unix, UTF-8 elsewhere.
@@ -489,7 +524,10 @@ mod tests {
         let fifo = tmp.path().join("config");
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         assert!(made.unwrap().success());
-        assert_eq!(read_regular(&fifo), Err("not a regular file"));
+        assert_eq!(
+            read_regular(&fifo, MAX_CONFIG_BYTES),
+            Err("not a regular file")
+        );
     }
 
     /// A `.git` file's path as git reads it: exact `gitdir: `, only trailing line ends dropped,

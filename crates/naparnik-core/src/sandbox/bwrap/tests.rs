@@ -391,6 +391,30 @@ fn mounts_are_resolved_from_the_file_system() {
     );
 }
 
+#[test]
+fn an_absolute_commondir_is_mounted_only_in_a_write_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let project = base.join("project");
+    let own = project.join("admin");
+    let common = base.join("other/shared git");
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&common).unwrap();
+    fs::write(project.join(".git"), "gitdir: admin\n").unwrap();
+    fs::write(own.join("commondir"), common.to_str().unwrap()).unwrap();
+    let mut policy = SandboxPolicy {
+        project_root: project.clone(),
+        git_roots: vec![project.clone()],
+        write_roots: vec![project.clone()],
+        ..SandboxPolicy::default()
+    };
+    let mounts = resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
+    assert_eq!(mounts.read_only, [project.join(".git"), own.clone()]);
+    policy.add_root(&base.join("other"), None);
+    let mounts = resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
+    assert_eq!(mounts.read_only, [common, project.join(".git"), own]);
+}
+
 /// Without the network the existing socket masks are hidden (a directory as a tmpfs, anything
 /// else under `/dev/null`); missing ones are skipped, one a write root is inside is applied
 /// around it (here nothing is next to the way to the root); with the network nothing is masked.

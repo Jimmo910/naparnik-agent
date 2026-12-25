@@ -101,8 +101,12 @@ pub enum SandboxError {
     ProtectedPathGone(PathBuf),
     /// A `.git` under the write roots is a symlink: bwrap can protect its target but not the
     /// link itself (it could be replaced by a repository of the command's own).
-    #[error("{}", text::sandbox_git_symlink(.0))]
+    #[error("{}", git::text::symlink(.0))]
     GitSymlink(PathBuf),
+    /// A `.git` file or a `commondir` is not a regular file the program can read, or is too large:
+    /// which directory git takes from it is not known, so it cannot be protected.
+    #[error("{}", git::text::path_file(.0))]
+    GitPathFile(PathBuf),
     /// A symlink inside a write root lies on the way to a path bwrap protects at its target only
     /// ([`SandboxPolicy::symlink_free`]: the program's own directories, the home's profiles and
     /// secrets); a command could replace the link.
@@ -159,6 +163,7 @@ impl SandboxError {
             Self::TooManyHeadDirs { limit } => model_text::sandbox_too_many_head_dirs(*limit),
             Self::ProtectedPathGone(path) => model_text::sandbox_protected_path_gone(path),
             Self::GitSymlink(path) => model_text::sandbox_git_symlink(path),
+            Self::GitPathFile(path) => model_text::sandbox_git_path_file(path),
             Self::ProtectedSymlink(path) => model_text::sandbox_protected_symlink(path),
             Self::PrivateTmp { dir, problem } => model_text::sandbox_private_tmp(dir, problem),
             Self::RootWriteRoot => model_text::SANDBOX_ROOT_WRITE_ROOT.to_owned(),
