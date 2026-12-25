@@ -83,23 +83,33 @@ impl<'a> Git<'a> {
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
-        let (git, own) = Self::find(program, project, cancel).await?;
+        let found = Self::find(program, project, cancel).await?;
+        Self::checked(found).await
+    }
+
+    /// [`Self::open`] for files that belong into `top`: an error when Git has another top. By the
+    /// settings of the repository that may be any directory, also one without a repository.
+    pub async fn open_at(
+        program: &Program,
+        project: &Path,
+        top: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let found = Self::find(program, project, cancel).await?;
+        let own = found.0.root.canonicalize()?;
+        if own != top.canonicalize()? {
+            return Err(Error::OtherTop(own));
+        }
+        Self::checked(found).await
+    }
+
+    /// The Git of [`Self::find`] after the checks of [`Self::open`].
+    async fn checked((git, own): (Self, Vec<String>)) -> Result<Self> {
         git.check_place().await?;
         // The list of the settings in the places just checked. Only now something is done with the
         // files.
         settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
         Ok(git)
-    }
-
-    /// The top of the work tree of `project`, where [`Self::open`] would go on. By its settings that
-    /// may be a directory without a repository.
-    pub async fn top(
-        program: &Program,
-        project: &Path,
-        cancel: &'a CancellationToken,
-    ) -> Result<PathBuf> {
-        let (git, _) = Self::find(program, project, cancel).await?;
-        Ok(git.root)
     }
 
     /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
@@ -144,6 +154,7 @@ impl<'a> Git<'a> {
             closed, projects, ..
         } = &self.program;
         git_place::check(&self.root, &own, &common, closed, projects)?;
+        git_place::check_temp(&common, closed, projects)?;
         Ok(())
     }
 

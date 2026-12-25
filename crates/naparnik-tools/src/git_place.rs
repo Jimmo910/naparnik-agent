@@ -5,12 +5,17 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf, Prefix};
+
+use naparnik_core::sandbox::bwrap::PRIVATE_DIRS;
 
 use crate::git_settings::SettingsError;
 
 const GIT: &str = ".git";
+
+/// The file in a git directory that names the common one.
+const COMMON: &str = "commondir";
 
 /// The directories in a `.git` that have settings of their own. Commands cannot write there.
 const INNER: [&str; 2] = ["modules", "worktrees"];
@@ -23,7 +28,9 @@ const INNER: [&str; 2] = ["modules", "worktrees"];
 /// - a directory on a network drive, unless one of `projects` is there;
 /// - a directory that commands may write, except a `.git` (of `top` only its own);
 /// - a common directory that is not the one of a linked worktree (`<common>/worktrees/<name>`);
-/// - a link in place of a file with settings, and one that commands may replace on the way there.
+/// - a link in place of a file with settings, and one that commands may replace on the way there;
+/// - a file with settings, or one that leads to them, with a second name (a hard link), and one
+///   about whose names the system says nothing.
 pub fn check(
     top: &Path,
     git_dir: &Path,
@@ -55,17 +62,122 @@ pub fn check(
     if git_dir != common_dir && git_dir.parent() != Some(linked.as_path()) {
         return Err(elsewhere(&common_dir));
     }
-    let common = git_dir.join("commondir");
+    check_files(&top, &git_dir, &common_dir)?;
+    open.leads(&top.join(GIT), "gitdir: ", &git_dir)?;
+    open.leads(&git_dir.join(COMMON), "", &common_dir)
+}
+
+/// [`check`] for a project with everything in the `.git` of its own directory `root`, where any
+/// directory is open to commands.
+pub fn check_own(root: &Path) -> Result<(), SettingsError> {
+    check_own_by(root, Path::canonicalize)
+}
+
+/// `real` gives the canonical path. Some RAM drives of Windows have none: there an ordinary `.git`
+/// without a `commondir` is where its name says.
+fn check_own_by(
+    root: &Path,
+    real: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> Result<(), SettingsError> {
+    let own = root.join(GIT);
+    let has_no_path = real(root).is_err() && real(&own).is_err();
+    if !has_no_path || own.is_symlink() || !own.is_dir() {
+        return check(root, &own, &own, &[], &[root.to_owned()]);
+    }
+    check_files(root, &own, &own)?;
+    let common = own.join(COMMON);
+    if common.exists() {
+        return Err(elsewhere(&common));
+    }
+    Ok(())
+}
+
+/// Refuses a common directory in the directory for temporary files, when that is one of `writable`
+/// and no other of them, nor one of `projects`, holds it. Commands may write there.
+pub fn check_temp(
+    common_dir: &Path,
+    writable: &[PathBuf],
+    projects: &[PathBuf],
+) -> Result<(), SettingsError> {
+    let checked = shared_temp().map(|temp| check_temp_at(&temp, common_dir, writable, projects));
+    checked.unwrap_or(Ok(()))
+}
+
+fn check_temp_at(
+    temp: &Path,
+    common_dir: &Path,
+    writable: &[PathBuf],
+    projects: &[PathBuf],
+) -> Result<(), SettingsError> {
+    let real = common_dir.canonicalize();
+    let common_dir = real.map_err(|_| elsewhere(common_dir))?;
+    let holds = |dir: &PathBuf| {
+        dir.canonicalize()
+            .is_ok_and(|dir| common_dir.starts_with(dir))
+    };
+    let is_temp = |dir: &PathBuf| dir.canonicalize().is_ok_and(|dir| dir == temp);
+    let mut holders = writable.iter().filter(|dir| holds(dir)).peekable();
+    if holders.peek().is_some() && holders.all(is_temp) && !projects.iter().any(holds) {
+        return Err(SettingsError::Temporary(common_dir));
+    }
+    Ok(())
+}
+
+/// The directory for temporary files, canonical, where commands of the Linux sandbox see that of the
+/// user and not one of the session.
+fn shared_temp() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let temp = std::env::temp_dir().canonicalize().ok()?;
+    let is_replaced = PRIVATE_DIRS.iter().any(|(_, dir)| temp == Path::new(dir));
+    (!is_replaced).then_some(temp)
+}
+
+/// The files that hold the settings or lead to them have to be ordinary ones with one name: what a
+/// link leads to, or a file by its other name, may be changed there.
+fn check_files(top: &Path, git_dir: &Path, common_dir: &Path) -> Result<(), SettingsError> {
     let settings = [
         common_dir.join("config"),
         git_dir.join("config.worktree"),
-        common.clone(),
+        git_dir.join(COMMON),
     ];
-    if let Some(link) = settings.into_iter().find(|file| file.is_symlink()) {
-        return Err(SettingsError::Linked(link));
+    if let Some(link) = settings.iter().find(|file| file.is_symlink()) {
+        return Err(SettingsError::Linked(link.clone()));
     }
-    open.leads(&top.join(GIT), "gitdir: ", &git_dir)?;
-    open.leads(&common, "", &common_dir)
+    let pointer = Some(top.join(GIT)).filter(|file| file.is_file());
+    let mut files = settings.into_iter().chain(pointer);
+    files.try_for_each(|file| {
+        let count = names(&file);
+        one_name(file, count)
+    })
+}
+
+/// Refuses the file `path` when it has more names than this one (hard links), and when the system
+/// gives an error in place of their `count`. A file that is not there is accepted.
+fn one_name(path: PathBuf, count: io::Result<u64>) -> Result<(), SettingsError> {
+    match count {
+        Ok(count) if count <= 1 => Ok(()),
+        Ok(_) => Err(SettingsError::Shared(path)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(())
+        }
+        Err(error) => Err(SettingsError::Unread {
+            file: path,
+            error: error.to_string(),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn names(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    path.symlink_metadata().map(|file| file.nlink())
+}
+
+#[cfg(windows)]
+fn names(path: &Path) -> io::Result<u64> {
+    naparnik_winsandbox::names(path).map(u64::from)
 }
 
 fn elsewhere(path: &Path) -> SettingsError {

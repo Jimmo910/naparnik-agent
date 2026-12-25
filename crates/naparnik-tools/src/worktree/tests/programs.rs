@@ -8,7 +8,7 @@ use std::io::Write as _;
 use super::super::{git::program, verify};
 use super::named::{find, partial_clone};
 use super::{Closed, Command, Error, Path, PathBuf, Repo, Result};
-use super::{apply, create, finish, fs, git, remove};
+use super::{apply, check_apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
 mod places;
@@ -201,11 +201,11 @@ async fn an_applied_patch_is_not_compared_under_new_settings() {
     let patch = patch_with_attributes(&repo, "text\n").await;
     apply(&repo.root, &patch, &repo.token).await.unwrap();
     let program = program(&repo.root, &Closed::default()).unwrap();
-    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let verified = verify(&program, &repo.root, &repo.root, &patch, &repo.token).await;
     verified.unwrap();
     let clean = format!("{}; cat", repo.touch("clean"));
     repo.config("filter.mark.clean", &clean);
-    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let verified = verify(&program, &repo.root, &repo.root, &patch, &repo.token).await;
     let Err(Error::Unverified(why)) = verified else {
         panic!("{verified:?}");
     };

@@ -30,7 +30,7 @@ impl ApplyAgentPatch {
 
 /// Where git puts the files of a patch now: the top of the repository of the session's project.
 /// That need not be [`Record::top`]: a session goes on in a copy (`--worktree`), or without the
-/// copy it began in. [`put`] checks that git finds the same.
+/// copy it began in. [`worktree::apply`] checks that git finds the same.
 fn target(ctx: &ToolContext) -> PathBuf {
     let project = &ctx.project_root;
     let project = project.canonicalize().unwrap_or_else(|_| project.clone());
@@ -60,16 +60,14 @@ async fn put(
 ) -> Result<(), ToolOutput> {
     // Never cancelled.
     let (closed, cancel) = (store.closed(), Default::default());
-    let failed = |error| git_failed(error, &record.files);
-    let found = worktree::top(root, &closed, &cancel).await;
-    let found = found.map_err(failed)?;
-    if found != top {
-        return Err(ToolOutput::error(model_text::other_top(top, &found))
-            .with_display(text::other_top(top, &found)));
-    }
-    let checked = worktree::check_apply(root, patch, &closed, &cancel).await;
+    let failed = |error: Error| match error {
+        Error::OtherTop(found) => ToolOutput::error(model_text::other_top(top, &found))
+            .with_display(text::other_top(top, &found)),
+        other => git_failed(other, &record.files),
+    };
+    let checked = worktree::check_apply(root, top, patch, &closed, &cancel).await;
     checked.map_err(failed)?;
-    let applied = worktree::apply(root, patch, &closed, &cancel).await;
+    let applied = worktree::apply(root, top, patch, &closed, &cancel).await;
     if matches!(applied, Ok(()) | Err(Error::Unverified(_))) {
         // Without the mark a second attempt still ends as a conflict.
         let _ = store.mark_applied(record);

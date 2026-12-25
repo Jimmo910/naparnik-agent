@@ -67,6 +67,9 @@ pub enum Error {
     Settings(#[from] SettingsError),
     #[error("git: {0}")]
     Git(String),
+    /// Git would put the files of a patch there, not into the top they were checked in.
+    #[error("git takes {} as the top of the repository", .0.display())]
+    OtherTop(PathBuf),
     #[error("patch does not apply: {0}")]
     Conflict(String),
     /// Git reported success, but not all of the patch is in the project.
@@ -392,42 +395,36 @@ fn change(record: &[u8]) -> Result<Change> {
     })
 }
 
-/// The top of the repository of `project_root` (canonical): where [`apply`] puts the files.
-pub async fn top(
-    project_root: &Path,
-    closed: &Closed,
-    cancel: &CancellationToken,
-) -> Result<PathBuf> {
-    let program = git::program(project_root, closed)?;
-    let top = Git::top(&program, project_root, cancel).await?;
-    Ok(top.canonicalize()?)
-}
-
+/// Whether `patch` fits into `top`, the top of the repository of `project_root` for the caller. The
+/// files of a patch are checked by their place in it, so another top of Git is an error
+/// ([`Error::OtherTop`]).
 pub async fn check_apply(
     project_root: &Path,
+    top: &Path,
     patch: &[u8],
     closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let program = git::program(project_root, closed)?;
-    let git = Git::open(&program, project_root, cancel).await?;
+    let git = Git::open_at(&program, project_root, top, cancel).await?;
     git.patch(patch, Step::Check).await
 }
 
 /// Always repeat the check, even if a preview succeeded. Never update the index.
-/// Success means that the whole patch is in the project.
+/// Success means that the whole patch is in the project. `top` as for [`check_apply`].
 pub async fn apply(
     project_root: &Path,
+    top: &Path,
     patch: &[u8],
     closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let program = git::program(project_root, closed)?;
-    let git = Git::open(&program, project_root, cancel).await?;
+    let git = Git::open_at(&program, project_root, top, cancel).await?;
     for step in [Step::Check, Step::Apply] {
         git.patch(patch, step).await?;
     }
-    verify(&program, project_root, patch, cancel).await
+    verify(&program, project_root, top, patch, cancel).await
 }
 
 /// Whether all of an applied `patch` is there. Its files are new to the Git that applied it, so the
@@ -435,10 +432,11 @@ pub async fn apply(
 async fn verify(
     program: &Program,
     project_root: &Path,
+    top: &Path,
     patch: &[u8],
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let verified = match Git::open(program, project_root, cancel).await {
+    let verified = match Git::open_at(program, project_root, top, cancel).await {
         Ok(git) => git.patch(patch, Step::Verify).await,
         Err(error) => Err(error),
     };

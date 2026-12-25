@@ -215,12 +215,17 @@ async fn a_patch_is_refused_when_git_has_another_top() {
     let other = other.canonicalize().unwrap();
     saved(tmp.path(), &root, "src/a.rs", EDIT);
     let mut session = Session::start_in(tmp, apply_only(), &Options::default());
-    session.turn().await;
+    let events = session.turn().await;
     let result = result(&session);
     assert_eq!(result.status, ToolStatus::Error, "{result:?}");
+    let model = text_of(&result);
+    let screen = apply_error(&events);
+    assert!(model.contains("the patch was not applied"), "{model}");
+    assert!(screen.contains("патч не применён"), "{screen}");
+    assert!(!marked_applied(&session));
     for dir in [&root, &other] {
         let shown = naparnik_core::permissions::shown_root(dir);
-        assert!(text_of(&result).contains(&shown), "{shown}: {result:?}");
+        assert!(model.contains(&shown), "{shown}: {result:?}");
     }
     let text = std::fs::read_to_string(root.join("src/a.rs")).unwrap();
     assert_eq!(text, "one\ntwo\n");
