@@ -33,7 +33,8 @@
 //!   user's directory, so nothing is mounted there). What closes it: the repository watch
 //!   ([`super::bwrap::repo_watch`]) finds a repository a command created or changed whose
 //!   settings run programs right after the command, renames it out of git's way (when the
-//!   session's commands created it) and tells the user and the model; the program's own git
+//!   session's commands created it) and tells the user and the model. The search for existing
+//!   `.git` entries and the watch both look in [`super::SandboxPolicy::git_roots`]. The program's own git
 //!   calls run nothing a repository's config names (`/diff`: hooks, fsmonitor, filters, diff
 //!   drivers, submodules off), and the project root is found by the file system alone
 //!   (`config::find_project_root`: the nearest directory with a `.git`, git is not run).

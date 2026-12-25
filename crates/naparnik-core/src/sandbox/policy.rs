@@ -287,10 +287,12 @@ pub struct SandboxPolicy {
     /// Only the Windows sandbox needs them ([`super::windows::Plan::kept`]): in the others a path
     /// that is not writable cannot be removed either. They may not exist.
     pub delete_deny: Vec<PathBuf>,
-    /// The write roots searched for repositories whose `.git` is protected by a backend that
-    /// needs concrete paths (bwrap, [`super::git::git_entries`]): the project root and the
-    /// `[sandbox] writable` directories, not the system temp directory. Empty: no git rules
-    /// there (a default policy).
+    /// The places searched for repositories whose `.git`, with the directories it leads to
+    /// (`gitdir:`, `commondir`), is protected by a backend that needs concrete paths (bwrap,
+    /// [`super::git::git_entries`]): the project root, the `[sandbox] writable` directories and
+    /// those added to the project, of the system temp directory only what
+    /// [`SandboxPolicy::search_git_in`] names. On Windows they are the write roots
+    /// ([`windows::plan`]). Empty: no git rules there (a default policy).
     pub git_roots: Vec<PathBuf>,
     /// `[sandbox] writable` directories left out of the write roots, each with where it led when the
     /// policy was built ([`windows::leads_out_of`]; only for the Windows sandbox).
@@ -521,6 +523,29 @@ impl SandboxPolicy {
         }
         if let Some(home) = home {
             self.home_write_deny = home_write_deny(&canonical(home), &self.write_roots);
+        }
+    }
+
+    /// Repositories in `dir`, a directory these commands get no rights to (one the session has added,
+    /// for a code agent), are searched for where the commands may write anyway: the part of `dir` in
+    /// the system temp directory joins [`SandboxPolicy::git_roots`], and nothing else changes. The
+    /// other write roots are git roots already. There is no such part on Windows (there the git roots
+    /// are what commands may write to, [`windows::plan`]) and where commands get a temp directory of
+    /// their own ([`super::bwrap::PRIVATE_DIRS`]).
+    pub fn search_git_in(&mut self, dir: &Path) {
+        let temp = &self.temp_dir;
+        let is_private = |(_, dest): &(&str, &str)| temp == Path::new(dest);
+        if cfg!(windows)
+            || !self.write_roots.contains(temp)
+            || super::bwrap::PRIVATE_DIRS.iter().any(is_private)
+        {
+            return;
+        }
+        let dir = canonical(dir);
+        if dir.starts_with(temp) {
+            push_unique(&mut self.git_roots, dir);
+        } else if temp.starts_with(&dir) {
+            push_unique(&mut self.git_roots, temp.clone());
         }
     }
 

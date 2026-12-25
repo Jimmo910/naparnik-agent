@@ -49,6 +49,7 @@ pub(crate) fn setup(
                 ctx.dirs.clone(),
                 settings.sandbox.clone(),
                 session::protected_files(ctx),
+                Arc::clone(sandbox),
             ),
             store: Arc::new(Store::new(
                 &ctx.dirs.data,
@@ -64,11 +65,13 @@ pub(crate) fn setup(
 }
 
 /// Makes the command sandbox of a code agent: the user's settings for its copy of the project,
-/// the original closed ([`session::close_original`]).
+/// the original closed ([`session::close_original`]). `session`: the sandbox of the session, which
+/// knows the directories added to it when an agent starts.
 pub(super) fn sandbox_for(
     dirs: Dirs,
     settings: SandboxSettings,
     protected: Vec<PathBuf>,
+    session: Arc<CommandSandbox>,
 ) -> Box<SandboxFor> {
     Box::new(move |copy, original| {
         let mut settings = settings.clone();
@@ -81,7 +84,10 @@ pub(super) fn sandbox_for(
             });
         }
         let mut policy = session::sandbox_policy(&dirs, &settings, &protected, copy);
-        // The agent does not see the added directories.
+        // The agent gets no rights to the added directories; the git rules hold there too.
+        for dir in &session.policy().extra_roots {
+            policy.search_git_in(dir);
+        }
         session::close_original(&mut policy, original, &[]);
         // The session itself may work in a copy (`--worktree`).
         if let Some(first) = dirs.copied_from(original) {

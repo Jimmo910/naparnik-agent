@@ -1145,6 +1145,77 @@ fn an_added_directory_gets_the_rules_of_the_project() {
     assert_eq!(secrets, [lib.join("conf/.env")]);
 }
 
+/// [`SandboxPolicy::search_git_in`]: the `.git` of a directory in the temp directory is read-only,
+/// and the policy is otherwise the same.
+#[cfg(unix)]
+#[test]
+fn repositories_are_searched_for_where_commands_may_write() {
+    let s = sample();
+    let temp = s.base.join("tmp");
+    let lib = temp.join("lib");
+    fs::create_dir_all(lib.join("deep/.git")).unwrap();
+    let plain = policy_of(&s, &SandboxSettings::default());
+    let read_only = |policy: &SandboxPolicy| {
+        bwrap::resolve_mounts(policy, ScanLimits::default(), &[])
+            .unwrap()
+            .read_only
+    };
+    let git = lib.join("deep/.git");
+    assert!(!read_only(&plain).contains(&git), "control");
+
+    let mut policy = plain.clone();
+    policy.search_git_in(&lib);
+    policy.search_git_in(&lib);
+    assert_eq!(policy.git_roots, [s.project.clone(), lib]);
+    assert!(read_only(&policy).contains(&git));
+    policy.git_roots.clone_from(&plain.git_roots);
+    assert_eq!(policy, plain);
+
+    // Of a directory that holds the temp directory only that part is searched.
+    policy.search_git_in(&s.base);
+    assert_eq!(policy.git_roots, [s.project.clone(), temp]);
+    assert!(read_only(&policy).contains(&git));
+}
+
+/// A directory outside the write roots is not searched: a `.git` there that is a symlink refuses no
+/// command.
+#[cfg(unix)]
+#[test]
+fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
+    let s = sample();
+    fs::create_dir_all(s.base.join("tmp")).unwrap();
+    let lib = s.base.join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    std::os::unix::fs::symlink(s.project.join(".git"), lib.join(".git")).unwrap();
+    let plain = policy_of(&s, &SandboxSettings::default());
+    let mut policy = plain.clone();
+    policy.search_git_in(&lib);
+    assert_eq!(policy, plain);
+    assert!(bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).is_ok());
+
+    // Commands get their own directory in place of this one.
+    let mut private = SandboxPolicy {
+        temp_dir: PathBuf::from("/tmp"),
+        write_roots: vec![PathBuf::from("/tmp")],
+        ..SandboxPolicy::default()
+    };
+    private.search_git_in(Path::new("/tmp/lib"));
+    assert!(private.git_roots.is_empty());
+}
+
+/// On Windows the git roots are what commands may write to: a search adds none.
+#[cfg(windows)]
+#[test]
+fn a_search_for_repositories_opens_nothing_on_windows() {
+    let s = sample();
+    let lib = s.base.join("tmp/lib");
+    fs::create_dir_all(&lib).unwrap();
+    let plain = policy_of(&s, &SandboxSettings::default());
+    let mut policy = plain.clone();
+    policy.search_git_in(&lib);
+    assert_eq!(policy, plain);
+}
+
 /// The secret places under AppData are asked of the OS on Windows only: elsewhere nothing
 /// changes.
 #[test]

@@ -17,6 +17,15 @@ mod leftovers;
 pub(super) const SESSION: &str = "20260101T000000Z-aaaaaa";
 
 pub(super) fn real_sandbox(config: &Path, tmp: &Path) -> Box<host::SandboxFor> {
+    sandbox_beside(config, tmp, Arc::new(CommandSandbox::off()))
+}
+
+/// [`real_sandbox`] for the agents of a session with the sandbox `session`.
+fn sandbox_beside(
+    config: &Path,
+    tmp: &Path,
+    session: Arc<CommandSandbox>,
+) -> Box<host::SandboxFor> {
     let dirs = Dirs {
         config: config.to_owned(),
         data: tmp.join("data"),
@@ -25,7 +34,7 @@ pub(super) fn real_sandbox(config: &Path, tmp: &Path) -> Box<host::SandboxFor> {
         mode: SandboxMode::Auto,
         ..SandboxSettings::default()
     };
-    setup::sandbox_for(dirs, settings, Vec::new())
+    setup::sandbox_for(dirs, settings, Vec::new(), session)
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
@@ -529,6 +538,37 @@ fn the_agent_protects_the_common_git_directory_of_the_project() {
     let mounts = bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
     assert!(mounts.read_only.contains(&project));
     assert!(mounts.read_only.contains(&main.join(".git")));
+}
+
+/// A directory added to the session before the agent starts, inside the system temp directory: its
+/// repositories are searched for, and the agent gets no rights to it. Windows and a temp directory
+/// replaced by the agent's own (Linux without `TMPDIR`) need no search.
+#[test]
+fn the_agent_searches_the_added_directories_for_repositories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (copy, original) = (base.join("copy"), base.join("proj"));
+    let lib = base.join("lib");
+    for dir in [&copy, &original, &lib.join(".git")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let session = Arc::new(CommandSandbox::off());
+    let start = sandbox_beside(&base.join("config"), &base, Arc::clone(&session));
+    let before = start(&copy, &original).policy();
+    assert_eq!(before.git_roots, std::slice::from_ref(&copy));
+
+    session.add_root(&lib, None).unwrap();
+    let after = start(&copy, &original).policy();
+    let is_private = cfg!(target_os = "linux") && before.temp_dir == Path::new("/tmp");
+    let expected = if cfg!(windows) || is_private {
+        vec![copy]
+    } else {
+        vec![copy, lib]
+    };
+    assert_eq!(after.git_roots, expected);
+    assert_eq!(after.write_roots, before.write_roots);
+    assert_eq!(after.readable, before.readable);
+    assert!(after.extra_roots.is_empty());
 }
 
 /// The command sandbox of the copy: the copy is writable, the original project is not and cannot
