@@ -71,6 +71,7 @@ pub async fn remove_orphan(
 /// The caller may time out or drop this future. A running remove_dir_all cannot be
 /// interrupted safely, so its worker keeps the registration lock until it finishes.
 async fn run(job: Job, refusal: Error, cancel: &CancellationToken) -> Result<()> {
+    const LIMIT: Duration = Duration::from_secs(10);
     let work = async {
         let guard = REGISTRATIONS.lock().await;
         let stop = cancel.child_token();
@@ -88,8 +89,8 @@ async fn run(job: Job, refusal: Error, cancel: &CancellationToken) -> Result<()>
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::Cancelled),
-        result = tokio::time::timeout(Duration::from_secs(10), work) =>
-            result.map_err(|_| Error::Timeout)?,
+        result = tokio::time::timeout(LIMIT, work) =>
+            result.map_err(|_| Error::Timeout(LIMIT))?,
     }
 }
 

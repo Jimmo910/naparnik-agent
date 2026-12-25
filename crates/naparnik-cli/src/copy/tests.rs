@@ -359,11 +359,14 @@ async fn ignored_files_keep_the_copy_and_three_are_named() {
         "ветка naparnik/fix",
         "(a.skip, b.skip, c.skip и ещё 2)",
         "naparnik --worktree fix.",
-        &format!("git worktree remove --force {}", text::quoted(&root)),
         "git branch -d naparnik/fix",
     ] {
         assert!(line.contains(part), "{part}: {line}");
     }
+    let argument = text::quoted(&root);
+    let command = format!("git worktree remove --force {},", argument.word);
+    assert!(line.contains(&command), "{line}");
+    assert!(line.contains(&argument.note), "{line}");
     assert_eq!(line.lines().count(), 1, "{line}");
     assert!(root.join("e.skip").is_file() && root.join("a.txt").is_file());
 }
@@ -408,11 +411,64 @@ async fn a_patch_that_is_not_applied_keeps_the_copy() {
 }
 
 #[test]
+fn a_copy_timeout_names_the_limit_in_seconds() {
+    let error = Error::Timeout(std::time::Duration::from_secs(1800));
+    assert_eq!(
+        text::no_copy(&error),
+        "рабочая копия не создана: git не завершил работу за 1800 с"
+    );
+}
+
+#[test]
+fn only_plain_windows_paths_go_into_commands() {
+    for path in [
+        "repo",
+        "my project",
+        "Проект 1",
+        r"C:\a-b\c_d.1",
+        "D:/путь",
+        r"C:\Program Files (x86)\repo",
+        "D:/Новая папка (2)",
+    ] {
+        assert!(!text::manual_path(path, true), "{path}");
+    }
+    for path in ["dir/$(name)", "%(prefix)///server/share"] {
+        assert!(text::manual_path(path, true), "{path}");
+    }
+    let special = "\"'$&|<>^%!{}[];,@#*?~+=\x60\n\r\t";
+    let quotes = "\u{2018}\u{2019}\u{201a}\u{201b}\u{201c}\u{201d}\u{201e}";
+    for c in special.chars().chain(quotes.chars()) {
+        let path = format!("dir/a{c}b/repo");
+        assert!(text::manual_path(&path, true), "{c:?}");
+        assert!(!text::manual_path(&path, false), "{c:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_advice_lists_the_directory_once_for_all_steps() {
+    for path in ["work/проект%1", "%(prefix)///server/share"] {
+        let root = Path::new(path);
+        let original = Path::new("work");
+        let note = format!("Каталог для команды: {path}. Подставьте его вместо <каталог>");
+        for (message, steps) in [
+            (common::git_untrusted(root), 1),
+            (text::how_to_remove(original, root, "topic", true), 2),
+            (text::how_to_remove_ignored(original, root, "topic"), 1),
+        ] {
+            let (before, commands) = message.split_once(&note).unwrap();
+            assert!(!before.contains("git config"), "{message}");
+            assert!(commands.contains("в кавычках"), "{message}");
+            assert_eq!(commands.matches("<каталог>").count(), steps, "{message}");
+            assert_eq!(message.matches(path).count(), 1, "{message}");
+            assert_eq!(message.lines().count(), 1, "{message}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_path_is_one_word_for_the_shell() {
-    let wanted = if cfg!(windows) {
-        "\"it's here\""
-    } else {
-        r"'it'\''s here'"
-    };
-    assert_eq!(text::quoted(Path::new("it's here")), wanted);
+    let message = common::git_untrusted(Path::new("it's here"));
+    assert!(message.ends_with(r"'it'\''s here'"), "{message}");
 }

@@ -191,12 +191,12 @@ async fn a_missing_project_is_reported_to_the_user_and_model() {
 
     // Git refuses to remove the copy of a moved project: its directory goes by hand first.
     let copy_path = copy.display().to_string();
-    let command = format!("git worktree remove --force --force \"{copy_path}\"");
+    let (command, model_command) = removal_commands(&copy_path);
     let by_hand = format!("Удалите каталог копии \"{copy_path}\" вручную");
     assert!(in_order(shown, &by_hand, "в его новом каталоге"), "{shown}");
     assert!(in_order(shown, &by_hand, &command), "{shown}");
     let by_hand = "delete the directory of the copy by hand";
-    let then = format!("{command} in its new directory");
+    let then = format!("{model_command} in its new directory");
     assert!(in_order(model, by_hand, &then), "{model}");
 
     // And git takes that advice.

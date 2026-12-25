@@ -8,7 +8,7 @@ use naparnik_tools::worktree::{Error, Litter};
 use super::list;
 use super::runner::Ran;
 use super::store::{Project, Record};
-use crate::copy::text::no_worktree;
+use crate::copy::text::{Argument, directory_argument, no_worktree};
 
 pub(super) const WAITING: &str = "ждёт: одновременно работают не больше трёх агентов";
 pub(super) const STARTED: &str = "запущен";
@@ -79,11 +79,11 @@ fn project_location(project: &Project) -> String {
 pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String {
     let location = project_location(project);
     if let Error::Registration(why) = error {
+        let Argument { word, note } = directory_argument(&copy.to_string_lossy());
         return format!(
-            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). {location} \
-             Если запись заблокирована, снимите блокировку командой git worktree unlock \"{}\". \
+            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). {location} {note}\
+             Если запись заблокирована, снимите блокировку командой git worktree unlock {word}. \
              Команда git worktree prune удалит устаревшие записи.",
-            copy.display(),
             copy.display()
         );
     }
@@ -93,7 +93,8 @@ pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String
         other => no_worktree(other),
     };
     format!(
-        "Не удалось удалить копию проекта {} ({why}). {location} Напарник попробует снова при следующем запуске.",
+        "Не удалось удалить копию проекта {}. {location} Напарник попробует снова при следующем \
+         запуске. Причина: {why}",
         copy.display()
     )
 }
@@ -101,7 +102,8 @@ pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String
 /// How the user removes a copy that the program keeps. Git takes `--force` twice for a locked one,
 /// and refuses a copy whose project has been moved: its directory goes by hand first.
 fn how_to_remove(copy: &str, project: &Project) -> String {
-    let command = format!("git worktree remove --force --force \"{copy}\"");
+    let Argument { word, note } = directory_argument(copy);
+    let command = format!("git worktree remove --force --force {word}");
     let steps = match project {
         Project::Available(path) => format!(
             "В каталоге проекта \"{}\" выполните команду удаления копии {command}",
@@ -117,7 +119,7 @@ fn how_to_remove(copy: &str, project: &Project) -> String {
             project_location(project)
         ),
     };
-    format!("Сохраните из неё нужные файлы. {steps}")
+    format!("Сохраните из неё нужные файлы. {note}{steps}")
 }
 
 /// The work of the agent is saved, but the copy could not be marked for removal.
@@ -173,7 +175,11 @@ pub(super) fn patch(record: &Record) -> String {
 }
 
 pub(super) fn patch_failed(error: &Error, copy: &Path, project: &Project) -> String {
-    let why = no_worktree(error);
+    let why = match error {
+        // The advice here is about removing the copy: a second command would only confuse.
+        Error::Untrusted(_) => crate::text::GIT_OTHER_OWNER.to_owned(),
+        other => no_worktree(other),
+    };
     let copy = copy.display().to_string();
     format!(
         "патч не сохранён ({why}). Напарник оставил копию в {copy} и не удалит её автоматически. {}",
@@ -270,7 +276,7 @@ pub(super) fn partly_applied(why: &str) -> String {
 
 pub(super) fn unknown_state(error: &Error, files: &str) -> String {
     let why = match error {
-        Error::Timeout => "Время на применение патча истекло.".to_owned(),
+        Error::Timeout(_) => "Время на применение патча истекло.".to_owned(),
         other => no_worktree(other),
     };
     format!(

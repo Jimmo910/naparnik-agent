@@ -226,13 +226,15 @@ mod tests {
 
     #[test]
     fn a_timeout_leaves_the_project_in_doubt_only_during_the_write() {
-        let check = git_failed(Error::Timeout, &[]);
+        let timeout = || Error::Timeout(std::time::Duration::from_secs(120));
+        let check = git_failed(timeout(), &[]);
         assert!(check.text.contains("the patch was not applied"));
         let shown = check.display.unwrap();
         assert!(shown.contains("патч не применён"), "{shown}");
-        assert!(shown.contains("git не ответил вовремя"), "{shown}");
+        let limit = "git не завершил работу за 120 с";
+        assert!(shown.contains(limit), "{shown}");
 
-        let write = git_failed(Error::ApplyFailed(Box::new(Error::Timeout)), &["a".into()]);
+        let write = git_failed(Error::ApplyFailed(Box::new(timeout())), &["a".into()]);
         assert!(write.text.contains("git timed out"));
         assert!(write.text.contains("may have written"));
         assert!(write.text.contains("not verified"));

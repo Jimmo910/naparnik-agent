@@ -56,7 +56,10 @@ async fn a_slow_answer_about_an_included_file_is_a_timeout() {
     let listed = b"local\0file:.git/config\0include.path\n../../shared\0";
     assert_eq!(TIME_LIMIT, Duration::from_secs(3));
     let answer = git.includes(listed, &dirs).await.map(|_| ());
-    assert!(matches!(answer, Err(Error::Timeout)), "{answer:?}");
+    assert!(
+        matches!(answer, Err(Error::Timeout(limit)) if limit == TIME_LIMIT),
+        "{answer:?}"
+    );
 }
 
 #[tokio::test]
@@ -66,7 +69,10 @@ async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
     let mut git = scripted(dir.path(), SLOW_GIT, &cancel);
     git.timeout = Duration::from_millis(100);
     let check = git.patch(b"patch", Step::Check).await.unwrap_err();
-    assert!(matches!(check, Error::Timeout), "{check}");
+    assert!(
+        matches!(check, Error::Timeout(limit) if limit == git.timeout),
+        "{check}"
+    );
     let write = git.patch(b"patch", Step::Apply).await.unwrap_err();
     assert!(write.to_string().contains("may have written"), "{write}");
     assert!(write.to_string().contains("git timed out"), "{write}");

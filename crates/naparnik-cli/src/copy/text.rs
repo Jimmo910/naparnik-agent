@@ -52,7 +52,13 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Settings(error) => settings(error),
         Error::OtherTop(top) => format!("git считает корнем репозитория {}", shown(top)),
         Error::Cancelled => "прервано".to_owned(),
-        Error::Timeout => "git не ответил вовремя".to_owned(),
+        Error::Timeout(limit) => {
+            format!(
+                "git не завершил работу за {} {}",
+                limit.as_secs(),
+                crate::text::SECONDS_SHORT
+            )
+        }
         other => other.to_string(),
     }
 }
@@ -311,29 +317,64 @@ pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String
     format!("{line}. Продолжить: naparnik --worktree {name}. ")
 }
 
-/// `path` as one word for the shell of this system: `sh`; on Windows PowerShell and `cmd`.
-pub(crate) fn quoted(path: &Path) -> String {
-    let path = shown(path);
-    if !cfg!(windows) {
-        format!("'{}'", path.replace('\'', r"'\''"))
-    } else if path.contains(['$', '`']) {
-        // PowerShell would read them in double quotes; `cmd` knows no other quotes.
-        format!("'{}'", path.replace('\'', "''"))
+/// On Windows only ordinary names go into the suggested command.
+pub(crate) fn manual_path(path: &str, windows: bool) -> bool {
+    windows
+        && !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-:/\\()".contains(c))
+}
+
+/// A directory in the commands of one advice. The advice stays one line: of a failed tool call the
+/// screen shows only the first.
+pub(crate) struct Argument {
+    /// Its place in every command.
+    pub(crate) word: String,
+    /// A whole sentence or more to put before the commands; empty when `word` has the directory.
+    pub(crate) note: String,
+}
+
+/// The directory in double quotes, or a placeholder and a note with the directory.
+pub(crate) fn directory_argument(path: &str) -> Argument {
+    if manual_path(path, cfg!(windows)) {
+        Argument {
+            word: "<каталог>".to_owned(),
+            note: format!(
+                "Каталог для команды: {}. Подставьте его вместо <каталог> без изменений, в кавычках \
+                 по правилам вашей оболочки (cmd или PowerShell). ",
+                sanitize(path)
+            ),
+        }
     } else {
-        format!("\"{path}\"")
+        Argument {
+            word: format!("\"{path}\""),
+            note: String::new(),
+        }
+    }
+}
+
+/// [`directory_argument`], in single quotes on Unix.
+pub(crate) fn quoted(path: &Path) -> Argument {
+    if cfg!(windows) {
+        directory_argument(&path.to_string_lossy())
+    } else {
+        Argument {
+            word: format!("'{}'", shown(path).replace('\'', r"'\''")),
+            note: String::new(),
+        }
     }
 }
 
 /// Added to [`kept`].
 pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {
-    let root = quoted(root);
+    let Argument { word, note } = quoted(root);
     let unlock = if locked {
-        format!("git worktree unlock {root}, затем ")
+        format!("git worktree unlock {word}, затем ")
     } else {
         String::new()
     };
     format!(
-        "Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {root}, \
+        "{note}Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {word}, \
          затем git branch -D {branch}",
         shown(original)
     )
@@ -341,11 +382,11 @@ pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: 
 
 /// Added to [`kept_for_ignored`]: the branch has no commits of its own, so `-d` is enough.
 pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) -> String {
+    let Argument { word, note } = quoted(root);
     format!(
-        "Удалить вместе с ними, из каталога {}: git worktree remove --force {}, \
+        "{note}Удалить вместе с ними, из каталога {}: git worktree remove --force {word}, \
          затем git branch -d {branch}",
-        shown(original),
-        quoted(root)
+        shown(original)
     )
 }
 

@@ -7,6 +7,7 @@ use naparnik_core::display::{paragraph, sanitize};
 use naparnik_core::protocol::{AgentQuestion, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use naparnik_core::workmate::{AgentFile, Catalog};
+use naparnik_tools::worktree;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -103,8 +104,9 @@ fn file(name: &str, workmate: &Catalog) -> Result<Option<Arc<AgentFile>>, Refuse
     Ok(Some(Arc::new(file.clone())))
 }
 
-/// The tool as offered; `code`: whether that role can work here now.
-fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
+/// The tool as offered; `obstacle`: why the role `code` cannot work here now.
+fn spec(obstacle: Option<&worktree::Error>, workmate: &Catalog) -> ToolSpec {
+    let code = obstacle.is_none();
     let (mut names, mut role) = (Vec::new(), Vec::new());
     for offered in Role::ALL {
         if code || offered != Role::Code {
@@ -112,9 +114,7 @@ fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
             role.push(offered.description());
         }
     }
-    if !code {
-        role.push(model_text::NO_CODE_ROLE);
-    }
+    role.extend(obstacle.map(model_text::no_code_role));
     let agents = workmate.agents_section(|role| code || role != Role::Code.name());
     if agents.is_some() {
         role.push(model_text::ROLE_OF_AGENT);
@@ -139,15 +139,26 @@ fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
     }
 }
 
+/// Both the preliminary check and creation itself can refuse the copy.
+pub(super) fn no_copy(error: &worktree::Error) -> ToolOutput {
+    let screen = text::no_copy(error);
+    let shown = match error {
+        // Whole: a long directory must not cost the command after it.
+        worktree::Error::Untrusted(_) => sanitize(&screen).into_owned(),
+        _ => paragraph(&sanitize(&screen), FAILURE_CHARS),
+    };
+    ToolOutput::error(model_text::no_copy(error)).with_display(shown)
+}
+
 #[async_trait]
 impl Tool for RunAgent {
     fn spec(&self) -> ToolSpec {
-        spec(true, &self.host.workmate)
+        spec(None, &self.host.workmate)
     }
 
     async fn current_spec(&self) -> ToolSpec {
-        let code = self.host.store.obstacle().await.is_none();
-        spec(code, &self.host.workmate)
+        let obstacle = self.host.store.obstacle().await;
+        spec(obstacle.as_ref(), &self.host.workmate)
     }
 
     async fn precheck(&self, args: &Value, _ctx: &ToolContext) -> Option<ToolOutput> {
@@ -159,8 +170,7 @@ impl Tool for RunAgent {
             return None;
         }
         let error = self.host.store.obstacle().await?;
-        let shown = paragraph(&sanitize(&text::no_copy(&error)), FAILURE_CHARS);
-        Some(ToolOutput::error(model_text::no_copy(&error.to_string())).with_display(shown))
+        Some(no_copy(&error))
     }
 
     fn risk(&self, _args: &Value, _ctx: &ToolContext) -> Risk {
@@ -215,13 +225,17 @@ impl Tool for RunAgent {
         own.cancel = ctx.cancel.child_token();
         let _running = own.cancel.clone().drop_guard();
         let agent = supervise(Arc::clone(&self.host), job, own, engine.policy_changes());
-        let finished = tokio::spawn(async move {
+        let result = tokio::spawn(async move {
             let finished = agent.await;
             drop(place);
             finished
         })
-        .await
-        .unwrap_or_else(|_| Finished::failed(model_text::CRASHED));
+        .await;
+        let finished = match result {
+            Ok(Ok(finished)) => finished,
+            Ok(Err(error)) => return no_copy(&error),
+            Err(_) => Finished::failed(model_text::CRASHED),
+        };
         let facts = match (role, &finished.work) {
             (Role::Research, _) => Facts::of_references(&finished.text, ctx).await,
             (Role::Run, _) => Facts::of_commands(&finished.commands),

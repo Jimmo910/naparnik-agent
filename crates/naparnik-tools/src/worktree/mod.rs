@@ -71,8 +71,8 @@ pub enum Error {
     MissingObjects,
     #[error("git cancelled")]
     Cancelled,
-    #[error("git timed out")]
-    Timeout,
+    #[error("git timed out after {0:?}")]
+    Timeout(Duration),
     #[error("git apply may have written some files: {0}")]
     ApplyFailed(#[source] Box<Error>),
     /// Git could not be kept from starting the programs its settings name.
@@ -110,7 +110,7 @@ impl Error {
     /// Says nothing about the repository (a slow network folder, a busy file): [`create`] may
     /// still work.
     pub fn is_inconclusive(&self) -> bool {
-        matches!(self, Self::Timeout | Self::Cancelled | Self::Io(_))
+        matches!(self, Self::Timeout(_) | Self::Cancelled | Self::Io(_))
     }
 }
 
@@ -262,7 +262,9 @@ pub async fn check(project_root: &Path, parent_dir: &Path, closed: &Closed) -> R
     let cancel = CancellationToken::new();
     let source = Source::open(project_root, parent_dir, closed, &cancel);
     let source = tokio::time::timeout(CHECK_TIMEOUT, source).await;
-    source.map_err(|_| Error::Timeout)?.map(|_| ())
+    source
+        .map_err(|_| Error::Timeout(CHECK_TIMEOUT))?
+        .map(|_| ())
 }
 
 /// Snapshot the tracked working state, leaving untracked files in the original.

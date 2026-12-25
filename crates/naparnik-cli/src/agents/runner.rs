@@ -105,17 +105,11 @@ pub(super) async fn supervise(
     job: Job,
     ctx: ToolContext,
     policy: watch::Receiver<PermissionPolicy>,
-) -> Finished {
+) -> naparnik_tools::worktree::Result<Finished> {
     let title = job.called();
     let workspace = match job.role {
         Role::Research | Role::Run => None,
-        Role::Code => match Workspace::create(&host, &ctx.project_root).await {
-            Ok(workspace) => Some(workspace),
-            Err(e) => {
-                progress(&ctx, &text::no_copy(&e));
-                return Finished::failed(model_text::no_copy(&e.to_string()));
-            }
-        },
+        Role::Code => Some(Workspace::create(&host, &ctx.project_root).await?),
     };
     let mut finished = match Child::start(&host, job, ctx.clone(), policy, workspace.as_ref()) {
         Ok(child) => run(child, &host, &ctx).await,
@@ -125,7 +119,7 @@ pub(super) async fn supervise(
         let work = workspace.finish(&host.store, &title, &finished.status, &ctx);
         finished.work = Some(work.await);
     }
-    finished
+    Ok(finished)
 }
 
 async fn run(mut child: Child, host: &AgentHost, ctx: &ToolContext) -> Finished {

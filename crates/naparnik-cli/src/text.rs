@@ -416,12 +416,17 @@ pub const PROJECT_TRUSTED: &str = "доверенный";
 pub const PROJECT_NOT_TRUSTED: &str = "не доверенный";
 pub const GIT_MISE: &str = "Напарник не смог выбрать git, установленный через mise. Поставьте каталог \
      с нужной версией git перед каталогом shims в PATH.";
-/// `directory`: as in [`naparnik_tools::git_dirs::Refusal::Untrusted`].
+/// The cause in [`git_untrusted`].
+pub const GIT_OTHER_OWNER: &str =
+    "git не доверяет репозиторию: его каталог принадлежит другому пользователю";
+/// Ends with a command, so nothing follows it in the same line. `directory`: as in
+/// [`naparnik_tools::git_dirs::Refusal::Untrusted`].
 pub fn git_untrusted(directory: &std::path::Path) -> String {
     let directory = crate::copy::text::quoted(directory);
     format!(
-        "git не доверяет репозиторию: его каталог принадлежит другому пользователю. Если вы доверяете \
-         этому каталогу, выполните команду git config --global --add safe.directory {directory}"
+        "{GIT_OTHER_OWNER}. {}Если вы доверяете этому каталогу, выполните команду \
+         git config --global --add safe.directory {}",
+        directory.note, directory.word
     )
 }
 pub const REPL_DIFF_NOT_GIT: &str =
