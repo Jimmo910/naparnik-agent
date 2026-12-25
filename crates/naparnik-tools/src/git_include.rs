@@ -24,6 +24,9 @@ pub const MAX_INCLUDES: usize = 16;
 /// How deep files may include each other, as in git.
 pub const MAX_DEPTH: usize = 10;
 
+/// Bytes in one include path, both as written and after Git expands it.
+pub const MAX_PATH_BYTES: usize = 4096;
+
 /// How long all the questions about one repository may take together.
 pub const TIME_LIMIT: Duration = Duration::from_secs(3);
 
@@ -225,7 +228,11 @@ impl Includes {
         entry: &Entry<'_>,
         depth: usize,
     ) -> Result<Include, SettingsError> {
-        let file = entry.value().and_then(|it| std::str::from_utf8(it).ok());
+        let value = entry.value().ok_or_else(|| entry.refused_include())?;
+        if value.len() > MAX_PATH_BYTES {
+            return Err(SettingsError::ManyIncludes);
+        }
+        let file = std::str::from_utf8(value).ok();
         let file = file.filter(|it| !it.is_empty());
         let file = file.ok_or_else(|| entry.refused_include())?.to_owned();
         self.seen.insert((real, entry.text().to_owned()));
@@ -264,6 +271,9 @@ impl Includes {
     /// Looks where the file of `include` lies; `path` is what git makes of its name.
     fn look(&mut self, include: &Include, path: &Path) -> Result<(), SettingsError> {
         let path = on_disk_of(&self.top, path);
+        if path.as_os_str().len() > MAX_PATH_BYTES {
+            return Err(SettingsError::ManyIncludes);
+        }
         let base = include.from.parent().unwrap_or(&include.from);
         let found = self.outside.find(base, &path);
         let Found::File(real) = found.ok_or_else(|| include.refused())? else {

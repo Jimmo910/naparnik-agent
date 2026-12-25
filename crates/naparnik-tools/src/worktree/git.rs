@@ -22,7 +22,7 @@ pub(super) struct Git<'a> {
     pub timeout: Duration,
     /// From [`program`].
     pub program: Program,
-    /// For `-c`, after [`settings::fixed`]. Without them Git reads the settings of the user.
+    /// For `-c`, after [`settings::fixed`]. Taken from the first listing.
     settings: Option<Vec<String>>,
     /// From [`Self::check_place`]. Without them Git looks for the repository itself, and checks whose
     /// it is.
@@ -321,8 +321,12 @@ impl<'a> Git<'a> {
             ("GIT_COMMITTER_NAME", "Naparnik"),
             ("GIT_COMMITTER_EMAIL", "agent@example.invalid"),
         ]);
+        // Until check_place returns, Git needs its own protected configuration for safe.directory.
+        // Once the directories are fixed, even the verifying listing runs without user settings.
         if let Some(dirs) = &self.dirs {
             cmd.envs(git_dirs::variables(&dirs.own, &dirs.common, &self.root));
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
         }
         if let Some(index) = &self.index {
             cmd.env("GIT_INDEX_FILE", index);
@@ -332,8 +336,6 @@ impl<'a> Git<'a> {
             cmd.args(["-c", setting]);
         }
         if let Some(settings) = &self.settings {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
             for setting in settings {
                 cmd.args(["-c", setting]);
             }

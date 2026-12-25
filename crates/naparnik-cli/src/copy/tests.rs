@@ -227,9 +227,17 @@ async fn a_file_in_the_data_of_the_program_is_not_included() {
 #[test]
 fn a_refusal_of_many_includes_names_the_limits() {
     let message = text::no_worktree(&Error::Settings(SettingsError::ManyIncludes));
-    for part in ["(include)", "16 подключений", "10 уровней"] {
+    for part in ["(include)", "16 подключений", "10 уровней", "4096 байт"] {
         assert!(message.contains(part), "{part}: {message}");
     }
+}
+
+#[test]
+fn a_refusal_of_long_settings_names_what_to_shorten() {
+    let message = text::no_worktree(&Error::Settings(SettingsError::TooLong));
+    assert!(message.contains("core.excludesFile"), "{message}");
+    assert!(message.contains("хуков"), "{message}");
+    assert!(!message.contains("safe.directory"), "{message}");
 }
 
 /// A session without a copy works in such a repository, so the message is about copies and patches.

@@ -1,5 +1,6 @@
-//! The `-c` settings of the Git for copies. It does not read the settings of the user: those a copy
-//! needs are passed to it. No filter works in a copy. A filter of the repository is a refusal:
+//! The `-c` settings of the Git for copies. Git reads the user's settings only during discovery.
+//! It handles `safe.directory` there, so only the preferences a copy needs are passed on.
+//! No filter works in a copy. A filter of the repository is a refusal:
 //! without it Git would write other files into the copy, and other contents into its commits and
 //! patches, than the user has. It is one in a file that the settings of the repository include too
 //! ([`crate::git_include`]).
@@ -32,9 +33,6 @@ const PREFERENCES: [&[u8]; 5] = [
     b"core.excludesfile",
     b"core.attributesfile",
 ];
-
-/// Git takes it from the user alone.
-const TRUSTED: &[u8] = b"safe.directory";
 
 /// Those of every Git, before any others.
 pub(super) fn fixed<'a>() -> impl Iterator<Item = &'a str> {
@@ -108,26 +106,7 @@ fn preferences(listed: &[Entry<'_>]) -> Result<Vec<String>> {
             settings.push(setting(key, entry.value().unwrap_or(b"true"))?);
         }
     }
-    for value in trusted(listed) {
-        settings.push(setting(TRUSTED, value)?);
-    }
     Ok(settings)
-}
-
-/// The directories the user trusts, each once. An empty value takes back those before it.
-fn trusted<'a>(listed: &[Entry<'a>]) -> Vec<&'a [u8]> {
-    let mut directories = Vec::new();
-    for entry in listed {
-        if !entry.of_user() || entry.key() != TRUSTED {
-            continue;
-        }
-        match entry.value() {
-            None | Some(b"") => directories.clear(),
-            Some(value) if directories.contains(&value) => {}
-            Some(value) => directories.push(value),
-        }
-    }
-    directories
 }
 
 fn setting(key: &[u8], value: &[u8]) -> Result<String> {

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
-use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES};
+use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES, MAX_PATH_BYTES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree::Error;
@@ -96,9 +96,9 @@ fn settings(error: &SettingsError) -> String {
             file,
         ),
         SettingsError::ManyIncludes => format!(
-            "настройки репозитория подключают слишком много файлов (include). Напарник проверяет не \
-             больше {MAX_INCLUDES} подключений и не больше {MAX_DEPTH} уровней вложенности, поэтому \
-             копий такого репозитория не делает и патчи в него не записывает"
+            "Напарник не может проверить подключённые файлы настроек git (include). Допускается не \
+             больше {MAX_INCLUDES} подключений и {MAX_DEPTH} уровней вложенности. Путь к каждому файлу \
+             должен занимать не больше {MAX_PATH_BYTES} байт"
         ),
         SettingsError::Elsewhere(place) => naming(
             "настройки репозитория лежат не в .git проекта, а там, где их могут изменить команды, или \
@@ -155,8 +155,9 @@ fn settings(error: &SettingsError) -> String {
             "не удалось разобрать список настроек от git config".to_owned()
         }
         SettingsError::TooLong => {
-            "настроек, которые нужно передать git, слишком много: он может принять не все. Это хуки \
-             в настройках репозитория или каталоги safe.directory в ваших"
+            "слишком много настроек для передачи git (больше 8000 байт). Проверьте, нет ли в репозитории \
+             лишних хуков. В своих настройках git сократите длинные пути в core.excludesFile или \
+             core.attributesFile"
                 .to_owned()
         }
         SettingsError::NotInForce(setting) => {

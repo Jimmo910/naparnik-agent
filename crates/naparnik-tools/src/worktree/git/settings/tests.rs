@@ -26,7 +26,7 @@ fn error(result: Result<()>) -> SettingsError {
     }
 }
 
-/// The values of the user that hold in the repository, and the directories only the user can trust.
+/// Only preferences used after discovery. Git reads safe.directory itself during discovery.
 #[test]
 fn the_settings_of_the_user_are_passed_on() {
     let listed = listing(&[
@@ -50,8 +50,6 @@ fn the_settings_of_the_user_are_passed_on() {
         "core.autocrlf=input",
         "core.safecrlf=true",
         "core.excludesfile=~/ignore",
-        "safe.directory=/one",
-        "safe.directory=/two",
     ];
     assert_eq!(of(&listed).unwrap(), settings);
 }
