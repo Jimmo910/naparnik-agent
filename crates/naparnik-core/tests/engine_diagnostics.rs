@@ -845,6 +845,103 @@ async fn an_answer_that_ends_with_an_error_is_kept_as_cut() {
     assert_eq!(warnings(&events), Vec::<&str>::new());
 }
 
+/// What a front end is given to show of the answers in a turn.
+fn answer_events(events: &[Event]) -> Vec<&Event> {
+    let of_an_answer = |event: &&Event| {
+        matches!(
+            event,
+            Event::TextDelta { .. }
+                | Event::ReasoningDelta { .. }
+                | Event::AssistantMessage { .. }
+                | Event::Notice { .. }
+        )
+    };
+    events.iter().filter(of_an_answer).collect()
+}
+
+/// An error packet behind the announcement of the answer, or behind reasoning alone: no text was
+/// shown, and the record of the cut answer is empty. The place is remembered all the same.
+#[tokio::test]
+async fn an_error_before_the_first_words_keeps_an_empty_cut_answer() {
+    let (user, assistant) = (id("u1"), id("a1"));
+    let announced = SseBuilder::new()
+        .user_echo(&user, None)
+        .assistant_start(&assistant, &user);
+    let reasoned = announced.clone().reasoning(&assistant, "думаю");
+    let thought = Event::ReasoningDelta {
+        text: "думаю".into(),
+    };
+    for (stream, shown) in [(announced, Vec::new()), (reasoned, vec![&thought])] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = ScriptedBackend::new();
+        script
+            .expect_create("conv-1")
+            .expect_send(stream.error("llm", "модель недоступна"));
+        let mut h = start(script, tmp.path()).await;
+        h.input("раз");
+        let events = h.turn().await;
+        h.finish().await;
+        let failed = matches!(events.last(), Some(Event::Error { .. }));
+        assert!(failed, "{events:?}");
+        assert_eq!(answer_events(&events), shown);
+        assert_eq!(cut_texts(tmp.path()), [""]);
+        let state = state_left(tmp.path());
+        let place = StoppedAt {
+            leaf: Some(user.clone()),
+            answer: Some(assistant.clone()),
+            accepted: Vec::new(),
+        };
+        assert_eq!(state.stopped, Some(place));
+        let events = first_after_resume(state, "a1", Vec::new()).await;
+        assert_eq!(warnings(&events), Vec::<&str>::new());
+    }
+}
+
+/// The error comes in the answer that follows the result of a tool: only that answer is cut, and
+/// the place of the stop is behind the result.
+#[tokio::test]
+async fn an_error_in_a_later_step_of_the_turn_cuts_only_its_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (assistant, result, second) = (id("a1"), id("t1"), id("a2"));
+    let failed = SseBuilder::new()
+        .tool_message(&result, &assistant, "c1", "read_file", "ok", Some("r"))
+        .assistant_start(&second, &result)
+        .text(&second, "Нача")
+        .error("llm", "модель недоступна");
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(call_stream())
+        .expect_send(failed);
+    let mut h = start(script, tmp.path()).await;
+    h.input("раз");
+    let events = h.turn().await;
+    h.finish().await;
+    let failed = matches!(events.last(), Some(Event::Error { .. }));
+    assert!(failed, "{events:?}");
+    // The whole answer with the call, then the words of the next one.
+    let shown = answer_events(&events);
+    assert!(
+        matches!(
+            shown.as_slice(),
+            [Event::AssistantMessage { tool_calls, .. }, Event::TextDelta { text }]
+                if tool_calls.len() == 1 && text == "Нача"
+        ),
+        "{shown:?}"
+    );
+    assert_eq!(cut_texts(tmp.path()), ["Нача"]);
+    assert_eq!(answer_end(tmp.path()), AnswerEnd::Cut);
+    let state = state_left(tmp.path());
+    let place = StoppedAt {
+        leaf: Some(result),
+        answer: Some(second),
+        accepted: Vec::new(),
+    };
+    assert_eq!(state.stopped, Some(place));
+    let events = first_after_resume(state, "a2", Vec::new()).await;
+    assert_eq!(warnings(&events), Vec::<&str>::new());
+}
+
 /// An error packet before the answer begins, and one behind a whole answer: nothing was cut.
 #[tokio::test]
 async fn an_error_outside_an_answer_cuts_nothing() {
