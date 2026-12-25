@@ -9,7 +9,9 @@
 //!   terminal (under the macOS sandbox it also cannot open any terminal device).
 //! - Windows: `powershell -NoProfile -NonInteractive -Command …` (or `cmd /C` when
 //!   PowerShell cannot be spawned), or the program of [`Program::Argv`], inside a Job Object;
-//!   killing terminates the whole job.
+//!   killing terminates the whole job. It has a console of its own without a window, so what it
+//!   does to its console (font, code page, modes) does not touch ours. Without the sandbox it
+//!   could still attach to ours on purpose.
 //! - Both: `KillOnDrop`, and a guard that kills the tree if the run future is dropped midway.
 //!
 //! stdout and stderr are the same OS pipe, so their order is exactly the order of the writes.
@@ -46,8 +48,7 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const SIGTERM: i32 = 15;
-/// For a command in the Windows sandbox: a console of its own without a window, so that it does not
-/// share ours, where it could type into our input. Its output goes through the pipe either way.
+/// A console of its own without a window ([`own_console_and_job`]).
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -311,15 +312,20 @@ fn spawn_argv(
     configure(wrap.command_mut(), req, writer)?;
     #[cfg(unix)]
     wrap.wrap(ProcessSession);
-    // Before the job, which adds its own flag to these.
     #[cfg(windows)]
-    if super::windows::is_start(args) {
-        wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
-    }
-    #[cfg(windows)]
-    wrap.wrap(JobObject);
+    own_console_and_job(&mut wrap);
     wrap.wrap(KillOnDrop);
     wrap.spawn().map_err(RunError::Spawn)
+}
+
+/// The tree of a command: a job, and a console apart from ours. In a shared one a command could type
+/// into our input, and what it does to the console stays after it: Windows PowerShell started where the
+/// code page is 65001 is known to leave a raster font (<https://github.com/microsoft/terminal/issues/280>),
+/// and [`POWERSHELL_PRELUDE`] changes the code page. The output goes through the pipe either way.
+#[cfg(windows)]
+fn own_console_and_job(wrap: &mut CommandWrap) {
+    // The flags before the job, which adds its own to them.
+    wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
 }
 
 /// Where [`argv_program`] looks: `PATH`, `PATHEXT` and the file system (a seam for tests).
@@ -418,7 +424,8 @@ fn spawn_shell(
         c.args(powershell_args(command));
     });
     configure(powershell.command_mut(), req, writer)?;
-    powershell.wrap(JobObject).wrap(KillOnDrop);
+    own_console_and_job(&mut powershell);
+    powershell.wrap(KillOnDrop);
     match powershell.spawn() {
         Ok(child) => Ok(child),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -428,7 +435,8 @@ fn spawn_shell(
                 c.arg("/C").raw_arg(command);
             });
             configure(cmd.command_mut(), req, writer)?;
-            cmd.wrap(JobObject).wrap(KillOnDrop);
+            own_console_and_job(&mut cmd);
+            cmd.wrap(KillOnDrop);
             cmd.spawn().map_err(RunError::Spawn)
         }
         Err(e) => Err(RunError::Spawn(e)),

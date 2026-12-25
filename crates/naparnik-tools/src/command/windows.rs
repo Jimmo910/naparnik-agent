@@ -23,8 +23,3 @@ pub use clean::{Cleaned, clean};
 /// The first argument of the program started to run one command. Not a command for people: started
 /// by hand it only runs a program with fewer rights than it would have anyway.
 const CHILD_ARG: &str = "__windows-sandbox-child";
-
-/// `args` are those of a start [`WindowsBackend`] has made for a command.
-pub(super) fn is_start(args: &[String]) -> bool {
-    args.first().is_some_and(|first| first == CHILD_ARG)
-}
