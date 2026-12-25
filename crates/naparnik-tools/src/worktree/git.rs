@@ -74,7 +74,7 @@ pub(super) fn program_on(path: &str, project: &Path, closed: &Closed) -> Result<
     let mut projects = vec![project.clone()];
     projects.extend(closed.original.clone());
     let given = closed.clone();
-    let closed = [closed.writable.as_slice(), projects.as_slice()].concat();
+    let closed = [closed.roots(), projects.clone()].concat();
     let excluded = git_program::excluded(&closed, &given.data);
     let path = git_program::find(Some(path.as_ref()), &cwd, &project, &excluded)?;
     Ok(Program {
@@ -226,11 +226,14 @@ impl<'a> Git<'a> {
         let (common, own) = two.ok_or_else(|| SettingsError::Elsewhere(dirs.as_str().into()))?;
         let [common, own] = [common, own].map(|dir| self.root.join(dir));
         let Program {
-            closed, projects, ..
+            closed,
+            projects,
+            given,
+            ..
         } = &self.program;
         let of_worktree = WorktreeSettings::of(&own);
         git_place::check(&self.root, &own, &common, closed, projects)?;
-        git_place::check_temp(&common, closed, projects)?;
+        git_place::check_temp(&common, &given.writable, &given.earlier, projects)?;
         // Git compares the two as text, and the joined one may be written in another way.
         let is_one = common.canonicalize()? == own.canonicalize()?;
         let common = if is_one { own.clone() } else { common };

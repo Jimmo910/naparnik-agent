@@ -87,6 +87,89 @@ async fn a_sweep_joins_the_new_roots_to_the_saved_ones() {
         messages[0].contains("(include)") && messages[0].contains(&file),
         "{messages:?}"
     );
+    // Only the session itself adds to its list.
     let saved = store::closed_of(&dir, &[]).unwrap();
-    assert!(saved.writable.contains(&first) && saved.writable.contains(&now));
+    assert_eq!(saved.earlier, [first]);
+}
+
+/// A session goes on without a directory it had open: the checks can tell it from those open now.
+#[tokio::test]
+async fn a_saved_directory_stays_apart_from_those_open_now() {
+    let tmp = repository();
+    let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+    let [before, now] = ["before", "now"].map(|name| tmp.path().join(name));
+    let store = |opened: &Path| {
+        let sandbox = Arc::new(CommandSandbox::off());
+        sandbox.add_root(opened, None).unwrap();
+        store::Store::new(&data, SESSION, &root, &root, sandbox)
+    };
+    let first = store(&before);
+    first.discard(&first.copy().await.unwrap()).await;
+    drop(first);
+    let second = store(&now);
+    second.discard(&second.copy().await.unwrap()).await;
+    let closed = store::closed_of(&agents_dir(tmp.path()), &[]).unwrap();
+    assert_eq!(closed.earlier, [before, now.clone()]);
+    assert_eq!(closed.writable, [std::env::temp_dir()]);
+    assert_eq!(second.closed().writable, [now]);
+}
+
+/// Breaks the saved list of the session with the directory `dir`; its path.
+fn break_list(dir: &Path) -> String {
+    let list = dir.join("writable");
+    fs::write(&list, "[\"cut").unwrap();
+    list.display().to_string()
+}
+
+#[tokio::test]
+async fn a_broken_list_stops_git_keeps_the_work_and_is_named() {
+    let tmp = repository();
+    let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, SESSION, &root, &root, off);
+    let copy = store.copy().await.unwrap();
+    fs::write(copy.root().join("work"), "work\n").unwrap();
+    let list = break_list(&agents_dir(tmp.path()));
+    let looked = store.obstacle().await.map_or(Ok(()), Err);
+    let copied = store.copy().await.map(|_| ());
+    let finished = store.finish(&copy).await.map(|_| ());
+    for result in [looked, copied, finished] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Roots { .. }), "{error:?}");
+        let shown = tool::no_copy(&error);
+        assert!(shown.text.ends_with(&list), "{shown:?}");
+        let screen = shown.display.unwrap();
+        assert!(screen.ends_with(&format!("Файл: {list}")), "{screen}");
+        assert!(screen.contains("начните новый сеанс"), "{screen}");
+    }
+    drop(store);
+    let warnings = sweep_once(&agents_dir(tmp.path()), true).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(fs::read(copy.root().join("work")).unwrap(), b"work\n");
+}
+
+/// Git is not started, and what it has registered is checked without it.
+#[tokio::test]
+async fn a_finished_copy_goes_although_the_list_is_broken() {
+    for is_deleted in [false, true] {
+        let tmp = repository();
+        let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+        let off = Arc::new(CommandSandbox::off());
+        let store = store::Store::new(&data, SESSION, &root, &root, off);
+        let [copy, other] = [store.copy().await.unwrap(), store.copy().await.unwrap()];
+        for tree in [&copy, &other] {
+            store.release(tree).await.unwrap();
+        }
+        drop(store);
+        keep(&root, other.id());
+        let dir = agents_dir(tmp.path());
+        let list = break_list(&dir);
+        let warnings = sweep_once(&dir, is_deleted).await;
+        assert!(!copy.root().exists());
+        assert!(other.root().exists());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].contains(&list), !is_deleted, "{warnings:?}");
+        let registered = git(&root, &["worktree", "list", "--porcelain"]);
+        assert!(!registered.contains(copy.id()), "{registered}");
+    }
 }

@@ -466,6 +466,8 @@ impl Host {
 #[cfg(all(test, unix))]
 mod tests {
     use naparnik_core::server_offers::{Attached, PromptCommand, ResourceHint, ServerOffers};
+    use naparnik_core::session::{JournalWriter, SessionMeta, journal_path};
+    use naparnik_testkit::leave_copy;
     use naparnik_testkit::mcp::McpScript;
     use naparnik_testkit::oauth::{Answers, OAuthMcpServer, OAuthScript, browse};
     use tokio::sync::mpsc::unbounded_channel;
@@ -485,6 +487,36 @@ mod tests {
         };
         let new = Source::New { journal: false };
         session::start(ctx, setup, new, Mcp::Start).await
+    }
+
+    /// The directory of an included file is opened as by `/add-dir`: the copy of the deleted session
+    /// stays.
+    #[tokio::test]
+    async fn a_deletion_from_the_list_counts_the_directories_open_now() {
+        const BASE: &str = "https://example.invalid";
+        // The temporary directory is open to commands anyway.
+        let shared = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let file = shared.path().join("shared.cfg");
+        std::fs::write(&file, "[core]\n\tabbrev = 12\n").unwrap();
+        for is_opened in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = Context::fixture(tmp.path(), BASE, "fake-key").unwrap();
+            let data = &ctx.dirs.data;
+            let meta = SessionMeta::new(ctx.cwd.clone(), ctx.cwd.clone(), BASE.to_owned());
+            drop(JournalWriter::create(data, &meta).unwrap());
+            let journal = journal_path(data, &meta.session_id).unwrap();
+            let copy = leave_copy(&ctx.cwd, data, &meta.session_id, &file).unwrap();
+            let session = session_of(&ctx).await.unwrap();
+            if is_opened {
+                session.sandbox.add_root(shared.path(), None).unwrap();
+            }
+            let mut host = Host::new(&ctx, &session);
+            let reply = host.answer(HostRequest::DeleteSession(journal)).await;
+            let is_gone = matches!(reply, HostReply::SessionGone { .. });
+            assert!(is_gone, "{reply:?}");
+            assert_eq!(copy.exists(), is_opened);
+            session.mcp.shutdown().await;
+        }
     }
 
     /// Never answers; says when it is asked and when nobody waits any more.

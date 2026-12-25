@@ -12,6 +12,7 @@ mod backend;
 #[cfg(windows)]
 mod console;
 pub mod fixtures;
+mod left_copy;
 mod links;
 pub mod mcp;
 mod mock;
@@ -23,6 +24,7 @@ pub mod text;
 pub use backend::{BackendCall, ScriptedBackend, ScriptedStream};
 #[cfg(windows)]
 pub use console::check_console_is_left_alone;
+pub use left_copy::leave_copy;
 pub use links::link_dir;
 pub use mock::{Expectation, MockResponse, MockServer, RecordedRequest};
 #[cfg(unix)]

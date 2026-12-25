@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use naparnik_core::config::{ProjectPin, project_config_file, save_trust};
-use naparnik_testkit::{Expectation, MockResponse, MockServer, SseBuilder};
+use naparnik_core::session::{JournalWriter, SessionMeta};
+use naparnik_testkit::{Expectation, MockResponse, MockServer, SseBuilder, leave_copy};
 use serde_json::json;
 
 const CONV: &str = "00000000-0000-4000-8000-000000000001";
@@ -66,6 +67,19 @@ impl Place {
     }
 
     fn exec(&self, args: &[&str]) -> Output {
+        self.run(&[&["exec"][..], args].concat())
+    }
+
+    /// The user's settings open the directory `writable` to commands, or none.
+    fn open_to_commands(&self, writable: Option<&Path>) {
+        let path = writable.map(|dir| format!("'{}'", dir.display()));
+        let path = path.unwrap_or_default();
+        let settings = format!("[sandbox]\nmode = \"off\"\nwritable = [{path}]\n");
+        std::fs::create_dir_all(self.own()).unwrap();
+        std::fs::write(self.own().join("config.toml"), settings).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
         let home = self.tmp.path().join("home");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_naparnik"));
         for (name, _) in std::env::vars_os() {
@@ -84,7 +98,6 @@ impl Place {
             // Keeps the proxy settings of this computer out.
             .env("HTTPS_PROXY", "")
             .stdin(Stdio::null())
-            .arg("exec")
             .args(args)
             .output()
             .unwrap()
@@ -197,6 +210,46 @@ fn the_prompt_from_stdin_is_read_before_the_copy_is_made() {
     let branches = git(&place.project(), &["branch", "--list", "naparnik/*"]);
     assert_eq!(branches, "");
     assert!(place.server.received().is_empty());
+}
+
+/// A directory with a file of git settings. The temporary directory would be open to commands anyway.
+fn shared_settings() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let file = dir.path().join("shared.cfg");
+    std::fs::write(&file, "[core]\n\tabbrev = 12\n").unwrap();
+    (dir, file)
+}
+
+/// The next start without that directory removes the copy: the start before has not saved it.
+#[test]
+fn a_start_removes_a_left_copy_unless_its_settings_are_open_to_commands_now() {
+    let place = Place::new();
+    let (shared, file) = shared_settings();
+    let session = "20260101T000000Z-aaaaaa";
+    let copy = leave_copy(&place.project(), &place.own(), session, &file).unwrap();
+    for stays in [true, false] {
+        place.open_to_commands(stays.then_some(shared.path()));
+        place.expect_answer();
+        let text = stderr(&place.exec(&["Привет"]), 0);
+        assert_eq!(copy.exists(), stays, "{text}");
+    }
+    place.server.verify();
+}
+
+#[test]
+fn a_deleted_session_takes_its_copy_unless_the_settings_are_open_to_commands() {
+    let (shared, file) = shared_settings();
+    for stays in [true, false] {
+        let place = Place::new();
+        let (project, data) = (place.project(), place.own());
+        let meta = SessionMeta::new(project.clone(), project.clone(), place.server.url());
+        drop(JournalWriter::create(&data, &meta).unwrap());
+        let id = meta.session_id.as_str();
+        let copy = leave_copy(&project, &data, id, &file).unwrap();
+        place.open_to_commands(stays.then_some(shared.path()));
+        let text = stderr(&place.run(&["sessions", "delete", id, "--yes"]), 0);
+        assert_eq!(copy.exists(), stays, "{text}");
+    }
 }
 
 #[test]

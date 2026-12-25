@@ -43,7 +43,7 @@ impl Roots {
 
     fn apply(&self, tree: &mut Named) {
         let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        tree.add_writable(&all);
+        tree.remember(&all);
     }
 }
 
@@ -158,6 +158,7 @@ impl SessionCopy {
             // Also when this session is started in a copy.
             original: Some(original.clone()),
             data: dirs.data.clone(),
+            ..Closed::default()
         };
         if let Err(e) = worktree::check(cwd, &dirs.copies(&original)?, &closed).await
             && !e.is_inconclusive()
@@ -232,10 +233,22 @@ impl SessionCopy {
             }
             Ok(_) => match self.tree.remove().await {
                 Ok(with_branch) => text::removed(branch, with_branch),
-                Err(e) => text::not_removed(root, &e),
+                Err(e) => self.not_removed(&e),
             },
-            Err(e) => text::not_removed(root, &e),
+            Err(e) => self.not_removed(&e),
         }
+    }
+
+    /// With the commands for the user when the settings keep the copy: then the next start does not
+    /// remove it either.
+    fn not_removed(&self, error: &Error) -> String {
+        let (root, branch) = (self.tree.root(), self.tree.branch());
+        let why = text::not_removed(root, error);
+        if !matches!(error, Error::Settings(_)) {
+            return why;
+        }
+        let how = text::how_to_remove(&self.original, root, branch, false);
+        format!("{why}. {how}")
     }
 }
 

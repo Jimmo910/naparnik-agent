@@ -92,8 +92,43 @@ async fn the_end_of_a_copy_counts_directories_added_during_the_dialogue() {
     drop(end);
     let line = copy.close().await;
     let error = Error::Settings(SettingsError::Include(name.to_owned()));
-    assert_eq!(line, text::not_removed(copy.tree.root(), &error));
-    assert!(copy.tree.root().join("a.txt").is_file());
+    let root = copy.tree.root();
+    for part in [
+        text::not_removed(root, &error),
+        text::how_to_remove(&copy.original, root, "naparnik/fix", false),
+    ] {
+        assert!(line.contains(&part), "{line}");
+    }
+    assert!(line.contains("/add-dir"), "{line}");
+    assert!(root.join("a.txt").is_file());
+}
+
+/// What the test above does by hand: the session itself hands its directories over at its end.
+#[tokio::test]
+async fn a_session_leaves_its_directories_for_the_end_of_the_copy() {
+    use crate::session::{self, Mcp, Setup, Source};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake-key").unwrap();
+    let roots = Roots::default();
+    ctx.copy_roots = Some(roots.clone());
+    let setup = Setup {
+        mode: None,
+        max_rounds: None,
+        non_interactive: false,
+        persist_rules: false,
+        ignore_budget: true,
+        prefetch_budget: false,
+        yolo: false,
+    };
+    let new = Source::New { journal: false };
+    let session = session::start(&ctx, setup, new, Mcp::Start).await.unwrap();
+    let opened = tmp.path().join("opened");
+    session.sandbox.add_root(&opened, None).unwrap();
+    session.mcp.shutdown().await;
+    assert!(!roots.0.lock().unwrap().contains(&opened));
+    drop(session);
+    assert!(roots.0.lock().unwrap().contains(&opened));
 }
 
 /// Ctrl+C while the copy is looked at ends that at once, and the copy stays whole.

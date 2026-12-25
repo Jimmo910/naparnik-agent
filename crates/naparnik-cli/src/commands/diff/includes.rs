@@ -25,8 +25,8 @@ pub(super) async fn with_includes(
     let listed = listing(listed)?;
     let closed = Closed {
         writable: policy.write_roots.clone(),
-        original: None,
         data: policy.data_dir.clone(),
+        ..Closed::default()
     };
     let repository = Repository {
         top: git.root,
