@@ -182,7 +182,7 @@ impl<'a> Git<'a> {
             Ok::<_, Error>(Some(includes))
         };
         let answers = tokio::time::timeout(TIME_LIMIT, answers).await;
-        answers.map_err(|_| Error::Timeout)?
+        answers.map_err(|_| Error::Timeout(TIME_LIMIT))?
     }
 
     /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
@@ -362,7 +362,7 @@ impl<'a> Git<'a> {
             biased;
             () = self.cancel.cancelled() => Err(Error::Cancelled),
             result = tokio::time::timeout(self.timeout, git_output(cmd)) =>
-                Ok(result.map_err(|_| Error::Timeout)??),
+                Ok(result.map_err(|_| Error::Timeout(self.timeout))??),
         }
     }
 }

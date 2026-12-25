@@ -418,11 +418,12 @@ pub const GIT_MISE: &str = "Напарник не смог выбрать git, �
      с нужной версией git перед каталогом shims в PATH.";
 /// `directory`: as in [`naparnik_tools::git_dirs::Refusal::Untrusted`].
 pub fn git_untrusted(directory: &std::path::Path) -> String {
-    let directory = crate::copy::text::quoted(directory);
-    format!(
-        "git не доверяет репозиторию: его каталог принадлежит другому пользователю. Если вы доверяете \
-         этому каталогу, выполните команду git config --global --add safe.directory {directory}"
-    )
+    crate::copy::text::quoted(directory, |directory| {
+        format!(
+            "git не доверяет репозиторию: его каталог принадлежит другому пользователю. Если вы доверяете \
+             этому каталогу, выполните команду git config --global --add safe.directory {directory}"
+        )
+    })
 }
 pub const REPL_DIFF_NOT_GIT: &str =
     "Каталог проекта не в репозитории git: /diff показывать нечего.";

@@ -7,6 +7,7 @@ use std::process::Command;
 
 use naparnik_core::config::{Dirs, SandboxMode, SandboxSettings};
 use naparnik_core::session::{JournalWriter, SessionLock, SessionMeta, journal_path};
+use naparnik_tools::worktree::Error;
 
 use super::*;
 
@@ -547,6 +548,71 @@ async fn commands_cannot_reach_the_original_project() {
     session.no_copies().await;
 }
 
+#[test]
+fn another_owner_calls_for_the_users_permission() {
+    let result = tool::no_copy(&Error::Untrusted("work/project".into()));
+    for part in [
+        "another user",
+        "only if they trust",
+        "safe.directory",
+        "work/project",
+    ] {
+        assert!(result.text.contains(part), "{result:?}");
+    }
+    for part in ["git init", "commit"] {
+        assert!(!result.text.contains(part), "{result:?}");
+    }
+}
+
+/// The temporary directory itself can call for a placeholder on Windows.
+fn removal_commands(path: &str) -> (String, String) {
+    let command = "git worktree remove --force --force";
+    if crate::copy::text::manual_path(path, cfg!(windows)) {
+        (
+            format!("{command} <каталог>"),
+            format!("{command} <directory>"),
+        )
+    } else {
+        let quoted = format!("{command} \"{path}\"");
+        (quoted.clone(), quoted)
+    }
+}
+
+#[test]
+fn a_copy_timeout_has_separate_screen_and_model_texts() {
+    let result = tool::no_copy(&Error::Timeout(Duration::from_secs(120)));
+    assert!(
+        result
+            .text
+            .contains("Git did not finish within 120 seconds")
+    );
+    assert!(!result.text.contains("git init"));
+    let screen = result.display.unwrap();
+    assert!(screen.ends_with("git не закончился за 120 с"), "{screen}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_agent_advice_keeps_the_directory_out_of_commands() {
+    let path = "work/мой $проект";
+    let copy = Path::new(path);
+    let project = store::Project::Unknown;
+    let registration = Error::Registration(std::io::Error::other("busy"));
+    let refusal = tool::no_copy(&Error::Untrusted(copy.into()));
+    for message in [
+        refusal.display.unwrap(),
+        text::copy_left(copy, &registration, &project),
+        text::unsaved(copy, &project),
+    ] {
+        assert!(message.contains("<каталог>"), "{message}");
+        assert!(message.lines().any(|line| line == path), "{message}");
+        assert!(!message.contains(&format!("\"{path}\"")), "{message}");
+    }
+    let model = model_text::patch_failed("busy", copy, &project);
+    assert!(model.contains("git worktree remove --force --force <directory>"));
+    assert!(model.lines().any(|line| line == path), "{model}");
+}
+
 /// Asking the user about an agent that cannot start would only waste the answer.
 #[tokio::test]
 async fn a_code_agent_without_commits_is_refused_without_a_question() {
@@ -674,8 +740,8 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     let warnings = sweep_once(&dir, true).await;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains(&path), "{warnings:?}");
-    let command = format!("git worktree remove --force --force \"{path}\"");
-    assert!(warnings[0].contains(&command) && model.contains(&command));
+    let (screen_command, model_command) = removal_commands(&path);
+    assert!(warnings[0].contains(&screen_command) && model.contains(&model_command));
     assert!(warnings[0].contains(&project), "{warnings:?}");
     assert!(copy.with_extension("kept").is_file());
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");

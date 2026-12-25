@@ -534,7 +534,11 @@ mod submodules;
 #[test]
 fn only_a_failure_of_the_look_itself_is_inconclusive() {
     let io = std::io::Error::other("busy");
-    for error in [Error::Timeout, Error::Cancelled, Error::Io(io)] {
+    for error in [
+        Error::Timeout(super::CHECK_TIMEOUT),
+        Error::Cancelled,
+        Error::Io(io),
+    ] {
         assert!(error.is_inconclusive(), "{error}");
     }
     for error in [

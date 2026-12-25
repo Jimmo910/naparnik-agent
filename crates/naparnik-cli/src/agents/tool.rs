@@ -7,6 +7,7 @@ use naparnik_core::display::{paragraph, sanitize};
 use naparnik_core::protocol::{AgentQuestion, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use naparnik_core::workmate::{AgentFile, Catalog};
+use naparnik_tools::worktree;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -139,6 +140,16 @@ fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
     }
 }
 
+/// Both the preliminary check and creation itself can refuse the copy.
+pub(super) fn no_copy(error: &worktree::Error) -> ToolOutput {
+    let screen = text::no_copy(error);
+    let shown = match error {
+        worktree::Error::Untrusted(_) => sanitize(&screen).into_owned(),
+        _ => paragraph(&sanitize(&screen), FAILURE_CHARS),
+    };
+    ToolOutput::error(model_text::no_copy(error)).with_display(shown)
+}
+
 #[async_trait]
 impl Tool for RunAgent {
     fn spec(&self) -> ToolSpec {
@@ -159,8 +170,7 @@ impl Tool for RunAgent {
             return None;
         }
         let error = self.host.store.obstacle().await?;
-        let shown = paragraph(&sanitize(&text::no_copy(&error)), FAILURE_CHARS);
-        Some(ToolOutput::error(model_text::no_copy(&error.to_string())).with_display(shown))
+        Some(no_copy(&error))
     }
 
     fn risk(&self, _args: &Value, _ctx: &ToolContext) -> Risk {
@@ -215,13 +225,17 @@ impl Tool for RunAgent {
         own.cancel = ctx.cancel.child_token();
         let _running = own.cancel.clone().drop_guard();
         let agent = supervise(Arc::clone(&self.host), job, own, engine.policy_changes());
-        let finished = tokio::spawn(async move {
+        let result = tokio::spawn(async move {
             let finished = agent.await;
             drop(place);
             finished
         })
-        .await
-        .unwrap_or_else(|_| Finished::failed(model_text::CRASHED));
+        .await;
+        let finished = match result {
+            Ok(Ok(finished)) => finished,
+            Ok(Err(error)) => return no_copy(&error),
+            Err(_) => Finished::failed(model_text::CRASHED),
+        };
         let facts = match (role, &finished.work) {
             (Role::Research, _) => Facts::of_references(&finished.text, ctx).await,
             (Role::Run, _) => Facts::of_commands(&finished.commands),

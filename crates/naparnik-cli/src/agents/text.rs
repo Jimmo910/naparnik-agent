@@ -8,7 +8,7 @@ use naparnik_tools::worktree::{Error, Litter};
 use super::list;
 use super::runner::Ran;
 use super::store::{Project, Record};
-use crate::copy::text::no_worktree;
+use crate::copy::text::{directory_advice, no_worktree};
 
 pub(super) const WAITING: &str = "ждёт: одновременно работают не больше трёх агентов";
 pub(super) const STARTED: &str = "запущен";
@@ -79,13 +79,14 @@ fn project_location(project: &Project) -> String {
 pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String {
     let location = project_location(project);
     if let Error::Registration(why) = error {
-        return format!(
-            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). {location} \
-             Если запись заблокирована, снимите блокировку командой git worktree unlock \"{}\". \
-             Команда git worktree prune удалит устаревшие записи.",
-            copy.display(),
-            copy.display()
-        );
+        return directory_advice(&copy.to_string_lossy(), |arg| {
+            format!(
+                "Напарник удалил копию {}, но в git осталась запись о ней ({why}). {location} \
+                 Если запись заблокирована, снимите блокировку командой git worktree unlock {arg}. \
+                 Команда git worktree prune удалит устаревшие записи.",
+                copy.display()
+            )
+        });
     }
     let why = match error {
         Error::NotRepository => "репозиторий проекта не найден".to_owned(),
@@ -101,7 +102,11 @@ pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String
 /// How the user removes a copy that the program keeps. Git takes `--force` twice for a locked one,
 /// and refuses a copy whose project has been moved: its directory goes by hand first.
 fn how_to_remove(copy: &str, project: &Project) -> String {
-    let command = format!("git worktree remove --force --force \"{copy}\"");
+    directory_advice(copy, |arg| removal_steps(copy, arg, project))
+}
+
+fn removal_steps(copy: &str, arg: &str, project: &Project) -> String {
+    let command = format!("git worktree remove --force --force {arg}");
     let steps = match project {
         Project::Available(path) => format!(
             "В каталоге проекта \"{}\" выполните команду удаления копии {command}",
@@ -270,7 +275,7 @@ pub(super) fn partly_applied(why: &str) -> String {
 
 pub(super) fn unknown_state(error: &Error, files: &str) -> String {
     let why = match error {
-        Error::Timeout => "Время на применение патча истекло.".to_owned(),
+        Error::Timeout(_) => "Время на применение патча истекло.".to_owned(),
         other => no_worktree(other),
     };
     format!(

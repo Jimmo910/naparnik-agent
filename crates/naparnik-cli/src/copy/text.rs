@@ -56,7 +56,13 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Settings(error) => settings(error),
         Error::OtherTop(top) => format!("git считает корнем репозитория {}", shown(top)),
         Error::Cancelled => "прервано".to_owned(),
-        Error::Timeout => "git не ответил вовремя".to_owned(),
+        Error::Timeout(limit) => {
+            format!(
+                "git не закончился за {} {}",
+                limit.as_secs(),
+                crate::text::SECONDS_SHORT
+            )
+        }
         other => other.to_string(),
     }
 }
@@ -296,42 +302,60 @@ pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String
     format!("{line}. Продолжить: naparnik --worktree {name}. ")
 }
 
-/// `path` as one word for the shell of this system: `sh`; on Windows PowerShell and `cmd`.
-pub(crate) fn quoted(path: &Path) -> String {
-    let path = shown(path);
-    if !cfg!(windows) {
-        format!("'{}'", path.replace('\'', r"'\''"))
-    } else if path.contains(['$', '`']) {
-        // PowerShell would read them in double quotes; `cmd` knows no other quotes.
-        format!("'{}'", path.replace('\'', "''"))
+/// On Windows only ordinary names go into the suggested command.
+pub(crate) fn manual_path(path: &str, windows: bool) -> bool {
+    windows
+        && !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-:/\\".contains(c))
+}
+
+/// The directory argument of one or more commands in the same advice.
+pub(crate) fn directory_advice(path: &str, write: impl FnOnce(&str) -> String) -> String {
+    if manual_path(path, cfg!(windows)) {
+        format!(
+            "{}\nПри выполнении команды подставьте путь к каталогу вручную.\n{}",
+            write("<каталог>"),
+            sanitize(path)
+        )
     } else {
-        format!("\"{path}\"")
+        write(&format!("\"{path}\""))
+    }
+}
+
+pub(crate) fn quoted(path: &Path, write: impl FnOnce(&str) -> String) -> String {
+    if cfg!(windows) {
+        directory_advice(&path.to_string_lossy(), write)
+    } else {
+        write(&format!("'{}'", shown(path).replace('\'', r"'\''")))
     }
 }
 
 /// Added to [`kept`].
 pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {
-    let root = quoted(root);
-    let unlock = if locked {
-        format!("git worktree unlock {root}, затем ")
-    } else {
-        String::new()
-    };
-    format!(
-        "Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {root}, \
-         затем git branch -D {branch}",
-        shown(original)
-    )
+    quoted(root, |root| {
+        let unlock = if locked {
+            format!("git worktree unlock {root}, затем ")
+        } else {
+            String::new()
+        };
+        format!(
+            "Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {root}, \
+             затем git branch -D {branch}",
+            shown(original)
+        )
+    })
 }
 
 /// Added to [`kept_for_ignored`]: the branch has no commits of its own, so `-d` is enough.
 pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) -> String {
-    format!(
-        "Удалить вместе с ними, из каталога {}: git worktree remove --force {}, \
-         затем git branch -d {branch}",
-        shown(original),
-        quoted(root)
-    )
+    quoted(root, |root| {
+        format!(
+            "Удалить вместе с ними, из каталога {}: git worktree remove --force {root}, \
+             затем git branch -d {branch}",
+            shown(original)
+        )
+    })
 }
 
 pub(super) fn not_removed(root: &Path, error: &Error) -> String {

@@ -3,11 +3,12 @@
 use std::path::Path;
 
 use naparnik_core::permissions::shown_root;
-use naparnik_tools::worktree::Litter;
+use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
 use super::runner::Ran;
 use super::store::{Project, Record};
+use crate::copy::text::manual_path;
 
 pub(super) const RUN_AGENT_DESC: &str = "Starts a separate agent on a task of its own and returns \
      its answer. Use it only when the user asked for agents or for delegating work; never because \
@@ -146,14 +147,21 @@ pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> 
 }
 
 /// Why there is no copy of the project to work in, and what fits instead.
-pub(super) fn no_copy(why: &str) -> String {
-    format!(
-        "role code cannot work here: {}. It works in a copy of the project and needs a git \
-         repository with at least one commit (git init and a commit: only if the user wants that). \
-         If no files are to be changed, use role run for commands (needs no git) or research for \
-         reading",
-        why.trim()
-    )
+pub(super) fn no_copy(error: &Error) -> String {
+    match error {
+        Error::Untrusted(_) => format!("role code cannot work here: {error}"),
+        Error::Timeout(limit) => format!(
+            "role code could not create a copy: Git did not finish within {} seconds.",
+            limit.as_secs()
+        ),
+        _ => format!(
+            "role code cannot work here: {}. It works in a copy of the project and needs a git \
+             repository with at least one commit (git init and a commit: only if the user wants that). \
+             If no files are to be changed, use role run for commands (needs no git) or research for \
+             reading",
+            error.to_string().trim()
+        ),
+    }
 }
 
 pub(super) const NOTHING_RUN: &str = "Commands run by the agent: none";
@@ -201,7 +209,15 @@ pub(super) fn patch_failed(why: &str, copy: &Path, project: &Project) -> String 
 
 /// How the user removes a kept copy. Git refuses a copy whose project has been moved.
 fn removal_steps(copy: &str, project: &Project) -> String {
-    let command = format!("git worktree remove --force --force \"{copy}\"");
+    if manual_path(copy, cfg!(windows)) {
+        let steps = removal_command("<directory>", project);
+        return format!("{steps} Tell the user to supply this directory manually.\n{copy}");
+    }
+    removal_command(&format!("\"{copy}\""), project)
+}
+
+fn removal_command(arg: &str, project: &Project) -> String {
+    let command = format!("git worktree remove --force --force {arg}");
     match project {
         Project::Unavailable(_) => format!(
             "Once the user has saved the needed files, they can delete the directory of the copy by hand. \
