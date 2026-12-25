@@ -4,6 +4,7 @@
 //!
 //! [`Closed`] in the functions here: directories that no Git is taken from, nor the settings of a
 //! repository outside of a `.git`. The project and the directory of the copies are closed anyway.
+mod cleanup;
 mod git;
 mod litter;
 pub mod named;
@@ -13,6 +14,7 @@ mod tests;
 
 use crate::git_program::ProgramError;
 use crate::git_settings::SettingsError;
+pub use cleanup::remove_orphan;
 use git::{Git, Program, Step};
 pub use litter::Litter;
 use std::fs;
@@ -38,6 +40,8 @@ pub enum Error {
     NoCommits,
     #[error("worktree ownership check failed")]
     Ownership,
+    #[error("the copy was removed but its Git registration remains: {0}")]
+    Registration(#[source] std::io::Error),
     /// Something else has the place of a named copy.
     #[error("{} is in the way", .0.display())]
     Taken(PathBuf),
@@ -454,8 +458,24 @@ pub async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
     remove_stale(&wt.source, parent, &wt.id, &wt.closed, cancel).await
 }
 
+/// The session owner creates this record beside the copy only after saving its work.
+pub fn removal_record(root: &Path) -> PathBuf {
+    root.with_extension("ready")
+}
+
+fn is_ready(root: &Path) -> bool {
+    let record = removal_record(root).symlink_metadata();
+    record.is_ok_and(|meta| meta.is_file())
+}
+
+fn is_copy_id(id: &str) -> bool {
+    id.strip_prefix(PREFIX)
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Only remove an explicitly selected worktree with the original Git lock reason.
-/// Never globally prune or unlock a worktree.
+/// Never globally prune or unlock a worktree. A copy that Git has no registration of goes only with
+/// its [`removal_record`].
 pub async fn remove_stale(
     project_root: &Path,
     parent_dir: &Path,
@@ -463,16 +483,20 @@ pub async fn remove_stale(
     closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    if !id
-        .strip_prefix(PREFIX)
-        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
+    if !is_copy_id(id) {
         return Err(Error::Ownership);
     }
     let program = git::program(project_root, &closed_with(parent_dir, closed))?;
-    let git = Git::open(&program, project_root, cancel).await?;
+    let opened = Git::open(&program, project_root, cancel).await;
+    if let Err(error @ Error::Settings(_)) = opened {
+        return cleanup::without_git(project_root, parent_dir, id, error, cancel).await;
+    }
+    let git = opened?;
     let parent = parent_dir.canonicalize()?;
     let root = parent.join(id);
+    if is_ready(&root) && !root.join(".git").try_exists()? {
+        return cleanup::without_git(project_root, &parent, id, Error::Ownership, cancel).await;
+    }
     match root.symlink_metadata() {
         Ok(meta)
             if meta.is_dir()
@@ -484,12 +508,16 @@ pub async fn remove_stale(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err(Error::Ownership),
     }
-    let _one_at_a_time = REGISTRATIONS.lock().await;
+    let one_at_a_time = REGISTRATIONS.lock().await;
     match registration(&git, &parent, id).await? {
         Some((path, about)) if about.contains(&format!("locked {id}")) => {
             git.run(&["worktree", "remove", "--force", "--force", &path])
                 .await?;
             Ok(())
+        }
+        None if is_ready(&root) => {
+            drop(one_at_a_time);
+            cleanup::without_git(project_root, &parent, id, Error::Ownership, cancel).await
         }
         _ => Err(Error::Ownership),
     }

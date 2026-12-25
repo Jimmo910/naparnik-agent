@@ -282,6 +282,8 @@ impl std::fmt::Debug for EngineConfig {
 pub struct EngineHandle {
     pub ops: UnboundedSender<Op>,
     pub events: UnboundedReceiver<Event>,
+    /// Reports of background work, forwarded by the engine even between turns.
+    pub tool_events: UnboundedSender<Event>,
     /// Ends after [`Op::Shutdown`] or when `ops` is dropped.
     pub task: JoinHandle<()>,
     /// Runs the `!tool(...)` calls of `.workmate` skills with the engine's live policy.
@@ -328,7 +330,7 @@ impl Engine {
             config,
             ops: ops_rx,
             events: events_tx,
-            tool_events_tx,
+            tool_events_tx: tool_events_tx.clone(),
             tool_events: tool_events_rx,
             skill_requests,
             server,
@@ -362,6 +364,7 @@ impl Engine {
         EngineHandle {
             ops: ops_tx,
             events: events_rx,
+            tool_events: tool_events_tx,
             task: tokio::spawn(state.run()),
             skill_tools,
             policy: live,

@@ -124,6 +124,108 @@ async fn hooks_of_the_settings_do_not_run() {
 }
 
 #[tokio::test]
+async fn a_new_filter_does_not_prevent_removal_of_our_locked_copy() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let other = repo.create().await;
+    let path = other.root().to_str().unwrap();
+    git(&repo.root, &["worktree", "unlock", path]);
+    git(&repo.root, &["worktree", "lock", "--reason", "keep", path]);
+    fs::write(other.root().join("mine"), "keep").unwrap();
+    fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();
+    fs::write(repo.root.join("other"), "changed\n").unwrap();
+    repo.config("filter.mark.clean", &format!("{}; cat", repo.touch("ran")));
+
+    assert!(remove(&other, &repo.token).await.is_err());
+    let pointer = wt.root().join(".git");
+    let original = fs::read(&pointer).unwrap();
+    fs::copy(other.root().join(".git"), &pointer).unwrap();
+    assert!(remove(&wt, &repo.token).await.is_err());
+    assert!(wt.root().join("other").exists());
+    fs::write(pointer, original).unwrap();
+    remove(&wt, &repo.token).await.unwrap();
+    assert!(!wt.root().exists());
+    assert_eq!(fs::read(other.root().join("mine")).unwrap(), b"keep");
+    let list = git(&repo.root, &["worktree", "list", "--porcelain"]);
+    let list = String::from_utf8(list).unwrap();
+    assert!(
+        !list.contains(wt.id()) && list.contains(other.id()),
+        "{list}"
+    );
+    assert!(!repo.mark("ran").exists());
+    git(&repo.root, &["diff"]);
+    assert!(repo.mark("ran").exists());
+}
+
+#[tokio::test]
+async fn removal_resumes_from_the_saved_record_without_a_git_file() {
+    for filter in [true, false] {
+        let repo = Repo::new();
+        let wt = repo.create().await;
+        fs::remove_file(wt.root().join(".git")).unwrap();
+        if filter {
+            repo.config("filter.mark.clean", "cat");
+        }
+        assert!(remove(&wt, &repo.token).await.is_err());
+        assert!(wt.root().join("other").exists());
+        fs::write(wt.root().with_extension("ready"), "").unwrap();
+        remove(&wt, &repo.token).await.unwrap();
+        assert!(!wt.root().exists());
+        assert!(!repo.root.join(".git/worktrees").join(wt.id()).exists());
+    }
+}
+
+/// Without a registration the saved record permits the removal, but not of a copy that leads to
+/// another registration.
+#[tokio::test]
+async fn a_copy_without_a_registration_goes_only_by_the_saved_record() {
+    for filter in [true, false] {
+        let repo = Repo::new();
+        let (wt, other) = (repo.create().await, repo.create().await);
+        fs::remove_dir_all(repo.root.join(".git/worktrees").join(wt.id())).unwrap();
+        if filter {
+            repo.config("filter.mark.clean", "cat");
+        }
+        assert!(remove(&wt, &repo.token).await.is_err());
+        fs::write(wt.root().with_extension("ready"), "").unwrap();
+        let pointer = wt.root().join(".git");
+        let own = fs::read(&pointer).unwrap();
+        fs::copy(other.root().join(".git"), &pointer).unwrap();
+        assert!(remove(&wt, &repo.token).await.is_err());
+        assert!(wt.root().join("other").exists());
+        fs::write(&pointer, own).unwrap();
+        remove(&wt, &repo.token).await.unwrap();
+        assert!(!wt.root().exists());
+        assert!(other.root().join("other").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_leaves_link_targets_and_refuses_a_link_in_place_of_the_copy() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let outside = repo.mark("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), "mine").unwrap();
+    symlink(&outside, wt.root().join("dir-link")).unwrap();
+    symlink(outside.join("keep"), wt.root().join("file-link")).unwrap();
+    repo.config("filter.mark.clean", "cat");
+    let moved = repo.mark("moved");
+    fs::rename(wt.root(), &moved).unwrap();
+    symlink(&moved, wt.root()).unwrap();
+    assert!(remove(&wt, &repo.token).await.is_err());
+    assert!(wt.root().is_symlink());
+    fs::remove_file(wt.root()).unwrap();
+    fs::rename(moved, wt.root()).unwrap();
+    remove(&wt, &repo.token).await.unwrap();
+    assert!(!wt.root().exists());
+    assert_eq!(fs::read(outside.join("keep")).unwrap(), b"mine");
+}
+
+#[tokio::test]
 async fn a_repository_with_a_filter_has_no_copies() {
     let repo = Repo::new();
     fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();

@@ -69,10 +69,41 @@ pub(super) fn no_copy(error: &Error) -> String {
 }
 
 pub(super) fn copy_left(copy: &Path, error: &Error) -> String {
+    if let Error::Registration(why) = error {
+        return format!(
+            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). \
+             Если запись заблокирована, снимите блокировку командой git worktree unlock \"{}\". \
+             Команда git worktree prune удалит устаревшие записи.",
+            copy.display(),
+            copy.display()
+        );
+    }
+    let why = match error {
+        Error::NotRepository => "репозиторий проекта не найден".to_owned(),
+        Error::Ownership => "не удалось подтвердить, что это копия Напарника".to_owned(),
+        other => no_worktree(other),
+    };
     format!(
-        "копия проекта {} не удалена ({}), она будет удалена при следующем запуске",
-        copy.display(),
-        no_worktree(error)
+        "Не удалось удалить копию проекта {} ({why}). Напарник попробует снова при следующем запуске.",
+        copy.display()
+    )
+}
+
+/// How the user removes a copy that the program keeps. Git takes `--force` twice for a locked one.
+fn how_to_remove(copy: &str) -> String {
+    format!(
+        "Сохраните из неё нужные файлы, затем удалите её командой в каталоге проекта: \
+         git worktree remove --force --force \"{copy}\""
+    )
+}
+
+/// The work of the agent is saved, but the copy could not be marked for removal.
+pub(super) fn not_released(copy: &Path, error: &std::io::Error) -> String {
+    let copy = copy.display().to_string();
+    format!(
+        "Работа агента завершена, но Напарник не смог отметить копию {copy} для удаления ({error}) \
+         и не удалит её автоматически. {}",
+        how_to_remove(&copy)
     )
 }
 
@@ -120,7 +151,19 @@ pub(super) fn patch(record: &Record) -> String {
 
 pub(super) fn patch_failed(error: &Error, copy: &str) -> String {
     let why = no_worktree(error);
-    format!("патч не сохранён: {why}; копия проекта останется до следующего запуска: {copy}")
+    format!(
+        "патч не сохранён ({why}). Напарник оставил копию в {copy} и не удалит её автоматически. {}",
+        how_to_remove(copy)
+    )
+}
+
+pub(super) fn unsaved(copy: &Path) -> String {
+    let copy = copy.display().to_string();
+    format!(
+        "В копии {copy} могли остаться несохранённые изменения агента. Напарник не удалит её \
+         автоматически. {}",
+        how_to_remove(&copy)
+    )
 }
 
 /// Git did not get as far as the files of the patch.

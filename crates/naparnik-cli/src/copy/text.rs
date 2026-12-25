@@ -58,6 +58,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
 fn program(error: &ProgramError) -> String {
     match error {
         ProgramError::Missing => "программа git не найдена в PATH".to_owned(),
+        ProgramError::Mise => crate::text::GIT_MISE.to_owned(),
         ProgramError::InProject(git) => format!(
             "первый git в PATH лежит внутри проекта, а Напарник не запускает git оттуда: {}",
             shown(git)

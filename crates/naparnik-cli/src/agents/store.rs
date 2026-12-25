@@ -1,7 +1,7 @@
 //! What the code agents of a session keep on disk: `<data>/agents/<session id>/` with their
 //! copies of the project while they work and their patches (`agent-<n>.patch`, a record of each in
 //! `agent-<n>.json`). A running session holds `session.lock` in it, so that [`sweep`] of another
-//! process removes only what a crash left.
+//! process never touches a running agent. The records beside the copies survive a crash.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -9,11 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use naparnik_core::protocol::Event;
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
 use naparnik_tools::worktree::{self, Closed, Litter, Patch, Worktree};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::text;
 
 const DIR: &str = "agents";
 /// The lock is `session.lock`.
@@ -98,7 +102,43 @@ impl Store {
         self.open().await?;
         let closed = self.closed();
         keep_writable(&self.dir, &closed.writable)?;
-        worktree::create(&self.project, &self.dir, &closed, &Default::default()).await
+        let tree = worktree::create(&self.project, &self.dir, &closed, &Default::default()).await?;
+        // Protect the copy before the first edit, even if saving later fails for lack of space.
+        let record = tree.root().with_extension("unsaved");
+        let marked = tokio::task::spawn_blocking(move || fs::File::create_new(record).map(drop));
+        if let Err(error) = marked.await.map_err(io::Error::other).flatten() {
+            // No agent has worked in it yet.
+            let _ = worktree::remove(&tree, &Default::default()).await;
+            return Err(error.into());
+        }
+        Ok(tree)
+    }
+
+    /// Removes a copy that no agent has worked in. What is left of it goes with the next sweep.
+    pub(super) async fn discard(&self, tree: &Worktree) {
+        if self.release(tree).await.is_ok() {
+            let _ = self.remove(tree).await;
+        }
+    }
+
+    /// Only after saving the patch or establishing that it is empty.
+    pub(super) async fn release(&self, tree: &Worktree) -> io::Result<()> {
+        let root = self.dir.join(tree.id());
+        tokio::task::spawn_blocking(move || {
+            fs::rename(
+                root.with_extension("unsaved"),
+                worktree::removal_record(&root),
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Only after [`Self::release`].
+    pub(super) async fn remove(&self, tree: &Worktree) -> worktree::Result<()> {
+        worktree::remove(tree, &Default::default()).await?;
+        forget_copy(tree.root()).await;
+        Ok(())
     }
 
     /// Takes the directory for the rest of the session.
@@ -286,45 +326,148 @@ fn names(dir: &Path) -> Vec<String> {
 
 /// Removes what agents of sessions that do not run any more left: their copies, and the patches of
 /// sessions whose journal is gone.
-pub(crate) async fn sweep(data_dir: &Path) {
+pub(crate) async fn sweep(data_dir: &Path, events: &UnboundedSender<Event>) {
     for session_id in names(&data_dir.join(DIR)) {
-        sweep_session(data_dir, &session_id).await;
+        sweep_one(data_dir, &session_id, Some(events)).await;
     }
 }
 
+async fn forget_copy(root: &Path) {
+    let records = [worktree::removal_record(root), root.with_extension("kept")];
+    let _ = tokio::task::spawn_blocking(move || records.map(fs::remove_file)).await;
+}
+
 /// Removes the copy `name` through the repository of the project, or of its original when the project
-/// is gone. One that cannot be removed now (both are away) goes with the session.
-async fn remove_copy(dir: &Path, name: &str) {
+/// is gone. If neither is available, the copy stays for a retry until the session `is_deleted`: then
+/// the record is enough.
+async fn remove_copy(dir: &Path, name: &str, is_deleted: bool) -> worktree::Result<()> {
     let (closed, never) = (closed_of(dir), Default::default());
+    let mut failure = worktree::Error::NotRepository;
+    let mut projects = Vec::new();
     for place in [PROJECT, ORIGINAL] {
         let Ok(project) = fs::read_to_string(dir.join(place)) else {
             continue;
         };
-        let project = Path::new(&project);
-        let removed = worktree::remove_stale(project, dir, name, &closed, &never).await;
-        if removed.is_ok() {
-            return;
+        let project = PathBuf::from(project);
+        if projects.contains(&project) {
+            continue;
         }
+        if project.is_dir() {
+            match worktree::remove_stale(&project, dir, name, &closed, &never).await {
+                Err(error @ worktree::Error::Registration(_)) => return Err(error),
+                Err(error) => failure = error,
+                Ok(()) => return Ok(()),
+            }
+        }
+        projects.push(project);
+    }
+    if is_deleted {
+        return worktree::remove_orphan(projects, dir, name, &never).await;
+    }
+    Err(failure)
+}
+
+/// Tells the user once about a copy that could not be removed.
+fn report_left(root: &Path, error: &worktree::Error, events: Option<&UnboundedSender<Event>>) {
+    let told = root.with_extension("kept");
+    let Some(events) = events.filter(|_| !told.exists()) else {
+        return;
+    };
+    let message = text::copy_left(root, error);
+    if events.send(Event::Warning { message }).is_ok() {
+        let _ = fs::File::create_new(told);
     }
 }
 
-/// [`sweep`] for one session.
+/// Removing a journal must not consume the warning due at the next start.
 pub(crate) async fn sweep_session(data_dir: &Path, session_id: &str) {
+    sweep_one(data_dir, session_id, None).await;
+}
+
+async fn sweep_one(data_dir: &Path, session_id: &str, events: Option<&UnboundedSender<Event>>) {
     let dir = dir_of(data_dir, session_id);
     if !is_session_id(session_id) || !dir.is_dir() {
         return;
     }
-    let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) else {
-        return;
-    };
-    for name in names(&dir) {
-        if name.starts_with(COPY_PREFIX) {
-            remove_copy(&dir, &name).await;
+    if let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) {
+        let journal = journal_path(data_dir, session_id);
+        let is_deleted = journal.is_some_and(|journal| !journal.exists());
+        sweep_locked(dir, is_deleted, lock, events).await;
+    }
+}
+
+/// `is_deleted`: the journal of the session is gone.
+pub(super) async fn sweep_locked(
+    dir: PathBuf,
+    is_deleted: bool,
+    lock: SessionLock,
+    events: Option<&UnboundedSender<Event>>,
+) {
+    let entries = names(&dir);
+    let copies = || entries.iter().filter(|name| name.starts_with(COPY_PREFIX));
+    // Report before any slow removal can use up the time of this sweep.
+    if let Some(events) = events {
+        for name in copies().filter(|name| !name.contains('.')) {
+            report_once(&dir.join(name), events);
         }
     }
-    if journal_path(data_dir, session_id).is_some_and(|journal| !journal.exists()) {
-        // Nobody can continue this session: its patches go too. Windows removes no open file.
+    // A partial removal can leave just the record and the Git registration.
+    for record in copies() {
+        if let Some(name) = record.strip_suffix(".ready")
+            && dir
+                .join(record)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            let root = dir.join(name);
+            match remove_copy(&dir, name, is_deleted).await {
+                Ok(()) => forget_copy(&root).await,
+                Err(error) => report_left(&root, &error, events),
+            }
+        }
+    }
+    if is_deleted {
+        let _ = tokio::task::spawn_blocking(move || expire(&dir, &entries, lock)).await;
+    }
+}
+
+/// Older copies have no record. Without proof of a saved patch, keep them too.
+fn report_once(root: &Path, events: &UnboundedSender<Event>) {
+    let kept = root.with_extension("kept");
+    if !root.is_dir() || kept.exists() || worktree::removal_record(root).exists() {
+        return;
+    }
+    let warning = Event::Warning {
+        message: text::unsaved(root),
+    };
+    if events.send(warning).is_err() {
+        return;
+    }
+    let unsaved = root.with_extension("unsaved");
+    if unsaved.exists() {
+        let _ = fs::rename(unsaved, kept);
+    } else {
+        let _ = fs::File::create_new(kept);
+    }
+}
+
+/// Never recursively remove a session. Its copies may outlive the journal.
+fn expire(dir: &Path, entries: &[String], lock: SessionLock) {
+    let left = entries.iter().any(|name| {
+        name.starts_with(COPY_PREFIX)
+            && (!name.contains('.') || name.ends_with(".ready"))
+            && dir.join(name).try_exists().unwrap_or(true)
+    });
+    for name in entries {
+        let file = dir.join(name);
+        if file != lock.path() && (!left || name.starts_with("agent-")) {
+            let _ = fs::remove_file(file);
+        }
+    }
+    if !left {
+        let path = lock.path().to_owned();
         drop(lock);
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
     }
 }
