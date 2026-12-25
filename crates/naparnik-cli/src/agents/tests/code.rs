@@ -139,7 +139,7 @@ impl Session {
 }
 
 fn agents_dir(tmp: &Path) -> PathBuf {
-    tmp.join("data/agents").join(SESSION)
+    dir_of(&tmp.join("data"), SESSION)
 }
 
 fn copies(tmp: &Path) -> usize {
@@ -617,6 +617,7 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     let result = result(&session);
     let model = text_of(&result);
     let path = copy.display().to_string();
+    assert!(model.contains("filter.mark"), "{model}");
     assert!(model.contains("kept") && model.contains(&path), "{model}");
     assert!(
         events.iter().any(|event| matches!(event,
@@ -658,7 +659,7 @@ async fn a_sweep_removes_only_what_a_crashed_session_left() {
     let off = Arc::new(CommandSandbox::off());
     let store = store::Store::new(&data, id, &root, &root, off);
     let copy = store.copy().await.unwrap();
-    store.release(&copy).unwrap();
+    store.release(&copy).await.unwrap();
     std::fs::write(dir.join("agent-1.patch"), "p").unwrap();
     let foreign = tmp.path().join("foreign");
     git(
@@ -713,7 +714,7 @@ async fn a_sweep_removes_a_copy_when_the_repository_now_has_a_filter() {
         .unwrap();
     assert!(!made.files.is_empty());
     let patch = store.save(&made, false, &root).unwrap().patch;
-    store.release(&copy).unwrap();
+    store.release(&copy).await.unwrap();
     let mark = tmp.path().join("ran");
     let clean = format!(
         "touch '{}'; cat",
@@ -746,7 +747,7 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     let off = Arc::new(CommandSandbox::off());
     let store = store::Store::new(&data, SESSION, &session, &root, off);
     let copy = store.copy().await.unwrap();
-    store.release(&copy).unwrap();
+    store.release(&copy).await.unwrap();
     // For the sweep too, no git is taken from the original.
     let mut closed = store.closed();
     assert_eq!(closed.original.as_ref(), Some(&root));

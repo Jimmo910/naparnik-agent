@@ -104,23 +104,30 @@ impl Store {
         keep_writable(&self.dir, &closed.writable)?;
         let tree = worktree::create(&self.project, &self.dir, &closed, &Default::default()).await?;
         // Protect the copy before the first edit, even if saving later fails for lack of space.
-        fs::File::create_new(tree.root().with_extension("unsaved"))?;
+        let record = tree.root().with_extension("unsaved");
+        tokio::task::spawn_blocking(move || fs::File::create_new(record).map(drop))
+            .await
+            .map_err(io::Error::other)??;
         Ok(tree)
     }
 
     /// Only after saving the patch or establishing that it is empty.
-    pub(super) fn release(&self, tree: &Worktree) -> io::Result<()> {
+    pub(super) async fn release(&self, tree: &Worktree) -> io::Result<()> {
         let root = self.dir.join(tree.id());
-        fs::rename(
-            root.with_extension("unsaved"),
-            worktree::removal_record(&root),
-        )
+        tokio::task::spawn_blocking(move || {
+            fs::rename(
+                root.with_extension("unsaved"),
+                worktree::removal_record(&root),
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub(super) async fn remove(&self, tree: &Worktree) -> worktree::Result<()> {
-        self.release(tree)?;
+        self.release(tree).await?;
         worktree::remove(tree, &Default::default()).await?;
-        let _ = fs::remove_file(worktree::removal_record(tree.root()));
+        forget_copy(tree.root()).await;
         Ok(())
     }
 
@@ -315,6 +322,11 @@ pub(crate) async fn sweep(data_dir: &Path, events: &UnboundedSender<Event>) {
     }
 }
 
+async fn forget_copy(root: &Path) {
+    let record = worktree::removal_record(root);
+    let _ = tokio::task::spawn_blocking(move || fs::remove_file(record)).await;
+}
+
 /// Removes the copy `name` through the repository of the project, or of its original when the project
 /// is gone. Keep the record for a retry if neither is available.
 async fn remove_copy(dir: &Path, name: &str, events: Option<&UnboundedSender<Event>>) {
@@ -327,7 +339,7 @@ async fn remove_copy(dir: &Path, name: &str, events: Option<&UnboundedSender<Eve
         let removed = worktree::remove_stale(project, dir, name, &closed, &never).await;
         match removed {
             Ok(()) => {
-                let _ = fs::remove_file(worktree::removal_record(&dir.join(name)));
+                forget_copy(&dir.join(name)).await;
                 return;
             }
             Err(error @ worktree::Error::Registration(_)) => {
@@ -376,7 +388,7 @@ async fn sweep_one(data_dir: &Path, session_id: &str, events: Option<&UnboundedS
         }
     }
     if journal_path(data_dir, session_id).is_some_and(|journal| !journal.exists()) {
-        expire(&dir, &entries, lock);
+        let _ = tokio::task::spawn_blocking(move || expire(&dir, &entries, lock)).await;
     }
 }
 
