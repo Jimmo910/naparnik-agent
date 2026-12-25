@@ -5,10 +5,10 @@
 use std::future::pending;
 use std::io::Write as _;
 
-use super::super::Result;
-use super::super::named::find;
-use super::named::partial_clone;
-use super::{Command, Error, Path, PathBuf, Repo, apply, create, finish, fs, git, remove};
+use super::super::{git::program, verify};
+use super::named::{find, partial_clone};
+use super::{Command, Error, Path, PathBuf, Repo, Result};
+use super::{apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
 /// What the protections of a copy need in the environment of the programs Git starts.
@@ -72,6 +72,10 @@ fn is_filter(result: Result<()>, name: &str) -> bool {
     matches!(result, Err(Error::Settings(SettingsError::Filter(found))) if found == name)
 }
 
+fn is_include(result: &Result<()>, file: &str) -> bool {
+    matches!(result, Err(Error::Settings(SettingsError::Include(found))) if found == file)
+}
+
 /// Hooks of the settings are known to git 2.54 and later.
 #[tokio::test]
 async fn hooks_of_the_settings_do_not_run() {
@@ -119,25 +123,129 @@ async fn a_repository_with_a_filter_has_no_copies() {
     assert!(repo.mark("clean").exists());
 }
 
-/// The settings are looked at in the copy too, before its files are written.
+/// Whatever the file is, and also when it holds only for a copy or is not there.
 #[tokio::test]
-async fn a_filter_of_the_copy_alone_does_not_run() {
+async fn a_repository_that_includes_settings_has_no_copies() {
+    const OF_COPIES: &str = "includeIf.gitdir:worktrees/*.path";
     let repo = Repo::new();
     fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();
     git(&repo.root, &["add", "."]);
     git(&repo.root, &["commit", "-qm", "attributes"]);
-    let smudge = format!("{}; cat", repo.touch("smudge"));
-    let filter = format!("[filter \"mark\"]\n\tsmudge = \"{smudge}\"\n");
+    let program = format!("{}; cat", repo.touch("ran"));
+    let filter = format!("[filter \"mark\"]\n\tclean = \"{program}\"\n\tsmudge = \"{program}\"\n");
     fs::write(repo.root.join(".git/copies"), filter).unwrap();
-    repo.config("includeIf.gitdir:worktrees/*.path", "copies");
     let before = repo.snapshot();
-    let made = create(&repo.root, &repo.parent, &repo.token).await;
-    assert!(is_filter(made.map(|_| ()), "filter.mark"));
-    assert!(is_filter(repo.make_named(&repo.root).await, "filter.mark"));
-    assert!(repo.has_no_copies() && !repo.mark("smudge").exists());
+    for (key, file) in [
+        ("include.path", "copies"),
+        ("include.path", "../later"),
+        ("include.path", "/dev/stdin"),
+        (OF_COPIES, "copies"),
+    ] {
+        repo.config(key, file);
+        let made = create(&repo.root, &repo.parent, &repo.token).await;
+        let named = repo.make_named(&repo.root).await;
+        let applied = apply(&repo.root, b"", &repo.token).await;
+        for result in [made.map(|_| ()), named, applied] {
+            assert!(is_include(&result, file), "{key} {file}: {result:?}");
+        }
+        git(&repo.root, &["config", "--unset", key]);
+    }
+    assert!(repo.has_no_copies() && !repo.mark("ran").exists());
     assert_eq!(repo.snapshot(), before);
+    repo.config(OF_COPIES, "copies");
     repo.add_control(&[]);
-    assert!(repo.mark("smudge").exists());
+    assert!(repo.mark("ran").exists());
+}
+
+/// The patch of an agent that changes `other`, with the attribute for the filter "mark" and the
+/// file `later`.
+async fn patch_with_attributes(repo: &Repo, later: &str) -> Vec<u8> {
+    let wt = repo.create().await;
+    for (name, text) in [
+        ("other", "agent\n"),
+        (".gitattributes", "other filter=mark\n"),
+        ("later", later),
+    ] {
+        fs::write(wt.root().join(name), text).unwrap();
+    }
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    remove(&wt, &repo.token).await.unwrap();
+    patch.bytes
+}
+
+#[tokio::test]
+async fn a_patch_brings_no_settings() {
+    let repo = Repo::new();
+    let clean = format!("{}; cat", repo.touch("clean"));
+    let filter = format!("[filter \"mark\"]\n\tclean = \"{clean}\"\n");
+    let patch = patch_with_attributes(&repo, &filter).await;
+    repo.config("include.path", "../later");
+    let applied = apply(&repo.root, &patch, &repo.token).await;
+    assert!(is_include(&applied, "../later"), "{applied:?}");
+    assert!(!repo.root.join("later").exists() && !repo.mark("clean").exists());
+    // The same steps with a plain Git.
+    let file = repo.mark("patch");
+    fs::write(&file, &patch).unwrap();
+    let file = file.to_str().unwrap();
+    git(&repo.root, &["apply", file]);
+    git(&repo.root, &["apply", "--check", "--reverse", file]);
+    assert!(repo.mark("clean").exists());
+}
+
+/// The settings are looked at again before the files of an applied patch are compared with it.
+#[tokio::test]
+async fn an_applied_patch_is_not_compared_under_new_settings() {
+    let repo = Repo::new();
+    let patch = patch_with_attributes(&repo, "text\n").await;
+    apply(&repo.root, &patch, &repo.token).await.unwrap();
+    let program = program(&repo.root, &[]).unwrap();
+    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    verified.unwrap();
+    let clean = format!("{}; cat", repo.touch("clean"));
+    repo.config("filter.mark.clean", &clean);
+    let verified = verify(&program, &repo.root, &patch, &repo.token).await;
+    let Err(Error::Unverified(why)) = verified else {
+        panic!("{verified:?}");
+    };
+    assert!(is_filter(Err(*why), "filter.mark"));
+    assert!(!repo.mark("clean").exists());
+    git(&repo.root, &["diff"]);
+    assert!(repo.mark("clean").exists());
+}
+
+/// A name is a path for Git and nothing else, here one that reads like a setting. The include is
+/// made after the check, which refuses it.
+#[cfg(unix)]
+#[tokio::test]
+async fn names_of_the_repository_are_no_settings() {
+    use super::super::{copy_index, git::Git, submodules::pass_by};
+    const NAME: &str = "[hook \"mark\"]\nevent = post-index-change\ncommand = touch ran\n#";
+    let repo = Repo::new();
+    let inner = repo.root.join(NAME);
+    fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    let user = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "inner"];
+    git(&inner, &[&user[..], &commit].concat());
+    git(&repo.root, &["add", "."]);
+    let program = program(&repo.root, &[]).unwrap();
+    let mut opened = Git::open(&program, &repo.root, &repo.token).await.unwrap();
+    let _index = copy_index(&mut opened).await.unwrap();
+    pass_by(&opened).await.unwrap();
+    let index = opened.run(&["ls-files", "-v", "-z"]).await.unwrap();
+    assert!(index.starts_with(b"h [hook") || contains(&index, b"\0h [hook"));
+    repo.config("include.path", "/dev/stdin");
+    let refused = pass_by(&opened).await;
+    assert!(
+        matches!(&refused, Err(Error::Git(why)) if why.contains("bad config")),
+        "{refused:?}"
+    );
+    assert!(!repo.root.join("ran").exists());
+}
+
+#[cfg(unix)]
+fn contains(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|it| it == part)
 }
 
 /// Git starts itself for some steps. Only on Windows it can take variables out for that.

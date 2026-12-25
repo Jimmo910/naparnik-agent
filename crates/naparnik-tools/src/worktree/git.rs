@@ -3,8 +3,9 @@ mod settings;
 
 use super::{Error, Result, utf8};
 use crate::command::git_output;
+use crate::git_program;
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV};
-use naparnik_core::config::{EnvSource, SystemEnv};
+use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -17,7 +18,8 @@ pub(super) struct Git<'a> {
     pub index: Option<PathBuf>,
     /// For each command.
     pub timeout: Duration,
-    program: PathBuf,
+    /// From [`program`].
+    pub program: PathBuf,
     /// For `-c`, after [`settings::fixed`]. Without them Git reads the settings of the user.
     settings: Option<Vec<String>>,
     cancel: &'a CancellationToken,
@@ -34,23 +36,41 @@ pub(super) enum Step {
     Verify,
 }
 
-pub(super) fn executable(path: &str, project: &Path) -> Result<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(if cfg!(windows) { "git.exe" } else { "git" }))
-        .find(|file| file.is_file() && file.canonicalize().is_ok_and(|p| !p.starts_with(project)))
-        .ok_or(Error::MissingGit)
+/// The Git for `project` and all its copies, by the rule of `/diff` ([`git_program::find`]): one in the
+/// project or in `closed` is an error. For a copy too it is looked for from the original: a program
+/// of the project is outside of the copy.
+pub(super) fn program(project: &Path, closed: &[PathBuf]) -> Result<PathBuf> {
+    program_on(&SystemEnv.var("PATH").unwrap_or_default(), project, closed)
+}
+
+pub(super) fn program_on(path: &str, project: &Path, closed: &[PathBuf]) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| project.to_owned());
+    let project = find_project_root(project);
+    let found = git_program::find(Some(path.as_ref()), &cwd, &project, closed);
+    Ok(found?)
+}
+
+/// `paths` of the repository as the input of a command with `-z --stdin`. With `./` in front, which
+/// Git drops, each is a path for Git and nothing else, whatever its name begins with.
+pub(super) fn names<'p>(paths: impl IntoIterator<Item = &'p str>) -> Vec<u8> {
+    let paths: Vec<String> = paths.into_iter().map(|it| format!("./{it}")).collect();
+    paths.join("\0").into_bytes()
 }
 
 impl<'a> Git<'a> {
-    pub async fn open(project: &Path, cancel: &'a CancellationToken) -> Result<Self> {
-        let path = SystemEnv.var("PATH").unwrap_or_default();
+    /// Checks the settings that hold in `project`. They hold for this Git alone as long as nothing has
+    /// written files since: after a patch or a command it has to be opened again.
+    pub async fn open(
+        program: &Path,
+        project: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
         let mut git = Self {
             root: project.to_owned(),
             index: None,
             timeout: Duration::from_secs(120),
             settings: None,
-            program: executable(&path, &project.canonicalize()?)?,
+            program: program.to_owned(),
             cancel,
         };
         let own = settings::of(&git.run(&LIST_SETTINGS).await?)?;
@@ -77,7 +97,8 @@ impl<'a> Git<'a> {
         self.execute(args, Stdio::null()).await
     }
 
-    /// [`Self::run`] with `bytes` as the input.
+    /// [`Self::run`] with `bytes` as the input. They must not be able to stand for anything but the
+    /// input of this command: paths go through [`names`].
     pub async fn fed(&self, args: &[&str], bytes: &[u8]) -> Result<Vec<u8>> {
         self.execute(args, input(bytes)?).await
     }

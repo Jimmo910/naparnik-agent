@@ -352,6 +352,7 @@ impl Session {
                 code::SESSION,
                 &root,
                 &root,
+                Arc::clone(&options.sandbox),
             )),
         };
         let agents = Agents::new();

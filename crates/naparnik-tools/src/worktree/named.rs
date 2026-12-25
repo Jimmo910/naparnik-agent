@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::git::Git;
+use super::git::{Git, program};
 use super::{Error, REGISTRATIONS, Result, Source, fields, registration, utf8};
 
 /// Longer than for an agent's copy: a big dump on a slow disk, and nobody works meanwhile.
@@ -52,6 +52,8 @@ pub struct Named {
     relative: PathBuf,
     /// The original: the copy is made and removed from there, also by a session started in it.
     source: PathBuf,
+    /// With the original and the directory of the copies.
+    closed: Vec<PathBuf>,
     branch: String,
     /// `HEAD` where the session was started.
     head: String,
@@ -104,9 +106,16 @@ impl Left {
 /// Looks for the copy `name` in the existing directory `parent`; changes nothing. A directory or
 /// a branch of that name that is not such a copy is an error. `start`: the project, in the
 /// repository `original` or in a copy of it.
-pub async fn find(start: &Path, original: &Path, parent: &Path, name: &str) -> Result<Named> {
+pub async fn find(
+    start: &Path,
+    original: &Path,
+    parent: &Path,
+    name: &str,
+    closed: &[PathBuf],
+) -> Result<Named> {
     let cancel = CancellationToken::new();
-    let source = Source::open(start, parent, &cancel).await?;
+    let closed = [closed, &[original.to_owned()]].concat();
+    let source = Source::open(start, parent, &closed, &cancel).await?;
     let (git, branch) = (source.git, branch(name));
     let root = std::path::absolute(parent)?.join(name);
     let mark = making::mark(&root, name);
@@ -120,7 +129,7 @@ pub async fn find(start: &Path, original: &Path, parent: &Path, name: &str) -> R
     let on_it = format!("branch refs/heads/{branch}");
     let own = registered.is_some_and(|(_, about)| about.contains(&on_it));
     let exists = present && begun.is_none();
-    if present && !exists && !(own && making::untouched(&root).await) {
+    if present && !exists && !(own && making::untouched(&git.program, &root).await) {
         return Err(Error::Unfinished(root));
     }
     let tip = tip(&git, &branch).await?;
@@ -140,6 +149,7 @@ pub async fn find(start: &Path, original: &Path, parent: &Path, name: &str) -> R
         root,
         relative: source.relative,
         source: original.to_owned(),
+        closed: source.closed,
         branch,
         head: source.head,
         exists,
@@ -178,9 +188,13 @@ pub(super) async fn changes(git: &Git<'_>) -> Result<usize> {
     Ok(fields(&git.run(&args).await?).count())
 }
 
-/// The worktree at `root`, and no other repository around it.
-pub(super) async fn open_copy<'a>(root: &Path, cancel: &'a CancellationToken) -> Result<Git<'a>> {
-    let git = Git::open(root, cancel).await?;
+/// The worktree at `root`, and no other repository around it, with the Git of the original.
+pub(super) async fn open_copy<'a>(
+    program: &Path,
+    root: &Path,
+    cancel: &'a CancellationToken,
+) -> Result<Git<'a>> {
+    let git = Git::open(program, root, cancel).await?;
     if git.root.canonicalize()? != root.canonicalize()? {
         return Err(Error::Ownership);
     }
@@ -260,7 +274,8 @@ impl Named {
     }
 
     async fn source<'a>(&self, cancel: &'a CancellationToken) -> Result<Git<'a>> {
-        let mut git = Git::open(&self.source, cancel).await?;
+        let program = program(&self.source, &self.closed)?;
+        let mut git = Git::open(&program, &self.source, cancel).await?;
         git.timeout = TIMEOUT;
         Ok(git)
     }
@@ -298,7 +313,8 @@ impl Named {
     /// [`Self::left`] with the commit of the branch.
     async fn look(&self) -> Result<(Left, Option<String>)> {
         let cancel = CancellationToken::new();
-        let git = open_copy(&self.root, &cancel).await?;
+        let program = program(&self.source, &self.closed)?;
+        let git = open_copy(&program, &self.root, &cancel).await?;
         let own_dir = git.line(&["rev-parse", "--absolute-git-dir"]).await?;
         let own_dir = Path::new(&own_dir);
         let index = git.run(&["ls-files", "-v", "--stage", "-z"]).await?;

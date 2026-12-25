@@ -485,21 +485,21 @@ pub async fn start(
     }
     let mcp = attach_mcp(starting, &mut registry, &mut opened.warnings).await?;
     let files = add_workmate(ctx, &mut registry, &mut opened.warnings, &mcp)?;
-    let backend = &client;
-    let id = &opened.session_id;
-    let agents = agents::setup(ctx, setup, id, &mut registry, backend, &onec, &files)?;
+    let policy =
+        permission_policy(ctx, mode, confirmations)?.with_skill_dirs(&files.0.user_skill_dirs());
+    let sandbox = command_sandbox(ctx, policy.guard().extra_roots(), Vec::new());
+    let sandbox_end = SandboxEnd(Arc::clone(&sandbox));
+    let id = (opened.session_id.as_str(), &sandbox);
+    let agents = agents::setup(ctx, setup, id, &mut registry, &client, &onec, &files)?;
     let (workmate, rules) = files;
     let tools = dialog_tools(&mut registry, setup.non_interactive)?;
     let loop_pace = loop_tools(&mut registry, setup.non_interactive)?;
 
-    let policy =
-        permission_policy(ctx, mode, confirmations)?.with_skill_dirs(&workmate.user_skill_dirs());
     if let Some(home) = sandbox::home_dir()
         && sandbox::root_covers_home(&root, &home)
     {
         opened.warnings.push(text::HOME_ROOT_WARNING.to_owned());
     }
-    let sandbox = command_sandbox(ctx, policy.guard().extra_roots(), Vec::new());
     opened.warnings.extend(sandbox.start_warnings());
     opened.warnings.extend(sandbox.readable_warnings());
 
@@ -560,7 +560,7 @@ pub async fn start(
         lock: opened.lock,
         mcp,
         hooks,
-        _sandbox_end: SandboxEnd(Arc::clone(&sandbox)),
+        _sandbox_end: sandbox_end,
         sandbox,
         onec,
         support,

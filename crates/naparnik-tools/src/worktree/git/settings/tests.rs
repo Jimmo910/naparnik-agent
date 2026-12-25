@@ -94,6 +94,34 @@ fn a_filter_of_the_repository_is_refused() {
     assert_eq!(error(refused), filter("filter.lfs"));
 }
 
+/// Those of the user are followed: of them only the first list knows.
+#[test]
+fn an_include_of_the_repository_is_refused() {
+    let own = [
+        ("global", "include.path\n~/shared"),
+        ("system", "includeif.gitdir:~/work/.path\nwork"),
+    ];
+    assert_eq!(of(&listing(&own)).unwrap(), Vec::<String>::new());
+    for (text, file) in [
+        ("include.path\n../shared", "../shared"),
+        ("include.path\n", ""),
+        ("include.path", "include.path"),
+        ("includeif.gitdir:/a.b/.path\nshared", "shared"),
+        ("includeif.onbranch:main.path\nshared", "shared"),
+    ] {
+        let include = SettingsError::Include(file.to_owned());
+        for scope in ["local", "worktree"] {
+            let refused = of(&listing(&[own[0], (scope, text)])).map(|_| ());
+            assert_eq!(error(refused), include);
+            let refused = check(&taken(&[(scope, text)], &[]), &[]);
+            assert_eq!(error(refused), include);
+        }
+    }
+    // Others of these sections are nothing to Git.
+    let others = [("local", "include.other\nx"), ("local", "includeif.x\ny")];
+    check(&taken(&others, &[]), &[]).unwrap();
+}
+
 /// Each fixed setting and each hook is looked for, but not what a copy only needs.
 #[test]
 fn a_protection_git_has_not_taken_is_an_error() {

@@ -7,7 +7,7 @@ use naparnik_api::Client;
 use naparnik_core::config::{Dirs, SandboxSettings, expand_home};
 use naparnik_core::onec::DetectionReport;
 use naparnik_core::rules::Rules;
-use naparnik_core::sandbox::{self, windows::leads_out};
+use naparnik_core::sandbox::{self, CommandSandbox, windows::leads_out};
 use naparnik_core::tool::ToolRegistry;
 use naparnik_core::workmate::Catalog;
 
@@ -22,7 +22,7 @@ use crate::session::{self, Setup};
 pub(crate) fn setup(
     ctx: &Context,
     options: Setup,
-    session_id: &str,
+    (session_id, sandbox): (&str, &Arc<CommandSandbox>),
     registry: &mut ToolRegistry,
     backend: &Arc<Client>,
     onec: &DetectionReport,
@@ -55,6 +55,7 @@ pub(crate) fn setup(
                 session_id,
                 &ctx.config.project_root,
                 &ctx.dirs.original(&ctx.config.project_root),
+                Arc::clone(sandbox),
             )),
         };
         agents.register(registry, host)?;

@@ -184,7 +184,7 @@ fn args_layer(base_url: Option<String>, workmate_workspace: Option<&Path>) -> Se
     }
 }
 
-fn load_config(
+pub(crate) fn load_config(
     dirs: &Dirs,
     cwd: &Path,
     args: &SettingsLayer,

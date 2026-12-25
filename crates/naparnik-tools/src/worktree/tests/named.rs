@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use naparnik_testkit::link_dir;
 
-use super::super::named::{Left, Named, find, is_name};
-use super::{Error, Path, Repo, fs, git};
+use super::super::named::{Left, Named, is_name};
+use super::{Error, Path, Repo, Result, fs, git};
 
 const NOTHING: Left = Left {
     files: 0,
@@ -19,8 +19,18 @@ const NOTHING: Left = Left {
     locked: None,
 };
 
+/// Without other directories that no Git is taken from.
+pub(super) async fn find(
+    start: &Path,
+    original: &Path,
+    parent: &Path,
+    name: &str,
+) -> Result<Named> {
+    super::super::named::find(start, original, parent, name, &[]).await
+}
+
 impl Repo {
-    async fn look(&self, project: &Path, name: &str) -> super::super::Result<Named> {
+    async fn look(&self, project: &Path, name: &str) -> Result<Named> {
         find(project, &self.root, &self.parent, name).await
     }
 

@@ -201,6 +201,15 @@ pub(super) fn partly_applied(why: &str) -> String {
     format!("патч применён не полностью, проверьте файлы:\n{why}")
 }
 
+/// Git has written the files of the patch and could not compare them with it.
+pub(super) fn unverified(error: &Error) -> String {
+    format!(
+        "изменения из патча уже в проекте, но Напарник не проверил, все ли они внесены. Посмотрите файлы \
+         сами. Причина: {}",
+        no_worktree(error)
+    )
+}
+
 pub(super) fn applied(agent: &str, files: &str) -> String {
     format!("патч {agent} применён: {files}")
 }

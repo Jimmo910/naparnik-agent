@@ -1,7 +1,8 @@
 //! The `-c` settings of the Git for copies. It does not read the settings of the user: those a copy
 //! needs are passed to it. No filter works in a copy. A filter of the repository is a refusal:
 //! without it Git would write other files into the copy, and other contents into its commits and
-//! patches, than the user has.
+//! patches, than the user has. So is a file that the settings of the repository include: a patch or a
+//! command may write it after the check, and only the settings that were checked may be in force.
 use crate::git_settings::{
     Entry, FIXED_SETTINGS, SettingsError, check_in_force, check_length, entries, switched_off,
 };
@@ -40,7 +41,7 @@ pub(super) fn fixed<'a>() -> impl Iterator<Item = &'a str> {
 /// Those after [`fixed`], from a list with the settings of the user.
 pub(super) fn of(listing: &[u8]) -> Result<Vec<String>> {
     let listed = entries(listing)?;
-    refuse_filters(listed.iter().filter(|it| !it.of_user()))?;
+    refuse(listed.iter().filter(|it| !it.of_user()))?;
     let mut settings = switched_off(listing)?;
     settings.retain(|it| is_hook(it));
     settings.extend(preferences(&listed)?);
@@ -50,7 +51,7 @@ pub(super) fn of(listing: &[u8]) -> Result<Vec<String>> {
 
 /// Whether Git has taken [`fixed`] and the hooks of `settings`, from the list of a Git with them all.
 pub(super) fn check(listing: &[u8], settings: &[String]) -> Result<()> {
-    refuse_filters(entries(listing)?.iter())?;
+    refuse(entries(listing)?.iter())?;
     let hooks = settings.iter().map(String::as_str).filter(|it| is_hook(it));
     Ok(check_in_force(listing, fixed().chain(hooks))?)
 }
@@ -59,13 +60,23 @@ fn is_hook(setting: &str) -> bool {
     setting.starts_with("hook.")
 }
 
-fn refuse_filters<'a, 'b: 'a>(mut listed: impl Iterator<Item = &'a Entry<'b>>) -> Result<()> {
-    let Some(filter) = listed.find(|it| it.key().starts_with(b"filter.")) else {
-        return Ok(());
-    };
-    let name = filter.driver().unwrap_or(filter.key());
-    let name = String::from_utf8_lossy(name).into_owned();
-    Err(SettingsError::Filter(name).into())
+/// The first filter or include of `listed` is an error.
+fn refuse<'a, 'b: 'a>(mut listed: impl Iterator<Item = &'a Entry<'b>>) -> Result<()> {
+    listed
+        .find_map(refusal)
+        .map_or(Ok(()), |error| Err(error.into()))
+}
+
+fn refusal(entry: &Entry<'_>) -> Option<SettingsError> {
+    let key = entry.key();
+    let shown = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    if key.starts_with(b"filter.") {
+        return Some(SettingsError::Filter(shown(entry.driver().unwrap_or(key))));
+    }
+    let file = entry.value().unwrap_or(key);
+    entry
+        .includes()
+        .then(|| SettingsError::Include(shown(file)))
 }
 
 /// A value of the repository is not passed on: Git reads it itself, and it takes no room here.

@@ -11,14 +11,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail};
-use naparnik_core::config::{Dirs, SystemEnv, find_project_root};
+use naparnik_core::config::{Dirs, SettingsLayer, SystemEnv, find_project_root};
 use naparnik_core::session::{SessionLock, new_session_id};
 use naparnik_tools::worktree::named::{self, Named};
 use naparnik_tools::worktree::{self, Error};
 
 use crate::agents;
 use crate::cli::Cli;
-use crate::context::Context;
+use crate::context::{Context, load_config};
+use crate::session::sandbox_policy;
 use crate::signals;
 use crate::text as common;
 
@@ -77,6 +78,13 @@ fn is_inside(root: &Path, places: [&Path; 2]) -> bool {
     places.into_iter().any(within)
 }
 
+/// The directories that sandboxed commands of a session in `cwd` may write by its settings.
+fn writable(dirs: &Dirs, cwd: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let config = load_config(dirs, cwd, &SettingsLayer::default(), false)?;
+    let (root, settings) = (&config.project_root, &config.settings.sandbox);
+    Ok(sandbox_policy(dirs, settings, &[], root).write_roots)
+}
+
 fn warn(message: &str) {
     eprintln!("{}: {message}", common::WARNING);
 }
@@ -98,14 +106,24 @@ impl SessionCopy {
         if !cwd.is_dir() {
             bail!("{}: {}", common::CWD_NOT_A_DIR, cwd.display());
         }
-        let copy = Self::open(&Dirs::system(&SystemEnv)?, &cwd, &shell, &name).await?;
+        let dirs = Dirs::system(&SystemEnv)?;
+        let mut closed = writable(&dirs, &cwd)?;
+        closed.extend(args.add_dir.iter().map(|dir| shell.join(dir)));
+        let copy = Self::open(&dirs, &cwd, &shell, &name, &closed).await?;
         args.cwd = Some(copy.tree.project());
         cli.copy_is_held = true;
         Ok(Some(copy))
     }
 
-    /// `name` empty: a new one. `shell`: where the program was started.
-    async fn open(dirs: &Dirs, cwd: &Path, shell: &Path, name: &str) -> anyhow::Result<Self> {
+    /// `name` empty: a new one. `shell`: where the program was started. `closed`: where no git is
+    /// taken from ([`worktree`]).
+    async fn open(
+        dirs: &Dirs,
+        cwd: &Path,
+        shell: &Path,
+        name: &str,
+        closed: &[PathBuf],
+    ) -> anyhow::Result<Self> {
         let name = if name.is_empty() {
             new_session_id()
         } else {
@@ -113,14 +131,16 @@ impl SessionCopy {
         };
         // In a copy the same names mean the same copies as in its original.
         let original = dirs.original(&find_project_root(cwd));
-        if let Err(e) = worktree::check(cwd, &dirs.copies(&original)?).await
+        // Also when this session is started in a copy.
+        let closed = [closed, std::slice::from_ref(&original)].concat();
+        if let Err(e) = worktree::check(cwd, &dirs.copies(&original)?, &closed).await
             && !e.is_inconclusive()
         {
             return Err(refused(&e));
         }
         let parent = dirs.open_copies(&original)?;
         let lock = lock(&parent, &name)?;
-        let tree = named::find(cwd, &original, &parent, &name)
+        let tree = named::find(cwd, &original, &parent, &name, &closed)
             .await
             .map_err(|e| refused(&e))?;
         let inside = is_inside(tree.root(), [shell, cwd]);

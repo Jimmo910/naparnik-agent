@@ -272,6 +272,13 @@ pub(super) fn partly_applied(why: &str) -> String {
     )
 }
 
+pub(super) fn unverified(why: &str) -> String {
+    format!(
+        "the patch was written into the project, but it was not verified that all of it is there: \
+         look at its files. Do not apply it again.\n{why}"
+    )
+}
+
 pub(super) fn applied(agent: &str, files: &str) -> String {
     format!("The patch of {agent} is applied to the project: {files}")
 }

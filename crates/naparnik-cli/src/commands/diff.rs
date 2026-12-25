@@ -49,6 +49,7 @@ use crate::text as common;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
+use naparnik_tools::git_program::{self, ProgramError};
 use naparnik_tools::git_settings::{
     FIXED_SETTINGS, LIST_SETTINGS, NO_FETCH_ENV, SettingsError, check_in_force, check_length,
     switched_off,
@@ -102,54 +103,20 @@ pub const DIFF_ENV: [(&str, &str); 5] = [
     NO_FETCH_ENV[1],
 ];
 
-/// The file names `git` may have on this OS.
-const GIT_NAMES: &[&str] = if cfg!(windows) {
-    &["git.exe"]
-} else {
-    &["git"]
-};
-
-/// The first `git` on `path_var` (relative entries count from `cwd`) as an absolute, canonical
-/// path. `Err`: the message to print (not found, or found inside `project_root` or one of
-/// `write_roots`, the directories sandboxed commands may write).
+/// The git of `/diff` ([`git_program::find`]). `Err`: the message to print.
 pub fn resolve_git(
     path_var: Option<&OsStr>,
     cwd: &Path,
     project_root: &Path,
     write_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let root = canonical(project_root);
-    let writable: Vec<PathBuf> = write_roots.iter().map(|p| canonical(p)).collect();
-    let dirs = path_var.map(std::env::split_paths).into_iter().flatten();
-    for dir in dirs {
-        let dir = if dir.as_os_str().is_empty() {
-            cwd.to_path_buf()
-        } else {
-            cwd.join(dir)
-        };
-        for name in GIT_NAMES {
-            let candidate = dir.join(name);
-            if !candidate.is_file() {
-                continue;
-            }
-            let Ok(found) = candidate.canonicalize() else {
-                continue;
-            };
-            let refused = if found.starts_with(&root) {
-                Some(text::REPL_DIFF_GIT_IN_PROJECT)
-            } else if writable.iter().any(|dir| found.starts_with(dir)) {
-                Some(text::REPL_DIFF_GIT_IN_WRITE_ROOT)
-            } else {
-                None
-            };
-            if let Some(why) = refused {
-                return Err(format!("{why} {}", sanitize(&found.display().to_string())));
-            }
-            return Ok(found);
-        }
-    }
-    Err(text::REPL_DIFF_NO_GIT.to_owned())
+    let found = git_program::find(path_var, cwd, project_root, write_roots);
+    let refused = |why: &str, git: &Path| format!("{why} {}", sanitize(&git.display().to_string()));
+    found.map_err(|error| match error {
+        ProgramError::Missing => text::REPL_DIFF_NO_GIT.to_owned(),
+        ProgramError::InProject(git) => refused(text::REPL_DIFF_GIT_IN_PROJECT, &git),
+        ProgramError::Writable(git) => refused(text::REPL_DIFF_GIT_IN_WRITE_ROOT, &git),
+    })
 }
 
 /// The settings of every git call of `/diff`. `safe.bareRepository=explicit`: git does not take a
@@ -362,8 +329,8 @@ fn refusal(error: &SettingsError) -> String {
         format!("{message} {}", sanitize(&name))
     };
     match error {
-        // `/diff` refuses only the filters it cannot switch off.
-        SettingsError::Name(name) | SettingsError::Filter(name) => {
+        // Only the copies of a repository refuse a filter that can be switched off, and an include.
+        SettingsError::Name(name) | SettingsError::Filter(name) | SettingsError::Include(name) => {
             naming(text::REPL_DIFF_BAD_NAME, name)
         }
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
@@ -743,7 +710,7 @@ mod tests {
 
     fn fake_git(dir: &Path) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
-        let git = dir.join(GIT_NAMES[0]);
+        let git = dir.join(git_program::NAME);
         std::fs::write(&git, "#!/bin/sh\n").unwrap();
         git
     }

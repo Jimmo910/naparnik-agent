@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
+use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree::Error;
 use naparnik_tools::worktree::named::Left;
@@ -16,7 +17,7 @@ const SETTING: usize = 200;
 /// Why git cannot copy the project; also for the agents.
 pub(crate) fn no_worktree(error: &Error) -> String {
     match error {
-        Error::MissingGit => "программа git не найдена в PATH".to_owned(),
+        Error::Program(error) => program(error),
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
@@ -51,6 +52,22 @@ pub(crate) fn no_worktree(error: &Error) -> String {
     }
 }
 
+/// Why there is no git to start.
+fn program(error: &ProgramError) -> String {
+    match error {
+        ProgramError::Missing => "программа git не найдена в PATH".to_owned(),
+        ProgramError::InProject(git) => format!(
+            "первый git в PATH лежит внутри проекта, а Напарник не запускает git оттуда: {}",
+            shown(git)
+        ),
+        ProgramError::Writable(git) => format!(
+            "первый git в PATH лежит в каталоге, куда могут писать команды или агенты, и Напарник его \
+             не запускает: {}",
+            shown(git)
+        ),
+    }
+}
+
 /// Why git is not started with the settings of the repository or the user.
 fn settings(error: &SettingsError) -> String {
     let naming = |message: &str, name: &str| {
@@ -67,6 +84,12 @@ fn settings(error: &SettingsError) -> String {
             "в настройках репозитория задан фильтр. Напарник не запускает программы из этих \
              настроек, а без фильтра git записал бы файлы в другом виде",
             name,
+        ),
+        SettingsError::Include(file) => naming(
+            "настройки репозитория подключают другой файл (include). Он может измениться уже после \
+             проверки, поэтому с такими настройками Напарник не работает. Перенесите include в свой \
+             ~/.gitconfig или уберите его. Файл",
+            file,
         ),
         SettingsError::VirtualFiles => {
             "в настройках репозитория есть core.virtualfilesystem. Это программа, которую запускает \

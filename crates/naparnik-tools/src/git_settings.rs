@@ -76,6 +76,10 @@ pub enum SettingsError {
     /// `filter.<name>` of the repository, for a git whose files would be wrong without it.
     #[error("git settings: the repository defines {0}")]
     Filter(String),
+    /// The repository includes this file, for a git that is started more than once: what the file
+    /// holds may change after the check.
+    #[error("git settings: the repository includes {0}")]
+    Include(String),
     /// The repository sets `core.virtualfilesystem`.
     #[error("git settings: the repository sets core.virtualfilesystem")]
     VirtualFiles,
@@ -109,6 +113,13 @@ impl<'a> Entry<'a> {
     /// `None`: a key alone, which is something else than an empty value.
     pub(crate) fn value(&self) -> Option<&'a [u8]> {
         self.text.get(self.key().len() + 1..)
+    }
+
+    /// Whether it includes another file, also under a condition. Git lists it in any case: when the
+    /// file is not there, and when the condition does not hold.
+    pub(crate) fn includes(&self) -> bool {
+        let key = self.key();
+        key == b"include.path" || (key.starts_with(b"includeif.") && key.ends_with(b".path"))
     }
 
     fn sets_virtual_files(&self) -> bool {
