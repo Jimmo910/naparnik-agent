@@ -105,14 +105,22 @@ impl Workspace {
         });
         let patch = match saved {
             Ok(saved) => {
-                if let Err(e) = worktree::remove(&self.tree, &Default::default()).await {
+                if let Err(e) = store.remove(&self.tree).await {
                     ctx.emit(Event::Warning {
                         message: text::copy_left(self.tree.root(), &e),
                     });
                 }
                 saved
             }
-            Err(e) => Saved::Failed(e, self.tree.root().to_owned()),
+            Err(e) => {
+                let copy = self.tree.root();
+                if *status == Status::Stopped {
+                    ctx.emit(Event::Warning {
+                        message: text::patch_failed(&e, &copy.display().to_string()),
+                    });
+                }
+                Saved::Failed(e, copy.to_owned())
+            }
         };
         if *status == Status::Stopped && !submodules.is_empty() {
             ctx.emit(Event::Warning {

@@ -342,6 +342,7 @@ pub fn start_retention(ctx: &Context, session: &Session) -> crate::retention::Re
         ctx.config.settings.base_url.clone(),
         backend,
         session.session_id.clone(),
+        session.handle.tool_events.clone(),
     )
 }
 

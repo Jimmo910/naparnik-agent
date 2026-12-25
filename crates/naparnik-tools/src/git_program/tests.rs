@@ -17,6 +17,7 @@ fn a_mise_shim_selects_one_checked_git_without_starting_mise() {
         fs::create_dir_all(dir).unwrap();
     }
     fs::write(&mise, "").unwrap();
+    fs::write(installed.join(".mise.backend.toml"), "").unwrap();
     symlink("../../bin/mise", shims.join(NAME)).unwrap();
     let lookup = |closed: &[PathBuf]| find(Some(shims.as_os_str()), &project, &project, closed);
     assert!(lookup(&[]).unwrap_err().to_string().contains("mise"));
@@ -62,8 +63,11 @@ fn a_mise_installation_cannot_select_a_git_in_the_project() {
     }
     fs::write(root.join("mise"), "").unwrap();
     symlink("../mise", shims.join(NAME)).unwrap();
+    let lookup = || find(Some(shims.as_os_str()), &project, &project, &[]);
+    fs::write(bin.join(NAME), "").unwrap();
+    assert_eq!(lookup().unwrap(), bin.join(NAME).canonicalize().unwrap());
+    fs::rename(bin.join(NAME), bin.join("old")).unwrap();
     fs::write(project.join(NAME), "").unwrap();
     symlink(project.join(NAME), bin.join(NAME)).unwrap();
-    let found = find(Some(shims.as_os_str()), &project, &project, &[]);
-    assert!(found.is_err(), "{found:?}");
+    assert_eq!(lookup(), Err(ProgramError::Mise));
 }

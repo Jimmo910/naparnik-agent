@@ -577,6 +577,74 @@ async fn a_code_agent_without_commits_is_refused_without_a_question() {
     }
 }
 
+async fn sweep(data: &Path) -> Vec<String> {
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    super::sweep(data, &sender).await;
+    let mut warnings = Vec::new();
+    while let Ok(Event::Warning { message }) = events.try_recv() {
+        warnings.push(message);
+    }
+    warnings
+}
+
+#[tokio::test]
+async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal() {
+    let gate = Arc::new(Semaphore::new(0));
+    let agent = vec![
+        calls(vec![write("w1", "src/new.rs", "work\n")]),
+        Reply::Held(Arc::clone(&gate), "Готово.".into()),
+    ];
+    let fake = one_coder(agent, vec![say("Итог.")]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    tokio::time::timeout(WAIT, async {
+        while session.fake.sent("task-1").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let dir = agents_dir(session.tmp.path());
+    let copy = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let file = copy.join("src/new.rs");
+    assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
+    git(&session.root(), &["config", "filter.mark.clean", "cat"]);
+    gate.add_permits(1);
+    let events = session.turn().await;
+    let result = result(&session);
+    let model = text_of(&result);
+    let path = copy.display().to_string();
+    assert!(model.contains("kept") && model.contains(&path), "{model}");
+    assert!(
+        events.iter().any(|event| matches!(event,
+            Event::ToolCallFinished { output_preview, .. }
+                if output_preview.contains("патч не сохранён") && output_preview.contains(&path)
+        )),
+        "{events:?}"
+    );
+    assert!(!dir.join("agent-1.patch").exists());
+    assert!(copy.with_extension("unsaved").is_file());
+    session.op(Op::Shutdown);
+    session.engine.task.await.unwrap();
+    let data = session.tmp.path().join("data");
+    sweep_session(&data, SESSION).await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
+    let warnings = sweep(&data).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&path), "{warnings:?}");
+    assert!(copy.with_extension("kept").is_file());
+    assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
+    git(
+        &session.tmp.path().join("proj"),
+        &["config", "--unset", "filter.mark.clean"],
+    );
+    assert!(sweep(&data).await.is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
+}
+
 #[tokio::test]
 async fn a_sweep_removes_only_what_a_crashed_session_left() {
     let tmp = repository();
@@ -590,6 +658,7 @@ async fn a_sweep_removes_only_what_a_crashed_session_left() {
     let off = Arc::new(CommandSandbox::off());
     let store = store::Store::new(&data, id, &root, &root, off);
     let copy = store.copy().await.unwrap();
+    store.release(&copy).unwrap();
     std::fs::write(dir.join("agent-1.patch"), "p").unwrap();
     let foreign = tmp.path().join("foreign");
     git(
@@ -638,8 +707,13 @@ async fn a_sweep_removes_a_copy_when_the_repository_now_has_a_filter() {
     let off = Arc::new(CommandSandbox::off());
     let store = store::Store::new(&data, id, &root, &root, off);
     let copy = store.copy().await.unwrap();
-    let patch = dir_of(&data, id).join("agent-1.patch");
-    std::fs::write(&patch, "saved").unwrap();
+    std::fs::write(copy.root().join("new"), "saved\n").unwrap();
+    let made = naparnik_tools::worktree::finish(&copy, &Default::default())
+        .await
+        .unwrap();
+    assert!(!made.files.is_empty());
+    let patch = store.save(&made, false, &root).unwrap().patch;
+    store.release(&copy).unwrap();
     let mark = tmp.path().join("ran");
     let clean = format!(
         "touch '{}'; cat",
@@ -651,7 +725,7 @@ async fn a_sweep_removes_a_copy_when_the_repository_now_has_a_filter() {
     assert!(copy.root().exists());
     drop(store);
     swept(&data, copy.root()).await;
-    assert_eq!(std::fs::read(&patch).unwrap(), b"saved");
+    assert_eq!(std::fs::read(&patch).unwrap(), made.bytes);
     let list = git(&root, &["worktree", "list", "--porcelain"]);
     assert!(!list.contains(copy.id()), "{list}");
     assert!(!mark.exists());
@@ -672,6 +746,7 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     let off = Arc::new(CommandSandbox::off());
     let store = store::Store::new(&data, SESSION, &session, &root, off);
     let copy = store.copy().await.unwrap();
+    store.release(&copy).unwrap();
     // For the sweep too, no git is taken from the original.
     let mut closed = store.closed();
     assert_eq!(closed.original.as_ref(), Some(&root));

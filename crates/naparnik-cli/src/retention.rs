@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime};
 
 use naparnik_api::{ApiError, ErrorKind};
 use naparnik_core::backend::Backend;
+use naparnik_core::protocol::Event;
 use naparnik_core::session::{
     JournalSummary, SessionLock, conversation_in_use, expired_sessions, is_archived, read_journal,
     remove_journal_files, same_base_url,
@@ -115,6 +116,7 @@ impl Retention {
         base_url: String,
         backend: Arc<dyn Backend>,
         current: String,
+        events: tokio::sync::mpsc::UnboundedSender<Event>,
     ) -> Self {
         let deadline = Instant::now() + RETENTION_CAP;
         let claims = Claims::protecting(&current);
@@ -122,7 +124,7 @@ impl Retention {
         let task = tokio::spawn(async move {
             let job = async {
                 // First what agents left in a crash: that needs no server.
-                agents::sweep(&data_dir).await;
+                agents::sweep(&data_dir, &events).await;
                 run(
                     data_dir,
                     keep_days,

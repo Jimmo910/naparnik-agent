@@ -183,7 +183,7 @@ pub(super) fn patch(record: &Record) -> String {
 
 pub(super) fn patch_failed(why: &str, copy: &str) -> String {
     format!(
-        "The patch could NOT be saved: {why}. The agent's copy is kept until the next start: {copy}"
+        "The patch could NOT be saved: {why}. The agent's copy is kept at {copy}. Automatic cleanup will leave it there."
     )
 }
 

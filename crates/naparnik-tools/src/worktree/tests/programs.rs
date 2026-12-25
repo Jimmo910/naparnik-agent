@@ -157,6 +157,49 @@ async fn a_new_filter_does_not_prevent_removal_of_our_locked_copy() {
 }
 
 #[tokio::test]
+async fn removal_resumes_from_the_saved_record_without_a_git_file() {
+    for filter in [true, false] {
+        let repo = Repo::new();
+        let wt = repo.create().await;
+        fs::remove_file(wt.root().join(".git")).unwrap();
+        if filter {
+            repo.config("filter.mark.clean", "cat");
+        }
+        assert!(remove(&wt, &repo.token).await.is_err());
+        assert!(wt.root().join("other").exists());
+        fs::write(wt.root().with_extension("ready"), "").unwrap();
+        remove(&wt, &repo.token).await.unwrap();
+        assert!(!wt.root().exists());
+        assert!(!repo.root.join(".git/worktrees").join(wt.id()).exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_leaves_link_targets_and_refuses_a_link_in_place_of_the_copy() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let outside = repo.mark("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), "mine").unwrap();
+    symlink(&outside, wt.root().join("dir-link")).unwrap();
+    symlink(outside.join("keep"), wt.root().join("file-link")).unwrap();
+    repo.config("filter.mark.clean", "cat");
+    let moved = repo.mark("moved");
+    fs::rename(wt.root(), &moved).unwrap();
+    symlink(&moved, wt.root()).unwrap();
+    assert!(remove(&wt, &repo.token).await.is_err());
+    assert!(wt.root().is_symlink());
+    fs::remove_file(wt.root()).unwrap();
+    fs::rename(moved, wt.root()).unwrap();
+    remove(&wt, &repo.token).await.unwrap();
+    assert!(!wt.root().exists());
+    assert_eq!(fs::read(outside.join("keep")).unwrap(), b"mine");
+}
+
+#[tokio::test]
 async fn a_repository_with_a_filter_has_no_copies() {
     let repo = Repo::new();
     fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();

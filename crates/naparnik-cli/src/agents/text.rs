@@ -71,12 +71,15 @@ pub(super) fn no_copy(error: &Error) -> String {
 pub(super) fn copy_left(copy: &Path, error: &Error) -> String {
     if let Error::Registration(why) = error {
         return format!(
-            "Напарник удалил копию {}, но в git осталась запись о ней. Удалить запись не удалось ({why}).",
+            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). \
+             Если запись заблокирована, снимите блокировку командой git worktree unlock \"{}\". \
+             Команда git worktree prune удалит устаревшие записи.",
+            copy.display(),
             copy.display()
         );
     }
     format!(
-        "копия проекта {} не удалена ({}), она будет удалена при следующем запуске",
+        "Не удалось удалить копию проекта {} ({}). Напарник попробует снова при следующем запуске.",
         copy.display(),
         no_worktree(error)
     )
@@ -126,7 +129,16 @@ pub(super) fn patch(record: &Record) -> String {
 
 pub(super) fn patch_failed(error: &Error, copy: &str) -> String {
     let why = no_worktree(error);
-    format!("патч не сохранён: {why}; копия проекта останется до следующего запуска: {copy}")
+    format!(
+        "патч не сохранён ({why}). Напарник оставил копию в {copy} и не удалит её автоматически."
+    )
+}
+
+pub(super) fn unsaved(copy: &Path) -> String {
+    format!(
+        "В копии {} могли остаться несохранённые изменения агента. Напарник не удалит её автоматически.",
+        copy.display()
+    )
 }
 
 /// Git did not get as far as the files of the patch.

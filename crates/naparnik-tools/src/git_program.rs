@@ -86,7 +86,12 @@ fn mise_git(outside: &Outside, file: &Path, link: &Path, target: &Path) -> Optio
     let versions = std::fs::read_dir(base.join("installs/git")).ok()?;
     let mut git = None;
     for version in versions {
-        let path = version.ok()?.path().join("bin").join(NAME);
+        let version = version.ok()?.path();
+        // mise keeps metadata beside the versions. Follow version aliases such as latest.
+        if !version.metadata().ok()?.is_dir() {
+            continue;
+        }
+        let path = version.join("bin").join(NAME);
         let Found::File(real) = outside.find(base, &path)? else {
             continue;
         };

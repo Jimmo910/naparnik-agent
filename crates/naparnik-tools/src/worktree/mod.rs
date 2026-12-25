@@ -457,6 +457,11 @@ pub async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
     remove_stale(&wt.source, parent, &wt.id, &wt.closed, cancel).await
 }
 
+/// The session owner creates this record beside the copy only after saving its work.
+pub fn removal_record(root: &Path) -> PathBuf {
+    root.with_extension("ready")
+}
+
 /// Only remove an explicitly selected worktree with the original Git lock reason.
 /// Never globally prune or unlock a worktree.
 pub async fn remove_stale(
@@ -475,12 +480,14 @@ pub async fn remove_stale(
     let program = git::program(project_root, &closed_with(parent_dir, closed))?;
     let opened = Git::open(&program, project_root, cancel).await;
     if let Err(error @ Error::Settings(_)) = opened {
-        let _one_at_a_time = REGISTRATIONS.lock().await;
-        return cleanup::without_git(project_root, parent_dir, id, error);
+        return cleanup::without_git(project_root, parent_dir, id, error, cancel).await;
     }
     let git = opened?;
     let parent = parent_dir.canonicalize()?;
     let root = parent.join(id);
+    if removal_record(&root).is_file() && !root.join(".git").try_exists()? {
+        return cleanup::without_git(project_root, &parent, id, Error::Ownership, cancel).await;
+    }
     match root.symlink_metadata() {
         Ok(meta)
             if meta.is_dir()
