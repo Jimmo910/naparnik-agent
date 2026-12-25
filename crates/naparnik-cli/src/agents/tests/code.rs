@@ -10,6 +10,8 @@ use naparnik_core::session::{JournalWriter, SessionLock, SessionMeta, journal_pa
 
 use super::*;
 
+mod leftovers;
+
 /// A session id without a journal.
 pub(super) const SESSION: &str = "20260101T000000Z-aaaaaa";
 
@@ -578,13 +580,38 @@ async fn a_code_agent_without_commits_is_refused_without_a_question() {
 }
 
 async fn sweep(data: &Path) -> Vec<String> {
-    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     super::sweep(data, &sender).await;
+    warnings(events)
+}
+
+fn warnings(mut events: tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<String> {
     let mut warnings = Vec::new();
     while let Ok(Event::Warning { message }) = events.try_recv() {
         warnings.push(message);
     }
     warnings
+}
+
+/// The lock of the session with the directory `dir`, as soon as nobody holds it.
+async fn locked(dir: &Path) -> SessionLock {
+    let free = async {
+        loop {
+            if let Ok(lock) = SessionLock::acquire(&dir.join("session")) {
+                return lock;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(WAIT, free).await.unwrap()
+}
+
+/// One sweep of the session with the directory `dir`, which never passes it by because of its lock.
+async fn sweep_once(dir: &Path, is_deleted: bool) -> Vec<String> {
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    let lock = locked(dir).await;
+    store::sweep_locked(dir.to_owned(), is_deleted, lock, Some(&sender)).await;
+    warnings(events)
 }
 
 #[tokio::test]
@@ -630,20 +657,30 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     assert!(copy.with_extension("unsaved").is_file());
     session.op(Op::Shutdown);
     session.engine.task.await.unwrap();
-    let data = session.tmp.path().join("data");
-    sweep_session(&data, SESSION).await;
+    // Without a channel for the warning, as after the deletion of the session.
+    store::sweep_locked(dir.clone(), true, locked(&dir).await, None).await;
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
-    let warnings = sweep(&data).await;
+    let warnings = sweep_once(&dir, true).await;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains(&path), "{warnings:?}");
+    let command = format!("git worktree remove --force --force \"{path}\"");
+    assert!(warnings[0].contains(&command) && model.contains(&command));
     assert!(copy.with_extension("kept").is_file());
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
     git(
         &session.tmp.path().join("proj"),
         &["config", "--unset", "filter.mark.clean"],
     );
-    assert!(sweep(&data).await.is_empty());
+    assert!(sweep_once(&dir, true).await.is_empty());
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
+    // The command of the warning works on the locked copy. Then nothing keeps the directory.
+    git(
+        &session.tmp.path().join("proj"),
+        &["worktree", "remove", "--force", "--force", &path],
+    );
+    assert!(!copy.exists());
+    assert!(sweep_once(&dir, true).await.is_empty());
+    assert!(!dir.exists());
 }
 
 #[tokio::test]

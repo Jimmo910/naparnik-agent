@@ -105,10 +105,20 @@ impl Store {
         let tree = worktree::create(&self.project, &self.dir, &closed, &Default::default()).await?;
         // Protect the copy before the first edit, even if saving later fails for lack of space.
         let record = tree.root().with_extension("unsaved");
-        tokio::task::spawn_blocking(move || fs::File::create_new(record).map(drop))
-            .await
-            .map_err(io::Error::other)??;
+        let marked = tokio::task::spawn_blocking(move || fs::File::create_new(record).map(drop));
+        if let Err(error) = marked.await.map_err(io::Error::other).flatten() {
+            // No agent has worked in it yet.
+            let _ = worktree::remove(&tree, &Default::default()).await;
+            return Err(error.into());
+        }
         Ok(tree)
+    }
+
+    /// Removes a copy that no agent has worked in. What is left of it goes with the next sweep.
+    pub(super) async fn discard(&self, tree: &Worktree) {
+        if self.release(tree).await.is_ok() {
+            let _ = self.remove(tree).await;
+        }
     }
 
     /// Only after saving the patch or establishing that it is empty.
@@ -124,8 +134,8 @@ impl Store {
         .map_err(io::Error::other)?
     }
 
+    /// Only after [`Self::release`].
     pub(super) async fn remove(&self, tree: &Worktree) -> worktree::Result<()> {
-        self.release(tree).await?;
         worktree::remove(tree, &Default::default()).await?;
         forget_copy(tree.root()).await;
         Ok(())
@@ -323,35 +333,49 @@ pub(crate) async fn sweep(data_dir: &Path, events: &UnboundedSender<Event>) {
 }
 
 async fn forget_copy(root: &Path) {
-    let record = worktree::removal_record(root);
-    let _ = tokio::task::spawn_blocking(move || fs::remove_file(record)).await;
+    let records = [worktree::removal_record(root), root.with_extension("kept")];
+    let _ = tokio::task::spawn_blocking(move || records.map(fs::remove_file)).await;
 }
 
 /// Removes the copy `name` through the repository of the project, or of its original when the project
-/// is gone. Keep the record for a retry if neither is available.
-async fn remove_copy(dir: &Path, name: &str, events: Option<&UnboundedSender<Event>>) {
+/// is gone. If neither is available, the copy stays for a retry until the session `is_deleted`: then
+/// the record is enough.
+async fn remove_copy(dir: &Path, name: &str, is_deleted: bool) -> worktree::Result<()> {
     let (closed, never) = (closed_of(dir), Default::default());
+    let mut failure = worktree::Error::NotRepository;
+    let mut projects = Vec::new();
     for place in [PROJECT, ORIGINAL] {
         let Ok(project) = fs::read_to_string(dir.join(place)) else {
             continue;
         };
-        let project = Path::new(&project);
-        let removed = worktree::remove_stale(project, dir, name, &closed, &never).await;
-        match removed {
-            Ok(()) => {
-                forget_copy(&dir.join(name)).await;
-                return;
-            }
-            Err(error @ worktree::Error::Registration(_)) => {
-                if let Some(events) = events {
-                    let _ = events.send(Event::Warning {
-                        message: text::copy_left(&dir.join(name), &error),
-                    });
-                }
-                return;
-            }
-            Err(_) => {}
+        let project = PathBuf::from(project);
+        if projects.contains(&project) {
+            continue;
         }
+        if project.is_dir() {
+            match worktree::remove_stale(&project, dir, name, &closed, &never).await {
+                Err(error @ worktree::Error::Registration(_)) => return Err(error),
+                Err(error) => failure = error,
+                Ok(()) => return Ok(()),
+            }
+        }
+        projects.push(project);
+    }
+    if is_deleted {
+        return worktree::remove_orphan(projects, dir, name, &never).await;
+    }
+    Err(failure)
+}
+
+/// Tells the user once about a copy that could not be removed.
+fn report_left(root: &Path, error: &worktree::Error, events: Option<&UnboundedSender<Event>>) {
+    let told = root.with_extension("kept");
+    let Some(events) = events.filter(|_| !told.exists()) else {
+        return;
+    };
+    let message = text::copy_left(root, error);
+    if events.send(Event::Warning { message }).is_ok() {
+        let _ = fs::File::create_new(told);
     }
 }
 
@@ -365,9 +389,20 @@ async fn sweep_one(data_dir: &Path, session_id: &str, events: Option<&UnboundedS
     if !is_session_id(session_id) || !dir.is_dir() {
         return;
     }
-    let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) else {
-        return;
-    };
+    if let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) {
+        let journal = journal_path(data_dir, session_id);
+        let is_deleted = journal.is_some_and(|journal| !journal.exists());
+        sweep_locked(dir, is_deleted, lock, events).await;
+    }
+}
+
+/// `is_deleted`: the journal of the session is gone.
+pub(super) async fn sweep_locked(
+    dir: PathBuf,
+    is_deleted: bool,
+    lock: SessionLock,
+    events: Option<&UnboundedSender<Event>>,
+) {
     let entries = names(&dir);
     let copies = || entries.iter().filter(|name| name.starts_with(COPY_PREFIX));
     // Report before any slow removal can use up the time of this sweep.
@@ -384,10 +419,14 @@ async fn sweep_one(data_dir: &Path, session_id: &str, events: Option<&UnboundedS
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file())
         {
-            remove_copy(&dir, name, events).await;
+            let root = dir.join(name);
+            match remove_copy(&dir, name, is_deleted).await {
+                Ok(()) => forget_copy(&root).await,
+                Err(error) => report_left(&root, &error, events),
+            }
         }
     }
-    if journal_path(data_dir, session_id).is_some_and(|journal| !journal.exists()) {
+    if is_deleted {
         let _ = tokio::task::spawn_blocking(move || expire(&dir, &entries, lock)).await;
     }
 }

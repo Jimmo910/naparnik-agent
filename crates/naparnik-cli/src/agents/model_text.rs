@@ -183,7 +183,9 @@ pub(super) fn patch(record: &Record) -> String {
 
 pub(super) fn patch_failed(why: &str, copy: &str) -> String {
     format!(
-        "The patch could NOT be saved: {why}. The agent's copy is kept at {copy}. Automatic cleanup will leave it there."
+        "The patch could NOT be saved: {why}. The agent's copy is kept at {copy}. Automatic cleanup will leave it there. \
+         The changes are only in that copy: do not remove it yourself. Tell the user the path and that, once the needed \
+         files are saved, this command run in the project removes it: git worktree remove --force --force \"{copy}\""
     )
 }
 

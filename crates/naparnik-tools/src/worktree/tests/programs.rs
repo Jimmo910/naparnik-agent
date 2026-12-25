@@ -174,6 +174,31 @@ async fn removal_resumes_from_the_saved_record_without_a_git_file() {
     }
 }
 
+/// Without a registration the saved record permits the removal, but not of a copy that leads to
+/// another registration.
+#[tokio::test]
+async fn a_copy_without_a_registration_goes_only_by_the_saved_record() {
+    for filter in [true, false] {
+        let repo = Repo::new();
+        let (wt, other) = (repo.create().await, repo.create().await);
+        fs::remove_dir_all(repo.root.join(".git/worktrees").join(wt.id())).unwrap();
+        if filter {
+            repo.config("filter.mark.clean", "cat");
+        }
+        assert!(remove(&wt, &repo.token).await.is_err());
+        fs::write(wt.root().with_extension("ready"), "").unwrap();
+        let pointer = wt.root().join(".git");
+        let own = fs::read(&pointer).unwrap();
+        fs::copy(other.root().join(".git"), &pointer).unwrap();
+        assert!(remove(&wt, &repo.token).await.is_err());
+        assert!(wt.root().join("other").exists());
+        fs::write(&pointer, own).unwrap();
+        remove(&wt, &repo.token).await.unwrap();
+        assert!(!wt.root().exists());
+        assert!(other.root().join("other").exists());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn removal_leaves_link_targets_and_refuses_a_link_in_place_of_the_copy() {

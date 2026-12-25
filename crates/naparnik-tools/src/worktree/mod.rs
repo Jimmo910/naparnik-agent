@@ -14,6 +14,7 @@ mod tests;
 
 use crate::git_program::ProgramError;
 use crate::git_settings::SettingsError;
+pub use cleanup::remove_orphan;
 use git::{Git, Program, Step};
 pub use litter::Litter;
 use std::fs;
@@ -462,8 +463,19 @@ pub fn removal_record(root: &Path) -> PathBuf {
     root.with_extension("ready")
 }
 
+fn is_ready(root: &Path) -> bool {
+    let record = removal_record(root).symlink_metadata();
+    record.is_ok_and(|meta| meta.is_file())
+}
+
+fn is_copy_id(id: &str) -> bool {
+    id.strip_prefix(PREFIX)
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Only remove an explicitly selected worktree with the original Git lock reason.
-/// Never globally prune or unlock a worktree.
+/// Never globally prune or unlock a worktree. A copy that Git has no registration of goes only with
+/// its [`removal_record`].
 pub async fn remove_stale(
     project_root: &Path,
     parent_dir: &Path,
@@ -471,10 +483,7 @@ pub async fn remove_stale(
     closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    if !id
-        .strip_prefix(PREFIX)
-        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
+    if !is_copy_id(id) {
         return Err(Error::Ownership);
     }
     let program = git::program(project_root, &closed_with(parent_dir, closed))?;
@@ -485,7 +494,7 @@ pub async fn remove_stale(
     let git = opened?;
     let parent = parent_dir.canonicalize()?;
     let root = parent.join(id);
-    if removal_record(&root).is_file() && !root.join(".git").try_exists()? {
+    if is_ready(&root) && !root.join(".git").try_exists()? {
         return cleanup::without_git(project_root, &parent, id, Error::Ownership, cancel).await;
     }
     match root.symlink_metadata() {
@@ -499,12 +508,16 @@ pub async fn remove_stale(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err(Error::Ownership),
     }
-    let _one_at_a_time = REGISTRATIONS.lock().await;
+    let one_at_a_time = REGISTRATIONS.lock().await;
     match registration(&git, &parent, id).await? {
         Some((path, about)) if about.contains(&format!("locked {id}")) => {
             git.run(&["worktree", "remove", "--force", "--force", &path])
                 .await?;
             Ok(())
+        }
+        None if is_ready(&root) => {
+            drop(one_at_a_time);
+            cleanup::without_git(project_root, &parent, id, Error::Ownership, cancel).await
         }
         _ => Err(Error::Ownership),
     }

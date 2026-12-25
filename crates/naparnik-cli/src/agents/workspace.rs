@@ -56,21 +56,43 @@ fn top_of(project: &Path, tree: &Worktree) -> std::io::Result<PathBuf> {
     Ok(project.ancestors().nth(depth).unwrap_or(&project).into())
 }
 
+/// [`top_of`] with the command sandbox of the copy `tree`.
+async fn sandbox_of(
+    host: &Arc<AgentHost>,
+    project: &Path,
+    tree: &Worktree,
+) -> std::io::Result<(PathBuf, Arc<CommandSandbox>)> {
+    let top = top_of(project, tree)?;
+    let (host, copy, original) = (Arc::clone(host), tree.root().to_owned(), top.clone());
+    // The probe of the sandbox starts a process and waits for it.
+    let sandbox = tokio::task::spawn_blocking(move || (host.sandbox)(&copy, &original)).await;
+    Ok((top, sandbox.map_err(std::io::Error::other)?))
+}
+
+/// Removes the copy of an agent whose patch is saved or empty: the text for the user when it stays.
+async fn clear(store: &Store, tree: &Worktree) -> Result<(), String> {
+    let root = tree.root();
+    let released = store.release(tree).await;
+    released.map_err(|error| text::not_released(root, &error))?;
+    let removed = store.remove(tree).await;
+    removed.map_err(|error| text::copy_left(root, &error))
+}
+
 impl Workspace {
     pub(super) async fn create(host: &Arc<AgentHost>, project: &Path) -> worktree::Result<Self> {
         let tree = host.store.copy().await?;
-        let top = top_of(project, &tree)?;
-        let (host, copy, original) = (Arc::clone(host), tree.root().to_owned(), top.clone());
-        // The probe of the sandbox starts a process and waits for it.
-        let sandbox = tokio::task::spawn_blocking(move || (host.sandbox)(&copy, &original))
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok(Self {
-            tree,
-            top,
-            _sandbox_end: SandboxEnd::new(Arc::clone(&sandbox)),
-            sandbox,
-        })
+        match sandbox_of(host, project, &tree).await {
+            Ok((top, sandbox)) => Ok(Self {
+                tree,
+                top,
+                _sandbox_end: SandboxEnd::new(Arc::clone(&sandbox)),
+                sandbox,
+            }),
+            Err(error) => {
+                host.store.discard(&tree).await;
+                Err(error.into())
+            }
+        }
     }
 
     pub(super) fn project(&self) -> &Path {
@@ -105,10 +127,8 @@ impl Workspace {
         });
         let patch = match saved {
             Ok(saved) => {
-                if let Err(e) = store.remove(&self.tree).await {
-                    ctx.emit(Event::Warning {
-                        message: text::copy_left(self.tree.root(), &e),
-                    });
+                if let Err(message) = clear(store, &self.tree).await {
+                    ctx.emit(Event::Warning { message });
                 }
                 saved
             }
