@@ -18,6 +18,7 @@ fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<
         path,
         closed: Vec::new(),
         projects: Vec::new(),
+        given: Closed::default(),
     };
     Git {
         root: dir.to_owned(),
