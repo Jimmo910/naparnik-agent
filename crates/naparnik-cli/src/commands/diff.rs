@@ -38,8 +38,8 @@
 //! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
 //! --git-common-dir` and refuses unless the repository keeps its config and hooks in
 //! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
-//! by an earlier command), on a disk of this computer and not through a link
-//! ([`naparnik_tools::git_place`]). Without the sandbox it also refuses a repository whose config
+//! by an earlier command), on a disk of this computer, not through a link and in a file with one
+//! name ([`naparnik_tools::git_place`]). Without the sandbox it also refuses a repository whose config
 //! includes another file, as the copies of a repository do.
 
 use std::ffi::OsStr;
@@ -337,8 +337,18 @@ fn refusal(error: &SettingsError) -> String {
             naming(text::REPL_DIFF_BAD_NAME, name)
         }
         SettingsError::Include(file) => naming(text::REPL_DIFF_INCLUDE, file),
-        SettingsError::Elsewhere(place) => placed(text::REPL_DIFF_FOREIGN_COMMON_DIR, place),
+        // Only the copies of a repository refuse the temporary directory.
+        SettingsError::Elsewhere(place) | SettingsError::Temporary(place) => {
+            placed(text::REPL_DIFF_FOREIGN_COMMON_DIR, place)
+        }
         SettingsError::Linked(file) => placed(text::REPL_DIFF_LINKED_SETTINGS, file),
+        SettingsError::Shared(file) => placed(text::REPL_DIFF_SHARED_SETTINGS, file),
+        SettingsError::Unread { file, error } => format!(
+            "{}{} {}",
+            placed(text::REPL_DIFF_UNREAD_SETTINGS, file),
+            text::REPL_DIFF_SYSTEM_ERROR,
+            sanitize(error)
+        ),
         SettingsError::Network(place) => placed(text::REPL_DIFF_NETWORK_SETTINGS, place),
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
@@ -386,10 +396,10 @@ pub async fn start(
 }
 
 /// `Ok` when `git rev-parse --git-common-dir` in `root` names `<root>/.git` (compared
-/// canonical) and the config there is in a place of its own ([`git_place::check`]). Otherwise the
+/// canonical) and the config there is in a place of its own ([`git_place::check_own`]). Otherwise the
 /// config and hooks git would use come from elsewhere (a `commondir` file, a `.git` file, a link, a
-/// network drive, `GIT_DIR`/`GIT_COMMON_DIR`), and `/diff` does not run git there without
-/// a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
+/// network drive, `GIT_DIR`/`GIT_COMMON_DIR`) or the config has another name, and `/diff` does not run
+/// git there without a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
 pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
     let argv: Vec<String> = std::iter::once(git.display().to_string())
         .chain(git_options().map(str::to_owned))
@@ -415,7 +425,7 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
     let own = root.join(".git");
     if canonical(&common) == canonical(&own) {
         // Without a sandbox commands may write everywhere: no directory is closed to them.
-        git_place::check(root, &own, &own, &[], &[root.to_owned()]).map_err(|error| refusal(&error))
+        git_place::check_own(root).map_err(|error| refusal(&error))
     } else {
         Err(format!(
             "{} {}",

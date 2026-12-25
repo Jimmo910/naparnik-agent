@@ -109,6 +109,95 @@ fn a_pointer_to_another_place_is_refused() {
     );
 }
 
+/// The files with the settings, and the one that leads to them.
+#[test]
+fn a_file_with_another_name_is_refused() {
+    for name in ["config", "config.worktree", "commondir"] {
+        let place = Place::new();
+        let file = place.base.join("top/.git").join(name);
+        fs::write(&file, "x").unwrap();
+        fs::hard_link(&file, place.base.join("top/notes")).unwrap();
+        assert_eq!(place.whole("top/.git"), Err(SettingsError::Shared(file)));
+    }
+    let place = Place::new();
+    place.point("../other/store");
+    assert_eq!(place.whole("other/store"), Ok(()));
+    let pointer = place.base.join("top/.git");
+    fs::hard_link(&pointer, place.base.join("top/notes")).unwrap();
+    let refused = Err(SettingsError::Shared(pointer));
+    assert_eq!(place.whole("other/store"), refused);
+}
+
+/// An error in place of the number of names is a refusal of its own, not a second name.
+#[test]
+fn a_file_is_accepted_only_when_it_is_known_to_have_no_other_name() {
+    let file = PathBuf::from("config");
+    let at = |count: io::Result<u64>| one_name(file.clone(), count);
+    assert_eq!(at(Ok(1)), Ok(()));
+    assert_eq!(at(Err(ErrorKind::NotFound.into())), Ok(()));
+    assert_eq!(at(Ok(2)), Err(SettingsError::Shared(file.clone())));
+    let failed = io::Error::new(ErrorKind::Unsupported, "no such request");
+    let refused = SettingsError::Unread {
+        file: file.clone(),
+        error: "no such request".to_owned(),
+    };
+    assert_eq!(at(Err(failed)), Err(refused));
+}
+
+/// Some disks have no canonical paths: only an ordinary `.git` is accepted there.
+#[test]
+fn a_project_without_a_canonical_path_has_everything_in_its_git_directory() {
+    fn none(_: &Path) -> io::Result<PathBuf> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    let place = Place::new();
+    let (top, own) = (place.base.join("top"), place.base.join("top/.git"));
+    assert_eq!(check_own_by(&top, none), Ok(()));
+    let common = own.join("commondir");
+    fs::write(&common, ".\n").unwrap();
+    assert_eq!(check_own_by(&top, none), Err(elsewhere(&common)));
+    fs::remove_file(&common).unwrap();
+    let config = own.join("config");
+    fs::write(&config, "x").unwrap();
+    fs::hard_link(&config, top.join("notes")).unwrap();
+    let refused = Err(SettingsError::Shared(config));
+    assert_eq!(check_own_by(&top, none), refused);
+
+    let place = Place::new();
+    place.dir("other/store");
+    place.point("../other/store");
+    let refused = check_own_by(&place.base.join("top"), none);
+    assert!(
+        matches!(refused, Err(SettingsError::Elsewhere(_))),
+        "{refused:?}"
+    );
+}
+
+/// A repository in the directory for temporary files is accepted in the project and in a directory
+/// that the user has opened.
+#[test]
+fn a_repository_that_only_the_temporary_directory_holds_is_refused() {
+    let place = Place::new();
+    let [temp, project, opened] = ["temp", "temp/project", "temp/opened"].map(|dir| place.dir(dir));
+    let main = place.dir("temp/main/.git");
+    let at = |common: &Path, writable: &[PathBuf], projects: &[PathBuf]| {
+        check_temp_at(&temp, common, writable, projects)
+    };
+    let writable = [project.clone(), temp.clone(), opened];
+    let refused = Err(SettingsError::Temporary(main.clone()));
+    for projects in [&[][..], std::slice::from_ref(&project)] {
+        assert_eq!(at(&main, &writable, projects), refused);
+    }
+    for dir in ["temp/project/.git", "temp/opened/.git", "other/.git"] {
+        assert_eq!(at(&place.dir(dir), &writable, &[]), Ok(()), "{dir}");
+    }
+    // The project is that directory itself; the user has opened the one above; it is not open.
+    assert_eq!(at(&main, &writable, std::slice::from_ref(&temp)), Ok(()));
+    let above = [temp.clone(), place.base];
+    assert_eq!(at(&main, &above, &[]), Ok(()));
+    assert_eq!(at(&main, &[project], &[]), Ok(()));
+}
+
 #[cfg(unix)]
 mod links {
     use std::os::unix::fs::symlink;

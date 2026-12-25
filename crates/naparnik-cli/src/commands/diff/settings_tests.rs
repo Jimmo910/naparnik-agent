@@ -333,6 +333,24 @@ async fn an_include_of_the_repository_settings_is_refused() {
     assert!(out.status.success(), "{}", diff_text(&out));
 }
 
+/// Without a sandbox: what is written to a file by one of its names is there by the other too.
+#[tokio::test]
+async fn settings_with_another_name_are_refused() {
+    let r = changed();
+    let other = r.project.join("notes");
+    fs::hard_link(r.project.join(".git/config"), &other).unwrap();
+    let off = CommandSandbox::off();
+    for show in [Show::Patch, Show::Stat, Show::Untracked] {
+        let refused = diff_command(&r.git, &r.project, &off, show).await;
+        let err = refused.expect_err("not refused");
+        assert!(err.starts_with(text::REPL_DIFF_SHARED_SETTINGS), "{err}");
+    }
+    fs::remove_file(&other).unwrap();
+    let out = r.diff(Show::Stat, &r.mark("none")).await;
+    let shown = diff_text(&out);
+    assert!(out.status.success() && shown.contains("a.txt"), "{shown}");
+}
+
 /// More names than git is sure to keep are a refusal.
 #[tokio::test]
 async fn too_many_names_are_refused() {
