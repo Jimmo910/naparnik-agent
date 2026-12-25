@@ -234,7 +234,8 @@ async fn a_server_in_this_console() {
     const SCRIPT: &str = "@echo off\r\n\
         powershell -NoProfile -NonInteractive -Command \
         \"[Console]::OutputEncoding = [Text.Encoding]::UTF8\" <nul >nul\r\n\
-        chcp >\"%PAGE%\"\r\n\
+        powershell -NoProfile -NonInteractive -Command \
+        \"[Console]::OutputEncoding.CodePage\" <nul >\"%PAGE%\" 2>&1\r\n\
         \"%SERVER%\"\r\n";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -256,7 +257,7 @@ async fn a_server_in_this_console() {
     let out = call(&manager, root, "mcp__s__echo", json!({"text": "привет"})).await;
     assert_eq!(out.text, "привет");
     manager.shutdown().await;
-    // The change was made, in the console of the server.
+    // The change was made, in the console of the server. Not asked of `chcp`: it did not show it.
     let page = std::fs::read(&page).unwrap();
     let page = String::from_utf8_lossy(&page);
     assert!(page.contains("65001"), "{page}");
