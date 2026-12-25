@@ -294,6 +294,10 @@ pub struct SandboxPolicy {
     /// [`SandboxPolicy::search_git_in`] names. On Windows they are the write roots
     /// ([`windows::plan`]). Empty: no git rules there (a default policy).
     pub git_roots: Vec<PathBuf>,
+    /// `.git` entries outside [`SandboxPolicy::git_roots`]: the directories they lead to are
+    /// protected like those of the entries found there ([`super::git::linked_dirs`]). They may not
+    /// exist.
+    pub linked_git: Vec<PathBuf>,
     /// `[sandbox] writable` directories left out of the write roots, each with where it led when the
     /// policy was built ([`windows::leads_out_of`]; only for the Windows sandbox).
     pub led_out: Vec<(PathBuf, PathBuf)>,
@@ -503,6 +507,7 @@ impl SandboxPolicy {
             write_deny,
             delete_deny,
             git_roots,
+            linked_git: Vec::new(),
             led_out,
             home_write_deny,
             symlink_free,
@@ -528,7 +533,8 @@ impl SandboxPolicy {
 
     /// Repositories in `dir`, a directory these commands get no rights to (one the session has added,
     /// for a code agent), are searched for where the commands may write anyway: the part of `dir` in
-    /// the system temp directory joins [`SandboxPolicy::git_roots`], and nothing else changes. The
+    /// the system temp directory joins [`SandboxPolicy::git_roots`]. The `.git` of a `dir` outside it
+    /// may lead there (a worktree): it joins [`SandboxPolicy::linked_git`]. Nothing else changes. The
     /// other write roots are git roots already. There is no such part on Windows (there the git roots
     /// are what commands may write to, [`windows::plan`]) and where commands get a temp directory of
     /// their own ([`super::bwrap::PRIVATE_DIRS`]).
@@ -544,9 +550,12 @@ impl SandboxPolicy {
         let dir = canonical(dir);
         if dir.starts_with(temp) {
             push_unique(&mut self.git_roots, dir);
-        } else if temp.starts_with(&dir) {
+            return;
+        }
+        if temp.starts_with(&dir) {
             push_unique(&mut self.git_roots, temp.clone());
         }
+        push_unique(&mut self.linked_git, dir.join(super::git::GIT_DIR));
     }
 
     /// Commands see `dir` too, the user's choice in another setting than `readable`: not when it is

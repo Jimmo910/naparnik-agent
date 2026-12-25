@@ -34,10 +34,10 @@
 //!   ([`super::bwrap::repo_watch`]) finds a repository a command created or changed whose
 //!   settings run programs right after the command, renames it out of git's way (when the
 //!   session's commands created it) and tells the user and the model. The search for existing
-//!   `.git` entries and the watch both look in [`super::SandboxPolicy::git_roots`]. The program's own git
-//!   calls run nothing a repository's config names (`/diff`: hooks, fsmonitor, filters, diff
-//!   drivers, submodules off), and the project root is found by the file system alone
-//!   (`config::find_project_root`: the nearest directory with a `.git`, git is not run).
+//!   `.git` entries and the watch both look in [`super::SandboxPolicy::git_roots`].
+//!   The program's own git calls run nothing a repository's config names (`/diff`: hooks,
+//!   fsmonitor, filters, diff drivers, submodules off), and the project root is found by the file
+//!   system alone (`config::find_project_root`: the nearest directory with a `.git`, git is not run).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -186,6 +186,16 @@ pub fn head_dirs(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, 
     }
     found.sort();
     Ok(found)
+}
+
+/// What the `.git` entries `links` ([`super::SandboxPolicy::linked_git`]) stand for, as
+/// [`git_entries`] gives it for the entries it finds. An entry that is missing or cannot be read
+/// gives nothing.
+pub(super) fn linked_dirs(links: &[PathBuf]) -> impl Iterator<Item = PathBuf> {
+    links
+        .iter()
+        .filter_map(|link| git_paths(link).ok())
+        .flatten()
 }
 
 /// The entry itself, the worktree's own directory and its common directory. Each backend

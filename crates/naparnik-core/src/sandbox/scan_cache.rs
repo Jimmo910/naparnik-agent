@@ -39,7 +39,8 @@ pub const SCAN_REUSES: usize = 10;
 pub struct ProjectScan {
     /// [`SandboxPolicy::project_secrets`].
     pub secrets: Vec<PathBuf>,
-    /// [`git::git_entries`] of [`SandboxPolicy::git_roots`] (empty when there are none).
+    /// [`git::git_entries`] of [`SandboxPolicy::git_roots`] (empty when there are none), then
+    /// [`git::linked_dirs`] of [`SandboxPolicy::linked_git`].
     pub git: Vec<PathBuf>,
     /// Socket files in the project. Not part of the stamps below: one made or moved meanwhile is
     /// found by the next walk, and until then the socket filter closes it
@@ -51,11 +52,16 @@ impl ProjectScan {
     /// Both walks for `policy` within `limits` (each walk has the limits on its own).
     pub fn walk(policy: &SandboxPolicy, limits: ScanLimits) -> Result<Self, SandboxError> {
         let (secrets, sockets) = policy.secrets_and_sockets(limits)?;
-        let git = if policy.git_roots.is_empty() {
+        let mut git = if policy.git_roots.is_empty() {
             Vec::new()
         } else {
             git::git_entries(&policy.git_roots, limits)?
         };
+        for dir in git::linked_dirs(&policy.linked_git) {
+            if !git.contains(&dir) {
+                git.push(dir);
+            }
+        }
         Ok(Self {
             secrets,
             git,

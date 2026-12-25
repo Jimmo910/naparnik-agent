@@ -1190,8 +1190,10 @@ fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
     let plain = policy_of(&s, &SandboxSettings::default());
     let mut policy = plain.clone();
     policy.search_git_in(&lib);
-    assert_eq!(policy, plain);
     assert!(bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).is_ok());
+    assert_eq!(policy.linked_git, [lib.join(".git")]);
+    policy.linked_git.clear();
+    assert_eq!(policy, plain);
 
     // Commands get their own directory in place of this one.
     let mut private = SandboxPolicy {
@@ -1201,6 +1203,41 @@ fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
     };
     private.search_git_in(Path::new("/tmp/lib"));
     assert!(private.git_roots.is_empty());
+}
+
+/// A worktree outside the write roots, its main repository in the temp directory: the common git
+/// directory is read-only. A `commondir` that cannot be read refuses no command.
+#[cfg(unix)]
+#[test]
+fn the_common_git_directory_of_a_worktree_outside_the_write_roots_is_read_only() {
+    let s = sample();
+    let common = s.base.join("tmp/main/.git");
+    let own = common.join("worktrees/lib");
+    let lib = s.base.join("lib");
+    for dir in [&own, &lib] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(lib.join(".git"), "gitdir: ../tmp/main/.git/worktrees/lib\n").unwrap();
+    let commondir = own.join("commondir");
+    fs::write(&commondir, "../..\n").unwrap();
+    let read_only = |policy: &SandboxPolicy| {
+        bwrap::resolve_mounts(policy, ScanLimits::default(), &[])
+            .unwrap()
+            .read_only
+    };
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    let plain = read_only(&policy);
+    assert!(!plain.contains(&common), "control");
+
+    policy.search_git_in(&lib);
+    assert_eq!(policy.git_roots, std::slice::from_ref(&s.project));
+    let mounts = read_only(&policy);
+    assert!(mounts.contains(&common), "{mounts:?}");
+    assert!(!mounts.contains(&lib.join(".git")), "{mounts:?}");
+
+    fs::rename(&commondir, own.join("moved")).unwrap();
+    fs::create_dir(&commondir).unwrap();
+    assert_eq!(read_only(&policy), plain);
 }
 
 /// On Windows the git roots are what commands may write to: a search adds none.
