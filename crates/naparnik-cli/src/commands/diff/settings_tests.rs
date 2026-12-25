@@ -10,10 +10,12 @@ use std::process::Output;
 use std::time::{Duration, SystemTime};
 
 use naparnik_core::sandbox::CommandSandbox;
-use naparnik_tools::git_settings::{KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING};
+use naparnik_tools::git_settings::{
+    KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING, check_includes,
+};
 
-use super::tests::git;
-use super::{Show, diff_command, diff_text, filter_overrides, output_within, resolve_git, text};
+use super::tests::{git, overrides_of};
+use super::{Show, diff_command, diff_text, output_within, resolve_git, text};
 
 struct Repo {
     tmp: tempfile::TempDir,
@@ -292,6 +294,45 @@ async fn a_filter_of_the_repository_settings_does_not_run() {
     assert!(mark.exists(), "{}", diff_text(&out));
 }
 
+/// Only microsoft/git would start the program; no git of the tests does.
+#[tokio::test]
+async fn a_repository_with_virtual_files_is_refused() {
+    let r = changed();
+    git(&r.project, &["config", "core.virtualfilesystem", "x"]);
+    let off = CommandSandbox::off();
+    for show in [Show::Patch, Show::Stat, Show::Untracked] {
+        let refused = diff_command(&r.git, &r.project, &off, show).await;
+        let err = refused.expect_err("not refused");
+        assert_eq!(err, text::REPL_DIFF_VIRTUAL_FILES);
+    }
+}
+
+/// Without a sandbox, whether the file is there or not and whether the condition holds or not. An
+/// include of the user is followed.
+#[tokio::test]
+async fn an_include_of_the_repository_settings_is_refused() {
+    let r = changed();
+    let off = CommandSandbox::off();
+    fs::write(r.project.join("shared"), "[core]\n\tabbrev = 12\n").unwrap();
+    for (key, file) in [
+        ("include.path", "../shared"),
+        ("include.path", "none"),
+        ("includeIf.onbranch:none.path", "../shared"),
+    ] {
+        git(&r.project, &["config", key, file]);
+        for show in [Show::Patch, Show::Stat, Show::Untracked] {
+            let refused = diff_command(&r.git, &r.project, &off, show).await;
+            let err = refused.expect_err("not refused");
+            assert_eq!(err, format!("{} {file}", text::REPL_DIFF_INCLUDE));
+        }
+        git(&r.project, &["config", "--unset", key]);
+    }
+    let listed = b"global\0include.path\nshared\0local\0core.bare\nfalse\0";
+    assert_eq!(check_includes(listed), Ok(()));
+    let out = r.diff(Show::Stat, &r.mark("none")).await;
+    assert!(out.status.success(), "{}", diff_text(&out));
+}
+
 /// More names than git is sure to keep are a refusal.
 #[tokio::test]
 async fn too_many_names_are_refused() {
@@ -314,7 +355,7 @@ async fn too_many_names_are_refused() {
 async fn an_option_git_has_not_taken_is_a_refusal() {
     let r = changed();
     let off = CommandSandbox::off();
-    let taken = filter_overrides(&r.git, &r.project, &off).await;
+    let taken = overrides_of(&r.git, &r.project, &off).await;
     assert_eq!(taken, Ok(Vec::new()));
     let quotes = "'".repeat(60);
     let options: Vec<String> = (0..160)
@@ -452,7 +493,7 @@ async fn a_hook_of_the_repository_settings_does_not_run() {
     }
     touch(3);
     let mark = r.mark("control");
-    let options = ["-c", "core.hooksPath=/dev/null"];
+    let options = ["-c", NO_HOOKS_SETTING];
     let out = r.bare_diff(&options, &[], &mark).await;
     assert!(out.status.success(), "{}", diff_text(&out));
     if !mark.exists() {

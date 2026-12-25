@@ -12,8 +12,13 @@ use super::*;
 
 /// [`Git`] in `dir` with the batch file `script` for its program.
 fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<'a> {
-    let program = dir.join("git.cmd");
-    fs::write(&program, script).unwrap();
+    let path = dir.join("git.cmd");
+    fs::write(&path, script).unwrap();
+    let program = Program {
+        path,
+        closed: Vec::new(),
+        projects: Vec::new(),
+    };
     Git {
         root: dir.to_owned(),
         index: None,
@@ -22,6 +27,21 @@ fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<
         settings: None,
         cancel,
     }
+}
+
+/// Settings on a network drive are for the project and its original there, not for a directory that
+/// commands may write.
+#[test]
+fn only_the_project_and_its_original_count_as_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let [project, original, open] = ["project", "original", "open"].map(|it| dir.path().join(it));
+    let closed = Closed {
+        writable: vec![open.clone()],
+        original: Some(original.clone()),
+    };
+    let found = program(&project, &closed).unwrap();
+    assert_eq!(found.projects, [project.clone(), original.clone()]);
+    assert_eq!(found.closed, [open, project, original]);
 }
 
 #[test]

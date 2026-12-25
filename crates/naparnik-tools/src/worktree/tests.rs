@@ -4,10 +4,35 @@ use std::process::Command;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    Error, Patch, Worktree, apply, check, check_apply, create, fields, finish, git, remove,
-    remove_stale,
-};
+use super::{Closed, Error, Patch, Result, Worktree, fields, finish, git, remove};
+use crate::git_program::ProgramError;
+
+// The functions without other directories that no Git is taken from.
+
+async fn check(project: &Path, parent: &Path) -> Result<()> {
+    super::check(project, parent, &Closed::default()).await
+}
+
+async fn create(project: &Path, parent: &Path, cancel: &CancellationToken) -> Result<Worktree> {
+    super::create(project, parent, &Closed::default(), cancel).await
+}
+
+async fn check_apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
+    super::check_apply(project, patch, &Closed::default(), cancel).await
+}
+
+async fn apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
+    super::apply(project, patch, &Closed::default(), cancel).await
+}
+
+async fn remove_stale(
+    project: &Path,
+    parent: &Path,
+    id: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    super::remove_stale(project, parent, id, &Closed::default(), cancel).await
+}
 
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     let mut cmd = Command::new("git");
@@ -355,7 +380,11 @@ async fn missing_git_and_cancellation_leave_no_copy() {
     let repo = Repo::new();
     let r = &repo.root;
     let before = repo.snapshot();
-    assert!(matches!(git::executable("", r), Err(Error::MissingGit)));
+    let nowhere = git::program_on("", r, &Closed::default());
+    assert!(matches!(
+        nowhere,
+        Err(Error::Program(ProgramError::Missing))
+    ));
     assert!(matches!(
         create(r, r, &repo.token).await,
         Err(Error::Ownership)
@@ -494,6 +523,7 @@ async fn later_edit_in_same_file_survives_and_empty_project_exists() {
 mod arrival;
 mod litter;
 mod named;
+mod programs;
 mod settings;
 mod submodules;
 
@@ -504,7 +534,7 @@ fn only_a_failure_of_the_look_itself_is_inconclusive() {
         assert!(error.is_inconclusive(), "{error}");
     }
     for error in [
-        Error::MissingGit,
+        Error::Program(ProgramError::Missing),
         Error::NotRepository,
         Error::Bare,
         Error::NoCommits,

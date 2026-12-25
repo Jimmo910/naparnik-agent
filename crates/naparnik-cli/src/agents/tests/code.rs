@@ -587,7 +587,8 @@ async fn a_sweep_removes_only_what_a_crashed_session_left() {
     let id = meta.session_id.as_str();
     let dir = data.join("agents").join(id);
 
-    let store = store::Store::new(&data, id, &root, &root);
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, id, &root, &root, off);
     let copy = store.copy().await.unwrap();
     std::fs::write(dir.join("agent-1.patch"), "p").unwrap();
     let foreign = tmp.path().join("foreign");
@@ -636,8 +637,15 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     let args = ["worktree", "add", "-q", "--detach"];
     git(&root, &[&args[..], &[session.to_str().unwrap()]].concat());
 
-    let store = store::Store::new(&data, SESSION, &session, &root);
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, SESSION, &session, &root, off);
     let copy = store.copy().await.unwrap();
+    // For the sweep too, no git is taken from the original.
+    let mut closed = store.closed();
+    assert_eq!(closed.original.as_ref(), Some(&root));
+    closed.writable.push(std::env::temp_dir());
+    let kept = store::closed_of(&data.join("agents").join(SESSION));
+    assert_eq!(kept, closed);
     let locked = || git(&root, &["worktree", "list", "--porcelain"]).contains("\nlocked naparnik-");
     assert!(locked());
     drop(store);

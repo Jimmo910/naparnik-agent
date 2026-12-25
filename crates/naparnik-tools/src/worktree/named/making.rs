@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Git, Named, TIMEOUT, open_copy, reference, tip};
+use super::{Git, Named, Program, TIMEOUT, open_copy, reference, tip};
 use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration};
 
 /// Git that was cancelled dies in the background.
@@ -30,15 +30,15 @@ pub(super) fn begun(mark: &Path) -> Result<Option<String>> {
 }
 
 /// Whether the half-made copy at `root` holds nothing but files of its commit.
-pub(super) async fn untouched(root: &Path) -> bool {
+pub(super) async fn untouched(program: &Program, root: &Path) -> bool {
     let empty = fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
-    empty || only_committed(root).await.unwrap_or(false)
+    empty || only_committed(program, root).await.unwrap_or(false)
 }
 
 /// Git writes the index after the files: they are compared by an index made for that.
-async fn only_committed(root: &Path) -> Result<bool> {
+async fn only_committed(program: &Program, root: &Path) -> Result<bool> {
     let cancel = CancellationToken::new();
-    let mut git = open_copy(root, &cancel).await?;
+    let mut git = open_copy(program, root, &cancel).await?;
     let dir = tempfile::tempdir()?;
     git.index = Some(dir.path().join("index"));
     git.run(&["read-tree", "HEAD"]).await?;
@@ -105,7 +105,7 @@ impl Named {
             made?;
         }
         self.register(&git).await?;
-        let mut copy = open_copy(&self.root, cancel).await?;
+        let mut copy = open_copy(&git.program, &self.root, cancel).await?;
         copy.timeout = TIMEOUT;
         copy.run(&["reset", "--hard", "--quiet"]).await?;
         Ok(make_project(&self.root, &self.relative)?)

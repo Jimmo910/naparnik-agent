@@ -1,5 +1,6 @@
 use super::*;
 use naparnik_core::session::{JournalWriter, SessionMeta};
+use naparnik_tools::git_settings::SettingsError;
 use serde_json::json;
 use std::process::Command;
 
@@ -41,7 +42,7 @@ impl Place {
     }
 
     async fn open(&self, name: &str) -> anyhow::Result<SessionCopy> {
-        SessionCopy::open(&self.dirs, &self.project, &self.project, name).await
+        SessionCopy::open(&self.dirs, &self.project, &self.project, name, &[]).await
     }
 
     /// [`Self::open`] from `cwd` after the copy was dropped. On Unix a program that another test
@@ -52,7 +53,7 @@ impl Place {
 
     async fn retry(&self, cwd: &Path, shell: &Path, name: &str) -> SessionCopy {
         for _ in 0..50 {
-            match SessionCopy::open(&self.dirs, cwd, shell, name).await {
+            match SessionCopy::open(&self.dirs, cwd, shell, name, &[]).await {
                 Err(e) if e.to_string().contains("занята") => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
@@ -189,10 +190,63 @@ async fn without_a_repository_nothing_is_made() {
     let place = Place::new();
     let plain = place.tmp.path().join("plain");
     fs::create_dir(&plain).unwrap();
-    let error = SessionCopy::open(&place.dirs, &plain, &plain, "fix").await;
+    let error = SessionCopy::open(&place.dirs, &plain, &plain, "fix", &[]).await;
     let error = error.unwrap_err().to_string();
     assert!(error.contains("не в репозитории git"), "{error}");
     assert!(!place.dirs.data.exists());
+}
+
+/// The message names the file, and what to do about it.
+#[tokio::test]
+async fn settings_that_include_a_file_are_refused_by_its_name() {
+    let place = Place::new();
+    git(&place.project, &["config", "include.path", "../shared.cfg"]);
+    let error = place.open("fix").await.unwrap_err().to_string();
+    for part in ["(include)", ".git/config", "Файл: ../shared.cfg"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    // The settings of the user are no place for a file of a repository.
+    assert!(!error.contains("~/.gitconfig"), "{error}");
+}
+
+/// A session without a copy works in such a repository, so the message is about copies and patches.
+#[test]
+fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
+    let place = PathBuf::from("store");
+    for error in [
+        SettingsError::Elsewhere(place.clone()),
+        SettingsError::Network(place),
+    ] {
+        let message = text::no_worktree(&Error::Settings(error));
+        for part in ["копий такого репозитория", "патчи в него не", ": store"]
+        {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(!message.contains("не работает"), "{message}");
+    }
+}
+
+/// `[sandbox] writable` of the user is known before the session: no git is taken from there.
+#[tokio::test]
+async fn a_git_that_commands_may_write_is_refused() {
+    let place = Place::new();
+    let bin = place.tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let config = place.dirs.user_config_file();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let settings = format!("[sandbox]\nwritable = ['{}']\n", bin.display());
+    fs::write(&config, settings).unwrap();
+    let closed = writable(&place.dirs, &place.project).unwrap();
+    for dir in [&bin, &place.project, &std::env::temp_dir()] {
+        assert!(closed.contains(&dir.canonicalize().unwrap()), "{closed:?}");
+    }
+    // The directory of the real git as such a one.
+    let path = std::env::var_os("PATH");
+    let found = naparnik_tools::git_program::find(path.as_deref(), &bin, &bin, &[]);
+    let closed = [found.unwrap().parent().unwrap().to_owned()];
+    let copy = SessionCopy::open(&place.dirs, &place.project, &place.project, "fix", &closed);
+    let error = copy.await.unwrap_err().to_string();
+    assert!(error.contains("куда могут писать команды"), "{error}");
 }
 
 #[tokio::test]

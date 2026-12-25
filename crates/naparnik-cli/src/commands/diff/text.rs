@@ -13,6 +13,16 @@ pub const REPL_DIFF_FAILED: &str = "git завершился с кодом";
 /// Followed by the directory git named.
 pub const REPL_DIFF_FOREIGN_COMMON_DIR: &str = "/diff не запускает git без песочницы: настройки и \
      хуки этого репозитория лежат не в <проект>/.git, а в";
+/// Followed by the file that is a link.
+pub const REPL_DIFF_LINKED_SETTINGS: &str = "/diff не запускает git без песочницы: вместо файла с \
+     настройками репозитория стоит ссылка:";
+/// Followed by the directory.
+pub const REPL_DIFF_NETWORK_SETTINGS: &str =
+    "/diff не запускает git без песочницы: настройки репозитория лежат на сетевом диске:";
+/// Followed by the file.
+pub const REPL_DIFF_INCLUDE: &str = "/diff не запускает git без песочницы: настройки репозитория \
+     подключают другой файл (include), и он может измениться уже после проверки. Включите песочницу \
+     или, если вы доверяете репозиторию, посмотрите изменения командой git diff в терминале. Файл:";
 /// Followed by what git said.
 pub const REPL_DIFF_CHECK_FAILED: &str = "/diff не смог проверить каталог git репозитория:";
 /// Followed by `filter.<name>` or `hook.<name>`.
@@ -22,6 +32,9 @@ pub const REPL_DIFF_BAD_LISTING: &str =
     "/diff не показывает изменения: не удалось разобрать список настроек от git config";
 pub const REPL_DIFF_TOO_MANY_NAMES: &str = "/diff не показывает изменения: в настройках git \
      слишком много фильтров и хуков или у них слишком длинные имена, и отключить их все не получится";
+pub const REPL_DIFF_VIRTUAL_FILES: &str = "/diff не показывает изменения: в настройках репозитория \
+     есть core.virtualfilesystem. Это программа, которую запускает git от Microsoft, а /diff не \
+     запускает программы из настроек репозитория";
 /// Followed by the setting.
 pub const REPL_DIFF_NOT_IN_FORCE: &str =
     "/diff не показывает изменения: git не принял настройку, с которой /diff его запускает:";

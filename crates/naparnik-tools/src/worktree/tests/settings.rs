@@ -1,6 +1,8 @@
 #![cfg(test)]
 //! Real process environment without mutating other tests' settings.
-use super::{Command, Repo, apply, finish, fs, git, remove};
+use super::{CancellationToken, Closed, Command, Error, PathBuf, ProgramError, Repo, Result};
+use super::{apply, create, finish, fs, git, remove};
+use crate::git_program::NAME;
 use tempfile::TempDir;
 
 fn child(name: &str, home: &TempDir, path: &std::ffi::OsStr) {
@@ -103,13 +105,82 @@ async fn round_trip(dirty: bool) {
     assert_eq!(after, expected);
 }
 
+/// Puts a program into `dir` that has the name of Git and creates `mark`, and gives its path. On
+/// Windows it is no program: there it only has the name.
+fn plant(dir: &std::path::Path, mark: &std::path::Path) -> PathBuf {
+    let program = dir.join(NAME);
+    fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    program.canonicalize().unwrap()
+}
+
+/// A Git that appears in a directory of `PATH` in the project after the copy was made is not taken for
+/// the copy either, and none is taken from a directory that commands may write.
+#[tokio::test]
+async fn no_git_of_the_project_or_of_the_commands_is_started() {
+    let Some(home) = std::env::var_os("NAPARNIK_TEST_GIT_HOME") else {
+        let home = tempfile::tempdir().unwrap();
+        let mut dirs = vec![home.path().join("project/tools"), home.path().join("bin")];
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let path = std::env::join_paths(dirs).unwrap();
+        let name = "no_git_of_the_project_or_of_the_commands_is_started";
+        return child(name, &home, &path);
+    };
+    let home = PathBuf::from(home);
+    let (root, parent, mark) = (home.join("project"), home.join("copies"), home.join("ran"));
+    let (tools, bin) = (root.join("tools"), home.join("bin"));
+    for dir in [&tools, &parent, &bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    git(&root, &["init", "-q"]);
+    fs::write(root.join("file"), "x\n").unwrap();
+    git(&root, &["add", "."]);
+    let user = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+    git(&root, &[&user[..], &["commit", "-qm", "base"]].concat());
+    let token = CancellationToken::new();
+    let wt = create(&root, &parent, &token).await.unwrap();
+
+    let planted = plant(&tools, &mark);
+    let in_project = |result: Result<()>| {
+        let refused =
+            matches!(&result, Err(Error::Program(ProgramError::InProject(it))) if *it == planted);
+        assert!(refused, "{result:?}");
+    };
+    in_project(finish(&wt, &token).await.map(|_| ()));
+    in_project(apply(&root, b"", &token).await);
+    in_project(create(&root, &parent, &token).await.map(|_| ()));
+    in_project(remove(&wt, &token).await);
+    fs::remove_file(&planted).unwrap();
+
+    let planted = plant(&bin, &mark);
+    let closed = Closed {
+        writable: vec![bin],
+        original: None,
+    };
+    let made = crate::worktree::create(&root, &parent, &closed, &token).await;
+    let refused =
+        matches!(&made, Err(Error::Program(ProgramError::Writable(it))) if *it == planted);
+    assert!(refused, "{made:?}");
+    assert!(!mark.exists());
+    // The program does run when nothing speaks against its place.
+    #[cfg(unix)]
+    {
+        assert!(create(&root, &parent, &token).await.is_err());
+        assert!(mark.exists());
+    }
+    fs::remove_file(&planted).unwrap();
+    remove(&wt, &token).await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_add_leaves_no_lock() {
-    use crate::worktree::create;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
-    use tokio_util::sync::CancellationToken;
     if std::env::var_os("NAPARNIK_TEST_GIT_HOME").is_none() {
         let home = tempfile::tempdir().unwrap();
         let wrapper = home.path().join("git");

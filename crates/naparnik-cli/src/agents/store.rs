@@ -6,10 +6,12 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
-use naparnik_tools::worktree::{self, Litter, Patch, Worktree};
+use naparnik_tools::worktree::{self, Closed, Litter, Patch, Worktree};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -21,6 +23,8 @@ const PROJECT: &str = "project";
 /// Holds the path of the original when the project is itself a copy (`--worktree`), which may be
 /// gone; an older directory has no such file.
 const ORIGINAL: &str = "original";
+/// Holds [`Closed::writable`] as a JSON list; an older directory has no such file.
+const WRITABLE: &str = "writable";
 const COPY_PREFIX: &str = "naparnik-";
 /// A [`sweep`] may hold the lock for a moment: tries and the pause between them.
 const LOCK_TRIES: u32 = 50;
@@ -31,6 +35,8 @@ pub(super) struct Store {
     project: PathBuf,
     /// The project itself or the one it is a copy of.
     original: PathBuf,
+    /// Of the session.
+    sandbox: Arc<CommandSandbox>,
     lock: Mutex<Option<SessionLock>>,
 }
 
@@ -54,26 +60,44 @@ pub(super) struct Record {
 
 impl Store {
     /// `original`: what `project` is a copy of, else `project` again.
-    pub(super) fn new(data_dir: &Path, session_id: &str, project: &Path, original: &Path) -> Self {
+    pub(super) fn new(
+        data_dir: &Path,
+        session_id: &str,
+        project: &Path,
+        original: &Path,
+        sandbox: Arc<CommandSandbox>,
+    ) -> Self {
         Self {
             dir: dir_of(data_dir, session_id),
             project: project.to_path_buf(),
             original: original.to_path_buf(),
+            sandbox,
             lock: Mutex::new(None),
+        }
+    }
+
+    /// Where no git for the copies is taken from ([`worktree`]): the directories commands may write
+    /// now, and the original.
+    pub(super) fn closed(&self) -> Closed {
+        Closed {
+            writable: self.sandbox.policy().write_roots.clone(),
+            original: Some(self.original.clone()),
         }
     }
 
     /// Why [`Self::copy`] cannot work; looks only. `None` also when that is not known.
     pub(super) async fn obstacle(&self) -> Option<worktree::Error> {
-        let error = worktree::check(&self.project, &self.dir).await.err()?;
-        (!error.is_inconclusive()).then_some(error)
+        let checked = worktree::check(&self.project, &self.dir, &self.closed()).await;
+        checked.err().filter(|error| !error.is_inconclusive())
     }
 
     /// A copy of the project's tracked files with the user's uncommitted changes. Not to be
     /// cancelled: a half-made copy could not be found again.
     pub(super) async fn copy(&self) -> worktree::Result<Worktree> {
         self.open().await?;
-        worktree::create(&self.project, &self.dir, &Default::default()).await
+        let closed = self.closed();
+        keep_writable(&self.dir, &closed.writable)?;
+        worktree::create(&self.project, &self.dir, &closed, &Default::default()).await
     }
 
     /// Takes the directory for the rest of the session.
@@ -161,6 +185,25 @@ impl Store {
     }
 }
 
+/// Writes [`WRITABLE`] for [`closed_of`].
+fn keep_writable(dir: &Path, writable: &[PathBuf]) -> io::Result<()> {
+    let paths = writable.iter().map(|path| path.to_string_lossy());
+    fs::write(dir.join(WRITABLE), Value::from_iter(paths).to_string())
+}
+
+/// [`Store::closed`] of the session with the directory `dir`, for the removal of its copies. Commands
+/// may always write the temporary directory.
+pub(super) fn closed_of(dir: &Path) -> Closed {
+    let text = fs::read_to_string(dir.join(WRITABLE)).unwrap_or_default();
+    let mut writable: Vec<PathBuf> = serde_json::from_str(&text).unwrap_or_default();
+    writable.push(std::env::temp_dir());
+    let original = fs::read_to_string(dir.join(ORIGINAL)).ok();
+    Closed {
+        writable,
+        original: original.map(PathBuf::from),
+    }
+}
+
 fn load(dir: &Path, agent: &str) -> Option<Record> {
     let number = agent.strip_prefix("agent-")?;
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -245,12 +288,13 @@ pub(crate) async fn sweep(data_dir: &Path) {
 /// Removes the copy `name` through the repository of the project, or of its original when the project
 /// is gone. One that cannot be removed now (both are away) goes with the session.
 async fn remove_copy(dir: &Path, name: &str) {
-    let never = Default::default();
+    let (closed, never) = (closed_of(dir), Default::default());
     for place in [PROJECT, ORIGINAL] {
         let Ok(project) = fs::read_to_string(dir.join(place)) else {
             continue;
         };
-        let removed = worktree::remove_stale(Path::new(&project), dir, name, &never).await;
+        let project = Path::new(&project);
+        let removed = worktree::remove_stale(project, dir, name, &closed, &never).await;
         if removed.is_ok() {
             return;
         }

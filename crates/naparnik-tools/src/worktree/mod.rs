@@ -1,6 +1,9 @@
 //! Detached worktrees for code agents. Use a private session directory outside the
 //! repository as parent. Keep the id for explicit recovery after a crash.
 //! Like all linked Git worktrees these share repository metadata, including refs.
+//!
+//! [`Closed`] in the functions here: directories that no Git is taken from, nor the settings of a
+//! repository outside of a `.git`. The project and the directory of the copies are closed anyway.
 mod git;
 mod litter;
 pub mod named;
@@ -8,7 +11,9 @@ mod submodules;
 #[cfg(test)]
 mod tests;
 
-use git::{Git, Step};
+use crate::git_program::ProgramError;
+use crate::git_settings::SettingsError;
+use git::{Git, Program, Step};
 pub use litter::Litter;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,8 +28,8 @@ static REGISTRATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("git executable not found on PATH")]
-    MissingGit,
+    #[error(transparent)]
+    Program(#[from] ProgramError),
     #[error("not a Git repository")]
     NotRepository,
     #[error("bare Git repository")]
@@ -55,6 +60,9 @@ pub enum Error {
     Cancelled,
     #[error("git timed out")]
     Timeout,
+    /// Git could not be kept from starting the programs its settings name.
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
     #[error("git: {0}")]
     Git(String),
     #[error("patch does not apply: {0}")]
@@ -62,6 +70,9 @@ pub enum Error {
     /// Git reported success, but not all of the patch is in the project.
     #[error("only a part of the patch was applied: {0}")]
     Partial(String),
+    /// Git has written the files of the patch, but could not be asked whether all of them are there.
+    #[error("the patch is in the project, but it was not verified: {0}")]
+    Unverified(Box<Error>),
     /// Files may have been moved into the place of a submodule. The patch would delete the old
     /// ones and cannot carry the new ones.
     #[error("the patch deletes files, but these in the place of a submodule cannot be in it: {0}")]
@@ -81,11 +92,23 @@ impl Error {
     }
 }
 
+/// What is closed besides the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Closed {
+    /// Directories that sandboxed commands may write.
+    pub writable: Vec<PathBuf>,
+    /// What the project is a copy of; may be the project itself. The settings of the repository may
+    /// be on its network drive.
+    pub original: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct Worktree {
     root: PathBuf,
     project: PathBuf,
     source: PathBuf,
+    /// With the directory of the copies.
+    closed: Closed,
     id: String,
     base: String,
     pub untracked_count: usize,
@@ -156,21 +179,32 @@ const PREFIX: &str = "naparnik-";
 /// How long [`check`] may take: it runs before a message and a question.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// `closed` with the directory of the copies.
+fn closed_with(parent_dir: &Path, closed: &Closed) -> Closed {
+    let mut closed = closed.clone();
+    closed.writable.push(parent_dir.to_owned());
+    closed
+}
+
 /// The repository of a project that [`create`] can copy.
 struct Source<'a> {
     git: Git<'a>,
     /// The project below the top of the repository.
     relative: PathBuf,
     head: String,
+    closed: Closed,
 }
 
 impl<'a> Source<'a> {
     async fn open(
         project_root: &Path,
         parent_dir: &Path,
+        closed: &Closed,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
-        let git = Git::open(project_root, cancel).await?;
+        let closed = closed_with(parent_dir, closed);
+        let program = git::program(project_root, &closed)?;
+        let git = Git::open(&program, project_root, cancel).await?;
         let top = git.root.canonicalize()?;
         let relative = project_root
             .canonicalize()?
@@ -193,14 +227,15 @@ impl<'a> Source<'a> {
             git,
             relative,
             head,
+            closed,
         })
     }
 }
 
 /// Whether [`create`] would find a repository it can copy into `parent_dir`. Changes nothing.
-pub async fn check(project_root: &Path, parent_dir: &Path) -> Result<()> {
+pub async fn check(project_root: &Path, parent_dir: &Path, closed: &Closed) -> Result<()> {
     let cancel = CancellationToken::new();
-    let source = Source::open(project_root, parent_dir, &cancel);
+    let source = Source::open(project_root, parent_dir, closed, &cancel);
     let source = tokio::time::timeout(CHECK_TIMEOUT, source).await;
     source.map_err(|_| Error::Timeout)?.map(|_| ())
 }
@@ -209,13 +244,15 @@ pub async fn check(project_root: &Path, parent_dir: &Path) -> Result<()> {
 pub async fn create(
     project_root: &Path,
     parent_dir: &Path,
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<Worktree> {
     let Source {
         mut git,
         relative,
         head,
-    } = Source::open(project_root, parent_dir, cancel).await?;
+        closed,
+    } = Source::open(project_root, parent_dir, closed, cancel).await?;
     let _index = copy_index(&mut git).await?;
     let others = git
         .run(&["ls-files", "--others", "--exclude-standard", "-z"])
@@ -244,18 +281,11 @@ pub async fn create(
         .and_then(|s| s.to_str())
         .ok_or(Error::Ownership)?
         .to_owned();
-    let added = {
-        let _one_at_a_time = REGISTRATIONS.lock().await;
-        git.run(&[
-            "worktree", "add", "--detach", "--lock", "--reason", &id, path, &base,
-        ])
-        .await
-    };
-    if let Err(err) = added {
+    if let Err(err) = check_out(&git, path, &id, &base, cancel).await {
         // An interrupted Git can leave a locked registration even without a checkout.
         drop(dir);
         let cleanup = CancellationToken::new();
-        let _ = remove_stale(&git.root, parent_dir, &id, &cleanup).await;
+        let _ = remove_stale(&git.root, parent_dir, &id, &closed, &cleanup).await;
         return Err(err);
     }
     let root = dir.keep();
@@ -263,6 +293,7 @@ pub async fn create(
         project: root.join(&relative),
         root,
         source: git.root,
+        closed,
         id,
         base,
         untracked_count,
@@ -273,6 +304,26 @@ pub async fn create(
         return Err(error.into());
     }
     Ok(wt)
+}
+
+/// Registers the copy `id` at `path`, locked with its id, and writes the files of `base` into it. That
+/// is done by a Git opened in the copy: a part of the settings may hold only there, and
+/// [`Git::open`] looks at those that hold.
+async fn check_out(
+    git: &Git<'_>,
+    path: &str,
+    id: &str,
+    base: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let add = ["worktree", "add", "--no-checkout", "--detach"];
+    let locked = ["--lock", "--reason", id, path, base];
+    {
+        let _one_at_a_time = REGISTRATIONS.lock().await;
+        git.run(&[add.as_slice(), &locked].concat()).await?;
+    }
+    let copy = named::open_copy(&git.program, Path::new(path), cancel).await?;
+    copy.run(&["reset", "--hard", "--quiet"]).await.map(|_| ())
 }
 
 /// Git does not track empty directories or directories containing only local files: the project
@@ -287,7 +338,8 @@ fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
 /// Capture the final files regardless of intermediate agent commits or staging. Changes of
 /// submodules and new by-products of tools are left out and named.
 pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
-    let mut git = Git::open(&wt.root, cancel).await?;
+    let program = git::program(&wt.source, &wt.closed)?;
+    let mut git = Git::open(&program, &wt.root, cancel).await?;
     if git.root.canonicalize()? != wt.root.canonicalize()? {
         return Err(Error::Ownership);
     }
@@ -339,35 +391,64 @@ fn change(record: &[u8]) -> Result<Change> {
 }
 
 /// The top of the repository of `project_root` (canonical): where [`apply`] puts the files.
-pub async fn top(project_root: &Path, cancel: &CancellationToken) -> Result<PathBuf> {
-    let git = Git::open(project_root, cancel).await?;
-    Ok(git.root.canonicalize()?)
+pub async fn top(
+    project_root: &Path,
+    closed: &Closed,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
+    let program = git::program(project_root, closed)?;
+    let top = Git::top(&program, project_root, cancel).await?;
+    Ok(top.canonicalize()?)
 }
 
 pub async fn check_apply(
     project_root: &Path,
     patch: &[u8],
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    Git::open(project_root, cancel)
-        .await?
-        .patch(patch, Step::Check)
-        .await
+    let program = git::program(project_root, closed)?;
+    let git = Git::open(&program, project_root, cancel).await?;
+    git.patch(patch, Step::Check).await
 }
 
 /// Always repeat the check, even if a preview succeeded. Never update the index.
 /// Success means that the whole patch is in the project.
-pub async fn apply(project_root: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
-    let git = Git::open(project_root, cancel).await?;
-    for step in [Step::Check, Step::Apply, Step::Verify] {
+pub async fn apply(
+    project_root: &Path,
+    patch: &[u8],
+    closed: &Closed,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let program = git::program(project_root, closed)?;
+    let git = Git::open(&program, project_root, cancel).await?;
+    for step in [Step::Check, Step::Apply] {
         git.patch(patch, step).await?;
     }
-    Ok(())
+    verify(&program, project_root, patch, cancel).await
+}
+
+/// Whether all of an applied `patch` is there. Its files are new to the Git that applied it, so the
+/// settings are looked at again.
+async fn verify(
+    program: &Program,
+    project_root: &Path,
+    patch: &[u8],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let verified = match Git::open(program, project_root, cancel).await {
+        Ok(git) => git.patch(patch, Step::Verify).await,
+        Err(error) => Err(error),
+    };
+    verified.map_err(|error| match error {
+        Error::Partial(_) => error,
+        other => Error::Unverified(Box::new(other)),
+    })
 }
 
 pub async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
     let parent = wt.root.parent().ok_or(Error::Ownership)?;
-    remove_stale(&wt.source, parent, &wt.id, cancel).await
+    remove_stale(&wt.source, parent, &wt.id, &wt.closed, cancel).await
 }
 
 /// Only remove an explicitly selected worktree with the original Git lock reason.
@@ -376,6 +457,7 @@ pub async fn remove_stale(
     project_root: &Path,
     parent_dir: &Path,
     id: &str,
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
     if !id
@@ -384,7 +466,8 @@ pub async fn remove_stale(
     {
         return Err(Error::Ownership);
     }
-    let git = Git::open(project_root, cancel).await?;
+    let program = git::program(project_root, &closed_with(parent_dir, closed))?;
+    let git = Git::open(&program, project_root, cancel).await?;
     let parent = parent_dir.canonicalize()?;
     let root = parent.join(id);
     match root.symlink_metadata() {

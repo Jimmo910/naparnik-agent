@@ -12,7 +12,7 @@ use std::sync::Arc;
 use naparnik_core::config::{Dirs, SandboxMode, SandboxSettings};
 use naparnik_core::sandbox::{CommandSandbox, PolicyInputs, SandboxPolicy};
 
-use super::tests::git;
+use super::tests::{git, overrides_of};
 use super::*;
 
 struct Repo {
@@ -162,7 +162,7 @@ async fn filter_overrides_name_the_repository_drivers() {
     )
     .unwrap();
     let off = CommandSandbox::off();
-    let overrides = filter_overrides(&r.git, &r.project, &off).await.unwrap();
+    let overrides = overrides_of(&r.git, &r.project, &off).await.unwrap();
     let expected: Vec<String> = ["mark", "in.cluded"]
         .iter()
         .flat_map(|d| {
@@ -177,10 +177,41 @@ async fn filter_overrides_name_the_repository_drivers() {
         "[filter \"a=b\"]\n\tclean = x\n",
     )
     .unwrap();
-    let err = filter_overrides(&r.git, &r.project, &off)
-        .await
-        .unwrap_err();
+    let err = overrides_of(&r.git, &r.project, &off).await.unwrap_err();
     assert!(err.starts_with(text::REPL_DIFF_BAD_NAME), "{err}");
+}
+
+/// Under the sandbox `/diff` follows an include of the repository; without it that is a refusal.
+#[tokio::test]
+async fn an_include_is_followed_under_the_sandbox_only() {
+    let r = repo();
+    git(&r.project, &["config", "include.path", "extra"]);
+    let off = CommandSandbox::off();
+    let refused = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+    let err = refused.expect_err("not refused");
+    assert!(err.starts_with(text::REPL_DIFF_INCLUDE), "{err}");
+    let Some(sandbox) = sandbox(&r, "an_include_is_followed_under_the_sandbox_only") else {
+        return;
+    };
+    let cmd = diff_command(&r.git, &r.project, &sandbox, Show::Stat).await;
+    let out = run(cmd.unwrap(), &r.base.join("outside/mark")).await;
+    let shown = diff_text(&out);
+    assert!(out.status.success() && shown.contains("a.txt"), "{shown}");
+}
+
+/// Without a sandbox `/diff` refuses a repository whose config is a link.
+#[tokio::test]
+async fn without_a_sandbox_a_linked_config_is_refused() {
+    let r = repo();
+    let config = r.project.join(".git/config");
+    let target = r.base.join("outside/config");
+    fs::rename(&config, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &config).unwrap();
+    let off = CommandSandbox::off();
+    let refused = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+    let err = refused.expect_err("not refused");
+    let expected = format!("{} {}", text::REPL_DIFF_LINKED_SETTINGS, config.display());
+    assert_eq!(err, expected);
 }
 
 /// With the sandbox active the `git config` of [`filter_overrides`] runs under it (the
@@ -195,9 +226,7 @@ async fn filter_overrides_run_under_the_sandbox() {
     assert_ne!(cmd.as_std().get_program(), r.git.as_os_str());
     let plain = overrides_command(&r.git, &r.project, &CommandSandbox::off(), &[]).unwrap();
     assert_eq!(plain.as_std().get_program(), r.git.as_os_str());
-    let overrides = filter_overrides(&r.git, &r.project, &sandbox)
-        .await
-        .unwrap();
+    let overrides = overrides_of(&r.git, &r.project, &sandbox).await.unwrap();
     assert!(
         overrides.contains(&"filter.mark.clean=".to_owned()),
         "{overrides:?}"

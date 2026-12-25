@@ -96,6 +96,60 @@ fn settings_of_git_lfs_in_the_repository_switch_the_filters_of_the_user_off() {
     }
 }
 
+/// Only microsoft/git reads it, and the tests have no such git: this is all of the rule that they
+/// show.
+#[test]
+fn a_repository_with_virtual_files_is_refused() {
+    let key: &[u8] = b"core.virtualfilesystem";
+    let of_repository: [(&str, &[u8]); 3] =
+        [("local", b"\nx"), ("worktree", b"\nx"), ("local", b"")];
+    for (scope, value) in of_repository {
+        let listed = listing(&[(scope, &[key, value].concat())]);
+        let refused = Err(SettingsError::VirtualFiles);
+        assert_eq!(switched_off(&listed), refused, "{scope} {value:?}");
+        let refused = Err(SettingsError::VirtualFiles);
+        assert_eq!(check_in_force(&listed, []), refused);
+    }
+    let others: [(&str, &[u8]); 3] = [("global", b"\nx"), ("system", b"\nx"), ("local", b"\n")];
+    for (scope, value) in others {
+        let listed = listing(&[(scope, &[key, value].concat())]);
+        assert_eq!(switched_off(&listed), Ok(Vec::new()), "{scope} {value:?}");
+    }
+}
+
+#[test]
+fn every_git_gets_the_fixed_settings() {
+    let hooks = if cfg!(windows) {
+        "core.hooksPath=C:/<none>"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
+    let settings = [
+        "core.fsmonitor=false",
+        "core.useBuiltinFSMonitor=false",
+        hooks,
+        "fetch.parallel=-1",
+        "core.unsetenvvars=PERL5LIB",
+        "core.useGvfsHelper=false",
+    ];
+    assert_eq!(FIXED_SETTINGS, settings);
+}
+
+/// Nobody can make the directory of [`NO_HOOKS_SETTING`], nor a file in it.
+#[test]
+fn there_can_be_no_hooks_in_the_directory_for_them() {
+    let (_, dir) = NO_HOOKS_SETTING.split_once('=').unwrap();
+    let hook = std::path::Path::new(dir).join("post-checkout");
+    assert!(std::fs::create_dir_all(dir).is_err());
+    assert!(std::fs::create_dir_all(&hook).is_err());
+    assert!(std::fs::write(&hook, "").is_err());
+    if cfg!(windows) {
+        // The form that Windows does not change before it asks the file system.
+        let exact = format!(r"\\?\{}", dir.replace('/', r"\"));
+        assert!(std::fs::create_dir(exact).is_err());
+    }
+}
+
 #[test]
 fn a_listing_of_another_form_is_refused() {
     for listed in [&b"local"[..], b"local\0", b"local\0a.b\0local\0", b"\0"] {

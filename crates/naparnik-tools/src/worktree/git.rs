@@ -1,7 +1,11 @@
 //! One launch path for all Git commands. Only explicit environment entries reach Git.
-use super::{Error, Result, fields, utf8};
+mod settings;
+
+use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
-use naparnik_core::config::{EnvSource, SystemEnv};
+use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
+use crate::{git_place, git_program};
+use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -14,9 +18,21 @@ pub(super) struct Git<'a> {
     pub index: Option<PathBuf>,
     /// For each command.
     pub timeout: Duration,
-    program: PathBuf,
+    /// From [`program`].
+    pub program: Program,
+    /// For `-c`, after [`settings::fixed`]. Without them Git reads the settings of the user.
     settings: Option<Vec<String>>,
     cancel: &'a CancellationToken,
+}
+
+/// The Git to start, with the directories that neither it nor the settings of a repository may be
+/// taken from: the project and those closed to [`program`].
+#[derive(Debug, Clone)]
+pub(super) struct Program {
+    path: PathBuf,
+    closed: Vec<PathBuf>,
+    /// The project and what it is a copy of, for [`git_place::check`].
+    projects: Vec<PathBuf>,
 }
 
 /// What [`Git::patch`] does with a patch.
@@ -30,26 +46,78 @@ pub(super) enum Step {
     Verify,
 }
 
-pub(super) fn executable(path: &str, project: &Path) -> Result<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(if cfg!(windows) { "git.exe" } else { "git" }))
-        .find(|file| file.is_file() && file.canonicalize().is_ok_and(|p| !p.starts_with(project)))
-        .ok_or(Error::MissingGit)
+/// The Git for `project` and all its copies, by the rule of `/diff` ([`git_program::find`]): one in the
+/// project or in `closed` is an error. For a copy too it is looked for from the original: a program
+/// of the project is outside of the copy.
+pub(super) fn program(project: &Path, closed: &Closed) -> Result<Program> {
+    program_on(&SystemEnv.var("PATH").unwrap_or_default(), project, closed)
+}
+
+pub(super) fn program_on(path: &str, project: &Path, closed: &Closed) -> Result<Program> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| project.to_owned());
+    let project = find_project_root(project);
+    let mut projects = vec![project.clone()];
+    projects.extend(closed.original.clone());
+    let closed = [closed.writable.as_slice(), projects.as_slice()].concat();
+    let path = git_program::find(Some(path.as_ref()), &cwd, &project, &closed)?;
+    Ok(Program {
+        path,
+        closed,
+        projects,
+    })
+}
+
+/// `paths` of the repository as the input of a command with `-z --stdin`. With `./` in front, which
+/// Git drops, each is a path for Git and nothing else, whatever its name begins with.
+pub(super) fn names<'p>(paths: impl IntoIterator<Item = &'p str>) -> Vec<u8> {
+    let paths: Vec<String> = paths.into_iter().map(|it| format!("./{it}")).collect();
+    paths.join("\0").into_bytes()
 }
 
 impl<'a> Git<'a> {
-    pub async fn open(project: &Path, cancel: &'a CancellationToken) -> Result<Self> {
-        let path = SystemEnv.var("PATH").unwrap_or_default();
+    /// Checks the settings that hold in `project`, and that they lie where no command changes them.
+    /// They hold for this Git alone as long as nothing has written files since: after a patch or a
+    /// command it has to be opened again.
+    pub async fn open(
+        program: &Program,
+        project: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let (git, own) = Self::find(program, project, cancel).await?;
+        git.check_place().await?;
+        // The list of the settings in the places just checked. Only now something is done with the
+        // files.
+        settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
+        Ok(git)
+    }
+
+    /// The top of the work tree of `project`, where [`Self::open`] would go on. By its settings that
+    /// may be a directory without a repository.
+    pub async fn top(
+        program: &Program,
+        project: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<PathBuf> {
+        let (git, _) = Self::find(program, project, cancel).await?;
+        Ok(git.root)
+    }
+
+    /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
+    async fn find(
+        program: &Program,
+        project: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<(Self, Vec<String>)> {
         let mut git = Self {
             root: project.to_owned(),
             index: None,
             timeout: Duration::from_secs(120),
             settings: None,
-            program: executable(&path, &project.canonicalize()?)?,
+            program: program.clone(),
             cancel,
         };
-        git.settings = Some(git.preferences().await?);
+        let own = settings::of(&git.run(&LIST_SETTINGS).await?)?;
+        git.settings = Some(own.clone());
         match git.line(&["rev-parse", "--is-bare-repository"]).await {
             Ok(value) if value == "true" => return Err(Error::Bare),
             Err(Error::Git(_)) => return Err(Error::NotRepository),
@@ -58,37 +126,25 @@ impl<'a> Git<'a> {
             }
         }
         git.root = git.line(&["rev-parse", "--show-toplevel"]).await?.into();
-        // Checkout and staging can run repository-defined filter drivers.
-        let keys = git
-            .run(&["config", "--null", "--name-only", "--list"])
-            .await?;
-        if fields(&keys).any(|key| key.starts_with(b"filter.")) {
-            return Err(Error::Git("unsupported repository filter driver".into()));
-        }
-        Ok(git)
+        Ok((git, own))
     }
 
-    // Read only data settings. Preserve Git's precedence without promoting a
-    // repository's own safe.directory to a trusted command-line setting.
-    async fn preferences(&self) -> Result<Vec<String>> {
-        let keys = r"^(core\.(autocrlf|eol|safecrlf|excludesfile|attributesfile|longpaths)|safe\.directory)$";
-        let bytes = self
-            .run(&["config", "--null", "--show-scope", "--get-regexp", keys])
-            .await?;
-        let mut items = fields(&bytes);
-        let mut settings = Vec::new();
-        while let Some(scope) = items.next() {
-            let entry = utf8(
-                items
-                    .next()
-                    .ok_or_else(|| Error::Git("missing config entry".into()))?,
-            )?;
-            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-            if key != "safe.directory" || matches!(scope, b"system" | b"global") {
-                settings.push(format!("{key}={value}"));
-            }
-        }
-        Ok(settings)
+    /// Whether the settings of the repository lie where they may ([`git_place::check`]).
+    async fn check_place(&self) -> Result<()> {
+        let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
+        let dirs = self.line(&args).await.map_err(|error| match error {
+            Error::Git(_) => Error::NotRepository,
+            other => other,
+        })?;
+        let two = dirs.split_once('\n').filter(|(_, own)| !own.contains('\n'));
+        // A line feed in a name.
+        let (common, own) = two.ok_or_else(|| SettingsError::Elsewhere(dirs.as_str().into()))?;
+        let [common, own] = [common, own].map(|dir| self.root.join(dir));
+        let Program {
+            closed, projects, ..
+        } = &self.program;
+        git_place::check(&self.root, &own, &common, closed, projects)?;
+        Ok(())
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {
@@ -100,7 +156,8 @@ impl<'a> Git<'a> {
         self.execute(args, Stdio::null()).await
     }
 
-    /// [`Self::run`] with `bytes` as the input.
+    /// [`Self::run`] with `bytes` as the input. They must not be able to stand for anything but the
+    /// input of this command: paths go through [`names`].
     pub async fn fed(&self, args: &[&str], bytes: &[u8]) -> Result<Vec<u8>> {
         self.execute(args, input(bytes)?).await
     }
@@ -137,8 +194,7 @@ impl<'a> Git<'a> {
 
     async fn execute(&self, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
         let output = self.launch(args, input).await?;
-        // config --get-regexp exits 1 when no preferences match.
-        if output.status.success() || (self.settings.is_none() && output.status.code() == Some(1)) {
+        if output.status.success() {
             Ok(output.stdout)
         } else {
             Err(failure(&output.stderr))
@@ -146,7 +202,7 @@ impl<'a> Git<'a> {
     }
 
     async fn launch(&self, args: &[&str], input: Stdio) -> Result<Output> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = Command::new(&self.program.path);
         cmd.current_dir(&self.root).env_clear().stdin(input);
         for key in [
             "PATH",
@@ -164,20 +220,10 @@ impl<'a> Git<'a> {
                 cmd.env(key, value);
             }
         }
-        if let Some(settings) = &self.settings {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
-            for setting in settings {
-                cmd.args(["-c", setting]);
-            }
-        }
-        cmd.envs([
+        // A partial clone would fetch missing objects by the settings of the project
+        // (`core.sshCommand`), also before it is trusted.
+        cmd.envs(NO_FETCH_ENV).envs([
             ("GIT_TERMINAL_PROMPT", "0"),
-            // A partial clone would fetch missing objects by the settings of the project
-            // (`core.sshCommand`), also before it is trusted. Git before 2.45.1 may know only the
-            // second.
-            ("GIT_NO_LAZY_FETCH", "1"),
-            ("GIT_ALLOW_PROTOCOL", "none"),
             ("GIT_EDITOR", "false"),
             ("LC_ALL", "C"),
             ("GIT_AUTHOR_NAME", "Naparnik"),
@@ -189,25 +235,21 @@ impl<'a> Git<'a> {
             cmd.env("GIT_INDEX_FILE", index);
         }
         cmd.args(["--no-pager", "--no-optional-locks"]);
-        for setting in [
-            "core.hooksPath=/dev/null",
-            "core.fsmonitor=false",
-            // Otherwise Git takes the files of a new copy for unchanged for ever.
-            "core.ignoreStat=false",
-            "core.quotePath=false",
-            "submodule.recurse=false",
-            "maintenance.auto=false",
-            "gc.auto=0",
-            "apply.ignoreWhitespace=no",
-        ] {
+        for setting in settings::fixed() {
             cmd.args(["-c", setting]);
         }
-        #[cfg(windows)]
-        cmd.args(["-c", "core.longpaths=true"]);
+        if let Some(settings) = &self.settings {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            for setting in settings {
+                cmd.args(["-c", setting]);
+            }
+        }
         cmd.args(args);
         // On Windows this waits for all that Git has started, not for Git alone. Nothing of it goes on
         // after Git here: hooks, fsmonitor, maintenance and gc are off, no protocol is allowed, and
-        // `open` refuses filter drivers. What is switched on above must end with Git too.
+        // `open` refuses filter drivers. What Git starts has the same variables and settings, and
+        // `open` has checked that Git takes them all. What is switched on above must end with Git too.
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(Error::Cancelled),
@@ -227,7 +269,12 @@ fn input(bytes: &[u8]) -> Result<Stdio> {
 
 fn failure(stderr: &[u8]) -> Error {
     let message = String::from_utf8_lossy(stderr);
-    let lazy = ["from promisor remote", "lazy fetching disabled"];
+    // The last one is what `git fetch` says when Git does not know the variables against it.
+    let lazy = [
+        "from promisor remote",
+        "lazy fetching disabled",
+        "fetch.parallel cannot be negative",
+    ];
     if lazy.iter().any(|sign| message.contains(sign)) {
         return Error::MissingObjects;
     }

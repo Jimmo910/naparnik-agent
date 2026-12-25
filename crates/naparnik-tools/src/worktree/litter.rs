@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::git::Git;
+use super::git::{Git, names};
 use super::{Result, fields, utf8};
 
 const DIRECTORIES: [&str; 5] = [
@@ -73,10 +73,8 @@ impl<'a> Found<'a> {
 /// Such a file is staged all the same, so the rule wants it (`!keep.pyc`) or the agent forced it.
 async fn ruled(git: &Git<'_>, found: &[Found<'_>]) -> Result<HashSet<String>> {
     let paths: HashSet<&str> = found.iter().flat_map(|f| [f.path, f.place]).collect();
-    // With "./" a colon at the start of a name means nothing to Git.
-    let paths: Vec<String> = paths.into_iter().map(|path| format!("./{path}")).collect();
     let args = ["check-ignore", "--no-index", "--verbose", "-z", "--stdin"];
-    let rules = git.search(&args, paths.join("\0").as_bytes()).await?;
+    let rules = git.search(&args, &names(paths)).await?;
     // The file of the rule, the line, the rule, the path.
     let paths = fields(&rules).skip(3).step_by(4);
     let bare = |path: &str| path.trim_start_matches("./").to_owned();
@@ -107,9 +105,8 @@ pub(super) async fn take_out(git: &Git<'_>, base: &str) -> Result<Litter> {
     }
     let ruled = ruled(git, &found).await?;
     found.retain(|f| !ruled.contains(f.path) && !ruled.contains(f.place));
-    let paths: Vec<&str> = found.iter().map(|f| f.path).collect();
     let args = ["update-index", "--force-remove", "-z", "--stdin"];
-    git.fed(&args, paths.join("\0").as_bytes()).await?;
+    git.fed(&args, &names(found.iter().map(|f| f.path))).await?;
     // Git sorts by path: the files of a directory stand together.
     let mut places: Vec<String> = found.iter().map(Found::shown).collect();
     places.dedup();

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use super::git::Git;
+use super::git::{Git, Program, names};
 use super::named::{changes, is_hidden, is_submodule, open_copy};
 use super::{Error, Result, fields, utf8};
 
@@ -73,11 +73,9 @@ async fn update(git: &Git<'_>, option: &str, submodules: &[Submodule]) -> Result
     if submodules.is_empty() {
         return Ok(());
     }
-    let paths: Vec<&str> = submodules.iter().map(|s| s.path.as_str()).collect();
+    let paths = names(submodules.iter().map(|s| s.path.as_str()));
     let args = ["update-index", option, "-z", "--stdin"];
-    git.fed(&args, paths.join("\0").as_bytes())
-        .await
-        .map(|_| ())
+    git.fed(&args, &paths).await.map(|_| ())
 }
 
 /// Git takes such a submodule for unchanged and does not look into it.
@@ -139,7 +137,7 @@ pub(super) async fn left_out(
     let (links, others): (Vec<_>, Vec<_>) = staged.into_iter().partition(|entry| entry.is_link);
     let mut submodules: Vec<String> = links.into_iter().map(|entry| entry.path).collect();
     for submodule in known {
-        if !submodules.contains(&submodule.path) && touched(&git.root, submodule, cancel).await? {
+        if !submodules.contains(&submodule.path) && touched(git, submodule, cancel).await? {
             submodules.push(submodule.path.clone());
         }
     }
@@ -230,8 +228,8 @@ fn is_link(about: &[u8]) -> bool {
 
 /// Whether the directory of a submodule is neither empty, as in a new copy, nor a clean checkout
 /// of its commit. The same for the submodules in it.
-async fn touched(top: &Path, submodule: &Submodule, cancel: &CancellationToken) -> Result<bool> {
-    let mut pending = in_dir(top, vec![submodule.clone()]);
+async fn touched(git: &Git<'_>, submodule: &Submodule, cancel: &CancellationToken) -> Result<bool> {
+    let mut pending = in_dir(&git.root, vec![submodule.clone()]);
     while let Some((dir, submodule)) = pending.pop() {
         match dir.symlink_metadata() {
             Err(e) if submodule.skipped && e.kind() == ErrorKind::NotFound => continue,
@@ -241,7 +239,7 @@ async fn touched(top: &Path, submodule: &Submodule, cancel: &CancellationToken) 
         if !is_checkout(&dir) {
             continue;
         }
-        match clean_checkout(&dir, &submodule.commit, cancel).await {
+        match clean_checkout(&git.program, &dir, &submodule.commit, cancel).await {
             Ok(Some(inner)) => pending.extend(in_dir(&dir, inner)),
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             // One that Git cannot be asked about is not known to be unchanged.
@@ -254,11 +252,12 @@ async fn touched(top: &Path, submodule: &Submodule, cancel: &CancellationToken) 
 /// The submodules of the repository at `dir` when it has `commit` checked out without changes, also
 /// without files whose changes Git does not show.
 async fn clean_checkout(
+    program: &Program,
     dir: &Path,
     commit: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<Vec<Submodule>>> {
-    let git = open_copy(dir, cancel).await?;
+    let git = open_copy(program, dir, cancel).await?;
     let head = git.line(&["rev-parse", "--verify", "HEAD"]).await?;
     let index = git.run(&INDEX).await?;
     let hides = fields(&index).any(|line| is_hidden(&git.root, line));

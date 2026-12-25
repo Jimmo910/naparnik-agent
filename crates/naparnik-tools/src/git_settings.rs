@@ -1,6 +1,6 @@
-//! The settings of a repository name programs. What a git that the program starts itself is given so
-//! that they do not run: the filter drivers and the hooks of the settings switched off by name, and
-//! no fetch of missing objects.
+//! The settings of a repository name programs. What a git that the program starts itself (`/diff`, the
+//! copies of a repository) is given so that they do not run: [`FIXED_SETTINGS`], the filter drivers
+//! and the hooks of the settings switched off by name, and no fetch of missing objects.
 //!
 //! [`LIST_SETTINGS`] lists the settings, [`switched_off`] makes the `-c` settings of that list. A name
 //! may have any byte but a line feed and has to be passed back exactly, so the list is read as bytes.
@@ -8,6 +8,7 @@
 //! that has them, shows [`check_in_force`] whether it has taken them.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// A partial clone gets missing objects from its remote by the settings of the repository. Git from
 /// 2.45.1 on (and the security releases of older versions) knows the first variable. The second
@@ -22,6 +23,26 @@ pub const NO_FETCH_SETTING: &str = "fetch.parallel=-1";
 /// The `-c` setting that leaves the environment of what git starts as it is: on Windows git takes
 /// out the variables named here, by default this one alone. Other systems do not read it.
 pub const KEEP_ENV_SETTING: &str = "core.unsetenvvars=PERL5LIB";
+
+/// The `-c` setting for a git that is to find no hook files: a place that is no directory and cannot
+/// become one. On Windows that is a name with a `<`, which no file system takes there.
+pub const NO_HOOKS_SETTING: &str = if cfg!(windows) {
+    "core.hooksPath=C:/<none>"
+} else {
+    "core.hooksPath=/dev/null"
+};
+
+/// The `-c` settings of every git the program starts itself.
+pub const FIXED_SETTINGS: [&str; 6] = [
+    "core.fsmonitor=false",
+    // Git for Windows 2.33 to 2.35 looks at this one first. Others do not know it.
+    "core.useBuiltinFSMonitor=false",
+    NO_HOOKS_SETTING,
+    NO_FETCH_SETTING,
+    KEEP_ENV_SETTING,
+    // microsoft/git has a program of its own to get missing objects. Others do not know the setting.
+    "core.useGvfsHelper=false",
+];
 
 /// The git command for [`switched_off`]; it runs nothing. It lists the values too: some versions of
 /// git-lfs find extensions there. All settings, not `--get-regexp`, which depends on the locale.
@@ -42,6 +63,10 @@ const USER_SCOPES: [&[u8]; 3] = [b"global", b"system", COMMAND_SCOPE];
 /// directory it writes to.
 const LFS_SETTINGS: [&str; 2] = ["lfs.extension.", "lfs.storage"];
 
+/// Names a program that tells microsoft/git which files are on the disk. Without it a repository made
+/// for that shows wrong changes, so it is not switched off.
+const VIRTUAL_FILES: &[u8] = b"core.virtualfilesystem";
+
 /// Why git is not to be started.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
@@ -49,9 +74,30 @@ pub enum SettingsError {
     /// has a `=`, where git ends the name.
     #[error("git settings: {0} cannot be switched off by name")]
     Name(String),
+    /// `filter.<name>` of the repository, for a git whose files would be wrong without it.
+    #[error("git settings: the repository defines {0}")]
+    Filter(String),
+    /// The repository includes this file, for a git that is started more than once: what the file
+    /// holds may change after the check.
+    #[error("git settings: the repository includes {0}")]
+    Include(String),
+    /// The repository keeps its settings in this directory ([`crate::git_place`]), or the way there
+    /// leads through this place.
+    #[error("git settings: they are not in the .git of the project but in {}", .0.display())]
+    Elsewhere(PathBuf),
+    /// A link in place of a file with settings.
+    #[error("git settings: {} is a link", .0.display())]
+    Linked(PathBuf),
+    /// The repository keeps its settings in this directory on a network drive.
+    #[error("git settings: they are on a network drive: {}", .0.display())]
+    Network(PathBuf),
+    /// The repository sets `core.virtualfilesystem`.
+    #[error("git settings: the repository sets core.virtualfilesystem")]
+    VirtualFiles,
     #[error("git settings: unexpected listing")]
     Listing,
-    #[error("git settings: too many to switch off")]
+    /// More than [`check_length`] allows.
+    #[error("git settings: too many to pass to git")]
     TooLong,
     /// The setting git has not taken.
     #[error("git settings: {0} is not in force")]
@@ -59,24 +105,43 @@ pub enum SettingsError {
 }
 
 /// One setting of the list.
-struct Entry<'a> {
+pub(crate) struct Entry<'a> {
     scope: &'a [u8],
     /// The key, then the value after a line feed if there is one.
     text: &'a [u8],
 }
 
 impl<'a> Entry<'a> {
-    fn of_user(&self) -> bool {
+    pub(crate) fn of_user(&self) -> bool {
         USER_SCOPES.contains(&self.scope)
     }
 
-    fn key(&self) -> &'a [u8] {
+    pub(crate) fn key(&self) -> &'a [u8] {
         let end = self.text.iter().position(|&byte| byte == b'\n');
         &self.text[..end.unwrap_or(self.text.len())]
     }
 
+    /// `None`: a key alone, which is something else than an empty value.
+    pub(crate) fn value(&self) -> Option<&'a [u8]> {
+        self.text.get(self.key().len() + 1..)
+    }
+
+    /// The refusal of an include of another file, also under a condition. Git lists it in any case:
+    /// when the file is not there, and when the condition does not hold.
+    pub(crate) fn include(&self) -> Option<SettingsError> {
+        let key = self.key();
+        let includes =
+            key == b"include.path" || (key.starts_with(b"includeif.") && key.ends_with(b".path"));
+        let file = String::from_utf8_lossy(self.value().unwrap_or(key));
+        includes.then(|| SettingsError::Include(file.into_owned()))
+    }
+
+    fn sets_virtual_files(&self) -> bool {
+        !self.of_user() && self.key() == VIRTUAL_FILES && self.value() != Some(b"")
+    }
+
     /// `filter.<name>` or `hook.<name>` of a key with such a name.
-    fn driver(&self) -> Option<&'a [u8]> {
+    pub(crate) fn driver(&self) -> Option<&'a [u8]> {
         let key = self.key();
         let name = &key[..key.iter().rposition(|&byte| byte == b'.')?];
         (name.starts_with(b"filter.") || name.starts_with(b"hook.")).then_some(name)
@@ -94,7 +159,8 @@ impl<'a> Entry<'a> {
     }
 }
 
-fn entries(listing: &[u8]) -> Result<Vec<Entry<'_>>, SettingsError> {
+/// The output of [`LIST_SETTINGS`].
+pub(crate) fn entries(listing: &[u8]) -> Result<Vec<Entry<'_>>, SettingsError> {
     if listing.is_empty() {
         return Ok(Vec::new());
     }
@@ -114,9 +180,13 @@ fn entries(listing: &[u8]) -> Result<Vec<Entry<'_>>, SettingsError> {
 /// is read last and wins.
 ///
 /// The user's own stay on. But git-lfs, a filter of the user, takes [`LFS_SETTINGS`] from the
-/// repository: when there are any, the user's filters are switched off too.
+/// repository: when there are any, the user's filters are switched off too. A repository that sets
+/// `core.virtualfilesystem` is refused.
 pub fn switched_off(listing: &[u8]) -> Result<Vec<String>, SettingsError> {
     let entries = entries(listing)?;
+    if entries.iter().any(Entry::sets_virtual_files) {
+        return Err(SettingsError::VirtualFiles);
+    }
     let for_lfs = entries.iter().any(|it| !it.of_user() && it.concerns_lfs());
     let mut seen = HashSet::new();
     let mut settings = Vec::new();
@@ -130,6 +200,14 @@ pub fn switched_off(listing: &[u8]) -> Result<Vec<String>, SettingsError> {
         }
     }
     Ok(settings)
+}
+
+/// Refuses a repository whose settings include another file. `listing` is the output of
+/// [`LIST_SETTINGS`]. The user's own includes are no reason.
+pub fn check_includes(listing: &[u8]) -> Result<(), SettingsError> {
+    let listed = entries(listing)?;
+    let mut own = listed.iter().filter(|entry| !entry.of_user());
+    own.find_map(Entry::include).map_or(Ok(()), Err)
 }
 
 /// The settings that switch off `name` (`filter.<name>` or `hook.<name>`). A driver without commands

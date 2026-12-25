@@ -49,30 +49,44 @@ fn made_elsewhere<'a>(record: &'a Record, ctx: &ToolContext) -> Option<&'a Path>
     (made_for != target(ctx)).then_some(record.top.as_path())
 }
 
-/// Puts the patch into the project at `root`, whose files under `top` were checked. The error is
-/// the answer of the call.
-async fn put(root: &Path, top: &Path, patch: &[u8]) -> Result<(), ToolOutput> {
+/// Puts the patch of `record` into the project at `root`, whose files under `top` were checked. The
+/// error is the answer of the call.
+async fn put(
+    store: &Store,
+    record: &Record,
+    root: &Path,
+    top: &Path,
+    patch: &[u8],
+) -> Result<(), ToolOutput> {
     // Never cancelled.
-    let cancel = Default::default();
-    let found = worktree::top(root, &cancel).await.map_err(git_failed)?;
+    let (closed, cancel) = (store.closed(), Default::default());
+    let found = worktree::top(root, &closed, &cancel).await;
+    let found = found.map_err(git_failed)?;
     if found != top {
         return Err(ToolOutput::error(model_text::other_top(top, &found))
             .with_display(text::other_top(top, &found)));
     }
-    let checked = worktree::check_apply(root, patch, &cancel).await;
+    let checked = worktree::check_apply(root, patch, &closed, &cancel).await;
     checked.map_err(git_failed)?;
-    let applied = worktree::apply(root, patch, &cancel).await;
+    let applied = worktree::apply(root, patch, &closed, &cancel).await;
+    if matches!(applied, Ok(()) | Err(Error::Unverified(_))) {
+        // Without the mark a second attempt still ends as a conflict.
+        let _ = store.mark_applied(record);
+    }
     applied.map_err(git_failed)
 }
 
 fn git_failed(error: Error) -> ToolOutput {
     match error {
+        Error::Unverified(why) => ToolOutput::error(model_text::unverified(&why.to_string()))
+            .with_display(text::unverified(&why)),
         Error::Conflict(why) => {
             ToolOutput::error(model_text::conflict(&why)).with_display(text::conflict(&why))
         }
         Error::Partial(why) => ToolOutput::error(model_text::partly_applied(&why))
             .with_display(text::partly_applied(&why)),
-        other => ToolOutput::error(model_text::not_applied(&other.to_string())),
+        other => ToolOutput::error(model_text::not_applied(&other.to_string()))
+            .with_display(text::not_applied(&other)),
     }
 }
 
@@ -188,18 +202,34 @@ impl Tool for ApplyAgentPatch {
         let files = record.files.join(", ");
         let (submodules, litter) = (record.submodules.clone(), record.litter.clone());
         // A task of its own: an interrupt must not stop git halfway through the files.
-        let applied = tokio::spawn(async move {
-            put(&root, &top, &bytes).await?;
-            // Without the mark a second attempt still ends as a conflict.
-            let _ = store.mark_applied(&record);
-            Ok::<(), ToolOutput>(())
-        })
-        .await;
+        let applied =
+            tokio::spawn(async move { put(&store, &record, &root, &top, &bytes).await }).await;
         ctx.sandbox.files_changed();
         match applied {
             Ok(Ok(())) => done(&agent, &files, &submodules, &litter),
             Ok(Err(refusal)) => refusal,
             Err(e) => ToolOutput::error(model_text::not_applied(&e.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use naparnik_tools::git_settings::SettingsError;
+
+    use super::*;
+
+    /// Its files are in the project: nothing says that the patch was not applied.
+    #[test]
+    fn a_patch_that_was_not_verified_is_said_to_be_in_the_project() {
+        let why = SettingsError::Filter("filter.mark".to_owned());
+        let answer = git_failed(Error::Unverified(Box::new(why.into())));
+        let shown = answer.display.unwrap();
+        for part in ["уже в проекте", "не проверил", "filter.mark"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains("не применён"), "{shown}");
+        let text = answer.text;
+        assert!(text.contains("Do not apply it again"), "{text}");
     }
 }

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use naparnik_testkit::link_dir;
 
-use super::super::named::{Left, Named, find, is_name};
-use super::{Error, Path, Repo, fs, git};
+use super::super::named::{Left, Named, is_name};
+use super::{Error, Path, Repo, Result, fs, git};
 
 const NOTHING: Left = Left {
     files: 0,
@@ -19,8 +19,18 @@ const NOTHING: Left = Left {
     locked: None,
 };
 
+/// Without other directories that no Git is taken from.
+pub(super) async fn find(
+    start: &Path,
+    original: &Path,
+    parent: &Path,
+    name: &str,
+) -> Result<Named> {
+    super::super::named::find(start, original, parent, name, &[]).await
+}
+
 impl Repo {
-    async fn look(&self, project: &Path, name: &str) -> super::super::Result<Named> {
+    async fn look(&self, project: &Path, name: &str) -> Result<Named> {
         find(project, &self.root, &self.parent, name).await
     }
 
@@ -290,10 +300,8 @@ async fn a_branch_of_somebody_else_survives_a_failed_start() {
     assert!(matches!(refused, Err(Error::Branch(_))));
 }
 
-/// The files of a partial clone are not fetched, though the remote is there.
-#[tokio::test]
-async fn missing_objects_are_an_error_and_are_not_fetched() {
-    let repo = Repo::new();
+/// A clone of `repo` with its commits and directories, but not the contents of its files.
+pub(super) fn partial_clone(repo: &Repo) -> PathBuf {
     let clone = repo.root.parent().unwrap().join("clone");
     let mut args = vec!["clone", "-q", "--no-checkout", "--no-local"];
     // Not in the settings of the repository: on macOS git does not find them there when the path has
@@ -303,6 +311,14 @@ async fn missing_objects_are_an_error_and_are_not_fetched() {
     git(&repo.root, &args);
     let missing = ["rev-list", "--objects", "--all", "--missing=print"];
     assert!(git(&clone, &missing).contains(&b'?'));
+    clone
+}
+
+/// The files of a partial clone are not fetched, though the remote is there.
+#[tokio::test]
+async fn missing_objects_are_an_error_and_are_not_fetched() {
+    let repo = Repo::new();
+    let clone = partial_clone(&repo);
     let url = repo.root.to_str().unwrap();
     git(&clone, &["remote", "set-url", "origin", url]);
     let copy = find(&clone, &clone, &repo.parent, "fix").await.unwrap();

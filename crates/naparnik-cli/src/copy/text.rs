@@ -3,16 +3,21 @@
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
+use naparnik_tools::git_program::ProgramError;
+use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree::Error;
 use naparnik_tools::worktree::named::Left;
 
 /// Ignored files named at most.
 const NAMES: usize = 3;
 
+/// How much of a setting or its name is shown, in characters.
+const SETTING: usize = 200;
+
 /// Why git cannot copy the project; also for the agents.
 pub(crate) fn no_worktree(error: &Error) -> String {
     match error {
-        Error::MissingGit => "программа git не найдена в PATH".to_owned(),
+        Error::Program(error) => program(error),
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
@@ -41,8 +46,86 @@ pub(crate) fn no_worktree(error: &Error) -> String {
              их не скачивает; выполните git checkout нужного коммита в проекте"
                 .to_owned()
         }
+        Error::Settings(error) => settings(error),
         Error::Cancelled => "прервано".to_owned(),
         other => other.to_string(),
+    }
+}
+
+/// Why there is no git to start.
+fn program(error: &ProgramError) -> String {
+    match error {
+        ProgramError::Missing => "программа git не найдена в PATH".to_owned(),
+        ProgramError::InProject(git) => format!(
+            "первый git в PATH лежит внутри проекта, а Напарник не запускает git оттуда: {}",
+            shown(git)
+        ),
+        ProgramError::Writable(git) => format!(
+            "первый git в PATH лежит в каталоге, куда могут писать команды или агенты, и Напарник его \
+             не запускает: {}",
+            shown(git)
+        ),
+    }
+}
+
+/// Why git is not started with the settings of the repository or the user.
+fn settings(error: &SettingsError) -> String {
+    let naming = |message: &str, name: &str| {
+        let name: String = name.chars().take(SETTING).collect();
+        format!("{message}: {}", sanitize(&name))
+    };
+    match error {
+        SettingsError::Name(name) => naming(
+            "в настройках репозитория есть хук, который нельзя отключить по имени (в имени знак \"=\" \
+             или символы не в UTF-8)",
+            name,
+        ),
+        SettingsError::Filter(name) => naming(
+            "в настройках репозитория задан фильтр. Напарник не запускает программы из этих \
+             настроек, а без фильтра git записал бы файлы в другом виде",
+            name,
+        ),
+        SettingsError::Include(file) => naming(
+            "настройки репозитория подключают другой файл (include). Он может измениться уже после \
+             проверки, поэтому копий такого репозитория Напарник не делает и патчи в него не \
+             записывает. Посмотрите, что в этом файле. Если вы доверяете этим настройкам и они нужны, \
+             запишите их прямо в .git/config, а строку с include уберите. Файл",
+            file,
+        ),
+        SettingsError::Elsewhere(place) => naming(
+            "настройки репозитория лежат не в .git проекта, а там, где их могут изменить команды, или \
+             путь к ним ведёт через такое место, поэтому копий такого репозитория Напарник не делает \
+             и патчи в него не записывает. Место",
+            &place.to_string_lossy(),
+        ),
+        SettingsError::Linked(file) => naming(
+            "вместо файла с настройками репозитория стоит ссылка, а то, на что она указывает, может \
+             измениться уже после проверки. Замените ссылку обычным файлом, если доверяете этим \
+             настройкам. Ссылка",
+            &file.to_string_lossy(),
+        ),
+        SettingsError::Network(place) => naming(
+            "настройки репозитория лежат на сетевом диске, а сам проект не на нём. Они могут измениться \
+             уже после проверки, поэтому копий такого репозитория Напарник не делает и патчи в него не \
+             записывает. Каталог",
+            &place.to_string_lossy(),
+        ),
+        SettingsError::VirtualFiles => {
+            "в настройках репозитория есть core.virtualfilesystem. Это программа, которую запускает \
+             git от Microsoft, а Напарник не запускает программы из этих настроек"
+                .to_owned()
+        }
+        SettingsError::Listing => {
+            "не удалось разобрать список настроек от git config".to_owned()
+        }
+        SettingsError::TooLong => {
+            "настроек, которые нужно передать git, слишком много: он может принять не все. Это хуки \
+             в настройках репозитория или каталоги safe.directory в ваших"
+                .to_owned()
+        }
+        SettingsError::NotInForce(setting) => {
+            naming("git не принял настройку, с которой его запускает Напарник", setting)
+        }
     }
 }
 
