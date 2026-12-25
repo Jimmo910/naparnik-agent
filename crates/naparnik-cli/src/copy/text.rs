@@ -50,6 +50,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Settings(error) => settings(error),
         Error::OtherTop(top) => format!("git считает корнем репозитория {}", shown(top)),
         Error::Cancelled => "прервано".to_owned(),
+        Error::Timeout => "git не ответил вовремя".to_owned(),
         other => other.to_string(),
     }
 }

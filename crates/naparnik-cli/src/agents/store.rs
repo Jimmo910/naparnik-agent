@@ -44,7 +44,8 @@ pub(super) struct Store {
     lock: Mutex<Option<SessionLock>>,
 }
 
-/// The session's project when reporting a copy, possibly at a later start in another project.
+/// The session's project when reporting a copy, possibly at a later start in another project. For
+/// a session in a copy (`--worktree`) it is the original, which stays when that copy is removed.
 #[derive(Debug)]
 pub(super) enum Project {
     Available(PathBuf),
@@ -64,9 +65,8 @@ impl Project {
     }
 
     fn of_copy(root: &Path) -> Self {
-        let saved = root
-            .parent()
-            .and_then(|dir| fs::read_to_string(dir.join(PROJECT)).ok());
+        let read = |name: &str| fs::read_to_string(root.parent()?.join(name)).ok();
+        let saved = read(ORIGINAL).or_else(|| read(PROJECT));
         saved.map_or(Self::Unknown, |path| Self::at(path.into()))
     }
 }
@@ -108,7 +108,7 @@ impl Store {
     }
 
     pub(super) fn project(&self) -> Project {
-        Project::at(self.project.clone())
+        Project::at(self.original.clone())
     }
 
     /// Where no git for the copies is taken from ([`worktree`]): the directories commands may write

@@ -98,19 +98,26 @@ pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String
     )
 }
 
-/// How the user removes a copy that the program keeps. Git takes `--force` twice for a locked one.
+/// How the user removes a copy that the program keeps. Git takes `--force` twice for a locked one,
+/// and refuses a copy whose project has been moved: its directory goes by hand first.
 fn how_to_remove(copy: &str, project: &Project) -> String {
-    let instruction = match project {
-        Project::Available(path) => format!("В каталоге проекта \"{}\" выполните", path.display()),
-        _ => format!(
-            "{} Если найдёте проект, в его каталоге выполните",
+    let command = format!("git worktree remove --force --force \"{copy}\"");
+    let steps = match project {
+        Project::Available(path) => format!(
+            "В каталоге проекта \"{}\" выполните команду удаления копии {command}",
+            path.display()
+        ),
+        Project::Unavailable(_) => format!(
+            "{} Удалите каталог копии \"{copy}\" вручную. Если проект перенесён, после этого \
+             выполните в его новом каталоге команду, которая уберёт запись git о копии: {command}",
+            project_location(project)
+        ),
+        Project::Unknown => format!(
+            "{} Если найдёте проект, в его каталоге выполните команду удаления копии {command}",
             project_location(project)
         ),
     };
-    format!(
-        "Сохраните из неё нужные файлы. {instruction} команду удаления копии \
-         git worktree remove --force --force \"{copy}\""
-    )
+    format!("Сохраните из неё нужные файлы. {steps}")
 }
 
 /// The work of the agent is saved, but the copy could not be marked for removal.
