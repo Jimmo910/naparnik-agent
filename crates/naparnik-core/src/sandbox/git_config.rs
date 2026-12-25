@@ -190,9 +190,9 @@ fn identity(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The text of `path` when it is a regular file of at most [`MAX_CONFIG_BYTES`] (not a symlink:
+/// The text of `path` when it is a regular file of at most `MAX_CONFIG_BYTES` (not a symlink:
 /// git would follow it, so it is a finding); `Ok(None)`: it does not exist.
-fn read_small(path: &Path) -> Result<Option<String>, &'static str> {
+pub fn read_small(path: &Path) -> Result<Option<String>, &'static str> {
     match read_small_bytes(path)? {
         None => Ok(None),
         Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "not UTF-8"),

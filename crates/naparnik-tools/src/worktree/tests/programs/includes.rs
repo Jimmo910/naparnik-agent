@@ -222,19 +222,19 @@ async fn an_included_file_in_the_data_of_the_program_is_refused_by_all() {
         data,
         ..Closed::default()
     };
-    let wt = worktree::create(root, parent, &closed, token).await;
-    let wt = wt.unwrap();
     let copy = named::find(root, root, parent, "fix", &closed).await;
     let copy = copy.unwrap();
     copy.make(pending()).await.unwrap();
     for file in ["../../data/shared.cfg", "../../data/none.cfg"] {
+        let wt = worktree::create(root, parent, &closed, token)
+            .await
+            .unwrap();
         repo.config("include.path", file);
         repo.create_with(&Closed::default()).await.unwrap();
         let checked = worktree::check(root, parent, &closed).await;
         let found = named::find(root, root, parent, "fix", &closed).await;
         let fits = worktree::check_apply(root, root, b"", &closed, token).await;
         let applied = worktree::apply(root, root, b"", &closed, token).await;
-        let stale = worktree::remove_stale(root, parent, wt.id(), &closed, token).await;
         for (step, result) in [
             ("check", checked),
             ("create", repo.create_with(&closed).await),
@@ -242,16 +242,17 @@ async fn an_included_file_in_the_data_of_the_program_is_refused_by_all() {
             ("check_apply", fits),
             ("apply", applied),
             ("finish", finish(&wt, token).await.map(|_| ())),
-            ("remove", remove(&wt, token).await),
-            ("remove_stale", stale),
             ("left", copy.left().await.map(|_| ())),
             ("remove of a named copy", copy.remove().await.map(|_| ())),
         ] {
             assert!(is_include(&result, file), "{step}: {result:?}");
         }
+        assert!(wt.root().is_dir());
+        remove(&wt, token).await.unwrap();
+        assert!(!wt.root().exists());
+        assert!(copy.root().is_dir());
         repo.drop_config("include.path");
     }
-    remove(&wt, token).await.unwrap();
     assert!(copy.remove().await.unwrap());
 }
 

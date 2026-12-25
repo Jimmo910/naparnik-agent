@@ -69,6 +69,12 @@ pub(super) fn no_copy(error: &Error) -> String {
 }
 
 pub(super) fn copy_left(copy: &Path, error: &Error) -> String {
+    if let Error::Registration(why) = error {
+        return format!(
+            "Напарник удалил копию {}, но в git осталась запись о ней. Удалить запись не удалось ({why}).",
+            copy.display()
+        );
+    }
     format!(
         "копия проекта {} не удалена ({}), она будет удалена при следующем запуске",
         copy.display(),

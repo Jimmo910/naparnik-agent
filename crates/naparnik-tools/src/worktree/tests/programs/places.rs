@@ -143,10 +143,13 @@ async fn a_repository_in_the_temporary_directory_is_refused_unless_it_is_the_pro
 #[tokio::test]
 async fn settings_with_another_name_are_refused() {
     let repo = Repo::new();
+    let wt = repo.create().await;
     let root = repo.root.canonicalize().unwrap();
     let (config, other) = (root.join(".git").join("config"), root.join("notes"));
     fs::hard_link(&config, &other).unwrap();
     let expected = SettingsError::Shared(config);
+    remove(&wt, &repo.token).await.unwrap();
+    assert!(!wt.root().exists());
     repo.is_refused(|error| *error == expected).await;
     fs::remove_file(&other).unwrap();
     repo.copies_work_in(&repo.root).await;

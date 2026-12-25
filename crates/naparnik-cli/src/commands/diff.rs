@@ -120,6 +120,7 @@ pub fn resolve_git(
     let refused = |why: &str, git: &Path| format!("{why} {}", sanitize(&git.display().to_string()));
     found.map_err(|error| match error {
         ProgramError::Missing => text::REPL_DIFF_NO_GIT.to_owned(),
+        ProgramError::Mise => common::GIT_MISE.to_owned(),
         ProgramError::InProject(git) => refused(text::REPL_DIFF_GIT_IN_PROJECT, &git),
         ProgramError::Writable(git) => refused(text::REPL_DIFF_GIT_IN_WRITE_ROOT, &git),
     })
@@ -402,10 +403,14 @@ pub async fn start(
     }
     let program = match git {
         Some(program) => program.clone(),
-        None => match resolve_git(path, cwd, root, &sandbox.policy().write_roots) {
-            Ok(program) => git.insert(program).clone(),
-            Err(message) => return Start::Error(message),
-        },
+        None => {
+            let policy = sandbox.policy();
+            let excluded = git_program::excluded(&policy.write_roots, &policy.data_dir);
+            match resolve_git(path, cwd, root, &excluded) {
+                Ok(program) => git.insert(program).clone(),
+                Err(message) => return Start::Error(message),
+            }
+        }
     };
     match diff_command(&program, root, sandbox, show).await {
         Ok(cmd) => Start::Run(cmd),

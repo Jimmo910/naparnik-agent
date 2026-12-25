@@ -123,6 +123,40 @@ async fn hooks_of_the_settings_do_not_run() {
 }
 
 #[tokio::test]
+async fn a_new_filter_does_not_prevent_removal_of_our_locked_copy() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let other = repo.create().await;
+    let path = other.root().to_str().unwrap();
+    git(&repo.root, &["worktree", "unlock", path]);
+    git(&repo.root, &["worktree", "lock", "--reason", "keep", path]);
+    fs::write(other.root().join("mine"), "keep").unwrap();
+    fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();
+    fs::write(repo.root.join("other"), "changed\n").unwrap();
+    repo.config("filter.mark.clean", &format!("{}; cat", repo.touch("ran")));
+
+    assert!(remove(&other, &repo.token).await.is_err());
+    let pointer = wt.root().join(".git");
+    let original = fs::read(&pointer).unwrap();
+    fs::copy(other.root().join(".git"), &pointer).unwrap();
+    assert!(remove(&wt, &repo.token).await.is_err());
+    assert!(wt.root().join("other").exists());
+    fs::write(pointer, original).unwrap();
+    remove(&wt, &repo.token).await.unwrap();
+    assert!(!wt.root().exists());
+    assert_eq!(fs::read(other.root().join("mine")).unwrap(), b"keep");
+    let list = git(&repo.root, &["worktree", "list", "--porcelain"]);
+    let list = String::from_utf8(list).unwrap();
+    assert!(
+        !list.contains(wt.id()) && list.contains(other.id()),
+        "{list}"
+    );
+    assert!(!repo.mark("ran").exists());
+    git(&repo.root, &["diff"]);
+    assert!(repo.mark("ran").exists());
+}
+
+#[tokio::test]
 async fn a_repository_with_a_filter_has_no_copies() {
     let repo = Repo::new();
     fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();

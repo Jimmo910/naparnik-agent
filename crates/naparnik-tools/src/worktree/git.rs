@@ -63,7 +63,8 @@ pub(super) fn program_on(path: &str, project: &Path, closed: &Closed) -> Result<
     projects.extend(closed.original.clone());
     let given = closed.clone();
     let closed = [closed.writable.as_slice(), projects.as_slice()].concat();
-    let path = git_program::find(Some(path.as_ref()), &cwd, &project, &closed)?;
+    let excluded = git_program::excluded(&closed, &given.data);
+    let path = git_program::find(Some(path.as_ref()), &cwd, &project, &excluded)?;
     Ok(Program {
         path,
         closed,

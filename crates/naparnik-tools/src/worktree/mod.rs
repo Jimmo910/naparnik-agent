@@ -4,6 +4,7 @@
 //!
 //! [`Closed`] in the functions here: directories that no Git is taken from, nor the settings of a
 //! repository outside of a `.git`. The project and the directory of the copies are closed anyway.
+mod cleanup;
 mod git;
 mod litter;
 pub mod named;
@@ -38,6 +39,8 @@ pub enum Error {
     NoCommits,
     #[error("worktree ownership check failed")]
     Ownership,
+    #[error("the copy was removed but its Git registration remains: {0}")]
+    Registration(#[source] std::io::Error),
     /// Something else has the place of a named copy.
     #[error("{} is in the way", .0.display())]
     Taken(PathBuf),
@@ -470,7 +473,12 @@ pub async fn remove_stale(
         return Err(Error::Ownership);
     }
     let program = git::program(project_root, &closed_with(parent_dir, closed))?;
-    let git = Git::open(&program, project_root, cancel).await?;
+    let opened = Git::open(&program, project_root, cancel).await;
+    if let Err(error @ Error::Settings(_)) = opened {
+        let _one_at_a_time = REGISTRATIONS.lock().await;
+        return cleanup::without_git(project_root, parent_dir, id, error);
+    }
+    let git = opened?;
     let parent = parent_dir.canonicalize()?;
     let root = parent.join(id);
     match root.symlink_metadata() {
