@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use naparnik_core::protocol::CallStatus;
+
 use super::code::{SESSION, calls, git, repository};
 use super::support::{MODULE, locked_dump};
 use super::*;
@@ -14,9 +16,13 @@ const EDIT: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/
 
 /// Saves `patch` of `file` as agent-1 of the session, made in the project at `top`.
 fn saved(tmp: &Path, top: &Path, file: &str, patch: &str) {
+    saved_files(tmp, top, &[file], patch);
+}
+
+fn saved_files(tmp: &Path, top: &Path, files: &[&str], patch: &str) {
     let dir = tmp.join("data/agents").join(SESSION);
     std::fs::create_dir_all(&dir).unwrap();
-    let record = json!({"partial": false, "applied": false, "top": top, "files": [file]});
+    let record = json!({"partial": false, "applied": false, "top": top, "files": files});
     std::fs::write(dir.join("agent-1.patch"), patch).unwrap();
     std::fs::write(dir.join("agent-1.json"), record.to_string()).unwrap();
 }
@@ -31,6 +37,56 @@ fn others(tmp: &Path) -> [PathBuf; 2] {
 fn apply_only() -> Fake {
     let apply = call("p1", "apply_agent_patch", &json!({"agent": "agent-1"}));
     Fake::new(vec![(PARENT, vec![calls(vec![apply]), say("Итог.")])])
+}
+
+/// Git writes from the top. The patch replaces the session's subdirectory with a file, so Git
+/// cannot start there again to verify the write.
+#[tokio::test]
+async fn an_unverified_patch_is_reported_as_an_error_and_marked_applied() {
+    let tmp = project();
+    let top = tmp.path();
+    git(top, &["init", "-q"]);
+    git(top, &["config", "core.autocrlf", "false"]);
+    git(top, &["add", "proj"]);
+    git(top, &["commit", "-qm", "first"]);
+    let patch = "diff --git a/proj/src/a.rs b/proj/src/a.rs\n\
+                 deleted file mode 100644\n--- a/proj/src/a.rs\n+++ /dev/null\n\
+                 @@ -1,2 +0,0 @@\n-one\n-two\n\
+                 diff --git a/proj b/proj\nnew file mode 100644\n--- /dev/null\n+++ b/proj\n\
+                 @@ -0,0 +1 @@\n+patched\n";
+    saved_files(top, top, &["proj/src/a.rs", "proj"], patch);
+    let mut session = Session::start_in(tmp, apply_only(), &Options::default());
+    let events = session.turn().await;
+    assert_eq!(std::fs::read(session.root()).unwrap(), b"patched\n");
+    let answer = result(&session);
+    assert_eq!(answer.status, ToolStatus::Error, "{answer:?}");
+    let model = text_of(&answer);
+    for part in [
+        "written into the project",
+        "not verified",
+        "Do not apply it again",
+    ] {
+        assert!(model.contains(part), "{part}: {model}");
+    }
+    let shown = events.iter().find_map(|event| match event {
+        Event::ToolCallFinished {
+            call_id,
+            status: CallStatus::Error,
+            output_preview,
+            ..
+        } if call_id == "p1" => Some(output_preview),
+        _ => None,
+    });
+    let shown = shown.expect("error mark for p1");
+    assert!(
+        shown.contains("уже в проекте") && shown.contains("не проверил"),
+        "{shown}"
+    );
+    let data = session.tmp.path().join("data");
+    let root = session.root();
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, SESSION, &root, &root, off);
+    assert!(store.load("agent-1").unwrap().applied);
 }
 
 /// The question names the other project also when nothing else is asked; a rule about a file of the

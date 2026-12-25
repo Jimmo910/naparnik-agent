@@ -1,4 +1,4 @@
-//! Windows: whether a process that a test has started, known by its id, still runs.
+//! Whether a process that a test has started, known by its id, still runs.
 
 use std::path::Path;
 use std::process::Command;
@@ -11,12 +11,24 @@ use tokio::time::{sleep, timeout};
 const STEP: Duration = Duration::from_millis(50);
 
 /// Whether the process `pid` is gone.
+#[cfg(windows)]
 pub fn is_gone(pid: u32) -> io::Result<bool> {
     let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
     let status = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &look])
         .status()?;
     Ok(status.success())
+}
+
+/// A zombie counts as gone even if nobody is left to reap it.
+#[cfg(not(windows))]
+pub fn is_gone(pid: u32) -> io::Result<bool> {
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()?;
+    let state = String::from_utf8_lossy(&state.stdout);
+    let state = state.trim();
+    Ok(state.is_empty() || state.starts_with('Z'))
 }
 
 /// Waits until the process `pid` is gone.

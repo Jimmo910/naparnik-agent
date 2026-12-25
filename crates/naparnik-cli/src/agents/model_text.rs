@@ -272,6 +272,9 @@ pub(super) fn partly_applied(why: &str) -> String {
     )
 }
 
+pub(super) const APPLY_TIMEOUT: &str = "git apply timed out. The project state is unknown. Git may \
+    have written some files and the changes were not verified. Inspect the files before retrying.";
+
 pub(super) fn unverified(why: &str) -> String {
     format!(
         "the patch was written into the project, but it was not verified that all of it is there: \

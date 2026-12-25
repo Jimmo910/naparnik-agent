@@ -186,6 +186,7 @@ impl<'a> Git<'a> {
             .await
             .map(|_| ())
             .map_err(|err| match (err, step) {
+                (Error::Timeout, Step::Apply) => Error::ApplyTimeout,
                 (Error::Git(message), Step::Check) => Error::Conflict(message),
                 (Error::Git(message), Step::Verify) => Error::Partial(message),
                 (other, _) => other,

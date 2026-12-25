@@ -78,6 +78,9 @@ async fn put(
 
 fn git_failed(error: Error) -> ToolOutput {
     match error {
+        Error::ApplyTimeout => {
+            ToolOutput::error(model_text::APPLY_TIMEOUT).with_display(text::APPLY_TIMEOUT)
+        }
         Error::Unverified(why) => ToolOutput::error(model_text::unverified(&why.to_string()))
             .with_display(text::unverified(&why)),
         Error::Conflict(why) => {
@@ -218,6 +221,20 @@ mod tests {
     use naparnik_tools::git_settings::SettingsError;
 
     use super::*;
+
+    #[test]
+    fn a_timeout_leaves_the_project_in_doubt_only_during_the_write() {
+        let check = git_failed(Error::Timeout);
+        assert!(check.text.contains("the patch was not applied"));
+        assert!(check.display.unwrap().contains("патч не применён"));
+
+        let write = git_failed(Error::ApplyTimeout);
+        assert!(write.text.contains("may have written"));
+        assert!(write.text.contains("not verified"));
+        let shown = write.display.unwrap();
+        assert!(shown.contains("состояние проекта неизвестно"), "{shown}");
+        assert!(!shown.contains("не применён"), "{shown}");
+    }
 
     /// Its files are in the project: nothing says that the patch was not applied.
     #[test]

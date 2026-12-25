@@ -60,6 +60,8 @@ pub enum Error {
     Cancelled,
     #[error("git timed out")]
     Timeout,
+    #[error("git apply timed out and may have written some files")]
+    ApplyTimeout,
     /// Git could not be kept from starting the programs its settings name.
     #[error(transparent)]
     Settings(#[from] SettingsError),

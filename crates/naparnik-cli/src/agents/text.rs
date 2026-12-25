@@ -201,6 +201,9 @@ pub(super) fn partly_applied(why: &str) -> String {
     format!("патч применён не полностью, проверьте файлы:\n{why}")
 }
 
+pub(super) const APPLY_TIMEOUT: &str = "Время на применение патча истекло, состояние проекта неизвестно. \
+    Git мог записать часть файлов. Напарник не проверил изменения. Проверьте файлы перед повторной попыткой.";
+
 /// Git has written the files of the patch and could not compare them with it.
 pub(super) fn unverified(error: &Error) -> String {
     format!(
