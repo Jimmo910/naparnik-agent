@@ -614,15 +614,15 @@ async fn sweep_once(dir: &Path, is_deleted: bool) -> Vec<String> {
     warnings(events)
 }
 
-#[tokio::test]
-async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal() {
+/// A code agent waiting for its last reply after writing a file in its copy.
+async fn paused_after_write() -> (Session, Arc<Semaphore>, PathBuf) {
     let gate = Arc::new(Semaphore::new(0));
     let agent = vec![
         calls(vec![write("w1", "src/new.rs", "work\n")]),
         Reply::Held(Arc::clone(&gate), "Готово.".into()),
     ];
     let fake = one_coder(agent, vec![say("Итог.")]);
-    let mut session = Session::start_in(repository(), fake, &Options::default());
+    let session = Session::start_in(repository(), fake, &Options::default());
     tokio::time::timeout(WAIT, async {
         while session.fake.sent("task-1").len() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -638,6 +638,15 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
         .unwrap();
     let file = copy.join("src/new.rs");
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
+    (session, gate, copy)
+}
+
+#[tokio::test]
+async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal() {
+    let (mut session, gate, copy) = paused_after_write().await;
+    let dir = agents_dir(session.tmp.path());
+    let file = copy.join("src/new.rs");
+    let project = session.root().display().to_string();
     git(&session.root(), &["config", "filter.mark.clean", "cat"]);
     gate.add_permits(1);
     let events = session.turn().await;
@@ -646,10 +655,12 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     let path = copy.display().to_string();
     assert!(model.contains("filter.mark"), "{model}");
     assert!(model.contains("kept") && model.contains(&path), "{model}");
+    assert!(model.contains(&project), "{model}");
     assert!(
         events.iter().any(|event| matches!(event,
             Event::ToolCallFinished { output_preview, .. }
                 if output_preview.contains("патч не сохранён") && output_preview.contains(&path)
+                    && output_preview.contains(&project)
         )),
         "{events:?}"
     );
@@ -665,6 +676,7 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     assert!(warnings[0].contains(&path), "{warnings:?}");
     let command = format!("git worktree remove --force --force \"{path}\"");
     assert!(warnings[0].contains(&command) && model.contains(&command));
+    assert!(warnings[0].contains(&project), "{warnings:?}");
     assert!(copy.with_extension("kept").is_file());
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
     git(

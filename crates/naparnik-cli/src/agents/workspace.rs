@@ -11,7 +11,7 @@ use naparnik_tools::worktree::{self, Change, Litter, Worktree};
 
 use super::host::AgentHost;
 use super::runner::Status;
-use super::store::{Record, Store};
+use super::store::{Project, Record, Store};
 use super::text;
 use crate::session::SandboxEnd;
 
@@ -44,8 +44,8 @@ pub(super) enum Saved {
     /// The agent changed nothing.
     Empty,
     Patch(Record),
-    /// The patch could not be saved: why and where the copy is.
-    Failed(worktree::Error, PathBuf),
+    /// The patch could not be saved: why, where the copy is and which project it belongs to.
+    Failed(worktree::Error, PathBuf, Project),
 }
 
 /// The top of the repository of `project`, whose copy is `tree`.
@@ -73,9 +73,9 @@ async fn sandbox_of(
 async fn clear(store: &Store, tree: &Worktree) -> Result<(), String> {
     let root = tree.root();
     let released = store.release(tree).await;
-    released.map_err(|error| text::not_released(root, &error))?;
+    released.map_err(|error| text::not_released(root, &error, &store.project()))?;
     let removed = store.remove(tree).await;
-    removed.map_err(|error| text::copy_left(root, &error))
+    removed.map_err(|error| text::copy_left(root, &error, &store.project()))
 }
 
 impl Workspace {
@@ -134,12 +134,13 @@ impl Workspace {
             }
             Err(e) => {
                 let copy = self.tree.root();
+                let project = store.project();
                 if *status == Status::Stopped {
                     ctx.emit(Event::Warning {
-                        message: text::patch_failed(&e, &copy.display().to_string()),
+                        message: text::patch_failed(&e, copy, &project),
                     });
                 }
-                Saved::Failed(e, copy.to_owned())
+                Saved::Failed(e, copy.to_owned(), project)
             }
         };
         if *status == Status::Stopped && !submodules.is_empty() {

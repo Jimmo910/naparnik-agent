@@ -267,6 +267,8 @@ struct Options {
     consent: Option<AgentConsent>,
     /// The command sandbox of this OS for the code agents; off by default.
     sandboxed: bool,
+    /// The command sandbox of a code agent cannot be prepared.
+    broken_sandbox: bool,
     /// The session's own command sandbox.
     sandbox: Arc<CommandSandbox>,
     hooks: naparnik_tools::Hooks,
@@ -286,6 +288,7 @@ impl Default for Options {
             rules: PermissionRules::default(),
             consent: None,
             sandboxed: false,
+            broken_sandbox: false,
             sandbox: Arc::new(CommandSandbox::off()),
             hooks: naparnik_tools::Hooks::default(),
             one_dir: false,
@@ -328,6 +331,7 @@ impl Session {
             protected: vec![options.settings_dir(tmp.path())],
             ..Default::default()
         };
+        let is_broken = options.broken_sandbox;
         let host = AgentHost {
             backend: Arc::clone(&backend),
             conversation: ConversationParams::default(),
@@ -345,7 +349,10 @@ impl Session {
             sandbox: if options.sandboxed {
                 code::real_sandbox(&options.settings_dir(tmp.path()), tmp.path())
             } else {
-                Box::new(|_, _| Arc::new(CommandSandbox::off()))
+                Box::new(move |_, _| {
+                    assert!(!is_broken, "no sandbox for the agent");
+                    Arc::new(CommandSandbox::off())
+                })
             },
             store: Arc::new(store::Store::new(
                 &tmp.path().join("data"),

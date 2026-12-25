@@ -228,7 +228,9 @@ mod tests {
     fn a_timeout_leaves_the_project_in_doubt_only_during_the_write() {
         let check = git_failed(Error::Timeout, &[]);
         assert!(check.text.contains("the patch was not applied"));
-        assert!(check.display.unwrap().contains("патч не применён"));
+        let shown = check.display.unwrap();
+        assert!(shown.contains("патч не применён"), "{shown}");
+        assert!(shown.contains("git не ответил вовремя"), "{shown}");
 
         let write = git_failed(Error::ApplyFailed(Box::new(Error::Timeout)), &["a".into()]);
         assert!(write.text.contains("git timed out"));
