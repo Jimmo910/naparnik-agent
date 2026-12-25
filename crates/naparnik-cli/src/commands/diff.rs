@@ -52,7 +52,7 @@ use crate::text as common;
 use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
-use naparnik_tools::git_dirs::untrusted;
+use naparnik_tools::git_dirs::{self, Refusal};
 use naparnik_tools::git_place;
 use naparnik_tools::git_program::{self, ProgramError};
 use naparnik_tools::git_settings::{
@@ -548,8 +548,8 @@ async fn stdout_of(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// What git has said for `show`. When it has not worked, git is asked whether the owner of the
-/// repository is the cause: `git diff` itself does not name it.
+/// What git has said for `show`. When it has not worked, git is asked whether it takes the project for
+/// a repository and trusts its owner: `git diff` itself does not name that cause.
 async fn output_of(
     git: &mut Option<PathBuf>,
     of: &Project<'_>,
@@ -561,15 +561,18 @@ async fn output_of(
         Err(refused) => *refused != Refused::NotGit,
     };
     if has_failed && let Some(git) = git.as_deref() {
-        let trusted = check_owner(git, of.root, of.sandbox).await;
-        trusted.map_err(Refused::Error)?;
+        check_repository(git, of.root, of.sandbox).await?;
     }
     result
 }
 
-/// An error when git does not trust the repository at `root` because of its owner. Any other answer is
-/// not looked at here.
-async fn check_owner(git: &Path, root: &Path, sandbox: &CommandSandbox) -> Result<(), String> {
+/// An error when git does not take `root` for a repository, or does not trust it because of its owner
+/// ([`git_dirs::refusal`]). Any other answer is not looked at here.
+async fn check_repository(
+    git: &Path,
+    root: &Path,
+    sandbox: &CommandSandbox,
+) -> Result<(), Refused> {
     let argv = config_argv(git, &[], ["rev-parse", "--git-dir"]);
     let Ok(mut cmd) = asking_command(&argv, root, sandbox) else {
         return Ok(());
@@ -578,11 +581,15 @@ async fn check_owner(git: &Path, root: &Path, sandbox: &CommandSandbox) -> Resul
     let Some(Ok(output)) = output_within(cmd, CHECK_TIMEOUT).await else {
         return Ok(());
     };
-    match untrusted(&output.stderr) {
-        Some(directory) if !output.status.success() => {
-            Err(common::git_untrusted(&sanitize(&directory)))
+    if output.status.success() {
+        return Ok(());
+    }
+    match git_dirs::refusal(&output.stderr, root) {
+        Some(Refusal::NotRepository) => Err(Refused::NotGit),
+        Some(Refusal::Untrusted(directory)) => {
+            Err(Refused::Error(common::git_untrusted(&directory)))
         }
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 

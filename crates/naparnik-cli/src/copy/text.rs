@@ -20,7 +20,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
     match error {
         Error::Program(error) => program(error),
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
-        Error::Untrusted(directory) => crate::text::git_untrusted(&sanitize(directory)),
+        Error::Untrusted(directory) => crate::text::git_untrusted(directory),
         Error::Nested(directory) => format!(
             "в каталоге {} есть вложенный .git, который повреждён или в котором нет коммитов, \
              поэтому git не может взять этот каталог в патч",
@@ -296,7 +296,7 @@ pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String
 }
 
 /// `path` as one word for the shell of this system: `sh`; on Windows PowerShell and `cmd`.
-pub(super) fn quoted(path: &Path) -> String {
+pub(crate) fn quoted(path: &Path) -> String {
     let path = shown(path);
     if !cfg!(windows) {
         format!("'{}'", path.replace('\'', r"'\''"))

@@ -34,12 +34,14 @@ pub enum Error {
     Program(#[from] ProgramError),
     #[error("not a Git repository")]
     NotRepository,
-    /// The directory as in [`crate::git_dirs::untrusted`].
+    /// The directory as in [`crate::git_dirs::Refusal::Untrusted`].
     #[error(
         "Git does not trust the repository because its directory belongs to another user. Tell the \
-         user: only if they trust it, they can run git config --global --add safe.directory {0}"
+         user: only if they trust it, they can add this directory to safe.directory in their global \
+         Git settings: {}",
+        .0.display()
     )]
-    Untrusted(String),
+    Untrusted(PathBuf),
     #[error("bare Git repository")]
     Bare,
     #[error("repository has no commits")]

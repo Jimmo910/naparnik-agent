@@ -560,11 +560,37 @@ async fn a_repository_of_another_user_is_named_as_such() {
             sandbox,
             limit: Duration::from_secs(20),
         };
-        let expected = common::git_untrusted(&r.project.display().to_string());
-        let expected = Refused::Error(expected);
+        let expected = Refused::Error(common::git_untrusted(&r.project));
         let mut git = Some(program.clone());
         assert_eq!(changes(&mut git, &of).await, Err(expected.clone()));
         assert_eq!(stat(&mut git, &of).await, Err(expected));
+    }
+}
+
+/// Git repeats the path of a `.git` file. Whatever is written there, `/diff` says that this is not a
+/// repository, with the sandbox and without it.
+#[tokio::test]
+async fn a_git_file_that_leads_nowhere_is_no_repository() {
+    let r = repo();
+    let dot_git = r.project.join(".git");
+    fs::rename(&dot_git, r.base.join("outside/store")).unwrap();
+    let setting = "git config --global --add safe.directory other";
+    for path in [format!("/none/{setting}"), format!("/none\n\n\t{setting}")] {
+        fs::write(&dot_git, format!("gitdir: {path}\n")).unwrap();
+        let off = CommandSandbox::off();
+        let on = sandbox(&r, "a_git_file_that_leads_nowhere_is_no_repository");
+        for sandbox in std::iter::once(&off).chain(&on) {
+            let of = Project {
+                path: None,
+                cwd: &r.project,
+                root: &r.project,
+                sandbox,
+                limit: Duration::from_secs(20),
+            };
+            let mut git = Some(r.git.clone());
+            assert_eq!(changes(&mut git, &of).await, Err(Refused::NotGit));
+            assert_eq!(stat(&mut git, &of).await, Err(Refused::NotGit));
+        }
     }
 }
 

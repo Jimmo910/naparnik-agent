@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use naparnik_core::permissions::shown_root;
+
 use crate::git_settings::{Entry, SettingsError, entries};
 
 /// The settings of one work tree, in its git directory.
@@ -35,17 +37,63 @@ pub fn variables<'a>(
     ]
 }
 
-/// The command git advises when it refuses a repository that belongs to another user. The same in every
-/// language of git.
-const TRUST: &str = "git config --global --add safe.directory ";
+/// How git begins what it says when it stops.
+const STOPPED: &str = "fatal: ";
 
-/// The directory in that advice, written as git writes it for a shell, when `stderr` is such a refusal.
-/// `None` also when the advice is there more than once: then a part of it is the name of a directory.
-pub fn untrusted(stderr: &[u8]) -> Option<String> {
+const NOT_A_REPOSITORY: &str = "fatal: not a git repository";
+
+/// What git writes before and after the directory of a repository that belongs to another user; the
+/// second is of git before 2.38.
+const OF_ANOTHER_USER: [(&str, &str); 2] = [
+    ("fatal: detected dubious ownership in repository at '", "'"),
+    ("fatal: unsafe repository ('", "' is owned by someone else)"),
+];
+
+/// Why git does not work in a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    NotRepository,
+    /// The repository belongs to another user. The directory is written as `safe.directory` takes it.
+    Untrusted(PathBuf),
+}
+
+/// The refusal in `stderr` of a git that has looked for the repository of `project` itself, with
+/// `LC_ALL=C`. `None`: it has failed for another reason. Only the first line that begins with
+/// [`STOPPED`] counts, and an owner is the cause only when the line names `project` or a directory
+/// above it.
+pub fn refusal(stderr: &[u8], project: &Path) -> Option<Refusal> {
     let message = String::from_utf8_lossy(stderr);
-    let (_, rest) = message.split_once(TRUST)?;
-    let directory = rest.lines().next()?.trim_end();
-    (!rest.contains(TRUST)).then(|| directory.to_owned())
+    let line = message.lines().find(|line| line.starts_with(STOPPED))?;
+    if line.starts_with(NOT_A_REPOSITORY) {
+        return Some(Refusal::NotRepository);
+    }
+    let mut forms = OF_ANOTHER_USER.iter();
+    let (named, after) =
+        forms.find_map(|(before, after)| Some((line.strip_prefix(before)?, after)))?;
+    let directory = named.strip_suffix(after);
+    let directory = directory.and_then(|named| directory_around(project, Path::new(named)));
+    Some(directory.map_or(Refusal::NotRepository, |it| {
+        Refusal::Untrusted(for_safe_directory(&it))
+    }))
+}
+
+/// The canonical path of `named` when it is `project` or a directory above it.
+fn directory_around(project: &Path, named: &Path) -> Option<PathBuf> {
+    let named = named.is_absolute().then(|| named.canonicalize().ok())??;
+    let project = project.canonicalize().ok()?;
+    project.starts_with(&named).then_some(named)
+}
+
+/// The canonical `directory` as a value of `safe.directory`. On Windows git wants forward slashes, and
+/// `%(prefix)/` before a network path: it would look for one that begins with a slash in its own
+/// directory.
+fn for_safe_directory(directory: &Path) -> PathBuf {
+    let shown = shown_root(directory);
+    if cfg!(windows) && shown.starts_with('/') {
+        format!("%(prefix)/{shown}").into()
+    } else {
+        shown.into()
+    }
 }
 
 /// Whether the file [`OF_WORKTREE`] of a git directory is there.
@@ -105,24 +153,64 @@ fn reads_worktree_settings(entry: &Entry<'_>) -> bool {
 mod tests {
     use super::*;
 
+    /// The directory comes from the project; git only says which of those around it.
     #[test]
-    fn a_refusal_of_the_owner_is_known_by_the_advice_of_git() {
-        let refusal = |directory: &str| {
-            format!(
-                "fatal: detected dubious ownership in repository at '/work/a b'\n\
-                 To add an exception for this directory, call:\n\n\t{TRUST}{directory}\n"
-            )
+    fn a_refusal_of_the_owner_names_a_directory_around_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("мой проект");
+        let (project, beside) = (top.join("src"), tmp.path().join("beside"));
+        for dir in [&project, &beside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let ask = |message: &str| refusal(message.as_bytes(), &project);
+        let newer = |named: &str| {
+            let first = "fatal: detected dubious ownership in repository at";
+            format!("warning: x\n{first} '{named}'\nTo add an exception, call:\n\n\tgit config\n")
         };
-        let directory = |message: &str| untrusted(message.as_bytes());
-        assert_eq!(directory(&refusal("'/work/a b'")).unwrap(), "'/work/a b'");
-        let older = format!("fatal: unsafe repository\n\n\t{TRUST}C:/work\r\n");
-        assert_eq!(directory(&older).unwrap(), "C:/work");
-        for other in [
-            "fatal: not a git repository (or any of the parent directories): .git\n",
-            "fatal: not a git repository: /work/safe.directory\n",
-            &refusal(&format!("'/work\n\t{TRUST}*'")),
+        let older = |named: &str| {
+            format!("fatal: unsafe repository ('{named}' is owned by someone else)\r\nTo add\r\n")
+        };
+        for dir in [&top, &project] {
+            let expected = shown_root(&dir.canonicalize().unwrap());
+            for message in [newer(&dir.to_string_lossy()), older(&expected)] {
+                let expected = Refusal::Untrusted(PathBuf::from(&expected));
+                assert_eq!(ask(&message), Some(expected), "{message}");
+            }
+        }
+        let own = top.to_string_lossy();
+        for message in [
+            newer(&beside.to_string_lossy()),
+            newer(&tmp.path().join("missing").to_string_lossy()),
+            newer(&format!("{own}' or '{own}")),
+            newer("."),
+            newer("*"),
+            newer("a\nb"),
+            format!("fatal: not a git repository: x\n{}", older(&own)),
+            "fatal: not a git repository (or any of the parent directories): .git\n".to_owned(),
         ] {
-            assert_eq!(directory(other), None, "{other}");
+            assert_eq!(ask(&message), Some(Refusal::NotRepository), "{message}");
+        }
+        for message in [
+            String::new(),
+            format!("fatal: bad config line 1 in file x\n{}", newer(&own)),
+            format!("error: {}", older(&own)),
+        ] {
+            assert_eq!(ask(&message), None, "{message}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_is_written_as_git_for_windows_takes_it() {
+        for (path, expected) in [
+            (r"\\?\C:\work\мой проект", "C:/work/мой проект"),
+            (
+                r"\\?\UNC\server\share\проект",
+                "%(prefix)///server/share/проект",
+            ),
+        ] {
+            let written = for_safe_directory(Path::new(path));
+            assert_eq!(written.to_str().unwrap(), expected);
         }
     }
 
