@@ -9,6 +9,8 @@
 #![allow(clippy::panic)]
 
 mod backend;
+#[cfg(windows)]
+mod console;
 pub mod fixtures;
 mod links;
 pub mod mcp;
@@ -18,6 +20,8 @@ mod sse;
 pub mod text;
 
 pub use backend::{BackendCall, ScriptedBackend, ScriptedStream};
+#[cfg(windows)]
+pub use console::check_console_is_left_alone;
 pub use links::link_dir;
 pub use mock::{Expectation, MockResponse, MockServer, RecordedRequest};
 pub use sse::{SseBuilder, split_every};
