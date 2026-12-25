@@ -105,6 +105,9 @@ pub struct Closed {
     /// What the project is a copy of; may be the project itself. The settings of the repository may
     /// be on its network drive.
     pub original: Option<PathBuf>,
+    /// The data directory of the program, where the copies of all sessions are. No file in it may be
+    /// included by the settings of a repository.
+    pub data: PathBuf,
 }
 
 #[derive(Debug)]

@@ -1,11 +1,11 @@
 use super::*;
 
-/// The output of [`LIST_SETTINGS`] for (scope, key and value).
+/// The output of [`LIST_SETTINGS`] for (scope, key and value), all from one file.
 fn listing(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (scope, text) in entries {
         out.extend_from_slice(scope.as_bytes());
-        out.push(0);
+        out.extend_from_slice(b"\0file:config\0");
         out.extend_from_slice(text);
         out.push(0);
     }
@@ -152,7 +152,13 @@ fn there_can_be_no_hooks_in_the_directory_for_them() {
 
 #[test]
 fn a_listing_of_another_form_is_refused() {
-    for listed in [&b"local"[..], b"local\0", b"local\0a.b\0local\0", b"\0"] {
+    for listed in [
+        &b"local"[..],
+        b"local\0",
+        b"local\0a.b\0",
+        b"local\0file:x\0a.b\0local\0",
+        b"\0",
+    ] {
         assert_eq!(switched_off(listed), Err(SettingsError::Listing));
         assert_eq!(check_in_force(listed, []), Err(SettingsError::Listing));
     }

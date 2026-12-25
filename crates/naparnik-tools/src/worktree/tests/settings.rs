@@ -3,6 +3,7 @@
 use super::{CancellationToken, Closed, Command, Error, PathBuf, ProgramError, Repo, Result};
 use super::{apply, create, finish, fs, git, remove};
 use crate::git_program::NAME;
+use crate::git_settings::SettingsError;
 use tempfile::TempDir;
 
 fn child(name: &str, home: &TempDir, path: &std::ffi::OsStr) {
@@ -53,6 +54,41 @@ async fn global_crlf_and_excludes_survive_isolation() {
     for dirty in [false, true] {
         round_trip(dirty).await;
     }
+}
+
+/// `~` in an include is the home directory, and `%(prefix)` the one of Git itself.
+#[tokio::test]
+async fn an_included_file_in_the_home_directory_is_looked_at() {
+    const FILE: &str = "~/shared.cfg";
+    let Some(home) = std::env::var_os("NAPARNIK_TEST_GIT_HOME") else {
+        let home = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let name = "an_included_file_in_the_home_directory_is_looked_at";
+        return child(name, &home, &path);
+    };
+    let home = PathBuf::from(home);
+    let repo = Repo::new();
+    let is_refused = |result: Result<()>, expected: &SettingsError| {
+        let refused = matches!(&result, Err(Error::Settings(error)) if error == expected);
+        assert!(refused, "{result:?}");
+    };
+    git(&repo.root, &["config", "include.path", FILE]);
+    fs::write(home.join("shared.cfg"), "[core]\n\tabbrev = 12\n").unwrap();
+    remove(&repo.create().await, &repo.token).await.unwrap();
+    let closed = Closed {
+        writable: vec![home.clone()],
+        ..Closed::default()
+    };
+    let made = crate::worktree::create(&repo.root, &repo.parent, &closed, &repo.token).await;
+    is_refused(made.map(|_| ()), &SettingsError::Include(FILE.to_owned()));
+    fs::write(home.join("shared.cfg"), "[filter \"own\"]\n\tclean = cat\n").unwrap();
+    let made = create(&repo.root, &repo.parent, &repo.token).await;
+    let expected = SettingsError::Filter("filter.own".to_owned());
+    is_refused(made.map(|_| ()), &expected);
+
+    let file = "%(prefix)/none/shared.cfg";
+    git(&repo.root, &["config", "include.path", file]);
+    remove(&repo.create().await, &repo.token).await.unwrap();
 }
 
 async fn round_trip(dirty: bool) {
@@ -159,7 +195,7 @@ async fn no_git_of_the_project_or_of_the_commands_is_started() {
     let planted = plant(&bin, &mark);
     let closed = Closed {
         writable: vec![bin],
-        original: None,
+        ..Closed::default()
     };
     let made = crate::worktree::create(&root, &parent, &closed, &token).await;
     let refused =

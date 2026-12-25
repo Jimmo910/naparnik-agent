@@ -77,11 +77,12 @@ impl Store {
     }
 
     /// Where no git for the copies is taken from ([`worktree`]): the directories commands may write
-    /// now, and the original.
+    /// now, and the original. With the data of the program, for the files that settings include.
     pub(super) fn closed(&self) -> Closed {
         Closed {
             writable: self.sandbox.policy().write_roots.clone(),
             original: Some(self.original.clone()),
+            data: data_of(&self.dir),
         }
     }
 
@@ -201,6 +202,7 @@ pub(super) fn closed_of(dir: &Path) -> Closed {
     Closed {
         writable,
         original: original.map(PathBuf::from),
+        data: data_of(dir),
     }
 }
 
@@ -268,6 +270,11 @@ pub(crate) fn unapplied_from(data_dir: &Path, top: &Path) -> Vec<(String, Vec<St
 /// Where the copies and patches of the agents of a session are.
 pub(crate) fn dir_of(data_dir: &Path, session_id: &str) -> PathBuf {
     data_dir.join(DIR).join(session_id)
+}
+
+/// The data directory that `dir` is in, one of [`dir_of`].
+fn data_of(dir: &Path) -> PathBuf {
+    dir.ancestors().nth(2).unwrap_or(dir).to_owned()
 }
 
 fn names(dir: &Path) -> Vec<String> {

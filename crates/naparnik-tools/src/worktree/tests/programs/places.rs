@@ -24,7 +24,7 @@ impl Repo {
     }
 
     /// No copy of either kind is made, and no patch is applied.
-    async fn is_refused(&self, expected: impl Fn(&SettingsError) -> bool) {
+    pub(super) async fn is_refused(&self, expected: impl Fn(&SettingsError) -> bool) {
         let made = create(&self.root, &self.parent, &self.token).await;
         let named = self.make_named(&self.root).await;
         let applied = apply(&self.root, b"", &self.token).await;
@@ -86,7 +86,7 @@ async fn a_git_directory_that_commands_may_write_is_refused() {
     repo.write_git(&format!("gitdir: {}\n", written(&store)));
     let closed = Closed {
         writable: vec![store.parent().unwrap().to_owned()],
-        original: None,
+        ..Closed::default()
     };
     let made = crate::worktree::create(&repo.root, &repo.parent, &closed, &repo.token).await;
     let refused = matches!(&made, Err(Error::Settings(error)) if is_elsewhere(error, &store));
@@ -127,7 +127,7 @@ async fn a_repository_in_the_temporary_directory_is_refused_unless_it_is_the_pro
     let linked = repo.linked();
     let closed = Closed {
         writable: vec![std::env::temp_dir()],
-        original: None,
+        ..Closed::default()
     };
     let made = crate::worktree::create(&linked, &repo.parent, &closed, &repo.token).await;
     let common = repo.root.join(".git").canonicalize().unwrap();

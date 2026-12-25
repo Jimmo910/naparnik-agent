@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
+use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree::Error;
@@ -88,10 +89,16 @@ fn settings(error: &SettingsError) -> String {
         ),
         SettingsError::Include(file) => naming(
             "настройки репозитория подключают другой файл (include). Он может измениться уже после \
-             проверки, поэтому копий такого репозитория Напарник не делает и патчи в него не \
-             записывает. Посмотрите, что в этом файле. Если вы доверяете этим настройкам и они нужны, \
-             запишите их прямо в .git/config, а строку с include уберите. Файл",
+             проверки, или в копии на его месте был бы другой, поэтому копий такого репозитория \
+             Напарник не делает и патчи в него не записывает. Посмотрите, что в этом файле. Если вы \
+             доверяете этим настройкам и они нужны, запишите их прямо в .git/config, а строку с include \
+             уберите. Файл",
             file,
+        ),
+        SettingsError::ManyIncludes => format!(
+            "настройки репозитория подключают слишком много файлов (include). Напарник проверяет не \
+             больше {MAX_INCLUDES} подключений и не больше {MAX_DEPTH} уровней вложенности, поэтому \
+             копий такого репозитория не делает и патчи в него не записывает"
         ),
         SettingsError::Elsewhere(place) => naming(
             "настройки репозитория лежат не в .git проекта, а там, где их могут изменить команды, или \

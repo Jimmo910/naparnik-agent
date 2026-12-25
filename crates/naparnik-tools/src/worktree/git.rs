@@ -3,6 +3,7 @@ mod settings;
 
 use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
+use crate::git_include::{Includes, Repository, TIME_LIMIT};
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
 use crate::{git_place, git_program};
 use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
@@ -33,6 +34,8 @@ pub(super) struct Program {
     closed: Vec<PathBuf>,
     /// The project and what it is a copy of, for [`git_place::check`].
     projects: Vec<PathBuf>,
+    /// What [`program`] was given, for the files that the settings include.
+    given: Closed,
 }
 
 /// What [`Git::patch`] does with a patch.
@@ -58,12 +61,14 @@ pub(super) fn program_on(path: &str, project: &Path, closed: &Closed) -> Result<
     let project = find_project_root(project);
     let mut projects = vec![project.clone()];
     projects.extend(closed.original.clone());
+    let given = closed.clone();
     let closed = [closed.writable.as_slice(), projects.as_slice()].concat();
     let path = git_program::find(Some(path.as_ref()), &cwd, &project, &closed)?;
     Ok(Program {
         path,
         closed,
         projects,
+        given,
     })
 }
 
@@ -104,12 +109,45 @@ impl<'a> Git<'a> {
     }
 
     /// The Git of [`Self::find`] after the checks of [`Self::open`].
-    async fn checked((git, own): (Self, Vec<String>)) -> Result<Self> {
-        git.check_place().await?;
+    async fn checked((mut git, mut own): (Self, Vec<String>)) -> Result<Self> {
+        let dirs = git.check_place().await?;
         // The list of the settings in the places just checked. Only now something is done with the
         // files.
-        settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
+        let mut listed = git.run(&LIST_SETTINGS).await?;
+        if let Some(includes) = git.includes(&listed, &dirs).await? {
+            settings::add(&mut own, includes.settings())?;
+            git.settings = Some(own.clone());
+            listed = git.run(&LIST_SETTINGS).await?;
+            includes.check(&listed)?;
+        }
+        settings::check(&listed, &own)?;
         Ok(git)
+    }
+
+    /// The files that the settings `listed` of the repository include, all looked at; `dirs` are those
+    /// of [`Self::check_place`].
+    async fn includes(&self, listed: &[u8], dirs: &[PathBuf; 2]) -> Result<Option<Includes>> {
+        let [common_dir, git_dir] = dirs;
+        let repository = Repository {
+            top: &self.root,
+            common_dir,
+            git_dir,
+            closed: &self.program.given,
+            projects: &self.program.projects,
+            is_copied: true,
+        };
+        let Some(mut includes) = Includes::find(listed, repository)? else {
+            return Ok(None);
+        };
+        let answers = async {
+            while let Some(question) = includes.question() {
+                let args: Vec<&str> = question.iter().map(String::as_str).collect();
+                includes.answer(&self.run(&args).await?)?;
+            }
+            Ok::<_, Error>(Some(includes))
+        };
+        let answers = tokio::time::timeout(TIME_LIMIT, answers).await;
+        answers.map_err(|_| Error::Timeout)?
     }
 
     /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
@@ -139,8 +177,9 @@ impl<'a> Git<'a> {
         Ok((git, own))
     }
 
-    /// Whether the settings of the repository lie where they may ([`git_place::check`]).
-    async fn check_place(&self) -> Result<()> {
+    /// The common directory and the Git directory. The settings of the repository there have to lie
+    /// where they may ([`git_place::check`]).
+    async fn check_place(&self) -> Result<[PathBuf; 2]> {
         let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
         let dirs = self.line(&args).await.map_err(|error| match error {
             Error::Git(_) => Error::NotRepository,
@@ -155,7 +194,7 @@ impl<'a> Git<'a> {
         } = &self.program;
         git_place::check(&self.root, &own, &common, closed, projects)?;
         git_place::check_temp(&common, closed, projects)?;
-        Ok(())
+        Ok([common, own])
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {

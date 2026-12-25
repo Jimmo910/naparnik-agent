@@ -135,6 +135,7 @@ impl SessionCopy {
             writable: writable.to_owned(),
             // Also when this session is started in a copy.
             original: Some(original.clone()),
+            data: dirs.data.clone(),
         };
         if let Err(e) = worktree::check(cwd, &dirs.copies(&original)?, &closed).await
             && !e.is_inconclusive()
@@ -143,7 +144,7 @@ impl SessionCopy {
         }
         let parent = dirs.open_copies(&original)?;
         let lock = lock(&parent, &name)?;
-        let tree = named::find(cwd, &original, &parent, &name, writable)
+        let tree = named::find(cwd, &original, &parent, &name, &closed)
             .await
             .map_err(|e| refused(&e))?;
         let inside = is_inside(tree.root(), [shell, cwd]);

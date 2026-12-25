@@ -4,7 +4,7 @@ use crate::worktree::Error;
 /// The output of `LIST_SETTINGS` for (scope, key and value).
 fn listing(entries: &[(&str, &str)]) -> Vec<u8> {
     let entries = entries.iter();
-    let texts = entries.map(|(scope, text)| format!("{scope}\0{text}\0"));
+    let texts = entries.map(|(scope, text)| format!("{scope}\0file:config\0{text}\0"));
     texts.collect::<String>().into_bytes()
 }
 
@@ -12,7 +12,8 @@ fn listing(entries: &[(&str, &str)]) -> Vec<u8> {
 fn taken(entries: &[(&str, &str)], more: &[&str]) -> Vec<u8> {
     let given = fixed().chain(more.iter().copied()).map(|setting| {
         let (key, value) = setting.split_once('=').unwrap();
-        format!("command\0{}\n{value}\0", key.to_ascii_lowercase())
+        let key = key.to_ascii_lowercase();
+        format!("command\0command line:\0{key}\n{value}\0")
     });
     let given: String = given.collect();
     [listing(entries), given.into_bytes()].concat()
@@ -94,32 +95,43 @@ fn a_filter_of_the_repository_is_refused() {
     assert_eq!(error(refused), filter("filter.lfs"));
 }
 
-/// Those of the user are followed: of them only the first list knows.
+/// Those of the user are followed: of them only the first list knows. Where a file of the repository
+/// lies is looked at later, and so is a filter that may come from it.
 #[test]
-fn an_include_of_the_repository_is_refused() {
+fn includes_are_left_to_the_look_at_their_files() {
     let own = [
         ("global", "include.path\n~/shared"),
         ("system", "includeif.gitdir:~/work/.path\nwork"),
     ];
     assert_eq!(of(&listing(&own)).unwrap(), Vec::<String>::new());
-    for (text, file) in [
-        ("include.path\n../shared", "../shared"),
-        ("include.path\n", ""),
-        ("include.path", "include.path"),
-        ("includeif.gitdir:/a.b/.path\nshared", "shared"),
-        ("includeif.onbranch:main.path\nshared", "shared"),
-    ] {
-        let include = SettingsError::Include(file.to_owned());
-        for scope in ["local", "worktree"] {
-            let refused = of(&listing(&[own[0], (scope, text)])).map(|_| ());
-            assert_eq!(error(refused), include);
-            let refused = check(&taken(&[(scope, text)], &[]), &[]);
-            assert_eq!(error(refused), include);
-        }
+    let refused = check(&taken(&own, &[]), &[]);
+    assert_eq!(error(refused), SettingsError::Include("~/shared".into()));
+    for text in ["include.path\nx", "includeif.onbranch:main.path\nx"] {
+        let include = ("local", text);
+        let filter = ("local", "filter.a.clean\nx");
+        let settings = of(&listing(&[own[0], include, filter])).unwrap();
+        assert_eq!(settings, Vec::<String>::new());
+        check(&taken(&[include], &[]), &[]).unwrap();
+        let refused = check(&taken(&[include, filter], &[]), &[]);
+        assert_eq!(error(refused), SettingsError::Filter("filter.a".into()));
     }
-    // Others of these sections are nothing to Git.
-    let others = [("local", "include.other\nx"), ("local", "includeif.x\ny")];
-    check(&taken(&others, &[]), &[]).unwrap();
+}
+
+/// The hooks of an included file are switched off too, each once, and a filter there is refused.
+#[test]
+fn the_settings_of_an_included_file_are_added() {
+    let own = || vec!["hook.a.enabled=false".to_owned(), "core.eol=lf".to_owned()];
+    let hooks = [("local", "hook.a.command\nx"), ("local", "hook.b.event\nx")];
+    let mut settings = own();
+    add(&mut settings, &listing(&hooks)).unwrap();
+    let expected = [own(), vec!["hook.b.enabled=false".to_owned()]].concat();
+    assert_eq!(settings, expected);
+    let filter = listing(&[("local", "filter.a.process\nx")]);
+    let refused = add(&mut own(), &filter);
+    assert_eq!(error(refused), SettingsError::Filter("filter.a".into()));
+    let long = format!("hook.{}.command\nx", "a".repeat(8_000));
+    let refused = add(&mut own(), &listing(&[("local", &long)]));
+    assert_eq!(error(refused), SettingsError::TooLong);
 }
 
 /// Each fixed setting and each hook is looked for, but not what a copy only needs.

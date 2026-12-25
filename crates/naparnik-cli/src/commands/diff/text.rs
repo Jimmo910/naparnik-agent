@@ -1,5 +1,7 @@
 //! What `/diff` says (Russian).
 
+use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES};
+
 pub const REPL_DIFF_CLEAN: &str = "Изменений нет.";
 pub const REPL_DIFF_GIT_IN_PROJECT: &str =
     "git найден внутри каталога проекта, /diff не запускает программы из проекта:";
@@ -32,6 +34,15 @@ pub const REPL_DIFF_NETWORK_SETTINGS: &str =
 pub const REPL_DIFF_INCLUDE: &str = "/diff не запускает git без песочницы: настройки репозитория \
      подключают другой файл (include), и он может измениться уже после проверки. Включите песочницу \
      или, если вы доверяете репозиторию, посмотрите изменения командой git diff в терминале. Файл:";
+/// The repository includes too many files, or files that include each other too deep.
+pub fn many_includes() -> String {
+    format!(
+        "/diff не запускает git без песочницы: настройки репозитория подключают слишком много файлов \
+         (include). Напарник проверяет не больше {MAX_INCLUDES} подключений и не больше {MAX_DEPTH} \
+         уровней вложенности. Включите песочницу или, если вы доверяете репозиторию, посмотрите \
+         изменения командой git diff в терминале"
+    )
+}
 /// Followed by what git said.
 pub const REPL_DIFF_CHECK_FAILED: &str = "/diff не смог проверить каталог git репозитория:";
 /// Followed by `filter.<name>` or `hook.<name>`.

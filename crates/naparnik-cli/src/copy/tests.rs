@@ -209,6 +209,29 @@ async fn settings_that_include_a_file_are_refused_by_its_name() {
     assert!(!error.contains("~/.gitconfig"), "{error}");
 }
 
+#[tokio::test]
+async fn a_file_in_the_data_of_the_program_is_not_included() {
+    let place = Place::new();
+    let include = |file: &Path| {
+        let file = file.to_str().unwrap();
+        git(&place.project, &["config", "include.path", file]);
+    };
+    include(&place.dirs.data.join("shared.cfg"));
+    let error = place.open("fix").await.unwrap_err().to_string();
+    assert!(error.contains("(include)"), "{error}");
+    include(&place.tmp.path().join("shared.cfg"));
+    let copy = place.open("fix").await.unwrap();
+    assert!(copy.close().await.contains("удалены"));
+}
+
+#[test]
+fn a_refusal_of_many_includes_names_the_limits() {
+    let message = text::no_worktree(&Error::Settings(SettingsError::ManyIncludes));
+    for part in ["(include)", "16 подключений", "10 уровней"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+}
+
 /// A session without a copy works in such a repository, so the message is about copies and patches.
 #[test]
 fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
