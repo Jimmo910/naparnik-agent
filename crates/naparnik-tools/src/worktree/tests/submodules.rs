@@ -1,6 +1,7 @@
 #![cfg(test)]
 //! A change of a submodule is left out of the patch and named; everything else arrives.
 use super::{Error, Path, PathBuf, Repo, Worktree, apply, finish, fs, git, remove};
+use crate::worktree::submodules::naming_nested;
 
 const LIST: &str = ".gitmodules";
 
@@ -167,6 +168,23 @@ async fn all_nested_repositories_without_a_commit_are_named_at_once() {
         assert_eq!(said.contains("and 2 more"), count == 12, "{said}");
         remove(&wt, &repo.token).await.unwrap();
     }
+}
+
+/// Git has a line or two for each file that it cannot add. Of many, the first are kept with the
+/// causes ahead, and the others counted.
+#[test]
+fn a_long_error_of_git_add_is_cut_short() {
+    let said = |lines: &[String]| match naming_nested(Error::Git(lines.join("\n"))) {
+        Error::Git(message) => message,
+        other => panic!("{other:?}"),
+    };
+    let warnings = (0..3).map(|it| format!("warning: {it}"));
+    let errors = (0..12).map(|it| format!("error: {it}"));
+    let lines: Vec<String> = warnings.chain(errors).collect();
+    let first_errors = lines[3..13].join("\n");
+    assert_eq!(said(&lines), format!("{first_errors}\n... more lines: 5"));
+    // A short one stays as it is.
+    assert_eq!(said(&lines[..10]), lines[..10].join("\n"));
 }
 
 /// With this setting Git shows no change of the submodule at all.

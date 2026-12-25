@@ -271,7 +271,7 @@ fn several_nested_repositories_are_all_named() {
     assert!(two.contains("в каталогах lib/a, lib/b есть"), "{two}");
     assert!(!two.contains("и ещё"), "{two}");
     let many = text::no_worktree(&nested_error(&["lib/a", "lib/b"], 3));
-    assert!(many.contains("lib/a, lib/b и ещё 3 есть"), "{many}");
+    assert!(many.contains("lib/a, lib/b и ещё в 3 есть"), "{many}");
 }
 
 /// A session without a copy works in such a repository, so the message is about copies and patches.

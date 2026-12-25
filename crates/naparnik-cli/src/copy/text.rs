@@ -68,7 +68,7 @@ fn nested_repositories(nested: &Nested) -> String {
     }
     let mut named = sanitize(&nested.shown.join(", ")).into_owned();
     if nested.more > 0 {
-        named.push_str(&format!(" и ещё {}", nested.more));
+        named.push_str(&format!(" и ещё в {}", nested.more));
     }
     format!(
         "в каталогах {named} есть вложенные .git, которые повреждены или в которых нет коммитов, \

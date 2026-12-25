@@ -1,6 +1,8 @@
 //! Which git the program starts itself: for `/diff` and for the copies of a repository.
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::git_place::outside::{Found, Outside};
@@ -86,6 +88,20 @@ fn is_mise(link: &Path, found: &Path) -> bool {
 /// that it has not finished.
 const SHIM_MODES: [&str; 5] = ["exe", "file", "hardlink", "symlink", "incomplete"];
 
+/// More than any of [`SHIM_MODES`] with the end of its line. The rest of a longer file is not read.
+const MARK_BYTES: u64 = 64;
+
+/// Whether the file `mark` has what mise writes there. One that cannot be read may be of mise, and
+/// then its shim must not be started as git.
+fn is_mode_of_mise(mark: &Path) -> bool {
+    let mut mode = Vec::new();
+    let read = File::open(mark).and_then(|file| file.take(MARK_BYTES).read_to_end(&mut mode));
+    read.is_err()
+        || SHIM_MODES
+            .iter()
+            .any(|it| it.as_bytes() == mode.trim_ascii())
+}
+
 /// mise marks its directory of shims with the file `.mode`. An older one has none, but the directory
 /// of the installations is beside it. Other programs keep a `shims` too, without either. The user may
 /// give the directory of mise another name (`shims_dir`): then only the text of the mark tells it from
@@ -97,7 +113,7 @@ fn is_shims_of_mise(dir: &Path) -> bool {
     if is_named {
         return mark.is_file() || dir.with_file_name("installs").is_dir();
     }
-    std::fs::read_to_string(mark).is_ok_and(|mode| SHIM_MODES.contains(&mode.trim()))
+    mark.is_file() && is_mode_of_mise(&mark)
 }
 
 /// Where an installation may have git; the first one there counts. Git for Windows has it in both

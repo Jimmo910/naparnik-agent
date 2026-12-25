@@ -15,7 +15,7 @@ use super::{Error, Result, fields, utf8};
 /// The file that describes the submodules. Its change goes with theirs.
 const LIST: &str = ".gitmodules";
 
-/// Files or directories named in an error.
+/// Files, directories or lines of Git named in an error.
 const NAMED: usize = 10;
 
 /// The index with the flags of its entries.
@@ -106,11 +106,29 @@ pub(super) async fn stage_the_rest(git: &Git<'_>) -> Result<Vec<Submodule>> {
 }
 
 /// The error of `git add` with the directories of nested repositories when they are the cause.
-fn naming_nested(error: Error) -> Error {
-    match &error {
-        Error::Git(message) => Nested::in_message(message).map_or(error, Error::Nested),
-        _ => error,
+/// Otherwise its message, cut short when it is long.
+pub(super) fn naming_nested(error: Error) -> Error {
+    match error {
+        Error::Git(message) => match Nested::in_message(&message) {
+            Some(nested) => Error::Nested(nested),
+            None => Error::Git(shortened(message)),
+        },
+        other => other,
     }
+}
+
+/// `git add` has a line or two for each file that it cannot add. Of a long `message` these are the
+/// first lines and how many more there are. The causes go first: before them may be many warnings.
+fn shortened(message: String) -> String {
+    let count = message.lines().count();
+    if count <= NAMED {
+        return message;
+    }
+    let is_cause = |line: &&str| line.starts_with("error: ") || line.starts_with("fatal: ");
+    let (mut lines, others): (Vec<&str>, Vec<&str>) = message.lines().partition(is_cause);
+    lines.extend(others);
+    lines.truncate(NAMED);
+    format!("{}\n... more lines: {}", lines.join("\n"), count - NAMED)
 }
 
 /// The directories of [`Error::Nested`]: the first of them, and how many there are besides. It is
