@@ -29,9 +29,18 @@ pub(super) const RUN_ROLE: &str = "run: runs commands in the project itself and 
 pub(super) const CODE_ROLE: &str = "code: edits files and runs commands in its own copy of the \
      project (needs a git repository with a commit) and returns a patch: the project stays as it is \
      until apply_agent_patch. Give code agents that work at the same time different files.";
-/// Instead of [`CODE_ROLE`] while the project cannot be copied.
+/// Instead of [`CODE_ROLE`] while the project has no commit to copy.
 pub(super) const NO_CODE_ROLE: &str = "No role edits files here now: that needs a copy of the \
      project, so a git repository with at least one commit.";
+/// Instead of [`CODE_ROLE`] while something else is in the way of a copy.
+pub(super) const NO_COPY_NOW: &str = "No role edits files here now: the project cannot be copied.";
+
+pub(super) fn no_code_role(obstacle: &Error) -> &'static str {
+    match obstacle {
+        Error::NotRepository | Error::NoCommits => NO_CODE_ROLE,
+        _ => NO_COPY_NOW,
+    }
+}
 
 pub(super) const APPLY_DESC: &str = "Applies the patch of a code agent to the project. Use it only \
      when the user wants the changes in the project. A conflict leaves the files unchanged. If the \
@@ -146,19 +155,24 @@ pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> 
     line
 }
 
+/// The roles that work without a copy.
+const OTHER_ROLES: &str = "If no files are to be changed, use role run for commands (needs no git) \
+     or research for reading";
+
 /// Why there is no copy of the project to work in, and what fits instead.
 pub(super) fn no_copy(error: &Error) -> String {
     match error {
-        Error::Untrusted(_) => format!("role code cannot work here: {error}"),
+        // The error ends with the directory.
+        Error::Untrusted(_) => format!("role code cannot work here. {OTHER_ROLES}. {error}"),
         Error::Timeout(limit) => format!(
-            "role code could not create a copy: Git did not finish within {} seconds.",
+            "role code could not create a copy: Git did not finish within {} seconds. It may work \
+             later; if it fails again, tell the user. {OTHER_ROLES}",
             limit.as_secs()
         ),
         _ => format!(
             "role code cannot work here: {}. It works in a copy of the project and needs a git \
              repository with at least one commit (git init and a commit: only if the user wants that). \
-             If no files are to be changed, use role run for commands (needs no git) or research for \
-             reading",
+             {OTHER_ROLES}",
             error.to_string().trim()
         ),
     }
@@ -201,9 +215,9 @@ pub(super) fn patch_failed(why: &str, copy: &Path, project: &Project) -> String 
     };
     let steps = removal_steps(&copy.to_string(), project);
     format!(
-        "The patch could NOT be saved ({why}). The agent's copy is kept at {copy}. Automatic cleanup will leave it there. \
+        "The patch could NOT be saved. The agent's copy is kept at {copy}. Automatic cleanup will leave it there. \
          The changes are only in that copy. Do not remove it yourself. {location} Tell the user about the copy and \
-         the project directory. {steps}"
+         the project directory. {steps} Why the patch was not saved: {why}"
     )
 }
 
@@ -211,7 +225,10 @@ pub(super) fn patch_failed(why: &str, copy: &Path, project: &Project) -> String 
 fn removal_steps(copy: &str, project: &Project) -> String {
     if manual_path(copy, cfg!(windows)) {
         let steps = removal_command("<directory>", project);
-        return format!("{steps} Tell the user to supply this directory manually.\n{copy}");
+        return format!(
+            "The directory for the command: {copy}. The user puts it in place of <directory> \
+             unchanged, quoted by the rules of their shell (cmd or PowerShell). {steps}"
+        );
     }
     removal_command(&format!("\"{copy}\""), project)
 }

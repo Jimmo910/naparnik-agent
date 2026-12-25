@@ -231,7 +231,8 @@ mod tests {
         assert!(check.text.contains("the patch was not applied"));
         let shown = check.display.unwrap();
         assert!(shown.contains("патч не применён"), "{shown}");
-        assert!(shown.contains("git не закончился за 120 с"), "{shown}");
+        let limit = "git не завершил работу за 120 с";
+        assert!(shown.contains(limit), "{shown}");
 
         let write = git_failed(Error::ApplyFailed(Box::new(timeout())), &["a".into()]);
         assert!(write.text.contains("git timed out"));

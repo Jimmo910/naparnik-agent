@@ -104,8 +104,9 @@ fn file(name: &str, workmate: &Catalog) -> Result<Option<Arc<AgentFile>>, Refuse
     Ok(Some(Arc::new(file.clone())))
 }
 
-/// The tool as offered; `code`: whether that role can work here now.
-fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
+/// The tool as offered; `obstacle`: why the role `code` cannot work here now.
+fn spec(obstacle: Option<&worktree::Error>, workmate: &Catalog) -> ToolSpec {
+    let code = obstacle.is_none();
     let (mut names, mut role) = (Vec::new(), Vec::new());
     for offered in Role::ALL {
         if code || offered != Role::Code {
@@ -113,9 +114,7 @@ fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
             role.push(offered.description());
         }
     }
-    if !code {
-        role.push(model_text::NO_CODE_ROLE);
-    }
+    role.extend(obstacle.map(model_text::no_code_role));
     let agents = workmate.agents_section(|role| code || role != Role::Code.name());
     if agents.is_some() {
         role.push(model_text::ROLE_OF_AGENT);
@@ -144,6 +143,7 @@ fn spec(code: bool, workmate: &Catalog) -> ToolSpec {
 pub(super) fn no_copy(error: &worktree::Error) -> ToolOutput {
     let screen = text::no_copy(error);
     let shown = match error {
+        // Whole: a long directory must not cost the command after it.
         worktree::Error::Untrusted(_) => sanitize(&screen).into_owned(),
         _ => paragraph(&sanitize(&screen), FAILURE_CHARS),
     };
@@ -153,12 +153,12 @@ pub(super) fn no_copy(error: &worktree::Error) -> ToolOutput {
 #[async_trait]
 impl Tool for RunAgent {
     fn spec(&self) -> ToolSpec {
-        spec(true, &self.host.workmate)
+        spec(None, &self.host.workmate)
     }
 
     async fn current_spec(&self) -> ToolSpec {
-        let code = self.host.store.obstacle().await.is_none();
-        spec(code, &self.host.workmate)
+        let obstacle = self.host.store.obstacle().await;
+        spec(obstacle.as_ref(), &self.host.workmate)
     }
 
     async fn precheck(&self, args: &Value, _ctx: &ToolContext) -> Option<ToolOutput> {

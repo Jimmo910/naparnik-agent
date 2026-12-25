@@ -58,7 +58,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Cancelled => "прервано".to_owned(),
         Error::Timeout(limit) => {
             format!(
-                "git не закончился за {} {}",
+                "git не завершил работу за {} {}",
                 limit.as_secs(),
                 crate::text::SECONDS_SHORT
             )
@@ -307,55 +307,72 @@ pub(crate) fn manual_path(path: &str, windows: bool) -> bool {
     windows
         && !path
             .chars()
-            .all(|c| c.is_alphanumeric() || " ._-:/\\".contains(c))
+            .all(|c| c.is_alphanumeric() || " ._-:/\\()".contains(c))
 }
 
-/// The directory argument of one or more commands in the same advice.
-pub(crate) fn directory_advice(path: &str, write: impl FnOnce(&str) -> String) -> String {
+/// A directory in the commands of one advice. The advice stays one line: of a failed tool call the
+/// screen shows only the first.
+pub(crate) struct Argument {
+    /// Its place in every command.
+    pub(crate) word: String,
+    /// A whole sentence or more to put before the commands; empty when `word` has the directory.
+    pub(crate) note: String,
+}
+
+/// The directory in double quotes, or a placeholder and a note with the directory.
+pub(crate) fn directory_argument(path: &str) -> Argument {
     if manual_path(path, cfg!(windows)) {
-        format!(
-            "{}\nПри выполнении команды подставьте путь к каталогу вручную.\n{}",
-            write("<каталог>"),
-            sanitize(path)
-        )
+        Argument {
+            word: "<каталог>".to_owned(),
+            note: format!(
+                "Каталог для команды: {}. Подставьте его вместо <каталог> без изменений, в кавычках \
+                 по правилам вашей оболочки (cmd или PowerShell). ",
+                sanitize(path)
+            ),
+        }
     } else {
-        write(&format!("\"{path}\""))
+        Argument {
+            word: format!("\"{path}\""),
+            note: String::new(),
+        }
     }
 }
 
-pub(crate) fn quoted(path: &Path, write: impl FnOnce(&str) -> String) -> String {
+/// [`directory_argument`], in single quotes on Unix.
+pub(crate) fn quoted(path: &Path) -> Argument {
     if cfg!(windows) {
-        directory_advice(&path.to_string_lossy(), write)
+        directory_argument(&path.to_string_lossy())
     } else {
-        write(&format!("'{}'", shown(path).replace('\'', r"'\''")))
+        Argument {
+            word: format!("'{}'", shown(path).replace('\'', r"'\''")),
+            note: String::new(),
+        }
     }
 }
 
 /// Added to [`kept`].
 pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {
-    quoted(root, |root| {
-        let unlock = if locked {
-            format!("git worktree unlock {root}, затем ")
-        } else {
-            String::new()
-        };
-        format!(
-            "Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {root}, \
-             затем git branch -D {branch}",
-            shown(original)
-        )
-    })
+    let Argument { word, note } = quoted(root);
+    let unlock = if locked {
+        format!("git worktree unlock {word}, затем ")
+    } else {
+        String::new()
+    };
+    format!(
+        "{note}Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {word}, \
+         затем git branch -D {branch}",
+        shown(original)
+    )
 }
 
 /// Added to [`kept_for_ignored`]: the branch has no commits of its own, so `-d` is enough.
 pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) -> String {
-    quoted(root, |root| {
-        format!(
-            "Удалить вместе с ними, из каталога {}: git worktree remove --force {root}, \
-             затем git branch -d {branch}",
-            shown(original)
-        )
-    })
+    let Argument { word, note } = quoted(root);
+    format!(
+        "{note}Удалить вместе с ними, из каталога {}: git worktree remove --force {word}, \
+         затем git branch -d {branch}",
+        shown(original)
+    )
 }
 
 pub(super) fn not_removed(root: &Path, error: &Error) -> String {
