@@ -10,7 +10,9 @@ use std::process::Output;
 use std::time::{Duration, SystemTime};
 
 use naparnik_core::sandbox::CommandSandbox;
-use naparnik_tools::git_settings::{KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING};
+use naparnik_tools::git_settings::{
+    KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING,
+};
 
 use super::tests::git;
 use super::{Show, diff_command, diff_text, filter_overrides, output_within, resolve_git, text};
@@ -292,6 +294,19 @@ async fn a_filter_of_the_repository_settings_does_not_run() {
     assert!(mark.exists(), "{}", diff_text(&out));
 }
 
+/// Only microsoft/git would start the program; no git of the tests does.
+#[tokio::test]
+async fn a_repository_with_virtual_files_is_refused() {
+    let r = changed();
+    git(&r.project, &["config", "core.virtualfilesystem", "x"]);
+    let off = CommandSandbox::off();
+    for show in [Show::Patch, Show::Stat, Show::Untracked] {
+        let refused = diff_command(&r.git, &r.project, &off, show).await;
+        let err = refused.expect_err("not refused");
+        assert_eq!(err, text::REPL_DIFF_VIRTUAL_FILES);
+    }
+}
+
 /// More names than git is sure to keep are a refusal.
 #[tokio::test]
 async fn too_many_names_are_refused() {
@@ -452,7 +467,7 @@ async fn a_hook_of_the_repository_settings_does_not_run() {
     }
     touch(3);
     let mark = r.mark("control");
-    let options = ["-c", "core.hooksPath=/dev/null"];
+    let options = ["-c", NO_HOOKS_SETTING];
     let out = r.bare_diff(&options, &[], &mark).await;
     assert!(out.status.success(), "{}", diff_text(&out));
     if !mark.exists() {

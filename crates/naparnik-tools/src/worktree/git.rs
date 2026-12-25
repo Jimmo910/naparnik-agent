@@ -1,6 +1,9 @@
 //! One launch path for all Git commands. Only explicit environment entries reach Git.
-use super::{Error, Result, fields, utf8};
+mod settings;
+
+use super::{Error, Result, utf8};
 use crate::command::git_output;
+use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV};
 use naparnik_core::config::{EnvSource, SystemEnv};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +18,7 @@ pub(super) struct Git<'a> {
     /// For each command.
     pub timeout: Duration,
     program: PathBuf,
+    /// For `-c`, after [`settings::fixed`]. Without them Git reads the settings of the user.
     settings: Option<Vec<String>>,
     cancel: &'a CancellationToken,
 }
@@ -49,7 +53,8 @@ impl<'a> Git<'a> {
             program: executable(&path, &project.canonicalize()?)?,
             cancel,
         };
-        git.settings = Some(git.preferences().await?);
+        let own = settings::of(&git.run(&LIST_SETTINGS).await?)?;
+        git.settings = Some(own.clone());
         match git.line(&["rev-parse", "--is-bare-repository"]).await {
             Ok(value) if value == "true" => return Err(Error::Bare),
             Err(Error::Git(_)) => return Err(Error::NotRepository),
@@ -58,37 +63,9 @@ impl<'a> Git<'a> {
             }
         }
         git.root = git.line(&["rev-parse", "--show-toplevel"]).await?.into();
-        // Checkout and staging can run repository-defined filter drivers.
-        let keys = git
-            .run(&["config", "--null", "--name-only", "--list"])
-            .await?;
-        if fields(&keys).any(|key| key.starts_with(b"filter.")) {
-            return Err(Error::Git("unsupported repository filter driver".into()));
-        }
+        // Only now something is done with the files.
+        settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
         Ok(git)
-    }
-
-    // Read only data settings. Preserve Git's precedence without promoting a
-    // repository's own safe.directory to a trusted command-line setting.
-    async fn preferences(&self) -> Result<Vec<String>> {
-        let keys = r"^(core\.(autocrlf|eol|safecrlf|excludesfile|attributesfile|longpaths)|safe\.directory)$";
-        let bytes = self
-            .run(&["config", "--null", "--show-scope", "--get-regexp", keys])
-            .await?;
-        let mut items = fields(&bytes);
-        let mut settings = Vec::new();
-        while let Some(scope) = items.next() {
-            let entry = utf8(
-                items
-                    .next()
-                    .ok_or_else(|| Error::Git("missing config entry".into()))?,
-            )?;
-            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-            if key != "safe.directory" || matches!(scope, b"system" | b"global") {
-                settings.push(format!("{key}={value}"));
-            }
-        }
-        Ok(settings)
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {
@@ -137,8 +114,7 @@ impl<'a> Git<'a> {
 
     async fn execute(&self, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
         let output = self.launch(args, input).await?;
-        // config --get-regexp exits 1 when no preferences match.
-        if output.status.success() || (self.settings.is_none() && output.status.code() == Some(1)) {
+        if output.status.success() {
             Ok(output.stdout)
         } else {
             Err(failure(&output.stderr))
@@ -164,20 +140,10 @@ impl<'a> Git<'a> {
                 cmd.env(key, value);
             }
         }
-        if let Some(settings) = &self.settings {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
-            for setting in settings {
-                cmd.args(["-c", setting]);
-            }
-        }
-        cmd.envs([
+        // A partial clone would fetch missing objects by the settings of the project
+        // (`core.sshCommand`), also before it is trusted.
+        cmd.envs(NO_FETCH_ENV).envs([
             ("GIT_TERMINAL_PROMPT", "0"),
-            // A partial clone would fetch missing objects by the settings of the project
-            // (`core.sshCommand`), also before it is trusted. Git before 2.45.1 may know only the
-            // second.
-            ("GIT_NO_LAZY_FETCH", "1"),
-            ("GIT_ALLOW_PROTOCOL", "none"),
             ("GIT_EDITOR", "false"),
             ("LC_ALL", "C"),
             ("GIT_AUTHOR_NAME", "Naparnik"),
@@ -189,25 +155,21 @@ impl<'a> Git<'a> {
             cmd.env("GIT_INDEX_FILE", index);
         }
         cmd.args(["--no-pager", "--no-optional-locks"]);
-        for setting in [
-            "core.hooksPath=/dev/null",
-            "core.fsmonitor=false",
-            // Otherwise Git takes the files of a new copy for unchanged for ever.
-            "core.ignoreStat=false",
-            "core.quotePath=false",
-            "submodule.recurse=false",
-            "maintenance.auto=false",
-            "gc.auto=0",
-            "apply.ignoreWhitespace=no",
-        ] {
+        for setting in settings::fixed() {
             cmd.args(["-c", setting]);
         }
-        #[cfg(windows)]
-        cmd.args(["-c", "core.longpaths=true"]);
+        if let Some(settings) = &self.settings {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            for setting in settings {
+                cmd.args(["-c", setting]);
+            }
+        }
         cmd.args(args);
         // On Windows this waits for all that Git has started, not for Git alone. Nothing of it goes on
         // after Git here: hooks, fsmonitor, maintenance and gc are off, no protocol is allowed, and
-        // `open` refuses filter drivers. What is switched on above must end with Git too.
+        // `open` refuses filter drivers. What Git starts has the same variables and settings, and
+        // `open` has checked that Git takes them all. What is switched on above must end with Git too.
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(Error::Cancelled),
@@ -227,7 +189,12 @@ fn input(bytes: &[u8]) -> Result<Stdio> {
 
 fn failure(stderr: &[u8]) -> Error {
     let message = String::from_utf8_lossy(stderr);
-    let lazy = ["from promisor remote", "lazy fetching disabled"];
+    // The last one is what `git fetch` says when Git does not know the variables against it.
+    let lazy = [
+        "from promisor remote",
+        "lazy fetching disabled",
+        "fetch.parallel cannot be negative",
+    ];
     if lazy.iter().any(|sign| message.contains(sign)) {
         return Error::MissingObjects;
     }

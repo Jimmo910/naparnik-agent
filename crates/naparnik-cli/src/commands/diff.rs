@@ -31,7 +31,8 @@
 //! settings of the repository (`core.sshCommand`, a credential helper). [`DIFF_ENV`] switches
 //! that off, and for a git before 2.45.1, which may not know `GIT_NO_LAZY_FETCH`, a value of
 //! `fetch.parallel` that `git fetch` refuses ends it before it connects anywhere. What git starts
-//! gets these variables and options too ([`KEEP_ENV_SETTING`]).
+//! gets these variables and options too ([`FIXED_SETTINGS`]). A repository that sets
+//! `core.virtualfilesystem`, a program of microsoft/git, is refused.
 //!
 //! On top of that, when the session's sandbox is active git runs under
 //! it, like a command of the model; without the sandbox `/diff` first asks `git rev-parse
@@ -49,26 +50,14 @@ use naparnik_core::display::sanitize;
 use naparnik_core::sandbox::{CommandSandbox, Prepared};
 use naparnik_tools::command::git_output;
 use naparnik_tools::git_settings::{
-    KEEP_ENV_SETTING, LIST_SETTINGS, NO_FETCH_ENV, NO_FETCH_SETTING, SettingsError, check_in_force,
-    check_length, switched_off,
+    FIXED_SETTINGS, LIST_SETTINGS, NO_FETCH_ENV, SettingsError, check_in_force, check_length,
+    switched_off,
 };
 
 mod text;
 
-/// The arguments of `git` for `/diff`, in this order ([`filter_overrides`] go between the
-/// [`GIT_OPTIONS`] and `diff`).
-pub const DIFF_ARGS: [&str; 16] = [
-    "--no-optional-locks",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "safe.bareRepository=explicit",
-    "-c",
-    NO_FETCH_SETTING,
-    "-c",
-    KEEP_ENV_SETTING,
+/// The subcommand of the summary.
+const STAT_ARGS: [&str; 5] = [
     "diff",
     "--stat",
     "--no-ext-diff",
@@ -76,8 +65,8 @@ pub const DIFF_ARGS: [&str; 16] = [
     "--ignore-submodules=all",
 ];
 
-/// The subcommand of the patch, in place of the last five of [`DIFF_ARGS`]; names of files are
-/// left as they are (not octal), the headers do not depend on the user's prefixes.
+/// The subcommand of the patch; names of files are left as they are (not octal), the headers do not
+/// depend on the user's prefixes.
 const PATCH_ARGS: [&str; 9] = [
     "-c",
     "core.quotePath=false",
@@ -163,24 +152,20 @@ pub fn resolve_git(
     Err(text::REPL_DIFF_NO_GIT.to_owned())
 }
 
-/// The options before the subcommand of every git call of `/diff` (the first eleven of
-/// [`DIFF_ARGS`]). `safe.bareRepository=explicit`: git does not take a directory
-/// for a bare repository unless told so, so a bare repository a command planted at the project
-/// root (its `config` naming programs) is refused, not used. [`NO_FETCH_SETTING`]: nothing is
-/// fetched. [`KEEP_ENV_SETTING`]: what git starts gets the same environment.
-const GIT_OPTIONS: [&str; 11] = [
-    "--no-optional-locks",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "safe.bareRepository=explicit",
-    "-c",
-    NO_FETCH_SETTING,
-    "-c",
-    KEEP_ENV_SETTING,
-];
+/// The settings of every git call of `/diff`. `safe.bareRepository=explicit`: git does not take a
+/// directory for a bare repository unless told so, so a bare repository a command planted at the
+/// project root (its `config` naming programs) is refused, not used.
+fn fixed_settings<'a>() -> impl Iterator<Item = &'a str> {
+    FIXED_SETTINGS
+        .into_iter()
+        .chain(["safe.bareRepository=explicit"])
+}
+
+/// The options before the subcommand of every git call of `/diff` ([`filter_overrides`] go between
+/// them and the subcommand).
+fn git_options() -> impl Iterator<Item = &'static str> {
+    std::iter::once("--no-optional-locks").chain(fixed_settings().flat_map(|it| ["-c", it]))
+}
 
 /// How much of a name or a setting a message shows, in characters.
 const SHOWN_NAME: usize = 200;
@@ -236,14 +221,13 @@ fn wrapped_command(
 
 /// The plain `git` argument list of `/diff` with `overrides` ([`filter_overrides`]).
 fn diff_argv(git: &Path, overrides: &[String], show: Show) -> Vec<String> {
-    let (options, stat) = DIFF_ARGS.split_at(GIT_OPTIONS.len());
     let diff: &[&str] = match show {
-        Show::Stat => stat,
+        Show::Stat => &STAT_ARGS,
         Show::Patch => &PATCH_ARGS,
         Show::Untracked => &UNTRACKED_ARGS,
     };
     std::iter::once(git.display().to_string())
-        .chain(options.iter().map(|a| (*a).to_owned()))
+        .chain(git_options().map(str::to_owned))
         .chain(overrides.iter().cloned())
         .chain(diff.iter().map(|a| (*a).to_owned()))
         .collect()
@@ -322,7 +306,7 @@ pub fn overrides_command(
     overrides: &[String],
 ) -> Result<tokio::process::Command, String> {
     let argv: Vec<String> = std::iter::once(git.display().to_string())
-        .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
+        .chain(git_options().map(str::to_owned))
         .chain(overrides.iter().cloned())
         .chain(LIST_SETTINGS.map(str::to_owned))
         .collect();
@@ -345,19 +329,17 @@ fn parse_overrides(output: &Output) -> Result<Vec<String>, String> {
     Ok(overrides)
 }
 
-/// Whether a git started with `overrides` has taken them and [`GIT_OPTIONS`], from what `git config`
-/// printed with the same options.
+/// Whether a git started with `overrides` has taken them and [`fixed_settings`], from what
+/// `git config` printed with the same options.
 fn check_overrides(output: &Output, overrides: &[String]) -> Result<(), String> {
     check_in_force(listing(output)?, settings_with(overrides)).map_err(|error| refusal(&error))
 }
 
-/// The settings of all the `-c` options of a git with `overrides`: of the options only they have a
-/// `=`.
+/// The settings of all the `-c` options of a git with `overrides`: only they have a `=` there.
+/// `core.quotePath` of [`PATCH_ARGS`] is not among them: it only changes how names are shown.
 fn settings_with(overrides: &[String]) -> impl Iterator<Item = &str> {
-    let options = GIT_OPTIONS.into_iter();
-    options
-        .chain(overrides.iter().map(String::as_str))
-        .filter(|it| it.contains('='))
+    let overrides = overrides.iter().map(String::as_str);
+    fixed_settings().chain(overrides.filter(|it| it.contains('=')))
 }
 
 /// The list `git config` printed, or the message about one that failed.
@@ -380,7 +362,11 @@ fn refusal(error: &SettingsError) -> String {
         format!("{message} {}", sanitize(&name))
     };
     match error {
-        SettingsError::Name(name) => naming(text::REPL_DIFF_BAD_NAME, name),
+        // `/diff` refuses only the filters it cannot switch off.
+        SettingsError::Name(name) | SettingsError::Filter(name) => {
+            naming(text::REPL_DIFF_BAD_NAME, name)
+        }
+        SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
         SettingsError::TooLong => text::REPL_DIFF_TOO_MANY_NAMES.to_owned(),
         SettingsError::NotInForce(setting) => naming(text::REPL_DIFF_NOT_IN_FORCE, setting),
@@ -431,7 +417,7 @@ pub async fn start(
 /// a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
 pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
     let argv: Vec<String> = std::iter::once(git.display().to_string())
-        .chain(GIT_OPTIONS.iter().map(|a| (*a).to_owned()))
+        .chain(git_options().map(str::to_owned))
         .chain(["rev-parse", "--git-common-dir"].map(str::to_owned))
         .collect();
     let cmd = git_command(&argv, root, |_| false);
@@ -593,7 +579,7 @@ pub fn diff_text(output: &std::process::Output) -> String {
     )
 }
 
-/// Whether `line` is what `git fetch` says about [`NO_FETCH_SETTING`]: "fatal: fetch.parallel cannot
+/// Whether `line` is what `git fetch` says about the value it is given: "fatal: fetch.parallel cannot
 /// be negative", all but the key in the user's language. A file may have the same name.
 fn refuses_to_fetch(line: &str) -> bool {
     line.split_once(": ")
@@ -641,7 +627,11 @@ mod tests {
 
     #[test]
     fn the_command_has_the_exact_arguments_and_environment() {
-        assert_eq!(GIT_OPTIONS, DIFF_ARGS[..GIT_OPTIONS.len()]);
+        let hooks = if cfg!(windows) {
+            "core.hooksPath=C:/<none>"
+        } else {
+            "core.hooksPath=/dev/null"
+        };
         let overrides = ["-c".to_owned(), "filter.x.clean=".to_owned()];
         let cmd = plain_diff_command(
             Path::new("/usr/bin/git"),
@@ -659,13 +649,17 @@ mod tests {
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
-                "core.hooksPath=/dev/null",
+                "core.useBuiltinFSMonitor=false",
                 "-c",
-                "safe.bareRepository=explicit",
+                hooks,
                 "-c",
                 "fetch.parallel=-1",
                 "-c",
                 "core.unsetenvvars=PERL5LIB",
+                "-c",
+                "core.useGvfsHelper=false",
+                "-c",
+                "safe.bareRepository=explicit",
                 "-c",
                 "filter.x.clean=",
                 "diff",
@@ -703,7 +697,7 @@ mod tests {
         ] {
             let argv = diff_argv(Path::new("/usr/bin/git"), &overrides, show);
             let want: Vec<&str> = std::iter::once("/usr/bin/git")
-                .chain(GIT_OPTIONS)
+                .chain(git_options())
                 .chain(["-c", "filter.x.clean="])
                 .chain(rest.iter().copied())
                 .collect();

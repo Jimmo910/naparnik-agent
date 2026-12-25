@@ -8,6 +8,7 @@ mod submodules;
 #[cfg(test)]
 mod tests;
 
+use crate::git_settings::SettingsError;
 use git::{Git, Step};
 pub use litter::Litter;
 use std::fs;
@@ -55,6 +56,9 @@ pub enum Error {
     Cancelled,
     #[error("git timed out")]
     Timeout,
+    /// Git could not be kept from starting the programs its settings name.
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
     #[error("git: {0}")]
     Git(String),
     #[error("patch does not apply: {0}")]
@@ -244,14 +248,7 @@ pub async fn create(
         .and_then(|s| s.to_str())
         .ok_or(Error::Ownership)?
         .to_owned();
-    let added = {
-        let _one_at_a_time = REGISTRATIONS.lock().await;
-        git.run(&[
-            "worktree", "add", "--detach", "--lock", "--reason", &id, path, &base,
-        ])
-        .await
-    };
-    if let Err(err) = added {
+    if let Err(err) = check_out(&git, path, &id, &base, cancel).await {
         // An interrupted Git can leave a locked registration even without a checkout.
         drop(dir);
         let cleanup = CancellationToken::new();
@@ -273,6 +270,26 @@ pub async fn create(
         return Err(error.into());
     }
     Ok(wt)
+}
+
+/// Registers the copy `id` at `path`, locked with its id, and writes the files of `base` into it. That
+/// is done by a Git opened in the copy: a part of the settings may hold only there, and
+/// [`Git::open`] looks at those that hold.
+async fn check_out(
+    git: &Git<'_>,
+    path: &str,
+    id: &str,
+    base: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let add = ["worktree", "add", "--no-checkout", "--detach"];
+    let locked = ["--lock", "--reason", id, path, base];
+    {
+        let _one_at_a_time = REGISTRATIONS.lock().await;
+        git.run(&[add.as_slice(), &locked].concat()).await?;
+    }
+    let copy = named::open_copy(Path::new(path), cancel).await?;
+    copy.run(&["reset", "--hard", "--quiet"]).await.map(|_| ())
 }
 
 /// Git does not track empty directories or directories containing only local files: the project

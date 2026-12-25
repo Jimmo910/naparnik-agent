@@ -494,6 +494,7 @@ async fn later_edit_in_same_file_survives_and_empty_project_exists() {
 mod arrival;
 mod litter;
 mod named;
+mod programs;
 mod settings;
 mod submodules;
 

@@ -57,7 +57,8 @@ impl Work {
                 lines.push(model_text::patch(record));
             }
             Saved::Failed(why, copy) => {
-                lines.push(model_text::patch_failed(why, &copy.display().to_string()));
+                let (why, copy) = (why.to_string(), copy.display().to_string());
+                lines.push(model_text::patch_failed(&why, &copy));
             }
         }
         if !self.submodules.is_empty() {

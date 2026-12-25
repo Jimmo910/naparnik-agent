@@ -45,7 +45,7 @@ pub(super) enum Saved {
     Empty,
     Patch(Record),
     /// The patch could not be saved: why and where the copy is.
-    Failed(String, PathBuf),
+    Failed(worktree::Error, PathBuf),
 }
 
 /// The top of the repository of `project`, whose copy is `tree`.
@@ -107,12 +107,12 @@ impl Workspace {
             Ok(saved) => {
                 if let Err(e) = worktree::remove(&self.tree, &Default::default()).await {
                     ctx.emit(Event::Warning {
-                        message: text::copy_left(self.tree.root(), &e.to_string()),
+                        message: text::copy_left(self.tree.root(), &e),
                     });
                 }
                 saved
             }
-            Err(e) => Saved::Failed(e.to_string(), self.tree.root().to_owned()),
+            Err(e) => Saved::Failed(e, self.tree.root().to_owned()),
         };
         if *status == Status::Stopped && !submodules.is_empty() {
             ctx.emit(Event::Warning {

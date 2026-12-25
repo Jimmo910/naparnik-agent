@@ -22,6 +22,9 @@ pub const REPL_DIFF_BAD_LISTING: &str =
     "/diff не показывает изменения: не удалось разобрать список настроек от git config";
 pub const REPL_DIFF_TOO_MANY_NAMES: &str = "/diff не показывает изменения: в настройках git \
      слишком много фильтров и хуков или у них слишком длинные имена, и отключить их все не получится";
+pub const REPL_DIFF_VIRTUAL_FILES: &str = "/diff не показывает изменения: в настройках репозитория \
+     есть core.virtualfilesystem. Это программа, которую запускает git от Microsoft, а /diff не \
+     запускает программы из настроек репозитория";
 /// Followed by the setting.
 pub const REPL_DIFF_NOT_IN_FORCE: &str =
     "/diff не показывает изменения: git не принял настройку, с которой /diff его запускает:";

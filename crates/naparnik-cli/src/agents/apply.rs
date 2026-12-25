@@ -72,7 +72,8 @@ fn git_failed(error: Error) -> ToolOutput {
         }
         Error::Partial(why) => ToolOutput::error(model_text::partly_applied(&why))
             .with_display(text::partly_applied(&why)),
-        other => ToolOutput::error(model_text::not_applied(&other.to_string())),
+        other => ToolOutput::error(model_text::not_applied(&other.to_string()))
+            .with_display(text::not_applied(&other)),
     }
 }
 

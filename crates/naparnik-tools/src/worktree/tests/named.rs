@@ -290,10 +290,8 @@ async fn a_branch_of_somebody_else_survives_a_failed_start() {
     assert!(matches!(refused, Err(Error::Branch(_))));
 }
 
-/// The files of a partial clone are not fetched, though the remote is there.
-#[tokio::test]
-async fn missing_objects_are_an_error_and_are_not_fetched() {
-    let repo = Repo::new();
+/// A clone of `repo` with its commits and directories, but not the contents of its files.
+pub(super) fn partial_clone(repo: &Repo) -> PathBuf {
     let clone = repo.root.parent().unwrap().join("clone");
     let mut args = vec!["clone", "-q", "--no-checkout", "--no-local"];
     // Not in the settings of the repository: on macOS git does not find them there when the path has
@@ -303,6 +301,14 @@ async fn missing_objects_are_an_error_and_are_not_fetched() {
     git(&repo.root, &args);
     let missing = ["rev-list", "--objects", "--all", "--missing=print"];
     assert!(git(&clone, &missing).contains(&b'?'));
+    clone
+}
+
+/// The files of a partial clone are not fetched, though the remote is there.
+#[tokio::test]
+async fn missing_objects_are_an_error_and_are_not_fetched() {
+    let repo = Repo::new();
+    let clone = partial_clone(&repo);
     let url = repo.root.to_str().unwrap();
     git(&clone, &["remote", "set-url", "origin", url]);
     let copy = find(&clone, &clone, &repo.parent, "fix").await.unwrap();

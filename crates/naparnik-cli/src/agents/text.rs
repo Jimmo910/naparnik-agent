@@ -68,10 +68,11 @@ pub(super) fn no_copy(error: &Error) -> String {
     format!("агенту с ролью code нужна копия проекта через git: {why}")
 }
 
-pub(super) fn copy_left(copy: &Path, why: &str) -> String {
+pub(super) fn copy_left(copy: &Path, error: &Error) -> String {
     format!(
-        "копия проекта {} не удалена ({why}), она будет удалена при следующем запуске",
-        copy.display()
+        "копия проекта {} не удалена ({}), она будет удалена при следующем запуске",
+        copy.display(),
+        no_worktree(error)
     )
 }
 
@@ -117,8 +118,14 @@ pub(super) fn patch(record: &Record) -> String {
     )
 }
 
-pub(super) fn patch_failed(why: &str, copy: &str) -> String {
+pub(super) fn patch_failed(error: &Error, copy: &str) -> String {
+    let why = no_worktree(error);
     format!("патч не сохранён: {why}; копия проекта останется до следующего запуска: {copy}")
+}
+
+/// Git did not get as far as the files of the patch.
+pub(super) fn not_applied(error: &Error) -> String {
+    format!("патч не применён: {}", no_worktree(error))
 }
 
 pub(super) fn submodules(names: &[String]) -> String {

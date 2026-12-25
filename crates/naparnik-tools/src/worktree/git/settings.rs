@@ -1,0 +1,107 @@
+//! The `-c` settings of the Git for copies. It does not read the settings of the user: those a copy
+//! needs are passed to it. No filter works in a copy. A filter of the repository is a refusal:
+//! without it Git would write other files into the copy, and other contents into its commits and
+//! patches, than the user has.
+use crate::git_settings::{
+    Entry, FIXED_SETTINGS, SettingsError, check_in_force, check_length, entries, switched_off,
+};
+use crate::worktree::{Result, utf8};
+
+/// Besides [`FIXED_SETTINGS`].
+const OWN_SETTINGS: [&str; 7] = [
+    // Otherwise Git takes the files of a new copy for unchanged for ever.
+    "core.ignoreStat=false",
+    "core.quotePath=false",
+    "submodule.recurse=false",
+    "maintenance.auto=false",
+    "gc.auto=0",
+    "apply.ignoreWhitespace=no",
+    // Only Windows reads it.
+    "core.longpaths=true",
+];
+
+/// What a copy needs of the settings of the user, unless the repository sets it too.
+const PREFERENCES: [&[u8]; 5] = [
+    b"core.autocrlf",
+    b"core.eol",
+    b"core.safecrlf",
+    b"core.excludesfile",
+    b"core.attributesfile",
+];
+
+/// Git takes it from the user alone.
+const TRUSTED: &[u8] = b"safe.directory";
+
+/// Those of every Git, before any others.
+pub(super) fn fixed<'a>() -> impl Iterator<Item = &'a str> {
+    FIXED_SETTINGS.into_iter().chain(OWN_SETTINGS)
+}
+
+/// Those after [`fixed`], from a list with the settings of the user.
+pub(super) fn of(listing: &[u8]) -> Result<Vec<String>> {
+    let listed = entries(listing)?;
+    refuse_filters(listed.iter().filter(|it| !it.of_user()))?;
+    let mut settings = switched_off(listing)?;
+    settings.retain(|it| is_hook(it));
+    settings.extend(preferences(&listed)?);
+    check_length(fixed().chain(settings.iter().map(String::as_str)))?;
+    Ok(settings)
+}
+
+/// Whether Git has taken [`fixed`] and the hooks of `settings`, from the list of a Git with them all.
+pub(super) fn check(listing: &[u8], settings: &[String]) -> Result<()> {
+    refuse_filters(entries(listing)?.iter())?;
+    let hooks = settings.iter().map(String::as_str).filter(|it| is_hook(it));
+    Ok(check_in_force(listing, fixed().chain(hooks))?)
+}
+
+fn is_hook(setting: &str) -> bool {
+    setting.starts_with("hook.")
+}
+
+fn refuse_filters<'a, 'b: 'a>(mut listed: impl Iterator<Item = &'a Entry<'b>>) -> Result<()> {
+    let Some(filter) = listed.find(|it| it.key().starts_with(b"filter.")) else {
+        return Ok(());
+    };
+    let name = filter.driver().unwrap_or(filter.key());
+    let name = String::from_utf8_lossy(name).into_owned();
+    Err(SettingsError::Filter(name).into())
+}
+
+/// A value of the repository is not passed on: Git reads it itself, and it takes no room here.
+fn preferences(listed: &[Entry<'_>]) -> Result<Vec<String>> {
+    let mut settings = Vec::new();
+    for key in PREFERENCES {
+        let last = listed.iter().rfind(|it| it.key() == key);
+        if let Some(entry) = last.filter(|it| it.of_user()) {
+            settings.push(setting(key, entry.value().unwrap_or(b"true"))?);
+        }
+    }
+    for value in trusted(listed) {
+        settings.push(setting(TRUSTED, value)?);
+    }
+    Ok(settings)
+}
+
+/// The directories the user trusts, each once. An empty value takes back those before it.
+fn trusted<'a>(listed: &[Entry<'a>]) -> Vec<&'a [u8]> {
+    let mut directories = Vec::new();
+    for entry in listed {
+        if !entry.of_user() || entry.key() != TRUSTED {
+            continue;
+        }
+        match entry.value() {
+            None | Some(b"") => directories.clear(),
+            Some(value) if directories.contains(&value) => {}
+            Some(value) => directories.push(value),
+        }
+    }
+    directories
+}
+
+fn setting(key: &[u8], value: &[u8]) -> Result<String> {
+    Ok(format!("{}={}", utf8(key)?, utf8(value)?))
+}
+
+#[cfg(test)]
+mod tests;
