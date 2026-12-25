@@ -75,7 +75,10 @@ async fn a_git_directory_that_commands_may_write_is_refused() {
     let repo = Repo::new();
     let store = repo.move_git("store");
     repo.write_git(&format!("gitdir: {}\n", written(&store)));
-    let closed = [store.parent().unwrap().to_owned()];
+    let closed = Closed {
+        writable: vec![store.parent().unwrap().to_owned()],
+        original: None,
+    };
     let made = crate::worktree::create(&repo.root, &repo.parent, &closed, &repo.token).await;
     let refused = matches!(&made, Err(Error::Settings(error)) if is_elsewhere(error, &store));
     assert!(refused, "{made:?}");

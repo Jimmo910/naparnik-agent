@@ -641,9 +641,11 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     let store = store::Store::new(&data, SESSION, &session, &root, off);
     let copy = store.copy().await.unwrap();
     // For the sweep too, no git is taken from the original.
-    assert_eq!(store.closed(), std::slice::from_ref(&root));
+    let mut closed = store.closed();
+    assert_eq!(closed.original.as_ref(), Some(&root));
+    closed.writable.push(std::env::temp_dir());
     let kept = store::closed_of(&data.join("agents").join(SESSION));
-    assert_eq!(kept, [root.clone(), std::env::temp_dir()]);
+    assert_eq!(kept, closed);
     let locked = || git(&root, &["worktree", "list", "--porcelain"]).contains("\nlocked naparnik-");
     assert!(locked());
     drop(store);

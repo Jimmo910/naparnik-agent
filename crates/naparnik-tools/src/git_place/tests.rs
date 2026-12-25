@@ -32,7 +32,8 @@ impl Place {
 
     fn check(&self, git_dir: &Path, common_dir: &Path) -> Result<(), SettingsError> {
         let writable = [self.base.join("open"), self.base.join("missing")];
-        check(&self.base.join("top"), git_dir, common_dir, &writable)
+        let top = self.base.join("top");
+        check(&top, git_dir, common_dir, &writable, &[])
     }
 
     /// [`Self::check`] for one directory with everything.
@@ -152,25 +153,73 @@ mod links {
     }
 }
 
-/// Canonical paths, as Windows gives them for every spelling of a place.
 #[cfg(windows)]
-#[test]
-fn a_network_drive_is_near_only_for_a_project_on_it() {
-    let disk = Path::new(r"\\?\C:\work\project");
-    let near = |path: &str, project: &Path| is_near(Path::new(path), project);
-    assert!(near(r"\\?\D:\store", disk) && near(r"C:\store", disk));
-    for path in [
-        r"\\?\UNC\server\share\store",
-        r"\\server\share\store",
-        r"\\.\pipe\store",
-        r"\\?\GLOBALROOT\Device\Mup\server\share",
-    ] {
-        assert!(!near(path, disk), "{path}");
+mod network {
+    use super::*;
+
+    /// Canonical paths, as Windows gives them for every spelling of a place.
+    #[test]
+    fn a_network_drive_is_near_only_for_a_project_on_it() {
+        let near = |path: &str, projects: &[&str]| {
+            let projects: Vec<PathBuf> = projects.iter().map(PathBuf::from).collect();
+            is_near(Path::new(path), &projects)
+        };
+        let disk = r"\\?\C:\work\project";
+        assert!(near(r"\\?\D:\store", &[disk]) && near(r"C:\store", &[disk]));
+        for path in [
+            r"\\?\UNC\server\share\store",
+            r"\\server\share\store",
+            r"\\.\pipe\store",
+            r"\\?\GLOBALROOT\Device\Mup\server\share",
+        ] {
+            assert!(!near(path, &[disk]) && !near(path, &[]), "{path}");
+        }
+        let shared = r"\\?\UNC\server\share\project";
+        // The second: a session in a local copy of a project on the network drive.
+        for projects in [&[shared][..], &[disk, shared]] {
+            assert!(near(r"\\?\UNC\Server\Share\store", projects));
+            assert!(near(r"\\?\C:\store", projects));
+            for path in [r"\\?\UNC\server\other\store", r"\\?\UNC\else\share\store"] {
+                assert!(!near(path, projects), "{path}");
+            }
+        }
     }
-    let shared = Path::new(r"\\?\UNC\server\share\project");
-    assert!(near(r"\\?\UNC\Server\Share\store", shared));
-    assert!(near(r"\\?\C:\store", shared));
-    for path in [r"\\?\UNC\server\other\store", r"\\?\UNC\else\share\store"] {
-        assert!(!near(path, shared), "{path}");
+
+    /// `path`, a canonical one on a disk of this computer, through the network: Windows shares each
+    /// disk with administrators.
+    fn shared(path: &Path) -> PathBuf {
+        let path = path.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let (disk, rest) = path.split_once(':').unwrap();
+        PathBuf::from([r"\\localhost\", disk, "$", rest].concat())
+    }
+
+    /// The copy is on a disk of this computer, its settings are in the project on a network drive.
+    #[test]
+    fn a_local_copy_may_have_its_settings_on_the_network_drive_of_the_project() {
+        let place = Place::new();
+        let copy = place.dir("copy");
+        let project = shared(&place.base.join("top"));
+        if !project.is_dir() {
+            // Not an administrator. The runners of CI are.
+            assert!(std::env::var_os("CI").is_none(), "{}", project.display());
+            eprintln!("skipped: no {}", project.display());
+            return;
+        }
+        let local = place.dir("top/.git/worktrees/copy");
+        fs::write(local.join("commondir"), "../..\n").unwrap();
+        let common = project.join(".git");
+        let own = common.join("worktrees").join("copy");
+        fs::write(copy.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+
+        let writable = [place.base.join("open")];
+        let in_project = |projects: &[PathBuf]| check(&copy, &own, &common, &writable, projects);
+        assert_eq!(in_project(std::slice::from_ref(&project)), Ok(()));
+        // A session in a copy.
+        assert_eq!(in_project(&[copy.clone(), project]), Ok(()));
+        let refused = Err(SettingsError::Network(common.canonicalize().unwrap()));
+        assert_eq!(in_project(&[place.base.join("other")]), refused);
+        // What git calls the top is not the project.
+        let (top, project) = (shared(&copy), [copy.clone()]);
+        assert_eq!(check(&top, &own, &common, &writable, &project), refused);
     }
 }

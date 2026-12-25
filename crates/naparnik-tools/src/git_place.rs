@@ -17,8 +17,10 @@ const INNER: [&str; 2] = ["modules", "worktrees"];
 
 /// Checks the places of the settings that git reads for the work tree `top`: `git_dir` and
 /// `common_dir` are the answers of `rev-parse --absolute-git-dir` and `--git-common-dir`. Commands may
-/// write `top` and `writable`. What is refused:
-/// - a directory on a network drive, unless the project itself is there;
+/// write `top` and `writable`. `projects`: the project of the user and, when that is a copy, its
+/// original. `top` may be a copy on another disk, and it is what git says, so it does not count as
+/// one. What is refused:
+/// - a directory on a network drive, unless one of `projects` is there;
 /// - a directory that commands may write, except a `.git` (of `top` only its own);
 /// - a common directory that is not the one of a linked worktree (`<common>/worktrees/<name>`);
 /// - a link in place of a file with settings, and one that commands may replace on the way there.
@@ -27,17 +29,22 @@ pub fn check(
     git_dir: &Path,
     common_dir: &Path,
     writable: &[PathBuf],
+    projects: &[PathBuf],
 ) -> Result<(), SettingsError> {
     let real = |path: &Path| path.canonicalize().map_err(|_| elsewhere(path));
     let (top, git_dir, common_dir) = (real(top)?, real(git_dir)?, real(common_dir)?);
-    let writable = writable.iter().map(|dir| dir.canonicalize());
+    // Nothing lies in one that is not there.
+    let present = |dirs: &[PathBuf]| -> Vec<PathBuf> {
+        let dirs = dirs.iter().map(|dir| dir.canonicalize());
+        dirs.filter_map(Result::ok).collect()
+    };
     let open = Open {
         top: &top,
-        // Nothing lies in one that is not there.
-        writable: writable.filter_map(Result::ok).collect(),
+        writable: present(writable),
     };
+    let projects = present(projects);
     for dir in [&common_dir, &git_dir] {
-        if !is_near(dir, &top) {
+        if !is_near(dir, &projects) {
             return Err(SettingsError::Network(dir.clone()));
         }
         if !open.keeps(dir) {
@@ -65,10 +72,11 @@ fn elsewhere(path: &Path) -> SettingsError {
     SettingsError::Elsewhere(path.to_owned())
 }
 
-/// Whether `path` is on a disk of this computer or on the network drive of `project`. Both are
+/// Whether `path` is on a disk of this computer or on the network drive of one of `projects`. All are
 /// canonical: whatever the spelling, a network drive then begins with its server and its share.
-fn is_near(path: &Path, project: &Path) -> bool {
-    share(path).is_none_or(|it| share(project).is_some_and(|own| own.eq_ignore_ascii_case(it)))
+fn is_near(path: &Path, projects: &[PathBuf]) -> bool {
+    let mut own = projects.iter().filter_map(|project| share(project));
+    share(path).is_none_or(|it| own.any(|own| own.eq_ignore_ascii_case(it)))
 }
 
 /// What a canonical `path` begins with when that is no disk of this computer (Windows).

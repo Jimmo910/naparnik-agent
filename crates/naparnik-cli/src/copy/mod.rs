@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail};
 use naparnik_core::config::{Dirs, SettingsLayer, SystemEnv, find_project_root};
 use naparnik_core::session::{SessionLock, new_session_id};
 use naparnik_tools::worktree::named::{self, Named};
-use naparnik_tools::worktree::{self, Error};
+use naparnik_tools::worktree::{self, Closed, Error};
 
 use crate::agents;
 use crate::cli::Cli;
@@ -115,14 +115,14 @@ impl SessionCopy {
         Ok(Some(copy))
     }
 
-    /// `name` empty: a new one. `shell`: where the program was started. `closed`: where no git is
-    /// taken from ([`worktree`]).
+    /// `name` empty: a new one. `shell`: where the program was started. `writable`:
+    /// [`Closed::writable`].
     async fn open(
         dirs: &Dirs,
         cwd: &Path,
         shell: &Path,
         name: &str,
-        closed: &[PathBuf],
+        writable: &[PathBuf],
     ) -> anyhow::Result<Self> {
         let name = if name.is_empty() {
             new_session_id()
@@ -131,8 +131,11 @@ impl SessionCopy {
         };
         // In a copy the same names mean the same copies as in its original.
         let original = dirs.original(&find_project_root(cwd));
-        // Also when this session is started in a copy.
-        let closed = [closed, std::slice::from_ref(&original)].concat();
+        let closed = Closed {
+            writable: writable.to_owned(),
+            // Also when this session is started in a copy.
+            original: Some(original.clone()),
+        };
         if let Err(e) = worktree::check(cwd, &dirs.copies(&original)?, &closed).await
             && !e.is_inconclusive()
         {
@@ -140,7 +143,7 @@ impl SessionCopy {
         }
         let parent = dirs.open_copies(&original)?;
         let lock = lock(&parent, &name)?;
-        let tree = named::find(cwd, &original, &parent, &name, &closed)
+        let tree = named::find(cwd, &original, &parent, &name, writable)
             .await
             .map_err(|e| refused(&e))?;
         let inside = is_inside(tree.root(), [shell, cwd]);

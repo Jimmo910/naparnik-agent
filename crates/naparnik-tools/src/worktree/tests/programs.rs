@@ -7,7 +7,7 @@ use std::io::Write as _;
 
 use super::super::{git::program, verify};
 use super::named::{find, partial_clone};
-use super::{Command, Error, Path, PathBuf, Repo, Result};
+use super::{Closed, Command, Error, Path, PathBuf, Repo, Result};
 use super::{apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
@@ -200,7 +200,7 @@ async fn an_applied_patch_is_not_compared_under_new_settings() {
     let repo = Repo::new();
     let patch = patch_with_attributes(&repo, "text\n").await;
     apply(&repo.root, &patch, &repo.token).await.unwrap();
-    let program = program(&repo.root, &[]).unwrap();
+    let program = program(&repo.root, &Closed::default()).unwrap();
     let verified = verify(&program, &repo.root, &patch, &repo.token).await;
     verified.unwrap();
     let clean = format!("{}; cat", repo.touch("clean"));
@@ -230,7 +230,7 @@ async fn names_of_the_repository_are_no_settings() {
     let commit = ["commit", "-q", "--allow-empty", "-m", "inner"];
     git(&inner, &[&user[..], &commit].concat());
     git(&repo.root, &["add", "."]);
-    let program = program(&repo.root, &[]).unwrap();
+    let program = program(&repo.root, &Closed::default()).unwrap();
     let mut opened = Git::open(&program, &repo.root, &repo.token).await.unwrap();
     let _index = copy_index(&mut opened).await.unwrap();
     pass_by(&opened).await.unwrap();

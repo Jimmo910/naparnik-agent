@@ -415,7 +415,7 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<(), String> {
     let own = root.join(".git");
     if canonical(&common) == canonical(&own) {
         // Without a sandbox commands may write everywhere: no directory is closed to them.
-        git_place::check(root, &own, &own, &[]).map_err(|error| refusal(&error))
+        git_place::check(root, &own, &own, &[], &[root.to_owned()]).map_err(|error| refusal(&error))
     } else {
         Err(format!(
             "{} {}",

@@ -1,7 +1,7 @@
 //! One launch path for all Git commands. Only explicit environment entries reach Git.
 mod settings;
 
-use super::{Error, Result, utf8};
+use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
 use crate::{git_place, git_program};
@@ -31,6 +31,8 @@ pub(super) struct Git<'a> {
 pub(super) struct Program {
     path: PathBuf,
     closed: Vec<PathBuf>,
+    /// The project and what it is a copy of, for [`git_place::check`].
+    projects: Vec<PathBuf>,
 }
 
 /// What [`Git::patch`] does with a patch.
@@ -47,16 +49,22 @@ pub(super) enum Step {
 /// The Git for `project` and all its copies, by the rule of `/diff` ([`git_program::find`]): one in the
 /// project or in `closed` is an error. For a copy too it is looked for from the original: a program
 /// of the project is outside of the copy.
-pub(super) fn program(project: &Path, closed: &[PathBuf]) -> Result<Program> {
+pub(super) fn program(project: &Path, closed: &Closed) -> Result<Program> {
     program_on(&SystemEnv.var("PATH").unwrap_or_default(), project, closed)
 }
 
-pub(super) fn program_on(path: &str, project: &Path, closed: &[PathBuf]) -> Result<Program> {
+pub(super) fn program_on(path: &str, project: &Path, closed: &Closed) -> Result<Program> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| project.to_owned());
     let project = find_project_root(project);
-    let path = git_program::find(Some(path.as_ref()), &cwd, &project, closed)?;
-    let closed = [closed, &[project]].concat();
-    Ok(Program { path, closed })
+    let mut projects = vec![project.clone()];
+    projects.extend(closed.original.clone());
+    let closed = [closed.writable.as_slice(), projects.as_slice()].concat();
+    let path = git_program::find(Some(path.as_ref()), &cwd, &project, &closed)?;
+    Ok(Program {
+        path,
+        closed,
+        projects,
+    })
 }
 
 /// `paths` of the repository as the input of a command with `-z --stdin`. With `./` in front, which
@@ -132,7 +140,10 @@ impl<'a> Git<'a> {
         // A line feed in a name.
         let (common, own) = two.ok_or_else(|| SettingsError::Elsewhere(dirs.as_str().into()))?;
         let [common, own] = [common, own].map(|dir| self.root.join(dir));
-        git_place::check(&self.root, &own, &common, &self.program.closed)?;
+        let Program {
+            closed, projects, ..
+        } = &self.program;
+        git_place::check(&self.root, &own, &common, closed, projects)?;
         Ok(())
     }
 

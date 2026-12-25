@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
-use naparnik_tools::worktree::{self, Litter, Patch, Worktree};
+use naparnik_tools::worktree::{self, Closed, Litter, Patch, Worktree};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -23,8 +23,8 @@ const PROJECT: &str = "project";
 /// Holds the path of the original when the project is itself a copy (`--worktree`), which may be
 /// gone; an older directory has no such file.
 const ORIGINAL: &str = "original";
-/// Holds [`Store::closed`] as a JSON list; an older directory has no such file.
-const CLOSED: &str = "closed";
+/// Holds [`Closed::writable`] as a JSON list; an older directory has no such file.
+const WRITABLE: &str = "writable";
 const COPY_PREFIX: &str = "naparnik-";
 /// A [`sweep`] may hold the lock for a moment: tries and the pause between them.
 const LOCK_TRIES: u32 = 50;
@@ -78,10 +78,11 @@ impl Store {
 
     /// Where no git for the copies is taken from ([`worktree`]): the directories commands may write
     /// now, and the original.
-    pub(super) fn closed(&self) -> Vec<PathBuf> {
-        let policy = self.sandbox.policy();
-        let writable = policy.write_roots.iter();
-        writable.chain([&self.original]).cloned().collect()
+    pub(super) fn closed(&self) -> Closed {
+        Closed {
+            writable: self.sandbox.policy().write_roots.clone(),
+            original: Some(self.original.clone()),
+        }
     }
 
     /// Why [`Self::copy`] cannot work; looks only. `None` also when that is not known.
@@ -95,7 +96,7 @@ impl Store {
     pub(super) async fn copy(&self) -> worktree::Result<Worktree> {
         self.open().await?;
         let closed = self.closed();
-        keep_closed(&self.dir, &closed)?;
+        keep_writable(&self.dir, &closed.writable)?;
         worktree::create(&self.project, &self.dir, &closed, &Default::default()).await
     }
 
@@ -184,18 +185,23 @@ impl Store {
     }
 }
 
-/// Writes [`CLOSED`] for [`closed_of`].
-fn keep_closed(dir: &Path, closed: &[PathBuf]) -> io::Result<()> {
-    let paths = closed.iter().map(|path| path.to_string_lossy());
-    fs::write(dir.join(CLOSED), Value::from_iter(paths).to_string())
+/// Writes [`WRITABLE`] for [`closed_of`].
+fn keep_writable(dir: &Path, writable: &[PathBuf]) -> io::Result<()> {
+    let paths = writable.iter().map(|path| path.to_string_lossy());
+    fs::write(dir.join(WRITABLE), Value::from_iter(paths).to_string())
 }
 
 /// [`Store::closed`] of the session with the directory `dir`, for the removal of its copies. Commands
 /// may always write the temporary directory.
-pub(super) fn closed_of(dir: &Path) -> Vec<PathBuf> {
-    let text = fs::read_to_string(dir.join(CLOSED)).unwrap_or_default();
-    let paths: Vec<PathBuf> = serde_json::from_str(&text).unwrap_or_default();
-    [paths, vec![std::env::temp_dir()]].concat()
+pub(super) fn closed_of(dir: &Path) -> Closed {
+    let text = fs::read_to_string(dir.join(WRITABLE)).unwrap_or_default();
+    let mut writable: Vec<PathBuf> = serde_json::from_str(&text).unwrap_or_default();
+    writable.push(std::env::temp_dir());
+    let original = fs::read_to_string(dir.join(ORIGINAL)).ok();
+    Closed {
+        writable,
+        original: original.map(PathBuf::from),
+    }
 }
 
 fn load(dir: &Path, agent: &str) -> Option<Record> {

@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! Real process environment without mutating other tests' settings.
-use super::{CancellationToken, Command, Error, PathBuf, ProgramError, Repo, Result};
+use super::{CancellationToken, Closed, Command, Error, PathBuf, ProgramError, Repo, Result};
 use super::{apply, create, finish, fs, git, remove};
 use crate::git_program::NAME;
 use tempfile::TempDir;
@@ -157,7 +157,10 @@ async fn no_git_of_the_project_or_of_the_commands_is_started() {
     fs::remove_file(&planted).unwrap();
 
     let planted = plant(&bin, &mark);
-    let closed = [bin];
+    let closed = Closed {
+        writable: vec![bin],
+        original: None,
+    };
     let made = crate::worktree::create(&root, &parent, &closed, &token).await;
     let refused =
         matches!(&made, Err(Error::Program(ProgramError::Writable(it))) if *it == planted);

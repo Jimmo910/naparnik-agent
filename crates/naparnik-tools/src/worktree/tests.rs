@@ -4,25 +4,25 @@ use std::process::Command;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use super::{Error, Patch, Result, Worktree, fields, finish, git, remove};
+use super::{Closed, Error, Patch, Result, Worktree, fields, finish, git, remove};
 use crate::git_program::ProgramError;
 
 // The functions without other directories that no Git is taken from.
 
 async fn check(project: &Path, parent: &Path) -> Result<()> {
-    super::check(project, parent, &[]).await
+    super::check(project, parent, &Closed::default()).await
 }
 
 async fn create(project: &Path, parent: &Path, cancel: &CancellationToken) -> Result<Worktree> {
-    super::create(project, parent, &[], cancel).await
+    super::create(project, parent, &Closed::default(), cancel).await
 }
 
 async fn check_apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
-    super::check_apply(project, patch, &[], cancel).await
+    super::check_apply(project, patch, &Closed::default(), cancel).await
 }
 
 async fn apply(project: &Path, patch: &[u8], cancel: &CancellationToken) -> Result<()> {
-    super::apply(project, patch, &[], cancel).await
+    super::apply(project, patch, &Closed::default(), cancel).await
 }
 
 async fn remove_stale(
@@ -31,7 +31,7 @@ async fn remove_stale(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    super::remove_stale(project, parent, id, &[], cancel).await
+    super::remove_stale(project, parent, id, &Closed::default(), cancel).await
 }
 
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
@@ -380,7 +380,7 @@ async fn missing_git_and_cancellation_leave_no_copy() {
     let repo = Repo::new();
     let r = &repo.root;
     let before = repo.snapshot();
-    let nowhere = git::program_on("", r, &[]);
+    let nowhere = git::program_on("", r, &Closed::default());
     assert!(matches!(
         nowhere,
         Err(Error::Program(ProgramError::Missing))

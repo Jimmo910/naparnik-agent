@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::git::{Git, Program, program};
-use super::{Error, REGISTRATIONS, Result, Source, fields, registration, utf8};
+use super::{Closed, Error, REGISTRATIONS, Result, Source, fields, registration, utf8};
 
 /// Longer than for an agent's copy: a big dump on a slow disk, and nobody works meanwhile.
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -53,7 +53,7 @@ pub struct Named {
     /// The original: the copy is made and removed from there, also by a session started in it.
     source: PathBuf,
     /// With the original and the directory of the copies.
-    closed: Vec<PathBuf>,
+    closed: Closed,
     branch: String,
     /// `HEAD` where the session was started.
     head: String,
@@ -105,16 +105,19 @@ impl Left {
 
 /// Looks for the copy `name` in the existing directory `parent`; changes nothing. A directory or
 /// a branch of that name that is not such a copy is an error. `start`: the project, in the
-/// repository `original` or in a copy of it.
+/// repository `original` or in a copy of it. `writable`: [`Closed::writable`].
 pub async fn find(
     start: &Path,
     original: &Path,
     parent: &Path,
     name: &str,
-    closed: &[PathBuf],
+    writable: &[PathBuf],
 ) -> Result<Named> {
     let cancel = CancellationToken::new();
-    let closed = [closed, &[original.to_owned()]].concat();
+    let closed = Closed {
+        writable: writable.to_owned(),
+        original: Some(original.to_owned()),
+    };
     let source = Source::open(start, parent, &closed, &cancel).await?;
     let (git, branch) = (source.git, branch(name));
     let root = std::path::absolute(parent)?.join(name);

@@ -2,9 +2,8 @@
 //! repository as parent. Keep the id for explicit recovery after a crash.
 //! Like all linked Git worktrees these share repository metadata, including refs.
 //!
-//! `closed` in the functions here: directories that no Git is taken from, nor the settings of a
-//! repository outside of a `.git`: those that sandboxed commands may write and the original of a
-//! project that is itself a copy. The project and the directory of the copies are closed anyway.
+//! [`Closed`] in the functions here: directories that no Git is taken from, nor the settings of a
+//! repository outside of a `.git`. The project and the directory of the copies are closed anyway.
 mod git;
 mod litter;
 pub mod named;
@@ -93,13 +92,23 @@ impl Error {
     }
 }
 
+/// What is closed besides the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Closed {
+    /// Directories that sandboxed commands may write.
+    pub writable: Vec<PathBuf>,
+    /// What the project is a copy of; may be the project itself. The settings of the repository may
+    /// be on its network drive.
+    pub original: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct Worktree {
     root: PathBuf,
     project: PathBuf,
     source: PathBuf,
     /// With the directory of the copies.
-    closed: Vec<PathBuf>,
+    closed: Closed,
     id: String,
     base: String,
     pub untracked_count: usize,
@@ -171,8 +180,10 @@ const PREFIX: &str = "naparnik-";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// `closed` with the directory of the copies.
-fn closed_with(parent_dir: &Path, closed: &[PathBuf]) -> Vec<PathBuf> {
-    [closed, &[parent_dir.to_owned()]].concat()
+fn closed_with(parent_dir: &Path, closed: &Closed) -> Closed {
+    let mut closed = closed.clone();
+    closed.writable.push(parent_dir.to_owned());
+    closed
 }
 
 /// The repository of a project that [`create`] can copy.
@@ -181,14 +192,14 @@ struct Source<'a> {
     /// The project below the top of the repository.
     relative: PathBuf,
     head: String,
-    closed: Vec<PathBuf>,
+    closed: Closed,
 }
 
 impl<'a> Source<'a> {
     async fn open(
         project_root: &Path,
         parent_dir: &Path,
-        closed: &[PathBuf],
+        closed: &Closed,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
         let closed = closed_with(parent_dir, closed);
@@ -222,7 +233,7 @@ impl<'a> Source<'a> {
 }
 
 /// Whether [`create`] would find a repository it can copy into `parent_dir`. Changes nothing.
-pub async fn check(project_root: &Path, parent_dir: &Path, closed: &[PathBuf]) -> Result<()> {
+pub async fn check(project_root: &Path, parent_dir: &Path, closed: &Closed) -> Result<()> {
     let cancel = CancellationToken::new();
     let source = Source::open(project_root, parent_dir, closed, &cancel);
     let source = tokio::time::timeout(CHECK_TIMEOUT, source).await;
@@ -233,7 +244,7 @@ pub async fn check(project_root: &Path, parent_dir: &Path, closed: &[PathBuf]) -
 pub async fn create(
     project_root: &Path,
     parent_dir: &Path,
-    closed: &[PathBuf],
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<Worktree> {
     let Source {
@@ -382,7 +393,7 @@ fn change(record: &[u8]) -> Result<Change> {
 /// The top of the repository of `project_root` (canonical): where [`apply`] puts the files.
 pub async fn top(
     project_root: &Path,
-    closed: &[PathBuf],
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
     let program = git::program(project_root, closed)?;
@@ -393,7 +404,7 @@ pub async fn top(
 pub async fn check_apply(
     project_root: &Path,
     patch: &[u8],
-    closed: &[PathBuf],
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let program = git::program(project_root, closed)?;
@@ -406,7 +417,7 @@ pub async fn check_apply(
 pub async fn apply(
     project_root: &Path,
     patch: &[u8],
-    closed: &[PathBuf],
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let program = git::program(project_root, closed)?;
@@ -446,7 +457,7 @@ pub async fn remove_stale(
     project_root: &Path,
     parent_dir: &Path,
     id: &str,
-    closed: &[PathBuf],
+    closed: &Closed,
     cancel: &CancellationToken,
 ) -> Result<()> {
     if !id

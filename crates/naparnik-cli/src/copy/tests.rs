@@ -1,5 +1,6 @@
 use super::*;
 use naparnik_core::session::{JournalWriter, SessionMeta};
+use naparnik_tools::git_settings::SettingsError;
 use serde_json::json;
 use std::process::Command;
 
@@ -206,6 +207,23 @@ async fn settings_that_include_a_file_are_refused_by_its_name() {
     }
     // The settings of the user are no place for a file of a repository.
     assert!(!error.contains("~/.gitconfig"), "{error}");
+}
+
+/// A session without a copy works in such a repository, so the message is about copies and patches.
+#[test]
+fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
+    let place = PathBuf::from("store");
+    for error in [
+        SettingsError::Elsewhere(place.clone()),
+        SettingsError::Network(place),
+    ] {
+        let message = text::no_worktree(&Error::Settings(error));
+        for part in ["копий такого репозитория", "патчи в него не", ": store"]
+        {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(!message.contains("не работает"), "{message}");
+    }
 }
 
 /// `[sandbox] writable` of the user is known before the session: no git is taken from there.
