@@ -1,5 +1,6 @@
-//! The git of a `/diff` without a sandbox after the check of the repository: it works with the
-//! directories that were checked and does not look for others ([`naparnik_tools::git_dirs`]).
+//! The git of a `/diff` without a sandbox after the check of the repository: it takes the settings,
+//! the index and the objects from the directories that were checked and does not look for others
+//! ([`naparnik_tools::git_dirs`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Output;

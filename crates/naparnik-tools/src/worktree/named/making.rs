@@ -105,7 +105,7 @@ impl Named {
             made?;
         }
         self.register(&git).await?;
-        let mut copy = open_copy(&git.program, &self.root, cancel).await?;
+        let mut copy = Git::open_new(&git.program, &self.root, cancel).await?;
         copy.timeout = TIMEOUT;
         copy.run(&["reset", "--hard", "--quiet"]).await?;
         Ok(make_project(&self.root, &self.relative)?)

@@ -1,5 +1,6 @@
 #![cfg(test)]
-//! After the check of a repository Git works with the directories that were checked, with a real Git.
+//! After the check of a repository Git takes the settings, the index and the objects from the
+//! directories that were checked, with a real Git.
 use super::*;
 use crate::worktree::git::{Git, Step};
 
@@ -31,7 +32,7 @@ impl Repo {
 }
 
 #[tokio::test]
-async fn a_common_directory_that_appears_after_the_check_is_not_used() {
+async fn settings_of_a_common_directory_that_appears_after_the_check_are_not_used() {
     let repo = Repo::new();
     repo.store_with_filter();
     let program = program(&repo.root, &Closed::default()).unwrap();

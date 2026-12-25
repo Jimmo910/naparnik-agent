@@ -330,7 +330,7 @@ async fn check_out(
         let _one_at_a_time = REGISTRATIONS.lock().await;
         git.run(&[add.as_slice(), &locked].concat()).await?;
     }
-    let copy = named::open_copy(&git.program, Path::new(path), cancel).await?;
+    let copy = Git::open_new(&git.program, Path::new(path), cancel).await?;
     copy.run(&["reset", "--hard", "--quiet"]).await.map(|_| ())
 }
 

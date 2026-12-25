@@ -1,10 +1,12 @@
 //! The directories of a repository for a git that the program starts after it has checked them
-//! ([`crate::git_place`]): git gets them in its environment ([`variables`]) and works with the
-//! repository that was checked.
+//! ([`crate::git_place`]): git gets them in its environment ([`variables`]), takes the settings, the
+//! index and the objects from the checked directories and does not look for the repository again.
 //!
 //! A git with these variables does not ask whose the repository is (`safe.directory`). So a git without
 //! them has to come first: the one that says where the directories are.
 
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::git_settings::{Entry, SettingsError, entries};
@@ -48,6 +50,18 @@ impl WorktreeSettings {
         Self { file, is_there }
     }
 
+    /// For the git directory of a copy that the program has just registered, before [`Self::check`]:
+    /// git before 2.36 does not carry the file there. Makes it empty when it is missing and the
+    /// settings in `listing` make git read it.
+    pub fn make_missing(&mut self, listing: &[u8]) -> io::Result<()> {
+        let is_read = entries(listing).is_ok_and(|all| all.iter().any(reads_worktree_settings));
+        if !self.is_there && is_read {
+            make_empty(&self.file)?;
+            self.is_there = true;
+        }
+        Ok(())
+    }
+
     /// Refuses a repository in whose settings `listing`, the output of
     /// [`crate::git_settings::LIST_SETTINGS`], git is told to read the file when it was not there:
     /// nothing is known about its settings.
@@ -56,6 +70,15 @@ impl WorktreeSettings {
             return Ok(());
         }
         Err(SettingsError::NoWorktreeFile(self.file))
+    }
+}
+
+/// Makes `file` as a new empty one. A file that is there stays as it is; a link or anything else in
+/// its place is an error, and nothing is written through it.
+fn make_empty(file: &Path) -> io::Result<()> {
+    match File::create_new(file) {
+        Err(error) if !file.symlink_metadata().is_ok_and(|it| it.is_file()) => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -98,5 +121,36 @@ mod tests {
         let listing = entry("local", "\ntrue");
         let checked = WorktreeSettings::of(dir.path()).check(listing.as_bytes());
         assert_eq!(checked, Ok(()));
+    }
+
+    /// The file of a new copy is made only when git is to read it, and only where there is none.
+    #[test]
+    fn a_missing_file_of_a_new_copy_is_made_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.worktree");
+        let listing = b"local\0file:config\0extensions.worktreeconfig\ntrue\0";
+        let mut of_worktree = WorktreeSettings::of(dir.path());
+        of_worktree.make_missing(b"").unwrap();
+        assert!(!file.exists());
+        of_worktree.make_missing(listing).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
+        assert_eq!(of_worktree.check(listing), Ok(()));
+        std::fs::write(&file, "kept").unwrap();
+        make_empty(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.worktree");
+        let target = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert!(make_empty(&file).is_err());
+        assert!(!target.exists());
+        std::fs::write(&target, "kept").unwrap();
+        assert!(make_empty(&file).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
     }
 }

@@ -94,15 +94,30 @@ pub(super) fn names<'p>(paths: impl IntoIterator<Item = &'p str>) -> Vec<u8> {
 impl<'a> Git<'a> {
     /// Checks the settings that hold in `project`, and that they lie where no command changes them.
     /// They hold for this Git alone as long as nothing has written files since: after a patch or a
-    /// command it has to be opened again. Until then it works with the directories checked here
-    /// ([`git_dirs`]).
+    /// command it has to be opened again. Until then it takes the settings, the index and the objects
+    /// from the directories checked here ([`git_dirs`]).
     pub async fn open(
         program: &Program,
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
         let found = Self::find(program, project, cancel).await?;
-        Self::checked(found).await
+        Self::checked(found, false).await
+    }
+
+    /// [`Self::open`] for the copy at `root` right after the `worktree add` of the program, and for no
+    /// other repository around it. Git before 2.36 does not carry `config.worktree` into a new copy:
+    /// an empty one is made there when Git is to read it.
+    pub async fn open_new(
+        program: &Program,
+        root: &Path,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let found = Self::find(program, root, cancel).await?;
+        if found.0.root.canonicalize()? != root.canonicalize()? {
+            return Err(Error::Ownership);
+        }
+        Self::checked(found, true).await
     }
 
     /// [`Self::open`] for files that belong into `top`: an error when Git has another top. By the
@@ -118,17 +133,21 @@ impl<'a> Git<'a> {
         if own != top.canonicalize()? {
             return Err(Error::OtherTop(own));
         }
-        Self::checked(found).await
+        Self::checked(found, false).await
     }
 
-    /// The Git of [`Self::find`] after the checks of [`Self::open`].
-    async fn checked((mut git, mut own): (Self, Vec<String>)) -> Result<Self> {
-        let (dirs, of_worktree) = git.check_place().await?;
+    /// The Git of [`Self::find`] after the checks of [`Self::open`]. `is_new` is for
+    /// [`Self::open_new`].
+    async fn checked((mut git, mut own): (Self, Vec<String>), is_new: bool) -> Result<Self> {
+        let (dirs, mut of_worktree) = git.check_place().await?;
         // From here on Git does not look for the repository again.
         git.dirs = Some(dirs.clone());
         // The list of the settings in the places just checked. Only now something is done with the
         // files.
         let mut listed = git.run(&LIST_SETTINGS).await?;
+        if is_new {
+            of_worktree.make_missing(&listed)?;
+        }
         of_worktree.check(&listed)?;
         if let Some(includes) = git.includes(&listed, &dirs).await? {
             settings::add(&mut own, includes.settings())?;
