@@ -627,6 +627,42 @@ async fn a_sweep_removes_only_what_a_crashed_session_left() {
     swept(&data, &dir).await;
 }
 
+/// The sweep itself is silent. With a journal it leaves the refused copy for a later attempt.
+#[tokio::test]
+async fn a_sweep_leaves_a_copy_when_the_repository_now_has_a_filter() {
+    let tmp = repository();
+    let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+    let meta = SessionMeta::new(root.clone(), root.clone(), "https://example.invalid".into());
+    drop(JournalWriter::create(&data, &meta).unwrap());
+    let id = &meta.session_id;
+    let off = Arc::new(CommandSandbox::off());
+    let store = store::Store::new(&data, id, &root, &root, off);
+    let copy = store.copy().await.unwrap();
+    drop(store);
+
+    git(&root, &["config", "filter.mark.clean", "cat"]);
+    let dir = dir_of(&data, id);
+    let closed = store::closed_of(&dir);
+    let cancel = Default::default();
+    let removed = naparnik_tools::worktree::remove_stale(&root, &dir, copy.id(), &closed, &cancel);
+    let error = removed.await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "git settings: the repository defines filter.mark"
+    );
+    let warning = text::copy_left(copy.root(), &error);
+    for part in ["не удалена", "задан фильтр", "filter.mark", copy.id()] {
+        assert!(warning.contains(part), "{part}: {warning}");
+    }
+    sweep(&data).await;
+    assert!(copy.root().join("src/a.rs").is_file());
+    let list = git(&root, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains(&format!("locked {}", copy.id())), "{list}");
+
+    git(&root, &["config", "--unset", "filter.mark.clean"]);
+    swept(&data, copy.root()).await;
+}
+
 /// The session worked in a copy (`--worktree`) that the user has removed since: what its agents left
 /// is removed through the original.
 #[tokio::test]

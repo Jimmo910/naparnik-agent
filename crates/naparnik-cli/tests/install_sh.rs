@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use naparnik_testkit::write_executable;
+
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 fn script() -> PathBuf {
@@ -132,29 +134,10 @@ fn assert_key_help(stdout: &str) {
     }
 }
 
-/// Writes an executable file through a child `sh`, not from this process: a write descriptor of
-/// this multi-threaded test process could leak into a sibling test's fork and make exec fail with
-/// "Text file busy".
-fn write_executable(path: &Path, content: &str) {
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(content.as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-}
-
 /// A fake `naparnik` binary (a shell script answering `naparnik <body>`) in `dir`.
 fn fake_binary(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("naparnik");
-    write_executable(&path, &format!("#!/bin/sh\necho naparnik {body}\n"));
+    write_executable(&path, &format!("#!/bin/sh\necho naparnik {body}\n")).unwrap();
     path
 }
 
@@ -295,7 +278,8 @@ fn prefix_and_the_binary_next_to_the_script() {
     write_executable(
         &unpacked.join("install.sh"),
         &std::fs::read_to_string(script()).unwrap(),
-    );
+    )
+    .unwrap();
     fake_binary(&unpacked, "packed");
     let prefix = tmp.path().join("opt");
     let prefix_arg = prefix.to_str().unwrap();
@@ -427,7 +411,7 @@ fn uninstall_leaves_a_foreign_file_in_place() {
 
         // An executable of someone else's.
         let foreign = "#!/bin/sh\necho other-tool 1.0\n";
-        write_executable(&dest, foreign);
+        write_executable(&dest, foreign).unwrap();
         let r = install(shell, &home, None, &["--uninstall"]);
         assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
         assert!(
@@ -445,9 +429,9 @@ fn uninstall_leaves_a_foreign_file_in_place() {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "notes\n");
 
         // Byte-identical to the archive's binary: removed whatever its --version says.
-        write_executable(&dest, foreign);
+        write_executable(&dest, foreign).unwrap();
         let same = tmp.path().join("same");
-        write_executable(&same, foreign);
+        write_executable(&same, foreign).unwrap();
         let r = install(
             shell,
             &home,
@@ -504,7 +488,8 @@ fn a_binary_that_does_not_run_here_keeps_the_installed_copy() {
         write_executable(
             &wrong,
             "#!/bin/sh\necho \"cannot execute binary file: Exec format error\" >&2\nexit 126\n",
-        );
+        )
+        .unwrap();
         let r = install(shell, &home, None, &["--binary", wrong.to_str().unwrap()]);
         assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
         assert!(
@@ -540,7 +525,7 @@ fn an_update_names_the_old_version_when_there_is_one() {
             ("echo 'naparnik 0.2.70 (0a1b2c3, x)'; exit 1", None),
             ("echo other 1.0", None),
         ] {
-            write_executable(&bindir.join("naparnik"), &format!("#!/bin/sh\n{old}\n"));
+            write_executable(&bindir.join("naparnik"), &format!("#!/bin/sh\n{old}\n")).unwrap();
             let r = install(shell, &home, None, &["--binary", new.to_str().unwrap()]);
             assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
             assert!(r.stdout.contains("(naparnik 0.2.71 (1a2b3c4, x))\n"));
@@ -619,7 +604,8 @@ fn root_with_the_home_of_another_user_is_warned() {
     write_executable(
         &shims.join("id"),
         "#!/bin/sh\nif [ \"$1\" = -u ]; then echo 0; else exec /usr/bin/id \"$@\"; fi\n",
-    );
+    )
+    .unwrap();
     let src = fake_binary(tmp.path(), "v1");
     let r = install(
         &shells()[0],
@@ -647,7 +633,8 @@ fn chmod_gets_no_double_dash_as_on_macos() {
     write_executable(
         &shims.join("chmod"),
         "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -- ] && { echo \"chmod: --: No such file or directory\" >&2; exit 1; }; done\nexec /bin/chmod \"$@\"\n",
-    );
+    )
+    .unwrap();
     let src = fake_binary(tmp.path(), "v1");
     let r = install(
         &shells()[0],

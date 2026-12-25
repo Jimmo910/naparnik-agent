@@ -236,6 +236,7 @@ impl<'a> Git<'a> {
             .await
             .map(|_| ())
             .map_err(|err| match (err, step) {
+                (cause, Step::Apply) => Error::ApplyFailed(Box::new(cause)),
                 (Error::Git(message), Step::Check) => Error::Conflict(message),
                 (Error::Git(message), Step::Verify) => Error::Partial(message),
                 (other, _) => other,

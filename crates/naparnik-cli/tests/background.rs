@@ -7,7 +7,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use naparnik_testkit::{Expectation, MockResponse, MockServer, SseBuilder};
+use naparnik_testkit::{Expectation, MockResponse, MockServer, SseBuilder, is_gone};
 use serde_json::{Value, json};
 
 const CONV: &str = "11111111-2222-3333-4444-555555555555";
@@ -20,28 +20,10 @@ const TREE: &str = if cfg!(windows) {
     "sleep 60 & echo $!; wait"
 };
 
-fn process_gone(pid: &str) -> bool {
-    if cfg!(windows) {
-        let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
-        return Command::new("powershell")
-            .args(["-NoProfile", "-Command", &look])
-            .status()
-            .unwrap()
-            .success();
-    }
-    // A zombie counts: nobody may be there to reap it.
-    let state = Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()
-        .unwrap();
-    let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
-    state.is_empty() || state.starts_with('Z')
-}
-
-fn wait_gone(pid: &str) -> bool {
+fn wait_gone(pid: u32) -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        if process_gone(pid) {
+        if is_gone(pid).unwrap() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -155,13 +137,13 @@ fn result_for(server: &MockServer, parent: &str) -> Option<String> {
 }
 
 /// The process id in the output the model has read.
-fn pid(server: &MockServer) -> String {
+fn pid(server: &MockServer) -> u32 {
     let start = Instant::now();
     loop {
         if let Some(text) = result_for(server, "a2") {
-            let pid = text.lines().find(|l| l.trim().parse::<u32>().is_ok());
+            let pid = text.lines().find_map(|line| line.trim().parse().ok());
             assert!(text.starts_with("still running\n"), "{text}");
-            return pid.expect("a process id").trim().to_owned();
+            return pid.expect("a process id");
         }
         assert!(start.elapsed() < Duration::from_secs(60), "no output read");
         std::thread::sleep(Duration::from_millis(20));
@@ -202,7 +184,7 @@ fn the_end_of_the_dialogue_ends_a_background_command() {
         "{stdout}"
     );
     let pid = pid(&server);
-    assert!(wait_gone(&pid), "{pid} survived");
+    assert!(wait_gone(pid), "{pid} survived");
 }
 
 /// The terminal window is closed, or somebody ends the program.
@@ -221,13 +203,13 @@ fn a_signal_ends_a_background_command() {
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all("n\nзапусти\n".as_bytes()).unwrap();
         let pid = pid(&server);
-        assert!(!process_gone(&pid));
+        assert!(!is_gone(pid).unwrap());
         let sent = Command::new("kill")
             .args([signal, &child.id().to_string()])
             .status()
             .unwrap();
         assert!(sent.success());
-        assert!(wait_gone(&pid), "{pid} survived {signal}");
+        assert!(wait_gone(pid), "{pid} survived {signal}");
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{signal}");
         drop(stdin);

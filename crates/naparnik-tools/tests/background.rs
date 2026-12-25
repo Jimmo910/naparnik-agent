@@ -2,12 +2,12 @@
 //! `command_output`, `command_stop`, and every way such a command ends.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use naparnik_core::background::{Background, MAX_RUNNING, Moved};
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutcome, ToolOutput, ToolRegistry};
+use naparnik_testkit::{is_gone, wait_until_gone};
 use naparnik_tools::{CommandOutput, CommandStop, RunCommand, SessionCommand};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -19,44 +19,6 @@ const TREE: &str = if cfg!(windows) {
 } else {
     "sleep 60 & echo $!; wait"
 };
-
-/// `true` once the process is gone (Unix: or waits to be reaped).
-fn process_gone(pid: u32) -> bool {
-    if cfg!(windows) {
-        let look = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
-        return Command::new("powershell")
-            .args(["-NoProfile", "-Command", &look])
-            .status()
-            .unwrap()
-            .success();
-    }
-    let alive = Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success();
-    let state = Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    !alive
-        || String::from_utf8_lossy(&state.stdout)
-            .trim_start()
-            .starts_with('Z')
-}
-
-/// Lets the runtime go on meanwhile: the task that ends the processes may be on this very thread.
-async fn wait_gone(pid: u32) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
-        if process_gone(pid) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
-}
 
 /// The tools of one session.
 struct Session {
@@ -111,7 +73,7 @@ impl Session {
             let text = self.output(id, 30).await;
             assert!(text.starts_with("still running\n"), "{text}");
             if let Some(pid) = number_in(&text) {
-                assert!(!process_gone(pid), "{text}");
+                assert!(!is_gone(pid).unwrap(), "{text}");
                 return pid;
             }
         }
@@ -295,7 +257,7 @@ async fn a_stop_ends_the_whole_tree() {
     let pid = session.pid(1).await;
     let text = session.stop(1).await;
     assert!(text.starts_with("exit code: none - stopped\n"), "{text}");
-    assert!(wait_gone(pid).await, "{pid} survived");
+    wait_until_gone(pid).await.unwrap();
     assert!(session.notices().is_empty(), "the model stopped it itself");
 }
 
@@ -310,10 +272,10 @@ async fn it_outlives_its_turn_but_not_the_session() {
     let pid = session.pid(1).await;
     session.ctx.cancel.cancel();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!process_gone(pid));
+    assert!(!is_gone(pid).unwrap());
     assert!(session.background.status().is_some());
     session.background.close().await;
-    assert!(wait_gone(pid).await, "{pid} survived");
+    wait_until_gone(pid).await.unwrap();
     let text = session.start("echo late").await.text;
     assert!(text.contains("too many"), "nothing starts any more: {text}");
 }
@@ -335,7 +297,7 @@ fn the_end_of_the_runtime_ends_the_tree() {
         .enable_time()
         .build()
         .unwrap();
-    assert!(runtime.block_on(wait_gone(pid)), "{pid} survived");
+    runtime.block_on(wait_until_gone(pid)).unwrap();
 }
 
 /// Ctrl+B: the call answers at once, the command goes on past the timeout and the turn.
@@ -362,7 +324,7 @@ async fn a_running_command_moves_to_the_background() {
     };
     session.ctx.cancel.cancel();
     tokio::time::sleep(Duration::from_millis(3200)).await;
-    assert!(!process_gone(pid));
+    assert!(!is_gone(pid).unwrap());
     // What it prints now belongs to no call on the screen.
     while let Ok(event) = session.events.try_recv() {
         assert!(!matches!(event, Event::Notice { .. }), "{event:?}");
@@ -370,7 +332,7 @@ async fn a_running_command_moves_to_the_background() {
     // The turn is interrupted: the call does not wait for the end, the command is stopped all the
     // same.
     session.stop(1).await;
-    assert!(wait_gone(pid).await, "{pid} survived");
+    wait_until_gone(pid).await.unwrap();
     session.background.get(1).unwrap().ended().await;
     let text = session.output(1, 0).await;
     assert!(text.starts_with("exit code: none - stopped\n"), "{text}");
