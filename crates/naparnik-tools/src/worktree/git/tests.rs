@@ -66,17 +66,22 @@ async fn written_pid(path: &Path) -> u32 {
         if let Some(Ok(pid)) = text.strip_suffix('\n').map(|line| line.trim().parse()) {
             return pid;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "no process id");
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no process id: {text:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 #[tokio::test]
 async fn a_cancelled_git_leaves_nothing_of_it_running() {
-    // It ends by itself after a minute, also when the test fails.
+    // It ends by itself after a minute, also when the test fails. The batch file writes the id to
+    // the file, with what PowerShell says on a fault.
     const SCRIPT: &str = "@echo off\r\n\
         powershell.exe -NoProfile -NonInteractive -Command \
-        \"$PID | Set-Content pid.txt; Start-Sleep 60\" <nul >nul\r\n";
+        \"[Console]::Out.WriteLine($PID); [Console]::Out.Flush(); Start-Sleep 60\" \
+        <nul >pid.txt 2>&1\r\n";
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
     let git = scripted(dir.path(), SCRIPT, &cancel);

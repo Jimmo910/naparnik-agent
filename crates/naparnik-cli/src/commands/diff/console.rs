@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use super::*;
+use naparnik_core::sandbox::CommandSandbox;
+
+use super::{Show, diff_command, diff_text, resolve_git};
 
 #[test]
 fn a_filter_of_the_user_leaves_the_console_as_it_was() {
