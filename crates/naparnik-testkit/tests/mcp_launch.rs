@@ -241,6 +241,8 @@ async fn a_server_in_this_console() {
     let (script, page) = (root.join("server.cmd"), root.join("page.txt"));
     std::fs::write(&script, SCRIPT).unwrap();
     let mut started = server("s", &[], &root.join("s.log"), false);
+    // The script is not a file of the project that has to be trusted.
+    started.source = McpSource::User;
     started.startup_timeout = Duration::from_secs(60);
     if let McpTransport::Stdio { command, env, .. } = &mut started.transport {
         *command = script.to_str().unwrap().to_owned();
