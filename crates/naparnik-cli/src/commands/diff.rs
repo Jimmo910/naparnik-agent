@@ -745,3 +745,6 @@ mod console_tests;
 
 #[cfg(test)]
 mod real;
+
+#[cfg(test)]
+mod settings_tests;
