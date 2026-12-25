@@ -1,7 +1,9 @@
 //! Where the settings of a repository may lie. The program looks at them before it starts git with them
 //! (`/diff` without a sandbox, the copies of a repository), so they must lie where nobody but the user
 //! changes them in between: in `.git`, or outside of everything that commands may write, and on a disk
-//! of this computer.
+//! of this computer. For the files that the settings include only the second will do ([`outside`]).
+
+pub(crate) mod outside;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -33,13 +35,8 @@ pub fn check(
 ) -> Result<(), SettingsError> {
     let real = |path: &Path| path.canonicalize().map_err(|_| elsewhere(path));
     let (top, git_dir, common_dir) = (real(top)?, real(git_dir)?, real(common_dir)?);
-    // Nothing lies in one that is not there.
-    let present = |dirs: &[PathBuf]| -> Vec<PathBuf> {
-        let dirs = dirs.iter().map(|dir| dir.canonicalize());
-        dirs.filter_map(Result::ok).collect()
-    };
     let open = Open {
-        top: &top,
+        top: top.clone(),
         writable: present(writable),
     };
     let projects = present(projects);
@@ -72,6 +69,12 @@ fn elsewhere(path: &Path) -> SettingsError {
     SettingsError::Elsewhere(path.to_owned())
 }
 
+/// Those of `dirs` that are there, canonical: nothing lies in the others.
+fn present(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let dirs = dirs.iter().map(|dir| dir.canonicalize());
+    dirs.filter_map(Result::ok).collect()
+}
+
 /// Whether `path` is on a disk of this computer or on the network drive of one of `projects`. All are
 /// canonical: whatever the spelling, a network drive then begins with its server and its share.
 fn is_near(path: &Path, projects: &[PathBuf]) -> bool {
@@ -91,15 +94,15 @@ fn share(path: &Path) -> Option<&OsStr> {
 }
 
 /// What commands may write, canonical.
-struct Open<'a> {
-    top: &'a Path,
+struct Open {
+    top: PathBuf,
     writable: Vec<PathBuf>,
 }
 
-impl Open<'_> {
+impl Open {
     /// Whether commands cannot change the settings in `dir`: it is outside, or a `.git`.
     fn keeps(&self, dir: &Path) -> bool {
-        if let Ok(rest) = dir.strip_prefix(self.top) {
+        if let Ok(rest) = dir.strip_prefix(&self.top) {
             return rest.starts_with(GIT) && is_git(rest);
         }
         let below = |open: &PathBuf| dir.strip_prefix(open).ok();
@@ -107,7 +110,7 @@ impl Open<'_> {
     }
 
     fn holds(&self, dir: &Path) -> bool {
-        dir.starts_with(self.top) || self.writable.iter().any(|open| dir.starts_with(open))
+        dir.starts_with(&self.top) || self.writable.iter().any(|open| dir.starts_with(open))
     }
 
     /// Checks the way that `pointer` shows to the directory `target`: a link, or a file with the path

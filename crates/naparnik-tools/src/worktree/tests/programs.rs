@@ -11,6 +11,7 @@ use super::{Closed, Command, Error, Path, PathBuf, Repo, Result};
 use super::{apply, create, finish, fs, git, remove};
 use crate::git_settings::SettingsError;
 
+mod includes;
 mod places;
 
 /// What the protections of a copy need in the environment of the programs Git starts.
@@ -125,9 +126,10 @@ async fn a_repository_with_a_filter_has_no_copies() {
     assert!(repo.mark("clean").exists());
 }
 
-/// Whatever the file is, and also when it holds only for a copy or is not there.
+/// Whatever the file is, and also when it holds only for a copy or is not there. The input of Git is
+/// a file of its own for each command.
 #[tokio::test]
-async fn a_repository_that_includes_settings_has_no_copies() {
+async fn a_repository_that_includes_a_file_in_it_has_no_copies() {
     const OF_COPIES: &str = "includeIf.gitdir:worktrees/*.path";
     let repo = Repo::new();
     fs::write(repo.root.join(".gitattributes"), "other filter=mark\n").unwrap();
@@ -143,6 +145,10 @@ async fn a_repository_that_includes_settings_has_no_copies() {
         ("include.path", "/dev/stdin"),
         (OF_COPIES, "copies"),
     ] {
+        // There it is an ordinary path that nothing is at.
+        if cfg!(windows) && file == "/dev/stdin" {
+            continue;
+        }
         repo.config(key, file);
         let made = create(&repo.root, &repo.parent, &repo.token).await;
         let named = repo.make_named(&repo.root).await;

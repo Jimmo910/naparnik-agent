@@ -1,0 +1,215 @@
+use super::*;
+
+/// A work tree `top` with a `.git`, a directory `open` that commands may write, one `later` that they
+/// may write once it is there, and one `other` that is outside.
+struct Place {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    outside: Outside,
+}
+
+impl Place {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        // On Windows without the `\\?\` form, in which `..` and `/` mean nothing.
+        let base = if cfg!(unix) {
+            tmp.path().canonicalize().unwrap()
+        } else {
+            tmp.path().to_owned()
+        };
+        for dir in ["top/.git", "open", "other"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+            fs::write(base.join(dir).join("file"), "").unwrap();
+        }
+        let writable = [base.join("open"), base.join("later/deep")];
+        let outside = Outside::new(&base.join("top"), &writable, &[]).unwrap();
+        Self {
+            _tmp: tmp,
+            base,
+            outside,
+        }
+    }
+
+    /// What an absolute path finds, `name` being one from [`Self::base`].
+    fn find(&self, name: &str) -> Option<Found> {
+        self.outside.find(&self.base, &self.base.join(name))
+    }
+
+    /// What a relative path in the settings of `top` finds.
+    fn find_from_git(&self, file: &str) -> Option<Found> {
+        self.outside
+            .find(&self.base.join("top/.git"), Path::new(file))
+    }
+
+    fn file(&self, name: &str) -> Option<Found> {
+        let real = self.base.join(name).canonicalize().unwrap();
+        Some(Found::File(real))
+    }
+}
+
+#[test]
+fn a_file_outside_is_found_whether_it_is_there_or_not() {
+    let place = Place::new();
+    let there = place.file("other/file");
+    for name in ["other/file", "other/./file", "other/../other/file"] {
+        assert_eq!(place.find(name), there, "{name}");
+    }
+    assert_eq!(place.find_from_git("../../other/file"), there);
+    for name in ["other/none", "none", "none/none", "later-too/none"] {
+        assert_eq!(place.find(name), Some(Found::Nothing), "{name}");
+        let relative = format!("../../{name}");
+        let found = place.find_from_git(&relative);
+        assert_eq!(found, Some(Found::Nothing), "{relative}");
+    }
+}
+
+/// Also a name that is not there yet, and a way that only passes through such a directory.
+#[test]
+fn what_commands_may_write_is_not_outside() {
+    let place = Place::new();
+    for name in [
+        "top/file",
+        "top/.git/file",
+        "top/none",
+        "open/file",
+        "open/none",
+        "open/none/none",
+        "open/../other/file",
+        "top/.git/../../other/file",
+        "later/none",
+        "later/deep/none",
+        "LATER/none",
+        "l\u{e4}ter/none",
+        "none/../other/file",
+    ] {
+        assert_eq!(place.find(name), None, "{name}");
+    }
+    for file in ["file", "none", "../file", "../../open/file", "../none/none"] {
+        assert_eq!(place.find_from_git(file), None, "{file}");
+    }
+}
+
+#[test]
+fn only_a_file_is_found() {
+    let place = Place::new();
+    assert_eq!(place.find("other"), None);
+    assert_eq!(place.find_from_git(""), None);
+}
+
+/// Where the file system does not tell capital letters from small ones.
+#[test]
+fn another_spelling_of_a_directory_is_the_same_directory() {
+    let place = Place::new();
+    for name in ["TOP/file", "TOP/none", "OPEN/file", "OPEN/none"] {
+        if place.base.join(name).parent().unwrap().exists() {
+            assert_eq!(place.find(name), None, "{name}");
+        }
+    }
+}
+
+/// The disk with the files of the user has a second place in the file system of macOS.
+#[cfg(target_os = "macos")]
+#[test]
+fn another_way_to_a_directory_leads_to_the_same_directory() {
+    let place = Place::new();
+    let again = |name: &str| {
+        let base = place.base.strip_prefix("/").unwrap();
+        Path::new("/System/Volumes/Data").join(base).join(name)
+    };
+    assert!(again("top/file").is_file());
+    for (name, accepted) in [
+        ("top/file", false),
+        ("open/none", false),
+        ("other/file", true),
+    ] {
+        let found = place.outside.find(&place.base, &again(name));
+        assert_eq!(found.is_some(), accepted, "{name}");
+    }
+}
+
+#[cfg(unix)]
+mod links {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// A link outside is followed, and all of what it leads through has to be outside too.
+    #[test]
+    fn a_link_is_followed_only_outside() {
+        let place = Place::new();
+        let link = |target: &str, name: &str| {
+            symlink(place.base.join(target), place.base.join(name)).unwrap();
+        };
+        link("other", "dir");
+        link("other/file", "to-other");
+        link("other/none", "to-nothing");
+        symlink("../other/file", place.base.join("other/relative")).unwrap();
+        link("other", "open/link");
+        link("other", "top/link");
+        link("open/file", "to-open");
+        link("open/none", "to-open-later");
+        link("top", "to-top");
+        link("open/link/file", "through-open");
+        link("loop", "loop");
+        let there = place.file("other/file");
+        for name in [
+            "dir/file",
+            "to-other",
+            "other/relative",
+            "dir/../other/file",
+        ] {
+            assert_eq!(place.find(name), there, "{name}");
+        }
+        assert_eq!(place.find("to-nothing"), Some(Found::Nothing));
+        for name in [
+            "open/link/file",
+            "top/link/file",
+            "to-open",
+            "to-open-later",
+            "to-top/none",
+            "through-open",
+            "loop",
+        ] {
+            assert_eq!(place.find(name), None, "{name}");
+        }
+    }
+
+    /// Its other name may be anywhere.
+    #[test]
+    fn a_file_with_two_names_is_not_found() {
+        let place = Place::new();
+        fs::hard_link(place.base.join("other/file"), place.base.join("top/second")).unwrap();
+        assert_eq!(place.find("other/file"), None);
+    }
+
+    /// For each process they are other files.
+    #[test]
+    fn the_files_of_a_process_are_not_found() {
+        let place = Place::new();
+        for name in ["/dev/stdin", "/dev/fd/0", "/dev/none", "/proc/self/none"] {
+            let found = place.outside.find(&place.base, Path::new(name));
+            assert_eq!(found, None, "{name}");
+        }
+    }
+}
+
+/// Windows changes such names before it looks for them.
+#[cfg(windows)]
+#[test]
+fn names_that_windows_changes_are_not_found() {
+    let place = Place::new();
+    for name in [
+        "other/file.",
+        "other/none ",
+        "other/file:part",
+        "other./none",
+    ] {
+        assert_eq!(place.find(name), None, "{name}");
+    }
+    let file = place.base.join("other/file");
+    let (disk, rest) = file.to_str().unwrap().split_at(2);
+    for path in [rest, &format!("{disk}file")] {
+        let found = place.outside.find(&place.base, Path::new(path));
+        assert_eq!(found, None, "{path}");
+    }
+}

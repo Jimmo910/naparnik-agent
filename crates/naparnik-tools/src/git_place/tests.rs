@@ -155,6 +155,7 @@ mod links {
 
 #[cfg(windows)]
 mod network {
+    use super::outside::Outside;
     use super::*;
 
     /// Canonical paths, as Windows gives them for every spelling of a place.
@@ -221,5 +222,17 @@ mod network {
         // What git calls the top is not the project.
         let (top, project) = (shared(&copy), [copy.clone()]);
         assert_eq!(check(&top, &own, &common, &writable, &project), refused);
+
+        // An included file, there or not, is on the drive of the project or on a local disk.
+        fs::write(place.base.join("other/file"), "").unwrap();
+        for name in ["file", "none"] {
+            let file = shared(&place.base.join("other")).join(name);
+            for (project, accepted) in [(&copy, false), (&shared(&place.base.join("top")), true)] {
+                let projects = std::slice::from_ref(project);
+                let outside = Outside::new(&copy, &writable, projects).unwrap();
+                let found = outside.find(&own, &file);
+                assert_eq!(found.is_some(), accepted, "{name} {}", project.display());
+            }
+        }
     }
 }

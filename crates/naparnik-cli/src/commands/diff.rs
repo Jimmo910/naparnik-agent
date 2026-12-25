@@ -39,8 +39,8 @@
 //! --git-common-dir` and refuses unless the repository keeps its config and hooks in
 //! `<root>/.git` (a `commondir` file or a `.git` file pointing elsewhere could have been planted
 //! by an earlier command), on a disk of this computer and not through a link
-//! ([`naparnik_tools::git_place`]). Without the sandbox it also refuses a repository whose config
-//! includes another file, as the copies of a repository do.
+//! ([`naparnik_tools::git_place`]). A file that the repository's config includes has to lie outside
+//! of the project then ([`naparnik_tools::git_include`]), as for the copies of a repository.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -54,11 +54,14 @@ use naparnik_tools::command::git_output;
 use naparnik_tools::git_place;
 use naparnik_tools::git_program::{self, ProgramError};
 use naparnik_tools::git_settings::{
-    FIXED_SETTINGS, LIST_SETTINGS, NO_FETCH_ENV, SettingsError, check_in_force, check_includes,
-    check_length, switched_off,
+    FIXED_SETTINGS, LIST_SETTINGS, NO_FETCH_ENV, SettingsError, check_in_force, check_length,
+    switched_off,
 };
 
+mod includes;
 mod text;
+
+use includes::with_includes;
 
 /// The subcommand of the summary.
 const STAT_ARGS: [&str; 5] = [
@@ -216,8 +219,8 @@ pub fn plain_diff_command(
 
 /// The `/diff` command for `git` (absolute) in `root`, the repository's filter drivers off
 /// ([`filter_overrides`]): under `sandbox` when it is active (the variables the sandbox hides
-/// are removed as for a command of the model), otherwise plain after [`check_common_dir`] and
-/// without an include in the repository's config ([`check_includes`]).
+/// are removed as for a command of the model), otherwise plain after [`check_common_dir`] and a look
+/// at the files the repository's config includes ([`with_includes`]).
 /// `Err`: the message to print (refused by the sandbox, or a check).
 pub async fn diff_command(
     git: &Path,
@@ -234,7 +237,8 @@ pub async fn diff_command(
         }
     }
     check_common_dir(git, root).await?;
-    check_includes(listing(&listed)?).map_err(|error| refusal(&error))?;
+    let policy = sandbox.policy();
+    let overrides = with_includes(git, root, &policy.write_roots, overrides, &listed).await?;
     Ok(plain_diff_command(git, root, &overrides, show))
 }
 
@@ -266,6 +270,19 @@ async fn settings_list(cmd: tokio::process::Command) -> Result<Output, String> {
     }
 }
 
+/// The plain argument list of a git of `/diff` that is to print settings: `args` after `overrides`.
+fn config_argv<'a>(
+    git: &Path,
+    overrides: &[String],
+    args: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    std::iter::once(git.display().to_string())
+        .chain(git_options().map(str::to_owned))
+        .chain(overrides.iter().cloned())
+        .chain(args.into_iter().map(str::to_owned))
+        .collect()
+}
+
 /// The `git config` command of [`filter_overrides`] with `overrides`: under `sandbox` when it is
 /// active (the variables it hides removed), plain otherwise. `Err`: the sandbox refused it.
 pub fn overrides_command(
@@ -274,11 +291,7 @@ pub fn overrides_command(
     sandbox: &CommandSandbox,
     overrides: &[String],
 ) -> Result<tokio::process::Command, String> {
-    let argv: Vec<String> = std::iter::once(git.display().to_string())
-        .chain(git_options().map(str::to_owned))
-        .chain(overrides.iter().cloned())
-        .chain(LIST_SETTINGS.map(str::to_owned))
-        .collect();
+    let argv = config_argv(git, overrides, LIST_SETTINGS);
     if !sandbox.is_active() {
         return Ok(git_command(&argv, root, |_| false));
     }
@@ -291,7 +304,12 @@ pub fn overrides_command(
 
 /// The `-c` options of [`filter_overrides`] from what `git config` printed.
 fn parse_overrides(output: &Output) -> Result<Vec<String>, String> {
-    let settings = switched_off(listing(output)?).map_err(|error| refusal(&error))?;
+    options_for(listing(output)?)
+}
+
+/// The `-c` options that switch off what `listed` defines ([`switched_off`]).
+fn options_for(listed: &[u8]) -> Result<Vec<String>, String> {
+    let settings = switched_off(listed).map_err(|error| refusal(&error))?;
     let options = settings.into_iter();
     let overrides: Vec<String> = options.flat_map(|it| ["-c".to_owned(), it]).collect();
     check_length(settings_with(&overrides)).map_err(|error| refusal(&error))?;

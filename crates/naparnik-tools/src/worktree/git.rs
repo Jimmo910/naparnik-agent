@@ -3,6 +3,7 @@ mod settings;
 
 use super::{Closed, Error, Result, utf8};
 use crate::command::git_output;
+use crate::git_include::Includes;
 use crate::git_settings::{LIST_SETTINGS, NO_FETCH_ENV, SettingsError};
 use crate::{git_place, git_program};
 use naparnik_core::config::{EnvSource, SystemEnv, find_project_root};
@@ -83,12 +84,37 @@ impl<'a> Git<'a> {
         project: &Path,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
-        let (git, own) = Self::find(program, project, cancel).await?;
-        git.check_place().await?;
+        let (mut git, mut own) = Self::find(program, project, cancel).await?;
+        let dirs = git.check_place().await?;
         // The list of the settings in the places just checked. Only now something is done with the
         // files.
-        settings::check(&git.run(&LIST_SETTINGS).await?, &own)?;
+        let mut listed = git.run(&LIST_SETTINGS).await?;
+        if let Some(includes) = git.includes(&listed, &dirs).await? {
+            settings::add(&mut own, includes.settings())?;
+            git.settings = Some(own.clone());
+            listed = git.run(&LIST_SETTINGS).await?;
+            includes.check(&listed)?;
+        }
+        settings::check(&listed, &own)?;
         Ok(git)
+    }
+
+    /// The files that the settings `listed` of the repository include, all looked at; `dirs` are those
+    /// of [`Self::check_place`].
+    async fn includes(&self, listed: &[u8], dirs: &[PathBuf; 2]) -> Result<Option<Includes>> {
+        let Program {
+            closed, projects, ..
+        } = &self.program;
+        let [common, own] = dirs;
+        let found = Includes::find(listed, &self.root, [common, own], closed, projects)?;
+        let Some(mut includes) = found else {
+            return Ok(None);
+        };
+        while let Some(question) = includes.question() {
+            let args: Vec<&str> = question.iter().map(String::as_str).collect();
+            includes.answer(&self.run(&args).await?)?;
+        }
+        Ok(Some(includes))
     }
 
     /// The top of the work tree of `project`, where [`Self::open`] would go on. By its settings that
@@ -129,8 +155,9 @@ impl<'a> Git<'a> {
         Ok((git, own))
     }
 
-    /// Whether the settings of the repository lie where they may ([`git_place::check`]).
-    async fn check_place(&self) -> Result<()> {
+    /// The common directory and the Git directory. The settings of the repository there have to lie
+    /// where they may ([`git_place::check`]).
+    async fn check_place(&self) -> Result<[PathBuf; 2]> {
         let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
         let dirs = self.line(&args).await.map_err(|error| match error {
             Error::Git(_) => Error::NotRepository,
@@ -144,7 +171,7 @@ impl<'a> Git<'a> {
             closed, projects, ..
         } = &self.program;
         git_place::check(&self.root, &own, &common, closed, projects)?;
-        Ok(())
+        Ok([common, own])
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_tools::git_settings::{
-    KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING, check_includes,
+    KEEP_ENV_SETTING, NO_FETCH_ENV, NO_FETCH_SETTING, NO_HOOKS_SETTING,
 };
 
 use super::tests::{git, overrides_of};
@@ -200,13 +200,16 @@ fn the_list_of_settings_becomes_options_or_a_message() {
         stderr: b"fatal: x\n".to_vec(),
     };
     let parsed = |success, stdout: &[u8]| super::parse_overrides(&printed(success, stdout));
-    let options = parsed(true, b"global\0hook.b.command\0local\0hook.a.command\0");
+    let options = parsed(
+        true,
+        b"global\0file:x\0hook.b.command\0local\0file:y\0hook.a.command\0",
+    );
     assert_eq!(options.unwrap(), ["-c", "hook.a.enabled=false"]);
     assert_eq!(parsed(true, b"").unwrap(), Vec::<String>::new());
-    let err = parsed(true, b"local\0hook.a=b.command\nx\0").unwrap_err();
+    let err = parsed(true, b"local\0file:y\0hook.a=b.command\nx\0").unwrap_err();
     assert_eq!(err, format!("{} hook.a=b", text::REPL_DIFF_BAD_NAME));
     // A long name is cut.
-    let long = format!("local\0hook.={}.command\nx\0", "a".repeat(1000));
+    let long = format!("local\0file:y\0hook.={}.command\nx\0", "a".repeat(1000));
     let err = parsed(true, long.as_bytes()).unwrap_err();
     let start = format!("{} hook.=", text::REPL_DIFF_BAD_NAME);
     assert_eq!(err, start + &"a".repeat(200 - "hook.=".len()));
@@ -307,30 +310,106 @@ async fn a_repository_with_virtual_files_is_refused() {
     }
 }
 
-/// Without a sandbox, whether the file is there or not and whether the condition holds or not. An
-/// include of the user is followed.
-#[tokio::test]
-async fn an_include_of_the_repository_settings_is_refused() {
-    let r = changed();
+/// The refusal of `/diff` in `r` to include `file`.
+async fn refuses_include(r: &Repo, file: &str) {
     let off = CommandSandbox::off();
+    for show in [Show::Patch, Show::Stat, Show::Untracked] {
+        let refused = diff_command(&r.git, &r.project, &off, show).await;
+        let err = refused.expect_err("not refused");
+        assert_eq!(err, format!("{} {file}", text::REPL_DIFF_INCLUDE));
+    }
+}
+
+/// Without a sandbox, whether the file is there or not and whether the condition holds or not. The
+/// last one is outside, and what it includes is in the project.
+#[tokio::test]
+async fn an_included_file_in_the_project_is_refused() {
+    let r = changed();
     fs::write(r.project.join("shared"), "[core]\n\tabbrev = 12\n").unwrap();
-    for (key, file) in [
-        ("include.path", "../shared"),
-        ("include.path", "none"),
-        ("includeIf.onbranch:none.path", "../shared"),
+    let nested = "[include]\n\tpath = project/shared\n";
+    fs::write(r.mark("nested"), nested).unwrap();
+    for (key, file, refused) in [
+        ("include.path", "../shared", "../shared"),
+        ("include.path", "none", "none"),
+        ("includeIf.onbranch:none.path", "../shared", "../shared"),
+        ("include.path", "../../nested", "project/shared"),
+        (
+            "includeIf.onbranch:none.path",
+            "../../nested",
+            "project/shared",
+        ),
     ] {
         git(&r.project, &["config", key, file]);
-        for show in [Show::Patch, Show::Stat, Show::Untracked] {
-            let refused = diff_command(&r.git, &r.project, &off, show).await;
-            let err = refused.expect_err("not refused");
-            assert_eq!(err, format!("{} {file}", text::REPL_DIFF_INCLUDE));
-        }
+        refuses_include(&r, refused).await;
         git(&r.project, &["config", "--unset", key]);
     }
-    let listed = b"global\0include.path\nshared\0local\0core.bare\nfalse\0";
-    assert_eq!(check_includes(listed), Ok(()));
     let out = r.diff(Show::Stat, &r.mark("none")).await;
     assert!(out.status.success(), "{}", diff_text(&out));
+}
+
+/// Whether the condition holds or not, and also when the file is not there. Its filter is switched
+/// off like one of the repository.
+#[tokio::test]
+async fn an_included_file_outside_of_the_project_is_accepted() {
+    let r = changed();
+    fs::write(r.project.join(".gitattributes"), "a.txt filter=own\n").unwrap();
+    let shared = r.mark("shared");
+    fs::write(&shared, marking("own")).unwrap();
+    let shared = shared.to_str().unwrap();
+    for (at, (key, file, has_filter)) in [
+        ("include.path", shared, true),
+        ("include.path", "../../shared", true),
+        ("includeIf.onbranch:none.path", shared, true),
+        ("include.path", "../../none", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        git(&r.project, &["config", key, file]);
+        for (show, name) in [(Show::Patch, "patch"), (Show::Stat, "stat")] {
+            let mark = r.mark(&format!("{name}-{at}"));
+            let out = r.diff(show, &mark).await;
+            let shown = diff_text(&out);
+            assert!(out.status.success(), "{key} {file}: {shown}");
+            assert!(shown.contains("a.txt"), "{key} {file}: {shown}");
+            assert!(!mark.exists(), "{key} {file}: {shown}");
+        }
+        let off = CommandSandbox::off();
+        let cmd = diff_command(&r.git, &r.project, &off, Show::Stat).await;
+        let cmd = cmd.unwrap();
+        let mut args = cmd.as_std().get_args();
+        let is_off = args.any(|arg| arg == "filter.own.clean=");
+        assert_eq!(is_off, has_filter, "{key} {file}");
+        git(&r.project, &["config", "--unset", key]);
+    }
+    git(&r.project, &["config", "include.path", shared]);
+    let mark = r.mark("control");
+    let out = r.bare_diff(&[], &[], &mark).await;
+    assert!(mark.exists(), "{}", diff_text(&out));
+}
+
+/// The directories that commands may write in a session with a sandbox are closed without it too.
+#[tokio::test]
+async fn an_included_file_that_commands_may_write_is_refused() {
+    let r = changed();
+    let open = r.mark("open");
+    fs::create_dir(&open).unwrap();
+    fs::write(open.join("shared"), "[core]\n\tabbrev = 12\n").unwrap();
+    let off = CommandSandbox::off();
+    for file in ["../../open/shared", "../../open/none"] {
+        git(&r.project, &["config", "include.path", file]);
+        let (overrides, listed) = super::filter_overrides(&r.git, &r.project, &off)
+            .await
+            .unwrap();
+        for (writable, accepted) in [(vec![], true), (vec![open.clone()], false)] {
+            let overrides = overrides.clone();
+            let checked =
+                super::with_includes(&r.git, &r.project, &writable, overrides, &listed).await;
+            let refused = Err(format!("{} {file}", text::REPL_DIFF_INCLUDE));
+            let expected = if accepted { Ok(Vec::new()) } else { refused };
+            assert_eq!(checked, expected);
+        }
+    }
 }
 
 /// More names than git is sure to keep are a refusal.

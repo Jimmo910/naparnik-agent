@@ -181,16 +181,18 @@ async fn filter_overrides_name_the_repository_drivers() {
     assert!(err.starts_with(text::REPL_DIFF_BAD_NAME), "{err}");
 }
 
-/// Under the sandbox `/diff` follows an include of the repository; without it that is a refusal.
+/// Under the sandbox `/diff` follows any include of the repository; without it one of a file in the
+/// project is a refusal.
 #[tokio::test]
-async fn an_include_is_followed_under_the_sandbox_only() {
+async fn an_include_in_the_project_is_followed_under_the_sandbox_only() {
     let r = repo();
     git(&r.project, &["config", "include.path", "extra"]);
     let off = CommandSandbox::off();
     let refused = diff_command(&r.git, &r.project, &off, Show::Stat).await;
     let err = refused.expect_err("not refused");
     assert!(err.starts_with(text::REPL_DIFF_INCLUDE), "{err}");
-    let Some(sandbox) = sandbox(&r, "an_include_is_followed_under_the_sandbox_only") else {
+    let test = "an_include_in_the_project_is_followed_under_the_sandbox_only";
+    let Some(sandbox) = sandbox(&r, test) else {
         return;
     };
     let cmd = diff_command(&r.git, &r.project, &sandbox, Show::Stat).await;

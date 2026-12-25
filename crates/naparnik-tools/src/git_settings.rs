@@ -46,8 +46,14 @@ pub const FIXED_SETTINGS: [&str; 6] = [
 
 /// The git command for [`switched_off`]; it runs nothing. It lists the values too: some versions of
 /// git-lfs find extensions there. All settings, not `--get-regexp`, which depends on the locale.
-/// `--show-scope` needs git 2.26.
-pub const LIST_SETTINGS: [&str; 4] = ["config", "--null", "--show-scope", "--list"];
+/// `--show-scope` needs git 2.26. The origin is for [`crate::git_include`].
+pub const LIST_SETTINGS: [&str; 5] = [
+    "config",
+    "--null",
+    "--show-scope",
+    "--show-origin",
+    "--list",
+];
 
 /// How many bytes the `-c` settings of one git may take together ([`written`]). Git keeps them all in
 /// one variable, and systems limit its length. An ordinary repository needs a few hundred.
@@ -77,8 +83,8 @@ pub enum SettingsError {
     /// `filter.<name>` of the repository, for a git whose files would be wrong without it.
     #[error("git settings: the repository defines {0}")]
     Filter(String),
-    /// The repository includes this file, for a git that is started more than once: what the file
-    /// holds may change after the check.
+    /// The repository includes this file, and what git finds there may change after the check
+    /// ([`crate::git_include`]).
     #[error("git settings: the repository includes {0}")]
     Include(String),
     /// The repository keeps its settings in this directory ([`crate::git_place`]), or the way there
@@ -107,6 +113,8 @@ pub enum SettingsError {
 /// One setting of the list.
 pub(crate) struct Entry<'a> {
     scope: &'a [u8],
+    /// `file:` and the path as git has put it together, or what else it comes from.
+    origin: &'a [u8],
     /// The key, then the value after a line feed if there is one.
     text: &'a [u8],
 }
@@ -114,6 +122,20 @@ pub(crate) struct Entry<'a> {
 impl<'a> Entry<'a> {
     pub(crate) fn of_user(&self) -> bool {
         USER_SCOPES.contains(&self.scope)
+    }
+
+    /// Whether it comes from `-c`.
+    pub(crate) fn of_command(&self) -> bool {
+        self.scope == COMMAND_SCOPE
+    }
+
+    /// The file it is in. `None` also for a path that is not UTF-8.
+    pub(crate) fn file(&self) -> Option<&'a str> {
+        std::str::from_utf8(self.origin.strip_prefix(b"file:")?).ok()
+    }
+
+    pub(crate) fn text(&self) -> &'a [u8] {
+        self.text
     }
 
     pub(crate) fn key(&self) -> &'a [u8] {
@@ -126,14 +148,17 @@ impl<'a> Entry<'a> {
         self.text.get(self.key().len() + 1..)
     }
 
-    /// The refusal of an include of another file, also under a condition. Git lists it in any case:
-    /// when the file is not there, and when the condition does not hold.
-    pub(crate) fn include(&self) -> Option<SettingsError> {
+    /// Whether it includes another file, also under a condition. Git lists it in any case: when the
+    /// file is not there, and when the condition does not hold.
+    pub(crate) fn includes(&self) -> bool {
         let key = self.key();
-        let includes =
-            key == b"include.path" || (key.starts_with(b"includeif.") && key.ends_with(b".path"));
-        let file = String::from_utf8_lossy(self.value().unwrap_or(key));
-        includes.then(|| SettingsError::Include(file.into_owned()))
+        key == b"include.path" || (key.starts_with(b"includeif.") && key.ends_with(b".path"))
+    }
+
+    /// The refusal of a setting that [includes](Self::includes) a file.
+    pub(crate) fn refused_include(&self) -> SettingsError {
+        let file = String::from_utf8_lossy(self.value().unwrap_or(self.key()));
+        SettingsError::Include(file.into_owned())
     }
 
     fn sets_virtual_files(&self) -> bool {
@@ -167,9 +192,13 @@ pub(crate) fn entries(listing: &[u8]) -> Result<Vec<Entry<'_>>, SettingsError> {
     let listing = listing.strip_suffix(b"\0").ok_or(SettingsError::Listing)?;
     let fields: Vec<&[u8]> = listing.split(|&byte| byte == 0).collect();
     fields
-        .chunks(2)
-        .map(|pair| match *pair {
-            [scope, text] => Ok(Entry { scope, text }),
+        .chunks(3)
+        .map(|entry| match *entry {
+            [scope, origin, text] => Ok(Entry {
+                scope,
+                origin,
+                text,
+            }),
             _ => Err(SettingsError::Listing),
         })
         .collect()
@@ -200,14 +229,6 @@ pub fn switched_off(listing: &[u8]) -> Result<Vec<String>, SettingsError> {
         }
     }
     Ok(settings)
-}
-
-/// Refuses a repository whose settings include another file. `listing` is the output of
-/// [`LIST_SETTINGS`]. The user's own includes are no reason.
-pub fn check_includes(listing: &[u8]) -> Result<(), SettingsError> {
-    let listed = entries(listing)?;
-    let mut own = listed.iter().filter(|entry| !entry.of_user());
-    own.find_map(Entry::include).map_or(Ok(()), Err)
 }
 
 /// The settings that switch off `name` (`filter.<name>` or `hook.<name>`). A driver without commands
@@ -263,7 +284,7 @@ pub fn check_in_force<'a>(
         let text = format!("{key}\n{value}");
         let taken = last
             .get(key.as_bytes())
-            .is_some_and(|it| it.scope == COMMAND_SCOPE && it.text == text.as_bytes());
+            .is_some_and(|it| it.of_command() && it.text == text.as_bytes());
         if !taken {
             return Err(SettingsError::NotInForce(setting.to_owned()));
         }

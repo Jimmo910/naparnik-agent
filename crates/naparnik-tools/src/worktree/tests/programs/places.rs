@@ -15,7 +15,7 @@ impl Repo {
     }
 
     /// No copy of either kind is made, and no patch is applied.
-    async fn is_refused(&self, expected: impl Fn(&SettingsError) -> bool) {
+    pub(super) async fn is_refused(&self, expected: impl Fn(&SettingsError) -> bool) {
         let made = create(&self.root, &self.parent, &self.token).await;
         let named = self.make_named(&self.root).await;
         let applied = apply(&self.root, b"", &self.token).await;
