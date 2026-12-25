@@ -95,8 +95,8 @@ fn partial_clone() -> Repo {
     r
 }
 
-/// `/diff` shows the change it has the old text for, reports the text that is missing and starts
-/// no program to fetch it.
+/// `/diff` reports a missing old text and starts no program to fetch it; a change whose old text
+/// is there shows when no other is missing.
 #[tokio::test]
 async fn missing_objects_of_a_partial_clone_are_not_fetched() {
     let r = partial_clone();
@@ -107,10 +107,18 @@ async fn missing_objects_of_a_partial_clone_are_not_fetched() {
         assert!(!mark.exists(), "{name}: {shown}");
         assert!(!out.status.success(), "{name}: {shown}");
         assert!(shown.contains(text::REPL_DIFF_FAILED), "{name}: {shown}");
-        if show == Show::Patch {
-            assert!(shown.contains("+added to a"), "{shown}");
-        }
     }
+    // Git looks for all the old texts before the first file: with the one it has the change shows.
+    git(&r.project, &["update-index", "--assume-unchanged", "b.txt"]);
+    let mark = r.mark("present");
+    let out = r.diff(Show::Patch, &mark).await;
+    let shown = diff_text(&out);
+    assert!(out.status.success() && !mark.exists(), "{shown}");
+    assert!(shown.contains("+added to a"), "{shown}");
+    git(
+        &r.project,
+        &["update-index", "--no-assume-unchanged", "b.txt"],
+    );
     // Each of the two that a git before 2.45 knows is enough alone.
     let refused_fetch = ["-c", "fetch.parallel=-1"];
     let no_protocol = [("GIT_ALLOW_PROTOCOL", "none")];
