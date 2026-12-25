@@ -1,19 +1,22 @@
-//! Windows: how Git is started. A script stands for `git.exe`: it ignores the arguments, and what
-//! it starts is a child of the started process, as the real Git is under the `git.exe` of `cmd`.
-#![cfg(windows)]
+//! A script stands for Git. On Windows it starts a child, like the `git.exe` of `cmd`.
 
+#[cfg(windows)]
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(windows)]
 use naparnik_testkit::{running_pid, wait_until_gone};
 
 use super::*;
 
-/// [`Git`] in `dir` with the batch file `script` for its program.
+/// [`Git`] in `dir` with `script` for its program.
 fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<'a> {
     let path = dir.join("git.cmd");
+    #[cfg(windows)]
     fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    naparnik_testkit::write_executable(&path, script).unwrap();
     let program = Program {
         path,
         closed: Vec::new(),
@@ -29,8 +32,27 @@ fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<
     }
 }
 
+#[tokio::test]
+async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
+    let script = if cfg!(windows) {
+        "@powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep 10\"\r\n"
+    } else {
+        "#!/bin/sh\nexec sleep 10\n"
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let mut git = scripted(dir.path(), script, &cancel);
+    git.timeout = Duration::from_millis(100);
+    let check = git.patch(b"patch", Step::Check).await.unwrap_err();
+    assert!(matches!(check, Error::Timeout), "{check}");
+    let write = git.patch(b"patch", Step::Apply).await.unwrap_err();
+    assert!(write.to_string().contains("may have written"), "{write}");
+    assert!(write.to_string().contains("git timed out"), "{write}");
+}
+
 /// Settings on a network drive are for the project and its original there, not for a directory that
 /// commands may write.
+#[cfg(windows)]
 #[test]
 fn only_the_project_and_its_original_count_as_the_project() {
     let dir = tempfile::tempdir().unwrap();
@@ -44,6 +66,7 @@ fn only_the_project_and_its_original_count_as_the_project() {
     assert_eq!(found.closed, [open, project, original]);
 }
 
+#[cfg(windows)]
 #[test]
 fn git_leaves_the_console_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -52,6 +75,7 @@ fn git_leaves_the_console_as_it_was() {
 }
 
 /// The program changes the code page of its console and writes down the page it has got.
+#[cfg(windows)]
 #[tokio::test]
 #[ignore = "run by git_leaves_the_console_as_it_was in a console of its own"]
 async fn git_in_this_console() {
@@ -70,6 +94,7 @@ async fn git_in_this_console() {
     assert!(page.contains("65001"), "{page}");
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn a_cancelled_git_leaves_nothing_of_it_running() {
     // It ends by itself after a minute, also when the test fails. The batch file writes the id to

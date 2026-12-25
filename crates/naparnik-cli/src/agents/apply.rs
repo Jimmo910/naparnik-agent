@@ -63,7 +63,7 @@ async fn put(
     let failed = |error: Error| match error {
         Error::OtherTop(found) => ToolOutput::error(model_text::other_top(top, &found))
             .with_display(text::other_top(top, &found)),
-        other => git_failed(other),
+        other => git_failed(other, &record.files),
     };
     let checked = worktree::check_apply(root, top, patch, &closed, &cancel).await;
     checked.map_err(failed)?;
@@ -75,8 +75,14 @@ async fn put(
     applied.map_err(failed)
 }
 
-fn git_failed(error: Error) -> ToolOutput {
+fn unknown_state(why: &Error, files: &str) -> ToolOutput {
+    ToolOutput::error(model_text::unknown_state(&why.to_string(), files))
+        .with_display(text::unknown_state(why, files))
+}
+
+fn git_failed(error: Error, files: &[String]) -> ToolOutput {
     match error {
+        Error::ApplyFailed(why) => unknown_state(&why, &super::list(files)),
         Error::Unverified(why) => ToolOutput::error(model_text::unverified(&why.to_string()))
             .with_display(text::unverified(&why)),
         Error::Conflict(why) => {
@@ -207,7 +213,7 @@ impl Tool for ApplyAgentPatch {
         match applied {
             Ok(Ok(())) => done(&agent, &files, &submodules, &litter),
             Ok(Err(refusal)) => refusal,
-            Err(e) => ToolOutput::error(model_text::not_applied(&e.to_string())),
+            Err(e) => unknown_state(&Error::Io(e.into()), &files),
         }
     }
 }
@@ -218,11 +224,30 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_timeout_leaves_the_project_in_doubt_only_during_the_write() {
+        let check = git_failed(Error::Timeout, &[]);
+        assert!(check.text.contains("the patch was not applied"));
+        assert!(check.display.unwrap().contains("патч не применён"));
+
+        let write = git_failed(Error::ApplyFailed(Box::new(Error::Timeout)), &["a".into()]);
+        assert!(write.text.contains("git timed out"));
+        assert!(write.text.contains("may have written"));
+        assert!(write.text.contains("not verified"));
+        let shown = write.display.unwrap();
+        assert!(
+            shown.contains("Время на применение патча истекло"),
+            "{shown}"
+        );
+        assert!(shown.contains("состояние проекта неизвестно"), "{shown}");
+        assert!(!shown.contains("не применён"), "{shown}");
+    }
+
     /// Its files are in the project: nothing says that the patch was not applied.
     #[test]
     fn a_patch_that_was_not_verified_is_said_to_be_in_the_project() {
         let why = SettingsError::Filter("filter.mark".to_owned());
-        let answer = git_failed(Error::Unverified(Box::new(why.into())));
+        let answer = git_failed(Error::Unverified(Box::new(why.into())), &[]);
         let shown = answer.display.unwrap();
         for part in ["уже в проекте", "не проверил", "filter.mark"] {
             assert!(shown.contains(part), "{part}: {shown}");

@@ -201,6 +201,17 @@ pub(super) fn partly_applied(why: &str) -> String {
     format!("патч применён не полностью, проверьте файлы:\n{why}")
 }
 
+pub(super) fn unknown_state(error: &Error, files: &str) -> String {
+    let why = match error {
+        Error::Timeout => "Время на применение патча истекло.".to_owned(),
+        other => no_worktree(other),
+    };
+    format!(
+        "Git мог записать только часть файлов, поэтому состояние проекта неизвестно. \
+         Проверьте файлы перед повторной попыткой.\n{why}\n{files}"
+    )
+}
+
 /// Git has written the files of the patch and could not compare them with it.
 pub(super) fn unverified(error: &Error) -> String {
     format!(
