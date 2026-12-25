@@ -56,9 +56,8 @@ impl Work {
                 lines.push(model_text::changed(&self.changes()));
                 lines.push(model_text::patch(record));
             }
-            Saved::Failed(why, copy) => {
-                let (why, copy) = (why.to_string(), copy.display().to_string());
-                lines.push(model_text::patch_failed(&why, &copy));
+            Saved::Failed(why, copy, project) => {
+                lines.push(model_text::patch_failed(&why.to_string(), copy, project));
             }
         }
         if !self.submodules.is_empty() {
@@ -96,8 +95,8 @@ impl Work {
                 lines.push(text::files(&self.changes()));
                 lines.push(text::patch(record));
             }
-            Saved::Failed(why, copy) => {
-                lines.push(text::patch_failed(why, &copy.display().to_string()));
+            Saved::Failed(why, copy, project) => {
+                lines.push(text::patch_failed(why, copy, project));
             }
         }
         if !self.submodules.is_empty() {

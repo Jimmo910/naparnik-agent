@@ -7,7 +7,7 @@ use naparnik_tools::worktree::Litter;
 
 use super::list;
 use super::runner::Ran;
-use super::store::Record;
+use super::store::{Project, Record};
 
 pub(super) const RUN_AGENT_DESC: &str = "Starts a separate agent on a task of its own and returns \
      its answer. Use it only when the user asked for agents or for delegating work; never because \
@@ -181,11 +181,21 @@ pub(super) fn patch(record: &Record) -> String {
     )
 }
 
-pub(super) fn patch_failed(why: &str, copy: &str) -> String {
+pub(super) fn patch_failed(why: &str, copy: &Path, project: &Project) -> String {
+    let copy = copy.display();
+    let location = match project {
+        Project::Available(path) => format!("The project directory is \"{}\".", path.display()),
+        Project::Unavailable(path) => format!(
+            "The project directory \"{}\" is unavailable.",
+            path.display()
+        ),
+        Project::Unknown => "The project path is unknown.".to_owned(),
+    };
     format!(
-        "The patch could NOT be saved: {why}. The agent's copy is kept at {copy}. Automatic cleanup will leave it there. \
-         The changes are only in that copy: do not remove it yourself. Tell the user the path and that, once the needed \
-         files are saved, this command run in the project removes it: git worktree remove --force --force \"{copy}\""
+        "The patch could NOT be saved ({why}). The agent's copy is kept at {copy}. Automatic cleanup will leave it there. \
+         The changes are only in that copy. Do not remove it yourself. {location} Tell the user about the copy and \
+         the project directory. Once the user has saved the needed files and located the project, they can remove \
+         the copy by running git worktree remove --force --force \"{copy}\" in the project directory."
     )
 }
 

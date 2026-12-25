@@ -1,6 +1,5 @@
 //! A script stands for Git. On Windows it starts a child, like the `git.exe` of `cmd`.
 
-#[cfg(windows)]
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -34,16 +33,37 @@ fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<
     }
 }
 
+const SLOW_GIT: &str = if cfg!(windows) {
+    "@powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep 10\"\r\n"
+} else {
+    "#!/bin/sh\nexec sleep 10\n"
+};
+
+#[tokio::test]
+async fn a_slow_answer_about_an_included_file_is_a_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let own = root.join(".git");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("config"), "").unwrap();
+    fs::write(dir.path().join("shared"), "").unwrap();
+    let dirs = Dirs {
+        common: own.clone(),
+        own,
+    };
+    let cancel = CancellationToken::new();
+    let git = scripted(&root, SLOW_GIT, &cancel);
+    let listed = b"local\0file:.git/config\0include.path\n../../shared\0";
+    assert_eq!(TIME_LIMIT, Duration::from_secs(3));
+    let answer = git.includes(listed, &dirs).await.map(|_| ());
+    assert!(matches!(answer, Err(Error::Timeout)), "{answer:?}");
+}
+
 #[tokio::test]
 async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
-    let script = if cfg!(windows) {
-        "@powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep 10\"\r\n"
-    } else {
-        "#!/bin/sh\nexec sleep 10\n"
-    };
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
-    let mut git = scripted(dir.path(), script, &cancel);
+    let mut git = scripted(dir.path(), SLOW_GIT, &cancel);
     git.timeout = Duration::from_millis(100);
     let check = git.patch(b"patch", Step::Check).await.unwrap_err();
     assert!(matches!(check, Error::Timeout), "{check}");

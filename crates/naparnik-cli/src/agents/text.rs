@@ -7,7 +7,7 @@ use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
 use super::runner::Ran;
-use super::store::Record;
+use super::store::{Project, Record};
 use crate::copy::text::no_worktree;
 
 pub(super) const WAITING: &str = "ждёт: одновременно работают не больше трёх агентов";
@@ -68,10 +68,19 @@ pub(super) fn no_copy(error: &Error) -> String {
     format!("агенту с ролью code нужна копия проекта через git: {why}")
 }
 
-pub(super) fn copy_left(copy: &Path, error: &Error) -> String {
+fn project_location(project: &Project) -> String {
+    match project {
+        Project::Available(path) => format!("Каталог проекта — \"{}\".", path.display()),
+        Project::Unavailable(path) => format!("Каталог проекта \"{}\" недоступен.", path.display()),
+        Project::Unknown => "Путь к проекту неизвестен.".to_owned(),
+    }
+}
+
+pub(super) fn copy_left(copy: &Path, error: &Error, project: &Project) -> String {
+    let location = project_location(project);
     if let Error::Registration(why) = error {
         return format!(
-            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). \
+            "Напарник удалил копию {}, но в git осталась запись о ней ({why}). {location} \
              Если запись заблокирована, снимите блокировку командой git worktree unlock \"{}\". \
              Команда git worktree prune удалит устаревшие записи.",
             copy.display(),
@@ -84,26 +93,33 @@ pub(super) fn copy_left(copy: &Path, error: &Error) -> String {
         other => no_worktree(other),
     };
     format!(
-        "Не удалось удалить копию проекта {} ({why}). Напарник попробует снова при следующем запуске.",
+        "Не удалось удалить копию проекта {} ({why}). {location} Напарник попробует снова при следующем запуске.",
         copy.display()
     )
 }
 
 /// How the user removes a copy that the program keeps. Git takes `--force` twice for a locked one.
-fn how_to_remove(copy: &str) -> String {
+fn how_to_remove(copy: &str, project: &Project) -> String {
+    let instruction = match project {
+        Project::Available(path) => format!("В каталоге проекта \"{}\" выполните", path.display()),
+        _ => format!(
+            "{} Если найдёте проект, в его каталоге выполните",
+            project_location(project)
+        ),
+    };
     format!(
-        "Сохраните из неё нужные файлы, затем удалите её командой в каталоге проекта: \
+        "Сохраните из неё нужные файлы. {instruction} команду удаления копии \
          git worktree remove --force --force \"{copy}\""
     )
 }
 
 /// The work of the agent is saved, but the copy could not be marked for removal.
-pub(super) fn not_released(copy: &Path, error: &std::io::Error) -> String {
+pub(super) fn not_released(copy: &Path, error: &std::io::Error, project: &Project) -> String {
     let copy = copy.display().to_string();
     format!(
         "Работа агента завершена, но Напарник не смог отметить копию {copy} для удаления ({error}) \
          и не удалит её автоматически. {}",
-        how_to_remove(&copy)
+        how_to_remove(&copy, project)
     )
 }
 
@@ -149,20 +165,21 @@ pub(super) fn patch(record: &Record) -> String {
     )
 }
 
-pub(super) fn patch_failed(error: &Error, copy: &str) -> String {
+pub(super) fn patch_failed(error: &Error, copy: &Path, project: &Project) -> String {
     let why = no_worktree(error);
+    let copy = copy.display().to_string();
     format!(
         "патч не сохранён ({why}). Напарник оставил копию в {copy} и не удалит её автоматически. {}",
-        how_to_remove(copy)
+        how_to_remove(&copy, project)
     )
 }
 
-pub(super) fn unsaved(copy: &Path) -> String {
+pub(super) fn unsaved(copy: &Path, project: &Project) -> String {
     let copy = copy.display().to_string();
     format!(
         "В копии {copy} могли остаться несохранённые изменения агента. Напарник не удалит её \
          автоматически. {}",
-        how_to_remove(&copy)
+        how_to_remove(&copy, project)
     )
 }
 

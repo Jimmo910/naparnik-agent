@@ -44,6 +44,33 @@ pub(super) struct Store {
     lock: Mutex<Option<SessionLock>>,
 }
 
+/// The session's project when reporting a copy, possibly at a later start in another project.
+#[derive(Debug)]
+pub(super) enum Project {
+    Available(PathBuf),
+    Unavailable(PathBuf),
+    Unknown,
+}
+
+impl Project {
+    fn at(path: PathBuf) -> Self {
+        if !path.is_absolute() {
+            Self::Unknown
+        } else if path.is_dir() {
+            Self::Available(path)
+        } else {
+            Self::Unavailable(path)
+        }
+    }
+
+    fn of_copy(root: &Path) -> Self {
+        let saved = root
+            .parent()
+            .and_then(|dir| fs::read_to_string(dir.join(PROJECT)).ok());
+        saved.map_or(Self::Unknown, |path| Self::at(path.into()))
+    }
+}
+
 /// A saved patch.
 #[derive(Debug)]
 pub(super) struct Record {
@@ -78,6 +105,10 @@ impl Store {
             sandbox,
             lock: Mutex::new(None),
         }
+    }
+
+    pub(super) fn project(&self) -> Project {
+        Project::at(self.project.clone())
     }
 
     /// Where no git for the copies is taken from ([`worktree`]): the directories commands may write
@@ -373,7 +404,7 @@ fn report_left(root: &Path, error: &worktree::Error, events: Option<&UnboundedSe
     let Some(events) = events.filter(|_| !told.exists()) else {
         return;
     };
-    let message = text::copy_left(root, error);
+    let message = text::copy_left(root, error, &Project::of_copy(root));
     if events.send(Event::Warning { message }).is_ok() {
         let _ = fs::File::create_new(told);
     }
@@ -438,7 +469,7 @@ fn report_once(root: &Path, events: &UnboundedSender<Event>) {
         return;
     }
     let warning = Event::Warning {
-        message: text::unsaved(root),
+        message: text::unsaved(root, &Project::of_copy(root)),
     };
     if events.send(warning).is_err() {
         return;
