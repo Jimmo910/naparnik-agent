@@ -236,6 +236,22 @@ fn a_relative_include_of_a_worktree_is_refused_for_copies() {
     }
 }
 
+#[test]
+fn an_include_path_is_limited_in_bytes_before_and_after_expansion() {
+    let place = Place::new(&[]);
+    let path = format!("~/{}", "я".repeat(2047));
+    assert_eq!(path.len(), 4096);
+    let text = format!("include.path\n{path}");
+    let mut includes = place.find(&[("local", CONFIG, &text)]).unwrap().unwrap();
+    assert!(includes.question().is_some());
+    let longer = format!("{text}x");
+    let found = place.find(&[("local", CONFIG, &longer)]);
+    assert_eq!(found.map(|_| ()), Err(SettingsError::ManyIncludes));
+    let expanded = format!("/home/{}", &path[2..]);
+    let printed = listing(&[("command", "command line:", &expanded)]);
+    assert_eq!(includes.answer(&printed), Err(SettingsError::ManyIncludes));
+}
+
 /// Whether the files are there or not, are the same one, or only git knows their paths.
 #[test]
 fn every_include_counts() {

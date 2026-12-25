@@ -24,6 +24,86 @@ fn child(name: &str, home: &TempDir, path: &std::ffi::OsStr) {
     );
 }
 
+/// The entries after the last reset alone would exceed the limit for command-line settings.
+fn other_directories() -> String {
+    (0..300)
+        .map(|i| format!("directory = ~/other-project-{i}\n"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_long_list_of_safe_directories_allows_a_copy() {
+    if std::env::var_os("NAPARNIK_TEST_GIT_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        // The verifying listing would refuse the user's filter if it still saw this file.
+        let config = format!(
+            "[filter \"own\"]\nclean = cat\n[safe]\n{}",
+            other_directories()
+        );
+        fs::write(home.path().join(".gitconfig"), config).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let name = "a_long_list_of_safe_directories_allows_a_copy";
+        return child(name, &home, &path);
+    }
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    assert_eq!(fs::read(wt.root().join("old")).unwrap(), b"rename\n");
+    remove(&wt, &repo.token).await.unwrap();
+}
+
+/// Ask the same Git directly and through the copy's discovery commands. Only this Git sees
+/// a different owner, so the test needs no changes to file ownership or the process environment.
+#[cfg(unix)]
+async fn check_ownership(reset: bool) {
+    let repo = Repo::new();
+    let home = tempfile::tempdir().unwrap();
+    let wrapper = home.path().join("git");
+    naparnik_testkit::write_executable(
+        &wrapper,
+        "#!/bin/sh\nexport HOME=\"${0%/*}\"\nunset XDG_CONFIG_HOME\n\
+         export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    let root = repo.root.canonicalize().unwrap();
+    let clear = if reset { "directory =\n" } else { "" };
+    let config = format!(
+        "[safe]\ndirectory = {}\n{clear}{}",
+        root.display(),
+        other_directories()
+    );
+    fs::write(home.path().join(".gitconfig"), config).unwrap();
+    git(&root, &["config", "safe.directory", "*"]);
+    let direct = Command::new(wrapper)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .current_dir(&root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.success(), !reset, "{direct:?}");
+    let path = home.path().to_str().unwrap();
+    let program = git::program_on(path, &root, &Closed::default()).unwrap();
+    let opened = git::Git::open(&program, &root, &repo.token).await;
+    if direct.status.success() {
+        assert_eq!(opened.unwrap().root.canonicalize().unwrap(), root);
+    } else {
+        let result = opened.map(|_| ());
+        assert!(matches!(result, Err(Error::NotRepository)), "{result:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_matching_safe_directory_still_counts_in_a_long_list() {
+    check_ownership(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_safe_directory_resets_trust_before_a_long_list() {
+    check_ownership(true).await;
+}
+
 #[tokio::test]
 async fn global_crlf_and_excludes_survive_isolation() {
     if std::env::var_os("NAPARNIK_TEST_GIT_HOME").is_none() {

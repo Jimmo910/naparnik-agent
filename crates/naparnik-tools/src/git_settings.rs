@@ -87,9 +87,8 @@ pub enum SettingsError {
     /// another file in a copy ([`crate::git_include`]).
     #[error("git settings: the repository includes {0}")]
     Include(String),
-    /// More includes than [`crate::git_include::MAX_INCLUDES`], or files that include each other
-    /// deeper than [`crate::git_include::MAX_DEPTH`].
-    #[error("git settings: the repository includes too many files, or too deep")]
+    /// Includes exceed the count, depth or path length limit in [`crate::git_include`].
+    #[error("git settings: too many includes, too deep or too long a path")]
     ManyIncludes,
     /// The repository keeps its settings in this directory ([`crate::git_place`]), or the way there
     /// leads through this place.
