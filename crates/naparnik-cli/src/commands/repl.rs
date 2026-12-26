@@ -523,7 +523,11 @@ impl Repl {
                 );
             }
             Command::Budget => match self.session.client.budget().await {
-                Ok(b) => print!("{}", budget::render(&b)),
+                Ok(b) => {
+                    print!("{}", budget::render(&b));
+                    self.send(Op::BudgetRead(b))?;
+                    self.wait(|e| matches!(e, Event::Status { .. })).await?;
+                }
                 Err(e) => eprintln!("{}: {}", text::ERROR, describe_api_error(&e)),
             },
             Command::Compact(instruction) => {

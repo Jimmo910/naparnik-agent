@@ -489,6 +489,13 @@ async fn a_message_behind_the_results_of_a_cut_send_is_a_warning() {
         .expect_send(call_stream())
         .expect_send(ScriptedStream::sse(after_result(json!(null))).cut_after(0))
         .expect_get_conversation(Err(no_network()))
+        // No echo and a failed lookup: the next input tries to close the call first.
+        // The service already has the result and refuses the repeat.
+        .expect_send_err(ApiError::Http {
+            status: 400,
+            error_type: None,
+            message: "already closed".into(),
+        })
         .expect_send(answer(Some("t1"), moved("a1", "t1"), "u2", "a2"))
         .expect_saved(vec![saved_result("t1", "a1", "c1")]);
     let mut h = start(script, tmp.path()).await;
@@ -497,7 +504,13 @@ async fn a_message_behind_the_results_of_a_cut_send_is_a_warning() {
     h.input("два");
     let events = h.turn().await;
     assert!(completed(&events), "{events:?}");
-    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    let shown = warnings(&events);
+    assert_eq!(shown.len(), 2, "{events:?}");
+    assert!(shown[0].contains("already closed"));
+    assert!(shown[1].contains("не к тому месту диалога"));
+    let sent = h.sent();
+    assert_eq!(sent[2], sent[1].clone().without_generation());
+    assert_eq!(sent[3].parent_uuid, Some(id("a1")));
     h.finish().await;
 }
 

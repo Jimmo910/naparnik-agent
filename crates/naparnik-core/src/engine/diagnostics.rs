@@ -41,7 +41,7 @@ pub(super) struct Reported {
     reanchored: bool,
     ignored: bool,
     /// The calls answered or dropped last: a report on them comes when they are not pending any more.
-    calls: Vec<ToolCall>,
+    pub(super) calls: Vec<ToolCall>,
     /// The last answer was stopped or cut; forgotten after the next message has
     /// been answered.
     pub(super) stopped: Option<StoppedAt>,
@@ -158,10 +158,13 @@ impl State {
         message: OutgoingMessage,
         closing: Option<Note>,
     ) -> Result<(), Stop> {
+        // Keep the confirmations even if the closing deadline drops the stream.
+        let mut sent = Sent::new(message);
         let result = match closing {
-            Some(note) => self.send_closing(conversation, message, note).await,
-            None => self.send_and_read(conversation, message, true).await,
+            Some(note) => self.send_closing(conversation, &mut sent, note).await,
+            None => self.send_and_read(conversation, &mut sent, true).await,
         };
+        self.finish_delivery(&sent);
         let unsure = self.reported.unsure.take();
         if result.is_ok() {
             self.reported.stopped = None;

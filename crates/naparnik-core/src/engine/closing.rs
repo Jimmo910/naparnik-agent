@@ -138,15 +138,15 @@ impl State {
     pub(super) async fn send_closing(
         &mut self,
         conversation: &str,
-        message: OutgoingMessage,
+        sent: &mut super::recover::Sent,
         note: Note,
     ) -> Result<(), Stop> {
-        let closing = self.send_and_read(conversation, message, false);
+        let closing = self.send_and_read(conversation, sent, false);
         match tokio::time::timeout(close_timeout(note), closing).await {
             Ok(result) => result,
             Err(_) => {
-                // As on resume, the service may have accepted the results even though we
-                // missed the headers. A refusal of the retry can mean "already closed".
+                // Only a send still waiting for headers leaves these results pending.
+                // The service may already have them, just as on resume.
                 if let Some(pending) = &mut self.pending {
                     pending.restored = true;
                 }

@@ -1,7 +1,7 @@
 //! After a cut stream: the answer the service has saved although it did not arrive. The conversation
 //! is kept on the server (`docs/NAPARNIK_API.md` §4), so before the turn ends with the error the
-//! engine asks for it once and takes the answer, if one is there. Anything doubtful is not taken:
-//! the leaf then stays as it was, and the place is remembered as after a stop by the user
+//! engine asks for it once unless the final packet already arrived. Even without a usable answer,
+//! a unique echo confirms delivery. The place is remembered as after a stop by the user
 //! ([`super::diagnostics`]): the service may put the next message behind what it has kept.
 //!
 //! The service saves an unfinished answer too, and nothing in it says so. An answer whose calls are
@@ -14,21 +14,27 @@
 
 mod text;
 
+use std::future::Future;
 use std::sync::Arc;
 
 use naparnik_api::{
-    ApiError, ConversationMessage, MessageAssembler, OutgoingContent, OutgoingMessage, Packet,
-    StreamEvent, ToolCallChunk, ToolContent, ToolStatus,
+    ApiError, ConversationMessage, FinishReason, MessageAssembler, OutgoingContent,
+    OutgoingMessage, Packet, Role, StreamEvent, ToolCallChunk, ToolContent, ToolStatus,
 };
 
 use super::{State, Stop};
 use crate::protocol::Event;
 
-/// A message the server took and what has arrived of the answer to it.
+/// A message in flight and what has arrived of the answer to it.
 pub(super) struct Sent {
-    message: OutgoingMessage,
+    pub(super) message: OutgoingMessage,
+    committed: bool,
+    /// A committed batch is never repeated. Only these calls have individual confirmation.
+    echoed: Vec<String>,
     /// The last message that arrived whole in this stream: an echo, a result, an answer.
     arrived: Option<String>,
+    /// The last message ended with an explicit stop or a request for tools.
+    finished: bool,
     /// The text of the answer that has begun and is not finished: the user has seen it.
     shown: String,
     /// The uuid of that answer.
@@ -36,13 +42,21 @@ pub(super) struct Sent {
 }
 
 impl Sent {
-    pub(super) fn new(message: &OutgoingMessage) -> Self {
+    pub(super) fn new(message: OutgoingMessage) -> Self {
         Self {
-            message: message.clone(),
+            message,
+            committed: false,
+            echoed: Vec::new(),
             arrived: None,
+            finished: false,
             shown: String::new(),
             begun: None,
         }
+    }
+
+    pub(super) fn accepts_calls(&self) -> bool {
+        matches!(&self.message.content, OutgoingContent::ToolResults(results)
+            if results.iter().any(|r| r.status == ToolStatus::Accepted))
     }
 
     pub(super) fn shown(&self) -> &str {
@@ -70,12 +84,36 @@ impl Sent {
         }
     }
 
+    fn note_echo(&mut self, event: &StreamEvent) {
+        if let StreamEvent::Echo {
+            tool_call_id: Some(id),
+            status,
+            ..
+        } = event
+            && status.as_deref() != Some("ignored")
+            && let OutgoingContent::ToolResults(results) = &self.message.content
+            && results.iter().any(|r| r.tool_call_id == *id)
+        {
+            self.echoed.push(id.clone());
+        }
+    }
+
     pub(super) fn note(&mut self, event: &StreamEvent) {
+        self.note_echo(event);
+        // Diagnostics describe the preceding packet. Any other event starts new work.
+        if matches!(event, StreamEvent::Diagnostics(_)) {
+            return;
+        }
+        self.finished = false;
         match event {
             StreamEvent::Echo { uuid, .. } | StreamEvent::ToolMessage { uuid, .. } => {
                 self.arrived = Some(uuid.clone());
             }
             StreamEvent::AssistantMessage(answer) => {
+                self.finished = matches!(
+                    answer.finish_reason,
+                    Some(FinishReason::Stop | FinishReason::ToolCalls)
+                );
                 self.arrived = Some(answer.uuid.clone());
                 self.shown.clear();
                 self.begun = None;
@@ -89,15 +127,50 @@ impl Sent {
     /// `saved` is the message we sent (or the first of the results we sent, or the result of the
     /// server tool we accepted): nothing of it has arrived, so only its place and content tell.
     fn is_saved_as(&self, saved: &ConversationMessage) -> bool {
-        saved.parent_uuid == self.message.parent_uuid
-            && match &self.message.content {
-                OutgoingContent::Text(text) => {
-                    saved.role == "user" && saved.user_text() == Some(text.as_str())
-                }
-                OutgoingContent::ToolResults(results) => {
-                    is_result(saved) && results.iter().any(|sent| answers_same_call(saved, sent))
-                }
+        match &self.message.content {
+            OutgoingContent::Text(text) => {
+                saved.role == "user" && saved.user_text() == Some(text.as_str())
             }
+            OutgoingContent::ToolResults(results) => {
+                is_result(saved) && results.iter().any(|sent| answers_same_call(saved, sent))
+            }
+        }
+    }
+
+    fn own<'a>(&self, saved: &'a [ConversationMessage]) -> Option<&'a ConversationMessage> {
+        only(
+            saved
+                .iter()
+                .filter(|m| m.parent_uuid == self.message.parent_uuid && self.is_saved_as(m)),
+        )
+    }
+
+    /// Even an unusable answer can have a confirmed question or batch of results above it.
+    fn echoes<'a>(&self, saved: &'a [ConversationMessage]) -> Option<Vec<&'a ConversationMessage>> {
+        let mut echoes = Vec::new();
+        let mut last = match &self.arrived {
+            Some(uuid) => saved
+                .iter()
+                .find(|m| &m.uuid == uuid && self.is_saved_as(m))?,
+            None => {
+                let first = self.own(saved)?;
+                echoes.push(first);
+                first
+            }
+        };
+        if let OutgoingContent::ToolResults(results) = &self.message.content {
+            for _ in 1..results.len() {
+                let below = saved
+                    .iter()
+                    .filter(|m| m.parent_uuid.as_ref() == Some(&last.uuid));
+                let Some(next) = only(below).filter(|m| self.is_saved_as(m)) else {
+                    break;
+                };
+                echoes.push(next);
+                last = next;
+            }
+        }
+        (!echoes.is_empty()).then_some(echoes)
     }
 
     /// The saved messages that did not arrive, down to the answer that ends the branch.
@@ -107,7 +180,7 @@ impl Sent {
         let mut last = if let Some(uuid) = &self.arrived {
             saved.iter().find(|m| &m.uuid == uuid)?
         } else {
-            let own = only(saved.iter().filter(|m| self.is_saved_as(m)))?;
+            let own = self.own(saved)?;
             missed.push(own);
             own
         };
@@ -129,7 +202,7 @@ impl Sent {
     /// [`Sent::missed`] as the events the stream would have brought.
     fn missed_events(&self, saved: &[ConversationMessage]) -> Option<Vec<StreamEvent>> {
         let mut assembler = MessageAssembler::for_outgoing(&self.message);
-        let missed = self.missed(saved)?;
+        let missed = self.missed(saved).or_else(|| self.echoes(saved))?;
         Some(
             missed
                 .into_iter()
@@ -140,35 +213,88 @@ impl Sent {
 }
 
 impl State {
+    pub(super) fn finish_delivery(&mut self, sent: &Sent) {
+        if sent.committed
+            && sent.message.role == Role::Tool
+            && let Some(parent) = &sent.message.parent_uuid
+            && let Some(warning) = self.note_unconfirmed(parent, &sent.echoed)
+        {
+            self.warn(warning);
+        }
+    }
+
+    /// Consume the outgoing context once, when delivery is known.
+    pub(super) fn commit_message(&mut self, sent: &mut Sent) {
+        if std::mem::replace(&mut sent.committed, true) {
+            return;
+        }
+        self.reported.closed(self.pending.take());
+        if sent.message.role == Role::User {
+            self.preamble_due = false;
+            self.refresh_note = None;
+            self.prefix_taken();
+            self.config.background.message_arrived();
+            self.user_context.clear();
+            self.steered();
+        }
+        self.sync_state();
+    }
+
+    /// An interrupt after the headers must not immediately send the same results again
+    /// when the turn closes. User context still waits for a confirmed delivery.
+    pub(super) async fn after_headers<F: Future>(
+        &mut self,
+        part: F,
+        sent: &mut Sent,
+    ) -> Result<F::Output, Stop> {
+        let result = self.race_answer(part, sent).await;
+        if result.is_err() && sent.message.role == Role::Tool {
+            self.commit_message(sent);
+        }
+        result
+    }
+
     /// The stream of the answer to `sent` ended with `error`. If it was cut and the service has the
     /// answer, that is taken as if it had arrived. `Ok`: the answer is known to be whole, or it has
     /// calls to go on with.
     pub(super) async fn after_cut(
         &mut self,
         conversation: &str,
-        mut sent: Sent,
+        sent: &mut Sent,
         error: ApiError,
+        interruptible: bool,
     ) -> Result<(), Stop> {
         let cut = matches!(error, ApiError::Network { .. } | ApiError::Timeout { .. });
-        if !cut || sent.message.no_generate {
+        if cut && sent.finished {
+            return Ok(());
+        }
+        // Only a closing has a fixed deadline and commits at the headers. Results
+        // before a queued message also use no_generate, but still need a lookup.
+        if !cut || !interruptible {
             // The service may keep a part of an answer that ended with an error of its own too.
             if sent.has_begun() {
-                self.remember_stop(&sent);
+                self.remember_stop(sent);
             }
             return Err(error.into());
         }
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
         let saved = async move { backend.get_conversation(&conversation).await };
-        let saved = self.race_answer(saved, &sent).await?;
+        // The stream is gone. Interrupting the lookup leaves unconfirmed results
+        // for the same bounded closing as any other interrupted turn.
+        let saved = self.race_answer(saved, sent).await?;
         let Some(events) = saved.ok().and_then(|saved| sent.missed_events(&saved)) else {
-            self.remember_stop(&sent);
+            self.remember_stop(sent);
             return Err(error.into());
         };
+        self.commit_message(sent);
         let taken = !events.is_empty();
+        let mut answered = false;
         for event in events {
+            sent.note_echo(&event);
             match self.tools.with_real_names(event) {
                 StreamEvent::AssistantMessage(answer) => {
+                    answered = true;
                     self.show_rest(&std::mem::take(&mut sent.shown), &answer.text);
                     let perhaps_cut = answer.tool_calls.is_empty();
                     self.on_answer(answer, perhaps_cut);
@@ -179,6 +305,10 @@ impl State {
         self.sync_state();
         if !taken {
             return Ok(());
+        }
+        if !answered {
+            self.remember_stop(sent);
+            return Err(error.into());
         }
         let (message, result) = if self.pending.is_some() {
             (text::ANSWER_RECOVERED, Ok(()))
@@ -215,10 +345,14 @@ fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
 /// tool we accepted ended with.
 fn answers_same_call(saved: &ConversationMessage, sent: &ToolContent) -> bool {
     saved.structured().is_some_and(|content| {
-        let status = serde_json::to_value(sent.status).unwrap_or_default();
         content.tool_call_id.as_ref() == Some(&sent.tool_call_id)
-            && (sent.status == ToolStatus::Accepted || content.status.as_deref() == status.as_str())
+            && (sent.status == ToolStatus::Accepted
+                || same_status(sent.status, content.status.as_deref()))
     })
+}
+
+fn same_status(sent: ToolStatus, received: Option<&str>) -> bool {
+    serde_json::to_value(sent).is_ok_and(|value| value.as_str() == received)
 }
 
 /// A saved result of a tool call.
@@ -303,7 +437,7 @@ mod tests {
         let message = OutgoingMessage::user(Some("a0".to_owned()), "вопрос", Vec::new());
         Sent {
             arrived: arrived.map(str::to_owned),
-            ..Sent::new(&message)
+            ..Sent::new(message)
         }
     }
 
@@ -313,7 +447,7 @@ mod tests {
             status,
             content: None,
         };
-        Sent::new(&OutgoingMessage::tool_results("a0", vec![result]))
+        Sent::new(OutgoingMessage::tool_results("a0", vec![result]))
     }
 
     fn uuids(sent: &Sent, saved: &[ConversationMessage]) -> Option<Vec<String>> {
@@ -382,5 +516,7 @@ mod tests {
         // The call was answered with something else than we sent.
         let list = [result("ignored"), answer("a1", "t1")];
         assert_eq!(uuids(&sent_result(ToolStatus::Ok), &list), None);
+        let list = [result("ok"), answer("a1", "t1")];
+        assert_eq!(uuids(&sent_result(ToolStatus::Error), &list), None);
     }
 }
