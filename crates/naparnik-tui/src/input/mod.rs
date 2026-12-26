@@ -412,7 +412,7 @@ impl InputState {
     }
 
     fn insert(&mut self, text: &str) {
-        self.track_insert(text);
+        self.track_insert();
         self.editor.insert(text);
         self.edited();
     }

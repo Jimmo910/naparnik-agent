@@ -1,7 +1,7 @@
 //! What the input field's keys and lines do in the app beyond sending a message: Ctrl+C, the
 //! external editor and the user's own `!` commands.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::Op;
@@ -9,6 +9,9 @@ use ratatui::text::Line;
 
 use super::{App, AppEffect, BURST_GAP, DOUBLE_PRESS};
 use crate::text;
+
+/// A terminal can pause between pasted lines for longer than the usual gap between keys.
+const ENTER_QUIET: Duration = Duration::from_millis(50);
 
 impl App {
     /// Ctrl+C: interrupts a turn (a second press within [`DOUBLE_PRESS`] while the turn still
@@ -54,9 +57,17 @@ impl App {
         }
     }
 
-    /// No key followed the last one at once: a paste typed as keys has ended.
+    /// Only a held Enter needs a longer wait, both on a tick and before the next key.
+    pub(super) fn burst_gap(&self) -> Duration {
+        if self.input.enter_pending() {
+            ENTER_QUIET
+        } else {
+            BURST_GAP
+        }
+    }
+
     pub(super) fn end_burst(&mut self, now: Instant, fx: &mut Vec<AppEffect>) {
-        let quiet = |key| now.saturating_duration_since(key) >= BURST_GAP;
+        let quiet = |key| now.saturating_duration_since(key) >= self.burst_gap();
         if self.last_key.is_some_and(quiet) {
             self.resolve_enter(false, fx);
         }

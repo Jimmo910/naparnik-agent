@@ -23,32 +23,34 @@ pub(super) struct Burst {
     /// Cursor and field length before the first character.
     start: usize,
     length: usize,
-    multiline: bool,
     pending_enter: bool,
 }
 
 impl InputState {
-    pub(super) fn track_insert(&mut self, text: &str) {
-        let burst = self.burst.get_or_insert(Burst {
+    pub(super) fn track_insert(&mut self) {
+        self.burst.get_or_insert(Burst {
             start: self.editor.cursor(),
             length: self.editor.text().len(),
-            multiline: false,
             pending_enter: false,
         });
-        burst.multiline |= text == "\n";
     }
 
-    /// Only the first plain Enter after text might be a send. Never run a shell command on
-    /// an ambiguous newline. Replacing the draft drops the held Enter along with its burst.
+    /// Only a single line of ordinary text can be sent on a fast Enter. An earlier
+    /// part of the paste may already be folded, hiding its newlines or command prefix.
     pub(crate) fn hold_enter(&mut self) -> bool {
         let Some(burst) = &mut self.burst else {
             return false;
         };
-        if burst.multiline || self.editor.text().starts_with('!') {
+        let text = self.editor.expanded();
+        if text.starts_with('!') || text.trim_start().starts_with('/') || text.contains('\n') {
             return false;
         }
         burst.pending_enter = true;
         true
+    }
+
+    pub(crate) fn enter_pending(&self) -> bool {
+        self.burst.as_ref().is_some_and(|burst| burst.pending_enter)
     }
 
     pub(crate) fn take_enter(&mut self) -> bool {

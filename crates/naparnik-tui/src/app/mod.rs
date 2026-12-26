@@ -16,8 +16,8 @@
 //!
 //! Keys carry the time they were read, and the app goes by it: a key less than [`BURST_GAP`]
 //! after the previous one belongs to a burst (a paste the terminal types as keys, as on Windows),
-//! where a dialog takes no answer. In the field the first Enter after text waits to see if
-//! more keys follow. If so, it and all later Enters of the burst are line breaks. The approval
+//! where a dialog takes no answer. A fast Enter after a single line of ordinary text waits
+//! longer for the next key. If one follows, the Enter is a line break. The approval
 //! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
 //! after it was first seen, so keys in flight when it opened are dropped (not given to the input
 //! field either); an answer is sent once no key follows it within [`BURST_GAP`], and so are the
@@ -406,12 +406,11 @@ impl App {
         fx
     }
 
-    /// A key was read at `at`; `true`: less than [`BURST_GAP`] after the previous one. An answer
-    /// held back before it is dropped then, else sent.
+    /// Returns whether this key continues the burst. A continuing burst cancels a pending answer.
     fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
         let burst = self
             .last_key
-            .is_some_and(|prev| at.saturating_duration_since(prev) < BURST_GAP);
+            .is_some_and(|prev| at.saturating_duration_since(prev) < self.burst_gap());
         self.last_key = Some(at);
         self.resolve_enter(burst, fx);
         self.send_pending(at, burst, fx);
@@ -420,7 +419,7 @@ impl App {
 
     /// Keys in focus order: a selection with the mouse, scrolling the dialogue, the approval
     /// prompt, the trust question, the `/resume` list, global keys, then the input field. `at` is when the key was
-    /// read; `burst`: less than [`BURST_GAP`] after the previous key.
+    /// read and `burst` says whether it continues the previous input.
     fn handle_key(&mut self, key: KeyEvent, at: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
         let Some(key) = self.remap(key) else {
             return;
