@@ -716,9 +716,10 @@ fn home_read_only(policy: &SandboxPolicy, mounts: &mut BwrapMounts) {
     }
 }
 
-/// The git rules ([`super::git`]): every existing `.git` under [`SandboxPolicy::git_roots`]
-/// (`entries`, from [`super::git::git_entries`]) that lies in a write root is bound read-only
-/// as a whole. A missing `.git` gets nothing (no mount point left in the user's directory).
+/// The git rules ([`super::git`]): every existing `.git` under [`SandboxPolicy::git_roots`] and
+/// the directories it leads to, also from [`SandboxPolicy::linked_git`] (`entries`, from
+/// [`ProjectScan::git`]), are bound read-only as a whole where they lie in a write root. A missing
+/// `.git` gets nothing (no mount point left in the user's directory).
 fn resolve_git(policy: &SandboxPolicy, entries: &[PathBuf], mounts: &mut BwrapMounts) {
     if policy.git_roots.is_empty() {
         return;
