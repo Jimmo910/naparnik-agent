@@ -182,7 +182,7 @@ impl<'a> Git<'a> {
             Ok::<_, Error>(Some(includes))
         };
         let answers = tokio::time::timeout(TIME_LIMIT, answers).await;
-        answers.map_err(|_| Error::Timeout(TIME_LIMIT))?
+        answers.map_err(|_| Error::IncludeTimeout(TIME_LIMIT))?
     }
 
     /// The Git at the top, not checked yet, and its `-c` settings. Git only answers here.
@@ -298,6 +298,17 @@ impl<'a> Git<'a> {
             })
     }
 
+    /// A directory can disappear as Git walks the tree. Retry once in the same temporary
+    /// index and judge only the last attempt.
+    pub async fn stage(&self) -> Result<()> {
+        let args = ["add", "-A", "--ignore-errors", "--", "."];
+        let mut output = self.launch(&args, Stdio::null()).await?;
+        if output.status.success() && super::staging::skipped_directory(&output.stderr) {
+            output = self.launch(&args, Stdio::null()).await?;
+        }
+        super::staging::check(self, &output).await
+    }
+
     async fn execute(&self, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
         let output = self.launch(args, input).await?;
         if output.status.success() {
@@ -378,7 +389,7 @@ fn input(bytes: &[u8]) -> Result<Stdio> {
     Ok(file.into())
 }
 
-fn failure(stderr: &[u8]) -> Error {
+pub(super) fn failure(stderr: &[u8]) -> Error {
     let message = String::from_utf8_lossy(stderr);
     // The last one is what `git fetch` says when Git does not know the variables against it.
     let lazy = [

@@ -83,21 +83,18 @@ impl Work {
             Saved::Empty if self.submodules.is_empty() => text::NO_CHANGES.to_owned(),
             Saved::Empty => text::ONLY_SUBMODULES.to_owned(),
             Saved::Patch(record) => text::changed(self.files.len(), &record.agent),
-            Saved::Failed(..) => String::new(),
+            // For a failed call the screen shows only this line.
+            Saved::Failed(why, copy, project) => {
+                format!(", {}", text::patch_failed(why, copy, project))
+            }
         }
     }
 
     pub(super) fn for_screen(&self, ran: &[Ran]) -> String {
         let mut lines = Vec::new();
-        match &self.patch {
-            Saved::Empty => {}
-            Saved::Patch(record) => {
-                lines.push(text::files(&self.changes()));
-                lines.push(text::patch(record));
-            }
-            Saved::Failed(why, copy, project) => {
-                lines.push(text::patch_failed(why, copy, project));
-            }
+        if let Saved::Patch(record) = &self.patch {
+            lines.push(text::files(&self.changes()));
+            lines.push(text::patch(record));
         }
         if !self.submodules.is_empty() {
             lines.push(text::submodules(&self.submodules));
