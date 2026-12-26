@@ -615,6 +615,8 @@ mod startup;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     #[test]
@@ -633,6 +635,7 @@ mod tests {
         let opened = new_journal(data, &meta);
         assert!(opened.sink.is_some() && opened.lock.is_some());
         assert_eq!(opened.path.as_deref(), Some(path.as_path()));
+        assert_eq!(Arc::strong_count(&opened.failed), 2);
     }
 
     #[test]
@@ -646,6 +649,39 @@ mod tests {
         assert!(opened.sink.is_some() && opened.lock.is_none());
         assert_eq!(opened.path.as_deref(), Some(path.as_path()));
         assert_eq!(opened.warnings.len(), 1);
+        assert_eq!(Arc::strong_count(&opened.failed), 2);
+    }
+
+    #[test]
+    fn a_resumed_writer_shares_a_fresh_failure_flag_with_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let opened = open_journal(&ctx, Source::New { journal: true });
+        let path = opened.path.clone().unwrap();
+        opened.failed.store(true, Ordering::Relaxed);
+        drop(opened);
+        let locked = crate::history::open(&path).unwrap();
+        let resumed = open_journal(&ctx, Source::Resume(Box::new(locked)));
+        assert_eq!(resumed.path.as_deref(), Some(path.as_path()));
+        assert!(!resumed.failed.load(Ordering::Relaxed));
+        assert_eq!(Arc::strong_count(&resumed.failed), 2);
+    }
+
+    #[test]
+    fn attach_reports_a_real_write_failure_after_the_sink_is_dropped() {
+        use naparnik_core::protocol::Event;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("journal");
+        std::fs::write(&path, "saved").unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        let opened = Opened::default().attach(Ok(JournalWriter::from_writer(read_only)));
+        let mut sink = opened.sink.unwrap();
+        assert!(!opened.failed.load(Ordering::Relaxed));
+        assert!(sink.event(&Event::TurnStarted).is_err());
+        drop(sink);
+        assert!(opened.failed.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(path).unwrap(), b"saved");
     }
 
     #[cfg(unix)]

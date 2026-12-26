@@ -48,13 +48,19 @@ pub(crate) struct StatusFacts {
     about: About,
 }
 
-/// The session: the rule files and the added directories as they are now, the rest stays the same
-/// while it runs.
+#[derive(Clone, Copy)]
+enum JournalStatus {
+    Off,
+    Recording,
+    Interrupted,
+}
+
+/// The session with the current journal status, rule files and added directories.
 #[derive(Clone)]
 struct About {
     version: &'static str,
     session_id: String,
-    journal_on: bool,
+    journal: JournalStatus,
     confirmations: Confirmations,
     root: PathBuf,
     /// The root is a copy for `--worktree`: its original and its branch.
@@ -85,7 +91,11 @@ impl StatusFacts {
             about: About {
                 version: naparnik_core::VERSION,
                 session_id: session.session_id.clone(),
-                journal_on: session.journal_path.is_some(),
+                journal: if session.journal_path.is_some() {
+                    JournalStatus::Recording
+                } else {
+                    JournalStatus::Off
+                },
                 confirmations: session.confirmations,
                 root: config.project_root.clone(),
                 copy: crate::copy::about(&ctx.dirs, &config.project_root)
@@ -113,7 +123,9 @@ impl StatusFacts {
         if now.all {
             about.support = self.support().await;
         }
-        about.journal_on &= !self.journal_failed.load(Ordering::Relaxed);
+        if self.journal_failed.load(Ordering::Relaxed) {
+            about.journal = JournalStatus::Interrupted;
+        }
         let screen = Screen {
             about: &about,
             now,
@@ -178,6 +190,17 @@ impl Screen<'_> {
         mode_label(self.now.mode, self.about.confirmations)
     }
 
+    fn journal_row(&self, out: &mut Section) {
+        let value = match self.about.journal {
+            JournalStatus::Recording if !self.now.all => return,
+            JournalStatus::Recording => text::JOURNAL_ON,
+            JournalStatus::Off if !self.now.all => text::JOURNAL_OFF_SHORT,
+            JournalStatus::Off => text::JOURNAL_OFF,
+            JournalStatus::Interrupted => text::JOURNAL_INTERRUPTED,
+        };
+        out.row(text::JOURNAL, value);
+    }
+
     // ---- the short screen: only rows that say something, and always what matters
 
     fn short(&self) -> Section {
@@ -192,9 +215,7 @@ impl Screen<'_> {
             out.values(text::GOAL, loops.goal.iter().map(|g| g.0.clone()).collect());
             out.values(text::LOOPS, loops.brief.iter().cloned().collect());
         }
-        if !self.about.journal_on {
-            out.row(text::JOURNAL, text::JOURNAL_OFF_SHORT);
-        }
+        self.journal_row(&mut out);
         out.values(text::PROJECT, self.project_short());
         out.row(text::SANDBOX, sandbox_short(&self.about.sandbox));
         if let Some(free) = &self.agents {
@@ -282,12 +303,7 @@ impl Screen<'_> {
             text::CONVERSATION,
             conversation.unwrap_or(text::NO_CONVERSATION),
         );
-        let journal = if self.about.journal_on {
-            text::JOURNAL_ON
-        } else {
-            text::JOURNAL_OFF
-        };
-        out.row(text::JOURNAL, journal);
+        self.journal_row(&mut out);
         out.row(text::MODE, self.mode());
         let context = now.context_percent;
         out.row(

@@ -365,6 +365,9 @@ mod tests {
         };
         let guard = PathGuard::new(dir, &[]);
         let why = text::WRITE_FAILED;
+        assert!(why.contains("открыть сохранённую часть диалога"), "{why}");
+        assert!(why.contains("naparnik resume ИД"), "{why}");
+        assert!(why.contains("Сообщений после сбоя в ней не будет"), "{why}");
         assert_eq!(
             copy_text(&journal, CopyWhat::Answer).await.unwrap_err(),
             why

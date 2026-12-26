@@ -554,7 +554,13 @@ mod tests {
                 panic!("expected a report");
             };
             assert!(report.contains("98 %"), "{report}");
-            assert_eq!(report.contains("не ведётся"), failed, "{report}");
+            let interrupted =
+                "запись прервана из-за ошибки. Диалог до сбоя сохранился. Его можно продолжить.";
+            assert_eq!(report.contains(interrupted), failed, "{report}");
+            assert!(
+                !report.contains("продолжить этот сеанс потом будет нельзя"),
+                "{report}"
+            );
             let Op::BudgetRead(reading) = received.try_recv().unwrap() else {
                 panic!("expected budget");
             };
