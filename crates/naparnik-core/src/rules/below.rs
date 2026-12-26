@@ -114,7 +114,7 @@ fn reference_read(
     };
     for (file, visible) in files.iter_mut().zip(delivered) {
         if !visible.cut && file.path == *path && complete_read(output, &file.text) {
-            file.text = format!("[↑ 1–{}]", output.lines().count());
+            file.text = model_text::read_reference(output.lines().count());
             return budget - visible.chars + file.text.chars().count();
         }
     }

@@ -261,6 +261,69 @@ fn a_shorter_first_file_makes_room_for_the_next_file() {
 }
 
 #[test]
+fn a_growing_root_does_not_withdraw_memory() {
+    let project = project();
+    let root = project.path("AGENTS.md");
+    write(&project.memory(), "own rules");
+    let rules = project.started();
+
+    let full = "ж".repeat(INSTRUCTIONS_MAX_CHARS);
+    write(&root, &full);
+    let fresh = rules.refresh(false);
+    let update = fresh.update.unwrap();
+    assert!(update.contains(&full));
+    assert!(!update.contains("MEMORY.md"));
+    assert_eq!(fresh.changed, [root]);
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+
+    // The earlier copy still matters if the file itself changes with no room left.
+    write(&project.memory(), "revised rules");
+    let fresh = rules.refresh(false);
+    assert_eq!(fresh.changed, [project.memory()]);
+    assert!(fresh.update.unwrap().contains("MEMORY.md"));
+    rules.taken();
+    write(&project.path("AGENTS.md"), "short");
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("revised rules"));
+}
+
+#[test]
+fn a_smaller_share_does_not_resend_a_cut_file() {
+    let project = project();
+    let root = project.path("AGENTS.md");
+    write(&project.memory(), &"m".repeat(INSTRUCTIONS_MAX_CHARS));
+    let rules = project.started();
+
+    for text in ["root rules0123456789", "root rules"] {
+        write(&root, text);
+        let fresh = rules.refresh(false);
+        let update = fresh.update.unwrap();
+        assert!(update.contains(text));
+        assert!(!update.contains("MEMORY.md"));
+        assert_eq!(fresh.changed, [project.path("AGENTS.md")]);
+        rules.taken();
+    }
+}
+
+#[test]
+fn growing_memory_preserves_the_rules_of_a_subdirectory() {
+    let project = project();
+    let rules = project.started();
+    let added = call(&rules, project.path("sub/deep/a.rs"));
+    assert!(added.contains("sub rules") && added.contains("sub workmate"));
+
+    write(&project.memory(), &"m".repeat(INSTRUCTIONS_MAX_CHARS));
+    let fresh = rules.refresh(false);
+    assert_eq!(fresh.changed, [project.memory()]);
+    let update = fresh.update.unwrap();
+    assert!(!update.contains("AGENTS.md") && !update.contains("WORKMATE.md"));
+    rules.taken();
+    write(&project.memory(), "short");
+    assert_eq!(rules.refresh(false).changed, [project.memory()]);
+}
+
+#[test]
 fn only_the_visible_prefix_and_the_cut_matter() {
     let project = project();
     let path = project.path("AGENTS.md");
@@ -338,7 +401,7 @@ fn a_numbered_read_supplies_only_the_rules_it_shows_in_full() {
     let full = "1\tunique marker\n2\tsecond line";
     let result = read(&path, full);
     assert_eq!(result.matches("unique marker").count(), 1, "{result}");
-    assert!(result.contains("[↑ 1–2]"), "{result}");
+    assert!(result.contains("Apply lines 1-2 of the output above to this directory."));
     write(&path, "unique marker\r\nsecond line  \r\n\r\n");
     let padded = read(&path, &format!("{full}  \n3\t"));
     assert_eq!(padded.matches("unique marker").count(), 1, "{padded}");
@@ -369,6 +432,7 @@ fn a_reference_does_not_free_up_the_budget_of_the_read_file() {
         .text
         .unwrap();
     assert!(!added.contains(text), "{added}");
+    assert!(added.contains("Apply line 1 of the output above to this directory."));
     assert!(added.contains("instructions cut"), "{added}");
     assert!(!added.contains("sub workmate"), "{added}");
     assert_eq!(rules.refresh(false).update, None);

@@ -4,8 +4,8 @@
 //!
 //! What the model has is kept here for one engine ([`Rules::for_agent`]: every agent has its own).
 //! The first message of a context carries all files in the preamble ([`crate::preamble`]); a later
-//! one only the files that changed, marked as updated. All rules in force together stay within
-//! [`INSTRUCTIONS_MAX_CHARS`], in the order of [`Rules::loaded`]: a file past it is cut.
+//! one only the files that changed, marked as updated. Each refresh applies [`INSTRUCTIONS_MAX_CHARS`]
+//! in the order of [`Rules::loaded`]. A smaller share does not shorten a still valid copy.
 
 mod below;
 mod memory;
@@ -60,6 +60,14 @@ struct Delivered {
 }
 
 impl Delivered {
+    /// The model still has a valid prefix at least as long as the one that would fit now.
+    fn covers(&self, file: &InstructionFile, share: usize) -> bool {
+        self.chars >= share
+            && self.kind == file.kind
+            && file.text.starts_with(&self.prefix)
+            && self.cut == (self.prefix.len() < file.text.len())
+    }
+
     fn take(file: &InstructionFile, left: &mut usize) -> Self {
         let prefix: String = file.text.chars().take(*left).collect();
         let chars = prefix.chars().count();
@@ -248,9 +256,13 @@ impl Rules {
         let old = sent.base.iter().filter(|_| !whole).chain(&sent.below);
         let mut texts = Vec::new();
         let mut changed = Vec::new();
-        for (file, visible) in files.zip(&now).skip(from) {
+        for (file, visible) in files.zip(&mut now).skip(from) {
             let previous = old.clone().find(|known| known.path == file.path);
-            if previous != Some(visible) && (visible.chars > 0 || previous.is_some()) {
+            if let Some(known) = previous.filter(|known| known.covers(file, visible.chars)) {
+                if known.chars > visible.chars {
+                    visible.clone_from(known);
+                }
+            } else if visible.chars > 0 || previous.is_some() {
                 texts.push(model_text::changed(
                     &file.path,
                     Some(&file.text),
