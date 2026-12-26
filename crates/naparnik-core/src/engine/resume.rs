@@ -7,7 +7,6 @@ use std::sync::Arc;
 use naparnik_api::{ApiError, ErrorKind, ToolCall};
 
 use super::{Pending, State, title};
-use crate::config::PermissionMode;
 use crate::protocol::{Event, Op};
 use crate::session::{Journal, JournalRecord, PendingCall, SessionState, StoppedAt};
 use crate::{model_text, text};
@@ -39,15 +38,26 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
-    pub(super) fn saved_state(&self, mode: PermissionMode) -> SessionState {
+    pub(super) fn saved_state(&self, current: &State) -> SessionState {
+        let mut extra_dirs = self.extra_dirs.clone();
+        for dir in current.extra_dirs() {
+            if !extra_dirs.contains(&dir) {
+                extra_dirs.push(dir);
+            }
+        }
+        let title = if current.title_by_user {
+            &current.title
+        } else {
+            &self.title
+        };
         SessionState {
             conversation_uuid: Some(self.conversation_uuid.clone()),
             leaf_uuid: self.leaf_uuid.clone(),
             pending_calls: self.pending_calls.clone(),
             preamble_due: self.preamble_due,
-            mode,
-            title: self.title.clone(),
-            extra_dirs: self.extra_dirs.clone(),
+            mode: current.policy.mode(),
+            title: title.clone(),
+            extra_dirs,
         }
     }
 

@@ -599,7 +599,7 @@ impl State {
     fn session_state(&self) -> SessionState {
         // During the check and after a refusal the saved position is for retries only.
         if let Some(resume) = &self.config.resume {
-            return resume.saved_state(self.policy.mode());
+            return resume.saved_state(self);
         }
         SessionState {
             conversation_uuid: self.conversation.clone(),
@@ -721,7 +721,6 @@ impl State {
     }
 
     async fn turn(&mut self, input: String) {
-        self.config.resume = None;
         self.emit(Event::TurnStarted);
         self.host.new_turn(&input);
         match self.budget_gate().await {

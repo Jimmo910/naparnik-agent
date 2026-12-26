@@ -252,8 +252,65 @@ async fn a_deleted_conversation_is_a_typed_resume_failure_and_a_new_one_starts()
     h.finish().await;
 }
 
+async fn refused_resume(path: &Path) -> Harness {
+    let script = ScriptedBackend::new();
+    script.expect_get_conversation(Err(ApiError::Http {
+        status: 403,
+        error_type: Some("access_denied".into()),
+        message: "Unavailable".into(),
+    }));
+    let journal = read_journal(path).unwrap();
+    let mut config = resumed_config(ResumeState::from_journal(&journal).unwrap());
+    config.journal = Some(Box::new(JournalWriter::append(path).unwrap()));
+    let (mut h, _) = start(script, config).await;
+    assert!(matches!(h.next().await, Event::ResumeFailed { .. }));
+    h
+}
+
 #[tokio::test]
-async fn failed_resume_keeps_the_journal_position_until_the_next_message() {
+async fn failed_creation_after_a_refused_resume_keeps_the_old_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = journal_with(tmp.path(), &[]);
+    let saved = read_journal(&path).unwrap().last_state.unwrap();
+    let mut h = refused_resume(&path).await;
+    h.script
+        .expect_create_err(ApiError::Network {
+            message: "offline".into(),
+        })
+        .always_budget(Ok(budget()));
+    h.input("привет");
+    assert!(matches!(h.turn().await.last(), Some(Event::Error { .. })));
+    h.finish().await;
+    assert_eq!(read_journal(&path).unwrap().last_state, Some(saved));
+}
+
+#[tokio::test]
+async fn refused_resume_saves_a_rename_and_added_directory_without_a_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = journal_with(tmp.path(), &[]);
+    let mut saved = read_journal(&path).unwrap().last_state.unwrap();
+    saved.title = Some("Original".into());
+    saved.extra_dirs.push(tmp.path().join("previous"));
+    JournalWriter::append(&path).unwrap().state(&saved).unwrap();
+
+    let mut h = refused_resume(&path).await;
+    h.send(Op::Rename {
+        title: "Edited".into(),
+    });
+    assert!(matches!(h.next().await, Event::Notice { .. }));
+    let added = tempfile::tempdir().unwrap();
+    let dir = added.path().canonicalize().unwrap();
+    h.send(Op::AddDir { path: dir.clone() });
+    assert!(matches!(h.next().await, Event::Notice { .. }));
+    h.finish().await;
+
+    saved.title = Some("Edited".into());
+    saved.extra_dirs.push(dir);
+    assert_eq!(read_journal(&path).unwrap().last_state, Some(saved));
+}
+
+#[tokio::test]
+async fn failed_resume_keeps_the_journal_position_until_a_new_conversation_starts() {
     let tmp = tempfile::tempdir().unwrap();
     let path = journal_with(tmp.path(), &[]);
     let mut saved = read_journal(&path).unwrap().last_state.unwrap();
@@ -266,17 +323,7 @@ async fn failed_resume_keeps_the_journal_position_until_the_next_message() {
     JournalWriter::append(&path).unwrap().state(&saved).unwrap();
 
     for send in [false, true] {
-        let script = ScriptedBackend::new();
-        script.expect_get_conversation(Err(ApiError::Http {
-            status: 403,
-            error_type: Some("access_denied".into()),
-            message: "Unavailable".into(),
-        }));
-        let journal = read_journal(&path).unwrap();
-        let mut config = resumed_config(ResumeState::from_journal(&journal).unwrap());
-        config.journal = Some(Box::new(JournalWriter::append(&path).unwrap()));
-        let (mut h, _) = start(script, config).await;
-        assert!(matches!(h.next().await, Event::ResumeFailed { .. }));
+        let mut h = refused_resume(&path).await;
         if send {
             h.script
                 .expect_create("conv-new")
