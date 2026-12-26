@@ -154,9 +154,11 @@ mod layouts {
         let project = home.join("project");
         let file = home.join("settings");
         let other = base.join("settings");
+        let link = base.join("link");
         fs::create_dir_all(&project).unwrap();
         fs::write(&file, "").unwrap();
         fs::write(&other, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
         let snapshot = mounts(&[
             (Path::new("/"), "ext4", 1),
             (&base, "nfs4", 2),
@@ -167,6 +169,12 @@ mod layouts {
             .with_mounts(snapshot);
         assert_eq!(outside.find(&project, &file), Some(Found::File(file)));
         assert_eq!(outside.find(&project, &other), None);
+        assert_eq!(outside.find(&project, &base.join("missing")), None);
+        assert_eq!(outside.find(&project, &link), None);
+        assert_eq!(
+            outside.find(&project, &home.join("missing")),
+            Some(Found::Nothing)
+        );
     }
 }
 

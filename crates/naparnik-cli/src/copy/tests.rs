@@ -372,9 +372,9 @@ fn a_network_refusal_names_the_settings_path_and_the_project_disk() {
     let file = SettingsError::Network(PathBuf::from("store/config"));
     let message = text::no_worktree(&Error::Settings(file));
     for part in [
-        "Перенесите",
-        "локальный диск",
-        "диск проекта",
+        "Перенесите проект и его репозиторий на один диск",
+        "локальный или сетевой",
+        "git worktree repair",
         "Путь: store/config",
     ] {
         assert!(message.contains(part), "{message}");
