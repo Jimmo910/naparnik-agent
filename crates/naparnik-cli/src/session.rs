@@ -5,8 +5,10 @@ mod isolation;
 pub(crate) mod shutdown;
 mod tools;
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -25,7 +27,8 @@ use naparnik_core::rewind::Backups;
 use naparnik_core::rules::Rules;
 use naparnik_core::sandbox::{self, CommandSandbox};
 use naparnik_core::session::{
-    JournalSink, JournalWriter, SessionLock, SessionMeta, new_session_id,
+    JournalSink, JournalWriter, LockError, SessionLock, SessionMeta, create_private_dir,
+    journal_path, new_session_id,
 };
 use naparnik_core::tool::ToolRegistry;
 use naparnik_core::workmate::{Catalog, SkillTool};
@@ -81,8 +84,10 @@ pub struct Session {
     /// Names of the client tools offered to the model from the start.
     pub tools: Vec<String>,
     pub session_id: String,
-    /// The journal file; `None` when none is written.
+    /// The file opened at startup. It may no longer be up to date.
     pub journal_path: Option<PathBuf>,
+    /// Set as soon as the engine's journal write fails.
+    pub journal_failed: Arc<AtomicBool>,
     /// The permission mode the session started with.
     pub mode: PermissionMode,
     /// The confirmations switch of the session's policy (in effect while the mode is
@@ -246,8 +251,10 @@ pub fn confirmations(yolo: bool, skip_all_setting: bool) -> Confirmations {
 }
 
 /// The journal side of a session start.
+#[derive(Default)]
 struct Opened {
     sink: Option<Box<dyn JournalSink>>,
+    failed: Arc<AtomicBool>,
     path: Option<PathBuf>,
     session_id: String,
     resume: Option<ResumeState>,
@@ -257,20 +264,52 @@ struct Opened {
     warnings: Vec<String>,
 }
 
-/// Creates the journal and locks a new session, or reopens a resumed (already locked) one. A
-/// journal that cannot be written is a warning: the session runs without it.
-fn open_journal(ctx: &Context, source: Source) -> anyhow::Result<Opened> {
-    let mut warnings = Vec::new();
-    let mut warn = |e: std::io::Error| warnings.push(format!("{}: {e}", text::JOURNAL_OFF));
-    let mut opened = match source {
+impl Opened {
+    fn attach(mut self, writer: io::Result<JournalWriter>) -> Self {
+        match writer {
+            Ok(inner) => {
+                self.path = inner.path().map(Path::to_path_buf);
+                self.sink = Some(crate::journal_commands::track(inner, &self.failed));
+            }
+            Err(e) => self.warnings.push(format!("{}: {e}", text::JOURNAL_OFF)),
+        }
+        self
+    }
+
+    /// Lock before the header becomes visible to resume. On a file system without
+    /// working locks a new session can still write its journal, with a warning.
+    fn create(&mut self, data: &Path, meta: &SessionMeta) -> io::Result<JournalWriter> {
+        let path = journal_path(data, &meta.session_id).ok_or(io::ErrorKind::InvalidInput)?;
+        create_private_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let lock = match SessionLock::acquire(&path) {
+            Ok(lock) => Some(lock),
+            Err(e @ LockError::Held { .. }) => return Err(io::Error::other(e)),
+            Err(e @ LockError::Io { .. }) => {
+                self.warnings.push(e.to_string());
+                None
+            }
+        };
+        let writer = JournalWriter::create(data, meta)?;
+        self.lock = lock;
+        Ok(writer)
+    }
+}
+
+fn new_journal(data: &Path, meta: &SessionMeta) -> Opened {
+    let mut opened = Opened {
+        session_id: meta.session_id.clone(),
+        ..Opened::default()
+    };
+    let writer = opened.create(data, meta);
+    opened.attach(writer)
+}
+
+/// A journal that cannot be written is a warning: the session runs without it.
+fn open_journal(ctx: &Context, source: Source) -> Opened {
+    match source {
         Source::New { journal: false } => Opened {
-            sink: None,
-            path: None,
             session_id: new_session_id(),
-            resume: None,
-            saved_mode: None,
-            lock: None,
-            warnings: Vec::new(),
+            ..Opened::default()
         },
         Source::New { journal: true } => {
             let meta = SessionMeta::new(
@@ -278,62 +317,21 @@ fn open_journal(ctx: &Context, source: Source) -> anyhow::Result<Opened> {
                 ctx.config.project_root.clone(),
                 ctx.config.settings.base_url.clone(),
             );
-            let (sink, path) = match JournalWriter::create(&ctx.dirs.data, &meta) {
-                Ok(writer) => {
-                    let path = writer.path().map(std::path::Path::to_path_buf);
-                    (Some(Box::new(writer) as Box<dyn JournalSink>), path)
-                }
-                Err(e) => {
-                    warn(e);
-                    (None, None)
-                }
-            };
-            // A new id cannot be locked by anyone else; a lock that cannot be written only
-            // leaves the session unprotected.
-            let mut lock_warning = None;
-            let lock = path.as_deref().and_then(|p| match SessionLock::acquire(p) {
-                Ok(lock) => Some(lock),
-                Err(e) => {
-                    lock_warning = Some(e.to_string());
-                    None
-                }
-            });
-            Opened {
-                sink,
-                path,
-                session_id: meta.session_id,
-                resume: None,
-                saved_mode: None,
-                lock,
-                warnings: lock_warning.into_iter().collect(),
-            }
+            new_journal(&ctx.dirs.data, &meta)
         }
         Source::Resume(locked) => {
             let Locked { journal, lock } = *locked;
             let state = journal.last_state.as_ref();
-            let (sink, path) = match JournalWriter::append(&journal.path) {
-                Ok(writer) => (
-                    Some(Box::new(writer) as Box<dyn JournalSink>),
-                    Some(journal.path.clone()),
-                ),
-                Err(e) => {
-                    warn(e);
-                    (None, None)
-                }
-            };
             Opened {
-                sink,
-                path,
                 session_id: journal.meta.session_id.clone(),
                 resume: ResumeState::from_journal(&journal),
                 saved_mode: state.map(|s| s.mode),
                 lock: Some(lock),
-                warnings: Vec::new(),
+                ..Opened::default()
             }
+            .attach(JournalWriter::append(&journal.path))
         }
-    };
-    opened.warnings.splice(0..0, warnings);
-    Ok(opened)
+    }
 }
 
 /// Starts the retention job for this session (see [`crate::retention`]).
@@ -479,7 +477,7 @@ pub async fn start(
     let root = ctx.config.project_root.clone();
     let (client, key_warnings) = session_client(ctx, starting.is_ok())?;
     let background = background_of(&source);
-    let mut opened = open_journal(ctx, source)?;
+    let mut opened = open_journal(ctx, source);
     opened.warnings.extend(key_warnings);
     let (mode, confirmations) = session_mode(ctx, setup, &mut opened);
 
@@ -514,9 +512,7 @@ pub async fn start(
     config.session_id = opened.session_id.clone();
     config.conversation = conversation_params(ctx, &onec);
     config.server_tools = settings.server_tools.clone();
-    if let Some(max) = setup.max_rounds {
-        config.max_rounds_per_turn = max;
-    }
+    config.max_rounds_per_turn = setup.max_rounds.unwrap_or(config.max_rounds_per_turn);
     let mut facts = PreambleFacts::detect(&ctx.cwd, &root, mode, tools.clone());
     facts.plan_tool = !setup.non_interactive;
     facts.onec_roots = onec.detection.roots().to_vec();
@@ -561,6 +557,7 @@ pub async fn start(
         tools,
         session_id: opened.session_id,
         journal_path: opened.path,
+        journal_failed: opened.failed,
         mode,
         confirmations,
         resumed_conversation,
@@ -619,6 +616,37 @@ mod startup;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_lock_prevents_even_the_header_of_a_new_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let meta = SessionMeta::new(data.into(), data.into(), "https://example.invalid".into());
+        let path = journal_path(data, &meta.session_id).unwrap();
+        create_private_dir(path.parent().unwrap()).unwrap();
+        let lock = SessionLock::acquire(&path).unwrap();
+        let opened = new_journal(data, &meta);
+        assert!(opened.sink.is_none() && opened.path.is_none());
+        assert!(!path.exists());
+        assert_eq!(opened.warnings.len(), 1);
+        drop(lock);
+        let opened = new_journal(data, &meta);
+        assert!(opened.sink.is_some() && opened.lock.is_some());
+        assert_eq!(opened.path.as_deref(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn a_lock_io_error_still_allows_a_new_journal_with_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let meta = SessionMeta::new(data.into(), data.into(), "https://example.invalid".into());
+        let path = journal_path(data, &meta.session_id).unwrap();
+        std::fs::create_dir_all(naparnik_core::session::lock_path(&path)).unwrap();
+        let opened = new_journal(data, &meta);
+        assert!(opened.sink.is_some() && opened.lock.is_none());
+        assert_eq!(opened.path.as_deref(), Some(path.as_path()));
+        assert_eq!(opened.warnings.len(), 1);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -12,6 +12,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::tz::TimeZone;
 use naparnik_api::{Budget, BudgetLimit, Client};
@@ -43,6 +44,7 @@ pub(crate) struct StatusFacts {
     rules: Arc<Rules>,
     policy: watch::Receiver<PermissionPolicy>,
     support: Arc<SupportLock>,
+    journal_failed: Arc<AtomicBool>,
     about: About,
 }
 
@@ -79,6 +81,7 @@ impl StatusFacts {
             rules: Arc::clone(&session.rules),
             policy: session.handle.policy.clone(),
             support: Arc::clone(&session.support),
+            journal_failed: Arc::clone(&session.journal_failed),
             about: About {
                 version: naparnik_core::VERSION,
                 session_id: session.session_id.clone(),
@@ -99,8 +102,8 @@ impl StatusFacts {
         }
     }
 
-    /// `/status [all]`; the limits are fetched now.
-    pub(crate) async fn report(&self, now: &StatusSnapshot) -> String {
+    /// `/status [all]` and the reading for the engine's next budget check.
+    pub(crate) async fn report(&self, now: &StatusSnapshot) -> (String, Option<Budget>) {
         let limits = match tokio::time::timeout(RESET_FETCH_TIMEOUT, self.client.budget()).await {
             Ok(Ok(budget)) => Ok(budget),
             Ok(Err(e)) => Err(describe_api_error(&e)),
@@ -110,14 +113,15 @@ impl StatusFacts {
         if now.all {
             about.support = self.support().await;
         }
-        Screen {
+        about.journal_on &= !self.journal_failed.load(Ordering::Relaxed);
+        let screen = Screen {
             about: &about,
             now,
             limits,
             agents: self.consent.now(),
             tz: TimeZone::system(),
-        }
-        .render()
+        };
+        (screen.render(), screen.limits.ok())
     }
 
     /// Reads the support files off the async threads: they may be large.

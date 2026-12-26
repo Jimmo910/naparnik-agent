@@ -14,7 +14,9 @@ use naparnik_core::server_offers::PromptText;
 use naparnik_core::session::list_sessions;
 use naparnik_core::slash::CopyWhat;
 use naparnik_core::workmate::{Catalog, ExpandError, Invocation};
-use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry};
+use naparnik_tui::host::{
+    HostReply, HostRequest, ResumeEntry, RewindEntry, RuleEntry, StatusSnapshot,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -79,7 +81,7 @@ pub(super) struct Host {
     project_root: PathBuf,
     session_id: String,
     /// The journal of the session (`/rewind`, `/fork`, `/export`, `/copy` read it).
-    journal: Option<PathBuf>,
+    journal: journal_commands::Current,
     /// Where `/export` must not write.
     guard: PathGuard,
     trust_command: super::trust::TrustCommand,
@@ -142,7 +144,7 @@ impl Host {
             cwd: ctx.cwd.clone(),
             project_root: config.project_root.clone(),
             session_id: session.session_id.clone(),
-            journal: session.journal_path.clone(),
+            journal: session.journal(),
             guard: session.handle.policy.borrow().guard().clone(),
             trust_command: super::trust::TrustCommand::new(ctx),
             status: StatusFacts::new(ctx, session),
@@ -284,14 +286,7 @@ impl Host {
 
     async fn answer(&mut self, request: HostRequest) -> HostReply {
         match request {
-            HostRequest::Budget => match self.client.budget().await {
-                Ok(b) => {
-                    let text = budget::render(&b);
-                    let _ = self.ops.send(Op::BudgetRead(b));
-                    HostReply::Text(text)
-                }
-                Err(e) => HostReply::Error(describe_api_error(&e)),
-            },
+            HostRequest::Budget => self.budget().await,
             HostRequest::Tools => {
                 let tools = self.context.tool_names(&self.tools);
                 HostReply::Text(tools_text(&tools, &self.server_auto_accept))
@@ -323,7 +318,7 @@ impl Host {
                 Ok(sessions) => HostReply::Text(history::table(&sessions)),
                 Err(e) => HostReply::Error(e),
             },
-            HostRequest::Status(snapshot) => HostReply::Text(self.status.report(&snapshot).await),
+            HostRequest::Status(snapshot) => self.status_reply(&snapshot).await,
             HostRequest::Agents => HostReply::Text(self.status.agents()),
             HostRequest::Memory(words) => self.memory(&words),
             HostRequest::Trust(arg) => HostReply::Text(self.trust_command.run(&arg)),
@@ -351,12 +346,13 @@ impl Host {
                 let root = self.project_root.clone();
                 HostReply::Pictures(super::pictures::any(root, paths).await)
             }
-            HostRequest::RewindList => match rewind::list(self.journal.as_deref()).await {
+            HostRequest::RewindList => match rewind::list(self.journal.path.as_deref()).await {
                 Ok(points) => HostReply::RewindList(points.iter().map(rewind_entry).collect()),
                 Err(e) => HostReply::Error(e),
             },
             HostRequest::RewindOffer(message) => {
-                match rewind::offer(self.journal.as_deref(), message, &self.project_root).await {
+                let path = self.journal.path.as_deref();
+                match rewind::offer(path, message, &self.project_root).await {
                     Ok(offer) => HostReply::RewindOffer(Box::new(offer)),
                     Err(e) => HostReply::Error(e),
                 }
@@ -382,6 +378,25 @@ impl Host {
             }
             HostRequest::ArchiveSession(path) => session_admin::archive_listed(&self.data, path),
         }
+    }
+
+    async fn budget(&self) -> HostReply {
+        match self.client.budget().await {
+            Ok(b) => {
+                let text = budget::render(&b);
+                let _ = self.ops.send(Op::BudgetRead(b));
+                HostReply::Text(text)
+            }
+            Err(e) => HostReply::Error(describe_api_error(&e)),
+        }
+    }
+
+    async fn status_reply(&self, snapshot: &StatusSnapshot) -> HostReply {
+        let (report, reading) = self.status.report(snapshot).await;
+        if let Some(budget) = reading {
+            let _ = self.ops.send(Op::BudgetRead(budget));
+        }
+        HostReply::Text(report)
     }
 
     /// `/memory`: the files to choose from; with words, a line for the user's own file.
@@ -434,7 +449,7 @@ impl Host {
     }
 
     async fn fork(&self) -> HostReply {
-        match journal_commands::fork(&self.data, self.journal.as_deref()).await {
+        match journal_commands::fork(&self.data, &self.journal).await {
             Ok(forked) => HostReply::Forked {
                 entry: ResumeEntry {
                     session_id: forked.session_id,
@@ -454,14 +469,14 @@ impl Host {
             cwd: &self.cwd,
             project_root: &self.project_root,
         };
-        match journal_commands::export(self.journal.as_deref(), what, &self.guard).await {
+        match journal_commands::export(&self.journal, what, &self.guard).await {
             Ok(line) => HostReply::Text(line),
             Err(e) => HostReply::Error(e),
         }
     }
 
     async fn copy_last(&self, what: CopyWhat) -> HostReply {
-        match journal_commands::copy_text(self.journal.as_deref(), what).await {
+        match journal_commands::copy_text(&self.journal, what).await {
             Ok((content, warning)) => HostReply::CopiedLast {
                 copied: clipboard::copy(&SystemEnv, content).await,
                 warning,
@@ -484,6 +499,10 @@ mod tests {
     use crate::session::{self, Mcp, Setup, Source};
 
     async fn session_of(ctx: &Context) -> anyhow::Result<Session> {
+        start_session(ctx, false).await
+    }
+
+    async fn start_session(ctx: &Context, journal: bool) -> anyhow::Result<Session> {
         let setup = Setup {
             mode: None,
             max_rounds: None,
@@ -493,8 +512,62 @@ mod tests {
             prefetch_budget: false,
             yolo: false,
         };
-        let new = Source::New { journal: false };
+        let new = Source::New { journal };
         session::start(ctx, setup, new, Mcp::Start).await
+    }
+
+    #[tokio::test]
+    async fn status_observes_a_late_journal_failure_and_sends_only_successful_readings() {
+        use std::sync::atomic::Ordering;
+
+        use naparnik_testkit::{Expectation, MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start();
+        let ctx = Context::fixture(tmp.path(), &server.url(), "fake-key").unwrap();
+        let session = start_session(&ctx, true).await.unwrap();
+        assert!(session.journal_path.is_some());
+        let mut host = Host::new(&ctx, &session);
+        let (ops, mut received) = unbounded_channel();
+        host.ops = ops;
+        let request = |all| {
+            HostRequest::Status(StatusSnapshot {
+                session_id: None,
+                conversation: None,
+                context_percent: None,
+                mode: session.mode,
+                loops: None,
+                all,
+                width: 120,
+            })
+        };
+        let limit = serde_json::json!({"used_percent": 98.0, "resets_at": null});
+        let body = serde_json::json!({"limits": {"sliding_5h": limit, "weekly": null}});
+        for (failed, all) in [(false, false), (true, false), (true, true)] {
+            if failed {
+                session.journal_failed.store(true, Ordering::Relaxed);
+            }
+            server.expect_request(
+                Expectation::get("/public/v1/budget").respond(MockResponse::json(200, &body)),
+            );
+            let HostReply::Text(report) = host.answer(request(all)).await else {
+                panic!("expected a report");
+            };
+            assert!(report.contains("98 %"), "{report}");
+            assert_eq!(report.contains("не ведётся"), failed, "{report}");
+            let Op::BudgetRead(reading) = received.try_recv().unwrap() else {
+                panic!("expected budget");
+            };
+            assert_eq!(reading.limits.sliding_5h.unwrap().used_percent, 98.0);
+        }
+        server.expect_request(
+            Expectation::get("/public/v1/budget").respond(MockResponse::json(401, &body)),
+        );
+        let reply = host.answer(request(false)).await;
+        assert!(matches!(reply, HostReply::Text(_)));
+        assert!(received.try_recv().is_err());
+        server.verify();
+        session.mcp.shutdown().await;
     }
 
     #[tokio::test]

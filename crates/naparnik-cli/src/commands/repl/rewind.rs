@@ -63,7 +63,7 @@ impl Repl {
         if choice.conversation() {
             // The user takes over: the goal would go on at once from the place gone back to.
             self.stop_goal();
-            self.status = None;
+            super::signals::clear_context(&mut self.status);
             self.usage = None;
             self.conversation = offer.point.place.conversation();
         }

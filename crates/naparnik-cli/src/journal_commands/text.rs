@@ -1,5 +1,8 @@
 //! Messages about forks and conversations kept on the server.
 
+pub(super) const WRITE_FAILED: &str =
+    "Команда недоступна. Из-за ошибки записи в журнале может не хватать последних сообщений.";
+
 pub(super) const FORK_NOTHING: &str = "ветвить нечего: в этой сессии ещё нет диалога с сервером";
 pub(super) const FORK_FAILED: &str = "не удалось создать ветку сессии";
 pub(super) const FORK_MISSING: &str = "Не удалось сохранить копии для /rewind";
