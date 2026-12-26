@@ -17,10 +17,10 @@
 # A running copy can be renamed. A sharing violation during replacement or removal (for example,
 # while a scanner reads the file) is retried for up to five seconds. The old copy goes first to
 # naparnik.exe.old, or, while that name is taken, to naparnik.exe.old.2, .old.3 and so on. Successful
-# runs remove free copies marked by the installer. Before a rename, a .restore file records the
-# backup name and hash so the next install can restore it even without the archive or NTFS streams.
+# runs remove free copies identified by the installer mark or --version. Before a rename, a .restore
+# file records the backup name and hash for recovery even without the archive or NTFS streams.
 # A file that does not report a naparnik version goes to naparnik.exe.saved instead.
-# No process is stopped: a replacement or removal that fails names
+# Only a stalled --version probe is stopped. A replacement or removal that fails names
 # the processes running from the install directory.
 # The last line after an install is what the installed program prints for --version.
 # The new PATH is announced to running programs (WM_SETTINGCHANGE "Environment"), so new terminals see
@@ -169,6 +169,7 @@ function Test-InstallerMark([string]$Path) {
 $oldPattern = '^naparnik\.exe\.old(?:\.(?:[2-9]|[1-9][0-9]+))?$'
 $stagePattern = '^naparnik\.[0-9]+\.[0-9a-f]{32}\.new\.exe'
 $recordPattern = $stagePattern + '\.restore$'
+$foreignCopies = @{}
 
 function Test-RegularFile($Item) {
     return $Item -and -not $Item.PSIsContainer -and -not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)
@@ -176,9 +177,16 @@ function Test-RegularFile($Item) {
 
 # Only the private PID/GUID names can be ours even after an incomplete write.
 function Test-OldCopy($Item) {
-    if (-not (Test-RegularFile $Item)) { return $false }
-    if ($Item.Name -match ($stagePattern + '(?:\.restore)?$')) { return $true }
-    return $Item.Name -match $oldPattern -and (Test-InstallerMark $Item.FullName)
+    if (-not $Item -or $Item.PSIsContainer) { return $false }
+    if ($Item.Name -match ($stagePattern + '(?:\.restore)?$')) { return (Test-RegularFile $Item) }
+    if ($Item.Name -notmatch $oldPattern -or $foreignCopies.ContainsKey($Item.FullName)) { return $false }
+    if ((Test-RegularFile $Item) -and
+        ((Test-InstallerMark $Item.FullName) -or (Get-ProgramVersion $Item.FullName))) { return $true }
+    # A failed probe must not be run again during cleanup or the PATH check.
+    $foreignCopies[$Item.FullName] = $true
+    Write-Host "Установщик оставил неопознанный файл $($Item.FullName). Из-за него при удалении программы сохраняются каталог и запись в PATH. Если файл вам не нужен, его можно удалить вручную."
+    if ($Uninstall -and -not $NoPath) { Write-Host "После этого повторите удаление с -Uninstall." }
+    return $false
 }
 
 function Remove-OldCopy([string]$Path) {
@@ -196,9 +204,6 @@ function Remove-OldCopies([string]$Skip) {
     foreach ($item in Get-ChildItem -LiteralPath $dir -File -Force) {
         if ($item.FullName -ieq $Skip) { continue }
         if (Test-OldCopy $item) { Remove-OldCopy $item.FullName }
-        elseif ($item.Name -match $oldPattern) {
-            Write-Host "Установщик не распознал файл $($item.FullName) и оставил его на месте."
-        }
     }
 }
 
@@ -242,9 +247,9 @@ function Get-RecoveryCopy {
         if ((Test-RegularFile (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)) -and
             (Get-FileHash -LiteralPath $path).Hash -ceq $digest) { return $path }
     }
-    # Older updates left only a marked backup. Never run an unknown .old to identify it.
+    # Released installers left no record or mark. Check their backups before looking for the archive.
     foreach ($item in $files) {
-        if ($item.Name -match $oldPattern -and (Test-InstallerMark $item.FullName)) {
+        if ($item.Name -match $oldPattern -and (Test-OldCopy $item)) {
             return $item.FullName
         }
     }
@@ -262,12 +267,40 @@ function Restore-Program {
     Write-Host "После прерванной установки восстановлен $dest из $backup."
 }
 
+# Start the exact file without ShellExecute, including .old and .old.N irrespective of file
+# associations. Bound stdout and drain stderr concurrently. Only our own probe can time out.
+function Invoke-VersionProbe([Diagnostics.ProcessStartInfo]$Info) {
+    $Info.UseShellExecute = $false
+    $Info.CreateNoWindow = $true
+    $Info.RedirectStandardInput = $true
+    $Info.RedirectStandardOutput = $true
+    $Info.RedirectStandardError = $true
+    $probe = [Diagnostics.Process]::Start($Info)
+    try {
+        $probe.StandardInput.Close()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $buffer = [char[]]::new(4096)
+        $read = $probe.StandardOutput.ReadBlockAsync($buffer, 0, $buffer.Length)
+        $null = $probe.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (-not $probe.WaitForExit(5000)) {
+            $probe.Kill()
+            return
+        }
+        # A child may have inherited the output pipe.
+        $remaining = [int][Math]::Max(0L, 5000L - $timer.ElapsedMilliseconds)
+        if ($probe.ExitCode -ne 0 -or -not $read.Wait($remaining) -or $read.Result -eq $buffer.Length) { return }
+        return [string]::new($buffer, 0, $read.Result)
+    } finally {
+        $probe.Dispose()
+    }
+}
+
 # The version a program names (`naparnik <version> (...)`); nothing when it does not run or is another one.
 function Get-ProgramVersion([string]$Path) {
     try {
-        $line = & $Path --version 2>$null
-        if ($LASTEXITCODE -eq 0 -and $line -is [string] -and $line -cmatch '^naparnik (\S+)') {
-            return [pscustomobject]@{ Number = $Matches[1]; Line = $line }
+        $output = Invoke-VersionProbe ([Diagnostics.ProcessStartInfo]::new($Path, '--version'))
+        if ($output -cmatch '\Anaparnik (\S+)[^\r\n]*(?:\r?\n)?\z') {
+            return [pscustomobject]@{ Number = $Matches[1]; Line = $output.TrimEnd([char[]]"`r`n") }
         }
     } catch {
         return
@@ -394,6 +427,8 @@ function Remove-Program {
 function New-StagedCopy([string]$Path) {
     try {
         Copy-Item -LiteralPath $Binary -Destination $Path
+        $stream = [IO.File]::Open($Path, 'Open', 'Write', 'Read')
+        try { $stream.Flush($true) } finally { $stream.Dispose() }
         # Remove the Zone.Identifier of a downloaded archive from our copy only.
         Unblock-File -LiteralPath $Path -ErrorAction SilentlyContinue
         $version = Get-ProgramVersion $Path
