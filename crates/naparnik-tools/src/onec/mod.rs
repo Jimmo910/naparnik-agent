@@ -258,10 +258,10 @@ fn valid_name(name: &str) -> bool {
 /// The objects of `root` (in file order), with the parse error of its descriptor.
 fn list_root(root: &OnecRoot, ctx: &ToolContext) -> Result<Vec<metadata::Listed>, String> {
     if is_external(root) {
-        return Ok(vec![metadata::Listed {
-            kind: external_kind(root),
-            name: root.name.clone(),
-        }]);
+        return Ok(vec![metadata::Listed::separate(
+            external_kind(root),
+            &root.name,
+        )]);
     }
     let abs = root_abs(ctx, &root.descriptor);
     let content = read_root_file(ctx, &abs)?;
@@ -276,14 +276,12 @@ fn object_header(ctx: &ToolContext, abs: &Path, format: DumpFormat) -> Option<No
     count_file_read();
     let shown = display_path(abs, ctx);
     let (head, complete) = read_head(abs, &shown, HEADER_BYTES).ok()?;
-    match metadata::parse_object(&head, format, Depth::Header) {
-        Ok(node) if !node.name.is_empty() || complete => Some(node),
-        _ if complete => None,
-        _ => {
-            let full = read_root_file(ctx, abs).ok()?;
-            metadata::parse_object(&full, format, Depth::Header).ok()
-        }
+    let header = metadata::parse_object(&head, format, Depth::Header).ok();
+    if complete || header.is_some() {
+        return header;
     }
+    let full = read_root_file(ctx, abs).ok()?;
+    metadata::parse_object(&full, format, Depth::Header).ok()
 }
 
 /// `metadata_list(kind?, pattern?)`.
@@ -399,8 +397,10 @@ fn metadata_list(
                 rest += 1;
                 continue;
             }
-            let header = object_file(root, item.kind, &item.name, ctx, false)
-                .and_then(|abs| object_header(ctx, &abs, root.format));
+            let header = item.inline.map(|node| *node).or_else(|| {
+                let abs = object_file(root, item.kind, &item.name, ctx, false)?;
+                object_header(ctx, &abs, root.format)
+            });
             let synonym = header.as_ref().and_then(|h| h.synonym.clone());
             if !name_hit {
                 let synonym_hit = synonym.as_deref().is_some_and(|s| {
@@ -547,6 +547,9 @@ pub fn read_object(
     name: &str,
     ctx: &ToolContext,
 ) -> Result<Option<FoundObject>, String> {
+    if root.format == DumpFormat::Edt && kind == kinds::LANGUAGE {
+        return object_file::read_language(root, name, ctx);
+    }
     let Some(abs) = object_file(root, kind, name, ctx, true) else {
         return Ok(None);
     };
