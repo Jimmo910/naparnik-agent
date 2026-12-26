@@ -115,14 +115,6 @@ pub(crate) fn omitted_marker(chars: usize) -> String {
     format!("[… {chars} characters omitted …]")
 }
 
-/// [`omitted_marker`] for an output that stays readable under `id`.
-pub(crate) fn omitted_kept(chars: usize, id: u32) -> String {
-    format!(
-        "[… {chars} characters omitted; command_output with id {id} gives the whole output in \
-         parts, offset or search starts one there …]"
-    )
-}
-
 // --- update_plan ---
 
 pub(crate) const PLAN_DESCRIPTION: &str =

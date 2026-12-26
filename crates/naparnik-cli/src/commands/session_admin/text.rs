@@ -18,6 +18,9 @@ pub(super) const SESSION_DELETE_SERVER: &str = "сервер не удалил �
 pub(super) const SESSION_DELETE_FILES: &str = "не удалось удалить файлы сессии";
 pub(super) const SESSION_DELETE_UNCHECKED: &str =
     "не удалось проверить другие сессии, ничего не удалено";
+pub(super) const SESSION_RECHECK_FAILED: &str =
+    "не удалось повторно проверить другие сессии, файлы сессии сохранены";
+pub(super) const SESSION_DELETE_BUSY: &str = "Сейчас Напарник удаляет другую сессию.";
 pub(super) const SESSION_DELETE_AGAIN: &str = "Повторите удаление позже.";
 pub(super) const SESSION_ID_MISMATCH: &str = "идентификатор в заголовке журнала не совпадает с именем \
      файла (копия другой сессии?), удалить или убрать в архив его нельзя. Файл:";

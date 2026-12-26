@@ -81,7 +81,7 @@ fn about(workmate: Catalog) -> About {
     About {
         version: "0.2.7",
         session_id: "20261222-101500-ab12".into(),
-        journal_on: true,
+        journal: JournalStatus::Recording,
         confirmations: Confirmations::Normal,
         root: "/work/shop".into(),
         copy: None,
@@ -295,7 +295,7 @@ fn what_matters_is_never_hidden() {
         .create(Some(Duration::from_secs(300)), "проверь сборку", start)
         .unwrap();
     let about = About {
-        journal_on: false,
+        journal: JournalStatus::Off,
         confirmations: Confirmations::SkipAll,
         trusted: false,
         ignored: vec!["mode".into(), "permissions.allow".into()],

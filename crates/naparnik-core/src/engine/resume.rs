@@ -328,6 +328,8 @@ impl State {
                     })
                     .collect(),
                 done: resume.context.done,
+                // The journal has screen previews, without the appended rules.
+                rules_from: HashMap::new(),
                 uncertain: resume.context.uncertain,
                 restored: true,
             }),

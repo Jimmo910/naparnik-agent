@@ -69,6 +69,7 @@ impl App {
                 self.reset_transcript_search_scope();
                 self.conversation = None;
                 self.context_usage = None;
+                self.status.context_percent = None;
                 self.stop_background(fx);
                 self.stop_goal(fx);
                 fx.push(AppEffect::SendOp(Op::NewConversation));
@@ -223,6 +224,37 @@ mod tests {
 
     use super::*;
     use crate::app::{AppInput, AppOptions};
+
+    #[test]
+    fn compaction_and_new_clear_only_the_context_percentage() {
+        let mut app = App::new(AppOptions {
+            width: 60,
+            height: 20,
+            no_color: true,
+            mode: PermissionMode::Ask,
+            trusted: true,
+        });
+        for new in [false, true] {
+            app.handle(AppInput::Engine(Event::Status {
+                context_percent: Some(85.0),
+                sliding_5h_percent: Some(98.0),
+                weekly_percent: Some(3.0),
+                mode: PermissionMode::Plan,
+            }));
+            assert_eq!(app.status.context_percent, Some(85.0));
+            if new {
+                app.command(Command::New, &mut Vec::new());
+            } else {
+                app.handle(AppInput::Engine(Event::Compacted {
+                    status: "compact_finished".into(),
+                }));
+            }
+            assert_eq!(app.status.context_percent, None);
+            assert_eq!(app.status.sliding_5h_percent, Some(98.0));
+            assert_eq!(app.status.weekly_percent, Some(3.0));
+            assert_eq!(app.status.mode, PermissionMode::Plan);
+        }
+    }
 
     /// `/finish` acts in a running turn, typed or picked from the list; `/status` waits.
     #[test]

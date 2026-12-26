@@ -2,7 +2,7 @@
 //! [`Background`] of the session or the agent, and `command_output` gives it in parts. The text
 //! that stays is the one the result was cut from, decoded and cleaned the same way.
 
-use naparnik_core::background::{Background, Job, NewOutput, PartAt};
+use naparnik_core::background::{Background, Job, NewOutput, PartAt, omitted_kept};
 use naparnik_core::tool::{ToolContext, truncate_middle_with};
 use serde_json::Value;
 
@@ -35,7 +35,7 @@ pub(super) fn fit(new: &NewOutput, max: usize, job: &Job, background: &Backgroun
         return text;
     }
     truncate_middle_with(&text, max.saturating_sub(MARKER), |omitted| {
-        model_text::omitted_kept(omitted, background.keep(job, text.clone()))
+        omitted_kept(omitted, background.keep(job, text.clone()))
     })
 }
 
@@ -43,7 +43,7 @@ pub(super) fn fit(new: &NewOutput, max: usize, job: &Job, background: &Backgroun
 /// stays in `background`.
 pub(super) fn cut(finished: &Finished, max: usize, job: &Job, background: &Background) -> String {
     let id = background.keep(job, whole(&job.take_output()));
-    let marker = |omitted| model_text::omitted_kept(omitted, id);
+    let marker = |omitted| omitted_kept(omitted, id);
     let max = max.saturating_sub(MARKER);
     finished.output.render_with(max, decode_output, marker)
 }

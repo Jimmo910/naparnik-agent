@@ -42,7 +42,9 @@ pub const ARG_SKILL: &str = "Навык из .workmate, .agents или .claude (
 pub const ARG_PARAMS: &str = "Значения ${имя} навыка: \"ключ=значение;ключ=значение\"";
 pub const ARG_PROMPT: &str = "Текст задачи; \"-\" - прочитать из stdin";
 pub const VALUE_FILE: &str = "ФАЙЛ";
-pub const ARG_OUTPUT_SCHEMA: &str = "Ответ по JSON Schema из файла (подмножество, см. README): в stdout только JSON одной строкой; не подошёл и после двух повторов - код 4";
+pub const ARG_OUTPUT_SCHEMA: &str = "Ответ по JSON Schema из файла (подмножество, см. README). \
+    В stdout идёт одна строка JSON, а с --json ответ приходит в поле structured события turn_completed. \
+    Если ответ не подошёл и после двух исправлений, код возврата 4";
 pub const OUTPUT_SCHEMA_ONLY_EXEC: &str =
     "--output-schema есть только у exec: naparnik exec --output-schema ФАЙЛ \"задача\"";
 pub const CMD_SESSIONS: &str = "Показать сохранённые сессии (новые сверху)";
@@ -59,12 +61,12 @@ pub const CMD_RESUME: &str =
 pub const ARG_SESSION_ID: &str = "Идентификатор сессии (см. naparnik sessions)";
 pub const ARG_CONTINUE: &str = "Продолжить последнюю сессию этого проекта";
 pub const ARG_EXEC_RESUME: &str = "Продолжить сохранённую сессию (см. naparnik sessions)";
-pub const ARG_NO_SESSION: &str =
-    "Не сохранять сессию: журнал не пишется, диалог на сервере удаляется после выполнения";
+pub const ARG_NO_SESSION: &str = "Не писать журнал сессии. При выходе Напарник просит сервер удалить \
+    диалог, если им не пользуется другая сессия. Удаление не гарантировано";
 pub const ARG_IGNORE_BUDGET: &str =
     "Не останавливаться у порога лимитов ключа (budget.stop_percent)";
-pub const ARG_EPHEMERAL: &str =
-    "Журнал сессии сохраняется, а диалог на сервере удаляется после выполнения";
+pub const ARG_EPHEMERAL: &str = "Сохранить журнал сессии. При выходе Напарник просит сервер удалить \
+    диалог, если им не пользуется другая сессия. Удаление не гарантировано";
 
 pub const ERROR: &str = "Ошибка";
 pub const WARNING: &str = "Предупреждение";
@@ -161,8 +163,7 @@ pub const EXEC_DELETE_FAILED: &str = "не удалось удалить диа�
 pub const EXEC_DELETE_TIMEOUT: &str = "сервер не ответил за отведённое время";
 pub const EXEC_NO_CONVERSATION_ID: &str =
     "Сервер не прислал идентификатор диалога. Диалог мог остаться на сервере.";
-pub const EXEC_DELETE_SKIPPED: &str =
-    "Напарник не запросил удаление диалога. Диалог мог остаться на сервере.";
+pub const EXEC_DELETE_SKIPPED: &str = "Напарник не отправил запрос на удаление диалога.";
 pub const ENGINE_GONE: &str = "движок агента завершился раньше времени";
 pub const INTERRUPTED: &str = "Прервано";
 
@@ -258,6 +259,21 @@ pub fn repl_help(workmate: &naparnik_core::workmate::Catalog) -> String {
     out.push_str(REPL_HELP_TAIL);
     out
 }
+
+#[cfg(test)]
+#[test]
+fn repl_help_marks_tui_only_commands() {
+    let help = repl_help(&naparnik_core::workmate::Catalog::default());
+    for name in ["/find", "/mouse", "/finish"] {
+        assert!(
+            help.lines().any(|line| {
+                line.split_whitespace().next() == Some(name) && line.contains("TUI")
+            }),
+            "missing TUI label for {name}"
+        );
+    }
+}
+
 pub const REPL_CTRL_C_HINT: &str =
     "Чтобы выйти, нажмите Ctrl+C ещё раз в течение 2 секунд (или Ctrl+D, /quit).";
 /// Before a warning about a `.workmate` command or skill.
