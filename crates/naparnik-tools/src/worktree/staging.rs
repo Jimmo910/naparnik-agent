@@ -1,0 +1,186 @@
+//! Diagnostics from staging the agent's copy in a temporary index.
+mod model_text;
+
+use super::git::{Git, failure};
+use super::{Error, Result, fields};
+use std::collections::HashMap;
+use std::process::Output;
+
+pub(super) const NAMED: usize = 10;
+const UNREADABLE: &str = "warning: could not open directory '";
+const NO_COMMIT: &str = "' does not have a commit checked out";
+const REPORT_BYTES: usize = 4096;
+
+#[derive(Debug, Default)]
+pub struct Staging {
+    pub nested: Directories,
+    pub unreadable: Directories,
+    pub other: String,
+}
+
+/// Exact names only. A directory whose name could not be recovered is counted in `more`.
+#[derive(Debug, Default)]
+pub struct Directories {
+    pub shown: Vec<String>,
+    pub more: usize,
+}
+
+impl Directories {
+    fn push(&mut self, path: Option<&str>) {
+        if let Some(path) = path
+            && self.shown.len() < NAMED
+        {
+            self.shown.push(path.to_owned());
+        } else {
+            self.more += 1;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shown.is_empty() && self.more == 0
+    }
+
+    pub fn quoted(&self) -> String {
+        let names: Vec<_> = self.shown.iter().map(|s| format!("{s:?}")).collect();
+        names.join(", ")
+    }
+}
+
+/// Only a failed add needs a second command. The files it could stage are already in the
+/// temporary index, so the other directories are candidates for its refusals.
+pub(super) async fn check(git: &Git<'_>, output: &Output) -> Result<()> {
+    let message = String::from_utf8_lossy(&output.stderr);
+    let unreadable = message.lines().any(|line| line.starts_with(UNREADABLE));
+    if output.status.success() && !unreadable {
+        return Ok(());
+    }
+    let mut paths = Vec::new();
+    if !output.status.success() && message.contains(NO_COMMIT) {
+        let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+        paths = match git.run(&args).await {
+            Ok(paths) => paths,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            // Keep the original failure even when the names cannot be recovered.
+            Err(_) => Vec::new(),
+        };
+    } else if !unreadable {
+        return Err(match failure(&output.stderr) {
+            Error::Git(text) => Error::Git(shortened(text)),
+            other => other,
+        });
+    }
+    Err(refusal(&message, &paths))
+}
+
+/// Git's error uses %s, regardless of core.quotePath. It keeps tabs and line feeds but prints
+/// other ASCII controls as '?'. Two different names can give the same message.
+fn candidates(paths: &[u8]) -> HashMap<String, Option<&str>> {
+    let mut names = HashMap::new();
+    for field in fields(paths) {
+        let Ok(path) = std::str::from_utf8(field) else {
+            continue;
+        };
+        let Some(name) = path.strip_suffix('/') else {
+            continue;
+        };
+        let hidden = |c: char| c.is_ascii_control() && !matches!(c, '\n' | '\t');
+        let printed = name.replace(hidden, "?");
+        names
+            .entry(printed)
+            .and_modify(|it| *it = None)
+            .or_insert(Some(name));
+    }
+    names
+}
+
+/// Look through embedded newlines only for a complete match with a known path. Git's reporting
+/// buffer is 4096 bytes. An unmatched diagnostic must not swallow the next error.
+fn nested<'a, 'p>(
+    message: &'a str,
+    names: &HashMap<String, Option<&'p str>>,
+) -> Option<(Option<&'p str>, &'a str)> {
+    let text = message.strip_prefix("error: '")?;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        if end > REPORT_BYTES {
+            break;
+        }
+        let record = text[..end].trim_end_matches(['\r', '\n']);
+        if let Some(path) = record.strip_suffix(NO_COMMIT) {
+            let key = path.trim_end_matches('/');
+            if !key.contains('\u{fffd}')
+                && let Some(name) = names.get(key)
+            {
+                return Some((*name, &text[end..]));
+            }
+            if end == line.len() {
+                return Some((None, &text[end..]));
+            }
+        }
+    }
+    None
+}
+
+/// An unreadable directory has no entry in ls-files. Count a lossy or truncated name without
+/// presenting it as a path.
+fn directory(warning: &str) -> (Option<&str>, &str) {
+    let mut end = 0;
+    for line in warning.split_inclusive('\n') {
+        let prefixes = ["warning: ", "error: ", "fatal: "];
+        if end > 0 && prefixes.iter().any(|s| line.starts_with(*s)) {
+            break;
+        }
+        end += line.len();
+        if end > REPORT_BYTES {
+            break;
+        }
+        if let Some((path, _)) = warning[..end].rsplit_once("': ") {
+            let name = path.trim_end_matches('/');
+            let known = !name.is_empty() && !name.contains(['?', '\u{fffd}']);
+            return (known.then_some(name), &warning[end..]);
+        }
+    }
+    (None, warning.split_once('\n').map_or("", |(_, rest)| rest))
+}
+
+pub(super) fn refusal(mut message: &str, paths: &[u8]) -> Error {
+    let names = candidates(paths);
+    let mut problem = Staging::default();
+    let mut other = Vec::new();
+    while !message.is_empty() {
+        if let Some((path, rest)) = nested(message, &names) {
+            problem.nested.push(path);
+            message = rest;
+            continue;
+        }
+        if let Some(warning) = message.strip_prefix(UNREADABLE) {
+            let (path, rest) = directory(warning);
+            problem.unreadable.push(path);
+            message = rest;
+        } else {
+            let (line, rest) = message.split_once('\n').unwrap_or((message, ""));
+            other.push(line.trim_end_matches('\r'));
+            message = rest;
+        }
+    }
+    problem.other = shortened(other.join("\n"));
+    if problem.nested.is_empty() && problem.unreadable.is_empty() {
+        return Error::Git(problem.other);
+    }
+    Error::Staging(Box::new(problem))
+}
+
+/// `git add` has a line or two for each file that it cannot add. Of a long `message` these are the
+/// first lines and how many more there are. The causes go first: before them may be many warnings.
+fn shortened(message: String) -> String {
+    let count = message.lines().count();
+    if count <= NAMED {
+        return message;
+    }
+    let is_cause = |line: &&str| line.starts_with("error: ") || line.starts_with("fatal: ");
+    let (mut lines, others): (Vec<&str>, Vec<&str>) = message.lines().partition(is_cause);
+    lines.extend(others);
+    lines.truncate(NAMED);
+    format!("{}\n... more lines: {}", lines.join("\n"), count - NAMED)
+}

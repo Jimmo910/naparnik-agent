@@ -40,6 +40,41 @@ const SLOW_GIT: &str = if cfg!(windows) {
 };
 
 #[tokio::test]
+async fn successful_add_with_unreadable_directories_stops_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let mut script = String::from(if cfg!(windows) {
+        "@echo off\r\n"
+    } else {
+        "#!/bin/sh\n"
+    });
+    for i in 0..12 {
+        let line = format!("warning: could not open directory 'dir{i}/': Permission denied");
+        if cfg!(windows) {
+            script.push_str(&format!("1>&2 echo {line}\r\n"));
+        } else {
+            script.push_str(&format!("echo \"{line}\" >&2\n"));
+        }
+    }
+    let git = scripted(dir.path(), &script, &cancel);
+    let result = crate::worktree::submodules::stage_the_rest(&git)
+        .await
+        .map(|_| ());
+    let error = result.unwrap_err();
+    let Error::Staging(details) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(details.unreadable.shown.len(), 10);
+    assert_eq!(details.unreadable.more, 2);
+    let model = error.to_string();
+    assert!(
+        model.contains("\"dir9\"") && model.contains("and 2 more"),
+        "{model}"
+    );
+    assert!(!model.contains("dir10"), "{model}");
+}
+
+#[tokio::test]
 async fn a_slow_answer_about_an_included_file_is_a_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
@@ -57,7 +92,7 @@ async fn a_slow_answer_about_an_included_file_is_a_timeout() {
     assert_eq!(TIME_LIMIT, Duration::from_secs(3));
     let answer = git.includes(listed, &dirs).await.map(|_| ());
     assert!(
-        matches!(answer, Err(Error::Timeout(limit)) if limit == TIME_LIMIT),
+        matches!(answer, Err(Error::IncludeTimeout(limit)) if limit == TIME_LIMIT),
         "{answer:?}"
     );
 }

@@ -1,7 +1,7 @@
 use super::*;
 use naparnik_core::session::{JournalWriter, SessionMeta};
 use naparnik_tools::git_settings::SettingsError;
-use naparnik_tools::worktree::Nested;
+use naparnik_tools::worktree::{Directories, Staging};
 use serde_json::json;
 use std::process::Command;
 
@@ -322,16 +322,48 @@ fn an_untrusted_or_nested_repository_is_named_with_its_directory() {
 
 fn nested_error(shown: &[&str], more: usize) -> Error {
     let shown = shown.iter().map(|&it| it.to_owned()).collect();
-    Error::Nested(Nested { shown, more })
+    Error::Staging(Box::new(Staging {
+        nested: Directories { shown, more },
+        ..Staging::default()
+    }))
 }
 
 #[test]
 fn several_nested_repositories_are_all_named() {
-    let two = text::no_worktree(&nested_error(&["lib/a", "lib/b"], 0));
-    assert!(two.contains("в каталогах lib/a, lib/b есть"), "{two}");
+    let two = text::no_worktree(&nested_error(&["lib/a, b", "lib/b\nc"], 0));
+    assert!(two.contains(r#""lib/a, b", "lib/b\nc""#), "{two}");
     assert!(!two.contains("и ещё"), "{two}");
     let many = text::no_worktree(&nested_error(&["lib/a", "lib/b"], 3));
-    assert!(many.contains("lib/a, lib/b и ещё в 3 есть"), "{many}");
+    assert!(
+        many.contains(r#""lib/a", "lib/b" и ещё в 3 есть"#),
+        "{many}"
+    );
+}
+
+#[test]
+fn the_screen_names_every_cause_of_a_failed_add() {
+    let error = Error::Staging(Box::new(Staging {
+        nested: Directories {
+            shown: vec!["a, b".into()],
+            more: 0,
+        },
+        unreadable: Directories {
+            shown: vec!["locked".into()],
+            more: 2,
+        },
+        other: "error: cannot index work\nfatal: failed".into(),
+    }));
+    let message = text::no_worktree(&error);
+    for part in [
+        "\"a, b\"",
+        "не смог открыть",
+        "\"locked\" и ещё 2",
+        "cannot index work",
+        "fatal: failed",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert_eq!(message.lines().count(), 1);
 }
 
 /// A session without a copy works in such a repository, so the message is about copies and patches.
@@ -480,6 +512,22 @@ fn a_copy_timeout_names_the_limit_in_seconds() {
 }
 
 #[test]
+fn timeouts_name_the_operation_even_when_git_never_ran() {
+    let seconds = std::time::Duration::from_secs;
+    for (error, expected) in [
+        (Error::RemovalTimeout(seconds(10)), "удалить копию за 10 с"),
+        (
+            Error::CheckTimeout(seconds(3)),
+            "проверить репозиторий за 3 с",
+        ),
+    ] {
+        let message = text::no_worktree(&error);
+        assert!(message.ends_with(expected), "{message}");
+        assert!(!error.to_string().contains("git timed out"));
+    }
+}
+
+#[test]
 fn only_plain_windows_paths_go_into_commands() {
     for path in [
         "repo",
@@ -492,7 +540,7 @@ fn only_plain_windows_paths_go_into_commands() {
     ] {
         assert!(!text::manual_path(path, true), "{path}");
     }
-    for path in ["dir/$(name)", "%(prefix)///server/share"] {
+    for path in ["dir/$(name)", "%(prefix)///server/share", r"C:\", r"dir\x\"] {
         assert!(text::manual_path(path, true), "{path}");
     }
     let special = "\"'$&|<>^%!{}[];,@#*?~+=\x60\n\r\t";

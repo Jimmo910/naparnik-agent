@@ -178,7 +178,7 @@ pub(super) fn patch_failed(error: &Error, copy: &Path, project: &Project) -> Str
     let why = match error {
         // The advice here is about removing the copy: a second command would only confuse.
         Error::Untrusted(_) => crate::text::GIT_OTHER_OWNER.to_owned(),
-        other => no_worktree(other),
+        other => no_worktree(other).replace('\n', " "),
     };
     let copy = copy.display().to_string();
     format!(

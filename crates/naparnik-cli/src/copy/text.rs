@@ -7,7 +7,7 @@ use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES, MAX_PATH_BYTES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree::named::Left;
-use naparnik_tools::worktree::{Error, Nested};
+use naparnik_tools::worktree::{Directories, Error, Staging};
 
 /// Ignored files named at most.
 const NAMES: usize = 3;
@@ -21,7 +21,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Program(error) => program(error),
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Untrusted(directory) => crate::text::git_untrusted(directory),
-        Error::Nested(nested) => nested_repositories(nested),
+        Error::Staging(problem) => staging(problem),
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
             "в репозитории git нет ни одного коммита (нужен хотя бы один)".to_owned()
@@ -60,6 +60,18 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         ),
         Error::OtherTop(top) => format!("git считает корнем репозитория {}", shown(top)),
         Error::Cancelled => "прервано".to_owned(),
+        Error::IncludeTimeout(limit) => {
+            format!("{} {} с", crate::text::INCLUDE_TIMEOUT, limit.as_secs())
+        }
+        Error::CheckTimeout(limit) => {
+            format!(
+                "Напарник не успел проверить репозиторий за {} с",
+                limit.as_secs()
+            )
+        }
+        Error::RemovalTimeout(limit) => {
+            format!("Напарник не успел удалить копию за {} с", limit.as_secs())
+        }
         Error::Timeout(limit) => {
             format!(
                 "git не завершил работу за {} {}",
@@ -71,16 +83,46 @@ pub(crate) fn no_worktree(error: &Error) -> String {
     }
 }
 
-/// The directories with a nested `.git` that keep a patch from being made.
-fn nested_repositories(nested: &Nested) -> String {
-    if let ([only], 0) = (nested.shown.as_slice(), nested.more) {
+fn staging(problem: &Staging) -> String {
+    let mut reasons = Vec::new();
+    let dirs = &problem.unreadable;
+    if !dirs.is_empty() {
+        let named = match (dirs.shown.len(), dirs.more) {
+            (0, n) => format!("каталоги (всего {n}, имена неизвестны)"),
+            (1, 0) => format!("каталог {}", dirs.quoted()),
+            (_, 0) => format!("каталоги {}", dirs.quoted()),
+            (_, n) => format!("каталоги {} и ещё {n}", dirs.quoted()),
+        };
+        reasons.push(format!(
+            "git не смог открыть {named} и мог пропустить новые файлы"
+        ));
+    }
+    if !problem.nested.is_empty() {
+        reasons.push(nested_repositories(&problem.nested));
+    }
+    if !problem.other.is_empty() {
+        reasons.push(format!(
+            "git add: {}",
+            problem.other.lines().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    sanitize(&reasons.join(". ")).into_owned()
+}
+
+fn nested_repositories(nested: &Directories) -> String {
+    if nested.shown.is_empty() {
         return format!(
-            "в каталоге {} есть вложенный .git, который повреждён или в котором нет коммитов, \
-             поэтому git не может взять этот каталог в патч",
-            sanitize(only)
+            "git нашёл вложенные репозитории без доступного коммита (всего {}, имена неизвестны)",
+            nested.more
         );
     }
-    let mut named = sanitize(&nested.shown.join(", ")).into_owned();
+    if let ([only], 0) = (nested.shown.as_slice(), nested.more) {
+        return format!(
+            "в каталоге {only:?} есть вложенный .git, который повреждён или в котором нет коммитов, \
+             поэтому git не может взять этот каталог в патч"
+        );
+    }
+    let mut named = nested.quoted();
     if nested.more > 0 {
         named.push_str(&format!(" и ещё в {}", nested.more));
     }
@@ -331,9 +373,21 @@ pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String
 /// On Windows only ordinary names go into the suggested command.
 pub(crate) fn manual_path(path: &str, windows: bool) -> bool {
     windows
-        && !path
-            .chars()
-            .all(|c| c.is_alphanumeric() || " ._-:/\\()".contains(c))
+        && (path.ends_with('\\')
+            || !path
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ._-:/\\()".contains(c)))
+}
+
+/// One argument for the suggested commands, or None for manual substitution.
+pub(crate) fn command_word(path: &str) -> Option<String> {
+    if manual_path(path, cfg!(windows)) {
+        None
+    } else if cfg!(windows) {
+        Some(format!("\"{path}\""))
+    } else {
+        Some(format!("'{}'", sanitize(path).replace('\'', r"'\''")))
+    }
 }
 
 /// A directory in the commands of one advice. The advice stays one line: of a failed tool call the
@@ -345,9 +399,14 @@ pub(crate) struct Argument {
     pub(crate) note: String,
 }
 
-/// The directory in double quotes, or a placeholder and a note with the directory.
+/// The quoted directory, or a placeholder and a note with the directory.
 pub(crate) fn directory_argument(path: &str) -> Argument {
-    if manual_path(path, cfg!(windows)) {
+    if let Some(word) = command_word(path) {
+        Argument {
+            word,
+            note: String::new(),
+        }
+    } else {
         Argument {
             word: "<каталог>".to_owned(),
             note: format!(
@@ -356,24 +415,11 @@ pub(crate) fn directory_argument(path: &str) -> Argument {
                 sanitize(path)
             ),
         }
-    } else {
-        Argument {
-            word: format!("\"{path}\""),
-            note: String::new(),
-        }
     }
 }
 
-/// [`directory_argument`], in single quotes on Unix.
 pub(crate) fn quoted(path: &Path) -> Argument {
-    if cfg!(windows) {
-        directory_argument(&path.to_string_lossy())
-    } else {
-        Argument {
-            word: format!("'{}'", shown(path).replace('\'', r"'\''")),
-            note: String::new(),
-        }
-    }
+    directory_argument(&path.to_string_lossy())
 }
 
 /// Before [`how_to_remove`] when the copy was kept without looking into it.
