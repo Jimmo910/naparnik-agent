@@ -748,6 +748,7 @@ fn the_path_warning_names_both_files_only_when_another_copy_comes_first() {
             if warn {
                 assert!(r.stderr.contains(old.to_str().unwrap()), "{}", r.stderr);
                 assert!(r.stderr.contains(dest.to_str().unwrap()), "{}", r.stderr);
+                assert!(r.stderr.contains("в начало PATH"), "{}", r.stderr);
             }
         }
     }

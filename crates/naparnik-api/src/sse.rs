@@ -10,7 +10,7 @@ const MAX_EVENT_BYTES: usize = MAX_EVENT_MIB * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
     /// The unfinished event filled the decoder's buffer. Stop reading this stream.
-    #[error("{} (SSE > {} MiB)", text::STREAM_ERROR, MAX_EVENT_MIB)]
+    #[error("{}", text::sse_too_large(MAX_EVENT_MIB))]
     TooLarge,
     /// A line of the stream is not valid UTF-8; its packet is dropped.
     #[error("{}", text::SSE_INVALID_UTF8)]
@@ -179,9 +179,23 @@ mod tests {
             assert!(decoder.feed(&chunk).is_empty());
         }
         assert_eq!(decoder.feed(&chunk), [Err(DecodeError::TooLarge)]);
+        let warning = DecodeError::TooLarge.to_string();
+        assert!(warning.contains("16 МиБ"), "{warning}");
+        assert!(warning.contains("чтение потока прекращено"), "{warning}");
         assert!(decoder.line.is_empty());
         assert!(decoder.feed(b"\n\ndata: {}\n\n").is_empty());
         assert!(decoder.finish().is_empty());
+    }
+
+    #[test]
+    fn the_limit_starts_over_after_each_event() {
+        let mut decoder = SseDecoder::new();
+        let padding = " ".repeat(6 * 1024 * 1024);
+        let event = format!("data: {padding}{{\"uuid\":\"a\"}}\n\n");
+        for _ in 0..3 {
+            assert_eq!(uuids(&decoder.feed(event.as_bytes())), ["a"]);
+        }
+        assert!(!decoder.stopped());
     }
 
     #[test]

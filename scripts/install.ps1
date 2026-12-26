@@ -122,7 +122,7 @@ function Remove-FromUserPath([string]$Dir, [string]$Key = $EnvironmentKey) {
     if (Test-Path -LiteralPath $Dir) {
         foreach ($item in Get-ChildItem -LiteralPath $Dir -Force) {
             if (-not (Test-OldCopy $item)) {
-                Write-Host "В каталоге $Dir остались другие файлы. Запись в PATH сохранена."
+                Write-Host "В каталоге $Dir остались другие файлы, например $($item.Name). Запись в PATH сохранена."
                 return
             }
         }
@@ -235,6 +235,16 @@ function Save-RestoreRecord([string]$Record, [string]$Backup, [string]$Hash) {
     }
 }
 
+# Open here so a sharing violation retains its Windows error code in PowerShell 5.1.
+function Get-RecoveryHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Get-RecoveryCopy {
     $files = Get-ChildItem -LiteralPath $dir -File -Force |
         Where-Object { Test-RegularFile $_ } | Sort-Object LastWriteTimeUtc -Descending
@@ -245,7 +255,7 @@ function Get-RecoveryCopy {
         $path = Join-Path $dir $Matches[1]
         $digest = $Matches[2]
         if ((Test-RegularFile (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)) -and
-            (Get-FileHash -LiteralPath $path).Hash -ceq $digest) { return $path }
+            (Get-RecoveryHash $path) -ceq $digest) { return $path }
     }
     # Released installers left no record or mark. Check their backups before looking for the archive.
     foreach ($item in $files) {
@@ -257,14 +267,18 @@ function Get-RecoveryCopy {
 
 function Restore-Program {
     if ((Test-Path -LiteralPath $dest) -or -not (Test-Path -LiteralPath $dir)) { return }
-    $backup = Get-RecoveryCopy
+    try {
+        $backup = Invoke-WithSharingRetry { Get-RecoveryCopy }
+    } catch {
+        Fail "не удалось проверить прежние копии в $dir. $($_.Exception.Message) Повторите установку позже."
+    }
     if (-not $backup) { return }
     try {
         Invoke-WithSharingRetry { Move-Item -LiteralPath $backup -Destination $dest }
     } catch {
         Fail "не удалось вернуть $backup на место $dest. $(Get-FileError $_.Exception) Повторите установку позже."
     }
-    Write-Host "После прерванной установки восстановлен $dest из $backup."
+    Write-Host "Восстановлен файл $dest из $backup."
 }
 
 # Start the exact file without ShellExecute, including .old and .old.N irrespective of file
@@ -432,7 +446,7 @@ function New-StagedCopy([string]$Path) {
         # Remove the Zone.Identifier of a downloaded archive from our copy only.
         Unblock-File -LiteralPath $Path -ErrorAction SilentlyContinue
         $version = Get-ProgramVersion $Path
-        if (-not $version) { throw "Программа не сообщила версию naparnik при запуске с --version." }
+        if (-not $version) { throw "Программа не сообщила версию naparnik при запуске с --version. Проверьте, что вы скачали архив для Windows." }
         Set-InstallerMark $Path (Get-FileHash -LiteralPath $Path).Hash
         return $version
     } catch {
@@ -468,7 +482,7 @@ try {
     if ($exists -and ($installedHash -eq (Get-FileHash -LiteralPath $Binary).Hash)) {
         Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue
         $version = Get-ProgramVersion $dest
-        if (-not $version) { Fail "файл $dest не сообщил версию naparnik при запуске с --version." }
+        if (-not $version) { Fail "файл $dest не сообщил версию naparnik при запуске с --version. Проверьте, что вы скачали архив для Windows." }
         Write-Host "Уже установлено: $dest"
     } else {
         if ($exists) {
