@@ -33,7 +33,8 @@ pub(crate) const WRITE_FILE_DESC: &str =
 // ---- File tools: results and errors ---------------------------------------------------------
 
 pub(crate) const NOT_AN_OBJECT: &str = "the arguments must be a JSON object";
-pub(crate) const STALE: &str = "the file has changed or was not read: read it again";
+pub(crate) const STALE: &str =
+    "the file has changed or was not read: read it again, then retry in your next answer";
 pub(crate) const EMPTY_FILE: &str = "(the file is empty)";
 pub(crate) const EMPTY_DIR: &str = "(the directory is empty)";
 pub(crate) const NOTHING_FOUND: &str = "nothing found";

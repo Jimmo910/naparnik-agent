@@ -127,21 +127,27 @@ impl State {
         }
     }
 
-    fn closing_note(&self, id: &str, note: Note) -> Note {
+    fn closing_note(&mut self, id: &str, note: Note) -> Note {
         let note = self.host.closing_note(id, note);
-        if note == Note::Interrupted && !self.started.ids().contains(id) {
-            Note::NotStarted
-        } else {
-            note
+        if note == Note::Interrupted {
+            if !self.started.ids().contains(id) {
+                return Note::NotStarted;
+            }
+            self.mark_uncertain(id);
+        }
+        note
+    }
+
+    fn mark_uncertain(&mut self, id: &str) {
+        if let Some(pending) = &mut self.pending {
+            pending.uncertain.insert(id.to_owned());
         }
     }
 
     /// Keep the original approval in the journal. A failed send may already have
     /// reached the service, so neither repeat it nor record a definite refusal.
     fn uncertain_approval(&mut self, id: &str) -> ToolContent {
-        if let Some(pending) = &mut self.pending {
-            pending.uncertain.insert(id.to_owned());
-        }
+        self.mark_uncertain(id);
         ToolContent {
             tool_call_id: id.to_owned(),
             status: ToolStatus::Rejected,
