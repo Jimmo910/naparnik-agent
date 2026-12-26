@@ -219,6 +219,72 @@ fn another_case_of_a_secret_place_is_the_same_place() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn existing_files_and_their_streams_share_the_policy() {
+    let h = Home::new();
+    let (policy, ctx) = h.session(&h.home);
+    for name in [".env", "server.key", ".netrc"] {
+        fs::write(h.home.join(name), "file").unwrap();
+        fs::write(h.home.join(format!("{name}:stream")), "stream").unwrap();
+        for (suffix, data) in [("", "file"), ("::$DATA", "file"), (":stream", "stream")] {
+            let path = h.home.join(format!("{name}{suffix}"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), data);
+            assert_eq!(decide(&policy, &ctx, &ReadFile, &path), "deny");
+            assert_eq!(decide(&policy, &ctx, &WriteFile, &path), "deny");
+        }
+    }
+    fs::create_dir(h.home.join(".git")).unwrap();
+    let config = h.home.join(r".git::$INDEX_ALLOCATION\config");
+    assert_eq!(decide(&policy, &ctx, &WriteFile, &config), "ask");
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_file_by_its_volume_short_name() {
+    use std::os::windows::process::CommandExt;
+    let h = Home::new();
+    fs::write(h.home.join("id_ed25519"), "sample").unwrap();
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(h._tmp.path())
+        .raw_arg("/d /c for %I in (id_ed25519) do @echo %~snxI")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let short = std::str::from_utf8(&result.stdout).unwrap().trim();
+    if short.eq_ignore_ascii_case("id_ed25519") {
+        eprintln!("Skipping short name check on a volume without an alias");
+        return;
+    }
+    let path = h.home.join(short);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "sample");
+    let (policy, ctx) = h.session(&h.home);
+    assert_eq!(decide(&policy, &ctx, &ReadFile, &path), "deny");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn new_project_settings_ask_in_full_auto() {
+    for name in [
+        "settings_naparni\u{212a}.toml",
+        "\u{17f}ettings_naparnik.toml",
+    ] {
+        let h = Home::new();
+        let (policy, ctx) = h.session(&h.home);
+        let dir = h.home.join(".workmate");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(name);
+        assert_eq!(decide(&policy, &ctx, &WriteFile, &path), "ask");
+        output(&WriteFile, &ctx, args_for(&path)).await;
+        if !h.home.join(".WORKMATE").exists() {
+            eprintln!("Skipping settings lookup on a case-sensitive volume");
+            continue;
+        }
+        let exact = dir.join("settings_naparnik.toml");
+        assert_eq!(fs::read_to_string(exact).unwrap(), "x");
+    }
+}
+
 /// Files of Windows programs with credentials, in an invented profile (on every OS).
 const WINDOWS_SECRETS: &[&str] = &[
     "AppData/Roaming/gcloud/credentials.db",

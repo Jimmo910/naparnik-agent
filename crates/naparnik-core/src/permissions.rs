@@ -419,7 +419,7 @@ pub enum PathVerdict {
 
 fn has_secret_name(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| is_secret_name(os_name(&name.to_string_lossy(), cfg!(windows))))
+        .is_some_and(|name| is_secret_name(&name.to_string_lossy()))
 }
 
 /// The name the OS opens for a path component: on Windows (`windows`) trailing dots and spaces
@@ -1197,6 +1197,9 @@ mod tests {
             "id_ed25519.pub",
             "config/.env",
             "no-such-dir/.env.production",
+            ".e\u{200c}nv",
+            "id_r\u{17f}a",
+            "report:copy.PEM",
         ];
         for mode in ALL_MODES {
             let p = policy(&f, mode, &generous);
@@ -1272,6 +1275,7 @@ mod tests {
         for name in [
             "env",
             ".environment",
+            "test.key.bak",
             "pem",
             "keys.txt",
             "main.rs",
@@ -1295,6 +1299,10 @@ mod tests {
                 ("edit_file", ".git/config"),
                 ("write_file", ".naparnik/config.toml"),
                 ("write_file", crate::config::PROJECT_SETTINGS),
+                ("write_file", ".naparni\u{212a}/config.toml"),
+                ("write_file", ".wor\u{212a}mate/settings_naparnik.toml"),
+                ("write_file", ".workmate/\u{17f}ettings_naparnik.toml"),
+                ("edit_file", "sub/.g\u{200d}it/config"),
                 ("write_file", ".git/hooks/pre-commit"),
             ] {
                 let d = p.decide(tool, Risk::Edit, path, &write_access(path), &f.root);
@@ -1384,6 +1392,7 @@ mod tests {
                 &[".git", "config"][..],
                 &["src", ".git", "HEAD"],
                 &["a", "b", ".GIT"],
+                &[".git. ", "index"],
                 &[".naparnik", "config.toml"],
                 &["sub", ".Naparnik", "config.toml"],
             ] {
@@ -1393,17 +1402,20 @@ mod tests {
                 &["src", "main.rs"][..],
                 &[".github", "workflows"],
                 &[".gitignore"],
+                &[".workmate", "commands", "settings_naparnik.toml"],
                 &["git", "x"],
                 &[],
             ] {
                 assert!(!is_meta_path(&parts(list), windows), "{list:?}");
             }
         }
-        // Windows opens `.git` for `.git ` / `.git.`; elsewhere those are other names.
         for name in [".git ", ".git.", ".git. .", ".naparnik.", ".NAPARNIK "] {
             assert!(is_meta_path(&parts(&[name, "x"]), true), "{name:?}");
-            assert!(!is_meta_path(&parts(&[name, "x"]), false), "{name:?}");
+            assert!(is_meta_path(&parts(&[name, "x"]), false), "{name:?}");
         }
+        let stream = parts(&[".git::$INDEX_ALLOCATION", "config"]);
+        assert!(is_meta_path(&stream, true));
+        assert!(!is_meta_path(&stream, false));
         assert_eq!(os_name("a.pem. ", true), "a.pem");
         assert_eq!(os_name("a.pem. ", false), "a.pem. ");
     }

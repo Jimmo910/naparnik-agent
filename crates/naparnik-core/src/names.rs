@@ -1,5 +1,6 @@
 //! Names compared the same way whether they come from a file name or from the keyboard.
 
+use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization as _;
 
 /// `name` in Unicode NFC: a file name stored decomposed (NFD, as some file systems give it back)
@@ -31,9 +32,63 @@ fn is_unseen(c: char) -> bool {
     )
 }
 
+/// Comparison key for one component of a protected path. File access uses the original path.
+pub(crate) fn protected_key(name: &str, windows: bool) -> Cow<'_, str> {
+    let base = if windows {
+        name.split_once(':').map_or(name, |(file, _)| file)
+    } else {
+        name
+    };
+    if !base.is_ascii() {
+        let mut key = file_key(base);
+        key.truncate(key.trim_end_matches(['.', ' ']).len());
+        return Cow::Owned(key);
+    }
+    let base = base.trim_end_matches(['.', ' ']);
+    if base.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(base.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(base)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_components_have_portable_keys() {
+        for (spelling, name) in [
+            (".NAPARNI\u{212a}", ".naparnik"),
+            (".wor\u{212a}mate", ".workmate"),
+            ("\u{17f}ettings_naparnik.toml", "settings_naparnik.toml"),
+            (".g\u{200d}it. ", ".git"),
+            (".\u{df}h", ".ssh"),
+            (".\u{1e9e}h", ".ssh"),
+            (".con\u{fb01}g", ".config"),
+            ("...", ""),
+        ] {
+            assert_eq!(protected_key(spelling, false), name);
+            assert_eq!(protected_key(spelling, true), name);
+        }
+        for (ordinary, protected) in [
+            (".github", ".git"),
+            (".gitignore", ".git"),
+            (".environment", ".env"),
+            ("test.key.bak", "test.key"),
+            ("git~1", ".git"),
+            (".g\u{130}t", ".git"),
+            (".wor\u{ff4b}mate", ".workmate"),
+            (".env\u{301}", ".env"),
+        ] {
+            assert_ne!(protected_key(ordinary, false), protected, "{ordinary}");
+        }
+        for suffix in ["::$DATA", ":stream", ":notes.md"] {
+            let path = format!("server.key{suffix}");
+            assert_eq!(protected_key(&path, true), "server.key");
+            assert_eq!(protected_key(&path, false), path.to_ascii_lowercase());
+        }
+    }
 
     #[test]
     fn spellings_of_one_file_have_one_key() {

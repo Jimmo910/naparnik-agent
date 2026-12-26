@@ -123,7 +123,8 @@ pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>
                 });
             }
             let path = entry.path();
-            if entry.file_name() == GIT_DIR {
+            let name = entry.file_name();
+            if name == GIT_DIR || (cfg!(windows) && name.eq_ignore_ascii_case(GIT_DIR)) {
                 if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
                     return Err(SandboxError::GitSymlink(path));
                 }

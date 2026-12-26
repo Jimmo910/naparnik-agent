@@ -1,6 +1,6 @@
 //! The metadata guard is shared by direct edits, code agents and patch application.
-use super::os_name;
 use crate::config::{PROJECT_DIR, PROJECT_SETTINGS};
+use crate::names::protected_key;
 use std::path::Path;
 
 fn settings<'a>(parts: impl Iterator<Item = &'a str>, windows: bool) -> bool {
@@ -9,11 +9,11 @@ fn settings<'a>(parts: impl Iterator<Item = &'a str>, windows: bool) -> bool {
     };
     let mut in_dir = false;
     for part in parts {
-        let name = os_name(part, windows);
-        if name.eq_ignore_ascii_case(PROJECT_DIR) || (in_dir && name.eq_ignore_ascii_case(file)) {
+        let name = protected_key(part, windows);
+        if name == PROJECT_DIR || (in_dir && name == file) {
             return true;
         }
-        in_dir = name.eq_ignore_ascii_case(dir);
+        in_dir = name == dir;
     }
     // Replacing the directory itself could redirect the settings path.
     in_dir
@@ -25,9 +25,7 @@ pub(super) fn settings_path(path: &Path) -> bool {
 
 pub(super) fn is_meta_path(rest: &[String], windows: bool) -> bool {
     settings(rest.iter().map(String::as_str), windows)
-        || rest
-            .iter()
-            .any(|s| os_name(s, windows).eq_ignore_ascii_case(".git"))
+        || rest.iter().any(|s| protected_key(s, windows) == ".git")
 }
 
 pub(super) fn prompt<'a>(

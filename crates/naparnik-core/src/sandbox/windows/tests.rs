@@ -106,6 +106,19 @@ fn the_roots_are_the_project_and_writable() {
 }
 
 #[test]
+fn git_rules_follow_the_platform_spelling() {
+    let f = Fixture::new();
+    f.make(&[".GIT/lib/.git"], &[".GIT/config", ".GIT/lib/.git/config"]);
+    let plan = f.plan(&f.project(), &[]).unwrap();
+    let closed = |path: &str, how| plan.protected.contains(&(f.project().join(path), how));
+    assert_eq!(closed(".GIT/config", Closed::Whole), cfg!(windows));
+    assert_eq!(
+        closed(".GIT/lib/.git/config", Closed::Whole),
+        !cfg!(windows)
+    );
+}
+
+#[test]
 fn git_metadata_and_project_settings_stay_closed() {
     let f = Fixture::new();
     let git = f.project().join(".git");
