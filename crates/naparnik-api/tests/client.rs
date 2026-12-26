@@ -155,6 +155,41 @@ async fn delete_conversation() {
 }
 
 #[tokio::test]
+async fn delete_requires_a_success_status() {
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::delete(&path(&format!("/conversations/{C}")))
+            .respond(MockResponse::empty(300)),
+    );
+    let (client, _) = client(&server);
+    let err = client.delete_conversation(C).await.unwrap_err();
+    assert_eq!(err.status(), Some(300));
+    server.verify();
+}
+
+#[tokio::test]
+async fn delete_reports_the_redirect_without_following_it() {
+    let server = MockServer::start();
+    let target = path("/budget");
+    server
+        .expect_request(
+            Expectation::delete(&path(&format!("/conversations/{C}")))
+                .respond(MockResponse::empty(302).header("Location", &target)),
+        )
+        .expect_request(
+            Expectation::get(&target).respond(MockResponse::json(200, &json!({"limits": {}}))),
+        );
+    let (client, _) = client(&server);
+    let result = client.delete_conversation(C).await;
+    let requests = server.received();
+    let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["DELETE"]);
+    assert_eq!(result.unwrap_err().status(), Some(302));
+    client.budget().await.unwrap();
+    server.verify();
+}
+
+#[tokio::test]
 async fn titles() {
     let server = MockServer::start();
     server
