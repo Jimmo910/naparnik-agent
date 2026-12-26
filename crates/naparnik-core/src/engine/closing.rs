@@ -1,9 +1,13 @@
 //! The turn without tools ([`crate::protocol::Op::Conclude`]): an agent asked to finish answers
 //! with what it has. Also the closing of calls that get no answer.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use naparnik_api::{ApiError, OutgoingMessage, TimeoutKind, ToolCall, ToolContent, ToolStatus};
+use naparnik_api::{
+    ApiError, OutgoingContent, OutgoingMessage, TimeoutKind, ToolCall, ToolContent, ToolStatus,
+};
 
 use super::{State, Stop, TurnStats, server_summary};
 use crate::model_text;
@@ -13,6 +17,36 @@ use crate::refusal::Note;
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
+
+/// Calls of this answer whose execution or approval send actually began. The futures
+/// share the set so a queued call is marked only when first polled, even in a batch.
+#[derive(Clone, Default)]
+pub(super) struct Started(Arc<Mutex<HashSet<String>>>);
+
+impl Started {
+    fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn clear(&self) {
+        self.ids().clear();
+    }
+
+    pub(super) fn record(&self, id: &str) {
+        self.ids().insert(id.to_owned());
+    }
+
+    pub(super) async fn sending<F: Future>(self, message: &OutgoingMessage, send: F) -> F::Output {
+        if let OutgoingContent::ToolResults(results) = &message.content {
+            for result in results {
+                if result.status == ToolStatus::Accepted {
+                    self.record(&result.tool_call_id);
+                }
+            }
+        }
+        send.await
+    }
+}
 
 /// One deadline for sending the results, any retry and the entire response stream.
 /// Outside an interrupt, allow two Retry-After pauses of up to 30 s each.
@@ -93,6 +127,28 @@ impl State {
         }
     }
 
+    fn closing_note(&self, id: &str, note: Note) -> Note {
+        let note = self.host.closing_note(id, note);
+        if note == Note::Interrupted && !self.started.ids().contains(id) {
+            Note::NotStarted
+        } else {
+            note
+        }
+    }
+
+    /// Keep the original approval in the journal. A failed send may already have
+    /// reached the service, so neither repeat it nor record a definite refusal.
+    fn uncertain_approval(&mut self, id: &str) -> ToolContent {
+        if let Some(pending) = &mut self.pending {
+            pending.uncertain.insert(id.to_owned());
+        }
+        ToolContent {
+            tool_call_id: id.to_owned(),
+            status: ToolStatus::Rejected,
+            content: Some(model_text::UNKNOWN_CALL.to_owned()),
+        }
+    }
+
     /// Answers the pending calls with `no_generate: true`: results already computed (in this
     /// turn or in an earlier one whose send failed) are kept, the rest are `rejected` with
     /// `comment`. The answers stay in [`State::partial`], so a failed send loses none of them.
@@ -112,8 +168,9 @@ impl State {
             // A server call must not run on a closed branch: `accepted` becomes `rejected`.
             let content = match done {
                 Some(done) if done.status != ToolStatus::Accepted => done,
+                Some(_) if note == Note::NewInput => self.uncertain_approval(&call.id),
                 _ => {
-                    let note = self.host.closing_note(&call.id, note);
+                    let note = self.closing_note(&call.id, note);
                     self.emit(Event::ToolCallFinished {
                         call_id: call.id.clone(),
                         status: CallStatus::Rejected,

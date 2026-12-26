@@ -152,6 +152,7 @@ mod tests {
             .state(&SessionState {
                 conversation_uuid: Some(current.to_owned()),
                 leaf_uuid: Some("a1".into()),
+                unconfirmed_calls: Vec::new(),
                 pending_calls: Vec::new(),
                 preamble_due: false,
                 mode: PermissionMode::Ask,

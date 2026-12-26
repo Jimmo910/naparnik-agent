@@ -68,6 +68,7 @@ impl Place {
         let state = SessionState {
             conversation_uuid: Some(CONVERSATION.into()),
             leaf_uuid: Some("a2".into()),
+            unconfirmed_calls: Vec::new(),
             pending_calls: Vec::new(),
             preamble_due: false,
             mode: PermissionMode::FullAuto,

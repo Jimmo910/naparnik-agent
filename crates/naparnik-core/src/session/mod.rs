@@ -60,6 +60,17 @@ pub struct PendingCall {
     pub name: String,
 }
 
+/// A result we will not resend, to mention with the next question on this branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedCall {
+    pub id: String,
+    pub name: String,
+    /// A short path or command, if the tool had one.
+    pub detail: Option<String>,
+    /// The journal had a start but no finish, so even execution is uncertain.
+    pub uncertain: bool,
+}
+
 /// The engine state a resume needs; written as a `{"type": "state", ...}` line whenever it
 /// changes. The last such line of a journal wins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +78,8 @@ pub struct SessionState {
     pub conversation_uuid: Option<String>,
     pub leaf_uuid: Option<String>,
     pub pending_calls: Vec<PendingCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_calls: Vec<UnconfirmedCall>,
     pub preamble_due: bool,
     pub mode: PermissionMode,
     /// The title of the conversation (`RenameChat` or `/rename`); shown in the session lists.
