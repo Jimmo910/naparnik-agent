@@ -60,7 +60,7 @@ impl Project {
 /// The rules a successful call that names `path` adds.
 fn call(rules: &Rules, path: PathBuf) -> String {
     rules.touch("c1", vec![path]);
-    rules.for_call("c1").text.unwrap_or_default()
+    rules.for_call("c1", None).text.unwrap_or_default()
 }
 
 fn names(files: &[InstructionFile]) -> Vec<&str> {
@@ -246,6 +246,56 @@ fn an_agent_gets_the_rules_of_a_copy_in_the_protected_directory() {
 }
 
 #[test]
+fn a_shorter_first_file_makes_room_for_the_next_file() {
+    let project = project();
+    let first = project.path("AGENTS.md");
+    write(&first, &"ж".repeat(INSTRUCTIONS_MAX_CHARS));
+    write(&project.path(".workmate/WORKMATE.md"), "second rules");
+    let rules = project.started();
+
+    write(&first, "short");
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("second rules"), "{update}");
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+}
+
+#[test]
+fn only_the_visible_prefix_and_the_cut_matter() {
+    let project = project();
+    let path = project.path("AGENTS.md");
+    let prefix = "ж".repeat(INSTRUCTIONS_MAX_CHARS);
+    write(&path, &format!("{prefix} old"));
+    let rules = project.started();
+    write(&path, &format!("{prefix} different tail"));
+    assert_eq!(rules.refresh(false).update, None);
+    rules.taken();
+    assert!(!rules.replaced());
+
+    write(&path, &prefix);
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains(&prefix));
+    assert!(!update.contains("instructions cut"));
+}
+
+#[test]
+fn a_cut_in_a_tool_result_is_remembered_until_more_rules_fit() {
+    let project = project();
+    let root = project.path("AGENTS.md");
+    write(&root, &"x".repeat(INSTRUCTIONS_MAX_CHARS - 3));
+    let rules = project.started();
+    let added = call(&rules, project.path("sub/deep/a.rs"));
+    assert!(!added.contains("sub rules"));
+    write(&project.path("sub/AGENTS.md"), "sub revised");
+    assert_eq!(rules.refresh(false).update, None);
+    rules.taken();
+    write(&root, "short");
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("sub revised"), "{update}");
+    assert!(update.contains("sub workmate"), "{update}");
+}
+
+#[test]
 fn all_rules_together_stay_within_the_limit() {
     let project = project();
     write(
@@ -270,6 +320,58 @@ fn all_rules_together_stay_within_the_limit() {
     );
     let answer = rules.remember("Последнее правило").unwrap();
     assert!(answer.contains("Записано"), "{answer}");
+}
+
+#[test]
+fn a_numbered_read_supplies_only_the_rules_it_shows_in_full() {
+    let project = project();
+    let path = project.path("sub/AGENTS.md");
+    write(&path, "unique marker\r\nsecond line\r\n");
+    let read = |path: &Path, output: &str| {
+        let rules = project.started();
+        rules.touch("c1", vec![path.to_path_buf()]);
+        let added = rules.for_call("c1", Some(output)).text.unwrap();
+        assert!(added.contains("sub workmate"), "{added}");
+        assert_eq!(rules.refresh(false).update, None);
+        format!("{output}\n\n{added}")
+    };
+    let full = "1\tunique marker\n2\tsecond line";
+    let result = read(&path, full);
+    assert_eq!(result.matches("unique marker").count(), 1, "{result}");
+    assert!(result.contains("[↑ 1–2]"), "{result}");
+    write(&path, "unique marker\r\nsecond line  \r\n\r\n");
+    let padded = read(&path, &format!("{full}  \n3\t"));
+    assert_eq!(padded.matches("unique marker").count(), 1, "{padded}");
+    for partial in [
+        "1\tunique marker\n… lines 1-1 of 2 shown; to read on, pass offset=2",
+        "2\tsecond line",
+        "1\tunique marker\n2\tsec… [line cut, 11 characters in all]",
+    ] {
+        assert!(read(&path, partial).contains("unique marker\r\nsecond line"));
+    }
+    let other = read(&project.path("sub/deep/a.rs"), full);
+    assert_eq!(other.matches("unique marker").count(), 2);
+}
+
+#[test]
+fn a_reference_does_not_free_up_the_budget_of_the_read_file() {
+    let project = project();
+    let text = "a complete rule";
+    write(&project.path("sub/AGENTS.md"), text);
+    write(
+        &project.path("AGENTS.md"),
+        &"x".repeat(INSTRUCTIONS_MAX_CHARS - text.len()),
+    );
+    let rules = project.started();
+    rules.touch("c1", vec![project.path("sub/AGENTS.md")]);
+    let added = rules
+        .for_call("c1", Some("1\ta complete rule"))
+        .text
+        .unwrap();
+    assert!(!added.contains(text), "{added}");
+    assert!(added.contains("instructions cut"), "{added}");
+    assert!(!added.contains("sub workmate"), "{added}");
+    assert_eq!(rules.refresh(false).update, None);
 }
 
 #[test]
@@ -335,12 +437,12 @@ fn links_out_and_secrets_are_refused() {
     let rules = project.started();
     for (path, why) in [("keys/a.rs", "секрет"), ("out/a.rs", "за пределы")] {
         rules.touch("c1", vec![project.path(path)]);
-        let below = rules.for_call("c1");
+        let below = rules.for_call("c1", None);
         assert_eq!(below.text, None, "{path}");
         assert_eq!(below.warnings.len(), 1, "{path}");
         assert!(below.warnings[0].contains(why), "{:?}", below.warnings);
         rules.touch("c2", vec![project.path(path)]);
-        assert!(rules.for_call("c2").warnings.is_empty(), "once");
+        assert!(rules.for_call("c2", None).warnings.is_empty(), "once");
     }
     assert_eq!(call(&rules, project.path("linked/rules.md")), "");
     // A loaded file replaced by a link out: its rules are withdrawn.
