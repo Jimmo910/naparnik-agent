@@ -109,3 +109,21 @@ impl Walk {
         self.token(offset)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::search::grep_args;
+
+    #[test]
+    fn a_split_file_changes_the_token_even_with_identical_metadata() {
+        let args = grep_args(&serde_json::json!({"pattern":"hit"})).unwrap();
+        let token = |text: &str| {
+            // Keep the walk identical, including ctime on Unix.
+            let mut walk = Walk::new(&args);
+            walk.record(0, 0, Mode::Content, text);
+            walk.token(1).unwrap()
+        };
+        assert_ne!(token("hit\nhit a\n"), token("hit\nhit b\n"));
+    }
+}

@@ -18,6 +18,29 @@ fn next(args: &mut Value, page: &str) {
 }
 
 #[test]
+fn an_empty_cursor_is_absent_for_directories_and_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    std::fs::write(root.join("a"), "hit\n").unwrap();
+    let ctx = ToolContext::new(root.clone(), root);
+    let check = |plain: Value, empty: Value| {
+        let expected = run(&ctx, &plain);
+        assert_eq!(expected.status, ToolOutcome::Ok);
+        let actual = run(&ctx, &empty);
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(actual.text, expected.text);
+    };
+    check(
+        json!({"pattern":"hit"}),
+        json!({"pattern":"hit","path":"","glob":"","cursor":"","offset":0}),
+    );
+    check(
+        json!({"pattern":"hit","path":"a"}),
+        json!({"pattern":"hit","path":"a","cursor":""}),
+    );
+}
+
+#[test]
 fn page_two_reads_only_the_last_of_501_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -59,6 +82,7 @@ fn a_continuation_checks_the_query_the_walk_and_the_split_file() {
         let result = run(&ctx, args);
         assert_eq!(result.status, ToolOutcome::Error);
         assert!(result.text.contains("repeat the search"), "{}", result.text);
+        assert!(result.text.contains("narrow path or glob"));
     };
     let mut changed = args.clone();
     changed["ignore_case"] = json!(true);
@@ -90,6 +114,27 @@ fn a_continuation_checks_the_query_the_walk_and_the_split_file() {
     next(&mut args, &first);
     std::fs::write(root.join("0"), "hit\n").unwrap();
     restart(&args);
+}
+
+#[test]
+fn a_continuation_skips_secret_files_after_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let ctx = ToolContext::new(root.clone(), root.clone());
+    std::fs::write(root.join("a"), "hit\n".repeat(500)).unwrap();
+    std::fs::write(root.join("b"), "hit\n").unwrap();
+    let mut args = json!({"pattern":"hit"});
+    let first = run(&ctx, &args).text;
+    next(&mut args, &first);
+    assert!(args["cursor"].is_string());
+    std::fs::create_dir(root.join("c")).unwrap();
+    std::fs::write(root.join("c/.env"), "hit hidden\n").unwrap();
+    std::fs::write(root.join("c/open"), "hit visible\n").unwrap();
+    let last = run(&ctx, &args);
+    assert_eq!(last.status, ToolOutcome::Ok);
+    assert!(last.text.starts_with("b:1:hit\nc/open:1:hit visible\n"));
+    assert!(!last.text.contains("hidden"));
+    assert_eq!(FILE_READS.get(), 2);
 }
 
 #[test]

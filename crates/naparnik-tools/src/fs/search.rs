@@ -184,7 +184,7 @@ pub(super) fn grep_args(args: &Value) -> Result<GrepArgs, String> {
         path: args::opt_nonempty(args, "path")?.unwrap_or_else(|| ".".to_owned()),
         glob: args::opt_nonempty(args, "glob")?,
         ignore_case: args::opt_bool(args, "ignore_case")?.unwrap_or(false),
-        cursor: args::opt_str(args, "cursor")?,
+        cursor: args::opt_nonempty(args, "cursor")?,
         view: View {
             mode: Mode::parse(mode.as_deref())?,
             offset: args::opt_count(args, "offset")?.unwrap_or(0),

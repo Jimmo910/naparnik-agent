@@ -274,8 +274,8 @@ pub(crate) fn more_items(n: usize) -> String {
 // What `offset` of `grep` counts.
 pub(crate) const GREP_MATCHES: &str = "matches";
 pub(crate) const GREP_FILES: &str = "files";
-pub(crate) const GREP_RESTART: &str =
-    "Cannot resume here. Please repeat the search without cursor or offset.";
+pub(crate) const GREP_RESTART: &str = "Cannot resume here. Please repeat the search without cursor \
+    or offset. If a file keeps changing, narrow path or glob.";
 pub(crate) const GREP_CONTINUED: &str =
     "Continuation only. If files changed, repeat the search from the start.";
 pub(crate) const BAD_OUTPUT_MODE: &str = "output_mode must be content, files or count";
