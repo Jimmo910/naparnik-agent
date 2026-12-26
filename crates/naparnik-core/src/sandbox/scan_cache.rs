@@ -11,6 +11,8 @@
 //! - it was made for the same roots: a command prepared with the old policy while a directory is
 //!   added ([`super::CommandSandbox::add_root`]) may leave its scan behind, without the secrets of
 //!   that directory;
+//! - it was made for the same read-only search ([`view::Search`]): what a command sees depends on
+//!   the program it starts;
 //! - every path it lists (secrets and `.git` entries) and every directory between it and the
 //!   write root it lies in (the root itself not) is still the same file system object with the
 //!   same modification time as when it was walked ([`Stamp`]: device, inode, mtime); a missing
