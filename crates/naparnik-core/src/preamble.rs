@@ -1070,29 +1070,7 @@ mod tests {
         );
     }
 
-    /// The sandbox section only when the sandbox is active, the checks block only with
-    /// `[[checks]]`; both between the rules (and the 1C section) and the instructions; without
-    /// them the preamble is exactly the one before.
-    #[test]
-    fn preamble_snapshot_with_and_without_sandbox_and_checks() {
-        let plain = build_preamble(&facts(), &[]);
-        let around = "latest message.\n\nProject instructions";
-        assert!(plain.contains(around), "{plain}");
-        assert!(!plain.contains("sandbox"), "{plain}");
-        assert!(!plain.contains("check after the edit"), "{plain}");
-        let with = |sandbox: Option<PreambleSandbox>, checks: bool| {
-            let mut f = facts();
-            f.sandbox = sandbox;
-            f.checks = checks;
-            build_preamble(&f, &[])
-        };
-        let off_net = PreambleSandbox {
-            network: false,
-            home_protected: false,
-            writes_only: false,
-            reads: crate::sandbox::Reads::Everything,
-        };
-        let sandbox_off_net = model_text::preamble_sandbox(off_net, true);
+    fn assert_sandbox_snapshot_without_network(sandbox_off_net: &str) {
         let scope = if cfg!(target_os = "macos") {
             "anywhere except the system and software directories (/System, /usr, /bin, /sbin, \
              /Library, /Applications, /opt, /etc)"
@@ -1145,6 +1123,32 @@ mod tests {
                  around the restrictions in other ways."
             )
         );
+    }
+
+    /// The sandbox section only when the sandbox is active, the checks block only with
+    /// `[[checks]]`; both between the rules (and the 1C section) and the instructions; without
+    /// them the preamble is exactly the one before.
+    #[test]
+    fn preamble_snapshot_with_and_without_sandbox_and_checks() {
+        let plain = build_preamble(&facts(), &[]);
+        let around = "latest message.\n\nProject instructions";
+        assert!(plain.contains(around), "{plain}");
+        assert!(!plain.contains("sandbox"), "{plain}");
+        assert!(!plain.contains("check after the edit"), "{plain}");
+        let with = |sandbox: Option<PreambleSandbox>, checks: bool| {
+            let mut f = facts();
+            f.sandbox = sandbox;
+            f.checks = checks;
+            build_preamble(&f, &[])
+        };
+        let off_net = PreambleSandbox {
+            network: false,
+            home_protected: false,
+            writes_only: false,
+            reads: crate::sandbox::Reads::Everything,
+        };
+        let sandbox_off_net = model_text::preamble_sandbox(off_net, true);
+        assert_sandbox_snapshot_without_network(&sandbox_off_net);
         assert_eq!(
             with(Some(off_net), false),
             plain.replace(
