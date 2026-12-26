@@ -232,11 +232,25 @@ impl SessionCopy {
                 let kept = text::kept_for_patches(root, branch);
                 kept + &pending + &text::how_to_remove(&self.original, root, branch, Some(false))
             }
-            Ok(_) => match self.tree.remove().await {
-                Ok(with_branch) => text::removed(branch, with_branch),
-                Err(e) => self.not_removed(&e, &pending),
-            },
+            Ok(_) => self.remove().await,
             Err(e) => self.not_removed(&e, &pending),
+        }
+    }
+
+    /// Two sessions must not each rely on the other's branch. Hold the same lock from the
+    /// second look through deletion of the branch, even for different names.
+    async fn remove(&self) -> String {
+        let (root, branch) = (self.tree.root(), self.tree.branch());
+        let Some(parent) = root.parent() else {
+            return self.not_removed(&Error::Ownership, "");
+        };
+        let _removing = match SessionLock::acquire(&parent.join(".remove")) {
+            Ok(lock) => lock,
+            Err(e) => return text::removal_blocked(root, branch, &e.to_string()),
+        };
+        match self.tree.remove().await {
+            Ok(with_branch) => text::removed(branch, with_branch),
+            Err(e) => self.not_removed(&e, ""),
         }
     }
 

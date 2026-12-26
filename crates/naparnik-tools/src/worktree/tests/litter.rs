@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! New by-products of tools are left out of the patch and counted; the project's own files and
 //! rules hold.
-use super::{Patch, Path, Repo, apply, finish, fs, git, remove};
+use super::{Error, Patch, Path, Repo, apply, finish, fs, git, remove};
 
 /// A project without `.gitignore`, and without the rules of whoever runs the test.
 fn without_rules() -> Repo {
@@ -35,6 +35,50 @@ async fn patch_of(repo: &Repo, files: &[&str], committed: bool) -> Patch {
 
 fn paths(patch: &Patch) -> Vec<&str> {
     patch.files.iter().map(|f| f.path.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_move_with_an_edit_to_an_ignored_file_keeps_the_copy() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let moved = wt.root().join("other.skip");
+    fs::rename(wt.root().join("other"), &moved).unwrap();
+    fs::write(&moved, "original\nedit\n").unwrap();
+    let before = git(wt.root(), &["status", "--porcelain"]);
+    let result = finish(&wt, &repo.token).await;
+    assert!(matches!(result, Err(Error::Stranded(files)) if files == "other.skip"));
+    assert_eq!(fs::read(moved).unwrap(), b"original\nedit\n");
+    assert_eq!(git(wt.root(), &["status", "--porcelain"]), before);
+}
+
+#[tokio::test]
+async fn a_deletion_with_unrelated_ignored_files_still_makes_a_patch() {
+    let repo = Repo::new();
+    fs::write(repo.root.join(".gitignore"), "*.skip\ntarget/\n").unwrap();
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::remove_file(root.join("delete")).unwrap();
+    write(root, &["build.skip", "target/CACHEDIR.TAG"]);
+    fs::write(root.join("target/output"), "gone\n").unwrap();
+    fs::rename(root.join("old"), root.join("new")).unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["delete", "new", "old"]);
+    assert!(patch.litter.is_empty());
+    assert_eq!(git(root, &["diff", "--cached"]), b"");
+}
+
+#[tokio::test]
+async fn an_ignored_file_over_the_limit_is_named_and_never_staged_in_the_patch() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    fs::remove_file(wt.root().join("delete")).unwrap();
+    let file = fs::File::create(wt.root().join("large.skip")).unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    drop(file);
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["delete"]);
+    assert_eq!(patch.litter.files, 1);
+    assert_eq!(patch.litter.places, ["large.skip"]);
 }
 
 #[tokio::test]

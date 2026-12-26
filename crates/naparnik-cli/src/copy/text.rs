@@ -22,6 +22,10 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Untrusted(directory) => crate::text::git_untrusted(directory),
         Error::Staging(problem) => staging(problem),
+        Error::Stranded(files) => format!(
+            "патч удалил бы файлы. Возможно, агент перенёс их туда, откуда они не попадут в патч ({})",
+            sanitize(files)
+        ),
         Error::Unreadable(dirs) => unreadable(dirs),
         Error::WalkFailed { dirs, cause } => {
             format!("{}. {}", unreadable(dirs), sanitize(cause))
@@ -484,9 +488,13 @@ pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) 
 }
 
 pub(super) fn not_removed(root: &Path, branch: &str, error: &Error) -> String {
+    removal_blocked(root, branch, &no_worktree(error))
+}
+
+pub(super) fn removal_blocked(root: &Path, branch: &str, reason: &str) -> String {
     format!(
         "Рабочая копия {} (ветка {branch}) не удалена: {}",
         shown(root),
-        sanitize(no_worktree(error).trim())
+        sanitize(reason.trim())
     )
 }

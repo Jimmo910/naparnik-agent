@@ -120,6 +120,34 @@ async fn a_copy_without_work_goes_and_leaves_the_repository_as_it_was() {
     assert!(fs::read_dir(&repo.parent).unwrap().next().is_none());
 }
 
+#[tokio::test]
+async fn the_last_branch_keeps_the_commit_inherited_from_another_copy() {
+    let repo = Repo::new();
+    let a = repo.look(&repo.root, "a").await.unwrap();
+    a.make(pending()).await.unwrap();
+    git(a.root(), &["commit", "-qm", "own", "--allow-empty"]);
+    let commit = repo.commit(a.branch());
+    let b = repo.look(a.root(), "b").await.unwrap();
+    b.make(pending()).await.unwrap();
+    assert!(a.remove().await.unwrap());
+    assert_eq!(b.left().await.unwrap().commits, 1);
+    assert!(matches!(b.remove().await, Err(Error::Changed)));
+    assert!(b.root().is_dir());
+    assert_eq!(repo.commit(b.branch()), commit);
+}
+
+#[tokio::test]
+async fn a_new_copy_can_go_while_the_original_still_holds_its_detached_base() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    git(&repo.root, &["commit", "-qm", "base", "--allow-empty"]);
+    let head = repo.commit("HEAD");
+    let copy = repo.named(&repo.root).await;
+    assert_eq!(copy.left().await.unwrap(), NOTHING);
+    assert!(copy.remove().await.unwrap());
+    assert_eq!(repo.commit("HEAD"), head);
+}
+
 /// The original stands on the very commit of the copy without a branch: it is no base then.
 #[tokio::test]
 async fn commits_of_an_older_copy_count_until_another_branch_has_them() {
@@ -367,6 +395,34 @@ async fn an_interrupted_start_leaves_nothing() {
     assert_eq!(repo.snapshot(), before);
     let copy = repo.named(&repo.root).await;
     assert_eq!(copy.left().await.unwrap(), NOTHING);
+}
+
+#[tokio::test]
+async fn an_interrupted_checkout_keeps_files_added_during_startup() {
+    let repo = Repo::new();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    let notes = copy.root().join("notes.skip");
+    let stop = async {
+        while !copy.root().join(".git").is_file() {
+            tokio::task::yield_now().await;
+        }
+        fs::write(&notes, "mine").unwrap();
+    };
+    assert!(matches!(copy.make(stop).await, Err(Error::Cancelled)));
+    assert_eq!(fs::read(notes).unwrap(), b"mine");
+    assert!(repo.parent.join(".fix.making").is_file() && repo.has_branch());
+}
+
+#[tokio::test]
+async fn a_file_added_after_the_first_look_keeps_the_half_made_copy() {
+    let repo = Repo::new();
+    let (root, mark) = repo.half_made();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    fs::write(root.join("notes.skip"), "mine").unwrap();
+    let made = copy.make(pending()).await;
+    assert!(matches!(made, Err(Error::Unfinished(dir)) if dir == root));
+    assert_eq!(fs::read(root.join("notes.skip")).unwrap(), b"mine");
+    assert!(mark.is_file() && repo.has_branch());
 }
 
 #[tokio::test]

@@ -29,14 +29,24 @@ pub(super) fn begun(mark: &Path) -> Result<Option<String>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Cleanup {
+    Restart,
+    Interrupted,
+}
+
 /// Whether the half-made copy at `root` holds nothing but files of its commit.
 pub(super) async fn untouched(program: &Program, root: &Path) -> bool {
+    safe_to_remove(program, root, Cleanup::Restart).await
+}
+
+async fn safe_to_remove(program: &Program, root: &Path, cleanup: Cleanup) -> bool {
     let empty = fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
-    empty || only_committed(program, root).await.unwrap_or(false)
+    empty || check_files(program, root, cleanup).await.unwrap_or(false)
 }
 
 /// Git writes the index after the files: they are compared by an index made for that.
-async fn only_committed(program: &Program, root: &Path) -> Result<bool> {
+async fn check_files(program: &Program, root: &Path, cleanup: Cleanup) -> Result<bool> {
     let cancel = CancellationToken::new();
     let mut git = open_copy(program, root, &cancel).await?;
     let dir = tempfile::tempdir()?;
@@ -52,8 +62,12 @@ async fn only_committed(program: &Program, root: &Path) -> Result<bool> {
         "--ignore-submodules=dirty",
     ];
     let found = git.walk(&args).await?;
-    // Files that were not written yet are all that may differ.
-    Ok(fields(&found).all(|entry| entry.starts_with(b" D ")))
+    Ok(fields(&found).all(|entry| match cleanup {
+        // On restart only files that were never written may differ.
+        Cleanup::Restart => entry.starts_with(b" D "),
+        // A cancelled checkout may itself have written part of a tracked file.
+        Cleanup::Interrupted => !entry.starts_with(b"?? ") && !entry.starts_with(b"!! "),
+    }))
 }
 
 impl Named {
@@ -63,7 +77,7 @@ impl Named {
         if self.exists {
             return Ok(make_project(&self.root, &self.relative)?);
         }
-        self.clear().await?;
+        self.clear(Cleanup::Restart).await?;
         let cancel = CancellationToken::new();
         let mut made = {
             let mut making = pin!(self.create(&cancel));
@@ -82,7 +96,7 @@ impl Named {
             made = fs::remove_file(&self.mark).map_err(Error::from);
         }
         if made.is_err() {
-            let _ = self.clear().await;
+            let _ = self.clear(Cleanup::Interrupted).await;
         }
         made
     }
@@ -120,7 +134,7 @@ impl Named {
     }
 
     /// Takes away what a start that did not come to its end has made; the mark goes last.
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self, cleanup: Cleanup) -> Result<()> {
         let Some(base) = begun(&self.mark)? else {
             return Ok(());
         };
@@ -131,6 +145,9 @@ impl Named {
         let name = name.ok_or(Error::Ownership)?;
         let registered = registration(&git, &parent.canonicalize()?, name).await?;
         if registered.is_some() {
+            if !safe_to_remove(&git.program, &self.root, cleanup).await {
+                return Err(Error::Unfinished(self.root.clone()));
+            }
             // The second `--force` is for a copy that Git was still registering.
             self.take_away(&git, &["--force", "--force"]).await?;
         }

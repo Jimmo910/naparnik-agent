@@ -345,6 +345,23 @@ impl Named {
         Ok((left, tip))
     }
 
+    /// Branches are covered by rev-list. A detached starting commit can also be held by
+    /// the original or another worktree. Never count this copy's own HEAD as a second one.
+    async fn base_checked_out_elsewhere(&self, git: &Git<'_>) -> Result<bool> {
+        let here = self.root.canonicalize()?;
+        let head = format!("HEAD {}", self.head);
+        let _one_at_a_time = REGISTRATIONS.lock().await;
+        let list = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+        Ok(utf8(&list)?.split("\0\0").any(|record| {
+            let mut lines = record.split('\0');
+            let Some(path) = lines.next().and_then(|line| line.strip_prefix("worktree ")) else {
+                return false;
+            };
+            lines.any(|line| line == head)
+                && Path::new(path).canonicalize().is_ok_and(|dir| dir != here)
+        }))
+    }
+
     /// The commits of the copy that no other branch has, also those that only a reflog of the
     /// copy still knows (a detached `HEAD` left behind, `reset --hard`).
     async fn commits(&self, git: &Git<'_>, tip: Option<&str>) -> Result<usize> {
@@ -357,9 +374,7 @@ impl Named {
         let mut args = vec!["rev-list", "--count", "--stdin", "HEAD"];
         args.extend(tip);
         args.push("--not");
-        // Only for the copy of this run it is known to be older than the work; and it may be on no
-        // branch.
-        if !self.exists && !self.has_branch {
+        if !self.exists && !self.has_branch && self.base_checked_out_elsewhere(git).await? {
             args.push(&self.head);
         }
         args.extend([own.as_str(), "--branches", "--remotes"]);

@@ -221,6 +221,20 @@ async fn an_incomplete_check_names_the_branch_and_warns_about_edits() {
 }
 
 #[tokio::test]
+async fn removal_of_another_copy_of_the_same_project_keeps_this_one() {
+    let place = Place::new();
+    let mut copy = place.open("fix").await.unwrap();
+    let parent = copy.tree.root().parent().unwrap();
+    let held = SessionLock::acquire(&parent.join(".remove")).unwrap();
+    let line = copy.close().await;
+    assert!(line.contains("не удалена"), "{line}");
+    assert!(copy.tree.root().join("a.txt").is_file());
+    assert!(!git(&place.project, &["branch", "--list", "naparnik/fix"]).is_empty());
+    drop(held);
+    assert!(copy.close().await.contains("удалены"));
+}
+
+#[tokio::test]
 async fn a_copy_in_use_is_refused_and_then_goes_on() {
     let place = Place::new();
     let mut copy = place.open("a.b").await.unwrap();

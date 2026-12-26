@@ -112,9 +112,8 @@ pub enum Error {
     /// Git has written the files of the patch, but could not be asked whether all of them are there.
     #[error("the patch is in the project, but it was not verified: {0}")]
     Unverified(Box<Error>),
-    /// Files may have been moved into the place of a submodule. The patch would delete the old
-    /// ones and cannot carry the new ones.
-    #[error("the patch deletes files, but these in the place of a submodule cannot be in it: {0}")]
+    /// The patch would delete files but cannot carry their possible destinations.
+    #[error("the patch deletes files but leaves out possible destinations: {0}")]
     Stranded(String),
     /// The patch would put that file or link where the project has the submodule.
     #[error("a directory above the submodule {0} was replaced by a file or a link")]
@@ -427,13 +426,10 @@ pub async fn finish(
     cancel: &CancellationToken,
 ) -> Result<Patch> {
     let program = git::program(&wt.source, &wt.closed_now(writable))?;
-    let mut git = Git::open(&program, &wt.root, cancel).await?;
-    if git.root.canonicalize()? != wt.root.canonicalize()? {
-        return Err(Error::Ownership);
-    }
+    let mut git = named::open_copy(&program, &wt.root, cancel).await?;
     let _index = copy_index(&mut git).await?;
     let known = submodules::stage_the_rest(&git).await?;
-    let litter = litter::take_out(&git, &wt.base).await?;
+    let mut litter = litter::take_out(&git, &wt.base).await?;
     let left_out = submodules::left_out(&git, &wt.base, &known, cancel).await?;
     let others = left_out.pathspecs();
     let args = [
@@ -455,6 +451,9 @@ pub async fn finish(
     let bytes = git.run(&diff(&["--binary"])).await?;
     let stats = git.run(&diff(&["--numstat", "-z"])).await?;
     let files = fields(&stats).map(change).collect::<Result<_>>()?;
+    if left_out.has_deletions {
+        litter.check_moves(git, &wt.base).await?;
+    }
     Ok(Patch {
         bytes,
         files,
