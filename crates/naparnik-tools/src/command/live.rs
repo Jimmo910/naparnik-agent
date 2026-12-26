@@ -18,7 +18,7 @@ use naparnik_core::protocol::Event;
 use naparnik_core::tool::ToolContext;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::output;
+use super::output::{self, complete_len};
 
 /// Minimum time between two pieces.
 pub(crate) const EMIT_INTERVAL: Duration = Duration::from_millis(50);
@@ -166,28 +166,6 @@ fn tail_start(bytes: &[u8], keep: usize) -> usize {
             .count()
 }
 
-/// The length of `bytes` without an incomplete UTF-8 character at its end.
-fn complete_len(bytes: &[u8]) -> usize {
-    for back in 1..=bytes.len().min(3) {
-        let byte = bytes[bytes.len() - back];
-        if byte & 0xC0 == 0x80 {
-            continue;
-        }
-        let need = match byte {
-            0xF0.. => 4,
-            0xE0.. => 3,
-            0xC0.. => 2,
-            _ => 1,
-        };
-        return if need > back {
-            bytes.len() - back
-        } else {
-            bytes.len()
-        };
-    }
-    bytes.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +180,27 @@ mod tests {
         assert_eq!(complete_len(&euro[..2]), 0);
         assert_eq!(complete_len(euro), 3);
         assert_eq!(complete_len(b""), 0);
+    }
+
+    const FILE_1251: &[u8] = &[0xD4, 0xE0, 0xE9, 0xEB];
+
+    #[test]
+    fn a_legacy_chunk_keeps_its_last_letter() {
+        let end = complete_len(FILE_1251);
+        let pieces = [&FILE_1251[..end], &FILE_1251[end..]];
+        assert_eq!(pieces.map(output::decode_legacy).concat(), "Файл");
+        assert_eq!(end, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_saves_the_same_last_letter_as_the_command_result() {
+        let job = Job::new("example", now());
+        let mut output = JobOutput::default();
+        output.push(FILE_1251, &job);
+        output.finish(&job);
+        assert_eq!(output::decode(FILE_1251), "Файл");
+        assert_eq!(job.take_output().text, "Файл");
     }
 
     #[test]
