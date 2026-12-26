@@ -205,6 +205,39 @@ async fn an_unreadable_directory_stops_both_checks_before_removal() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_tracked_file_below_a_readable_directory_without_search_keeps_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let copy = repo.named(&repo.root).await;
+    let dir = copy.root().join("src dir");
+    let file = dir.join("code");
+    fs::write(&file, "changed\n").unwrap();
+    for skipped in [false, true] {
+        if skipped {
+            git(
+                copy.root(),
+                &["update-index", "--skip-worktree", "src dir/code"],
+            );
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();
+        let denied = file.symlink_metadata().is_err();
+        let left = copy.left().await;
+        let removal = copy.remove().await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if skipped {
+            assert_eq!(left.unwrap().hidden, 1);
+        } else if denied {
+            assert!(matches!(left, Err(Error::Git(why)) if why.contains("src dir/code")));
+        }
+        assert!(removal.is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"changed\n");
+        assert!(repo.has_branch() && copy.root().join("other").is_file());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_unreadable_ignored_directory_is_listed_without_opening_it() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -352,6 +385,24 @@ async fn a_half_made_copy_is_made_anew_unless_it_holds_other_files() {
     assert_eq!(repo.commit("naparnik/fix"), repo.commit("HEAD"));
     assert!(root.join("src dir/code").is_file());
     assert_eq!(copy.left().await.unwrap(), NOTHING);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_directory_stops_recreation_of_a_half_made_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let (root, mark) = repo.half_made();
+    let dir = root.join("new work");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes"), "mine").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = repo.look(&repo.root, "fix").await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(refused, Err(Error::Unfinished(path)) if path == root));
+    assert!(mark.is_file() && repo.has_branch());
+    assert_eq!(fs::read(dir.join("notes")).unwrap(), b"mine");
 }
 
 /// It is made between the look and the start, at the same commit.

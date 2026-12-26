@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use super::git::{Git, Program, names};
-use super::named::{changes, is_hidden, is_submodule, open_copy};
+use super::named::{STATUS, is_hidden, is_submodule, open_copy};
 use super::staging::NAMED;
 use super::{Error, Result, fields, utf8};
 
@@ -259,7 +259,7 @@ async fn clean_checkout(
     let head = git.line(&["rev-parse", "--verify", "HEAD"]).await?;
     let index = git.run(&INDEX).await?;
     let hides = fields(&index).any(|line| is_hidden(&git.root, line));
-    if head != commit || hides || changes(&git).await? > 0 {
+    if head != commit || hides || !git.walk(&STATUS).await?.is_empty() {
         return Ok(None);
     }
     links(&index).map(Some)

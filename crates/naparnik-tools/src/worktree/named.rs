@@ -179,7 +179,7 @@ async fn tip(git: &Git<'_>, branch: &str) -> Result<Option<String>> {
 }
 
 /// Git does not look into submodules: it would run by their settings.
-const STATUS: [&str; 6] = [
+pub(super) const STATUS: [&str; 6] = [
     "status",
     "--porcelain",
     "-z",
@@ -216,7 +216,10 @@ pub(super) fn is_hidden(root: &Path, line: &[u8]) -> bool {
     }
     let path = line.splitn(2, |&b| b == b'\t').nth(1);
     let path = path.and_then(|path| utf8(path).ok());
-    path.is_none_or(|path| root.join(path).symlink_metadata().is_ok())
+    path.is_none_or(|path| {
+        let meta = root.join(path).symlink_metadata();
+        !meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// By a line of `ls-files -v --stage`.

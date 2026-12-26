@@ -134,6 +134,14 @@ fn diagnostic(line: &str) -> bool {
         .any(|s| line.starts_with(*s))
 }
 
+/// A name can contain the delimiter followed by a line break. A tracked file's
+/// "path: Permission denied" cannot end such a name.
+fn another_ending(rest: &str) -> bool {
+    rest.lines()
+        .take_while(|line| !diagnostic(line))
+        .any(|line| line.contains("/': "))
+}
+
 /// An unreadable directory has no entry in ls-files. Count a lossy or truncated name without
 /// presenting it as a path.
 fn directory(warning: &str) -> (Option<&str>, &str) {
@@ -148,11 +156,9 @@ fn directory(warning: &str) -> (Option<&str>, &str) {
         }
         if let Some((path, _)) = warning[..end].rsplit_once("': ") {
             let name = path.trim_end_matches('/');
-            // A name itself can contain the delimiter followed by a line break.
             let rest = &warning[end..];
-            let known = !name.is_empty()
-                && !name.contains(['?', '\u{fffd}'])
-                && (rest.is_empty() || diagnostic(rest));
+            let known =
+                !name.is_empty() && !name.contains(['?', '\u{fffd}']) && !another_ending(rest);
             return (known.then_some(name), rest);
         }
     }

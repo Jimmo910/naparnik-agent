@@ -313,12 +313,18 @@ impl<'a> Git<'a> {
         Ok(output)
     }
 
-    /// A partial listing cannot establish that a named copy is safe to remove.
+    /// A partial listing cannot establish that a copy is safe to remove.
     pub async fn walk(&self, args: &[&str]) -> Result<Vec<u8>> {
         let output = self.walk_output(args).await?;
         if super::staging::skipped_directory(&output.stderr) {
             let dirs = super::staging::unreadable(&output.stderr);
             return Err(Error::Unreadable(dirs));
+        }
+        if output.status.success()
+            && args.first() == Some(&"status")
+            && let Some(error) = denied_file(&output.stderr)
+        {
+            return Err(error);
         }
         self.stdout(output)
     }
@@ -411,6 +417,17 @@ fn input(bytes: &[u8]) -> Result<Stdio> {
     file.write_all(bytes)?;
     file.rewind()?;
     Ok(file.into())
+}
+
+/// Even on success, status can report a failed lstat with perror alone.
+fn denied_file(stderr: &[u8]) -> Option<Error> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .find(|line| {
+            line.ends_with(": Permission denied")
+                && !line.starts_with("warning: unable to access '")
+        })
+        .map(|line| Error::Git(line.to_owned()))
 }
 
 pub(super) fn failure(stderr: &[u8]) -> Error {

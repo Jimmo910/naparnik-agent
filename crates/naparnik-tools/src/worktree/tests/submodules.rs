@@ -236,6 +236,26 @@ async fn a_directory_git_cannot_read_keeps_the_work_in_the_copy() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_directory_with_an_inaccessible_tracked_file_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let dir = wt.root().join("src dir");
+    fs::write(dir.join("code"), "agent\n").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&dir).is_err();
+    let result = finish(&wt, &repo.token).await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        assert!(matches!(result, Err(Error::Staging(it)) if it.unreadable.shown == ["src dir"]));
+    }
+    assert_eq!(fs::read(dir.join("code")).unwrap(), b"agent\n");
+    remove(&wt, &repo.token).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_ignored_unreadable_directory_does_not_block_the_patch() {
     use std::os::unix::fs::PermissionsExt;
     let repo = Repo::new();
@@ -325,6 +345,17 @@ fn a_multiline_warning_and_an_error_keep_both_paths() {
 }
 
 #[test]
+fn a_tracked_file_error_does_not_hide_the_directory_name() {
+    let message = "warning: could not open directory 'src/': Permission denied\n\
+                   src/a.txt: Permission denied\n";
+    let Error::Staging(details) = refusal(message, b"") else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.unreadable.shown, ["src"]);
+    assert_eq!(details.unreadable.more, 0);
+}
+
+#[test]
 fn a_partial_directory_name_is_counted_without_losing_the_next_warning() {
     let message = "warning: could not open directory 'a': b\nc/': Permission denied\n\
                    warning: could not open directory 'next/': Permission denied\n";
@@ -365,6 +396,23 @@ async fn a_file_changed_in_a_submodule_is_named() {
         project.only_the_file_arrives(&wt, &["sub dir"]).await;
         git(&project.repo.root, &["checkout", "-q", "other"]);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_directory_in_a_submodule_names_the_submodule() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    let wt = project.repo.create().await;
+    let dir = project.fill(&wt, 0).join("new work");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes"), "agent\n").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = finish(&wt, &project.repo.token).await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap().submodules, ["sub dir"]);
+    remove(&wt, &project.repo.token).await.unwrap();
 }
 
 /// In a new copy the directory of a submodule is empty.

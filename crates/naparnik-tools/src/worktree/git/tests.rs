@@ -106,6 +106,25 @@ async fn a_walk_retries_once_and_uses_only_the_last_result() {
 }
 
 #[tokio::test]
+async fn only_a_status_walk_refuses_a_tracked_file_access_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n\
+         1>&2 echo warning: unable to access 'ignore': Permission denied\r\n\
+         1>&2 echo src/code: Permission denied\r\n"
+    } else {
+        "#!/bin/sh\n\
+         echo \"warning: unable to access 'ignore': Permission denied\" >&2\n\
+         echo 'src/code: Permission denied' >&2\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    assert!(git.run(&["status"]).await.unwrap().is_empty());
+    let result = git.walk(&["status"]).await;
+    assert!(matches!(result, Err(Error::Git(line)) if line == "src/code: Permission denied"));
+}
+
+#[tokio::test]
 async fn successful_add_with_unreadable_directories_stops_the_patch() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
