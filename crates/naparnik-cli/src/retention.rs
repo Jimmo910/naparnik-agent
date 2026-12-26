@@ -33,8 +33,8 @@ use naparnik_api::{ApiError, ErrorKind};
 use naparnik_core::backend::Backend;
 use naparnik_core::protocol::Event;
 use naparnik_core::session::{
-    JournalSummary, SessionLock, conversation_in_use, expired_sessions, is_archived, read_journal,
-    remove_journal_files, same_base_url,
+    JournalSummary, SessionLock, conversation_in_use, expired_sessions, read_journal,
+    remove_journal_files, same_base_url, still_expired,
 };
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
@@ -199,8 +199,8 @@ async fn run(
             // A journal another process runs right now is left alone; the lock is held until
             // the files are removed, so nobody opens the session meanwhile.
             let _lock = SessionLock::acquire(&session.path).ok()?;
-            // Put into the archive after the list was made.
-            if is_archived(&session.path) || !claims.take(&session.session_id) {
+            // Another process may have resumed, archived or restored it since the listing.
+            if !still_expired(&session.path, keep_days, now) || !claims.take(&session.session_id) {
                 return None;
             }
             // Every conversation of the session, also the ones `/new` left behind.
@@ -586,7 +586,8 @@ mod tests {
     }
 
     /// Delegates to a scripted backend; on every delete it tries to open the session of
-    /// `journal` and records whether that was refused.
+    /// `journal` and records whether that was refused. If it can, it resumes the session
+    /// and releases its lock before the next deletion.
     struct Probing {
         inner: Arc<dyn Backend>,
         journal: PathBuf,
@@ -625,8 +626,16 @@ mod tests {
             self.inner.context_tokens(conversation).await
         }
         async fn delete_conversation(&self, conversation: &str) -> Result<(), ApiError> {
-            let refused = naparnik_core::session::SessionLock::acquire(&self.journal).is_err();
-            self.refused.lock().unwrap().push(refused);
+            let lock = SessionLock::acquire(&self.journal);
+            self.refused.lock().unwrap().push(lock.is_err());
+            if let Ok(_lock) = lock {
+                let mut state = read_journal(&self.journal).unwrap().last_state.unwrap();
+                state.leaf_uuid = Some("a-new".into());
+                JournalWriter::append(&self.journal)
+                    .unwrap()
+                    .state(&state)
+                    .unwrap();
+            }
             self.inner.delete_conversation(conversation).await
         }
         async fn get_conversation(
@@ -635,6 +644,36 @@ mod tests {
         ) -> Result<Vec<naparnik_api::ConversationMessage>, ApiError> {
             self.inner.get_conversation(conversation).await
         }
+    }
+
+    #[tokio::test]
+    async fn retention_rechecks_the_age_after_another_process_has_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, old) = journal(data, 31 * DAY, Some("c-old"));
+        let (_, resumed) = journal(data, 32 * DAY, Some("c-resumed"));
+        let scripted = ScriptedBackend::new();
+        scripted.expect_delete(Ok(()));
+        let probing = Arc::new(Probing {
+            inner: scripted.shared(),
+            journal: resumed.clone(),
+            refused: Mutex::new(Vec::new()),
+        });
+        let removed = run(
+            locations(data),
+            30,
+            "http://x",
+            probing.clone(),
+            Arc::new(Claims::default()),
+            SystemTime::now(),
+            1,
+        )
+        .await;
+        assert_eq!(*probing.refused.lock().unwrap(), [false]);
+        scripted.verify();
+        assert_eq!(removed, [old]);
+        let state = read_journal(&resumed).unwrap().last_state.unwrap();
+        assert_eq!(state.leaf_uuid.as_deref(), Some("a-new"));
     }
 
     #[tokio::test]

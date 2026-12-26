@@ -9,7 +9,7 @@ use naparnik_core::display::{as_written, sanitize};
 use naparnik_core::permissions::{PathGuard, PathVerdict};
 use naparnik_core::sandbox;
 use naparnik_core::session::{
-    Journal, conversation_in_use, fork_journal, last_answer, last_code_block, markdown,
+    Journal, conversation_in_use, fork_journal_with_report, last_answer, last_code_block, markdown,
     read_journal,
 };
 use naparnik_core::slash::CopyWhat;
@@ -124,8 +124,9 @@ pub(crate) async fn fork(data_dir: &Path, journal: Option<&Path>) -> Result<Fork
     }
     let data_dir = data_dir.to_path_buf();
     let from = source.path;
-    let path = blocking(move || {
-        fork_journal(&data_dir, &from).map_err(|e| format!("{}: {e}", text::FORK_FAILED))
+    let (path, failures) = blocking(move || {
+        fork_journal_with_report(&data_dir, &from)
+            .map_err(|e| format!("{}: {e}", text::FORK_FAILED))
     })
     .await?;
     let session_id = path
@@ -133,6 +134,11 @@ pub(crate) async fn fork(data_dir: &Path, journal: Option<&Path>) -> Result<Fork
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let note = text::forked(&session_id, &source.meta.session_id);
+    let note = match failures {
+        Some(0) => note,
+        Some(n) => format!("{note}\n{} ({n}).", text::FORK_MISSING),
+        None => format!("{note}\n{}", text::FORK_BACKUPS_UNAVAILABLE),
+    };
     Ok(Forked {
         session_id,
         path,
@@ -186,6 +192,35 @@ mod tests {
         let guard = PathGuard::new(dir, &[]);
         let said = export(Some(journal), what, &guard).await.unwrap();
         (said, std::fs::read_to_string(dir.join("out.md")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn fork_reports_the_missing_rewind_copy_and_still_opens_the_branch() {
+        use naparnik_core::config::PermissionMode;
+        use naparnik_core::rewind::BACKUPS_EXT;
+        use naparnik_core::session::SessionState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal(dir.path(), "Ответ");
+        JournalWriter::append(&path)
+            .unwrap()
+            .state(&SessionState {
+                conversation_uuid: Some("shared".into()),
+                leaf_uuid: Some("a".into()),
+                pending_calls: Vec::new(),
+                preamble_due: false,
+                mode: PermissionMode::Ask,
+                title: None,
+                extra_dirs: Vec::new(),
+            })
+            .unwrap();
+        let backups = path.with_extension(BACKUPS_EXT);
+        std::fs::create_dir_all(backups.join("broken")).unwrap();
+        std::fs::write(backups.join("good"), "saved").unwrap();
+        let branch = fork(dir.path(), Some(&path)).await.unwrap();
+        assert!(branch.note.contains("для /rewind (1)"), "{}", branch.note);
+        let good = branch.path.with_extension(BACKUPS_EXT).join("good");
+        assert_eq!(std::fs::read(good).unwrap(), b"saved");
     }
 
     #[tokio::test]

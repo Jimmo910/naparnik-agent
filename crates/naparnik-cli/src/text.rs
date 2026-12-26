@@ -572,6 +572,9 @@ pub fn forked(new: &str, old: &str) -> String {
     format!("Новая ветка разговора: сессия {new}. Прежняя остаётся: naparnik resume {old}.")
 }
 
+pub const FORK_MISSING: &str = "Не удалось сохранить копии для /rewind";
+pub const FORK_BACKUPS_UNAVAILABLE: &str = "Не удалось открыть каталог копий для /rewind.";
+
 /// After the lines of `/diff` that the line dialogue does not print.
 pub fn diff_cut(n: usize) -> String {
     format!("… ещё строк: {n}; весь diff покажет git diff")

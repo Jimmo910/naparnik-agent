@@ -3,13 +3,13 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use naparnik_api::Diagnostics;
 use serde_json::Value;
 
 use super::SessionState;
-use super::archive::{is_archived, keeps, remove_marks};
+use super::archive::{list_sessions, remove_marks};
 use super::beginning::{is_input_without_beginning, long_message};
 use super::id::{id_of_journal, journal_path, sessions_dir};
 use super::writer::{CutAnswer, JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta, StoppedAt};
@@ -414,31 +414,7 @@ pub struct JournalFile {
 /// time only (no journal is opened), the most recently active first (ties: the newer session id
 /// first).
 pub fn list_journal_files(data_dir: &Path) -> Vec<JournalFile> {
-    let mut found = Vec::new();
-    for year in sub_dirs(&sessions_dir(data_dir)) {
-        for month in sub_dirs(&year) {
-            let Ok(entries) = fs::read_dir(&month) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(id) = id_of_journal(&path).map(str::to_owned) else {
-                    continue;
-                };
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                if !metadata.is_file() {
-                    continue;
-                }
-                found.push(JournalFile {
-                    path,
-                    session_id: id,
-                    modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                });
-            }
-        }
-    }
+    let mut found = Scan::default().journals(data_dir);
     found.sort_by(|a, b| {
         b.modified
             .cmp(&a.modified)
@@ -447,35 +423,75 @@ pub fn list_journal_files(data_dir: &Path) -> Vec<JournalFile> {
     found
 }
 
-/// All readable journals under `<data_dir>/sessions/<YYYY>/<MM>/` ([`summarize`]: bounded reads),
-/// the most recently active first (ties: the newer session id first). Unreadable journals and the
-/// archived sessions are left out.
-pub fn list_sessions(data_dir: &Path) -> Vec<JournalSummary> {
-    summaries(data_dir, false)
+/// Deletion needs a complete list. A file or directory that disappeared is harmless.
+pub(super) fn checked_journal_files(data_dir: &Path) -> io::Result<Vec<JournalFile>> {
+    let mut scan = Scan::default();
+    let files = scan.journals(data_dir);
+    match scan.error {
+        Some(error) => Err(error),
+        None => Ok(files),
+    }
 }
 
-/// The archived sessions only, in the order of [`list_sessions`].
-pub fn list_archived_sessions(data_dir: &Path) -> Vec<JournalSummary> {
-    summaries(data_dir, true)
+#[derive(Default)]
+struct Scan {
+    error: Option<io::Error>,
 }
 
-fn summaries(data_dir: &Path, archived: bool) -> Vec<JournalSummary> {
-    list_journal_files(data_dir)
-        .into_iter()
-        .filter(|f| is_archived(&f.path) == archived)
-        .filter_map(|f| summarize(&f.path).ok())
-        .collect()
-}
+impl Scan {
+    fn read<T>(&mut self, result: io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.error = Some(e);
+                }
+                None
+            }
+        }
+    }
 
-fn sub_dirs(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect()
+    fn sub_dirs(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let Some(entries) = self.read(fs::read_dir(dir)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| {
+                let entry = self.read(entry)?;
+                self.read(entry.file_type())?.is_dir().then(|| entry.path())
+            })
+            .collect()
+    }
+
+    fn journals(&mut self, data_dir: &Path) -> Vec<JournalFile> {
+        let mut found = Vec::new();
+        for year in self.sub_dirs(&sessions_dir(data_dir)) {
+            for month in self.sub_dirs(&year) {
+                if let Some(entries) = self.read(fs::read_dir(month)) {
+                    found.extend(entries.filter_map(|entry| self.journal_file(entry)));
+                }
+            }
+        }
+        found
+    }
+
+    fn journal_file(&mut self, entry: io::Result<fs::DirEntry>) -> Option<JournalFile> {
+        let entry = self.read(entry)?;
+        let path = entry.path();
+        let session_id = id_of_journal(&path)?.to_owned();
+        let metadata = self.read(entry.metadata())?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let modified = self
+            .read(metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Some(JournalFile {
+            path,
+            session_id,
+            modified,
+        })
+    }
 }
 
 /// `true` when two base URLs name the same server (a trailing `/` does not matter).
@@ -503,25 +519,6 @@ pub fn find_session(data_dir: &Path, id: &str) -> Result<Option<JournalSummary>,
         return Ok(None);
     }
     summarize(&path).map(Some)
-}
-
-/// Sessions whose journal was last written more than `keep_days` days before `now`, without the
-/// archived ones and those brought back from the archive since then; `keep_days == 0` keeps
-/// everything.
-pub fn expired_sessions(data_dir: &Path, keep_days: u32, now: SystemTime) -> Vec<JournalSummary> {
-    if keep_days == 0 {
-        return Vec::new();
-    }
-    let keep = Duration::from_secs(u64::from(keep_days) * 86_400);
-    let Some(cutoff) = now.checked_sub(keep) else {
-        return Vec::new();
-    };
-    // Selected by modification time first: only the expired journals are opened.
-    list_journal_files(data_dir)
-        .into_iter()
-        .filter(|f| f.modified < cutoff && !keeps(&f.path, cutoff))
-        .filter_map(|f| summarize(&f.path).ok())
-        .collect()
 }
 
 /// Removes exactly the given journal files (only `*.jsonl`; anything else is refused with
