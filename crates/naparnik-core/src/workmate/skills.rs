@@ -220,7 +220,7 @@ fn tool_ref(id: &str, raw: &str) -> Result<ToolRef, Problem> {
     })
 }
 
-/// The parameters of `/skill-id key=value;key=value -- rest`: the part before a standalone `--`
+/// The parameters of `/skill-id key=value;key=value -- rest`: the part before the first standalone `--`
 /// is parameters, the part after it the rest of the message; a piece there that is not
 /// `key=value` is the error (nothing is sent). Without `--` the arguments are parameters only
 /// when every `;`-separated piece is `key=value`; otherwise all is the rest.
@@ -230,10 +230,9 @@ pub fn parse_params(args: &str) -> Result<(BTreeMap<String, String>, String), St
         Some(("", ""))
     } else if let Some(rest) = args.strip_prefix("-- ") {
         Some(("", rest))
-    } else if let Some(params) = args.strip_suffix(" --") {
-        Some((params, ""))
     } else {
         args.split_once(" -- ")
+            .or_else(|| args.strip_suffix(" --").map(|params| (params, "")))
     };
     if let Some((params, rest)) = split {
         return Ok((pairs(params)?, rest.trim().to_owned()));

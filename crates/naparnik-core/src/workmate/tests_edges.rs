@@ -94,6 +94,13 @@ fn values_never_become_tool_calls() {
     assert!(text.contains("\"path\":\"b.bsl\""), "{text}");
 }
 
+#[test]
+fn a_trailing_double_dash_stays_in_the_skill_message() {
+    let (params, rest) = parse_params("x=one -- explain git diff --").unwrap();
+    assert_eq!(params, BTreeMap::from([("x".to_owned(), "one".to_owned())]));
+    assert_eq!(rest, "explain git diff --");
+}
+
 /// Text before ` -- ` that is not `key=value;...` is an error naming the piece; without
 /// ` -- ` the old rule stays (all pieces valid: parameters, otherwise the whole text).
 #[test]
