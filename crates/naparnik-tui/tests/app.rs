@@ -1238,6 +1238,174 @@ fn burst(app: &mut App, codes: &[KeyCode], gap: Duration) -> Vec<String> {
     show(&fx)
 }
 
+const ENTER_QUIET: Duration = Duration::from_millis(50);
+
+/// A terminal without bracketed paste sends each newline as Enter.
+fn paste_keys(app: &mut App, text: &str) {
+    let keys: Vec<_> = text
+        .chars()
+        .map(|c| match c {
+            '\n' => KeyCode::Enter,
+            _ => KeyCode::Char(c),
+        })
+        .collect();
+    assert!(burst(app, &keys, Duration::ZERO).is_empty());
+}
+
+/// A single pasted line with a final newline looks just like keys read together after a stall.
+#[test]
+fn one_unmarked_line_with_a_newline_sends_once_after_50_ms_of_quiet() {
+    let mut app = app(80);
+    paste_keys(&mut app, "ab\n");
+    let release =
+        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+    assert!(app.handle(AppInput::Key(release, now())).is_empty());
+    advance(BURST_GAP);
+    assert!(tick_now(&mut app).is_empty());
+    advance(Duration::from_millis(49) - BURST_GAP);
+    assert!(tick_now(&mut app).is_empty());
+    advance(Duration::from_millis(1));
+    let fx = show(&tick_now(&mut app));
+    assert_eq!(fx.len(), 2, "{fx:?}");
+    assert_eq!(fx[1], r#"op {"type":"user_input","text":"ab"}"#);
+    assert!(app.input.is_empty());
+    advance(BURST_GAP);
+    assert!(tick_now(&mut app).is_empty());
+}
+
+#[test]
+fn a_later_key_follows_the_submission_even_without_a_tick() {
+    let mut app = app(80);
+    let codes = [KeyCode::Char('a'), KeyCode::Enter];
+    assert!(burst(&mut app, &codes, BURST_GAP / 4).is_empty());
+    let fx = burst(&mut app, &[KeyCode::Char('b')], ENTER_QUIET);
+    assert_eq!(fx.len(), 2, "{fx:?}");
+    assert_eq!(fx[1], r#"op {"type":"user_input","text":"a"}"#);
+    assert_eq!(app.input.text(), "b");
+}
+
+#[test]
+fn a_pause_in_the_last_line_keeps_the_whole_paste_even_when_folded() {
+    for (first, folded) in [("a\nb", false), ("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk", true)] {
+        let mut app = app(80);
+        paste_keys(&mut app, first);
+        advance(BURST_GAP);
+        assert!(tick_now(&mut app).is_empty());
+        assert_eq!(app.input.text() != first, folded);
+        assert_eq!(app.input.expanded_text(), first);
+        paste_keys(&mut app, "c\n");
+        advance(ENTER_QUIET);
+        assert!(tick_now(&mut app).is_empty());
+        assert_eq!(app.input.expanded_text(), format!("{first}c\n"));
+    }
+}
+
+#[test]
+fn a_short_pause_after_enter_keeps_both_lines_with_or_without_a_tick() {
+    for tick in [false, true] {
+        let mut app = app(80);
+        paste_keys(&mut app, "a\n");
+        advance(Duration::from_millis(10));
+        if tick {
+            assert!(tick_now(&mut app).is_empty());
+        }
+        advance(Duration::from_millis(10));
+        paste_keys(&mut app, "b\n");
+        advance(ENTER_QUIET);
+        assert!(tick_now(&mut app).is_empty());
+        assert_eq!(app.input.text(), "a\nb\n");
+    }
+}
+
+#[test]
+fn a_terminal_line_delay_does_not_send_each_line_separately() {
+    let mut app = app(80);
+    for line in ["one\n", "two\n", "three\n"] {
+        paste_keys(&mut app, line);
+        advance(Duration::from_millis(20));
+    }
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn a_second_enter_just_before_the_deadline_keeps_a_blank_line() {
+    let mut app = app(80);
+    paste_keys(&mut app, "a\n");
+    advance(Duration::from_millis(49));
+    paste_keys(&mut app, "\n");
+    advance(ENTER_QUIET);
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "a\n\n");
+}
+
+#[test]
+fn a_fast_enter_never_runs_a_slash_or_shell_command() {
+    for line in ["/exit\n", " /exit\n", "!echo x\n"] {
+        let mut app = app(80);
+        paste_keys(&mut app, line);
+        advance(ENTER_QUIET);
+        assert!(tick_now(&mut app).is_empty());
+        assert_eq!(app.input.text(), line);
+    }
+}
+
+#[test]
+fn a_fast_enter_does_not_accept_the_highlighted_slash_command() {
+    let mut app = app(80);
+    paste_keys(&mut app, "/ex");
+    assert!(app.input.is_popup_open());
+    paste_keys(&mut app, "\n");
+    advance(ENTER_QUIET);
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "/ex\n");
+}
+
+#[test]
+fn a_paste_after_a_fast_enter_keeps_the_break_and_the_whole_draft() {
+    let mut app = app(80);
+    let keys = [KeyCode::Char('a'), KeyCode::Enter];
+    assert!(burst(&mut app, &keys, Duration::ZERO).is_empty());
+    assert!(app.handle(AppInput::Paste("b\n".into())).is_empty());
+    advance(ENTER_QUIET);
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "a\nb\n");
+}
+
+#[test]
+fn an_enter_waiting_in_the_field_cannot_answer_a_new_question() {
+    let mut app = app(80);
+    ev(&mut app, Event::TurnStarted);
+    let keys = [KeyCode::Char('y'), KeyCode::Enter];
+    assert!(burst(&mut app, &keys, Duration::ZERO).is_empty());
+    ev(&mut app, approval_request(15, ApprovalKind::Tool));
+    advance(ENTER_QUIET);
+    assert!(tick_now(&mut app).is_empty());
+    assert!(app.approval.is_some());
+    assert_eq!(app.input.text(), "y\n");
+}
+
+#[test]
+fn explicit_line_breaks_and_bracketed_paste_never_submit_on_a_tick() {
+    let mut app = app(80);
+    for (code, mods) in [
+        (KeyCode::Enter, KeyModifiers::SHIFT),
+        (KeyCode::Enter, KeyModifiers::ALT),
+        (KeyCode::Enter, KeyModifiers::CONTROL),
+        (KeyCode::Char('j'), KeyModifiers::CONTROL),
+    ] {
+        assert!(burst(&mut app, &[KeyCode::Char('x')], Duration::ZERO).is_empty());
+        let key = KeyEvent::new(code, mods);
+        assert!(app.handle(AppInput::Key(key, now())).is_empty());
+        advance(BURST_GAP);
+        assert!(tick_now(&mut app).is_empty());
+    }
+    assert!(app.handle(AppInput::Paste("end\n".into())).is_empty());
+    advance(BURST_GAP);
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "x\nx\nx\nx\nend\n");
+}
+
 /// A paste typed as keys (Windows): in the dialog a burst with `y` and Enter answers nothing,
 /// in the input field its Enter is a line break and nothing is sent.
 #[test]
@@ -1275,6 +1443,8 @@ fn a_burst_with_y_and_enter_neither_answers_nor_submits() {
         KeyCode::Enter,
     ];
     assert!(burst(&mut app, &codes, fast).is_empty());
+    advance(BURST_GAP);
+    assert!(tick_now(&mut app).is_empty());
     assert_eq!(app.input.text(), "ab\ny\n");
     // The threshold: keys BURST_GAP apart are typing, and Enter sends.
     let mut app = self::app(80);

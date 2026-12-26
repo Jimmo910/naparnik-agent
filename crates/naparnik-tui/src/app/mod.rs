@@ -16,7 +16,8 @@
 //!
 //! Keys carry the time they were read, and the app goes by it: a key less than [`BURST_GAP`]
 //! after the previous one belongs to a burst (a paste the terminal types as keys, as on Windows),
-//! where Enter in the input field is a line break and nothing answers a dialog; the approval
+//! where a dialog takes no answer. A fast Enter after a single line of ordinary text waits
+//! longer for the next key. If one follows, the Enter is a line break. The approval
 //! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
 //! after it was first seen, so keys in flight when it opened are dropped (not given to the input
 //! field either); an answer is sent once no key follows it within [`BURST_GAP`], and so are the
@@ -153,7 +154,7 @@ pub const DOUBLE_PRESS: Duration = Duration::from_secs(2);
 pub const ANSWER_DELAY: Duration = Duration::from_millis(500);
 
 /// A key event sooner than this after the previous one is part of a burst: text pasted into a
-/// terminal that types it as keys (Windows has no bracketed paste). People do not type this fast.
+/// terminal that types it as keys, or separate keystrokes read together after a delay.
 pub const BURST_GAP: Duration = Duration::from_millis(8);
 
 /// Data for the status line.
@@ -357,7 +358,10 @@ impl App {
             }
             AppInput::Key(..) => {}
             AppInput::LostKey(at) => _ = self.key_read(at, &mut fx),
-            AppInput::Paste(text) => self.paste_noted(&text, &mut fx),
+            AppInput::Paste(text) => {
+                self.resolve_enter(true, &mut fx);
+                self.paste_noted(&text, &mut fx);
+            }
             AppInput::PasteFailed(problem) => self.paste_failed(problem, &mut fx),
             AppInput::Mouse(event, at) => self.mouse_event(event, at, &mut fx),
             AppInput::Host(reply) => {
@@ -378,7 +382,7 @@ impl App {
                 self.mouse_tick();
                 self.tick_startup(now);
                 self.send_pending(now, false, &mut fx);
-                self.end_burst(now);
+                self.end_burst(now, &mut fx);
                 if let Some(approval) = &self.approval
                     && approval.on_screen.get()
                     && approval.shown_at.get().is_none()
@@ -402,21 +406,20 @@ impl App {
         fx
     }
 
-    /// A key was read at `at`; `true`: less than [`BURST_GAP`] after the previous one. An answer
-    /// held back before it is dropped then, else sent.
+    /// Returns whether this key continues the burst. A continuing burst cancels a pending answer.
     fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
         let burst = self
             .last_key
-            .is_some_and(|prev| at.saturating_duration_since(prev) < BURST_GAP);
+            .is_some_and(|prev| at.saturating_duration_since(prev) < self.burst_gap());
         self.last_key = Some(at);
-        self.input.burst_key(burst);
+        self.resolve_enter(burst, fx);
         self.send_pending(at, burst, fx);
         burst
     }
 
     /// Keys in focus order: a selection with the mouse, scrolling the dialogue, the approval
     /// prompt, the trust question, the `/resume` list, global keys, then the input field. `at` is when the key was
-    /// read; `burst`: less than [`BURST_GAP`] after the previous key.
+    /// read and `burst` says whether it continues the previous input.
     fn handle_key(&mut self, key: KeyEvent, at: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
         let Some(key) = self.remap(key) else {
             return;
@@ -435,8 +438,12 @@ impl App {
         if key.code != KeyCode::Esc {
             self.rewind.disarm();
         }
-        // Enter in a burst is a line break of the pasted text, never a send.
+        // A later key in the same burst will turn the held Enter into a line break.
         let key = if burst && key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            if self.input.hold_enter() {
+                self.quit_armed = None;
+                return;
+            }
             KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
         } else {
             key

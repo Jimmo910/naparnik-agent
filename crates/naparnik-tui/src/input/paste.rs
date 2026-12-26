@@ -18,7 +18,47 @@ const PASTE_CHARS: usize = 2000;
 /// has as many.
 const MIN_BURST_CHARS: usize = 4;
 
+#[derive(Debug)]
+pub(super) struct Burst {
+    /// Cursor and field length before the first character.
+    start: usize,
+    length: usize,
+    pending_enter: bool,
+}
+
 impl InputState {
+    pub(super) fn track_insert(&mut self) {
+        self.burst.get_or_insert(Burst {
+            start: self.editor.cursor(),
+            length: self.editor.text().len(),
+            pending_enter: false,
+        });
+    }
+
+    /// Only a single line of ordinary text can be sent on a fast Enter. An earlier
+    /// part of the paste may already be folded, hiding its newlines or command prefix.
+    pub(crate) fn hold_enter(&mut self) -> bool {
+        let Some(burst) = &mut self.burst else {
+            return false;
+        };
+        let text = self.editor.expanded();
+        if text.starts_with('!') || text.trim_start().starts_with('/') || text.contains('\n') {
+            return false;
+        }
+        burst.pending_enter = true;
+        true
+    }
+
+    pub(crate) fn enter_pending(&self) -> bool {
+        self.burst.as_ref().is_some_and(|burst| burst.pending_enter)
+    }
+
+    pub(crate) fn take_enter(&mut self) -> bool {
+        self.burst
+            .as_mut()
+            .is_some_and(|burst| std::mem::take(&mut burst.pending_enter))
+    }
+
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing
     /// pasted in it could pass for a mention.
     pub(crate) fn take_typed(&mut self) -> Option<String> {
@@ -92,7 +132,7 @@ impl InputState {
 
     /// No key follows the last one at once: what was typed since the burst began is one paste.
     pub(crate) fn burst_over(&mut self) {
-        let Some((start, length)) = self.burst.take() else {
+        let Some(Burst { start, length, .. }) = self.burst.take() else {
             return;
         };
         let end = self.editor.cursor();
