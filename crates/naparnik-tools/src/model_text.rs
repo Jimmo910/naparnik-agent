@@ -20,8 +20,8 @@ pub(crate) const LIST_DIR_DESC: &str = "Lists a directory.";
 pub(crate) const GLOB_DESC: &str =
     "Finds files by glob pattern, ignoring case, honouring .gitignore.";
 
-pub(crate) const GREP_DESC: &str = "Rust regex, honours .gitignore. 20 MiB per file, 500 lines per \
-     call. Start broad searches with output_mode=files.";
+pub(crate) const GREP_DESC: &str =
+    "Rust regex, .gitignore, 20 MiB/file, 500 lines. Start broad searches with output_mode=files.";
 
 pub(crate) const EDIT_FILE_DESC: &str = "Replaces exact text in a file read with read_file; \
      old_string must be unique unless replace_all.";
@@ -274,6 +274,10 @@ pub(crate) fn more_items(n: usize) -> String {
 // What `offset` of `grep` counts.
 pub(crate) const GREP_MATCHES: &str = "matches";
 pub(crate) const GREP_FILES: &str = "files";
+pub(crate) const GREP_RESTART: &str =
+    "Cannot resume here. Please repeat the search without cursor or offset.";
+pub(crate) const GREP_CONTINUED: &str =
+    "Continuation only. If files changed, repeat the search from the start.";
 pub(crate) const BAD_OUTPUT_MODE: &str = "output_mode must be content, files or count";
 
 pub(crate) fn grep_too_large(path: &str) -> String {
@@ -295,8 +299,13 @@ pub(crate) fn grep_skipped(large: usize, unreadable: usize, names: &[String]) ->
     format!("skipped {reason} ({}{more})", names.join(", "))
 }
 
-pub(crate) fn grep_more(n: usize, unit: &str, next: usize) -> String {
-    format!("… {n} more {unit}; to read on, pass offset={next}")
+pub(crate) fn grep_more(n: Option<usize>, unit: &str, next: usize, cursor: Option<&str>) -> String {
+    let count = n.map_or_else(String::new, |n| format!("{n} "));
+    let how = cursor.map_or_else(
+        || "to read on,".to_owned(),
+        |c| format!("use cursor={c} and"),
+    );
+    format!("… {count}more {unit}; {how} pass offset={next}")
 }
 
 pub(crate) fn grep_past_end(offset: usize, total: usize, unit: &str) -> String {

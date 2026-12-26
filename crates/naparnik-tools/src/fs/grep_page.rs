@@ -10,7 +10,11 @@ use std::path::{Path, PathBuf};
 use naparnik_core::tool::{ToolContext, ToolOutput};
 use regex::Regex;
 
+mod cursor;
+
+use self::cursor::{Start, Walk};
 use super::encoding::{BINARY_PROBE, decode};
+use super::search::GrepArgs;
 use super::{MAX_GREP_LINES, chars, cut_line, first_chars, split_lines};
 use crate::model_text;
 
@@ -20,7 +24,7 @@ const MAX_GREP_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 500;
 
 /// The `output_mode` of a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Mode {
     Content,
     Files,
@@ -110,11 +114,13 @@ impl Page {
     /// page, the line that says where to go on. `total` counts all entries.
     fn finish(
         mut self,
-        view: View,
+        args: &GrepArgs,
+        walk: &Walk,
         total: usize,
         total_line: Option<&str>,
         skipped: &str,
     ) -> String {
+        let view = args.view;
         let notice = if skipped.is_empty() {
             0
         } else {
@@ -126,8 +132,11 @@ impl Page {
         }
         loop {
             let next = view.offset + self.shown;
-            let more =
-                (next < total).then(|| model_text::grep_more(total - next, view.mode.unit(), next));
+            let more = (next < total).then(|| {
+                let count = args.cursor.is_none().then_some(total - next);
+                let cursor = walk.offer(next, self.max_chars);
+                model_text::grep_more(count, view.mode.unit(), next, cursor.as_deref())
+            });
             let total_line = total_line.map(str::to_owned);
             let mut end: Vec<String> = total_line.into_iter().chain(more).collect();
             let end_chars: usize = end.iter().map(|l| l.chars().count() + 1).sum();
@@ -198,7 +207,14 @@ impl Skipped {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn file_text(file: &Path) -> Result<String, Skip> {
+    #[cfg(test)]
+    FILE_READS.set(FILE_READS.get() + 1);
     let file = fs::File::open(file).map_err(Skip::Unreadable)?;
     let large = file.metadata().map_err(Skip::Unreadable)?.len() > MAX_GREP_FILE_BYTES;
     let limit = if large {
@@ -268,6 +284,9 @@ fn push_matches(
     let mut printed_to = skip.checked_sub(1).map_or(0, |last| matched[last] + 1);
     let mut first = true;
     for &m in &matched[skip..] {
+        if page.full {
+            break;
+        }
         let from = m.saturating_sub(context).max(printed_to);
         let to = (m + context).min(lines.len() - 1);
         if to < printed_to {
@@ -297,7 +316,7 @@ fn push_file(
         Mode::Files | Mode::Count => 1,
     };
     let skip = view.offset.saturating_sub(before);
-    if skip >= entries {
+    if skip >= entries || page.full {
         return entries;
     }
     match view.mode {
@@ -308,47 +327,141 @@ fn push_file(
     entries
 }
 
-/// The result of `grep` over `files` (each with the name it is shown by), in their order.
+struct Results {
+    page: Page,
+    walk: Walk,
+    total: usize,
+    matches: usize,
+    skipped: Skipped,
+}
+
+impl Results {
+    fn has_next(&self, view: View) -> bool {
+        self.page.full && self.total > view.offset + self.page.shown
+    }
+
+    /// After the page and its lookahead, only the exact totals matter.
+    fn count_rest(&mut self, mode: Mode, regex: &Regex, text: &str) {
+        let mut lines = text.split_terminator('\n');
+        if mode == Mode::Files {
+            self.total += usize::from(lines.any(|line| regex.is_match(line)));
+            return;
+        }
+        let count = lines.filter(|line| regex.is_match(line)).count();
+        self.matches += count;
+        self.total += if mode == Mode::Count {
+            usize::from(count > 0)
+        } else {
+            count
+        };
+    }
+
+    fn add(
+        &mut self,
+        view: View,
+        regex: &Regex,
+        index: usize,
+        name: &str,
+        text: &str,
+    ) -> Result<(), ToolOutput> {
+        if self.has_next(view) {
+            self.count_rest(view.mode, regex, text);
+            return Ok(());
+        }
+        let (lines, matched) = matches_in_file(view.mode, regex, text);
+        if matched.is_empty() {
+            return Ok(());
+        }
+        self.matches += matched.len();
+        let before = self.total;
+        let entries = push_file(&mut self.page, view, name, &lines, &matched, before);
+        self.total = before
+            .checked_add(entries)
+            .ok_or_else(|| ToolOutput::error(model_text::GREP_RESTART))?;
+        if self.total > view.offset {
+            self.walk.record(index, before, view.mode, text);
+        }
+        Ok(())
+    }
+
+    fn answer(self, args: &GrepArgs) -> ToolOutput {
+        let view = args.view;
+        let skipped = self.skipped;
+        let note = model_text::grep_skipped(skipped.large, skipped.unreadable, &skipped.names);
+        let finish = |line| self.page.finish(args, &self.walk, self.total, line, &note);
+        if self.total > 0 && view.offset >= self.total {
+            let past = model_text::grep_past_end(view.offset, self.total, view.mode.unit());
+            return ToolOutput::error(finish(Some(&past)));
+        }
+        let total_line = if args.cursor.is_some() {
+            Some(model_text::GREP_CONTINUED.to_owned())
+        } else if self.total == 0 {
+            Some(model_text::NO_MATCHES.to_owned())
+        } else {
+            (view.mode == Mode::Count).then(|| model_text::grep_total(self.matches, self.total))
+        };
+        ToolOutput::ok(finish(total_line.as_deref()))
+    }
+}
+
+/// The initial search computes exact totals and omissions. A continuation reads only
+/// through the next page and its first unprinted match. It makes no claims about other pages.
 pub(super) fn report(
     ctx: &ToolContext,
     regex: &Regex,
-    files: &[(PathBuf, String)],
-    view: View,
+    files: impl IntoIterator<Item = (PathBuf, String)>,
+    args: &GrepArgs,
     named: bool,
 ) -> ToolOutput {
-    let mut page = Page::new(ctx.limits.max_output_chars);
-    let mut skipped = Skipped::default();
-    // What `offset` counts, and the matching lines, of all files.
-    let (mut total, mut matches) = (0usize, 0usize);
-    for (file, name) in files {
+    let Some(start) = Start::parse(args) else {
+        return ToolOutput::error(model_text::GREP_RESTART);
+    };
+    let mut results = Results {
+        page: Page::new(ctx.limits.max_output_chars),
+        walk: Walk::new(args),
+        total: start.before,
+        matches: 0,
+        skipped: Skipped::default(),
+    };
+    let mut verified = args.cursor.is_none();
+    for (index, (file, name)) in files.into_iter().enumerate() {
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error(model_text::CANCELLED);
         }
-        let text = match file_text(file) {
+        let past_page = results.has_next(args.view);
+        results.walk.visit(index, &file, past_page);
+        if index < start.file {
+            continue;
+        }
+        let text = match file_text(&file) {
             Ok(text) => text,
-            Err(reason) if named => return reason.error(name),
+            Err(reason) if named => return reason.error(&name),
+            Err(_) if !verified => return ToolOutput::error(model_text::GREP_RESTART),
             Err(reason) => {
-                skipped.add(name, &reason);
+                results.skipped.add(&name, &reason);
                 continue;
             }
         };
-        let (lines, matched) = matches_in_file(view.mode, regex, &text);
-        if !matched.is_empty() {
-            matches += matched.len();
-            total += push_file(&mut page, view, name, &lines, &matched, total);
+        if let Err(error) = results.add(args.view, regex, index, &name, &text) {
+            return error;
+        }
+        if !verified {
+            if results.walk.token(args.view.offset) != args.cursor {
+                return ToolOutput::error(model_text::GREP_RESTART);
+            }
+            verified = true;
+        }
+        if args.cursor.is_some() && results.has_next(args.view) {
+            break;
         }
     }
-    let note = model_text::grep_skipped(skipped.large, skipped.unreadable, &skipped.names);
-    if total > 0 && view.offset >= total {
-        let past = model_text::grep_past_end(view.offset, total, view.mode.unit());
-        return ToolOutput::error(page.finish(view, total, Some(&past), &note));
+    if ctx.cancel.is_cancelled() {
+        return ToolOutput::error(model_text::CANCELLED);
     }
-    let total_line = if total == 0 {
-        Some(model_text::NO_MATCHES.to_owned())
-    } else {
-        (view.mode == Mode::Count).then(|| model_text::grep_total(matches, total))
-    };
-    ToolOutput::ok(page.finish(view, total, total_line.as_deref(), &note))
+    if !verified {
+        return ToolOutput::error(model_text::GREP_RESTART);
+    }
+    results.answer(args)
 }
 
 /// Only content pages need random access to the lines around a match.
@@ -373,12 +486,8 @@ mod tests {
         let ctx = ToolContext::new(root.clone(), root);
         let files = [(dir.path().join("gone"), "gone".to_owned())];
         let regex = Regex::new("hit").unwrap();
-        let view = View {
-            mode: Mode::Content,
-            offset: 0,
-            context: 0,
-        };
-        let result = report(&ctx, &regex, &files, view, false);
+        let args = super::super::search::grep_args(&serde_json::json!({"pattern":"hit"})).unwrap();
+        let result = report(&ctx, &regex, files, &args, false);
         assert!(
             result.text.contains("1 unreadable (gone)"),
             "{}",
