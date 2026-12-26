@@ -212,6 +212,9 @@ impl Call {
         let (hunks, rest) = split_diff(text);
         let path = self.path.as_ref().filter(|_| self.kind == EDIT);
         let Some(path) = path.filter(|_| !hunks.is_empty()) else {
+            if path.is_some() {
+                return vec![block(&fenced(&text.trim_end().replace("\r\n", "\n")))];
+            }
             return vec![block(&fenced(text.trim_end()))];
         };
         let path = path.to_string_lossy();
@@ -219,7 +222,9 @@ impl Call {
             let old = (!hunk.old.is_empty()).then_some(hunk.old.as_str());
             json!({"type": "diff", "path": path, "oldText": old, "newText": hunk.new})
         };
-        Self::with_notes(hunks.iter().map(diff).collect(), &hunks, &rest)
+        // A check may print CRLF even when its preview ends in the middle of a line.
+        let notes = rest.replace("\r\n", "\n");
+        Self::with_notes(hunks.iter().map(diff).collect(), &hunks, &notes)
     }
 
     /// An agent's question has no editor path. Keep the signed lines in the code block.
@@ -597,6 +602,24 @@ mod tests {
         assert!(
             approval_diff(&twice, 60, 6).contains(&String::from("Строк со скрытыми правками: 1"))
         );
+    }
+
+    #[test]
+    fn a_check_can_end_mid_line_after_windows_line_breaks() {
+        let call = Call {
+            kind: EDIT,
+            path: Some("f".into()),
+            ..Call::default()
+        };
+        let output = "@@ -1 +1 @@\n-a\n+b\ncheck\none\r\ntwo\r\nthree";
+        let blocks = call.content(output);
+        assert_eq!(blocks[1], block("```\ncheck\none\ntwo\nthree\n```"));
+        let empty = call.content("[new empty file]\ncheck\r\ndone");
+        assert_eq!(empty, [block("```\n[new empty file]\ncheck\ndone\n```")]);
+
+        let signed = "@@ -1 +1 @@\n-a\n+b\r\n\\ No newline at end of file";
+        let agent = Call::agent_edit(signed);
+        assert_eq!(agent.last(), Some(&block(&fenced(signed))));
     }
 
     #[test]

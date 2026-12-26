@@ -621,6 +621,7 @@ async fn a_checkout_can_restart_with_uniform_file_modes() {
     let repo = Repo::new();
     git(&repo.root, &["config", "core.filemode", "true"]);
     let (root, mark) = repo.half_made();
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o755)).unwrap();
     for name in [".git", "other"] {
         fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -628,6 +629,21 @@ async fn a_checkout_can_restart_with_uniform_file_modes() {
     assert!(!copy.exists() && !mark.exists());
     assert_eq!(fs::read(root.join("other")).unwrap(), b"original\n");
     assert!(root.join("src dir/code").is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn changing_the_mode_of_the_whole_copy_keeps_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let (root, mark) = repo.half_made();
+    for name in [".git", "other"] {
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let found = repo.look(&repo.root, "fix").await;
+    assert!(matches!(found, Err(Error::Unfinished(_))));
+    assert!(mark.exists() && root.join("other").is_file());
 }
 
 #[cfg(unix)]
