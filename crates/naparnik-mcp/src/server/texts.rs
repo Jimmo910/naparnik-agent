@@ -3,14 +3,18 @@
 
 use std::fmt::Display;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use naparnik_core::config::McpTransport;
 use naparnik_core::display::sanitize;
+use rmcp::service::ServiceError;
 
 use super::{Conn, MAX_RESTARTS, Server};
 use crate::launch::Problem;
 use crate::line::MAX_SAID_CHARS;
 use crate::{model_text, text};
+
+const PING_LIMIT: Duration = Duration::from_secs(2);
 
 impl Server {
     /// After a failed call: `(model, screen)` if the connection is gone. The server counts as crashed
@@ -26,26 +30,50 @@ impl Server {
             }
             _ => return None,
         }
-        Some(self.unavailable(model_text::CALL_LOST, text::CALL_LOST))
+        Some(self.call_lost())
     }
 
-    /// A descendant may keep the pipes open after the server exits. Check only after a timeout:
-    /// a launcher can exit while the server it started keeps answering.
-    pub(crate) async fn check_after_timeout(&self, connection: usize) {
+    /// An exited launcher may have left a working server on the pipes. Only a failed probe
+    /// of the same connection turns a timeout into a crash.
+    pub(crate) async fn check_after_timeout(&self, connection: usize) -> Option<(String, String)> {
         if !matches!(self.config.transport, McpTransport::Stdio { .. }) {
-            return;
+            return None;
+        }
+        let peer = {
+            let conn = self.conn.lock().await;
+            match &*conn {
+                Conn::Live(live) if live.id == connection && self.child_exited() => live.peer(),
+                _ => return None,
+            }
+        };
+        // Release the connection lock before waiting. Even "method not found" is a reply.
+        let reply = tokio::time::timeout(PING_LIMIT, peer.ping()).await;
+        if matches!(reply, Ok(Ok(_) | Err(ServiceError::McpError(_)))) {
+            return None;
         }
         let mut conn = self.conn.lock().await;
-        if matches!(&*conn, Conn::Live(live) if live.id == connection) && self.child_exited() {
-            self.mark_down(&mut conn);
+        if !matches!(&*conn, Conn::Live(live) if live.id == connection) {
+            return None;
         }
+        self.mark_down(&mut conn);
+        Some(self.call_lost())
+    }
+
+    fn call_lost(&self) -> (String, String) {
+        self.unavailable(model_text::CALL_LOST, text::CALL_LOST)
     }
 
     fn child_exited(&self) -> bool {
         let mut slot = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.guard
-            .as_mut()
-            .is_some_and(|guard| matches!(guard.child.try_wait(), Ok(Some(_))))
+        let Some(guard) = &mut slot.guard else {
+            return false;
+        };
+        // A Windows job can still be running after its original process has exited.
+        #[cfg(windows)]
+        let status = guard.child.inner_mut().try_wait();
+        #[cfg(not(windows))]
+        let status = guard.child.try_wait();
+        matches!(status, Ok(Some(_)))
     }
 
     /// `message` with every remembered secret value replaced by `***`.

@@ -184,6 +184,14 @@ pub(crate) fn restart_limit(max: usize) -> String {
     )
 }
 
+/// The individual request lost its reply. The server may still be available for other calls.
+pub(crate) fn lost_reply(server: &str, why: &str) -> String {
+    format!(
+        "{SERVER} {server} lost the connection during the call. Whether the call took effect is \
+         unknown. Check before repeating it. ({why})"
+    )
+}
+
 /// A call that got no answer in time.
 pub(crate) fn call_timeout(server: &str, secs: u64) -> String {
     format!("{SERVER} {server} did not answer in {secs} s; the request was cancelled")

@@ -304,8 +304,7 @@ async fn a_crashed_server_is_restarted_once_on_the_next_call() {
     manager.shutdown().await;
 }
 
-/// On Unix the sleeper inherits the pipes. On Windows it gets null streams instead.
-#[cfg(unix)]
+/// The sleeper keeps stdout open after the server exits, even on Windows where it has no stdin.
 #[tokio::test]
 async fn a_timeout_after_a_crash_restarts_the_server_on_the_next_call() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
@@ -319,9 +318,12 @@ async fn a_timeout_after_a_crash_restarts_the_server_on_the_next_call() {
     let out = call(&manager, &f.ctx(), "mcp__t__sleeper", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
     let sleeper: u32 = out.text.parse().unwrap();
+    assert!(alive(sleeper));
 
     let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert!(out.text.contains("unknown"), "{}", out.text);
+    assert!(out.display.as_deref().unwrap().contains("неизвестно"));
     assert_eq!(manager.status()[0].state, McpServerState::Crashed);
     let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
@@ -334,20 +336,29 @@ async fn a_timeout_after_a_crash_restarts_the_server_on_the_next_call() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_server_that_answers_after_its_launcher_exits_keeps_running() {
+async fn a_server_behind_an_exited_launcher_survives_a_slow_call() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     let f = Fixture::new();
     // Save stdin before the shell redirects it for the background command.
     let args = ["-c", r#"exec 3<&0; "$1" <&3 &"#, "sh", SERVER_EXE];
-    let config = command_server("t", "sh", &args, BTreeMap::new());
+    let mut config = command_server("t", "sh", &args, BTreeMap::new());
+    config.tool_timeout = Duration::from_secs(1);
     let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
     let launcher = manager.status()[0].pid.unwrap();
     wait_until("the launcher exited", || !alive(launcher)).await;
     let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
-    assert_ne!(out.text.parse::<u32>().unwrap(), launcher);
+    let server: u32 = out.text.parse().unwrap();
+    assert_ne!(server, launcher);
+    let slow = call(&manager, &f.ctx(), "mcp__t__slow", json!({"seconds": 30})).await;
+    assert_eq!(slow.status, ToolOutcome::Timeout, "{}", slow.text);
+    assert!(!slow.text.contains("unknown"), "{}", slow.text);
+    assert_eq!(manager.status()[0].state, McpServerState::Running);
+    let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    assert_eq!(out.text.parse::<u32>().unwrap(), server);
     assert_eq!(manager.status()[0].pid, Some(launcher));
     manager.shutdown().await;
 }

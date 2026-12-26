@@ -484,8 +484,7 @@ impl ServerHandler for ScriptedMcpServer {
     }
 }
 
-/// The child of the tool `sleeper`: `sleep`, on Windows (which has no such program) PowerShell. It
-/// gets no pipe of the server there: PowerShell would read the requests.
+/// The sleeper holds the server's stdout open. PowerShell must not read its requests on stdin.
 fn sleeper() -> std::process::Command {
     let windows = cfg!(windows);
     let mut command = std::process::Command::new(if windows { "powershell" } else { "sleep" });
@@ -498,7 +497,7 @@ fn sleeper() -> std::process::Command {
                 "Start-Sleep 300",
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::inherit())
             .stderr(Stdio::null());
     } else {
         command.arg("300");
