@@ -280,10 +280,17 @@ async fn an_unreachable_server_keeps_the_resumed_conversation_with_a_warning() {
 }
 
 #[tokio::test]
-async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
+async fn a_4xx_to_closing_restored_calls_drops_them_only_on_validation() {
     let script = ScriptedBackend::new();
+    let busy = || ApiError::Http {
+        status: 409,
+        error_type: Some("conflict".into()),
+        message: "busy".into(),
+    };
     script
         .expect_get_conversation(Ok(()))
+        .expect_send_err(busy())
+        .expect_send_err(busy())
         .expect_send_err(ApiError::Http {
             status: 422,
             error_type: Some("validation".into()),
@@ -293,6 +300,19 @@ async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
         .always_budget(Ok(budget()));
     let config = resumed_config(resume("conv-1", "a7", &[("c1", "edit_file")]));
     let (mut h, _) = start(script, config).await;
+
+    h.input("первый вопрос");
+    let events = h.turn().await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::Error {
+            kind: ErrorKind::Conflict,
+            ..
+        })
+    ));
+    let closing =
+        tool_msg("a7", vec![result("c1", ToolStatus::Rejected, Some(CLOSED))]).without_generation();
+    assert_eq!(h.sent(), [closing.clone(), closing.clone()]);
 
     h.input("дальше");
     let events = h.turn().await;
@@ -311,13 +331,10 @@ async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
         "{events:?}"
     );
     let sent = h.sent();
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[2], closing);
     assert_eq!(
-        sent[0],
-        tool_msg("a7", vec![result("c1", ToolStatus::Rejected, Some(CLOSED))]).without_generation()
-    );
-    assert_eq!(
-        sent[1],
+        sent[3],
         h.user(Some("a7"), &format!("{ENV}\n{NOTE}\n\nдальше"))
     );
 
@@ -325,13 +342,12 @@ async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
     h.script.expect_send(answer_under("a8", "u9", "a9"));
     h.input("ещё");
     h.turn().await;
-    assert_eq!(h.sent()[2], h.user(Some("a8"), "ещё"));
+    assert_eq!(h.sent()[4], h.user(Some("a8"), "ещё"));
     h.finish().await;
 }
 
 #[tokio::test]
-async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
-    // Calls left by an interrupt in this process are not "restored": a 422 ends the turn.
+async fn a_4xx_to_closing_calls_of_this_process_does_not_block_the_question() {
     let script = ScriptedBackend::new();
     script
         .expect_get_conversation(Ok(()))
@@ -350,7 +366,9 @@ async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
             status: 422,
             error_type: Some("validation".into()),
             message: "bad".into(),
-        });
+        })
+        .expect_send(answer_under("a8", "u9", "a9"))
+        .always_budget(Ok(budget()));
     let (mut h, _) = start(script, resumed_config(resume("conv-1", "a7", &[]))).await;
     h.input("дальше");
     h.until(|e| matches!(e, Event::ApprovalRequested { .. }))
@@ -361,15 +379,12 @@ async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
     h.input("снова");
     let events = h.turn().await;
     assert!(
-        matches!(
-            events.last(),
-            Some(Event::Error {
-                kind: ErrorKind::Validation,
-                ..
-            })
-        ),
-        "{events:?}"
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("bad")))
     );
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert_eq!(h.sent()[3], h.user(Some("a8"), "снова"));
     h.finish().await;
 }
 

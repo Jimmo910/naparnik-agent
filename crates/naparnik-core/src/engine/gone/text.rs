@@ -1,4 +1,10 @@
-//! What the user reads when the conversation is gone.
+//! What the user reads when the conversation is gone or the results are refused.
+
+pub(super) fn refused(error: &str) -> String {
+    format!(
+        "Сервис отклонил результаты инструментов. Отправляю сообщение без них. Причина отказа: {error}"
+    )
+}
 
 /// The user's message goes to a new conversation.
 pub(super) const REPLACED: &str = "диалог не найден на сервере, отправляю сообщение в новый: \

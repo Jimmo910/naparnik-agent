@@ -14,9 +14,12 @@ use crate::text;
 use crate::user_question::UserQuestion;
 
 /// A command from the front end.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
+    /// The reading displayed by `/budget`. Updates the gate and emits a status. Not journaled.
+    #[serde(skip)]
+    BudgetRead(naparnik_api::Budget),
     /// Before a [`Op::UserInput`] or [`Op::Btw`] with pasted text in it: the words of that message the
     /// user typed. Only they name resources (`@server:address`). Not journaled.
     Typed { words: String },

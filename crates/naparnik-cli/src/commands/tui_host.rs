@@ -9,6 +9,7 @@ use std::time::Duration;
 use naparnik_api::Client;
 use naparnik_core::config::SystemEnv;
 use naparnik_core::permissions::PathGuard;
+use naparnik_core::protocol::Op;
 use naparnik_core::server_offers::PromptText;
 use naparnik_core::session::list_sessions;
 use naparnik_core::slash::CopyWhat;
@@ -52,6 +53,7 @@ pub(super) fn tools_text(tools: &[String], server_auto_accept: &[String]) -> Str
 /// What the requests of one session need.
 pub(super) struct Host {
     client: Arc<Client>,
+    ops: UnboundedSender<Op>,
     /// The server a session deleted from `/resume` must be of.
     base_url: String,
     tools: Vec<String>,
@@ -123,6 +125,7 @@ impl Host {
         let config = &ctx.config;
         Self {
             client: Arc::clone(&session.client),
+            ops: session.handle.ops.clone(),
             base_url: config.settings.base_url.clone(),
             tools: session.tools.clone(),
             mcp: Arc::clone(&session.mcp),
@@ -281,7 +284,11 @@ impl Host {
     async fn answer(&mut self, request: HostRequest) -> HostReply {
         match request {
             HostRequest::Budget => match self.client.budget().await {
-                Ok(b) => HostReply::Text(budget::render(&b)),
+                Ok(b) => {
+                    let text = budget::render(&b);
+                    let _ = self.ops.send(Op::BudgetRead(b));
+                    HostReply::Text(text)
+                }
                 Err(e) => HostReply::Error(describe_api_error(&e)),
             },
             HostRequest::Tools => {

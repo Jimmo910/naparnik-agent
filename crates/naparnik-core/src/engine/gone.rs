@@ -3,13 +3,14 @@
 //! conversation, once. Results of tool calls cannot go there, the calls they answer are not in it:
 //! the turn ends, and the next message starts the new conversation.
 
+mod model_text;
 mod text;
 
 use std::sync::Arc;
 
-use naparnik_api::{ApiError, ErrorKind};
+use naparnik_api::{ApiError, ErrorKind, ToolStatus};
 
-use super::{State, Stop, already_closed};
+use super::{State, Stop};
 use crate::protocol::{Event, Op};
 use crate::refusal::Note;
 use crate::text::restored_calls_dropped;
@@ -17,6 +18,15 @@ use crate::text::restored_calls_dropped;
 /// The answer to a request of a conversation says that there is no such conversation.
 pub(super) fn is_gone(error: &ApiError) -> bool {
     error.status() == Some(404) && error.kind() == ErrorKind::NotFound
+}
+
+/// A validation refusal can mean the calls are already closed. Retrying the same body
+/// cannot fix it. A busy server, missing conversation or access refusal is different.
+fn already_closed(error: &ApiError) -> bool {
+    matches!(
+        (error.status(), error.kind()),
+        (Some(400 | 422), ErrorKind::Validation) | (Some(400), ErrorKind::Other)
+    )
 }
 
 impl State {
@@ -57,13 +67,7 @@ impl State {
         };
         if self.pending.is_some() {
             match self.close_pending(Note::NewInput).await {
-                Err(Stop::Api(e))
-                    if self.pending.as_ref().is_some_and(|p| p.restored) && already_closed(&e) =>
-                {
-                    self.reported.closed(self.pending.take());
-                    self.partial.clear();
-                    self.warn(restored_calls_dropped(&e.to_string()));
-                }
+                Err(Stop::Api(e)) if already_closed(&e) => self.drop_refused_calls(&e),
                 other => other?,
             }
         }
@@ -71,6 +75,37 @@ impl State {
             self.auto_compact(&conversation).await?;
         }
         Ok(conversation)
+    }
+
+    /// The service will mark unanswered calls ignored. Tell the model which ones had
+    /// results, even if the question itself has to be sent again later.
+    fn drop_refused_calls(&mut self, error: &ApiError) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let ran: Vec<_> = pending
+            .calls
+            .iter()
+            .filter_map(|call| self.partial.get(&call.id))
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    ToolStatus::Ok | ToolStatus::Error | ToolStatus::Timeout
+                )
+            })
+            .map(|r| r.tool_call_id.as_str())
+            .collect();
+        if !ran.is_empty() {
+            self.steer.refused = Some((pending.parent.clone(), model_text::ran(&ran.join(", "))));
+        }
+        let warning = if pending.restored {
+            restored_calls_dropped(&error.to_string())
+        } else {
+            text::refused(&error.to_string())
+        };
+        self.reported.closed(Some(pending));
+        self.partial.clear();
+        self.warn(warning);
     }
 
     async fn open_conversation(&mut self) -> Result<String, Stop> {

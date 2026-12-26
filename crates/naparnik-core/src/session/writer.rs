@@ -253,6 +253,7 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
                 })
             }
             Op::Typed { .. }
+            | Op::BudgetRead(_)
             | Op::Interrupt
             | Op::FinishAgents
             | Op::AgentsAsk

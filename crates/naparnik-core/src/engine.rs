@@ -28,17 +28,18 @@
 //!
 //! Auto-compaction ([`EngineConfig::compact`], `docs/NAPARNIK_API.md` §9): when the last
 //! [`Event::Usage`] shows `context_tokens / max_context >= auto_threshold`, the next input first
-//! compacts the conversation; inside a turn the same happens after a round's results were sent
-//! when the share reaches [`IN_TURN_COMPACT_THRESHOLD`] (or `auto_threshold` if higher) and the
-//! model asked for more calls. After any compaction the leaf stays, the preamble is due again
+//! compacts the conversation. Before each round of tool calls, including the first, the same
+//! happens when the share reaches [`IN_TURN_COMPACT_THRESHOLD`] (or `auto_threshold` if higher).
+//! After any compaction the leaf stays, the preamble is due again
 //! (with the last plan, if any) and the read tracker is emptied. A compaction (of any outcome)
 //! holds auto-compaction back (both checks, between turns and in a turn) until a usage report
 //! since it showed the context below the threshold of the check, or at least
 //! [`COMPACT_REGROWTH`] of `max_context` added on top of the size after the compaction (or
 //! [`Op::NewConversation`]): a compaction that did not shrink the context is not repeated every
-//! round. `compact_limited` and a failed auto-compaction warn once per conversation.
+//! round. Quota and access refusals stop the turn. `compact_limited` and other recoverable
+//! failures warn once per conversation.
 //!
-//! Budget ([`EngineConfig::budget`]): every fetched budget warns once per limit and session when
+//! Budget ([`EngineConfig::budget`]): the engine's own checks warn once per limit and session when
 //! the limit's use reaches `warn_percent`. When the last known use of a limit is at or above
 //! `stop_percent`, the next turn first asks [`ApprovalKind::ContinueTurn`] (a refusal ends it
 //! with [`Event::TurnInterrupted`], nothing is sent); without an interface it ends with
@@ -46,7 +47,8 @@
 //! exit code 3), unless [`EngineConfig::ignore_budget`]. Each completed turn ends with
 //! [`Event::Budget`] (if fetched), [`Event::Status`], then [`Event::TurnCompleted`]. The event
 //! says how much each limit grew since the reading before it ([`crate::limit_growth`]); a new
-//! conversation keeps that reading, as the limits belong to the key.
+//! conversation keeps that reading, as the limits belong to the key. [`Op::BudgetRead`] updates
+//! the reading and status between checks.
 
 mod added_dirs;
 mod agent_answers;
@@ -75,7 +77,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use naparnik_api::{
     ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, EventStream,
-    OutgoingMessage, Role, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
+    OutgoingMessage, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -382,7 +384,7 @@ struct Pending {
     /// commands did run): they are sent when the calls are closed, not replaced by `rejected`.
     done: HashMap<String, ToolContent>,
     /// Restored from the journal on resume: the server may have closed them already (the
-    /// journal can lag behind it), so a 4xx answer to their closing drops them.
+    /// journal can lag behind it).
     restored: bool,
 }
 
@@ -561,6 +563,7 @@ impl State {
             && let Some(op) = self.next_op().await
         {
             match op {
+                Op::BudgetRead(budget) => self.budget_read(budget),
                 Op::Typed { words } => {
                     self.steer.typed = Some(words);
                     continue;
@@ -683,6 +686,10 @@ impl State {
                 true
             }
             Some(Op::Interrupt) => true,
+            Some(Op::BudgetRead(budget)) => {
+                self.budget_read(budget);
+                false
+            }
             Some(Op::SetMode { mode }) => {
                 self.change_mode(mode);
                 self.sync_state();
@@ -818,6 +825,11 @@ impl State {
         let max_rounds = self.max_rounds();
         let mut rounds = 0u32;
         while let Some(pending) = self.pending.clone() {
+            // Compaction keeps the unanswered calls on the same leaf (API §9).
+            let in_turn = IN_TURN_COMPACT_THRESHOLD.max(self.config.compact.auto_threshold.get());
+            if self.compact_due(in_turn) {
+                self.auto_compact(conversation).await?;
+            }
             if rounds >= max_rounds {
                 let go_on = if self.config.non_interactive {
                     self.warn(text::round_limit(max_rounds));
@@ -849,14 +861,6 @@ impl State {
             self.answer_calls(conversation, pending.parent, results)
                 .await?;
             rounds += 1;
-            // The leaf is now an assistant message with unanswered calls. Compacting there is
-            // safe: the server answers `compact_finished` and then takes the `role: tool` answer
-            // under the same parent (probe of 18.12, `docs/NAPARNIK_API.md` §9, "Сжатие при
-            // неотвеченном вызове").
-            let in_turn = IN_TURN_COMPACT_THRESHOLD.max(self.config.compact.auto_threshold.get());
-            if self.pending.is_some() && self.compact_due(in_turn) {
-                self.auto_compact(conversation).await?;
-            }
         }
         Ok(())
     }
@@ -893,8 +897,7 @@ impl State {
         hold.low = Some(hold.low.map_or(used, |low| low.min(used)));
     }
 
-    /// A failed auto-compaction is a warning (once per conversation); the turn goes on, unless the
-    /// conversation is [gone].
+    /// Only recoverable failures let the turn continue with a warning.
     async fn auto_compact(&mut self, conversation: &str) -> Result<(), Stop> {
         match self.compact_now(conversation, "").await {
             Ok(limited) => {
@@ -904,7 +907,7 @@ impl State {
                 }
                 Ok(())
             }
-            Err(Stop::Api(e)) if !gone::is_gone(&e) => {
+            Err(Stop::Api(e)) if can_skip_compaction(&e) => {
                 self.last_usage = None;
                 if !self.compact_failed_warned {
                     self.compact_failed_warned = true;
@@ -924,7 +927,6 @@ impl State {
         message: OutgoingMessage,
         interruptible: bool,
     ) -> Result<(), Stop> {
-        let is_user = message.role == Role::User;
         let mut sent = recover::Sent::new(&message);
         let send = send_with_retry(
             Arc::clone(&self.backend),
@@ -937,21 +939,13 @@ impl State {
         } else {
             send.await?
         };
-        // The server took the message: it answers the pending calls (or follows their closing).
-        // Saved at once, so a kill while the model thinks does not leave stale pending calls.
-        self.reported.closed(self.pending.take());
-        if is_user {
-            self.preamble_due = false;
-            self.refresh_note = None;
-            self.prefix_taken();
-            self.config.background.message_arrived();
-            self.user_context.clear();
-            self.steered();
+        // A server tool can keep running even if we never see its first event.
+        if sent.accepts_calls() {
+            self.commit_message(&mut sent);
         }
-        self.sync_state();
         loop {
             let item = if interruptible {
-                self.race_answer(stream.next(), &sent).await?
+                self.after_headers(stream.next(), &mut sent).await?
             } else {
                 stream.next().await
             };
@@ -961,6 +955,7 @@ impl State {
                     return Ok(());
                 }
                 Some(Ok(event)) => {
+                    self.commit_message(&mut sent);
                     sent.note(&event);
                     self.on_stream_event(self.tools.with_real_names(event));
                 }
@@ -1198,6 +1193,11 @@ impl State {
         self.last_budget = Some(budget);
     }
 
+    fn budget_read(&mut self, budget: Budget) {
+        self.last_budget = Some(budget);
+        self.emit_status();
+    }
+
     /// Whether the turn may start: the stop threshold of the budget (see the module docs).
     async fn budget_gate(&mut self) -> Result<Gate, Stop> {
         if self.config.ignore_budget || self.closing {
@@ -1327,23 +1327,15 @@ async fn send_with_retry(
     }
 }
 
-/// A 4xx answer that says the request itself was not accepted (not the key, the budget, the
-/// access or the rate): for the closing of restored calls it means they were closed already.
-fn already_closed(error: &ApiError) -> bool {
-    matches!(
-        error,
-        ApiError::Http {
-            status: 400..=499,
-            ..
-        }
-    ) && !matches!(
-        error.kind(),
-        ErrorKind::Unauthorized
-            | ErrorKind::BudgetExceeded
-            | ErrorKind::NoActiveTariff
-            | ErrorKind::AccessDenied
-            | ErrorKind::RateLimited
-    )
+fn can_skip_compaction(error: &ApiError) -> bool {
+    !gone::is_gone(error)
+        && !matches!(
+            error.kind(),
+            ErrorKind::Unauthorized
+                | ErrorKind::BudgetExceeded
+                | ErrorKind::NoActiveTariff
+                | ErrorKind::AccessDenied
+        )
 }
 
 /// What [`State::budget_gate`] decided.

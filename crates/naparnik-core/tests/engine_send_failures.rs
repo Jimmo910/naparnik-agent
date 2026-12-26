@@ -114,6 +114,49 @@ async fn results_computed_before_a_failed_send_go_with_the_next_input() {
 }
 
 #[tokio::test]
+async fn refused_results_are_named_in_the_question_until_it_gets_through() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(calls_stream(
+            "u1",
+            "a1",
+            &[("edit-9", "edit_file", r#"{"path":"a.txt"}"#)],
+        ))
+        .expect_send_err(server_error())
+        .expect_send_err(ApiError::Http {
+            status: 400,
+            error_type: None,
+            message: "invalid result".into(),
+        })
+        .expect_send_err(server_error())
+        .expect_send(answer_under("u2", "a1", "a2"))
+        .expect_send(answer_under("u3", "a2", "a3"))
+        .always_budget(Ok(budget()));
+    let log = Log::default();
+    let mut h = Harness::start(
+        script,
+        tools(&log),
+        policy(PermissionMode::FullAuto),
+        config(),
+    )
+    .await;
+    for input in ["поправь", "дальше", "дальше", "ещё"] {
+        h.input(input);
+        h.turn().await;
+    }
+    let sent = h.sent();
+    assert_eq!(sent[3], sent[4]);
+    let naparnik_api::OutgoingContent::Text(text) = &sent[4].content else {
+        panic!("expected a question");
+    };
+    assert!(text.contains("ran") && text.contains("edit-9") && text.ends_with("дальше"));
+    assert_eq!(sent[5], h.user(Some("a2"), "ещё"));
+    assert_eq!(log.lines().len(), 2);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn failed_close_after_an_interrupt_is_a_warning_and_one_turn_interrupted() {
     let script = ScriptedBackend::new();
     script
