@@ -33,10 +33,21 @@ fn as_written(file: &Path, project: &Path, root: &Path) -> PathBuf {
             Component::ParentDir => {
                 path.pop();
             }
+            #[cfg(windows)]
+            Component::Normal(name) => path.push(windows_name(name)),
             _ => path.push(part),
         }
     }
     path
+}
+
+/// Match the component spelling used by `resolve_opened` before it follows links.
+#[cfg(windows)]
+fn windows_name(typed: &std::ffi::OsStr) -> &std::ffi::OsStr {
+    let file = typed.to_str().and_then(|name| name.split(':').next());
+    let name = file.map(|name| name.trim_end_matches(['.', ' ']));
+    name.filter(|name| !name.is_empty())
+        .map_or(typed, std::ffi::OsStr::new)
 }
 
 impl State {
