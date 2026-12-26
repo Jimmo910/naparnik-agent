@@ -42,9 +42,9 @@ pub(crate) fn no_worktree(error: &Error) -> String {
             format!("ветка {branch} уже есть, а копии с таким именем нет; выберите другое имя")
         }
         Error::Unfinished(dir) => format!(
-            "копия {} осталась недоделанной после прерванного запуска, и программа её не трогает: в ней \
-             ваши файлы или вы запустили программу из неё. Сохраните файлы и удалите копию \
-             (git worktree remove --force) или выберите другое имя",
+            "после прерванного запуска Напарник оставил недоделанную копию {}. В ней могут быть \
+             ваши файлы или подмодули. Копия остаётся и при запуске из неё. Выберите другое имя \
+             или сохраните свою работу и удалите копию командой git worktree remove --force",
             shown(dir)
         ),
         Error::Changed => "в ней только что появились изменения".to_owned(),
@@ -275,6 +275,10 @@ pub(super) fn busy(name: &str, why: &str) -> String {
 
 pub(super) fn making(root: &Path, branch: &str) -> String {
     format!("Создаю рабочую копию {} на ветке {branch}", shown(root))
+}
+
+pub(super) fn reused(branch: &str, commit: &str) -> String {
+    format!("Рабочая копия на сохранённой ветке {branch}, коммит {commit}")
 }
 
 pub(super) fn again(root: &Path) -> String {

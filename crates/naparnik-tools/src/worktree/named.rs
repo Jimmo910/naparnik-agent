@@ -217,6 +217,17 @@ pub(super) async fn open_copy<'a>(
     Ok(git)
 }
 
+/// A temporary index has no file times, so checking the copy can read the whole checkout.
+pub(super) async fn open_unfinished<'a>(
+    program: &Program,
+    root: &Path,
+    cancel: &'a CancellationToken,
+) -> Result<Git<'a>> {
+    let mut git = open_copy(program, root, cancel).await?;
+    git.timeout = TIMEOUT;
+    Ok(git)
+}
+
 /// Whether Git does not show the changes of a file, by its line of `ls-files -v --stage`: a small
 /// letter is assume-unchanged, `S` skip-worktree. Without the file (a sparse checkout) nothing can
 /// be lost.

@@ -415,6 +415,14 @@ async fn a_file_in_the_data_of_the_program_is_not_included() {
 }
 
 #[test]
+fn an_unfinished_copy_names_the_directory_and_warns_about_submodules() {
+    let message = text::no_worktree(&Error::Unfinished("copies/fix".into()));
+    for part in ["copies/fix", "подмодули", "сохраните свою работу"] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+#[test]
 fn a_refusal_of_many_includes_names_the_limits() {
     let message = text::no_worktree(&Error::Settings(SettingsError::ManyIncludes));
     for part in ["(include)", "16 подключений", "10 уровней", "4096 байт"] {

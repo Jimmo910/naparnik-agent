@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Git, Named, Program, TIMEOUT, open_copy, reference, tip};
+use super::{Git, Named, Program, TIMEOUT, open_unfinished, reference, tip};
 use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration, utf8};
 
 /// Git that was cancelled dies in the background.
@@ -68,7 +68,12 @@ fn no_checkout_files(root: &Path, cleanup: Cleanup) -> std::io::Result<bool> {
 /// Git writes the index after the files: they are compared by an index made for that.
 async fn check_files(program: &Program, root: &Path) -> Result<bool> {
     let cancel = CancellationToken::new();
-    let mut git = open_copy(program, root, &cancel).await?;
+    let mut git = open_unfinished(program, root, &cancel).await?;
+    // Status below cannot see work inside an initialized submodule.
+    let own_dir = git.line(&["rev-parse", "--absolute-git-dir"]).await?;
+    if Path::new(&own_dir).join("modules").try_exists()? {
+        return Ok(false);
+    }
     // A user may have staged a version no longer in the working file, or reset a commit.
     let staged = [
         "diff",
@@ -121,16 +126,16 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
         let Some(path) = entry.strip_prefix(b" M ") else {
             return Ok(false);
         };
-        if !partial_file(&git, utf8(path)?).await? {
+        if !matches_checkout(&git, utf8(path)?).await? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// The checkout may stop between creating a file and writing its last byte.
-/// Compare working-tree bytes, including Git's end-of-line conversion.
-async fn partial_file(git: &Git<'_>, path: &str) -> Result<bool> {
+/// A checkout can stop at any byte. Even a complete file can appear modified when
+/// the blob predates the repository's line ending rules.
+async fn matches_checkout(git: &Git<'_>, path: &str) -> Result<bool> {
     let file = git.root.join(path);
     let meta = file.symlink_metadata()?;
     if !meta.is_file() {
@@ -141,25 +146,31 @@ async fn partial_file(git: &Git<'_>, path: &str) -> Result<bool> {
     }
     let object = format!("HEAD:{path}");
     let expected = git.run(&["cat-file", "--filters", &object]).await?;
-    if meta.len() >= expected.len() as u64 {
+    if meta.len() > expected.len() as u64 {
         return Ok(false);
     }
     let written = tokio::task::spawn_blocking(move || fs::read(file))
         .await
         .map_err(std::io::Error::other)??;
-    Ok(written.len() < expected.len() && expected.starts_with(&written))
+    Ok(expected.starts_with(&written))
 }
 
 impl Named {
     /// Makes the copy unless it is there. `stop` (Ctrl+C) interrupts it; like a failure it leaves
     /// nothing, or the mark for the next start.
     pub async fn make(&self, stop: impl Future<Output = ()>) -> Result<()> {
+        self.make_with_report(stop).await.map(|_| ())
+    }
+
+    /// Like [`Self::make`], returning the commit checked out if a saved branch was reused.
+    pub async fn make_with_report(&self, stop: impl Future<Output = ()>) -> Result<Option<String>> {
         if self.exists {
-            return Ok(make_project(&self.root, &self.relative)?);
+            make_project(&self.root, &self.relative)?;
+            return Ok(None);
         }
         let reuse = self.clear(Cleanup::Restart).await?;
         let cancel = CancellationToken::new();
-        let mut made = {
+        let made = {
             let mut making = pin!(self.create(&cancel, reuse));
             tokio::select! {
                 biased;
@@ -172,9 +183,10 @@ impl Named {
                 made = &mut making => made,
             }
         };
-        if made.is_ok() {
-            made = self.remove_mark().await;
-        }
+        let made = match made {
+            Ok(commit) => self.remove_mark().await.map(|()| commit),
+            Err(error) => Err(error),
+        };
         if made.is_err() {
             let _ = self.clear(Cleanup::Interrupted).await;
         }
@@ -199,7 +211,7 @@ impl Named {
 
     /// Only the checkout can be cancelled: of the short steps before it one has to know whether
     /// they were done.
-    async fn create(&self, cancel: &CancellationToken, reuse: bool) -> Result<()> {
+    async fn create(&self, cancel: &CancellationToken, reuse: bool) -> Result<Option<String>> {
         let to_the_end = CancellationToken::new();
         let git = self.source(&to_the_end).await?;
         let head = self.head.as_str();
@@ -218,7 +230,14 @@ impl Named {
         let mut copy = Git::open_new(&git.program, &self.root, cancel).await?;
         copy.timeout = TIMEOUT;
         copy.run(&["reset", "--hard", "--quiet"]).await?;
-        Ok(make_project(&self.root, &self.relative)?)
+        make_project(&self.root, &self.relative)?;
+        if reuse {
+            return copy
+                .line(&["rev-parse", "--verify", "HEAD"])
+                .await
+                .map(Some);
+        }
+        Ok(None)
     }
 
     /// `--force`: also in place of a registration whose directory is gone.
@@ -265,7 +284,7 @@ impl Named {
     /// Check the tip and the branch log against live refs, even if the directory has disappeared.
     pub(super) async fn can_drop_branch(&self, original: &Git<'_>, tip: &str) -> Result<bool> {
         let log = match original.reflog(&reference(&self.branch)).await {
-            Err(Error::NoReflog) => return Ok(false),
+            Err(Error::NoReflog) => Vec::new(),
             result => result?,
         };
         let own = format!("--exclude={}", self.branch);

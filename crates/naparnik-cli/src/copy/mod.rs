@@ -186,9 +186,13 @@ impl SessionCopy {
                 warn(&text::many_files(tree.tracked));
             }
         }
-        tree.make(signals::pressed(None))
+        if let Some(commit) = tree
+            .make_with_report(signals::pressed(None))
             .await
-            .map_err(|e| refused(&e))?;
+            .map_err(|e| refused(&e))?
+        {
+            eprintln!("{}", text::reused(tree.branch(), &commit));
+        }
         Ok(Self {
             name,
             tree,

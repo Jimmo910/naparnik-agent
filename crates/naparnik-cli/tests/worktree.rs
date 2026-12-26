@@ -190,6 +190,33 @@ fn a_trusted_project_is_worked_on_in_its_copy() {
 }
 
 #[test]
+fn a_restart_names_the_kept_branch_and_the_commit_it_checked_out() {
+    let place = Place::new();
+    let project = place.project();
+    let args = ["--worktree", "fix", "Привет"];
+    place.expect_answer();
+    let first = stderr(&place.exec(&args), 0);
+    assert!(!first.contains("сохранённой ветке"), "{first}");
+
+    let root = place.copy("fix");
+    let start = git(&project, &["rev-parse", "HEAD"]);
+    let start = start.trim();
+    std::fs::write(root.with_file_name(".fix.making"), start).unwrap();
+    let branch = "naparnik/fix";
+    let path = root.to_str().unwrap();
+    git(&project, &["worktree", "add", "-q", "-b", branch, path]);
+    git(&project, &["commit", "--amend", "-qm", "rewritten"]);
+    assert_ne!(git(&project, &["rev-parse", "HEAD"]).trim(), start);
+
+    place.expect_answer();
+    let second = stderr(&place.exec(&args), 0);
+    let notice = format!("на сохранённой ветке {branch}, коммит {start}");
+    assert_eq!(second.matches(&notice).count(), 1, "{second}");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]).trim(), start);
+    place.server.verify();
+}
+
+#[test]
 fn an_untrusted_project_is_not_trusted_in_its_copy_and_no_work_leaves_no_copy() {
     let place = Place::new();
     place.expect_write("rejected");

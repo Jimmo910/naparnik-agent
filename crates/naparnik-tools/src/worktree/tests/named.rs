@@ -578,6 +578,38 @@ async fn a_checkout_interrupted_mid_file_frees_the_name() {
 }
 
 #[tokio::test]
+async fn a_complete_crlf_file_reported_as_modified_frees_the_name() {
+    let repo = Repo::new();
+    // The blob already has CRLF before the project asks Git to convert it.
+    let attributes = "crlf text eol=crlf\n";
+    fs::write(repo.root.join(".gitattributes"), attributes).unwrap();
+    git(&repo.root, &["add", ".gitattributes"]);
+    git(&repo.root, &["commit", "-qm", "convert line endings"]);
+    let (root, mark) = repo.half_made();
+    fs::write(root.join(".gitattributes"), attributes).unwrap();
+    fs::write(root.join("crlf"), b"one\r\ntwo\r\n").unwrap();
+    git(&root, &["read-tree", "HEAD"]);
+    let status = git(&root, &["status", "--porcelain", "-z", "--", "crlf"]);
+    assert_eq!(status, b" M crlf\0");
+
+    let copy = repo.named(&repo.root).await;
+    assert!(!copy.exists() && !mark.exists());
+    assert_eq!(fs::read(root.join("crlf")).unwrap(), b"one\r\ntwo\r\n");
+    assert!(root.join("src dir/code").is_file());
+}
+
+#[tokio::test]
+async fn checking_an_interrupted_checkout_has_the_full_checkout_timeout() {
+    let repo = Repo::new();
+    let (root, _) = repo.half_made();
+    let program = super::super::git::program(&repo.root, &Closed::default()).unwrap();
+    let git = super::super::named::open_unfinished(&program, &root, &repo.token)
+        .await
+        .unwrap();
+    assert_eq!(git.timeout, Duration::from_secs(30 * 60));
+}
+
+#[tokio::test]
 async fn a_partial_checkout_uses_the_bytes_git_writes_and_rechecks_before_removal() {
     let repo = Repo::new();
     fs::write(repo.root.join(".gitattributes"), "other text eol=crlf\n").unwrap();
@@ -621,11 +653,28 @@ async fn a_partial_checkout_can_restart_with_reflogs_disabled() {
     git(&repo.root, &["config", "core.logAllRefUpdates", "false"]);
     let (root, mark) = repo.half_made();
     fs::write(root.join("other"), "ori").unwrap();
+    git(&repo.root, &["commit", "-qm", "newer", "--allow-empty"]);
     let copy = repo.named(&repo.root).await;
     assert!(!mark.exists());
+    assert_eq!(repo.commit(copy.branch()), repo.commit("HEAD"));
     assert_eq!(fs::read(root.join("other")).unwrap(), b"original\n");
     assert!(matches!(copy.remove().await, Err(Error::NoReflog)));
     assert!(root.is_dir() && repo.has_branch());
+}
+
+#[tokio::test]
+async fn a_branch_without_a_log_still_protects_its_only_commit() {
+    let repo = Repo::new();
+    git(&repo.root, &["config", "core.logAllRefUpdates", "false"]);
+    git(&repo.root, &["commit", "-qm", "keep", "--allow-empty"]);
+    let start = repo.commit("HEAD");
+    let (_, mark) = repo.half_made();
+    git(&repo.root, &["reset", "--hard", "HEAD~1"]);
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    let kept = copy.make_with_report(pending()).await.unwrap();
+    assert_eq!(kept.as_ref(), Some(&start));
+    assert_eq!(repo.commit(copy.branch()), start);
+    assert!(!mark.exists());
 }
 
 #[tokio::test]
