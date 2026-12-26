@@ -94,6 +94,13 @@ fn values_never_become_tool_calls() {
     assert!(text.contains("\"path\":\"b.bsl\""), "{text}");
 }
 
+#[test]
+fn a_trailing_double_dash_stays_in_the_skill_message() {
+    let (params, rest) = parse_params("x=one -- explain git diff --").unwrap();
+    assert_eq!(params, BTreeMap::from([("x".to_owned(), "one".to_owned())]));
+    assert_eq!(rest, "explain git diff --");
+}
+
 /// Text before ` -- ` that is not `key=value;...` is an error naming the piece; without
 /// ` -- ` the old rule stays (all pieces valid: parameters, otherwise the whole text).
 #[test]
@@ -125,6 +132,22 @@ fn bad_parameters_are_an_error() {
         }
     );
     assert!(err.to_string().contains("\"строка\""), "{err}");
+}
+
+#[tokio::test]
+async fn the_skill_tool_keeps_double_dashes_inside_parameter_values() {
+    use crate::tool::{Tool, ToolContext, ToolOutcome};
+    let f = Fixture::new();
+    write(
+        &f.dir(Level::User).join("skills/v/SKILL.md"),
+        "${text} (line ${line})",
+    );
+    let tool = SkillTool::new(std::sync::Arc::new(f.load()));
+    let ctx = ToolContext::new(f.project.clone(), f.project.clone());
+    let args = json!({"id": "v", "params": "text=Fix login -- urgent;line=7"});
+    let out = tool.run(args, &ctx).await;
+    assert_eq!(out.status, ToolOutcome::Ok);
+    assert_eq!(out.text, "Fix login -- urgent (line 7)");
 }
 
 /// The same for the model: a bad `params` string of the `skill` tool is an error, not ignored.

@@ -1292,16 +1292,16 @@ impl State {
     async fn compact_now(&mut self, conversation: &str, instruction: &str) -> Result<bool, Stop> {
         let started = self.last_usage.map_or(0, |(used, _)| used);
         let backend = Arc::clone(&self.backend);
-        let conversation = conversation.to_owned();
-        let instruction = instruction.to_owned();
-        let compact = async move { backend.compact(&conversation, &instruction).await };
-        let answer = self.race(compact).await;
+        let answer = self.race(backend.compact(conversation, instruction)).await;
         self.compact_hold = Some(CompactHold {
             base: started,
             measured: false,
             low: None,
         });
-        if answer.is_err() {
+        if matches!(
+            answer,
+            Err(_) | Ok(Err(ApiError::Timeout { .. } | ApiError::Network { .. }))
+        ) {
             // The server may have compacted already: refresh as after a compaction.
             self.after_compaction();
         }

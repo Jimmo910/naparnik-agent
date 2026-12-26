@@ -1,8 +1,8 @@
 //! The lines the user sent, kept between sessions: one file per project in the data directory,
 //! named by the hash of the project path like the personal rules file. One JSON object a line,
-//! oldest first. The file is written anew and renamed over the old one under a lock, so two
-//! sessions of a project neither damage it nor lose each other's lines. On Unix only the user
-//! reads it (0600). A line that looks like it holds a secret, or starts with a space, is not kept.
+//! oldest first. A lock serializes rewrites across sessions. If the lock stays busy for about
+//! a second, the new line stays only in the current session. On Unix only the user reads the
+//! file (0600). A line that looks like it holds a secret, or starts with a space, is not kept.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};

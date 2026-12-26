@@ -168,6 +168,15 @@ impl SignedInClient {
         }
     }
 
+    /// Without a challenge header `rmcp` gives the HTTP status followed by the server's text.
+    pub(crate) fn is_401(error: &StreamableHttpError<reqwest::Error>) -> bool {
+        match error {
+            StreamableHttpError::AuthRequired(_) => true,
+            StreamableHttpError::UnexpectedServerResponse(answer) => answer.starts_with("HTTP 401"),
+            _ => false,
+        }
+    }
+
     /// The answer to the request `call` makes with a token. Refused, it is made again with a renewed one,
     /// and once more if that has been replaced meanwhile too. A refusal after that is one of the sign-in.
     async fn request<T, F>(&self, call: impl Fn(Option<String>) -> F + Send + Sync) -> Answer<T>
@@ -178,10 +187,12 @@ impl SignedInClient {
         let mut token = self.token(None, true).await?;
         let mut answer = call(token.clone()).await;
         for may_renew in [true, false] {
-            let (Some(refused), Err(StreamableHttpError::AuthRequired(_))) = (&token, &answer)
-            else {
+            let (Some(refused), Err(error)) = (&token, &answer) else {
                 break;
             };
+            if !Self::is_401(error) {
+                break;
+            }
             let next = self.token(Some(refused), may_renew).await?;
             if next.is_none() || next == token {
                 break;
