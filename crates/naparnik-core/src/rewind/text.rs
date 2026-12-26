@@ -13,6 +13,7 @@ pub(crate) const REWIND_BUSY: &str = "вернуться к прежнему с�
 pub(crate) const REWIND_LINK: &str = "путь теперь ведёт через ссылку";
 pub(crate) const REWIND_SECRET: &str = "файл с секретами";
 pub(crate) const REWIND_CHANGED: &str = "файл снова изменился";
+pub(crate) const REWIND_UNVERIFIED: &str = "не удалось проверить содержимое файла";
 pub(crate) const REWIND_NO_COPY: &str = "нет сохранённой копии";
 
 pub(crate) fn rewind_more(count: usize) -> String {

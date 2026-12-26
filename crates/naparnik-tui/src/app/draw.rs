@@ -88,7 +88,8 @@ fn dialog_lines(app: &App, area: Rect, room: u16) -> Vec<Line<'static>> {
         return list.lines(width, theme, &app.removing);
     }
     if app.rewind.is_open() {
-        return app.rewind.lines(width, theme);
+        let rows = usize::from(area.height.saturating_sub(1));
+        return app.rewind.lines(width, theme, rows);
     }
     if let Some(view) = &app.diff {
         // The whole area but the status line.

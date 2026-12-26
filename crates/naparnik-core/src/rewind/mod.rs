@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 pub use backups::{BACKUPS_EXT, Backups, MAX_FILE_BYTES, MAX_SESSION_BYTES, NotRestored};
 
 use crate::prompts::shown;
-use crate::protocol::{Event, Op};
+use crate::protocol::{CallStatus, Event, Op};
 use crate::session::JournalRecord;
 
 /// What a file is like at some moment.
@@ -131,7 +131,21 @@ pub fn points(records: &[JournalRecord]) -> Vec<Point> {
                     if let Mark::Point(place) = mark {
                         point.place = place.clone();
                     }
-                    point.changed = turn.see(mark);
+                    turn.see(mark);
+                    point.changed = turn.changed();
+                }
+            }
+            JournalRecord::Event {
+                event:
+                    Event::ToolCallFinished {
+                        status: CallStatus::Error,
+                        ..
+                    },
+                ..
+            } => {
+                if let (Some(turn), Some(point)) = (&mut turn, points.last_mut()) {
+                    turn.failed();
+                    point.changed = turn.changed();
                 }
             }
             JournalRecord::Op {
@@ -191,8 +205,7 @@ impl<'a> Sent<'a> {
 struct Turn<'a>(BTreeMap<&'a Path, (&'a FileState, Option<&'a FileState>)>);
 
 impl<'a> Turn<'a> {
-    /// How many files are changed so far.
-    fn see(&mut self, mark: &'a Mark) -> usize {
+    fn see(&mut self, mark: &'a Mark) {
         match mark {
             Mark::Before { path, state } => {
                 self.0.entry(path).or_insert((state, None));
@@ -204,8 +217,16 @@ impl<'a> Turn<'a> {
             }
             Mark::Point(_) => {}
         }
-        let changed = self.0.values().filter(|(b, a)| *a != Some(*b));
-        changed.count()
+    }
+
+    /// Edits run in order. A reported failure leaves only confirmed changes (including
+    /// partial patches). A journal interrupted before the result still counts the attempt.
+    fn failed(&mut self) {
+        self.0.retain(|_, (_, after)| after.is_some());
+    }
+
+    fn changed(&self) -> usize {
+        self.0.values().filter(|(b, a)| *a != Some(*b)).count()
     }
 }
 
@@ -229,6 +250,7 @@ pub fn plan(
     let mut sent = Sent::default();
     let mut since = false;
     let mut then: BTreeMap<&Path, &FileState> = BTreeMap::new();
+    let mut last: BTreeMap<&Path, &FileState> = BTreeMap::new();
     let mut written: BTreeMap<&Path, &FileState> = BTreeMap::new();
     let mut intervening = BTreeSet::new();
     for record in records {
@@ -242,8 +264,8 @@ pub fn plan(
             } if since => {
                 // A later successful edit can include somebody else's work.
                 let path = path.as_path();
-                if let Some(last) = written.get(path).or_else(|| then.get(path))
-                    && (*last != state || *state == FileState::NotCovered)
+                if let Some(previous) = last.insert(path, state)
+                    && (previous != state || *state == FileState::NotCovered)
                 {
                     intervening.insert(path);
                 }
@@ -252,7 +274,8 @@ pub fn plan(
             JournalRecord::Mark {
                 mark: Mark::After { path, state },
                 ..
-            } => {
+            } if since => {
+                last.insert(path, state);
                 written.insert(path, state);
             }
             _ => {}
@@ -320,8 +343,8 @@ pub struct Offer {
     root: PathBuf,
 }
 
-/// Files named in one list.
-const NAMED: usize = 5;
+/// Only the summary is shortened. Questions name every file covered by the answer.
+const SUMMARY_FILES: usize = 5;
 
 impl Offer {
     /// `project_root`: files under it are shown relative to it.
@@ -358,30 +381,45 @@ impl Offer {
     pub fn notes(&self) -> Vec<String> {
         let mut out = Vec::new();
         let changes = self.plan.changes.iter().chain(&self.plan.conflicts);
-        self.named(text::REWIND_WILL_CHANGE, changes.map(|c| &c.path), &mut out);
+        self.summary(text::REWIND_WILL_CHANGE, changes.map(|c| &c.path), &mut out);
         let not_covered = self.plan.not_covered.iter();
-        self.named(text::REWIND_NOT_COVERED, not_covered, &mut out);
+        self.summary(text::REWIND_NOT_COVERED, not_covered, &mut out);
         out.push(text::REWIND_COMMANDS.to_owned());
         out
     }
 
     /// The question about the files something else has changed.
     pub fn conflict_lines(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let paths = self.plan.conflicts.iter().map(|c| &c.path);
-        self.named(text::REWIND_CONFLICTS, paths, &mut out);
-        out
+        self.question(text::REWIND_CONFLICTS, self.plan.conflicts.iter())
     }
 
     /// A separate question, excluding any conflicts the user has already declined.
     pub fn outside_lines(&self, overwrite: bool) -> Vec<String> {
-        let mut out = Vec::new();
         let files = self.candidates(overwrite).filter(|c| self.outside(c));
-        self.named(text::REWIND_OUTSIDE, files.map(|c| &c.path), &mut out);
+        self.question(text::REWIND_OUTSIDE, files)
+    }
+
+    fn question<'a>(
+        &self,
+        title: &str,
+        files: impl Iterator<Item = &'a FileChange>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for file in files {
+            if out.is_empty() {
+                out.push(title.to_owned());
+            }
+            out.push(self.file_line(&file.path));
+        }
         out
     }
 
-    fn named<'a>(
+    fn file_line(&self, path: &Path) -> String {
+        let shown = path.strip_prefix(&self.root).unwrap_or(path);
+        format!("  {}", shown.display())
+    }
+
+    fn summary<'a>(
         &self,
         title: &str,
         paths: impl Iterator<Item = &'a PathBuf>,
@@ -392,12 +430,12 @@ impl Offer {
             return;
         }
         out.push(title.to_owned());
-        for path in paths.iter().take(NAMED) {
-            let shown = path.strip_prefix(&self.root).unwrap_or(path);
-            out.push(format!("  {}", shown.display()));
+        for path in paths.iter().take(SUMMARY_FILES) {
+            out.push(self.file_line(path));
         }
-        if paths.len() > NAMED {
-            out.push(format!("  {}", text::rewind_more(paths.len() - NAMED)));
+        if paths.len() > SUMMARY_FILES {
+            let more = text::rewind_more(paths.len() - SUMMARY_FILES);
+            out.push(format!("  {more}"));
         }
     }
 

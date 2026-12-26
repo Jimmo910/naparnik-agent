@@ -2342,6 +2342,86 @@ fn repl_rewind_goes_back_before_a_message() {
 }
 
 #[test]
+fn repl_rewind_asks_separately_about_edits_and_the_original_project() {
+    use naparnik_core::rewind::{Backups, FileState, Mark};
+    use naparnik_core::session::{JournalSink, JournalWriter};
+
+    // Files in order: local, local conflict, outside, outside conflict.
+    for (answers, kept) in [
+        ("n\ny\n", [false, true, false, true]),
+        ("y\nn\n", [false, false, true, true]),
+        ("y\ny\n", [false; 4]),
+        ("\n", [true; 4]),
+        ("y\n\n", [true; 4]),
+    ] {
+        let sb = Sandbox::new();
+        let server = MockServer::start();
+        let journal = first_dialogue(&sb, &server);
+        let id = session_id_of(&journal);
+        let original = sb.tmp.path().join("project").canonicalize().unwrap();
+        let other = sb.tmp.path().join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let active = other.canonicalize().unwrap();
+        let paths = [
+            active.join("local.txt"),
+            active.join("mine.txt"),
+            original.join("remote.txt"),
+            original.join("both.txt"),
+        ];
+        let backups = Backups::beside(&journal);
+        let mut writer = JournalWriter::append(&journal).unwrap();
+        for (i, path) in paths.iter().enumerate() {
+            writer
+                .mark(&Mark::Before {
+                    path: path.clone(),
+                    state: FileState::Absent,
+                })
+                .unwrap();
+            std::fs::write(path, "written").unwrap();
+            writer
+                .mark(&Mark::After {
+                    path: path.clone(),
+                    state: backups.state(path),
+                })
+                .unwrap();
+            if i % 2 == 1 {
+                std::fs::write(path, "mine").unwrap();
+            }
+        }
+        drop(writer);
+        expect_conversation_exists(&server);
+        let cwd = other.to_str().unwrap();
+        let r = run_with_stdin(
+            sb.command(Some(&server.url()), true),
+            &["resume", &id, "--cwd", cwd, "--trust-project", "--no-tui"],
+            &format!("/rewind\n1\n3\n{answers}"),
+        );
+        assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+        server.verify();
+        assert!(r.stdout.contains("могут быть ваши правки"), "{}", r.stdout);
+        if answers != "\n" {
+            assert!(
+                r.stdout.contains("за пределами текущего проекта"),
+                "{}",
+                r.stdout
+            );
+            assert!(
+                r.stdout.contains(&paths[2].display().to_string()),
+                "{}",
+                r.stdout
+            );
+        }
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(path.exists(), kept[i], "{answers:?} {path:?}\n{}", r.stdout);
+            if kept[i] {
+                let expected = if i % 2 == 1 { "mine" } else { "written" };
+                assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn sessions_lists_the_session_and_resume_by_id_uses_its_directory() {
     let sb = Sandbox::new();
     let server = MockServer::start();

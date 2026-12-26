@@ -13,6 +13,7 @@ use naparnik_core::named_files;
 use naparnik_core::rewind::{Choice, Offer};
 use ratatui::text::{Line, Span};
 
+use super::approval::Scroll;
 use super::lines::{truncate, wrap_all};
 use super::resume::{Move, move_selection, pick_rows};
 use super::{ANSWER_DELAY, App, AppEffect, DOUBLE_PRESS};
@@ -31,6 +32,7 @@ pub(super) struct Rewind {
 struct Dialog {
     step: Step,
     selected: usize,
+    paths: Scroll,
     /// Enter held down on the step before does not answer this one: when it was last seen.
     enter: Option<Instant>,
     /// Text was pasted or typed in a burst: Enter chooses nothing until an arrow does.
@@ -119,6 +121,7 @@ impl Rewind {
         self.dialog = Some(Dialog {
             step,
             selected: 0,
+            paths: Scroll::default(),
             enter: now,
             text_refused: false,
         });
@@ -131,7 +134,7 @@ impl Rewind {
         }
     }
 
-    pub(super) fn lines(&self, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    pub(super) fn lines(&self, width: u16, theme: Theme, room: usize) -> Vec<Line<'static>> {
         let Some(dialog) = &self.dialog else {
             return Vec::new();
         };
@@ -141,8 +144,15 @@ impl Rewind {
             .lines()
             .map(|line| Line::from(Span::styled(sanitize(line).into_owned(), theme.bold())))
             .collect();
-        if matches!(step, Step::Outside(..)) {
-            out = wrap_all(out, width);
+        if matches!(step, Step::Conflicts(..) | Step::Outside(..)) {
+            // Both choices and the keys stay in view while the paths scroll.
+            let fixed = 3 + usize::from(dialog.text_refused);
+            out = dialog.paths.scrolled(
+                wrap_all(out, width),
+                room.saturating_sub(fixed),
+                theme,
+                text::asked_scroll,
+            );
         }
         out.extend(pick_rows(&step.rows(), dialog.selected, theme));
         let dim = |line: &str| Line::from(Span::styled(sanitize(line).into_owned(), theme.dim()));
@@ -226,7 +236,7 @@ impl App {
             self.rewind.close();
             return;
         }
-        if dialog.drops(key, burst) {
+        if dialog.drops(key, burst) || dialog.paths.key(key) {
             return;
         }
         if key.code == KeyCode::Enter {

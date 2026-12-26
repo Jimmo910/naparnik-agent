@@ -30,6 +30,8 @@ pub enum NotRestored {
     Secret,
     #[error("{}", text::REWIND_CHANGED)]
     Changed,
+    #[error("{}", text::REWIND_UNVERIFIED)]
+    Unverified,
     #[error("{}", text::REWIND_NO_COPY)]
     NoCopy,
     #[error("{0}")]
@@ -177,7 +179,14 @@ impl Backups {
         if link || resolve_path(path, Path::new("")) != path {
             return Err(NotRestored::Link);
         }
-        if change.now == FileState::NotCovered || self.state(path) != change.now {
+        if change.now == FileState::NotCovered {
+            return Err(NotRestored::Unverified);
+        }
+        let now = self.state(path);
+        if now == FileState::NotCovered {
+            return Err(NotRestored::Unverified);
+        }
+        if now != change.now {
             return Err(NotRestored::Changed);
         }
         match &change.then {

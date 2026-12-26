@@ -1,4 +1,6 @@
-//! `edit_file` and `write_file`: read-before-write, encoding-preserving, atomic.
+//! `edit_file` and `write_file`: read-before-write, encoding-preserving, atomic replacement.
+
+mod create;
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -35,7 +37,7 @@ fn fresh_record(
     }
 }
 
-/// Writes `bytes` to `target` through a temporary file in the same directory and a rename.
+/// Replace by rename or publish a new file without clobbering another writer.
 /// `planned` is the metadata from the read, or `None` for a new file.
 /// `false` means the existing file no longer matches the plan.
 fn atomic_write(
@@ -55,18 +57,16 @@ fn atomic_write(
     } else {
         builder.tempfile_in(dir)?
     };
-    // No fsync: the rename alone keeps readers from seeing a half-written file, and an fsync per
-    // edit costs seconds on a busy disk.
+    // No fsync: a rename alone publishes the complete file on systems supporting it.
     tmp.write_all(bytes)?;
-    if let Some(old) = planned {
-        tmp.as_file().set_permissions(old.permissions())?;
-        if !still_current(target, old) {
-            return Ok(false);
-        }
-        tmp.persist(target).map_err(|e| e.error)?;
-    } else {
-        tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    let Some(old) = planned else {
+        return create::persist(tmp, target, bytes);
+    };
+    tmp.as_file().set_permissions(old.permissions())?;
+    if !still_current(target, old) {
+        return Ok(false);
     }
+    tmp.persist(target).map_err(|e| e.error)?;
     Ok(true)
 }
 
@@ -585,7 +585,8 @@ mod tests {
         assert!(matches!(plan, WritePlan::New));
         let path = root.join("f.txt");
         fs::write(&path, "mine").unwrap();
-        assert!(apply_write(&ctx, "f.txt", "new", plan).is_err());
+        let error = apply_write(&ctx, "f.txt", "new", plan).unwrap_err();
+        assert_eq!(error, model_text::STALE);
         assert_eq!(fs::read_to_string(path).unwrap(), "mine");
     }
 

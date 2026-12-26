@@ -369,6 +369,7 @@ async fn a_refused_edit_does_not_claim_the_users_replacement() {
             ..
         })
     ));
+    assert_eq!(s.offer("edit").point.changed, 0);
     let offer = s.offer("create");
     assert_eq!(offer.plan.conflicts[0].path, s.file("a.txt"));
     assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
@@ -398,6 +399,13 @@ async fn a_later_successful_edit_does_not_hide_a_change_between_turns() {
     assert_eq!(offer.plan.conflicts[0].path, s.file("a.txt"));
     assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
     assert_eq!(s.text("a.txt"), "my two");
+
+    // The manual change is exactly what undoing just the second turn should restore.
+    let edit = s.offer("edit");
+    assert!(edit.plan.conflicts.is_empty());
+    assert!(!edit.asks(Choice::Files));
+    assert_eq!(s.carry_out(&edit, Choice::Files, false).await, [""; 0]);
+    assert_eq!(s.text("a.txt"), "my one");
 }
 
 #[tokio::test]
