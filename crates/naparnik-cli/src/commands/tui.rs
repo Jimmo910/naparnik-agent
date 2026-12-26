@@ -49,6 +49,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     if !super::onboarding::permit_session(&ctx).await? {
         return Ok(EXIT_OK);
     }
+    let warnings_before_trust = ctx.config.warnings.len();
     if !ask_trust(&mut ctx).await? {
         return Ok(EXIT_OK);
     }
@@ -94,10 +95,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         &mode_label(mode, session.confirmations),
         &crate::copy::place(&ctx),
     );
-    super::look::apply(&ctx, &mut app);
-    if let Some(line) = crate::proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url) {
-        app.append_transcript_text(&line);
-    }
+    startup_notices(&ctx, &mut app, warnings_before_trust);
     if let Some(recap) = recap {
         app.append_transcript_text(&recap);
     }
@@ -126,6 +124,20 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     retention.finish().await;
     app.prepare_transcript();
     finish_with_replay(result, || replay_transcript(&app))
+}
+
+fn startup_notices(ctx: &Context, app: &mut App, warnings_before_trust: usize) {
+    super::look::apply(ctx, app);
+    // A refusal keeps the original configuration and appends a warning if saving failed.
+    // Accepting reloads the configuration and replaces its warning list.
+    if !ctx.config.project_trusted {
+        for warning in ctx.config.warnings.iter().skip(warnings_before_trust) {
+            app.append_transcript_text(&format!("{}: {warning}", text::WARNING));
+        }
+    }
+    if let Some(line) = crate::proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url) {
+        app.append_transcript_text(&line);
+    }
 }
 
 /// The app of a session: on the adaptive screen, its errors with what to do about them.
@@ -418,6 +430,25 @@ mod tests {
             "{second:?}"
         );
         task.abort();
+    }
+
+    #[test]
+    fn unsaved_refusal_is_visible_on_the_session_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        std::fs::create_dir_all(ctx.dirs.config.parent().unwrap()).unwrap();
+        std::fs::write(&ctx.dirs.config, "not a directory").unwrap();
+        let before = ctx.config.warnings.len();
+        crate::commands::trust::answer(&mut ctx, false).unwrap();
+        let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, false));
+        app.handle(AppInput::Resize(1000, 40));
+        startup_notices(&ctx, &mut app, before);
+        app.prepare_transcript();
+        let warning = &ctx.config.warnings[before];
+        assert!(
+            app.transcript()
+                .any(|line| line.to_string().contains(warning))
+        );
     }
 
     #[test]

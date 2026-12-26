@@ -1,10 +1,13 @@
 //! The earlier contents of changed files: `<session id>.files/<SHA-256>` next to the journal
 //! (0700 and 0600 on Unix), removed with it ([`crate::session::remove_journal_files`]).
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+
+use sha2::{Digest as _, Sha256};
 
 use super::{FileChange, FileState, text};
 use crate::config::trust::sha256_hex;
@@ -27,6 +30,8 @@ pub enum NotRestored {
     Secret,
     #[error("{}", text::REWIND_CHANGED)]
     Changed,
+    #[error("{}", text::REWIND_UNVERIFIED)]
+    Unverified,
     #[error("{}", text::REWIND_NO_COPY)]
     NoCopy,
     #[error("{0}")]
@@ -64,7 +69,41 @@ impl Backups {
 
     /// What `path` is like now, without keeping it.
     pub fn state(&self, path: &Path) -> FileState {
-        self.look(path).0
+        let state = self.look(path).0;
+        if state == FileState::NotCovered {
+            return self.large_file(path).unwrap_or(FileState::NotCovered);
+        }
+        state
+    }
+
+    /// Identify a file too large to back up without loading it into memory. Bound the
+    /// read even if another process keeps appending to it.
+    fn large_file(&self, path: &Path) -> io::Result<FileState> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() <= self.max_file {
+            return Ok(FileState::NotCovered);
+        }
+        let mut file = File::open(path)?.take(meta.len().saturating_add(1));
+        let mut hash = Sha256::new();
+        let mut buf = [0; 16384];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        if file.limit() != 1 {
+            return Ok(FileState::NotCovered);
+        }
+        let mut sha256 = String::with_capacity(64);
+        for byte in hash.finalize() {
+            let _ = write!(sha256, "{byte:02x}");
+        }
+        Ok(FileState::File {
+            sha256,
+            mode: mode_of(&meta),
+        })
     }
 
     /// What `path` is like now, with its content kept for [`Backups::restore`].
@@ -140,7 +179,14 @@ impl Backups {
         if link || resolve_path(path, Path::new("")) != path {
             return Err(NotRestored::Link);
         }
-        if self.state(path) != change.now {
+        if change.now == FileState::NotCovered {
+            return Err(NotRestored::Unverified);
+        }
+        let now = self.state(path);
+        if now == FileState::NotCovered {
+            return Err(NotRestored::Unverified);
+        }
+        if now != change.now {
             return Err(NotRestored::Changed);
         }
         match &change.then {

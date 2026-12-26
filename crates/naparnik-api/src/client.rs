@@ -541,17 +541,18 @@ impl Client {
         let mut server_errors = 0u32;
         loop {
             attempt += 1;
-            let mut request = self
-                .http
-                .request(method.clone(), url.clone())
-                .timeout(timeout);
+            let mut request = self.http.request(method.clone(), url.clone());
             if let Some(body) = &body {
                 request = request
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(body.clone());
             }
             tracing::debug!(%method, url = %url, attempt, "request");
-            let outcome = match request.send().await {
+            let outcome = match request.timeout(timeout).send().await {
+                // The headers alone tell login that the server refused the key.
+                Ok(response) if response.status() == 401 => {
+                    Ok((401, None, response.bytes().await.unwrap_or_default()))
+                }
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let retry_after = retry_after(response.headers());

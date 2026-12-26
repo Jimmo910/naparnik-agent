@@ -315,6 +315,8 @@ pub const TRUST_FILE: &str = "Файл настроек";
 pub const TRUST_OPTIONS: &str = "Изменить со следующего запуска — /trust yes или /trust no.";
 pub const TRUST_RESTART: &str =
     "Решение сохранено. Перезапустите Напарник, чтобы применить его. Текущая сессия не изменилась.";
+pub const TRUST_NOT_SAVED: &str = "Не удалось сохранить ответ \"Продолжить без доверия\". \
+    Напарник продолжит работу без доверия к проекту. При следующем запуске вопрос появится снова.";
 pub const TRUST_SESSION: &str = "В этой сессии";
 pub const TRUST_RACE: &str = "Настройки изменились. Проверьте их заново.";
 pub const TRUST_IGNORED: &str = "расширение разрешений:";
@@ -322,6 +324,7 @@ pub const TRUST_SERVER: &str = "запуск сервера MCP";
 pub const TRUST_CHECK: &str = "проверка после правок:";
 pub const TRUST_HOOK: &str = "хук:";
 pub const TRUST_SKILLS: &str = "навыки проекта:";
+
 /// `exec --skill X --params ...` for a skill of the format Agent Skills.
 pub fn skill_takes_no_params(id: &str) -> String {
     let id = naparnik_core::display::sanitize(id);
