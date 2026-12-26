@@ -189,6 +189,7 @@ fn calls(script: &ScriptedBackend, n: usize, tool: &str, args: &serde_json::Valu
         )
         .expect_send(
             SseBuilder::new()
+                .tool_message(&results, &first, &id, tool, "ok", None)
                 .assistant_start(&second, &results)
                 .assistant_final(&second, &results, "Готово.", &[], "stop", None),
         );

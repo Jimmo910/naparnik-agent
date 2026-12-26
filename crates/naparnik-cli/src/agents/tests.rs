@@ -153,6 +153,38 @@ fn answer(uuid: &str, text: String, calls: Vec<(String, String, String)>) -> Str
     })
 }
 
+/// A user message has one echo. Each client result has its own, including on closing.
+fn echoes(uuid: &str, message: &OutgoingMessage) -> EventStream {
+    let mut parent = message.parent_uuid.clone();
+    let mut events = Vec::new();
+    match &message.content {
+        OutgoingContent::Text(_) => events.push(Ok(StreamEvent::Echo {
+            uuid: format!("{uuid}-echo"),
+            parent_uuid: parent,
+            role: EchoRole::User,
+            tool_call_id: None,
+            status: None,
+        })),
+        OutgoingContent::ToolResults(results) => {
+            for result in results {
+                if result.status == ToolStatus::Accepted {
+                    continue;
+                }
+                let id = format!("{uuid}-echo-{}", events.len());
+                events.push(Ok(StreamEvent::Echo {
+                    uuid: id.clone(),
+                    parent_uuid: parent,
+                    role: EchoRole::Tool,
+                    tool_call_id: Some(result.tool_call_id.clone()),
+                    status: Some(json!(result.status).as_str().unwrap().to_owned()),
+                }));
+                parent = Some(id);
+            }
+        }
+    }
+    futures_util::stream::iter(events).boxed()
+}
+
 #[async_trait]
 impl Backend for Fake {
     async fn create_conversation(&self, _: &ConversationParams) -> Result<String, ApiError> {
@@ -167,7 +199,8 @@ impl Backend for Fake {
 
     async fn send(&self, conv: &str, message: &OutgoingMessage) -> Result<EventStream, ApiError> {
         if message.no_generate {
-            return Ok(futures_util::stream::empty().boxed());
+            let close = format!("{conv}-close-{}", self.server().sent.len());
+            return Ok(echoes(&close, message));
         }
         let mut server = self.server();
         if let OutgoingContent::Text(text) = &message.content
@@ -180,13 +213,7 @@ impl Backend for Fake {
         let key = server.keys[conv].clone();
         server.sent.push((key.clone(), message.clone()));
         let uuid = format!("{conv}-m{}", server.sent.len());
-        let echo = StreamEvent::Echo {
-            uuid: format!("{uuid}-echo"),
-            parent_uuid: None,
-            role: EchoRole::User,
-            tool_call_id: None,
-            status: None,
-        };
+        let echo = echoes(&uuid, message);
         let open = Arc::clone(&self.open);
         let reply = server.replies.get_mut(&key).unwrap().pop_front();
         let last = async move {
@@ -202,9 +229,7 @@ impl Backend for Fake {
             drop(open);
             Ok(event)
         };
-        Ok(futures_util::stream::iter([Ok(echo)])
-            .chain(futures_util::stream::once(last))
-            .boxed())
+        Ok(echo.chain(futures_util::stream::once(last)).boxed())
     }
 
     async fn budget(&self) -> Result<Budget, ApiError> {
