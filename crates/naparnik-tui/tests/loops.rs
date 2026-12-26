@@ -256,9 +256,8 @@ fn a_self_paced_loop_follows_loop_next_and_loop_stop() {
     let sent = out.last().unwrap();
     let typed = "send /loop следи за сборкой\n\n[naparnik command]\n";
     assert!(
-        sent.starts_with(&format!(
-            "{typed}следи за сборкой\n\n[This task runs in a loop, run 1."
-        )),
+        sent.matches("следи за сборкой").count() == 1
+            && sent.starts_with(&format!("{typed}[This task runs in a loop, run 1.")),
         "{sent}"
     );
     assert!(t.pace.offered());
@@ -295,7 +294,8 @@ fn a_goal_goes_on_by_itself_until_it_is_met() {
     let sent = out.last().unwrap();
     let typed = "send /goal /status работает\n\n[naparnik command]\n";
     assert!(
-        sent.starts_with(&format!("{typed}/status работает\n\n[This is a goal: ")),
+        sent.matches("/status работает").count() == 1
+            && sent.starts_with(&format!("{typed}[This is a goal: ")),
         "{sent}"
     );
     t.type_text("черновик");
