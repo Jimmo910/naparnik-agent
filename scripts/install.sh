@@ -7,10 +7,10 @@
 #   ./install.sh --uninstall         remove the installed copy (also with --prefix); a file there that
 #                                    is not naparnik (its `--version` does not start with "naparnik "
 #                                    and it differs from the binary to install) is left in place
-# Running it again is safe: an identical copy is left as it is, a different one is replaced. The new
-# copy must answer `--version` with "naparnik …" before it replaces the old one: an archive for
+# An identical working copy stays. Save a different file if it reports no naparnik version.
+# The new copy must answer `--version` with "naparnik …" before it replaces the old one: an archive for
 # another architecture fails with a message and the installed copy stays.
-# It only copies the file: no shell profile, PATH or other setting is changed (when the directory
+# No shell profile, PATH or other setting is changed (when the directory
 # is not in PATH it prints the line to add, for fish `fish_add_path`).
 # On macOS the quarantine attribute is removed from the installed copy only.
 # POSIX sh (dash, BusyBox ash, bash): no bash features, so it runs on Alpine as `sh install.sh` too.
@@ -78,10 +78,14 @@ case "$bindir" in
 esac
 dest="$bindir/$name"
 
+same_binary() {
+    [ -f "$binary" ] && [ -f "$dest" ] && cmp -s -- "$binary" "$dest"
+}
+
 # Whether `$dest` is a naparnik binary: byte-identical to the binary to install, or its first
 # `--version` line starts with "naparnik " (any version of it).
 is_naparnik() {
-    if [ -f "$binary" ] && [ -f "$dest" ] && cmp -s -- "$binary" "$dest"; then
+    if same_binary; then
         return 0
     fi
     [ -f "$dest" ] && [ -x "$dest" ] || return 1
@@ -141,11 +145,75 @@ unquarantine() {
     fi
 }
 
+# Decline overwrites if the name was taken meanwhile. mv can return success after declining.
+move_to_free_name() {
+    if [ -e "$2" ] || [ -L "$2" ]; then return 1; fi
+    mv -i "$1" "$2" < /dev/null && [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+# Rename within bindir so even a dangling symlink survives as a link.
+save_unrecognized_file() {
+    saved="$dest.saved"
+    suffix=2
+    while [ -e "$saved" ] || [ -L "$saved" ]; do
+        saved="$dest.saved.$suffix"
+        suffix=$((suffix + 1))
+    done
+    if ! move_to_free_name "$dest" "$saved"; then
+        printf 'ошибка: не удалось сохранить прежний файл %s, установка отменена\n' "$dest" >&2
+        exit 1
+    fi
+}
+
+install_checked_copy() {
+    saved=""
+    if [ -z "$was" ] && { [ -e "$dest" ] || [ -L "$dest" ]; } && ! same_binary; then
+        save_unrecognized_file
+    fi
+    if ! mv -f -- "$tmp" "$dest"; then
+        if [ -n "$saved" ] && ! move_to_free_name "$saved" "$dest"; then
+            printf 'ошибка: не удалось вернуть прежний файл на место. Он сохранён под именем %s\n' "$saved" >&2
+        fi
+        exit 1
+    fi
+    if [ -n "$saved" ]; then
+        printf 'Прежний файл сохранён под именем %s\n' "$saved"
+    fi
+}
+
+is_release() {
+    case "$1" in
+        0.3.*) ;;
+        *) return 1 ;;
+    esac
+    case "${1#0.3.}" in
+        ''|*[!0123456789]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+warn_if_downgrade() {
+    if is_release "$was" && is_release "$now" && [ "${now#0.3.}" -lt "${was#0.3.}" ]; then
+        printf 'предупреждение: вместо версии %s установлена более ранняя версия %s. Она может не распознать новые настройки.\n' "$was" "$now" >&2
+    fi
+}
+
+warn_if_shadowed() {
+    found="$(command -v naparnik || true)"
+    if [ -f "$found" ] && [ "$found" != "$dest" ] && ! cmp -s -- "$found" "$dest"; then
+        printf 'предупреждение: в PATH команда naparnik запускает %s. Чтобы запустить установленную копию, укажите полный путь %s\n' "$found" "$dest" >&2
+    fi
+}
+
 mkdir -p -- "$bindir"
+if [ -d "$dest" ]; then
+    printf 'ошибка: путь %s занимает каталог. Выберите другой каталог установки с помощью --prefix.\n' "$dest" >&2
+    exit 1
+fi
 was=""
 if [ -f "$dest" ]; then was="$(version_of "$dest")"; fi
-if [ -f "$dest" ] && cmp -s -- "$binary" "$dest"; then
-    printf 'Уже установлено: %s%s\n' "$dest" "${was:+ ($was)}"
+if [ -n "$was" ] && same_binary; then
+    printf 'Уже установлено: %s (%s)\n' "$dest" "$was"
 else
     # A temporary copy next to the target, then a rename: a running naparnik keeps its old file.
     tmp="$(mktemp "$bindir/.$name.XXXXXX")"
@@ -166,7 +234,7 @@ else
             exit 1
             ;;
     esac
-    mv -f -- "$tmp" "$dest"
+    install_checked_copy
     trap - EXIT
     printf 'Установлено: %s (%s)\n' "$dest" "$version"
     now="$(version_of "$dest")"
@@ -174,9 +242,11 @@ else
         printf 'Версия %s уже была установлена, файл заменён.\n' "$now"
     elif [ -n "$was" ]; then
         printf 'Обновлено: %s -> %s\n' "$was" "$now"
+        warn_if_downgrade
     fi
 fi
 unquarantine "$dest"
+warn_if_shadowed
 
 case ":${PATH:-}:" in
     *":$bindir:"*) ;;

@@ -155,7 +155,8 @@ fn a_skill_whose_tools_run_is_waited_for_or_given_up() -> std::io::Result<()> {
     let mut editor = app();
     editor.set_workmate(catalog(dir.path())?);
     submit(&mut editor, "/fixture-tool", at);
-    press(&mut editor, KeyCode::Esc, at + Duration::from_secs(2));
+    let stopped = press(&mut editor, KeyCode::Esc, at + Duration::from_secs(2));
+    assert!(stopped.contains(&AppEffect::Host(HostRequest::PromptStop)));
     no_input(&skill_results(&mut editor, 1));
     submit(&mut editor, "/fixture-tool", at + Duration::from_secs(4));
     no_input(&skill_results(&mut editor, 1));

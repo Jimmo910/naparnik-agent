@@ -160,7 +160,7 @@ async fn shutdown_does_not_overtake_a_partial_patch_warning() {
 
 #[tokio::test]
 async fn an_interrupted_apply_reports_the_failure_before_settling() {
-    let (mut session, hold) = interrupted().await;
+    let (session, hold) = interrupted().await;
     // Make git refuse the patch when the task resumes.
     fs::write(session.root().join("src/a.rs"), "mine\n").unwrap();
     {
