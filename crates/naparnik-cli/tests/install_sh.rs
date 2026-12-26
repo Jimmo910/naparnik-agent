@@ -289,6 +289,9 @@ fn reinstall_repairs_an_identical_file_without_execute_permission() {
         );
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755, "{shell:?}");
+        let entries = std::fs::read_dir(home.join(".local/bin")).unwrap();
+        assert_eq!(entries.count(), 1, "{shell:?}: {}", r.stdout);
+        assert!(!r.stdout.contains("Прежний файл сохранён"), "{}", r.stdout);
     }
 }
 
@@ -469,6 +472,71 @@ fn install_saves_a_foreign_program_under_a_free_name() {
         assert_eq!(std::fs::read_to_string(taken).unwrap(), "keep");
         assert_eq!(std::fs::read_link(link).unwrap(), Path::new("missing"));
         assert_eq!(std::fs::read(dest).unwrap(), std::fs::read(src).unwrap());
+    }
+}
+
+#[test]
+fn install_preserves_a_dangling_link_as_a_link() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let dest = bindir.join("naparnik");
+        let target = Path::new("../missing/naparnik");
+        std::os::unix::fs::symlink(target, &dest).unwrap();
+
+        let r = install(shell, &home, None, &["--binary", src.to_str().unwrap()]);
+        assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+        assert_eq!(std::fs::read(dest).unwrap(), std::fs::read(src).unwrap());
+        let saved = bindir.join("naparnik.saved");
+        assert_eq!(std::fs::read_link(saved).unwrap(), target, "{shell:?}");
+    }
+}
+
+#[test]
+fn a_failed_final_rename_restores_the_previous_file() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let dest = bindir.join("naparnik");
+        std::fs::write(&dest, "original").unwrap();
+        // Fail the final move, optionally occupying the destination before rollback.
+        write_executable(
+            &home.join("mv"),
+            r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        */.naparnik.*)
+            if [ -f "$HOME/block" ]; then mkdir "$HOME/.local/bin/naparnik"; fi
+            exit 1
+            ;;
+    esac
+done
+PATH=/usr/bin:/bin exec mv "$@"
+"#,
+        )
+        .unwrap();
+
+        let args = ["--binary", src.to_str().unwrap()];
+        let r = install(shell, &home, Some(&home), &args);
+        assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&bindir).unwrap().count(), 1, "{shell:?}");
+        assert!(!r.stdout.contains("Прежний файл сохранён"), "{}", r.stdout);
+
+        std::fs::write(home.join("block"), "").unwrap();
+        let r = install(shell, &home, Some(&home), &args);
+        assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
+        let saved = bindir.join("naparnik.saved");
+        assert!(r.stderr.contains(saved.to_str().unwrap()), "{}", r.stderr);
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 0, "{shell:?}");
+        assert_eq!(std::fs::read_dir(bindir).unwrap().count(), 2, "{shell:?}");
     }
 }
 
@@ -668,6 +736,22 @@ fn the_path_warning_names_both_files_only_when_another_copy_comes_first() {
                 assert!(r.stderr.contains(old.to_str().unwrap()), "{}", r.stderr);
                 assert!(r.stderr.contains(dest.to_str().unwrap()), "{}", r.stderr);
             }
+        }
+    }
+}
+
+#[test]
+fn the_path_warning_ignores_a_trailing_slash_and_an_identical_copy() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin/");
+        let args = ["--binary", src.to_str().unwrap()];
+        for first in [bindir.as_path(), tmp.path()] {
+            let r = install(shell, &home, Some(first), &args);
+            assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+            assert!(!r.stderr.contains("в PATH"), "{shell:?}: {}", r.stderr);
         }
     }
 }
