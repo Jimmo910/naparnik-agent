@@ -14,7 +14,8 @@
 #                     this registry key is read and written instead of the user PATH; nothing is
 #                     announced, the session PATH stays
 # Running it again is safe: an identical copy and an existing PATH entry are left as they are.
-# A copy that is running (naparnik.exe is locked while it runs) is replaced by renaming it first: to
+# A running copy can be renamed. A sharing violation during replacement or removal (for example,
+# while a scanner reads the file) is retried for up to five seconds. The old copy goes first to
 # naparnik.exe.old, or, while that one still runs, to naparnik.exe.old.2, .old.3 and so on. Every run
 # removes those that are free. No process is ever stopped: a replacement or removal that fails names
 # the processes running from the install directory.
@@ -169,15 +170,42 @@ function Test-RunsFrom($Process, [string]$Dir) {
     }
 }
 
-# What to tell when $dest cannot be replaced or removed: the processes that run from $dir.
+# Check the underlying Windows error even if PowerShell wrapped it.
+function Test-SharingViolation([Exception]$Exception) {
+    return $Exception.GetBaseException().HResult -eq 0x80070020  # ERROR_SHARING_VIOLATION (32)
+}
+
+function Invoke-WithSharingRetry([scriptblock]$Operation, $Timer = [Diagnostics.Stopwatch]::StartNew()) {
+    while ($true) {
+        try {
+            & $Operation
+            return
+        } catch {
+            if (-not (Test-SharingViolation $_.Exception)) { throw }
+            $remaining = 5000 - $Timer.ElapsedMilliseconds
+            if ($remaining -le 0) { throw }
+            Start-Sleep -Milliseconds ([Math]::Min(100L, $remaining))
+            if ($Timer.ElapsedMilliseconds -ge 5000) { throw }
+        }
+    }
+}
+
+function Get-FileError([Exception]$Exception) {
+    if (Test-SharingViolation $Exception) {
+        return 'Другая программа открыла файл и не даёт его переименовать или удалить. Так бывает, например, при проверке антивирусом.'
+    }
+    return $Exception.Message
+}
+
+# The processes running from $dir are useful context, but do not identify the lock holder.
 function Get-BusyHint {
     $running = @(Get-Process |
         Where-Object { Test-RunsFrom $_ $dir } |
         ForEach-Object { 'процесс {0} (запущен {1:dd.MM.yyyy HH:mm:ss})' -f $_.Id, $_.StartTime })
     if ($running.Count -eq 0) {
-        return 'Процессов из этого каталога не видно: файл может держать другая программа (например, антивирус).'
+        return 'Процессов из этого каталога не видно.'
     }
-    return "Из этого каталога работают: $($running -join ', '). Закройте их (установщик процессы не завершает)."
+    return "Из этого каталога работают: $($running -join ', ')."
 }
 
 # What to say when a key is already there; nothing otherwise. Only whether the file exists is asked
@@ -201,9 +229,9 @@ if ($Uninstall) {
     Remove-OldCopies
     if (Test-Path -LiteralPath $dest) {
         try {
-            Remove-Item -LiteralPath $dest -Force
+            Invoke-WithSharingRetry { Remove-Item -LiteralPath $dest -Force }
         } catch {
-            Fail "не удалось удалить $dest ($($_.Exception.Message)). $(Get-BusyHint) Затем повторите удаление (-Uninstall)."
+            Fail "не удалось удалить $dest. $(Get-FileError $_.Exception) $(Get-BusyHint) Если naparnik запущен, закройте его и повторите удаление (-Uninstall)."
         }
         Write-Host "Удалено: $dest"
     } else {
@@ -235,16 +263,23 @@ if ((Test-Path -LiteralPath $dest) -and
     Copy-Item -LiteralPath $Binary -Destination $new -Force
     $old = Get-FreeOldName
     try {
-        if (Test-Path -LiteralPath $dest) { Move-Item -LiteralPath $dest -Destination $old }
-        Move-Item -LiteralPath $new -Destination $dest -Force
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        if (Test-Path -LiteralPath $dest) {
+            Invoke-WithSharingRetry { Move-Item -LiteralPath $dest -Destination $old } $timer
+        }
+        Invoke-WithSharingRetry { Move-Item -LiteralPath $new -Destination $dest -Force } $timer
     } catch {
-        $reason = $_.Exception.Message
+        $reason = Get-FileError $_.Exception
         # Put things back as they were: the old copy in place, no .new left.
         if (-not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $old)) {
-            Move-Item -LiteralPath $old -Destination $dest -Force -ErrorAction SilentlyContinue
+            try {
+                Invoke-WithSharingRetry { Move-Item -LiteralPath $old -Destination $dest -Force }
+            } catch {
+                $reason += " Прежняя версия осталась в $old."
+            }
         }
         Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
-        Fail "не удалось заменить $dest ($reason). $(Get-BusyHint) Затем запустите install.ps1 ещё раз."
+        Fail "не удалось заменить $dest. $reason $(Get-BusyHint) Затем запустите install.ps1 ещё раз."
     }
     Write-Host "Установлено: $dest"
     if (Test-Path -LiteralPath $old) { Remove-OldCopy $old }

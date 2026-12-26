@@ -28,13 +28,17 @@ fn rename_access(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// A newly launched executable can still have a handle open without FILE_SHARE_DELETE.
+/// Wait for handles without `FILE_SHARE_DELETE` to close before checking deferred cleanup.
 fn wait_for_rename(path: &Path) {
+    retry_sharing_violation(path, || rename_access(path));
+}
+
+fn retry_sharing_violation(path: &Path, mut operation: impl FnMut() -> std::io::Result<()>) {
     let deadline = Instant::now() + Duration::from_secs(15);
-    while let Err(error) = rename_access(path) {
+    while let Err(error) = operation() {
         assert!(
             error.raw_os_error() == Some(SHARING_VIOLATION) && Instant::now() < deadline,
-            "cannot get rename access to {}: {error}",
+            "cannot access {}: {error}",
             path.display()
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -164,7 +168,6 @@ impl Setup {
         assert_eq!(read(&self.dest()), read(binary), "{}", show(&out));
         let version = Command::new(self.dest()).arg("--version").output().unwrap();
         assert!(version.status.success(), "{}", show(&version));
-        wait_for_rename(&self.dest());
         let version = String::from_utf8(version.stdout).unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let last = stdout.lines().rfind(|line| !line.trim().is_empty());
@@ -192,7 +195,6 @@ impl Setup {
             .spawn()
             .unwrap();
         let mut running = Running(child);
-        wait_for_rename(&self.dest());
         running.assert_running();
         running
     }
@@ -323,7 +325,8 @@ fn an_update_names_the_old_version_when_there_is_one() {
         let again = install_output(&setup, &[], &same);
         assert!(!again.contains(" -> "), "{again}");
         assert!(again.contains(&format!(" {now} ")), "{again}");
-        std::fs::write(setup.dest(), "not a program").unwrap();
+        let dest = setup.dest();
+        retry_sharing_violation(&dest, || std::fs::write(&dest, "not a program"));
         let repaired = install_output(&setup, &[], &new);
         assert!(!repaired.contains(" -> "), "{repaired}");
     }
@@ -369,6 +372,53 @@ fn two_updates_in_a_row_while_the_first_program_runs() {
     }
 }
 
+/// Allow version and hash checks, but block the rename.
+fn hold_for_reading(path: &Path) -> std::fs::File {
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(path)
+        .unwrap();
+    assert_eq!(
+        rename_access(path).unwrap_err().raw_os_error(),
+        Some(SHARING_VIOLATION)
+    );
+    hold
+}
+
+#[test]
+fn a_brief_lock_does_not_interrupt_an_update() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        setup.install(&v1);
+        let new = setup.dir.join("naparnik.exe.new");
+        let size = v2.metadata().unwrap().len();
+        let hold = hold_for_reading(&setup.dest());
+        std::thread::scope(|scope| {
+            let update = scope.spawn(|| setup.install(&v2));
+            // Start the delay at the copy, independent of PowerShell startup time.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut staged = false;
+            while !update.is_finished() && Instant::now() < deadline {
+                if new.metadata().is_ok_and(|m| m.len() == size) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    staged = new.is_file();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(hold);
+            update.join().unwrap();
+            assert!(
+                staged,
+                "installer did not keep the staged copy while locked"
+            );
+        });
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
 #[test]
 fn a_failed_replacement_keeps_the_old_program_and_names_the_process() {
     for shell in powershells() {
@@ -376,18 +426,15 @@ fn a_failed_replacement_keeps_the_old_program_and_names_the_process() {
         let (v1, v2) = (setup.build("v1"), setup.build("v2"));
         setup.install(&v1);
         let mut program = setup.start();
-        // Something (an antivirus, say) that holds the file so it cannot be renamed.
-        let hold = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(SHARE_READ)
-            .open(setup.dest())
-            .unwrap();
-        assert_eq!(
-            rename_access(&setup.dest()).unwrap_err().raw_os_error(),
-            Some(SHARING_VIOLATION)
-        );
+        let hold = hold_for_reading(&setup.dest());
+        let started = Instant::now();
         let out = setup.script(&["-Binary".as_ref(), v2.as_os_str()]);
         assert_fails_naming(&out, &program);
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "{}",
+            show(&out)
+        );
         program.assert_running();
         assert_eq!(read(&setup.dest()), read(&v1));
         assert_eq!(setup.files(), ["naparnik.exe"]);

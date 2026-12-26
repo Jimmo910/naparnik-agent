@@ -232,7 +232,18 @@ function Submit-Line([string]$Line) {
 }
 
 function Await-Exit {
-    $after = Await-File 'after.json' ($deadline.Elapsed.TotalSeconds + 30)
+    $from = $deadline.ElapsedMilliseconds
+    try {
+        $after = Await-File 'after.json' ($deadline.Elapsed.TotalSeconds + 30)
+    }
+    catch [TimeoutException] {
+        Write-Host "ConPTY exit timed out after $($deadline.ElapsedMilliseconds - $from) ms"
+        # Refresh the last screen after the exit key, without replacing the original timeout.
+        try { [void](Get-Snapshot ($deadline.Elapsed.TotalSeconds + 1)) }
+        catch { Write-Host "Could not refresh the screen: $($_.Exception.Message)" }
+        throw
+    }
+    Write-Host "ConPTY exit snapshot after $($deadline.ElapsedMilliseconds - $from) ms"
     Assert-Scenario ($after.exitCode -eq 0) "application exit code $($after.exitCode)"
     return $after
 }
