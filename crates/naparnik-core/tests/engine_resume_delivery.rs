@@ -426,7 +426,9 @@ async fn a_side_question_carries_the_note_and_leaves_it_for_the_main_branch() {
         .expect_send_err(refused(413))
         .expect_send_err(refused(500))
         .expect_send(SseBuilder::answer("side-u", "side-a", "Done"))
-        .expect_send(answer("a1"));
+        .expect_budget(Ok(budget()))
+        .expect_send(answer("a1"))
+        .expect_budget(Ok(budget()));
     let (mut h, _) = start(dir.path(), script).await;
     h.turn().await;
     h.input("next");
