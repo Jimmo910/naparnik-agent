@@ -45,6 +45,7 @@
 mod agent;
 mod always;
 mod asked;
+mod diff;
 mod refused;
 
 use std::cell::Cell;
@@ -59,7 +60,6 @@ use naparnik_core::user_question::UserQuestion;
 use ratatui::text::{Line, Span};
 
 use super::lines::{truncate, wrap_all};
-use super::tools::diff_lines_within;
 use crate::text;
 use crate::theme::Theme;
 
@@ -517,10 +517,8 @@ impl ApprovalPrompt {
         let preview = self
             .preview
             .as_deref()
-            .map(|diff| diff_lines_within(diff, theme, room))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|line| truncate(line, width));
+            .map(|diff| diff::preview(diff, theme, room, width))
+            .unwrap_or_default();
         head.into_iter().chain(preview).chain(tail).collect()
     }
 

@@ -503,6 +503,83 @@ async fn a_long_diff_line_is_cut_in_the_preview_and_display_only() {
 }
 
 #[tokio::test]
+async fn long_line_previews_keep_the_change_after_a_long_common_prefix() {
+    let (_dir, ctx) = setup();
+    let prefix = "я".repeat(3999);
+    let suffix = "z".repeat(998);
+    let path = write(&ctx, "long.txt", format!("{prefix}old{suffix}"));
+    ok(&ReadFile, &ctx, json!({"path": "long.txt"})).await;
+    let args = json!({"path": "long.txt", "old_string": "old", "new_string": "new"});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    let removed = preview
+        .lines()
+        .find(|s| s.starts_with('-') && s.contains("old"))
+        .unwrap();
+    let added = preview
+        .lines()
+        .find(|s| s.starts_with('+') && s.contains("new"))
+        .unwrap();
+    assert_ne!(&removed[1..], &added[1..]);
+    assert!(removed.contains("яoldz") && added.contains("яnewz"));
+    assert!(preview.contains("line cut") && !preview.contains(&prefix));
+    let out = call(&EditFile, &ctx, args).await;
+    assert_eq!(out.display.as_deref(), Some(preview.as_str()));
+    assert!(out.text.ends_with(&preview));
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{prefix}new{suffix}")
+    );
+}
+
+#[tokio::test]
+async fn both_sides_stay_aligned_when_only_the_new_line_exceeds_the_limit() {
+    let (_dir, ctx) = setup();
+    let prefix = "x".repeat(1999);
+    write(&ctx, "f", format!("{prefix}A\n"));
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path": "f", "content": format!("{prefix}BC\n")});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    let context = "x".repeat(100);
+    assert!(preview.lines().any(|s| s == format!("-{context}A")));
+    assert!(preview.lines().any(|s| s == format!("+{context}BC")));
+}
+
+#[tokio::test]
+async fn both_omissions_are_marked_and_their_hidden_characters_reported() {
+    let (_dir, ctx) = setup();
+    let padding = "x".repeat(4000);
+    let text = format!("\u{200b}{padding}old{padding}\u{202e}\n");
+    write(&ctx, "f", text);
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path": "f", "old_string": "old", "new_string": "new"});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    assert_eq!(preview.matches("line cut, first").count(), 2);
+    assert_eq!(preview.matches("line cut, last").count(), 2);
+    assert_eq!(
+        preview.matches("invisible or control characters").count(),
+        4
+    );
+    assert!(!preview.contains(['\u{200b}', '\u{202e}']));
+    assert!(preview.contains("xoldx") && preview.contains("xnewx"));
+}
+
+#[tokio::test]
+async fn the_diff_pairs_lines_in_a_block_and_keeps_an_appended_character() {
+    let (_dir, ctx) = setup();
+    let a = "a".repeat(3000);
+    let b = "b".repeat(5000);
+    write(&ctx, "long.txt", format!("{a}old\n{b}"));
+    ok(&ReadFile, &ctx, json!({"path": "long.txt"})).await;
+    let args = json!({"path": "long.txt", "content": format!("{a}new\n{b}!")});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    for fragment in ["aold", "anew", "b!"] {
+        assert!(preview.contains(fragment), "{fragment}");
+    }
+    let out = call(&WriteFile, &ctx, args).await;
+    assert_eq!(out.display.unwrap(), preview);
+}
+
+#[tokio::test]
 async fn edit_result_has_a_diff_and_display() {
     let (_dir, ctx) = setup();
     write(&ctx, "src/d.txt", "one\ntwo\nthree\n");
@@ -704,6 +781,22 @@ async fn a_new_utf8_module_keeps_its_bom_on_the_next_edit() {
 }
 
 #[tokio::test]
+async fn adding_only_a_utf8_bom_is_a_visible_change() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "m.bsl", "same\n");
+    ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+    let args = json!({"path": "m.bsl", "content": "\u{feff}same\n"});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("UTF-8 BOM") && !preview.contains("no changes"));
+    assert_eq!(fs::read(&path).unwrap(), b"same\n");
+    let out = call(&WriteFile, &ctx, args.clone()).await;
+    assert!(out.text.ends_with(&preview));
+    assert_eq!(out.display.unwrap(), preview);
+    assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFsame\n");
+    assert_eq!(WriteFile.preview(&args, &ctx).unwrap(), "(no changes)");
+}
+
+#[tokio::test]
 async fn write_file_treats_a_leading_bom_as_encoding_information() {
     let (_dir, ctx) = setup();
     for (old, expected) in [
@@ -712,11 +805,13 @@ async fn write_file_treats_a_leading_bom_as_encoding_information() {
         (utf16le_bom("old"), utf16le_bom("new")),
         (vec![0xc0], b"new".to_vec()), // Windows-1251
     ] {
+        let adds_bom = old == b"old";
         let path = write(&ctx, "m.bsl", old);
         ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
         let args = json!({"path": "m.bsl", "content": "\u{feff}new"});
         let preview = WriteFile.preview(&args, &ctx).unwrap();
         assert!(preview.contains("+new") && !preview.contains('\u{feff}'));
+        assert_eq!(preview.contains("UTF-8 BOM"), adds_bom);
         let out = call(&WriteFile, &ctx, args).await;
         assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
         assert_eq!(out.display.unwrap(), preview);
@@ -1019,6 +1114,22 @@ async fn grep_reports_large_files_even_when_nothing_else_matches() {
         .filter(|line| line.starts_with("hits.txt:"))
         .count();
     assert_eq!(hits, 30);
+}
+
+#[tokio::test]
+async fn grep_ignores_large_binaries_but_reports_large_utf16_files() {
+    let (_dir, ctx) = setup();
+    let large = |name, bytes: &[u8]| {
+        let path = write(&ctx, name, bytes);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(21 * 1024 * 1024).unwrap();
+    };
+    large("binary.dat", b"\0data");
+    let args = json!({"pattern": "needle"});
+    assert_eq!(ok(&Grep, &ctx, args.clone()).await, "no matches found");
+    large("wide.txt", &utf16le_bom("wide"));
+    let text = ok(&Grep, &ctx, args).await;
+    assert!(text.contains("skipped 1 over 20 MiB (wide.txt)"), "{text}");
 }
 
 #[tokio::test]

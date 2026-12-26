@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::checks::{Checked, Checks};
 use crate::{model_text, text};
 
+pub use crate::model_text::HIDDEN_IN_CUT;
 pub use edit::{EditFile, WriteFile};
 pub use kind::is_picture_file;
 pub use read::{ListDir, ReadFile};

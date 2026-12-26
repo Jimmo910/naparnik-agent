@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use naparnik_core::tool::{ToolContext, ToolOutput};
 use regex::Regex;
 
-use super::encoding::decode;
+use super::encoding::{BINARY_PROBE, decode};
 use super::{MAX_GREP_LINES, chars, cut_line, first_chars, split_lines};
 use crate::model_text;
 
@@ -200,14 +200,19 @@ impl Skipped {
 
 fn file_text(file: &Path) -> Result<String, Skip> {
     let file = fs::File::open(file).map_err(Skip::Unreadable)?;
-    if file.metadata().map_err(Skip::Unreadable)?.len() > MAX_GREP_FILE_BYTES {
-        return Err(Skip::TooLarge);
-    }
+    let large = file.metadata().map_err(Skip::Unreadable)?.len() > MAX_GREP_FILE_BYTES;
+    let limit = if large {
+        BINARY_PROBE as u64
+    } else {
+        MAX_GREP_FILE_BYTES + 1
+    };
     let mut bytes = Vec::new();
-    file.take(MAX_GREP_FILE_BYTES + 1)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(Skip::Unreadable)?;
-    if bytes.len() as u64 > MAX_GREP_FILE_BYTES {
+    if large || bytes.len() as u64 > MAX_GREP_FILE_BYTES {
+        // The file may have grown since metadata(). Only probe its beginning in either case.
+        decode(&bytes[..bytes.len().min(BINARY_PROBE)]).map_err(|_| Skip::Binary)?;
         return Err(Skip::TooLarge);
     }
     decode(&bytes)

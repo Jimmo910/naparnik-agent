@@ -220,8 +220,8 @@ impl Call {
             json!({"type": "diff", "path": path, "oldText": old, "newText": hunk.new})
         };
         let mut content: Vec<Value> = hunks.iter().map(diff).collect();
-        // The diff stays exact, so what the terminal would make visible is pointed out.
-        if hunks.iter().any(Hunk::hides) {
+        // An editor gets unescaped excerpts. Check both the excerpts and the cut notices.
+        if hunks.iter().any(Hunk::hides) || rest.contains(naparnik_tools::fs::HIDDEN_IN_CUT) {
             content.push(block(screen::HIDDEN_CHARS));
         }
         if !rest.is_empty() {
@@ -294,38 +294,61 @@ impl Hunk {
     fn hides(&self) -> bool {
         display::hides(&self.old) || display::hides(&self.new)
     }
+
+    /// Take a line of file text, leaving notices outside both sides.
+    fn push(&mut self, line: &str, left: &mut (usize, usize)) -> Option<(bool, bool)> {
+        let (old, new) = sides(line).filter(|_| *left != (0, 0))?;
+        let text = line.get(1..).unwrap_or_default();
+        if old {
+            self.old.push_str(text);
+            self.old.push('\n');
+            left.0 = left.0.saturating_sub(1);
+        }
+        if new {
+            self.new.push_str(text);
+            self.new.push('\n');
+            left.1 = left.1.saturating_sub(1);
+        }
+        Some((old, new))
+    }
+
+    /// Undo the separator added by the diff for an unterminated line.
+    fn no_newline(&mut self, (old, new): (bool, bool)) {
+        if old {
+            self.old.pop();
+        }
+        if new {
+            self.new.pop();
+        }
+    }
 }
 
-/// The pieces of a unified diff and the lines after it (that it was cut, results of checks).
+/// The pieces of a unified diff and its annotations (BOM, cuts, results of checks).
 fn split_diff(diff: &str) -> (Vec<Hunk>, String) {
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut rest = String::new();
     // Lines of the current piece still to come.
-    let (mut old_left, mut new_left) = (0_usize, 0_usize);
+    let mut left = (0, 0);
+    let mut previous = (false, false);
     for line in diff.lines() {
-        if let Some(counts) = hunk_lines(line).filter(|_| old_left + new_left == 0) {
-            (old_left, new_left) = counts;
+        if let Some(counts) = hunk_lines(line).filter(|_| left == (0, 0)) {
+            left = counts;
+            previous = (false, false);
             hunks.push(Hunk::default());
             continue;
         }
         let Some(hunk) = hunks.last_mut() else {
+            if line.starts_with('[') {
+                rest.push_str(line);
+                rest.push('\n');
+            }
             continue;
         };
-        let (old, new) = sides(line)
-            .filter(|_| old_left + new_left > 0)
-            .unwrap_or_default();
-        let text = line.get(1..).unwrap_or_default();
-        if old {
-            hunk.old.push_str(text);
-            hunk.old.push('\n');
-            old_left = old_left.saturating_sub(1);
-        }
-        if new {
-            hunk.new.push_str(text);
-            hunk.new.push('\n');
-            new_left = new_left.saturating_sub(1);
-        }
-        if !old && !new && !line.starts_with('\\') {
+        if let Some(pair) = hunk.push(line, &mut left) {
+            previous = pair;
+        } else if line == "\\ No newline at end of file" {
+            hunk.no_newline(std::mem::take(&mut previous));
+        } else if !line.starts_with('\\') {
             rest.push_str(line);
             rest.push('\n');
         }
@@ -369,10 +392,18 @@ mod tests {
         };
         assert_eq!(
             hunks,
-            [hunk("a\n-- x\nc\n", "a\n++ y\nc\n"), hunk("d\n", "d\ne\n")]
+            [hunk("a\n-- x\nc\n", "a\n++ y\nc\n"), hunk("d", "d\ne\n")]
         );
         assert_eq!(rest, "- check failed\n… 3 more diff lines\n");
         assert_eq!(split_diff("(no changes)"), (Vec::new(), String::new()));
+    }
+
+    #[test]
+    fn a_bom_annotation_survives_alongside_a_text_change() {
+        let diff = "[+ UTF-8 BOM]\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new";
+        let (hunks, rest) = split_diff(diff);
+        assert_eq!(rest, "[+ UTF-8 BOM]\n");
+        assert_eq!(hunks[0].new, "new\n");
     }
 
     #[test]
@@ -392,6 +423,49 @@ mod tests {
         assert_eq!(read, [block(&format!("```\n{created}\n```"))]);
         assert_eq!(fenced("a ``` b\n"), "````\na ``` b\n````");
         assert!(call(EDIT).content(" \n").is_empty());
+    }
+
+    #[tokio::test]
+    async fn long_write_previews_show_the_edit_and_warn_even_about_omitted_characters() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{ReadFile, WriteFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let call = Call {
+            kind: EDIT,
+            path: Some(root.join("f")),
+            ..Call::default()
+        };
+        let prefix = "a".repeat(3999);
+        let tail = "z".repeat(998);
+        let original = format!("{prefix}old{tail}");
+        std::fs::write(root.join("f"), &original).unwrap();
+        ReadFile.run(json!({"path": "f"}), &ctx).await;
+        let preview = |content: String| {
+            let args = json!({"path": "f", "content": content});
+            call.content(&WriteFile.preview(&args, &ctx).unwrap())
+        };
+        let blocks = preview(format!("{prefix}new{tail}"));
+        let old = blocks[0]["oldText"].as_str().unwrap().trim_end();
+        let new = blocks[0]["newText"].as_str().unwrap().trim_end();
+        assert!(old.contains("aoldz") && new.contains("anewz"));
+        assert!(original.contains(old) && format!("{prefix}new{tail}").contains(new));
+        let warning = block(screen::HIDDEN_CHARS);
+        assert!(!blocks.contains(&warning));
+        // At the end of a long line the newline itself can be the only change.
+        let newline = preview(format!("{original}\n"));
+        let before = newline[0]["oldText"].as_str().unwrap();
+        let after = newline[0]["newText"].as_str().unwrap();
+        assert!(before.ends_with('z'));
+        assert_eq!(after, format!("{before}\n"));
+        for changed in [
+            format!("{prefix}\u{200b}{tail}"),
+            format!("b{prefix}\u{200b}{tail}"),
+        ] {
+            assert!(preview(changed).contains(&warning));
+        }
     }
 
     #[test]

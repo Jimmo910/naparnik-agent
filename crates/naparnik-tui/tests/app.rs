@@ -1674,6 +1674,17 @@ fn the_dialog_shows_the_preview_of_an_edit() {
     let row = shown.lines().position(|l| l == "+new").unwrap();
     assert_eq!(buf[(0, u16::try_from(row).unwrap())].fg, Color::Green);
 
+    // The first difference in an excerpt can still be beyond the right edge.
+    let common = "界".repeat(100);
+    let tail = "x".repeat(100);
+    let long = format!("@@ -1 +1 @@\n-{common}old{tail}\n+{common}new{tail}");
+    app.approval.as_mut().unwrap().preview = Some(long);
+    let narrow = screen(&app, 60, 20);
+    assert!(
+        narrow.contains("界oldx") && narrow.contains("界newx"),
+        "{narrow}"
+    );
+
     // A long preview: at most 40 lines, and on a short viewport only what fits.
     for i in 0..60 {
         diff.push_str(&format!("+line {i}\n"));

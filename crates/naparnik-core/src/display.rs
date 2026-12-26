@@ -5,8 +5,10 @@
 use std::borrow::Cow;
 
 mod as_written;
+mod diff;
 
 pub use as_written::{AsWritten, as_written};
+pub use diff::diff_prefixes;
 
 /// U+FE0E: after an emoji character it asks for the text look.
 const TEXT_LOOK: char = '\u{FE0E}';
