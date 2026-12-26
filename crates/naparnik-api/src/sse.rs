@@ -3,9 +3,15 @@
 use crate::packet::Packet;
 use crate::text;
 
-/// A packet that could not be decoded. Decoding continues with the next packet.
+const MAX_EVENT_MIB: usize = 16;
+const MAX_EVENT_BYTES: usize = MAX_EVENT_MIB * 1024 * 1024;
+
+/// Decoding continues with the next packet unless the event exceeded the buffer limit.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
+    /// The unfinished event filled the decoder's buffer. Stop reading this stream.
+    #[error("{} (SSE > {} MiB)", text::STREAM_ERROR, MAX_EVENT_MIB)]
+    TooLarge,
     /// A line of the stream is not valid UTF-8; its packet is dropped.
     #[error("{}", text::SSE_INVALID_UTF8)]
     InvalidUtf8,
@@ -33,8 +39,9 @@ pub struct SseDecoder {
     line: Vec<u8>,
     /// The previous byte was `\r`: a following `\n` belongs to the same line ending.
     after_cr: bool,
-    data: Vec<String>,
-    has_data: bool,
+    /// Join as we go so even empty data lines cost just one separator each.
+    data: Option<String>,
+    stopped: bool,
     /// The current event had a broken line; drop it at dispatch.
     poisoned: bool,
 }
@@ -44,11 +51,16 @@ impl SseDecoder {
         Self::default()
     }
 
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+
     /// Feeds the next piece of the stream; returns the packets completed by it.
+    /// After [`DecodeError::TooLarge`] the decoder ignores all further input.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Result<Packet, DecodeError>> {
         let mut out = Vec::new();
         let mut rest = bytes;
-        while !rest.is_empty() {
+        while !self.stopped && !rest.is_empty() {
             if self.after_cr {
                 self.after_cr = false;
                 if rest[0] == b'\n' {
@@ -56,18 +68,26 @@ impl SseDecoder {
                     continue;
                 }
             }
-            match rest.iter().position(|&b| b == b'\n' || b == b'\r') {
-                Some(pos) => {
-                    self.line.extend_from_slice(&rest[..pos]);
-                    self.after_cr = rest[pos] == b'\r';
-                    rest = &rest[pos + 1..];
-                    self.end_line(&mut out);
-                }
-                None => {
-                    self.line.extend_from_slice(rest);
-                    rest = &[];
-                }
+            let len = rest
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+                .unwrap_or(rest.len());
+            let buffered = self.line.len() + self.data.as_ref().map_or(0, String::len);
+            if len > MAX_EVENT_BYTES - buffered {
+                *self = Self {
+                    stopped: true,
+                    ..Self::default()
+                };
+                out.push(Err(DecodeError::TooLarge));
+                break;
             }
+            self.line.extend_from_slice(&rest[..len]);
+            let Some((&ending, tail)) = rest[len..].split_first() else {
+                break;
+            };
+            self.after_cr = ending == b'\r';
+            rest = tail;
+            self.end_line(&mut out);
         }
         out
     }
@@ -105,19 +125,18 @@ impl SseDecoder {
             None => (line.as_str(), ""),
         };
         if field == "data" {
-            self.data.push(value.to_owned());
-            self.has_data = true;
+            if let Some(data) = &mut self.data {
+                data.push('\n');
+                data.push_str(value);
+            } else {
+                self.data = Some(value.to_owned());
+            }
         }
     }
 
     fn dispatch(&mut self, out: &mut Vec<Result<Packet, DecodeError>>) {
-        let data = std::mem::take(&mut self.data);
-        let has_data = std::mem::replace(&mut self.has_data, false);
-        if std::mem::replace(&mut self.poisoned, false) || !has_data {
-            return;
-        }
-        let joined = data.join("\n");
-        if joined.trim().is_empty() {
+        let joined = self.data.take().unwrap_or_default();
+        if std::mem::take(&mut self.poisoned) || joined.trim().is_empty() {
             return;
         }
         out.push(
@@ -150,6 +169,37 @@ mod tests {
         }
         out.extend(d.finish());
         out
+    }
+
+    #[test]
+    fn unterminated_line_releases_the_buffer_after_sixteen_mib() {
+        let mut decoder = SseDecoder::new();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..256 {
+            assert!(decoder.feed(&chunk).is_empty());
+        }
+        assert_eq!(decoder.feed(&chunk), [Err(DecodeError::TooLarge)]);
+        assert!(decoder.line.is_empty());
+        assert!(decoder.feed(b"\n\ndata: {}\n\n").is_empty());
+        assert!(decoder.finish().is_empty());
+    }
+
+    #[test]
+    fn data_lines_and_the_unfinished_line_share_one_limit() {
+        let mut decoder = SseDecoder::new();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..128 {
+            assert!(decoder.feed(b"data: ").is_empty());
+            assert!(decoder.feed(&chunk).is_empty());
+            assert!(decoder.feed(b"\n").is_empty());
+        }
+        for _ in 0..127 {
+            assert!(decoder.feed(&chunk).is_empty());
+        }
+        assert_eq!(decoder.feed(&chunk), [Err(DecodeError::TooLarge)]);
+        assert!(decoder.line.is_empty());
+        assert!(decoder.data.is_none());
+        assert!(decoder.finish().is_empty());
     }
 
     #[test]
