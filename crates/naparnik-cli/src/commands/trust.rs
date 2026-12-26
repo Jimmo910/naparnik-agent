@@ -111,12 +111,10 @@ pub(super) fn answer(ctx: &mut Context, trusted: bool) -> anyhow::Result<()> {
             text::TRUST_RACE
         );
     } else if let Err(error) = saved {
-        // Both front ends print these warnings after the question. Keep the restricted config.
-        ctx.config.warnings.push(format!(
-            "trusted_projects: {error}. {}: {}",
-            text::TRUST_SESSION,
-            text::PROJECT_NOT_TRUSTED
-        ));
+        // Keep the restricted configuration already loaded for the question.
+        ctx.config
+            .warnings
+            .push(format!("{} {error}", text::TRUST_NOT_SAVED));
     }
     Ok(())
 }
@@ -275,6 +273,11 @@ mod tests {
         let warnings = ctx.config.warnings.len();
         answer(&mut ctx, false).unwrap();
         assert_eq!(ctx.config.warnings.len(), warnings + 1);
+        let warning = &ctx.config.warnings[warnings];
+        assert!(warning.contains("Не удалось сохранить ответ"));
+        assert!(warning.contains("Напарник продолжит работу без доверия к проекту."));
+        assert!(warning.contains("При следующем запуске вопрос появится снова."));
+        assert!(warning.contains("config.toml"));
         assert!(!ctx.config.project_trusted);
         assert!(answer(&mut ctx, true).is_err());
         assert!(!ctx.config.project_trusted);

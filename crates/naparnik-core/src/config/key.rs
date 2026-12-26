@@ -161,26 +161,40 @@ fn permission_warning(_path: &Path) -> Option<String> {
     None
 }
 
-/// Replace the target of a dotfiles link, keeping the link itself.
-fn key_target(path: &Path) -> io::Result<PathBuf> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => std::fs::canonicalize(path),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(path.to_path_buf()),
+/// The file login replaces and the staging file beside it. Protect both even when a
+/// dotfiles link points outside the settings directory and its target is still missing.
+pub fn key_file_paths(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => resolve_key_link(path)?,
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => path.to_path_buf(),
+    };
+    target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let staged = target.with_added_extension("new");
+    Ok((target, staged))
+}
+
+fn resolve_key_link(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            Ok(dir.join(std::fs::read_link(path)?))
+        }
+        result => result,
     }
 }
 
-/// Publish only a complete, synced key. The fixed staging name lets logout clean up after
-/// an interruption. Create it exclusively: never truncate another writer's file or follow a link.
+/// Publish only a complete, synced key. Unlink any leftover from an interrupted save,
+/// then create the staging file exclusively so a link there is never followed.
 pub fn write_key_file(path: &Path, key: &ApiKey) -> io::Result<()> {
-    let target = key_target(path)?;
+    let (target, staging) = key_file_paths(path)?;
     let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
-    let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = staging.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    remove_if_present(&staging)?;
     let mut staged = tempfile::Builder::new()
         .prefix(name)
         .rand_bytes(0)
-        .suffix(".new")
         .tempfile_in(dir)?;
     #[cfg(unix)]
     {
@@ -197,12 +211,7 @@ pub fn write_key_file(path: &Path, key: &ApiKey) -> io::Result<()> {
 
 /// Removes the saved key file (`naparnik logout`). `Ok(false)` if there was none.
 pub fn remove_key_file(path: &Path) -> io::Result<bool> {
-    let target = match key_target(path) {
-        Ok(target) => target,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return remove_if_present(path),
-        Err(e) => return Err(e),
-    };
-    let staged = remove_if_present(&target.with_added_extension("new"));
+    let staged = key_file_paths(path).and_then(|(_, staging)| remove_if_present(&staging));
     let removed = remove_if_present(path)?;
     staged?;
     Ok(removed)
@@ -419,6 +428,61 @@ mod tests {
         assert!(remove_key_file(&path).unwrap());
         assert!(!path.exists());
         assert!(!remove_key_file(&path).unwrap());
+    }
+
+    #[test]
+    fn login_retries_an_interrupted_save_with_or_without_a_previous_key() {
+        for saved in [true, false] {
+            let f = fixture();
+            let path = f.dirs.default_key_file();
+            let staged = path.with_added_extension("new");
+            if saved {
+                save(&path, "fake-old");
+            }
+            save(&staged, "fake-partial");
+            write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap() == format!("{KEY}\n"));
+            assert!(!staged.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_unlinks_a_staging_link_without_writing_to_its_target() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        let other = f.root.join("other");
+        save(&path, "fake-old");
+        save(&other, "unchanged");
+        let staged = path.with_added_extension("new");
+        std::os::unix::fs::symlink(&other, &staged).unwrap();
+        write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&other).unwrap() == "unchanged");
+        assert!(!staged.is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_creates_the_missing_target_of_a_relative_link() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        std::fs::create_dir_all(&f.dirs.config).unwrap();
+        std::os::unix::fs::symlink("../key.txt", &path).unwrap();
+        let target = f.dirs.config.parent().unwrap().join("key.txt");
+        write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+        assert!(path.is_symlink());
+        assert!(std::fs::read_to_string(target).unwrap() == format!("{KEY}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logout_unlinks_a_loop_even_when_staging_cannot_be_resolved() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        std::fs::create_dir_all(&f.dirs.config).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(remove_key_file(&path).is_err());
+        assert!(!path.is_symlink());
     }
 
     #[test]

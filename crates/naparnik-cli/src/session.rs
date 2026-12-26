@@ -36,7 +36,9 @@ use crate::context::Context;
 use crate::history::Locked;
 use crate::mcp::{Starting, StartingServers};
 use crate::text;
-pub(crate) use isolation::{close_original, command_sandbox, sandbox_policy, server_sandbox};
+pub(crate) use isolation::{
+    close_original, command_sandbox, protected_files, sandbox_policy, server_sandbox,
+};
 use tools::{background_of, builtin_tools, dialog_tools, loop_tools};
 
 /// How long `exec` waits for the conversation to be deleted on exit.
@@ -156,15 +158,6 @@ impl Mcp {
         };
         Err(crate::mcp::spawn_into(ctx, reach))
     }
-}
-
-/// Protect the user configuration (including personal rules) and any custom key file.
-pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
-    let mut protected = vec![ctx.dirs.default_key_file(), ctx.dirs.config.clone()];
-    if let Some(file) = &ctx.config.settings.api_key_file {
-        protected.push(file.clone());
-    }
-    protected
 }
 
 /// What the path guard of a session denies besides the secret file names: [`protected_files`],
@@ -628,6 +621,31 @@ mod startup;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn tools_and_sandbox_protect_staging_beside_a_linked_key() {
+        use naparnik_core::permissions::PathGuard;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let root = &ctx.config.project_root;
+        let target = root.join("personal.txt");
+        let staged = root.join("personal.txt.new");
+        std::fs::create_dir_all(&ctx.dirs.config).unwrap();
+        std::os::unix::fs::symlink(&target, ctx.dirs.default_key_file()).unwrap();
+        std::fs::write(&staged, "fake-partial").unwrap();
+        for saved in [false, true] {
+            if saved {
+                std::fs::write(&target, "fake-old").unwrap();
+            }
+            let guard = PathGuard::new(root, &guarded_paths(&ctx));
+            assert!(guard.is_protected(&staged, root));
+            let files = protected_files(&ctx);
+            let policy = sandbox_policy(&ctx.dirs, &ctx.config.settings.sandbox, &files, root);
+            assert!(policy.read_deny.contains(&staged.canonicalize().unwrap()));
+        }
+    }
 
     #[test]
     fn a_saved_mode_never_widens_the_configured_one_unless_mode_is_explicit() {

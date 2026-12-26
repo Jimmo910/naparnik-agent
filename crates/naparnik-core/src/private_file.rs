@@ -1,4 +1,4 @@
-//! Files with secrets in the user's settings directory: the API key and the sign-ins to MCP servers.
+//! Files with secrets for MCP server sign-ins in the user's settings directory.
 
 use std::io::Write as _;
 use std::path::Path;
