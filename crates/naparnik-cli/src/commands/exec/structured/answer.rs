@@ -169,10 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn escaped_characters_outside_the_bmp_keep_the_checked_value() {
-        let (value, line) = read("{\"\u{e0100}\":\"\u{1d173}\"}").unwrap();
+    fn escaped_characters_outside_the_bmp_keep_the_checked_value() -> Result<(), Reason> {
+        let (value, line) = read("{\"\u{e0100}\":\"\u{1d173}\"}")?;
         assert_eq!(line, r#"{"\udb40\udd00":"\ud834\udd73"}"#);
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+        assert_eq!(serde_json::from_str::<Value>(&line).ok(), Some(value));
+        Ok(())
     }
 
     #[test]
