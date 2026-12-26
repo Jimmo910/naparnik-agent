@@ -40,16 +40,15 @@ pub(super) fn approval_question(kind: ApprovalKind, summary: &str, reason: Optio
     sanitize(&line).into_owned()
 }
 
-/// "Always" is an answer to the question: a client tool's one names a rule it saves or is about
-/// agents, a server tool is allowed until the session ends. Elsewhere it is asked again.
+/// The asking engine can remember a server tool, a client tool's rule or consent for agents.
 pub(in crate::commands) fn offers_always(
     kind: ApprovalKind,
-    rule: Option<&str>,
+    always: Option<&str>,
     agent: Option<AgentQuestion>,
 ) -> bool {
     match kind {
-        ApprovalKind::Tool => rule.is_some() || agent.and_then(AgentQuestion::consent).is_some(),
-        ApprovalKind::ServerTool => true,
+        ApprovalKind::Tool => always.is_some() || agent.and_then(AgentQuestion::consent).is_some(),
+        ApprovalKind::ServerTool => always.is_some(),
         ApprovalKind::ContinueTurn
         | ApprovalKind::ServerToolLimit
         | ApprovalKind::Unsandboxed
@@ -190,8 +189,11 @@ pub(super) fn tool_answer(line: &str, always: bool) -> Option<Answer> {
 
 /// The lines above the prompt of a question about an agent: what "always" means there and the
 /// answer of its own, as the TUI words them. Empty for any other question.
-pub(super) fn agent_answers(agent: Option<AgentQuestion>) -> String {
-    let always = agent.and_then(AgentQuestion::always_label);
+fn agent_answers(agent: Option<AgentQuestion>, kind: ApprovalKind, offered: bool) -> String {
+    let always = match (agent, kind, offered) {
+        (Some(_), ApprovalKind::ServerTool, true) => Some(text::APPROVAL_AGENT_SERVER_TOOL),
+        _ => agent.and_then(AgentQuestion::always_label),
+    };
     let finish = agent
         .is_some_and(AgentQuestion::can_finish)
         .then_some(AgentQuestion::FINISH_LABEL);
@@ -250,12 +252,11 @@ impl Repl {
         let mut question = self.renderer.agent_call(call_id.as_ref(), *kind, summary);
         let preview = request_preview(event, &self.renderer);
         question += &request_text(*kind, summary, reason.as_deref(), preview, danger);
-        let rule = always.as_deref();
-        if agent.and_then(AgentQuestion::consent).is_none() {
-            question += &file_rule(rule, *risk);
+        if *kind == ApprovalKind::Tool && agent.and_then(AgentQuestion::consent).is_none() {
+            question += &file_rule(always.as_deref(), *risk);
         }
-        question += &agent_answers(*agent);
-        let always = offers_always(*kind, rule, *agent);
+        let always = offers_always(*kind, always.as_deref(), *agent);
+        question += &agent_answers(*agent, *kind, always);
         self.signals.asked(*request_id, super::now());
         let answer = self.approval(&question, *kind, always, *agent).await?;
         self.signals.answered(super::now());
@@ -459,7 +460,7 @@ mod tests {
                 Some(&on),
             ),
         ] {
-            assert_eq!(agent_answers(Some(agent)), shown);
+            assert_eq!(agent_answers(Some(agent), ApprovalKind::Tool, true), shown);
             let typed = |line| typed_decision(line, ApprovalKind::Tool, true, Some(agent));
             for key in ["o", "щ", "Щ"] {
                 assert_eq!(typed(key).as_ref(), finish, "{agent:?} {key}");
@@ -472,7 +473,7 @@ mod tests {
             assert_eq!(typed("ф"), Some(Decision::AllowAlways));
             assert_eq!(typed("н"), Some(Decision::Allow));
         }
-        assert_eq!(agent_answers(None), "");
+        assert_eq!(agent_answers(None, ApprovalKind::Tool, true), "");
         for key in ["g", "o", "п", "щ"] {
             assert_eq!(typed_decision(key, ApprovalKind::Tool, true, None), None);
         }
@@ -495,15 +496,25 @@ mod tests {
             (ApprovalKind::Tool, None, call, true),
             (ApprovalKind::Tool, None, None, false),
             (ApprovalKind::Tool, None, other, false),
-            (ApprovalKind::ServerTool, None, None, true),
+            (ApprovalKind::ServerTool, Some("srv"), None, true),
+            (ApprovalKind::ServerTool, Some("srv"), other, true),
+            (ApprovalKind::ServerTool, None, None, false),
+            (ApprovalKind::ServerTool, None, other, false),
             (ApprovalKind::ContinueTurn, None, None, false),
             (ApprovalKind::ServerToolLimit, None, None, false),
             (ApprovalKind::Unsandboxed, None, None, false),
         ] {
             assert_eq!(offers_always(kind, rule, agent), offered, "{kind:?}");
             let answer = typed_decision("a", kind, offered, agent);
-            assert_eq!(answer.is_some(), offered, "{kind:?}");
+            assert_eq!(answer, offered.then_some(Decision::AllowAlways), "{kind:?}");
             assert_eq!(approval_prompt(kind, offered).contains("[a]"), offered);
+            if kind == ApprovalKind::ServerTool {
+                let labels = agent_answers(agent, kind, offered);
+                assert_eq!(
+                    labels.contains("до конца работы этого агента"),
+                    offered && agent.is_some()
+                );
+            }
         }
         let shown = file_rule(rule, Some(Risk::ReadOnly));
         assert_eq!(shown, "\n[a] Да, всегда для read_file(/x/a.md)");

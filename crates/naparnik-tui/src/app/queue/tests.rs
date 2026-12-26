@@ -148,6 +148,46 @@ fn what_is_left_goes_after_the_turn_in_order() {
 }
 
 #[test]
+fn queued_agents_run_sends_one_request_and_echoes_only_the_typed_line() {
+    use naparnik_core::workmate::{AgentRole, Catalog, LoadOptions, Locations};
+
+    let (mut app, queue) = busy();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".workmate/agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("x.md"), "---\ndescription: d\n---\ntext").unwrap();
+    let locations = Locations {
+        project: tmp.path().to_owned(),
+        ..Locations::default()
+    };
+    let options = LoadOptions {
+        enabled: true,
+        project_trusted: true,
+        roles: vec![AgentRole {
+            name: "research",
+            tools: Vec::new(),
+        }],
+        ..LoadOptions::default()
+    };
+    app.set_workmate(std::sync::Arc::new(Catalog::load(&locations, options)));
+    assert!(enter(&mut app, "/agents run x task").is_empty());
+    let request = "/agents run x task\n\n[naparnik command]\nStart one run_agent with agent \
+                   \"x\" for this task:\ntask";
+    assert_eq!(queue.snapshot(), [Queued::Message(request.into())]);
+    let fx = event(&mut app, completed());
+    assert_eq!(ops(&fx), [input(request)]);
+    assert!(queue.snapshot().is_empty());
+    let mut history = Vec::new();
+    for effect in fx {
+        if let AppEffect::InsertHistory(lines) = effect {
+            history.extend(lines.iter().map(ToString::to_string));
+        }
+    }
+    assert!(history.iter().any(|line| line == "› /agents run x task"));
+    assert!(!history.join("\n").contains("[naparnik command]"));
+}
+
+#[test]
 fn a_command_that_leaves_the_session_gives_back_the_rest() {
     let (mut app, queue) = busy();
     enter(&mut app, "/quit");

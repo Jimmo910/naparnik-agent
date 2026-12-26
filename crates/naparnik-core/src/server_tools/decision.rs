@@ -7,6 +7,7 @@ use crate::permissions::PermissionPolicy;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
     Accept,
+    AcceptListed,
     Reject,
     Ask,
     Limit(u32),
@@ -29,7 +30,7 @@ impl Decisions {
         }
     }
 
-    pub(crate) fn decide(&mut self, policy: &PermissionPolicy, name: &str) -> Decision {
+    pub(crate) fn decide(&self, policy: &PermissionPolicy, name: &str) -> Decision {
         if policy.skips_confirmations() && !self.configured.always_ask {
             return Decision::Accept;
         }
@@ -37,8 +38,7 @@ impl Decisions {
             self.configured.auto_accept.iter().any(|n| n == name) || self.session.contains(name);
         let limit = self.configured.max_auto_accept_in_row;
         if listed && self.in_row < limit {
-            self.in_row += 1;
-            return Decision::Accept;
+            return Decision::AcceptListed;
         }
         if self.non_interactive {
             return Decision::Reject;
@@ -49,6 +49,22 @@ impl Decisions {
         } else {
             Decision::Ask
         }
+    }
+
+    /// Called only after the hooks let the call through. Skipping confirmations costs no slot.
+    pub(crate) fn accept_after_hooks(&mut self, decision: Decision) -> bool {
+        match decision {
+            Decision::AcceptListed => {
+                self.in_row += 1;
+                true
+            }
+            Decision::Accept => true,
+            Decision::Reject | Decision::Ask | Decision::Limit(_) => false,
+        }
+    }
+
+    pub(crate) fn can_remember(&self) -> bool {
+        self.configured.max_auto_accept_in_row > 0
     }
 
     pub(crate) fn reset(&mut self) {

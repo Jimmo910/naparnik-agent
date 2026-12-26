@@ -5,9 +5,9 @@
 //! [`Event::ApprovalRequested`] with the `call_id` of its call, and the matching
 //! [`Op::Approval`] goes back to the tool. One question is on the screen at a time, the others
 //! wait in arrival order. A question nobody waits for any more (the tool gave it up or its call
-//! ended) is dropped; an interrupt and a shutdown refuse all of them. The answer is only handed
-//! over: the engine runs nothing for it, and after [`Decision::AllowAlways`] saves only the rule the
-//! question names ([`ToolQuestion::always`]) or what [`super::agent_answers`] remembers. A question answered by that is not shown.
+//! ended) is dropped. An interrupt and a shutdown refuse all of them. The engine passes the answer
+//! back to the tool. For [`Decision::AllowAlways`] it saves a client tool's rule or the consent
+//! handled by [`super::agent_answers`]. The agent's own engine remembers a server tool.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -35,7 +35,8 @@ pub struct ToolQuestion {
     pub preview: Option<String>,
     pub agent: Option<AgentQuestion>,
     pub reads_outside: Vec<PathBuf>,
-    /// The rule "always" saves for the session and the project; `None`: it is not offered.
+    /// A client tool's project rule or the server tool name the asking engine can remember.
+    /// With `None` only [`AgentQuestion::consent`] can offer "always".
     pub always: Option<String>,
     /// `None`: every such question is asked.
     pub key: Option<QuestionKey>,
@@ -300,7 +301,11 @@ impl State {
             reply,
         } = asked;
         let (agent, key) = (question.agent, question.key.clone());
-        let always = question.always.clone();
+        let always = question
+            .always
+            .as_ref()
+            .filter(|_| question.kind == ApprovalKind::Tool)
+            .cloned();
         let plan = matches!(question.user, Some(UserQuestion::Plan { .. }));
         let request_id = self.emit_question(Some(call_id.clone()), question);
         self.host.shown = Some(Shown {

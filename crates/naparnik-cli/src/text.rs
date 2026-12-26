@@ -161,9 +161,8 @@ pub const EXEC_DELETE_FAILED: &str = "не удалось удалить диа�
 pub const EXEC_DELETE_TIMEOUT: &str = "сервер не ответил за отведённое время";
 pub const EXEC_NO_CONVERSATION_ID: &str =
     "Сервер не прислал идентификатор диалога. Диалог мог остаться на сервере.";
-pub const EXEC_STOP_TIMEOUT: &str = "Напарник не успел остановить сеанс и запросить удаление диалога. Диалог мог остаться на сервере.";
-pub const EXEC_RESUME_KEPT: &str =
-    "Сеанс прервался при запуске. Напарник не запросил удаление прежнего диалога.";
+pub const EXEC_DELETE_SKIPPED: &str =
+    "Напарник не запросил удаление диалога. Диалог мог остаться на сервере.";
 pub const ENGINE_GONE: &str = "движок агента завершился раньше времени";
 pub const INTERRUPTED: &str = "Прервано";
 
@@ -284,6 +283,8 @@ pub fn approval_preview_cut(n: usize) -> String {
 pub const APPROVAL_PROMPT: &str = "Разрешить? [y] да  [a] всегда  [n] нет: ";
 /// Before the rule "always" saves for a call that names files.
 pub const APPROVAL_ALWAYS_FOR: &str = "Да, всегда для";
+pub const APPROVAL_AGENT_SERVER_TOOL: &str =
+    "Да, разрешить инструмент до конца работы этого агента";
 /// Without "always".
 pub const APPROVAL_PROMPT_ONCE: &str = "Разрешить? [y] да  [n] нет: ";
 pub const APPROVAL_UNSANDBOXED: &str = "запуск без песочницы:";

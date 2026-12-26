@@ -171,7 +171,7 @@ async fn drive(
     if let Err(message) = started.inspect_err(|_| {
         // A resumed conversation has not necessarily passed validation yet.
         if opts.deletes_conversation() && session.resumed_conversation.is_some() {
-            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_RESUME_KEPT);
+            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_DELETE_SKIPPED);
         }
     })? {
         out.error(&message);

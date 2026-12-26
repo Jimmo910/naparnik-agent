@@ -161,7 +161,7 @@ impl Turns {
             engine.task.abort();
             // Do not race a final POST with DELETE.
             self.conversation = None;
-            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_STOP_TIMEOUT);
+            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_DELETE_SKIPPED);
         } else if !matches!(self.creation, Creation::Idle) {
             let _ = writeln!(std::io::stderr(), "{}", text::EXEC_NO_CONVERSATION_ID);
         }
