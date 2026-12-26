@@ -356,12 +356,22 @@ impl Session {
     }
 
     fn start_in(tmp: tempfile::TempDir, fake: Fake, options: &Options) -> Self {
+        Self::start_configured(tmp, fake, options, |_| {})
+    }
+
+    fn start_configured(
+        tmp: tempfile::TempDir,
+        fake: Fake,
+        options: &Options,
+        configure: impl FnOnce(&mut EngineConfig),
+    ) -> Self {
         let root = tmp.path().join("proj");
         let fake = Arc::new(fake);
         let backend: Arc<dyn Backend> = fake.clone();
         let mut config = EngineConfig::new(root.clone(), root.clone());
         config.limits.max_output_chars = options.max_output;
         config.sandbox = Arc::clone(&options.sandbox);
+        configure(&mut config);
         let place = naparnik_core::rules::Place {
             project_root: root.clone(),
             cwd: root.clone(),
@@ -451,7 +461,7 @@ impl Session {
         .await
     }
 
-    /// The next question: `(kind, summary, risk, reason, preview)`, answered with `decision`.
+    /// The next question, answered with `decision`.
     async fn asked(&mut self, decision: Decision) -> Asked {
         let mut events = self
             .until(|e| matches!(e, Event::ApprovalRequested { .. }))
@@ -464,6 +474,7 @@ impl Session {
             reason,
             preview,
             agent,
+            always,
             ..
         }) = events.pop()
         else {
@@ -480,6 +491,7 @@ impl Session {
             reason: reason.unwrap_or_default(),
             preview,
             agent,
+            always,
         }
     }
 
@@ -502,6 +514,7 @@ struct Asked {
     reason: String,
     preview: Option<String>,
     agent: Option<AgentQuestion>,
+    always: Option<String>,
 }
 
 fn no() -> Decision {

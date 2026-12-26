@@ -6,12 +6,19 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
 use common::{Harness, budget, config, policy, registry};
 use naparnik_api::ToolStatus;
-use naparnik_core::config::{PermissionMode, ServerToolsSettings};
+use naparnik_core::config::{HookEvent, PermissionMode, ServerToolsSettings};
 use naparnik_core::engine::{EngineConfig, ResumeState};
+use naparnik_core::hooks::{HookAnswer, HookCall, HookRunner};
 use naparnik_core::protocol::{ApprovalKind, CallStatus, Decision, Event, Op, ToolKind};
+use naparnik_core::sandbox::Refusal;
 use naparnik_core::session::{JournalWriter, SessionMeta, SessionState, list_sessions};
+use naparnik_core::tool::ToolContext;
 use naparnik_testkit::fixtures::server_tools as fx;
 use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
 
@@ -598,19 +605,14 @@ async fn limit_question_continue_accepts_and_resets_the_count() {
     );
 }
 
-/// `max_auto_accept_in_row = 0`: nothing is accepted without a question, and the question is
-/// the ordinary one for every listed call (a "no" rejects the call; the turn goes on).
-#[tokio::test]
-async fn zero_limit_asks_the_ordinary_question_for_every_call() {
+async fn start_two_calls(config: EngineConfig) -> Harness {
     let script = ScriptedBackend::new();
     script
         .expect_create("conv-1")
         .expect_send(two_calls())
         .expect_send(SseBuilder::answer("u2", "a2", "Готово."))
         .always_budget(Ok(budget()));
-    let mut config = limit_config();
-    config.server_tools.max_auto_accept_in_row = 0;
-    let mut h = Harness::start(
+    let h = Harness::start(
         script,
         registry(Vec::new()),
         policy(PermissionMode::Ask),
@@ -618,12 +620,101 @@ async fn zero_limit_asks_the_ordinary_question_for_every_call() {
     )
     .await;
     h.input("проверь");
+    h
+}
+
+struct RefuseFirst(AtomicBool);
+
+#[async_trait]
+impl HookRunner for RefuseFirst {
+    fn wants(&self, event: HookEvent, tool: Option<&str>) -> bool {
+        event == HookEvent::BeforeTool && tool == Some("srv")
+    }
+
+    async fn run(&self, _: HookCall, _: &ToolContext) -> HookAnswer {
+        let refusal = self.0.swap(false, Ordering::Relaxed).then(|| Refusal {
+            model: "Skip this call".into(),
+            screen: "Пропустить вызов".into(),
+        });
+        HookAnswer {
+            refusal,
+            ..HookAnswer::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hook_refusal_leaves_the_automatic_acceptance_for_the_next_call() {
+    let mut config = limit_config();
+    config.hooks = Some(Arc::new(RefuseFirst(AtomicBool::new(true))));
+    let mut h = start_two_calls(config).await;
+    let events = h
+        .until(|e| is_approval(e) || matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
+        .await;
+    assert!(!events.iter().any(is_approval), "{events:?}");
+    h.finish().await;
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCallFinished {
+                call_id, status, ..
+            } => Some((call_id.as_str(), *status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [("s1", CallStatus::Rejected), ("s2", CallStatus::Accepted)]
+    );
+}
+
+#[tokio::test]
+async fn a_positive_limit_offers_to_remember_the_server_tool_for_the_session() {
+    let mut config = limit_config();
+    config.server_tools.auto_accept.clear();
+    let mut h = start_two_calls(config).await;
+    let events = h.until(is_approval).await;
+    let Some(Event::ApprovalRequested {
+        kind: ApprovalKind::ServerTool,
+        always,
+        ..
+    }) = events.last()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(always.as_deref(), Some("srv"));
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&events),
+        decision: Decision::AllowAlways,
+    });
+    let events = h.turn().await;
+    h.finish().await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ToolCallFinished { call_id, status: CallStatus::Accepted, .. } if call_id == "s2"
+    )));
+}
+
+/// `max_auto_accept_in_row = 0`: nothing is accepted without a question, and the question is
+/// the ordinary one for every listed call (a "no" rejects the call; the turn goes on).
+#[tokio::test]
+async fn zero_limit_asks_the_ordinary_question_for_every_call() {
+    let mut config = limit_config();
+    config.server_tools.max_auto_accept_in_row = 0;
+    let mut h = start_two_calls(config).await;
     let mut kinds = Vec::new();
     for decision in [Decision::Allow, Decision::Deny { comment: None }] {
         let events = h.until(is_approval).await;
-        let Some(Event::ApprovalRequested { call_id, kind, .. }) = events.last() else {
+        let Some(Event::ApprovalRequested {
+            call_id,
+            kind,
+            always,
+            ..
+        }) = events.last()
+        else {
             panic!("{events:?}")
         };
+        assert!(always.is_none());
         kinds.push((call_id.clone(), *kind));
         h.send(Op::Approval {
             request_id: Harness::request_id(&events),
