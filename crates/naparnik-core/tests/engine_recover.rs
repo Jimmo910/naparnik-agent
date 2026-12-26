@@ -480,6 +480,50 @@ fn cut_batch(received: usize, both_saved: bool) -> ScriptedBackend {
 }
 
 #[tokio::test]
+async fn an_error_echo_confirms_the_call_unless_ignored_even_if_the_status_changed() {
+    for (id, status, confirmed) in [
+        ("c1", "ok", true),
+        ("c1", "ignored", false),
+        ("other", "error", false),
+    ] {
+        let script = ScriptedBackend::new();
+        script
+            .expect_create("conv-1")
+            .expect_send(first_call(("c1", "read_file", READ_A)))
+            .expect_send(
+                SseBuilder::new()
+                    .tool_message("t1", "a1", id, "read_file", status, None)
+                    .assistant_start("a2", "t1")
+                    .assistant_final("a2", "t1", "Нет файла.", &[], "stop", None),
+            )
+            .expect_send(SseBuilder::answer("u2", "a3", "Ок."))
+            .always_budget(Ok(budget()));
+        let tools = common::mem_tools(&common::Files::default());
+        let mut h = Harness::start(script, tools, policy(PermissionMode::Ask), config()).await;
+        h.input("читай");
+        let events = h.turn().await;
+        assert!(completed_at(&events, "a2"), "{events:?}");
+        let failed = result("c1", ToolStatus::Error, Some("no such file"));
+        assert_eq!(h.sent()[1], tool_msg("a1", vec![failed]));
+        let warned = events.iter().any(|e| matches!(e, Event::Warning { .. }));
+        assert_eq!(warned, !confirmed, "{events:?}");
+        h.input("дальше");
+        assert!(completed_at(&h.turn().await, "a3"));
+        let sent = h.sent();
+        assert_eq!(sent.len(), 3);
+        if confirmed {
+            assert_eq!(sent[2], h.user(Some("a2"), "дальше"));
+        } else {
+            let naparnik_api::OutgoingContent::Text(text) = &sent[2].content else {
+                panic!("expected the question");
+            };
+            assert!(text.contains("read_file") && text.contains("c1"));
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn one_echo_does_not_confirm_the_rest_of_the_batch() {
     for received in [0, 1] {
         let log = Log::default();

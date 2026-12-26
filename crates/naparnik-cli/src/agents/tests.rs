@@ -83,6 +83,8 @@ struct Fake {
     used_percent: f64,
     create_delay: Duration,
     stalled_close: Option<Arc<tokio::sync::Notify>>,
+    /// End this send (counting from 1) without an event or a stream error.
+    empty_reply: Option<usize>,
     delete_fails: bool,
     /// A clone lives in every unfinished answer.
     open: Arc<()>,
@@ -102,6 +104,7 @@ impl Fake {
             used_percent: 1.0,
             create_delay: Duration::ZERO,
             stalled_close: None,
+            empty_reply: None,
             delete_fails: false,
             open: Arc::new(()),
         }
@@ -218,6 +221,9 @@ impl Backend for Fake {
         }
         let key = server.keys[conv].clone();
         server.sent.push((key.clone(), message.clone()));
+        if self.empty_reply == Some(server.sent.len()) {
+            return Ok(futures_util::stream::empty().boxed());
+        }
         let uuid = format!("{conv}-m{}", server.sent.len());
         let echo = echoes(&uuid, message);
         let open = Arc::clone(&self.open);
@@ -536,6 +542,34 @@ fn result(session: &Session) -> ToolContent {
 
 fn text_of(result: &ToolContent) -> &str {
     result.content.as_deref().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn an_empty_successful_stream_does_not_repeat_the_call_or_its_result() {
+    let replies = vec![read("r1", "src/a.rs"), say("Готово.")];
+    let mut fake = Fake::new(vec![(PARENT, replies)]);
+    fake.empty_reply = Some(2);
+    let mut session = Session::start(fake, &Options::default());
+    let events = session.turn().await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::TurnCompleted {
+            executed_calls: 1,
+            ..
+        })
+    ));
+    assert_eq!(session.fake.sent(PARENT).len(), 2);
+    assert_eq!(result(&session).status, ToolStatus::Ok);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("read_file") && message.contains("r1"))));
+    session.op(Op::UserInput {
+        text: "дальше".into(),
+    });
+    session.turn().await;
+    let sent = session.fake.sent(PARENT);
+    assert_eq!(sent.len(), 3);
+    assert!(matches!(&sent[2].content, OutgoingContent::Text(text)
+        if text.contains("read_file") && text.contains("r1") && text.ends_with("дальше")));
 }
 
 #[tokio::test]

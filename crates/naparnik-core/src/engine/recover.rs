@@ -87,13 +87,12 @@ impl Sent {
     fn note_echo(&mut self, event: &StreamEvent) {
         if let StreamEvent::Echo {
             tool_call_id: Some(id),
-            status: Some(status),
+            status,
             ..
         } = event
+            && status.as_deref() != Some("ignored")
             && let OutgoingContent::ToolResults(results) = &self.message.content
-            && results
-                .iter()
-                .any(|r| r.tool_call_id == *id && same_status(r.status, Some(status)))
+            && results.iter().any(|r| r.tool_call_id == *id)
         {
             self.echoed.push(id.clone());
         }
@@ -517,5 +516,7 @@ mod tests {
         // The call was answered with something else than we sent.
         let list = [result("ignored"), answer("a1", "t1")];
         assert_eq!(uuids(&sent_result(ToolStatus::Ok), &list), None);
+        let list = [result("ok"), answer("a1", "t1")];
+        assert_eq!(uuids(&sent_result(ToolStatus::Error), &list), None);
     }
 }

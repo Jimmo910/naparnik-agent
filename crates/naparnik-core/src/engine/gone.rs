@@ -85,7 +85,9 @@ impl State {
             match self.close_pending(Note::NewInput).await {
                 Err(Stop::Api(e)) if permanent_refusal(&e) => self.drop_refused_calls(&e),
                 Err(Stop::Api(e)) if self.pending.is_some() && !is_gone(&e) => {
-                    self.warn(text::WAITING.to_owned());
+                    let suggest_new =
+                        !matches!(e.status(), Some(401..=403)) && !account_refusal(&e);
+                    self.warn(text::waiting(suggest_new));
                     return Err(Stop::Api(e));
                 }
                 other => other?,

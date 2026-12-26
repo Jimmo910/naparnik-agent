@@ -402,6 +402,9 @@ async fn restored_calls_survive_a_conflict_and_close_on_validation_failure() {
             ..
         })
     ));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("в терминале /new") && message.contains("/rewind")
+            && !message.contains("сохранил результаты"))));
     let closing =
         tool_msg("a7", vec![result("c1", ToolStatus::Rejected, Some(CLOSED))]).without_generation();
     assert_eq!(h.sent(), [closing.clone(), closing.clone()]);

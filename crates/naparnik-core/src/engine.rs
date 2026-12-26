@@ -951,6 +951,7 @@ impl State {
             };
             match item {
                 None => {
+                    self.commit_message(sent);
                     self.sync_state();
                     return Ok(());
                 }

@@ -362,6 +362,34 @@ async fn interrupted_after_edit() -> Harness {
 }
 
 #[tokio::test(start_paused = true)]
+async fn account_refusals_keep_the_edit_without_suggesting_a_new_conversation() {
+    let mut h = interrupted_after_edit().await;
+    for (status, kind) in [
+        (401, None),
+        (402, None),
+        (403, None),
+        (400, Some("no_active_tariff")),
+        (400, Some("budget_exceeded")),
+        (400, Some("access_denied")),
+        (400, Some("invalid_token")),
+    ] {
+        h.script.expect_send_err(ApiError::Http {
+            status,
+            error_type: kind.map(str::to_owned),
+            message: "refused".into(),
+        });
+        h.input("дальше");
+        let events = h.turn().await;
+        assert!(matches!(events.last(), Some(Event::Error { .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+            if message.contains("не отправлено") && !message.contains("/new") && !message.contains("/rewind"))));
+        let sent = h.sent();
+        assert_eq!(sent.last(), Some(&sent[1]));
+    }
+    h.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn busy_retries_keep_the_edit_until_the_closing_gets_headers() {
     let mut h = interrupted_after_edit().await;
     h.script
