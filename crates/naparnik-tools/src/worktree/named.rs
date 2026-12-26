@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use naparnik_core::session::{LockError, SessionLock};
 use tokio_util::sync::CancellationToken;
 
 use super::git::{Git, Program, program};
@@ -263,7 +264,37 @@ async fn reflog(git: &Git<'_>, name: &str) -> Result<Vec<u8>> {
     git.run(&args).await
 }
 
+/// Whether the original still records a starting point after an amend or rebase.
+async fn logged_in_original(original: &Git<'_>, base: &str) -> Result<bool> {
+    match reflog(original, "HEAD").await {
+        Ok(log) => Ok(utf8(&log)?.lines().any(|commit| commit == base)),
+        Err(Error::NoReflog) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl Named {
+    /// Both a session ending and an abandoned checkout can drop a branch. Never let
+    /// two removals rely on each other's branch, even when their copy names differ.
+    async fn lock_removal(&self) -> Result<SessionLock> {
+        let parent = self.root.parent().ok_or(Error::Ownership)?;
+        let path = parent.join(".remove");
+        let acquire = async {
+            loop {
+                match SessionLock::acquire(&path) {
+                    Ok(lock) => return Ok(lock),
+                    Err(LockError::Io { source, .. }) => return Err(Error::Io(source)),
+                    Err(LockError::Held { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), acquire)
+            .await
+            .map_err(|_| Error::RemovalBusy)?
+    }
+
     /// Closes `roots`, the write roots of a session that has ended, to the last look and the removal.
     pub fn remember(&mut self, roots: &[PathBuf]) {
         self.closed.remember(roots);
@@ -374,7 +405,7 @@ impl Named {
         let mut args = vec!["rev-list", "--count", "--stdin", "HEAD"];
         args.extend(tip);
         args.push("--not");
-        if !self.exists && !self.has_branch && self.base_checked_out_elsewhere(git).await? {
+        if !self.exists && !self.has_branch && self.base_held(git).await? {
             args.push(&self.head);
         }
         args.extend([own.as_str(), "--branches", "--remotes"]);
@@ -385,10 +416,19 @@ impl Named {
             .map_err(|_| Error::Git("invalid rev-list".into()))
     }
 
+    async fn base_held(&self, git: &Git<'_>) -> Result<bool> {
+        if self.base_checked_out_elsewhere(git).await? {
+            return Ok(true);
+        }
+        let cancel = CancellationToken::new();
+        logged_in_original(&self.source(&cancel).await?, &self.head).await
+    }
+
     /// Removes the copy and its branch: only after [`Self::left`] found nothing. It looks again,
     /// since work may have appeared. No file is deleted here: `git worktree remove` without
     /// `--force` does it and refuses a copy with changes. `false`: the branch is still there.
     pub async fn remove(&self) -> Result<bool> {
+        let _removing = self.lock_removal().await?;
         let (left, tip) = self.look().await?;
         if !left.is_nothing() {
             return Err(Error::Changed);

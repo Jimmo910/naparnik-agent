@@ -1,5 +1,5 @@
 //! Where a code agent works: a copy of the project with a command sandbox of its own, and what
-//! is left of it at the end: a patch. The copy is removed once the patch is saved.
+//! is left of it at the end: a patch and, if the move check was incomplete, the copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,7 +104,7 @@ impl Workspace {
         self.tree.root()
     }
 
-    /// Saves the patch and removes the copy. The agent's engine has stopped.
+    /// Saves the patch and removes the copy only after a complete check.
     pub(super) async fn finish(
         self,
         store: &Store,
@@ -126,6 +126,8 @@ impl Workspace {
             Ok(saved)
         });
         let patch = match saved {
+            // Keep the .unsaved mark too. A later sweep must leave this copy alone.
+            Ok(Saved::Patch(record)) if record.ignored.kept.is_some() => Saved::Patch(record),
             Ok(saved) => {
                 if let Err(message) = clear(store, &self.tree).await {
                     ctx.emit(Event::Warning { message });

@@ -48,6 +48,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
             shown(dir)
         ),
         Error::Changed => "в ней только что появились изменения".to_owned(),
+        Error::RemovalBusy => "Напарник ещё удаляет другую копию этого проекта".to_owned(),
         Error::NoReflog => {
             "у неё нет журнала ссылок (reflog), и не узнать, не остались ли в ней свои коммиты"
                 .to_owned()
@@ -488,13 +489,13 @@ pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) 
 }
 
 pub(super) fn not_removed(root: &Path, branch: &str, error: &Error) -> String {
-    removal_blocked(root, branch, &no_worktree(error))
-}
-
-pub(super) fn removal_blocked(root: &Path, branch: &str, reason: &str) -> String {
     format!(
         "Рабочая копия {} (ветка {branch}) не удалена: {}",
         shown(root),
-        sanitize(reason.trim())
+        sanitize(no_worktree(error).trim())
     )
+}
+
+pub(super) fn return_later(name: &str) -> String {
+    format!(". Чтобы вернуться в копию, запустите naparnik --worktree {name}.")
 }

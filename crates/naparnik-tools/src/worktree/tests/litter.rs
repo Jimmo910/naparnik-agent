@@ -68,7 +68,7 @@ async fn a_deletion_with_unrelated_ignored_files_still_makes_a_patch() {
 }
 
 #[tokio::test]
-async fn an_ignored_file_over_the_limit_is_named_and_never_staged_in_the_patch() {
+async fn an_oversized_unrelated_file_does_not_spend_the_budget() {
     let repo = Repo::new();
     let wt = repo.create().await;
     fs::remove_file(wt.root().join("delete")).unwrap();
@@ -77,8 +77,135 @@ async fn an_ignored_file_over_the_limit_is_named_and_never_staged_in_the_patch()
     drop(file);
     let patch = finish(&wt, &repo.token).await.unwrap();
     assert_eq!(paths(&patch), ["delete"]);
-    assert_eq!(patch.litter.files, 1);
-    assert_eq!(patch.litter.places, ["large.skip"]);
+    assert!(patch.litter.is_empty() && patch.ignored.unchecked.is_empty());
+}
+
+#[tokio::test]
+async fn a_build_copy_does_not_prevent_a_deletion_or_hide_an_edited_move() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::create_dir(root.join("build.skip")).unwrap();
+    fs::rename(root.join("other"), root.join("build.skip/other")).unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["other"]);
+    assert_eq!(patch.ignored.copies, ["build.skip/other"]);
+    assert!(patch.ignored.unchecked.is_empty());
+    fs::write(root.join("notes.skip"), "original\nedit\n").unwrap();
+    let result = finish(&wt, &repo.token).await;
+    assert!(matches!(result, Err(Error::Stranded(path)) if path == "notes.skip"));
+}
+
+#[tokio::test]
+async fn deleting_an_empty_file_beside_an_empty_log_makes_a_patch() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("delete"), "").unwrap();
+    let wt = repo.create().await;
+    fs::remove_file(wt.root().join("delete")).unwrap();
+    fs::write(wt.root().join("log.skip"), "").unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["delete"]);
+    assert_eq!(patch.ignored.copies, ["log.skip"]);
+    apply(&repo.root, &patch.bytes, &repo.token).await.unwrap();
+    assert!(!repo.root.join("delete").exists());
+}
+
+#[tokio::test]
+async fn a_rename_in_the_patch_wins_over_a_closer_ignored_match() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::rename(root.join("other"), root.join("build.skip")).unwrap();
+    fs::write(root.join("renamed"), "original\nchanged\n").unwrap();
+    fs::write(root.join("closer.skip"), "original\nx\n").unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["other", "renamed"]);
+    assert_eq!(patch.ignored.copies, ["build.skip"]);
+    apply(&repo.root, &patch.bytes, &repo.token).await.unwrap();
+    assert_eq!(
+        fs::read(repo.root.join("renamed")).unwrap(),
+        b"original\nchanged\n"
+    );
+}
+
+#[tokio::test]
+async fn the_limit_counts_only_possible_matches_and_groups_unchecked_paths() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::remove_file(root.join("other")).unwrap();
+    fs::create_dir(root.join("build.skip")).unwrap();
+    let fill = |data: &str| {
+        for i in 0..300 {
+            fs::write(root.join(format!("build.skip/{i}")), data).unwrap();
+        }
+    };
+    fill("x");
+    fs::write(root.join("notes.skip"), "original\nedit\n").unwrap();
+    let result = finish(&wt, &repo.token).await;
+    assert!(matches!(result, Err(Error::Stranded(path)) if path == "notes.skip"));
+    fill("unrelated\n");
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["other"]);
+    assert!(patch.litter.is_empty());
+    assert_eq!(patch.ignored.unchecked, ["build.skip/", "notes.skip"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_ignored_paths_do_not_cost_the_deletion_patch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    for directory in [false, true] {
+        let wt = repo.create().await;
+        let root = wt.root();
+        fs::remove_file(root.join("other")).unwrap();
+        let path = root.join("private.skip");
+        if directory {
+            write(root, &["private.skip/note"]);
+        } else {
+            write(root, &["private.skip"]);
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = if directory {
+            fs::read_dir(&path).is_err()
+        } else {
+            fs::read(&path).is_err()
+        };
+        let result = finish(&wt, &repo.token).await;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let patch = result.unwrap();
+        assert_eq!(paths(&patch), ["other"]);
+        assert!(!patch.bytes.is_empty() && patch.litter.is_empty());
+        if denied {
+            let place = if directory {
+                "private.skip/"
+            } else {
+                "private.skip"
+            };
+            assert_eq!(patch.ignored.unchecked, [place]);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_non_utf8_ignored_name_does_not_stop_the_other_checks() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::remove_file(root.join("other")).unwrap();
+    let odd = std::ffi::OsStr::from_bytes(b"odd-\xff.skip");
+    fs::write(root.join(odd), "agent\n").unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), ["other"]);
+    assert_eq!(patch.ignored.unchecked.len(), 1);
+    fs::write(root.join("notes.skip"), "original\nedit\n").unwrap();
+    let result = finish(&wt, &repo.token).await;
+    assert!(matches!(result, Err(Error::Stranded(path)) if path == "notes.skip"));
 }
 
 #[tokio::test]

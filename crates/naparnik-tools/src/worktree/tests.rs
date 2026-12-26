@@ -235,7 +235,7 @@ async fn clean_committed_and_uncommitted_patch_round_trips() {
     assert_eq!(git(w, &["rev-parse", "HEAD"]), before.head);
     assert_eq!(git(w, &["rev-parse", "--abbrev-ref", "HEAD"]), b"HEAD\n");
     fs::rename(w.join("old"), w.join("новое имя")).unwrap();
-    fs::remove_file(w.join("delete")).unwrap();
+    fs::rename(w.join("delete"), w.join("delete.skip")).unwrap();
     git(w, &["add", "."]);
     git(w, &["commit", "-qm", "agent"]);
     fs::write(w.join("crlf"), "one\r\nthree\r\n").unwrap();

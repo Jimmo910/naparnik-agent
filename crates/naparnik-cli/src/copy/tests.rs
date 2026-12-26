@@ -221,17 +221,35 @@ async fn an_incomplete_check_names_the_branch_and_warns_about_edits() {
 }
 
 #[tokio::test]
-async fn removal_of_another_copy_of_the_same_project_keeps_this_one() {
+async fn a_busy_removal_lock_names_the_other_cleanup_and_how_to_return() {
     let place = Place::new();
     let mut copy = place.open("fix").await.unwrap();
     let parent = copy.tree.root().parent().unwrap();
     let held = SessionLock::acquire(&parent.join(".remove")).unwrap();
     let line = copy.close().await;
     assert!(line.contains("не удалена"), "{line}");
+    assert!(line.contains("удаляет другую копию"), "{line}");
+    assert!(line.contains("naparnik --worktree fix"), "{line}");
+    assert!(!line.contains("сессия уже открыта"), "{line}");
     assert!(copy.tree.root().join("a.txt").is_file());
     assert!(!git(&place.project, &["branch", "--list", "naparnik/fix"]).is_empty());
     drop(held);
     assert!(copy.close().await.contains("удалены"));
+}
+
+#[tokio::test]
+async fn a_clean_copy_waits_for_another_removal() {
+    let place = Place::new();
+    let mut copy = place.open("fix").await.unwrap();
+    let parent = copy.tree.root().parent().unwrap();
+    let held = SessionLock::acquire(&parent.join(".remove")).unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        drop(held);
+    };
+    let (line, ()) = tokio::join!(copy.close(), release);
+    assert!(line.contains("удалены"), "{line}");
+    assert!(!copy.tree.root().exists());
 }
 
 #[tokio::test]

@@ -1013,6 +1013,41 @@ async fn paused_after_write() -> (Session, Arc<Semaphore>, PathBuf) {
 }
 
 #[tokio::test]
+async fn an_incomplete_move_check_keeps_both_the_patch_and_the_copy() {
+    let (mut session, gate, copy) = paused_after_write().await;
+    let dir = agents_dir(session.tmp.path());
+    std::fs::write(copy.join(".gitignore"), "build/\n").unwrap();
+    std::fs::remove_file(copy.join("src/b.rs")).unwrap();
+    let build = copy.join("build");
+    std::fs::create_dir(&build).unwrap();
+    for i in 0..300 {
+        std::fs::write(build.join(i.to_string()), "generated\n").unwrap();
+    }
+    gate.add_permits(1);
+    let events = session.turn().await;
+    let made = result(&session);
+    let model = text_of(&made);
+    assert!(
+        model.contains("build/") && model.contains("unchecked"),
+        "{model}"
+    );
+    assert!(model.contains(&copy.display().to_string()), "{model}");
+    let shown = format!("{events:?}");
+    assert!(shown.contains("не удалось проверить переносы"), "{shown}");
+    assert!(!shown.contains("побочные файлы программ"), "{shown}");
+    let record = std::fs::read(dir.join("agent-1.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["ignored"]["unchecked"], json!(["build/"]));
+    let patch = std::fs::read_to_string(dir.join("agent-1.patch")).unwrap();
+    assert!(patch.contains("src/b.rs") && patch.contains("src/new.rs"));
+    assert!(copy.with_extension("unsaved").is_file());
+    session.op(Op::Shutdown);
+    session.engine.task.await.unwrap();
+    sweep_once(&dir, false).await;
+    assert!(build.join("299").is_file());
+}
+
+#[tokio::test]
 async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal() {
     let (mut session, gate, copy) = paused_after_write().await;
     let dir = agents_dir(session.tmp.path());

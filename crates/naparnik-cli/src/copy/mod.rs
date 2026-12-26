@@ -237,19 +237,9 @@ impl SessionCopy {
         }
     }
 
-    /// Two sessions must not each rely on the other's branch. Hold the same lock from the
-    /// second look through deletion of the branch, even for different names.
     async fn remove(&self) -> String {
-        let (root, branch) = (self.tree.root(), self.tree.branch());
-        let Some(parent) = root.parent() else {
-            return self.not_removed(&Error::Ownership, "");
-        };
-        let _removing = match SessionLock::acquire(&parent.join(".remove")) {
-            Ok(lock) => lock,
-            Err(e) => return text::removal_blocked(root, branch, &e.to_string()),
-        };
         match self.tree.remove().await {
-            Ok(with_branch) => text::removed(branch, with_branch),
+            Ok(with_branch) => text::removed(self.tree.branch(), with_branch),
             Err(e) => self.not_removed(&e, ""),
         }
     }
@@ -259,6 +249,7 @@ impl SessionCopy {
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let why = text::not_removed(root, branch, error);
         let advice = match error {
+            Error::RemovalBusy => return why + &text::return_later(&self.name),
             Error::Settings(_) => text::NOT_LOOKED.to_owned(),
             Error::Unreadable(_) | Error::WalkFailed { .. } => text::after_access(&self.name),
             _ => return why,

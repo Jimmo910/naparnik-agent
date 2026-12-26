@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Git, Named, Program, TIMEOUT, open_copy, reference, tip};
+use super::{Git, Named, Program, TIMEOUT, logged_in_original, open_copy, reference, reflog, tip};
 use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration};
 
 /// Git that was cancelled dies in the background.
@@ -43,7 +43,7 @@ pub(super) async fn untouched(program: &Program, root: &Path) -> bool {
 async fn safe_to_remove(program: &Program, root: &Path, cleanup: Cleanup) -> bool {
     match no_checkout_files(root, cleanup) {
         Ok(true) => true,
-        Ok(false) => check_files(program, root, cleanup).await.unwrap_or(false),
+        Ok(false) => check_files(program, root).await.unwrap_or(false),
         Err(_) => false,
     }
 }
@@ -51,7 +51,11 @@ async fn safe_to_remove(program: &Program, root: &Path, cleanup: Cleanup) -> boo
 /// Git may reject a path before writing any file. In that case read-tree would reject it
 /// too, but a complete listing can show that only the registration file is there.
 fn no_checkout_files(root: &Path, cleanup: Cleanup) -> std::io::Result<bool> {
-    let mut entries = fs::read_dir(root)?;
+    let mut entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
     let Some(first) = entries.next().transpose()? else {
         return Ok(true);
     };
@@ -62,9 +66,36 @@ fn no_checkout_files(root: &Path, cleanup: Cleanup) -> std::io::Result<bool> {
 }
 
 /// Git writes the index after the files: they are compared by an index made for that.
-async fn check_files(program: &Program, root: &Path, cleanup: Cleanup) -> Result<bool> {
+async fn check_files(program: &Program, root: &Path) -> Result<bool> {
     let cancel = CancellationToken::new();
     let mut git = open_copy(program, root, &cancel).await?;
+    // A user may have staged a version no longer in the working file, or reset a commit.
+    let staged = [
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--diff-filter=d",
+        "--name-only",
+        "HEAD",
+    ];
+    if !git.run(&staged).await?.is_empty() {
+        return Ok(false);
+    }
+    let log = reflog(&git, "HEAD").await?;
+    let count = [
+        "rev-list",
+        "--count",
+        "--stdin",
+        "--not",
+        "HEAD",
+        "--branches",
+        "--remotes",
+    ];
+    if git.fed(&count, &log).await? != b"0\n" {
+        return Ok(false);
+    }
     let dir = tempfile::tempdir()?;
     git.index = Some(dir.path().join("index"));
     git.run(&["read-tree", "HEAD"]).await?;
@@ -78,12 +109,8 @@ async fn check_files(program: &Program, root: &Path, cleanup: Cleanup) -> Result
         "--ignore-submodules=dirty",
     ];
     let found = git.walk(&args).await?;
-    Ok(fields(&found).all(|entry| match cleanup {
-        // On restart only files that were never written may differ.
-        Cleanup::Restart => entry.starts_with(b" D "),
-        // A cancelled checkout may itself have written part of a tracked file.
-        Cleanup::Interrupted => !entry.starts_with(b"?? ") && !entry.starts_with(b"!! "),
-    }))
+    // A partial tracked file cannot be distinguished from an edit. Only missing files are safe.
+    Ok(fields(&found).all(|entry| entry.starts_with(b" D ")))
 }
 
 impl Named {
@@ -93,10 +120,10 @@ impl Named {
         if self.exists {
             return Ok(make_project(&self.root, &self.relative)?);
         }
-        self.clear(Cleanup::Restart).await?;
+        let reuse = self.clear(Cleanup::Restart).await?;
         let cancel = CancellationToken::new();
         let mut made = {
-            let mut making = pin!(self.create(&cancel));
+            let mut making = pin!(self.create(&cancel, reuse));
             tokio::select! {
                 biased;
                 () = stop => {
@@ -117,14 +144,22 @@ impl Named {
         made
     }
 
+    async fn write_mark(&self, base: &str) -> Result<()> {
+        let (mark, base) = (self.mark.clone(), base.to_owned());
+        tokio::task::spawn_blocking(move || fs::write(mark, base))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
     /// Only the checkout can be cancelled: of the short steps before it one has to know whether
     /// they were done.
-    async fn create(&self, cancel: &CancellationToken) -> Result<()> {
+    async fn create(&self, cancel: &CancellationToken, reuse: bool) -> Result<()> {
         let to_the_end = CancellationToken::new();
         let git = self.source(&to_the_end).await?;
         let head = self.head.as_str();
-        fs::write(&self.mark, if self.has_branch { "" } else { head })?;
-        if !self.has_branch {
+        self.write_mark(if reuse { "" } else { head }).await?;
+        if !reuse {
             let name = reference(&self.branch);
             // The empty old value: only if there is no such branch.
             let made = git.run(&["update-ref", &name, head, ""]).await;
@@ -149,31 +184,52 @@ impl Named {
         git.run(&args).await.map(|_| ())
     }
 
-    /// Takes away what a start that did not come to its end has made; the mark goes last.
-    async fn clear(&self, cleanup: Cleanup) -> Result<()> {
+    /// Returns whether to create the worktree on a branch that must survive cleanup.
+    async fn clear(&self, cleanup: Cleanup) -> Result<bool> {
         let Some(base) = begun(&self.mark)? else {
-            return Ok(());
+            return Ok(self.has_branch);
         };
+        let _removing = self.lock_removal().await?;
         let cancel = CancellationToken::new();
         let git = self.source(&cancel).await?;
         let parent = self.root.parent().ok_or(Error::Ownership)?;
         let name = self.root.file_name().and_then(|name| name.to_str());
         let name = name.ok_or(Error::Ownership)?;
         let registered = registration(&git, &parent.canonicalize()?, name).await?;
-        if registered.is_some() {
-            if !safe_to_remove(&git.program, &self.root, cleanup).await {
+        if let Some((_, about)) = registered {
+            let branch = format!("branch {}", reference(&self.branch));
+            if !about.contains(&branch) || !safe_to_remove(&git.program, &self.root, cleanup).await
+            {
                 return Err(Error::Unfinished(self.root.clone()));
             }
             // The second `--force` is for a copy that Git was still registering.
             self.take_away(&git, &["--force", "--force"]).await?;
         }
-        if base.is_empty() {
-            // The mark stays: it says that the branch without a copy is ours.
-            return Ok(());
-        }
-        if tip(&git, &self.branch).await?.as_ref() == Some(&base) {
+        if let Some(commit) = tip(&git, &self.branch).await? {
+            if commit != base || !self.can_drop_branch(&git, &base).await? {
+                // An empty mark identifies our branch even if the next checkout is interrupted.
+                self.write_mark("").await?;
+                return Ok(true);
+            }
             self.delete_branch(&git, &base).await?;
         }
-        Ok(fs::remove_file(&self.mark)?)
+        fs::remove_file(&self.mark)?;
+        Ok(false)
+    }
+
+    /// The mark proves where the branch began, not that another branch still holds it.
+    /// Include the branch reflog, even when the directory has disappeared.
+    async fn can_drop_branch(&self, original: &Git<'_>, base: &str) -> Result<bool> {
+        let log = match reflog(original, &reference(&self.branch)).await {
+            Err(Error::NoReflog) => return Ok(false),
+            result => result?,
+        };
+        let own = format!("--exclude={}", self.branch);
+        let mut args = vec!["rev-list", "--count", "--stdin", base, "--not", "HEAD"];
+        if logged_in_original(original, base).await? {
+            args.push(base);
+        }
+        args.extend([own.as_str(), "--branches", "--remotes"]);
+        Ok(original.fed(&args, &log).await? == b"0\n")
     }
 }

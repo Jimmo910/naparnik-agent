@@ -12,7 +12,7 @@ use std::time::Duration;
 use naparnik_core::protocol::Event;
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
-use naparnik_tools::worktree::{self, Closed, Litter, Patch, Worktree};
+use naparnik_tools::worktree::{self, Closed, Ignored, Litter, Patch, Worktree};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
@@ -88,6 +88,7 @@ pub(super) struct Record {
     pub(super) submodules: Vec<String>,
     /// [`Patch::litter`].
     pub(super) litter: Litter,
+    pub(super) ignored: Ignored,
 }
 
 impl Store {
@@ -246,6 +247,7 @@ impl Store {
             files: patch.files.iter().map(|file| file.path.clone()).collect(),
             submodules: patch.submodules.clone(),
             litter: patch.litter.clone(),
+            ignored: patch.ignored.clone(),
         };
         self.write(&record)?;
         Ok(record)
@@ -260,6 +262,11 @@ impl Store {
             "files": record.files,
             "submodules": record.submodules,
             "litter": {"files": record.litter.files, "places": record.litter.places},
+            "ignored": {
+                "copies": record.ignored.copies,
+                "unchecked": record.ignored.unchecked,
+                "kept": record.ignored.kept,
+            },
         });
         fs::write(record.patch.with_extension("json"), value.to_string())
     }
@@ -272,6 +279,7 @@ impl Store {
             files: record.files.clone(),
             submodules: record.submodules.clone(),
             litter: record.litter.clone(),
+            ignored: record.ignored.clone(),
             partial: record.partial,
             applied: true,
         })
@@ -346,6 +354,7 @@ fn load(dir: &Path, agent: &str) -> Option<Record> {
         files: litter["files"].as_u64().unwrap_or_default() as usize,
         places: names(&litter["places"]).unwrap_or_default(),
     };
+    let ignored = &value["ignored"];
     Some(Record {
         agent: agent.to_owned(),
         patch,
@@ -353,9 +362,14 @@ fn load(dir: &Path, agent: &str) -> Option<Record> {
         applied: value["applied"].as_bool()?,
         top: value["top"].as_str()?.into(),
         files: names(&value["files"])?,
-        // An older record has neither.
+        // Older records lack some or all of these fields.
         submodules: names(&value["submodules"]).unwrap_or_default(),
         litter,
+        ignored: Ignored {
+            copies: names(&ignored["copies"]).unwrap_or_default(),
+            unchecked: names(&ignored["unchecked"]).unwrap_or_default(),
+            kept: ignored["kept"].as_str().map(PathBuf::from),
+        },
     })
 }
 

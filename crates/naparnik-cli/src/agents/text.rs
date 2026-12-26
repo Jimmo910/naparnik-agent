@@ -173,7 +173,27 @@ pub(super) fn patch(record: &Record) -> String {
         "{partial}патч {} (в проект не внесён): {}",
         record.agent,
         record.patch.display()
-    )
+    ) + &ignored(record)
+}
+
+pub(super) fn ignored(record: &Record) -> String {
+    let mut note = String::new();
+    let ignored = &record.ignored;
+    if let Some(root) = &ignored.kept {
+        note.push_str(&format!(
+            "\nНапарнику не удалось проверить переносы в игнорируемые места ({}). \
+             Он сохранил копию в {}. Проверьте, нет ли там нужных файлов.",
+            list(&ignored.unchecked),
+            root.display()
+        ));
+    }
+    if !ignored.copies.is_empty() {
+        note.push_str(&format!(
+            "\nВ патч не вошли точные копии удалённых файлов ({})",
+            list(&ignored.copies)
+        ));
+    }
+    note
 }
 
 pub(super) const PATCH_UNSAVED: &str = "патч не сохранён";

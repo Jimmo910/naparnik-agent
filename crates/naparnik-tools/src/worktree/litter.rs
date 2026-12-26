@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::git::{Git, names};
-use super::{Error, Result, fields, utf8};
+use super::{Result, fields, utf8};
 
 const DIRECTORIES: [&str; 5] = [
     "__pycache__",
@@ -18,10 +18,6 @@ const DIRECTORIES: [&str; 5] = [
 /// Only with [`TAG`] in it: other projects keep their own files under this name.
 const BUILD: &str = "target";
 const TAG: &str = "CACHEDIR.TAG";
-
-/// Bound the extra indexing work even in a copy full of build output.
-const MAX_FILES: usize = 256;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What is left out of a patch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,77 +32,10 @@ impl Litter {
     pub fn is_empty(&self) -> bool {
         self.files == 0
     }
+}
 
-    /// After the patch is ready, check whether a deletion was a move into an ignored place.
-    /// Only this last, disposable index sees the ignored files.
-    pub(super) async fn check_moves(&mut self, mut git: Git<'_>, base: &str) -> Result<()> {
-        let args = [
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "-z",
-        ];
-        let ignored = git.walk(&args).await?;
-        let paths = self.candidates(&git.root, &ignored)?;
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let dir = tempfile::tempdir()?;
-        let index = dir.path().join("index");
-        std::fs::copy(git.index.as_ref().ok_or(Error::Ownership)?, &index)?;
-        git.index = Some(index);
-        let add = [
-            "--literal-pathspecs",
-            "add",
-            "-f",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
-        git.fed(&add, &names(paths.iter().copied())).await?;
-        let diff = [
-            "diff",
-            "--cached",
-            "-M",
-            "--diff-filter=R",
-            "--name-only",
-            "-z",
-            "--no-ext-diff",
-            "--no-textconv",
-            base,
-        ];
-        let moved = git.run(&diff).await?;
-        for path in fields(&moved) {
-            let path = utf8(path)?;
-            if paths.contains(&path) {
-                return Err(Error::Stranded(path.to_owned()));
-            }
-        }
-        Ok(())
-    }
-
-    /// Report what did not fit. Never pass a directory (e.g. a nested repository) to add -f.
-    fn candidates<'a>(&mut self, root: &Path, ignored: &'a [u8]) -> Result<Vec<&'a str>> {
-        let mut paths = Vec::new();
-        let mut remaining = MAX_BYTES;
-        for raw in fields(ignored) {
-            let path = utf8(raw)?;
-            if Found::new(root, path).is_some() {
-                continue;
-            }
-            if paths.len() < MAX_FILES && !path.ends_with('/') {
-                let meta = root.join(path).symlink_metadata()?;
-                if (meta.is_file() || meta.is_symlink()) && meta.len() <= remaining {
-                    remaining -= meta.len();
-                    paths.push(path);
-                    continue;
-                }
-            }
-            self.files += 1;
-            self.places.push(path.to_owned());
-        }
-        Ok(paths)
-    }
+pub(super) fn is_by_product(root: &Path, path: &str) -> bool {
+    Found::new(root, path).is_some()
 }
 
 fn name(path: &str) -> &str {

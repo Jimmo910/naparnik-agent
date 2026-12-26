@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use naparnik_core::permissions::PolicyDecision;
 use naparnik_core::protocol::Risk;
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolSpec};
-use naparnik_tools::worktree::{self, Error, Litter};
+use naparnik_tools::worktree::{self, Error};
 use serde_json::{Value, json};
 
 use super::store::{Record, Store};
@@ -95,11 +95,12 @@ fn git_failed(error: Error, files: &[String]) -> ToolOutput {
     }
 }
 
-/// The whole patch is in the project; `submodules` are those whose changes it does not have, and
-/// `litter` the by-products it does not have.
-fn done(agent: &str, files: &str, submodules: &[String], litter: &Litter) -> ToolOutput {
-    let mut model = model_text::applied(agent, files);
-    let mut screen = text::applied(agent, files);
+/// The whole patch is in the project. Repeat the warnings about paths it left out.
+fn done(record: &Record) -> ToolOutput {
+    let files = record.files.join(", ");
+    let (submodules, litter) = (&record.submodules, &record.litter);
+    let mut model = model_text::applied(&record.agent, &files) + &model_text::ignored(record);
+    let mut screen = text::applied(&record.agent, &files) + &text::ignored(record);
     if !submodules.is_empty() {
         model = format!("{model}\n{}", model_text::submodules(submodules));
         screen = format!("{screen}\n{}", text::submodules(submodules));
@@ -203,16 +204,18 @@ impl Tool for ApplyAgentPatch {
             Err(e) => return ToolOutput::error(model_text::not_applied(&e.to_string())),
         };
         let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
-        let agent = record.agent.clone();
         let files = record.files.join(", ");
-        let (submodules, litter) = (record.submodules.clone(), record.litter.clone());
         // A task of its own: an interrupt must not stop git halfway through the files.
-        let applied =
-            tokio::spawn(async move { put(&store, &record, &root, &top, &bytes).await }).await;
+        let applied = tokio::spawn(async move {
+            match put(&store, &record, &root, &top, &bytes).await {
+                Ok(()) => done(&record),
+                Err(refusal) => refusal,
+            }
+        })
+        .await;
         ctx.sandbox.files_changed();
         match applied {
-            Ok(Ok(())) => done(&agent, &files, &submodules, &litter),
-            Ok(Err(refusal)) => refusal,
+            Ok(result) => result,
             Err(e) => unknown_state(&Error::Io(e.into()), &files),
         }
     }

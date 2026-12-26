@@ -305,7 +305,7 @@ impl<'a> Git<'a> {
 
     /// A directory can disappear as Git walks the tree. Retry once with the same index
     /// and judge only the last attempt.
-    async fn walk_output(&self, args: &[&str]) -> Result<Output> {
+    pub(super) async fn walk_output(&self, args: &[&str]) -> Result<Output> {
         let output = self.launch(args, Stdio::null()).await?;
         if output.status.success() && super::staging::skipped_directory(&output.stderr) {
             return self.launch(args, Stdio::null()).await;
