@@ -128,7 +128,8 @@ fn settings(error: &SettingsError) -> String {
             "настройки репозитория подключают другой файл (include). Он может измениться уже после \
              проверки, или в копии на его месте был бы другой, поэтому копий такого репозитория \
              Напарник не делает и патчи в него не записывает. Файл не подходит и тогда, когда его \
-             каталог открыт командам: через /add-dir, --add-dir или [sandbox] writable. \
+             каталог открыт командам или был открыт раньше в этом сеансе: через /add-dir, --add-dir \
+             или [sandbox] writable. Если сейчас каталог закрыт, начните новый сеанс. \
              Посмотрите, что в этом файле. Если вы \
              доверяете этим настройкам и они нужны, запишите их прямо в .git/config, а строку с include \
              уберите. Файл",
@@ -374,6 +375,10 @@ pub(crate) fn quoted(path: &Path) -> Argument {
         }
     }
 }
+
+/// Before [`how_to_remove`] when the copy was kept without looking into it.
+pub(super) const NOT_LOOKED: &str =
+    "Напарник не проверил, есть ли в ней ваши изменения и коммиты: посмотрите сами.";
 
 /// Added to [`kept`].
 pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {

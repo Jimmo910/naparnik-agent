@@ -239,8 +239,8 @@ impl SessionCopy {
         }
     }
 
-    /// With the commands for the user when the settings keep the copy: then the next start does not
-    /// remove it either.
+    /// With the commands for the user when the settings keep the copy. What is in the copy has not
+    /// been looked at then.
     fn not_removed(&self, error: &Error) -> String {
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let why = text::not_removed(root, error);
@@ -248,7 +248,7 @@ impl SessionCopy {
             return why;
         }
         let how = text::how_to_remove(&self.original, root, branch, false);
-        format!("{why}. {how}")
+        format!("{why}. {} {how}", text::NOT_LOOKED)
     }
 }
 
