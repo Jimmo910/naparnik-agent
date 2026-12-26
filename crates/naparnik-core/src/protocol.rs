@@ -294,9 +294,10 @@ pub enum Event {
         /// the journal have the reason).
         #[serde(skip)]
         reads_outside: Vec<PathBuf>,
-        /// What [`Decision::AllowAlways`] saves: a client tool's rule
-        /// ([`crate::permissions::PermissionPolicy::always_rule`]) or a server tool's name for
-        /// this session. With `None` only [`AgentQuestion::consent`] can offer "always".
+        /// [`Decision::AllowAlways`] saves a client tool's rule
+        /// ([`crate::permissions::PermissionPolicy::always_rule`]) or remembers a server tool's
+        /// name until the session ends or, if an agent asked, until that agent ends.
+        /// With `None` only [`AgentQuestion::consent`] can offer "always".
         /// Only inside the process.
         #[serde(skip)]
         always: Option<String>,
