@@ -584,6 +584,10 @@ try {
         '" -Config "' + $Config + '" -Observe'
     $pty = [NaparnikSmoke.ConPty]::new($powershell, $arguments, $work, 120, 32)
     if ($settings.startup) { Invoke-Startup }
+    elseif ($settings.typing) {
+        . (Join-Path $PSScriptRoot 'fast-typing.ps1')
+        Invoke-FastTyping
+    }
     elseif ($settings.probe) { Invoke-Probe }
     elseif ($settings.editor) { Invoke-Vim }
     else {

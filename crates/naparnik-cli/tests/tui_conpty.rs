@@ -44,6 +44,76 @@ fn live_response_reflows_and_normal_exit_restores_the_console() {
     assert!(!serialized.contains("draft-keXep"));
 }
 
+/// Each idle trial starts a new stream. The driver measures both delays in it,
+/// taking each queued message back before the model can receive it.
+#[test]
+fn fast_typing_during_an_answer() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    const TURNS: usize = 20;
+    let tmp = tempfile::tempdir().expect("temporary ConPTY test root");
+    let server = MockServer::start();
+    expect_conversation(&server);
+    for turn in 1..=TURNS {
+        expect_slow_answer(&server, turn);
+        expect_budget(&server);
+    }
+    let scenario = json!({
+        "typing": TURNS, "word": "ок", "queue": "В очереди: ",
+        "title": TITLE, "working": "project - Напарник (работает)"
+    });
+    let log = passes(tmp.path(), &server.url(), &Notify::new(), &scenario);
+    server.verify();
+
+    // Exactly one POST per turn, including a second, deliberate Enter only
+    // when the first one left a newline in the idle field.
+    let requests = server.received();
+    let messages = requests.iter().filter(|r| r.path.ends_with("/messages"));
+    for (index, request) in messages.enumerate() {
+        let marker = format!("Idle line break on turn {}", index + 1);
+        let expected = if log.lines().any(|line| line == marker) {
+            "ок\n"
+        } else {
+            "ок"
+        };
+        let body = request.json();
+        let content = body["content"].as_str().expect("user text");
+        let text = content
+            .rsplit_once("</naparnik_env>\n\n")
+            .map_or(content, |(_, s)| s);
+        assert_eq!(text, expected, "turn {}", index + 1);
+    }
+}
+
+fn expect_slow_answer(server: &MockServer, turn: usize) {
+    const PARTS: usize = 100;
+    const WORD: &str = "go ";
+    let parent = (turn > 1).then(|| format!("a{}", turn - 1));
+    let user = format!("u{turn}");
+    let answer = format!("a{turn}");
+    let start = format!("live-{turn}- ");
+    let end = format!("done-{turn}-");
+    let prefix = SseBuilder::new()
+        .user_echo(&user, parent.as_deref())
+        .assistant_start(&answer, &user)
+        .text(&answer, &start);
+    let mut chunks = vec![prefix.into_bytes()];
+    let part = SseBuilder::new().text(&answer, WORD).into_bytes();
+    chunks.extend(std::iter::repeat_n(part, PARTS));
+    let text = format!("{start}{}{end}", WORD.repeat(PARTS));
+    chunks.push(
+        SseBuilder::new()
+            .assistant_final(&answer, &user, &text, &[], "stop", Some(&end))
+            .into_bytes(),
+    );
+    server.expect_request(
+        Expectation::post(&format!("/public/v1/conversations/{CONV}/messages"))
+            .json_body_contains(json!({"role": "user", "parent_uuid": parent}))
+            .respond(MockResponse::sse_chunks(chunks, Duration::from_millis(30))),
+    );
+}
+
 /// A start that waits for nothing shows its first frame sooner, one that waits for a server later.
 const FIRST_FRAME_MS: u64 = 1000;
 /// A busy computer may hold up one start; a wait of the program holds up every one.
@@ -147,7 +217,7 @@ fn passes(root: &Path, url: &str, gate: &Notify, scenario: &Value) -> String {
     diagnostics.into_owned()
 }
 
-fn expect_stream(server: &MockServer, gate: Arc<Notify>) {
+fn expect_budget(server: &MockServer) {
     let budget = json!({"limits": {
         "sliding_5h": {"used_percent": 0, "resets_at": null},
         "weekly": {"used_percent": 0, "resets_at": null}
@@ -155,12 +225,20 @@ fn expect_stream(server: &MockServer, gate: Arc<Notify>) {
     server.expect_any_order(
         Expectation::get("/public/v1/budget").respond(MockResponse::json(200, &budget)),
     );
+}
+
+fn expect_conversation(server: &MockServer) {
     server.expect_request(Expectation::post("/public/v1/conversations").respond(
         MockResponse::json(
             200,
             &json!({"uuid": CONV, "create_time": "2026-12-01T12:00:00Z"}),
         ),
     ));
+}
+
+fn expect_stream(server: &MockServer, gate: Arc<Notify>) {
+    expect_budget(server);
+    expect_conversation(server);
     let prefix = SseBuilder::new()
         .user_echo("u1", None)
         .assistant_start("a1", "u1")
@@ -255,7 +333,13 @@ fn drive(
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(80);
+    // The typing scenario waits for twenty slow answers, including Windows timer rounding.
+    let timeout = if scenario.get("typing").is_some() {
+        180
+    } else {
+        80
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout);
     let release = work.join("release-stream");
     let mut released = false;
     let result = loop {
