@@ -286,6 +286,9 @@ mod tests {
             at += MS * 2;
             let effects = app.handle(key_input(&mut codes, key, at).unwrap());
             assert!(!effects.iter().any(|e| matches!(e, AppEffect::SendOp(_))));
+            if key.code == KeyCode::Enter {
+                assert_eq!(app.input.text(), "a№—\n");
+            }
         }
         assert_eq!(app.input.text(), "a№—\n\"");
     }

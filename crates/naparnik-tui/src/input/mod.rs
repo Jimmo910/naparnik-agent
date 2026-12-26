@@ -123,8 +123,8 @@ pub struct InputState {
     /// Esc closed the popup; it stays closed until the text is edited.
     dismissed: bool,
     search: Option<Search>,
-    /// Typing not yet checked for a paste.
-    burst: Option<paste::Burst>,
+    /// The cursor and the length of the text where the typing not yet checked for a paste began.
+    burst: Option<(usize, usize)>,
     /// Big pastes so far, for their numbers.
     pastes: u32,
     /// [`Self::take_typed`].
@@ -412,7 +412,8 @@ impl InputState {
     }
 
     fn insert(&mut self, text: &str) {
-        self.track_insert();
+        self.burst
+            .get_or_insert((self.editor.cursor(), self.editor.text().len()));
         self.editor.insert(text);
         self.edited();
     }
