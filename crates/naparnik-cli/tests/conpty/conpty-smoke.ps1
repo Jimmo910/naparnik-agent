@@ -213,8 +213,8 @@ function Send-Key($VirtualKey, $ScanCode, $Character, $Down, $State) {
     Start-Sleep -Milliseconds 30
 }
 
-# The app dates keys when it reads them. Even spaced writes can arrive as one paste, where
-# Enter inserts a newline. Wait for the whole line and caret to stay visible across the gap.
+# Even spaced writes can arrive in one pass. Wait past the 50 ms Enter window
+# after the whole line and caret appear, allowing time for another redraw.
 function Submit-Line([string]$Line) {
     Type-Keys $Line
     $expected = [string][char]0x203A + ' ' + $Line
@@ -226,7 +226,7 @@ function Submit-Line([string]$Line) {
             return $false
         }
         $quiet.Start()
-        return $quiet.ElapsedMilliseconds -ge $settings.burstGapMs
+        return $quiet.ElapsedMilliseconds -ge 100
     })
     $pty.Send([string][char]13)
 }
