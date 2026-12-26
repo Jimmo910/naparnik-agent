@@ -17,6 +17,7 @@ use super::job::Job;
 use super::references::{self, Checked};
 use super::role::Role;
 use super::runner::{Finished, Ran, Status, progress, supervise};
+use super::workspace::Saved;
 use super::{model_text, text, work};
 
 pub(super) const NAME: &str = "run_agent";
@@ -301,6 +302,21 @@ impl Facts {
     }
 }
 
+/// Keep the failure details and removal command in the result, out of the shorter progress line.
+fn final_progress(ctx: &ToolContext, finished: &Finished, line: &str) {
+    let Some(Saved::Failed(..)) = finished.work.as_ref().map(|work| &work.patch) else {
+        return progress(ctx, line);
+    };
+    let status = match finished.status {
+        // The line interface prints only "ok" for these results.
+        Status::Done | Status::Early => return progress(ctx, line),
+        Status::Failed(_) => text::FAILURE,
+        Status::Stopped => text::STOPPED,
+        Status::Limit => text::LIMIT,
+    };
+    progress(ctx, &format!("{status}, {}", text::PATCH_UNSAVED));
+}
+
 /// The result for the model and for the screen: the status and the checks first, then the answer
 /// within the output limit.
 fn report(label: &str, finished: &Finished, facts: &Facts, ctx: &ToolContext) -> ToolOutput {
@@ -331,7 +347,7 @@ fn report(label: &str, finished: &Finished, facts: &Facts, ctx: &ToolContext) ->
         .saturating_sub(head.chars().count() + MARKER_CHARS);
     let text = format!("{head}{}", truncate_middle(answer, room));
     let line = format!("{outcome}{}", facts.outcome);
-    progress(ctx, &line);
+    final_progress(ctx, finished, &line);
     let output = if matches!(finished.status, Status::Done | Status::Early) {
         ToolOutput::ok(text)
     } else {

@@ -30,8 +30,6 @@ pub struct Renderer<O: Write, E: Write> {
     streamed: String,
     /// `> name summary` of each call, for results that do not follow their own line.
     calls: HashMap<String, String>,
-    /// The last line already printed for each active agent.
-    agent_lines: HashMap<String, String>,
     /// The call whose `>` line was printed last (its result goes right under it).
     last_started: Option<String>,
     usage: Option<(u64, u64, u64, u64)>,
@@ -55,7 +53,6 @@ impl<O: Write, E: Write> Renderer<O, E> {
             line_open: false,
             streamed: String::new(),
             calls: HashMap::new(),
-            agent_lines: HashMap::new(),
             last_started: None,
             usage: None,
             budget: None,
@@ -156,7 +153,6 @@ impl<O: Write, E: Write> Renderer<O, E> {
                     format!("> {name} {summary}")
                 };
                 self.note(&label)?;
-                self.agent_lines.remove(call_id);
                 self.calls.insert(call_id.clone(), label);
                 self.last_started = Some(call_id.clone());
             }
@@ -171,9 +167,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 output_preview,
                 missing,
             } => {
-                let previous = self.agent_lines.remove(call_id);
-                let result =
-                    finished_result(*status, *missing, output_preview, previous.as_deref());
+                let result = finished_result(*status, *missing, output_preview);
                 self.call_finished(call_id, &result)?;
             }
             Event::ServerToolProgress { .. } if !self.server_progress => {}
@@ -320,9 +314,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
         let Some(agent) = label.and_then(|l| l.strip_prefix("> run_agent ")) else {
             return Ok(());
         };
-        let line = line.trim_end();
-        self.agent_lines.insert(call_id.to_owned(), line.to_owned());
-        let line = format!("  {agent}: {line}");
+        let line = format!("  {agent}: {}", line.trim_end());
         self.last_started = None;
         self.note(&line)
     }
@@ -398,28 +390,10 @@ fn limit((used, growth): (f64, Option<f64>)) -> String {
     format!("{} %{}", percent(used), limit_growth::note(growth))
 }
 
-/// A long outcome may be cut off by the engine before its first newline.
-fn repeated(previous: Option<&str>, preview: &str) -> bool {
-    let Some(line) = previous else {
-        return false;
-    };
-    first_line(line).trim_end() == first_line(preview).trim_end()
-        || preview
-            .strip_suffix('…')
-            .is_some_and(|s| !s.is_empty() && line.starts_with(s))
-}
-
 /// [`call_result`]; a missing file or directory is said as it is, not as a failure.
-fn finished_result(
-    status: CallStatus,
-    missing: bool,
-    preview: &str,
-    previous: Option<&str>,
-) -> String {
+fn finished_result(status: CallStatus, missing: bool, preview: &str) -> String {
     if missing {
         first_line(preview).to_owned()
-    } else if repeated(previous, preview) {
-        call_result(status, "")
     } else {
         call_result(status, preview)
     }
@@ -526,38 +500,6 @@ mod tests {
         let with = render(&[started.clone(), delta, finished.clone()]);
         let without = render(&[started, finished]);
         assert_eq!(with, without);
-    }
-
-    #[test]
-    fn a_failed_agents_patch_advice_is_shown_once_even_with_interleaved_events() {
-        let start = |id: &str| Event::ToolCallStarted {
-            call_id: id.into(),
-            name: "run_agent".into(),
-            summary: format!("code: {id}"),
-            kind: ToolKind::Client,
-        };
-        let finish = |id: &str, first: &str| Event::ToolCallFinished {
-            call_id: id.into(),
-            status: CallStatus::Error,
-            output_preview: format!("{first}\nanswer"),
-            missing: false,
-        };
-        let line = "сбой, патч не сохранён (git worktree remove --force --force 'copy')";
-        let (_, err) = render(&[
-            start("one"),
-            Event::ToolOutputDelta {
-                call_id: "one".into(),
-                text: format!("{line}\n"),
-            },
-            start("two"),
-            finish("two", "отдельная ошибка"),
-            finish("one", line),
-        ]);
-        assert_eq!(err.matches("патч не сохранён").count(), 1, "{err}");
-        assert!(err.contains("ошибка: отдельная ошибка"), "{err}");
-        assert!(err.contains("run_agent code: one: ошибка"), "{err}");
-        assert!(repeated(Some(line), "сбой, патч не сохранён…"));
-        assert!(!repeated(Some(line), "сбой, другая причина"));
     }
 
     /// The progress of agents running at once: each line names its agent, control characters are

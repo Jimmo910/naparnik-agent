@@ -140,6 +140,15 @@ impl Session {
         std::fs::read_to_string(self.root().join(path)).unwrap()
     }
 
+    /// The worktree in a session with one code agent.
+    fn agent_copy(&self) -> PathBuf {
+        std::fs::read_dir(agents_dir(self.tmp.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap()
+    }
+
     /// No copy is left, on disk or in the repository.
     pub(super) async fn no_copies(&self) {
         let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
@@ -302,7 +311,7 @@ async fn an_agent_that_changed_nothing_has_no_patch() {
 }
 
 #[tokio::test]
-async fn a_failed_agent_and_its_unsaved_patch_share_the_first_line() {
+async fn a_failed_agent_reports_the_unsaved_patch_advice_only_in_the_result() {
     let work = calls(vec![command("g1", "git init -q inner")]);
     let fake = one_coder(vec![work, Reply::Fail], vec![say("Итог.")]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
@@ -319,8 +328,27 @@ async fn a_failed_agent_and_its_unsaved_patch_share_the_first_line() {
         _ => None,
     });
     let line = screen.unwrap();
+    assert!(line.chars().count() > 200, "{line}");
     assert!(line.contains("патч не сохранён"), "{line}");
     assert!(line.contains("\"inner\""), "{line}");
+    let path = session.agent_copy().display().to_string();
+    let (command, _) = removal_commands(&path);
+    assert!(line.contains(&path) && line.ends_with(&command), "{line}");
+
+    // The TUI receives a short progress line and the full first line above.
+    let progress = progress_of(&events, "c1");
+    assert_eq!(progress.last().unwrap(), "сбой, патч не сохранён");
+
+    let mut err = Vec::new();
+    let mut renderer = crate::render::Renderer::new(Vec::new(), &mut err);
+    for event in &events {
+        renderer.event(event).unwrap();
+    }
+    let shown = String::from_utf8(err).unwrap();
+    assert!(shown.contains("сбой, патч не сохранён\n"), "{shown}");
+    assert!(shown.contains(&format!("ошибка: {line}")), "{shown}");
+    assert_eq!(shown.matches("патч не сохранён (").count(), 1, "{shown}");
+    assert_eq!(shown.matches(&command).count(), 1, "{shown}");
 }
 
 #[tokio::test]
@@ -978,12 +1006,7 @@ async fn paused_after_write() -> (Session, Arc<Semaphore>, PathBuf) {
     })
     .await
     .unwrap();
-    let dir = agents_dir(session.tmp.path());
-    let copy = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_dir())
-        .unwrap();
+    let copy = session.agent_copy();
     let file = copy.join("src/new.rs");
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
     (session, gate, copy)
