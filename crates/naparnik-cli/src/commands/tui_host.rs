@@ -173,6 +173,8 @@ impl Host {
         });
         let mut offers = JoinSet::new();
         offers.spawn(tell_of_offers(self.offers_changes.clone(), replies.clone()));
+        // A closed channel means all preceding logouts have finished.
+        let mut signed_out = watch::channel(()).1;
         while let Some(request) = requests.recv().await {
             if let HostRequest::Copy(text) = request {
                 let _ = copies.send(text);
@@ -203,7 +205,11 @@ impl Host {
                 continue;
             };
             if let HostRequest::McpLogin(server) = request {
-                self.start_sign_in(server, replies.clone());
+                self.start_sign_in(server, replies.clone(), signed_out.clone());
+                continue;
+            }
+            if let HostRequest::McpLogout(server) = request {
+                signed_out = self.start_logout(server, replies.clone(), signed_out);
                 continue;
             }
             if request == HostRequest::McpLoginStop {
@@ -222,6 +228,8 @@ impl Host {
                 break;
             }
         }
+        drop(self);
+        let _ = signed_out.changed().await;
     }
 
     /// `/mcp`, on a task of its own: it may connect a server first, which takes up to its start timeout,
@@ -266,13 +274,38 @@ impl Host {
         while self.prompts.try_join_next().is_some() {}
     }
 
+    /// Keep the logout running even if the host is aborted while the sign-in file is locked.
+    fn start_logout(
+        &self,
+        server: String,
+        replies: UnboundedSender<HostReply>,
+        mut previous: watch::Receiver<()>,
+    ) -> watch::Receiver<()> {
+        let (done, wait) = watch::channel(());
+        let mcp = Arc::clone(&self.mcp);
+        tokio::spawn(async move {
+            let _ = previous.changed().await;
+            let end = crate::mcp::logout(&mcp, &server).await;
+            let _ = replies.send(end.map_or_else(HostReply::Error, HostReply::Text));
+            drop(done);
+        });
+        wait
+    }
+
     /// `/mcp login`, on a task of its own: the user is in the browser for minutes. It ends with one
     /// reply, also when it is given up; with the host it ends without one.
-    fn start_sign_in(&mut self, server: String, replies: UnboundedSender<HostReply>) {
+    fn start_sign_in(
+        &mut self,
+        server: String,
+        replies: UnboundedSender<HostReply>,
+        mut signed_out: watch::Receiver<()>,
+    ) {
         let (stop, stopped) = oneshot::channel();
         self.sign_in = Some(stop);
         let mcp = Arc::clone(&self.mcp);
         tokio::spawn(async move {
+            // A logout cancels any sign-in already under way at the same address.
+            let _ = signed_out.changed().await;
             let way = crate::mcp::Way {
                 with_browser: true,
                 in_session: true,
@@ -294,6 +327,7 @@ impl Host {
             // These are served before this, on tasks of their own.
             HostRequest::Mcp
             | HostRequest::McpLogin(_)
+            | HostRequest::McpLogout(_)
             | HostRequest::McpLoginStop
             | HostRequest::PromptStop => HostReply::Text(crate::mcp::manager_text(&self.mcp)),
             HostRequest::Prompt { id, call } => {
@@ -303,10 +337,6 @@ impl Host {
             HostRequest::McpResources(server) => {
                 let list = crate::mcp::resources_text(&self.mcp, server.as_deref());
                 list.map_or_else(HostReply::Error, HostReply::Text)
-            }
-            HostRequest::McpLogout(server) => {
-                let end = crate::mcp::logout(&self.mcp, &server).await;
-                end.map_or_else(HostReply::Error, HostReply::Text)
             }
             HostRequest::Hooks => HostReply::Text(crate::hooks::status_text(&self.hooks)),
             HostRequest::SaveTheme(theme) => super::look::reply(&self.user_file, theme),
@@ -702,10 +732,7 @@ mod tests {
         session.mcp.shutdown().await;
     }
 
-    /// `/mcp` connects a server that takes its time: the requests after it are answered meanwhile.
-    #[tokio::test]
-    async fn a_server_that_connects_slowly_holds_up_no_other_request() {
-        let tmp = tempfile::tempdir().unwrap();
+    async fn slow_server(tmp: &tempfile::TempDir) -> (Session, Context, OAuthMcpServer) {
         let root = tmp.path().canonicalize().unwrap();
         let mut ctx = Context::fixture(&root, "https://example.invalid", "fake-key").unwrap();
         let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
@@ -729,7 +756,14 @@ mod tests {
         assert!(signed_in.unwrap().connected.is_ok());
         terminal.shutdown().await;
         site.script(|script| script.answers = Answers::Stalled);
+        (session, ctx, site)
+    }
 
+    /// `/mcp` connects a server that takes its time: the requests after it are answered meanwhile.
+    #[tokio::test]
+    async fn a_server_that_connects_slowly_holds_up_no_other_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, ctx, site) = slow_server(&tmp).await;
         let (requests, request_rx) = unbounded_channel();
         let (reply_tx, mut replies) = unbounded_channel();
         let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
@@ -754,6 +788,92 @@ mod tests {
             "{list:?}"
         );
         host.abort();
+        session.mcp.shutdown().await;
+    }
+
+    /// A logout waits for the connection. Only a later login must wait for the logout.
+    #[tokio::test]
+    async fn hooks_are_answered_while_a_logout_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, ctx, site) = slow_server(&tmp).await;
+        let (requests, request_rx) = unbounded_channel();
+        let (reply_tx, mut replies) = unbounded_channel();
+        let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
+        let before = site.log.lines().len();
+        requests.send(HostRequest::Mcp).unwrap();
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, async {
+            while !site.log.lines()[before..]
+                .iter()
+                .any(|line| line.starts_with("mcp Bearer "))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        requests.send(HostRequest::McpLogout("t".into())).unwrap();
+        // An unknown server answers immediately and never opens a browser.
+        requests
+            .send(HostRequest::McpLogin("other".into()))
+            .unwrap();
+        requests.send(HostRequest::Hooks).unwrap();
+        let mut next = async || {
+            loop {
+                match replies.recv().await.unwrap() {
+                    HostReply::OffersChanged => {}
+                    reply => break reply,
+                }
+            }
+        };
+        let hooks = crate::hooks::status_text(&session.hooks);
+        let first = tokio::time::timeout(limit, next()).await.unwrap();
+        assert_eq!(first, HostReply::Text(hooks));
+        site.script(|script| script.answers = Answers::Normally);
+        let mut removed = false;
+        loop {
+            match tokio::time::timeout(limit, next()).await.unwrap() {
+                HostReply::Text(text) => removed |= text.contains("Вход на сервер t удалён"),
+                HostReply::SignInEnded(Err(_)) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(removed);
+        drop(requests);
+        host.await.unwrap();
+        session.mcp.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_logout_waiting_for_the_file_lock_outlives_the_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, ctx, _site) = slow_server(&tmp).await;
+        let record = std::fs::read_dir(ctx.dirs.mcp_auth_dir())
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(record.with_extension("lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let (requests, request_rx) = unbounded_channel();
+        let (reply_tx, mut replies) = unbounded_channel();
+        let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
+        requests.send(HostRequest::McpLogout("t".into())).unwrap();
+        requests.send(HostRequest::Hooks).unwrap();
+        let limit = Duration::from_secs(10);
+        let first = tokio::time::timeout(limit, replies.recv()).await.unwrap();
+        let hooks = crate::hooks::status_text(&session.hooks);
+        assert_eq!(first, Some(HostReply::Text(hooks)));
+        host.abort();
+        let _ = host.await;
+        assert!(record.exists());
+        drop(lock);
+        let end = tokio::time::timeout(limit, replies.recv()).await.unwrap();
+        assert!(matches!(end, Some(HostReply::Text(_))));
+        assert!(!record.exists());
         session.mcp.shutdown().await;
     }
 
