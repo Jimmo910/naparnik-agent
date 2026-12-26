@@ -52,7 +52,7 @@ impl App {
         burst
     }
 
-    pub(super) fn press(
+    pub(super) fn key_pressed(
         &mut self,
         key: KeyEvent,
         at: Instant,

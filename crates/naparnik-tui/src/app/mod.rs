@@ -364,7 +364,7 @@ impl App {
                 self.queue_event(&event, &mut fx);
             }
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
-                self.press(key, at, text_at.is_some(), &mut fx);
+                self.key_pressed(key, at, text_at.is_some(), &mut fx);
             }
             AppInput::LostKey(at) if self.dialog_open() => _ = self.key_read(at, &mut fx),
             AppInput::Key(..) | AppInput::LostKey(_) => {}

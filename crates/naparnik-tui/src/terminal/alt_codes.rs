@@ -268,11 +268,11 @@ mod tests {
 
     #[test]
     fn an_unmatched_release_neither_ends_nor_extends_the_field_burst() {
-        for (lost_ms, enter_ms) in [(20, 49), (499, 500)] {
+        for (text, lost_ms, enter_ms) in [("abc?", 20, 49), ("?", 499, 500)] {
             let mut codes = codes(ENGLISH_AND_RUSSIAN);
             let mut app = TuiOptions::from_env(PermissionMode::Ask, true).app();
             let at = Instant::now();
-            for c in "abc?".chars() {
+            for c in text.chars() {
                 app.handle(key_input(&mut codes, down(c), at).unwrap());
             }
             let lost = key_input(&mut codes, up('/'), at + MS * lost_ms).unwrap();
@@ -284,9 +284,7 @@ mod tests {
                 assert!(fx.is_empty());
                 assert_eq!(app.input.text(), "abc?\n");
             } else {
-                assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
-                    text: "abc?".into()
-                })));
+                assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
             }
         }
     }
