@@ -35,6 +35,7 @@ use host::AgentHost;
 pub(crate) use job::roles;
 pub(crate) use setup::setup;
 pub(crate) use store::{dir_of, sweep, sweep_session};
+pub(crate) use text::PATCH_RUNNING;
 
 /// Agents running at once in a session; the others wait for a free place.
 const MAX_AGENTS: u32 = 3;

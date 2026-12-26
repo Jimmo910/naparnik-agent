@@ -49,9 +49,34 @@ pub(super) struct Patches {
     pub(super) started: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) pause: Arc<Mutex<()>>,
+    #[cfg(test)]
+    partial: AtomicBool,
 }
 
 impl Patches {
+    #[cfg(test)]
+    pub(super) fn simulate_partial(&self) {
+        self.partial.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_delivery(&self) {
+        assert!(self.active.lock().await.is_none());
+    }
+
+    #[cfg(test)]
+    async fn controlled(
+        &self,
+        apply: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Error> {
+        self.started.notify_one();
+        drop(self.pause.lock().await);
+        if self.partial.load(Ordering::Acquire) {
+            return Err(Error::Partial("src/a.rs".into()));
+        }
+        apply.await
+    }
+
     fn start(&self) -> Result<OwnedMutexGuard<Option<Event>>, ToolOutput> {
         let Ok(active) = Arc::clone(&self.active).try_lock_owned() else {
             return Err(ToolOutput::error(model_text::BUSY).with_display(text::BUSY));
@@ -96,24 +121,44 @@ impl Drop for Pending<'_> {
 /// polling its join handle, dropping the unclaimed result delivers it before releasing the lock.
 struct Delivery {
     event: Option<Event>,
+    always_warn: bool,
     ctx: ToolContext,
     patches: Arc<Patches>,
     active: OwnedMutexGuard<Option<Event>>,
 }
 
 impl Delivery {
-    fn finish(mut self, output: ToolOutput) -> (ToolOutput, Self) {
+    /// A partial write needs its own warning even when the tool returns normally.
+    /// The screen may close before it reads ToolCallFinished. Show the file list
+    /// under the call and keep the full reason in the warning.
+    fn failed(mut self, agent: &str, error: Error, files: &[String]) -> (ToolOutput, Self) {
+        self.always_warn = matches!(error, Error::Partial(_));
+        let (mut output, delivery) = self.finish(agent, git_failed(error, files));
+        if delivery.always_warn {
+            output.display = Some(text::files(files));
+        }
+        (output, delivery)
+    }
+
+    fn finish(mut self, agent: &str, output: ToolOutput) -> (ToolOutput, Self) {
         self.ctx.sandbox.files_changed();
-        let message = output.display.as_ref().unwrap_or(&output.text).clone();
+        let message = output.display.as_ref().unwrap_or(&output.text);
         self.event = Some(match output.status {
-            ToolOutcome::Ok => Event::Notice { message },
-            _ => Event::Warning { message },
+            ToolOutcome::Ok => Event::Notice {
+                message: message.clone(),
+            },
+            _ if self.always_warn => Event::Warning {
+                message: text::agent_warning(agent, message),
+            },
+            _ => Event::Warning {
+                message: text::patch_warning(agent, message),
+            },
         });
         (output, self)
     }
 
     fn claim(&mut self) {
-        if !self.patches.closing.load(Ordering::Acquire) {
+        if !self.always_warn && !self.patches.closing.load(Ordering::Acquire) {
             self.event = None;
         }
     }
@@ -167,29 +212,23 @@ fn made_elsewhere<'a>(record: &'a Record, ctx: &ToolContext) -> Option<&'a Path>
 }
 
 /// Puts the patch of `record` into the project at `root`, whose files under `top` were checked. The
-/// error is the answer of the call.
+/// verification error stays distinct until the result is delivered.
 async fn put(
     store: &Store,
     record: &Record,
     root: &Path,
     top: &Path,
     patch: &[u8],
-) -> Result<(), ToolOutput> {
+) -> Result<(), Error> {
     // Never cancelled.
     let (closed, cancel) = (store.closed(), Default::default());
-    let failed = |error: Error| match error {
-        Error::OtherTop(found) => ToolOutput::error(model_text::other_top(top, &found))
-            .with_display(text::other_top(top, &found)),
-        other => git_failed(other, &record.files),
-    };
-    let checked = worktree::check_apply(root, top, patch, &closed, &cancel).await;
-    checked.map_err(failed)?;
+    worktree::check_apply(root, top, patch, &closed, &cancel).await?;
     let applied = worktree::apply(root, top, patch, &closed, &cancel).await;
     if matches!(applied, Ok(()) | Err(Error::Unverified(_))) {
         // Without the mark a second attempt still ends as a conflict.
         let _ = Store::mark_applied(record);
     }
-    applied.map_err(failed)
+    applied
 }
 
 fn unknown_state(why: &Error, files: &str) -> ToolOutput {
@@ -327,18 +366,17 @@ impl Tool for ApplyAgentPatch {
         let files = record.files.join(", ");
         let delivery = Delivery {
             event: None,
+            always_warn: false,
             ctx: ctx.clone(),
             patches: Arc::clone(&self.1),
             active,
         };
         // A task of its own: an interrupt must not stop git halfway through the files.
         let task = tokio::spawn(async move {
+            let apply = put(&store, &record, &root, &top, &bytes);
             #[cfg(test)]
-            {
-                delivery.patches.started.notify_one();
-                let _hold = delivery.patches.pause.lock().await;
-            }
-            let result = put(&store, &record, &root, &top, &bytes).await;
+            let apply = delivery.patches.controlled(apply);
+            let result = apply.await;
             let output = match result {
                 Ok(()) => done(
                     &record.agent,
@@ -346,9 +384,13 @@ impl Tool for ApplyAgentPatch {
                     &record.submodules,
                     &record.litter,
                 ),
-                Err(refusal) => refusal,
+                Err(Error::OtherTop(found)) => {
+                    ToolOutput::error(model_text::other_top(&top, &found))
+                        .with_display(text::other_top(&top, &found))
+                }
+                Err(error) => return delivery.failed(&record.agent, error, &record.files),
             };
-            delivery.finish(output)
+            delivery.finish(&record.agent, output)
         });
         let mut pending = Pending { task, ctx };
         match (&mut pending.task).await {
@@ -388,15 +430,16 @@ mod tests {
         drop(recv);
         let delivery = Delivery {
             event: None,
+            always_warn: false,
             ctx,
             patches: Arc::clone(&patches),
             active: patches.start().unwrap(),
         };
-        let partial = git_failed(Error::Partial("file.rs".into()), &[]);
-        drop(delivery.finish(partial));
+        drop(delivery.failed("agent-7", Error::Partial("file.rs".into()), &[]));
         let event = patches.settled(|_| {}).await;
         assert!(matches!(event, Some(Event::Warning { message })
-            if message.contains("применён не полностью") && message.contains("file.rs")));
+            if message.contains("agent-7") && message.contains("применён не полностью")
+                && message.contains("file.rs")));
         assert!(patches.settled(|_| {}).await.is_none());
     }
 

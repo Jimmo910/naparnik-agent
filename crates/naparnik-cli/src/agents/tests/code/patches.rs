@@ -41,10 +41,14 @@ fn apply_turn() -> Reply {
     calls(vec![apply("p1", "agent-1")])
 }
 
-async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
+async fn applying(
+    stalled_close: Option<StalledClose>,
+) -> (Session, tokio::sync::OwnedMutexGuard<()>) {
     let tmp = repository();
     saved(tmp.path());
-    let fake = Fake::new(vec![(PARENT, vec![say("Готов."), apply_turn()])]);
+    let replies = vec![say("Готов."), apply_turn(), say("Итог.")];
+    let mut fake = Fake::new(vec![(PARENT, replies)]);
+    fake.stalled_close = stalled_close;
     let mut session = Session::start_in(tmp, fake, &Options::default());
     session.turn().await;
     let patches = Arc::clone(&session.agents.1);
@@ -55,6 +59,11 @@ async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
     tokio::time::timeout(WAIT, patches.started.notified())
         .await
         .unwrap();
+    (session, hold)
+}
+
+async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
+    let (mut session, hold) = applying(None).await;
     session.op(Op::Interrupt);
     let events = session.turn().await;
     assert_eq!(events.last(), Some(&Event::TurnInterrupted));
@@ -67,6 +76,115 @@ async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
         "{events:?}"
     );
     (session, hold)
+}
+
+#[tokio::test]
+async fn a_partial_patch_is_a_warning_even_if_the_tool_returned_before_exit() {
+    let (mut session, hold) = applying(None).await;
+    session.agents.1.simulate_partial();
+    drop(hold);
+    // The engine accepted the result, but the screen stopped taking events.
+    tokio::time::timeout(WAIT, async {
+        while session.fake.sent(PARENT).len() < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let answer = session.fake.results(PARENT, 1).remove(0);
+    assert_eq!(answer.status, ToolStatus::Error);
+    assert!(text_of(&answer).contains("only a part of the patch was applied"));
+    let mut err = Vec::new();
+    crate::session::shutdown::finish_on_exit(
+        &mut session.engine,
+        &session.agents,
+        &Default::default(),
+        &mut err,
+        || (),
+    )
+    .await;
+    let printed = String::from_utf8(err).unwrap();
+    assert_eq!(printed.matches("применён не полностью").count(), 1);
+    assert!(printed.contains("agent-1") && printed.contains("src/a.rs"));
+    let record = store_at(session.tmp.path(), SESSION)
+        .load("agent-1")
+        .unwrap();
+    assert!(!record.applied);
+}
+
+#[tokio::test]
+async fn a_slow_server_cannot_hold_the_patch_warning_past_exit() {
+    check_slow_close(StalledClose::Request).await;
+    check_slow_close(StalledClose::Stream).await;
+}
+
+async fn check_slow_close(stall: fn(Arc<tokio::sync::Notify>) -> StalledClose) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (mut session, hold) = applying(Some(stall(Arc::clone(&started)))).await;
+    session.agents.1.simulate_partial();
+    tokio::time::pause();
+    session.op(Op::Interrupt);
+    tokio::time::timeout(WAIT, started.notified())
+        .await
+        .unwrap();
+    drop(hold);
+    // The interrupted call has delivered its result before shutdown takes the lock.
+    session.agents.1.wait_for_delivery().await;
+    let mut err = Vec::new();
+    crate::session::shutdown::finish_on_exit(
+        &mut session.engine,
+        &session.agents,
+        &Default::default(),
+        &mut err,
+        || (),
+    )
+    .await;
+    let printed = String::from_utf8(err).unwrap();
+    assert!(printed.contains("agent-1"), "{printed}");
+    assert_eq!(
+        printed.matches("применён не полностью").count(),
+        1,
+        "{printed}"
+    );
+    assert!(!printed.contains(text::PATCH_RUNNING), "{printed}");
+    assert!(!session.engine.task.is_finished());
+    session.engine.task.await.unwrap();
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn quitting_during_apply_prints_the_result_after_replay_without_a_stale_notice() {
+    use std::io::Write as _;
+
+    let (mut session, hold) = applying(None).await;
+    let log = session.tmp.path().join("exit.log");
+    let err = fs::File::create(&log).unwrap();
+    tokio::time::pause();
+    let background = Default::default();
+    let close = crate::session::shutdown::finish_on_exit(
+        &mut session.engine,
+        &session.agents,
+        &background,
+        &err,
+        || {
+            assert!(
+                fs::read_to_string(&log)
+                    .unwrap()
+                    .contains(text::WAIT_FOR_PATCH)
+            );
+            writeln!(&err, "last transcript line").unwrap();
+        },
+    );
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        drop(hold);
+    };
+    tokio::join!(close, release);
+    let printed = fs::read_to_string(log).unwrap();
+    assert!(!printed.contains(text::PATCH_RUNNING), "{printed}");
+    let (_, tail) = printed.split_once("last transcript line\n").unwrap();
+    assert!(tail.contains("патч agent-1 применён"), "{printed}");
 }
 
 #[tokio::test]
@@ -87,6 +205,7 @@ async fn exit_prints_an_unread_outcome_once() {
         &session.agents,
         &Default::default(),
         &mut err,
+        || (),
     )
     .await;
     let printed = String::from_utf8(err).unwrap();
@@ -118,10 +237,16 @@ async fn switching_waits_for_git_and_keeps_the_warning_after_engine_shutdown() {
         drop(hold);
     };
     let background = Default::default();
-    let leave =
-        crate::session::shutdown::finish(&mut session.engine, &session.agents, &background, show);
+    let leave = crate::session::shutdown::finish(
+        &mut session.engine,
+        &session.agents,
+        &background,
+        show,
+        || (),
+    );
     tokio::join!(leave, release);
     assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("agent-1"));
     assert!(messages[0].contains("конфликт"));
     assert_eq!(session.file("src/a.rs"), "mine\n");
     assert!(!session.root().join("new").exists());
@@ -147,6 +272,7 @@ async fn shutdown_does_not_overtake_a_partial_patch_warning() {
         &session.agents,
         &Default::default(),
         &mut err,
+        || (),
     )
     .await;
     let printed = String::from_utf8(err).unwrap();

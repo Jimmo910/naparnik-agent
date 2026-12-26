@@ -35,6 +35,7 @@ naparnik-winsandbox.workspace = true
 futures-util.workspace = true
 naparnik-testkit.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

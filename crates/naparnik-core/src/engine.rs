@@ -934,7 +934,7 @@ impl State {
         let mut stream = if interruptible {
             self.race_answer(send, &sent).await??
         } else {
-            send.await?
+            self.while_closing(send).await?
         };
         // The server took the message: it answers the pending calls (or follows their closing).
         // Saved at once, so a kill while the model thinks does not leave stale pending calls.
@@ -952,7 +952,7 @@ impl State {
             let item = if interruptible {
                 self.race_answer(stream.next(), &sent).await?
             } else {
-                stream.next().await
+                self.while_closing(stream.next()).await
             };
             match item {
                 None => {

@@ -114,7 +114,7 @@ pub(super) async fn run(mut opening: Opening) {
     live.peer.respond(&opening.request, &result);
     live.tell_commands();
     live.serve(&mut opening.commands).await;
-    live.finish().await;
+    live.finish(std::io::stderr()).await;
     let _ = opening.end.send(());
 }
 
@@ -486,8 +486,11 @@ impl Live {
 
     /// Stops the turn, then what the session left running. A question without an answer is
     /// never a "yes": the engine stops at it.
-    async fn finish(mut self) {
+    async fn finish(mut self, mut log: impl std::io::Write) {
         self.end("cancelled");
+        for note in self.notes {
+            let _ = writeln!(log, "{}", sanitize(&note));
+        }
         self.session.close().await;
         self.retention.finish().await;
     }
