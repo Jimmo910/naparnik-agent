@@ -4,7 +4,7 @@ use std::io::{IsTerminal as _, Read as _};
 
 use anyhow::Context as _;
 use naparnik_api::ApiKey;
-use naparnik_core::config::{EnvSource as _, remove_key_file, write_key_file};
+use naparnik_core::config::{Dirs, EnvSource, remove_key_file, write_key_file};
 
 use crate::context::Context;
 use crate::errors::{EXIT_ERROR, EXIT_OK};
@@ -116,8 +116,8 @@ fn prompt_key() -> std::io::Result<String> {
     rpassword::prompt_password_with_config(text::LOGIN_PROMPT, config.build())
 }
 
-pub fn logout(ctx: &Context) -> anyhow::Result<u8> {
-    let path = ctx.dirs.default_key_file();
+pub fn logout(dirs: &Dirs, env: &dyn EnvSource) -> anyhow::Result<u8> {
+    let path = dirs.default_key_file();
     let removed = remove_key_file(&path)
         .with_context(|| format!("{} {}", text::LOGOUT_FAILED, path.display()))?;
     if removed {
@@ -125,8 +125,7 @@ pub fn logout(ctx: &Context) -> anyhow::Result<u8> {
     } else {
         println!("{} {}", text::LOGOUT_NONE, path.display());
     }
-    if ctx
-        .env()
+    if env
         .var("NAPARNIK_API_KEY")
         .is_some_and(|v| !v.trim().is_empty())
     {

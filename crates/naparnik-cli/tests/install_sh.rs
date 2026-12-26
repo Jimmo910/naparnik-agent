@@ -268,6 +268,56 @@ fn installs_into_local_bin_idempotently_and_uninstalls_under_every_shell() {
     eprintln!("install.sh ran under {list:?}");
 }
 
+#[test]
+fn reinstall_repairs_an_identical_file_without_execute_permission() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let args = ["--binary", src.to_str().unwrap()];
+        let dest = home.join(".local/bin/naparnik");
+        let r = install(shell, &home, None, &args);
+        assert_eq!(r.code, Some(0), "{shell:?}: {}", r.stderr);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let r = install(shell, &home, None, &args);
+        assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+        assert!(
+            r.stdout.contains("Установлено: "),
+            "{shell:?}: {}",
+            r.stdout
+        );
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{shell:?}");
+        let entries = std::fs::read_dir(home.join(".local/bin")).unwrap();
+        assert_eq!(entries.count(), 1, "{shell:?}: {}", r.stdout);
+        assert!(!r.stdout.contains("Прежний файл сохранён"), "{}", r.stdout);
+    }
+}
+
+#[test]
+fn a_directory_or_a_link_to_one_cannot_receive_the_binary() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let dest = home.join(".local/bin/naparnik");
+        std::fs::create_dir_all(&dest).unwrap();
+        for link in [false, true] {
+            if link {
+                let dir = home.join("dir");
+                std::fs::rename(&dest, &dir).unwrap();
+                std::os::unix::fs::symlink(dir, &dest).unwrap();
+            }
+            let r = install(shell, &home, None, &["--binary", src.to_str().unwrap()]);
+            assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
+            assert!(r.stderr.contains("каталог"), "{shell:?}: {}", r.stderr);
+            assert!(!r.stdout.contains("Установлено"), "{shell:?}: {}", r.stdout);
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{shell:?}");
+        }
+    }
+}
+
 /// The archive layout: install.sh and naparnik side by side, the script run by its `#!/bin/sh`.
 #[test]
 fn prefix_and_the_binary_next_to_the_script() {
@@ -395,6 +445,111 @@ fn a_relative_prefix_is_made_absolute() {
             assert!(!dest.exists(), "{shell:?} {prefix}");
         }
         assert!(!home.join(".local").exists());
+    }
+}
+
+#[test]
+fn install_saves_a_foreign_program_under_a_free_name() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let dest = bindir.join("naparnik");
+        let foreign = "#!/bin/sh\necho other 1.0\n";
+        write_executable(&dest, foreign).unwrap();
+        let taken = bindir.join("naparnik.saved");
+        std::fs::write(&taken, "keep").unwrap();
+        let link = bindir.join("naparnik.saved.2");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+
+        let r = install(shell, &home, None, &["--binary", src.to_str().unwrap()]);
+        assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+        let saved = bindir.join("naparnik.saved.3");
+        assert!(r.stdout.contains(saved.to_str().unwrap()), "{}", r.stdout);
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), foreign);
+        assert_eq!(std::fs::read_to_string(taken).unwrap(), "keep");
+        assert_eq!(std::fs::read_link(link).unwrap(), Path::new("missing"));
+        assert_eq!(std::fs::read(dest).unwrap(), std::fs::read(src).unwrap());
+    }
+}
+
+#[test]
+fn install_preserves_a_dangling_link_as_a_link() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let dest = bindir.join("naparnik");
+        let target = Path::new("../missing/naparnik");
+        std::os::unix::fs::symlink(target, &dest).unwrap();
+
+        let r = install(shell, &home, None, &["--binary", src.to_str().unwrap()]);
+        assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+        assert_eq!(std::fs::read(dest).unwrap(), std::fs::read(src).unwrap());
+        let saved = bindir.join("naparnik.saved");
+        assert_eq!(std::fs::read_link(saved).unwrap(), target, "{shell:?}");
+    }
+}
+
+#[test]
+fn a_failed_final_rename_restores_the_previous_file() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let dest = bindir.join("naparnik");
+        std::fs::write(&dest, "original").unwrap();
+        // BusyBox can use its own mv before searching PATH. Source the installer with a
+        // function that fails only the final move, optionally blocking rollback.
+        let wrapper = home.join("wrapper.sh");
+        write_executable(
+            &wrapper,
+            r#"#!/bin/sh
+mv() {
+    for arg in "$@"; do
+        case "$arg" in
+            */.naparnik.*)
+                if [ -f "$HOME/block" ]; then mkdir "$HOME/.local/bin/naparnik"; fi
+                return 1
+                ;;
+        esac
+    done
+    command mv "$@"
+}
+installer=$1
+shift
+. "$installer"
+"#,
+        )
+        .unwrap();
+
+        let installer = script();
+        let args = [
+            installer.to_str().unwrap(),
+            "--binary",
+            src.to_str().unwrap(),
+        ];
+        let run = || run_script(shell, &wrapper, &home, &home, None, &args);
+        let r = run();
+        assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&bindir).unwrap().count(), 1, "{shell:?}");
+        assert!(!r.stdout.contains("Прежний файл сохранён"), "{}", r.stdout);
+
+        std::fs::write(home.join("block"), "").unwrap();
+        let r = run();
+        assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
+        let saved = bindir.join("naparnik.saved");
+        assert!(r.stderr.contains(saved.to_str().unwrap()), "{}", r.stderr);
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 0, "{shell:?}");
+        assert_eq!(std::fs::read_dir(bindir).unwrap().count(), 2, "{shell:?}");
     }
 }
 
@@ -534,6 +689,82 @@ fn an_update_names_the_old_version_when_there_is_one() {
                 .lines()
                 .find(|l| l.contains("Обновлено") || l.contains("Версия"));
             assert_eq!(line, said, "{shell:?}, {old}: {}", r.stdout);
+        }
+    }
+}
+
+#[test]
+fn only_a_downgrade_between_releases_warns_about_settings() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let bindir = home.join(".local/bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        for (old, new, warn) in [
+            ("0.3.71", "0.3.70", true),
+            ("0.3.9", "0.3.10", false),
+            ("0.3.71-dev.g123", "0.3.70", false),
+            ("0.3.71", "0.3.0-dev", false),
+            ("0.3.71", "0.2.70", false),
+        ] {
+            fake_binary(&bindir, old);
+            let src = fake_binary(tmp.path(), new);
+            let r = install(shell, &home, None, &["--binary", src.to_str().unwrap()]);
+            assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+            assert_eq!(
+                r.stderr.contains("может не распознать новые настройки"),
+                warn,
+                "{shell:?} {old} -> {new}: {}",
+                r.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn the_path_warning_names_both_files_only_when_another_copy_comes_first() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin");
+        let dest = bindir.join("naparnik");
+        let other = home.join("old bin");
+        std::fs::create_dir_all(&other).unwrap();
+        let old = fake_binary(&other, "v0");
+        for (first, second, warn) in [(&other, &bindir, true), (&bindir, &other, false)] {
+            let path = format!("{}:{}:{SYSTEM_PATH}", first.display(), second.display());
+            let r = run_script_env(
+                shell,
+                &script(),
+                &home,
+                &home,
+                None,
+                &[("PATH", &path)],
+                &["--binary", src.to_str().unwrap()],
+            );
+            assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+            assert_eq!(r.stderr.contains("в PATH"), warn, "{shell:?}: {}", r.stderr);
+            if warn {
+                assert!(r.stderr.contains(old.to_str().unwrap()), "{}", r.stderr);
+                assert!(r.stderr.contains(dest.to_str().unwrap()), "{}", r.stderr);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_path_warning_ignores_a_trailing_slash_and_an_identical_copy() {
+    for shell in &shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = new_home(tmp.path());
+        let src = fake_binary(tmp.path(), "v1");
+        let bindir = home.join(".local/bin/");
+        let args = ["--binary", src.to_str().unwrap()];
+        for first in [bindir.as_path(), tmp.path()] {
+            let r = install(shell, &home, Some(first), &args);
+            assert_eq!(r.code, Some(0), "{shell:?}: {}{}", r.stdout, r.stderr);
+            assert!(!r.stderr.contains("в PATH"), "{shell:?}: {}", r.stderr);
         }
     }
 }

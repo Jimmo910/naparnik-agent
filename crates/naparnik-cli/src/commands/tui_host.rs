@@ -348,7 +348,7 @@ impl Host {
                 Err(e) => HostReply::Error(e),
             },
             HostRequest::RewindOffer(message) => {
-                match rewind::offer(self.journal.as_deref(), message).await {
+                match rewind::offer(self.journal.as_deref(), message, &self.project_root).await {
                     Ok(offer) => HostReply::RewindOffer(Box::new(offer)),
                     Err(e) => HostReply::Error(e),
                 }
