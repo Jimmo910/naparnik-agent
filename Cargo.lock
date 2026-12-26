@@ -1876,6 +1876,7 @@ dependencies = [
  "process-wrap",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
