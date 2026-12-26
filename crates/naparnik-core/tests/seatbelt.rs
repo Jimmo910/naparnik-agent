@@ -482,6 +482,73 @@ fn write_deny_paths_stay_read_only() {
     assert!(!f.project.join(".git/commondir").exists());
 }
 
+#[test]
+fn project_stays_in_place_while_build_output_can_move() {
+    let Some(backend) = backend("project_stays_in_place_while_build_output_can_move") else {
+        return;
+    };
+    let f = fixture();
+    let project = f.home.join("project");
+    let settings = project.join(naparnik_core::config::PROJECT_SETTINGS);
+    write(&settings, "# kept");
+    let p = policy_at(&f, &project, &SandboxSettings::default());
+    let script = format!(
+        "cd '{0}' && mv '{1}' p && mv p '{1}'",
+        f.temp.display(),
+        project.display()
+    );
+    let r = sh(&backend, &p, &script);
+    assert!(!r.ok, "{}", r.output);
+    assert!(r.output.contains("Operation not permitted"), "{}", r.output);
+    assert!(!f.temp.join("p").exists());
+    assert_eq!(fs::read_to_string(settings).unwrap(), "# kept");
+
+    let script = format!(
+        "mkdir build && echo ok > build/out && mv build '{0}/p' && mv '{0}/p' old",
+        f.temp.display()
+    );
+    let r = sh(&backend, &p, &script);
+    assert!(r.ok, "{}", r.output);
+    assert_eq!(fs::read_to_string(project.join("old/out")).unwrap(), "ok\n");
+}
+
+#[test]
+fn added_directory_and_its_parents_stay_in_place() {
+    let Some(backend) = backend("added_directory_and_its_parents_stay_in_place") else {
+        return;
+    };
+    let f = fixture();
+    let lib = f.temp.join("work/lib");
+    fs::create_dir_all(&lib).unwrap();
+    let mut p = policy(&f, false);
+    p.add_root(&lib, None);
+    let temp = f.temp.display();
+    let run = |script: &str| sh(&backend, &p, &format!("cd '{temp}' && {script}"));
+    // Moving a directory named lib into work targets work/lib itself. Check the
+    // same replacement first with an ordinary empty directory.
+    let r = run("mkdir -p e/lib copy/lib && mv e/lib copy && mkdir e/lib");
+    assert!(r.ok, "{}", r.output);
+    for script in [
+        "mv work work2",
+        "mv work/lib x",
+        "rmdir work/lib",
+        "mv e/lib work",
+    ] {
+        let r = run(script);
+        assert!(!r.ok, "{script}: {}", r.output);
+        assert!(
+            r.output.contains("Operation not permitted"),
+            "{script}: {}",
+            r.output
+        );
+        assert!(lib.is_dir() && f.temp.join("e/lib").is_dir(), "{script}");
+    }
+    let r = run("cd work/lib && echo ok > file && mkdir build && mv build old");
+    assert!(r.ok, "{}", r.output);
+    assert_eq!(fs::read_to_string(lib.join("file")).unwrap(), "ok\n");
+    assert!(lib.join("old").is_dir());
+}
+
 /// Connects to `port` on 127.0.0.1 with `nc`; the listener must see the connection exactly when
 /// it succeeded.
 fn connect(backend: &SeatbeltBackend, policy: &SandboxPolicy, listener: &TcpListener) -> bool {

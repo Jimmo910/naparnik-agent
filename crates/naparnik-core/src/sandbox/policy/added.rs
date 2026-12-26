@@ -80,7 +80,8 @@ impl SandboxPolicy {
         self.scan_roots().any(|dir| path.starts_with(dir))
     }
 
-    /// The outermost write root containing a session or agent settings path.
+    /// Seatbelt keeps this outermost write root and the directories down to the settings
+    /// in place for both sessions and agents.
     /// Other denials (in particular the original project) keep their own symlink checks.
     pub(in crate::sandbox) fn setting_root(&self, path: &Path) -> Option<&PathBuf> {
         let project = self.project_roots().find(|root| path.starts_with(root));

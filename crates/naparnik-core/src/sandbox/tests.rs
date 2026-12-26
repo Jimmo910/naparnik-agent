@@ -923,8 +923,31 @@ fn denial_hint_for_git_under_seatbelt() {
     }
     assert_eq!(
         sandbox.denial_hint("cat: .env: Operation not permitted", true),
-        Some(model_text::denial_hint(false, true))
+        Some(model_text::denial_hint_seatbelt(false, true))
     );
+}
+
+#[test]
+fn seatbelt_hint_explains_directory_moves() {
+    let sandbox = new_sandbox(
+        SandboxMode::Auto,
+        SandboxPolicy::default(),
+        Arc::new(NamedSeatbelt),
+    );
+    let refused = "mv: rename project to tmp/p: Operation not permitted";
+    for asks in [true, false] {
+        let hint = sandbox.denial_hint(refused, asks).unwrap();
+        assert!(
+            hint.contains("The project directory, added directories"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("cannot be renamed, moved or removed"),
+            "{hint}"
+        );
+        assert!(hint.contains("unsandboxed: true"), "{hint}");
+        assert_eq!(hint.contains("Confirmations are off"), !asks);
+    }
 }
 
 #[test]
@@ -1236,7 +1259,7 @@ fn guards_setting_parent(profile: &seatbelt::Profile, dir: &Path) -> bool {
 
 #[cfg(unix)]
 #[test]
-fn session_keeps_the_way_to_added_settings_below_the_outermost_write_root() {
+fn session_keeps_the_way_to_added_settings_from_the_outermost_write_root() {
     let s = sample();
     let temp = s.base.join("tmp");
     let parent = temp.join("a");
@@ -1245,6 +1268,9 @@ fn session_keeps_the_way_to_added_settings_below_the_outermost_write_root() {
     fs::create_dir_all(&lib).unwrap();
     fs::create_dir_all(&other).unwrap();
     let mut policy = policy_of(&s, &SandboxSettings::default());
+    let plain = seatbelt::profile(&policy).unwrap();
+    assert!(guards_setting_parent(&plain, &s.project));
+    assert!(!guards_setting_parent(&plain, &temp));
     policy.add_root(&lib, None);
     policy.add_root(&other, None);
     let original = temp.join("copies/original");
@@ -1255,11 +1281,12 @@ fn session_keeps_the_way_to_added_settings_below_the_outermost_write_root() {
     assert!(guarded(&lib));
     assert!(guarded(&parent.join("b")));
     assert!(guarded(&parent));
-    assert!(!guarded(&temp));
+    assert!(guarded(&temp));
     assert!(!guarded(&temp.join("copies")));
     assert!(!guarded(&lib.join("build")));
     assert!(guarded(&other.join(".workmate")));
-    assert!(!guarded(&other));
+    assert!(guarded(&other));
+    assert!(!guarded(&s.base));
 }
 
 #[cfg(unix)]
@@ -1276,7 +1303,8 @@ fn session_keeps_the_project_name_inside_a_configured_write_root() {
     let policy = policy_of(&s, &settings);
     let profile = seatbelt::profile(&policy).unwrap();
     assert!(guards_setting_parent(&profile, &s.project));
-    assert!(!guards_setting_parent(&profile, &work));
+    assert!(guards_setting_parent(&profile, &work));
+    assert!(!guards_setting_parent(&profile, &policy.temp_dir));
 }
 
 /// An added directory under the temp directory gets the project rules once, without granting access.
@@ -1324,12 +1352,12 @@ fn repositories_are_searched_for_where_commands_may_write() {
     }
     assert!(mounts.guards.contains(&lib));
 
-    // Keep both names even when the nearer directory is a write root too.
+    // Keep all three names even when the nearer directory is a write root too.
     policy.write_roots.push(parent.clone());
     let profile = seatbelt::profile(&policy).unwrap();
     let guarded = |dir: &Path| guards_setting_parent(&profile, dir);
     assert!(guarded(&lib) && guarded(&parent));
-    assert!(!guarded(&temp));
+    assert!(guarded(&temp));
 
     // Of a directory that holds the temp directory only that part joins the git roots.
     let mut policy = plain;

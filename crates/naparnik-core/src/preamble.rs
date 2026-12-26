@@ -1099,6 +1099,12 @@ mod tests {
         } else {
             "inside the project"
         };
+        let dirs = if cfg!(target_os = "macos") {
+            " The project directory, added directories and the writable directories that contain \
+             them cannot be renamed, moved or removed."
+        } else {
+            ""
+        };
         let git = if cfg!(target_os = "macos") {
             "in every .git the files config, config.worktree, commondir and info/attributes and \
              the directories hooks/, modules/, worktrees/, rebase-merge/, rebase-apply/ and \
@@ -1133,7 +1139,7 @@ mod tests {
                  They may write only \
                  inside the project directory, the temp directory and the directories the user \
                  made writable, except project settings, .naparnik/ and git metadata: {git}; the network is \
-                 denied. If a command really needs more (downloading dependencies, writing \
+                 denied.{dirs} If a command really needs more (downloading dependencies, writing \
                  outside the project), call run_command with unsandboxed: true and a short \
                  reason: the user decides whether to run it without isolation. Do not work \
                  around the restrictions in other ways."

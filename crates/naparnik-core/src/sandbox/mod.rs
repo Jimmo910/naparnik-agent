@@ -778,12 +778,12 @@ impl CommandSandbox {
             .any(|marker| output.contains(marker));
         let name = self.backend.name();
         let git = name == bwrap::NAME && output.contains(".git");
-        let head = name == seatbelt::NAME && (output.contains(".git") || output.contains("HEAD"));
         denied.then(|| {
             if self.writes_only() {
                 windows::denial_hint(output, asks)
-            } else if head {
-                model_text::denial_hint_head(asks)
+            } else if name == seatbelt::NAME {
+                let head = output.contains(".git") || output.contains("HEAD");
+                model_text::denial_hint_seatbelt(head, asks)
             } else {
                 model_text::denial_hint(git, asks)
             }
