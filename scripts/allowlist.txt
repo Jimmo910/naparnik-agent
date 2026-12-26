@@ -27,7 +27,6 @@ file crates/naparnik-testkit/src/mock.rs 507
 fn crates/naparnik-cli/src/render.rs event 139
 fn crates/naparnik-tui/src/app/mod.rs on_event 124
 fn crates/naparnik-core/src/danger.rs script 117
-fn crates/naparnik-tools/src/onec/metadata.rs parse_object 105
 
 # ---- d. global state
 global crates/naparnik-core/src/session/id.rs 1 static COUNTER: uniqueness of session ids within the process

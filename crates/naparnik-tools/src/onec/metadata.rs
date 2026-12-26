@@ -218,16 +218,48 @@ pub enum Depth {
     Header,
 }
 
-/// Parses an object file. `Header` stops after the object's own properties; a document cut
-/// short before that gives an error.
-#[expect(clippy::too_many_lines)] // gates: existing offender
+/// Only direct properties can mark the transition from the header to the rest of the object.
+fn ends_header(format: DumpFormat, rel: &[String]) -> bool {
+    match (format, rel) {
+        (DumpFormat::Configurator, [group, tag]) if group == "Properties" => !matches!(
+            tag.as_str(),
+            "Name" | "Synonym" | "Comment" | "ObjectBelonging" | "ExtendedConfigurationObject"
+        ),
+        (DumpFormat::Edt, [tag]) => !matches!(
+            tag.as_str(),
+            "producedTypes"
+                | "name"
+                | "synonym"
+                | "objectBelonging"
+                | "extendedConfigurationObject"
+        ),
+        _ => false,
+    }
+}
+
+/// Parses an object file. A document cut short before the requested depth gives an error.
 pub fn parse_object(text: &str, format: DumpFormat, depth: Depth) -> Result<Node, XmlError> {
+    match scan_object(text, format, depth) {
+        ObjectScan::Complete(node) => Ok(node),
+        ObjectScan::Incomplete { error, .. } => Err(error),
+    }
+}
+
+/// Only a caller reading a file prefix can use the properties seen before a cut.
+pub(super) enum ObjectScan {
+    Complete(Node),
+    Incomplete {
+        partial: Option<Node>,
+        error: XmlError,
+    },
+}
+
+pub(super) fn scan_object(text: &str, format: DumpFormat, depth: Depth) -> ObjectScan {
     // The object element: `MetaDataObject/<Kind>` (Configurator) or the document element (EDT).
     let object_depth = usize::from(format == DumpFormat::Configurator);
     let mut stack: Vec<(usize, Node)> = Vec::new();
     let mut done: Option<Node> = None;
-    let mut header_complete = false;
-    scan(text, |node| {
+    let result = scan(text, |node| {
         match node {
             XmlNode::Start { path, .. } => {
                 let level = path.len() - 1;
@@ -250,19 +282,10 @@ pub fn parse_object(text: &str, format: DumpFormat, depth: Depth) -> Result<Node
                 };
                 if depth == Depth::Header
                     && stack.len() == 1
-                    && format == DumpFormat::Edt
-                    && let [tag] = rel
                     && !top.name.is_empty()
-                    && !matches!(
-                        tag.as_str(),
-                        "producedTypes"
-                            | "name"
-                            | "synonym"
-                            | "objectBelonging"
-                            | "extendedConfigurationObject"
-                    )
+                    && ends_header(format, rel)
                 {
-                    header_complete = true;
+                    done = stack.pop().map(|(_, node)| node);
                     return ControlFlow::Break(());
                 }
                 if let Some(category) = child {
@@ -308,7 +331,7 @@ pub fn parse_object(text: &str, format: DumpFormat, depth: Depth) -> Result<Node
                 if rel.is_empty() {
                     // `</Properties>` of the object: the header is complete.
                     if depth == Depth::Header && stack.len() == 1 {
-                        header_complete = true;
+                        done = stack.pop().map(|(_, node)| node);
                         return ControlFlow::Break(());
                     }
                     return ControlFlow::Continue(());
@@ -317,14 +340,13 @@ pub fn parse_object(text: &str, format: DumpFormat, depth: Depth) -> Result<Node
             }
         }
         ControlFlow::Continue(())
-    })?;
+    });
     if let Some(node) = done {
-        return Ok(node);
+        return ObjectScan::Complete(node);
     }
-    match stack.into_iter().next() {
-        // EOF with an open object is not a completed header, even if we saw its name.
-        Some((_, node)) if header_complete => Ok(node),
-        _ => Err(XmlError {
+    ObjectScan::Incomplete {
+        partial: stack.into_iter().next().map(|(_, node)| node),
+        error: result.err().unwrap_or_else(|| XmlError {
             message: crate::model_text::ONEC_NO_OBJECT.to_owned(),
             position: text.len() as u64,
         }),
