@@ -11,7 +11,7 @@ use naparnik_api::ToolCall;
 
 use super::{Run, State, Stop, TurnStats, parse_arguments, written_files};
 use crate::protocol::Risk;
-use crate::tool::{Tool, ToolContext};
+use crate::tool::{Tool, ToolContext, ToolOutcome};
 
 /// A client call after the look at all calls of its message.
 pub(in crate::engine) enum Planned {
@@ -63,14 +63,19 @@ impl State {
             let Some(run) = self.still_allowed(run, ctx, stats).await? else {
                 continue;
             };
-            self.keep_before(&run.changes).await;
+            let before = self.keep_before(&run.changes).await;
             let mut ctx = ctx.for_call(&run.call_id);
             ctx.unsandboxed = run.unsandboxed;
             let output = self.race(run.tool.run(run.args, &ctx)).await?;
             if let Some(edit) = &run.edit {
                 self.config.support.written(&edit.targets);
+                // A competing write can itself cause an atomic edit to fail. A patch,
+                // on the other hand, may have changed some of its files before failing.
+                let atomic = matches!(edit.call.name.as_str(), "edit_file" | "write_file");
+                if output.status == ToolOutcome::Ok || !atomic {
+                    self.note_after(&before, output.status).await;
+                }
             }
-            self.note_after(&run.changes).await;
             self.finish_run(&run.call_id, output, stats);
         }
         Ok(())

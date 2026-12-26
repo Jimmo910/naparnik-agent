@@ -2,6 +2,7 @@
 //! edit) and the rewind itself ([`Op::Rewind`](crate::protocol::Op::Rewind)); see
 //! [`crate::rewind`].
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 
@@ -10,6 +11,7 @@ use crate::model_text;
 use crate::permissions::resolve_path;
 use crate::protocol::Event;
 use crate::rewind::{Backups, FileChange, FileState, Mark, NotRestored, Place, Request, text};
+use crate::tool::ToolOutcome;
 
 impl State {
     /// The next input starts a new conversation.
@@ -63,31 +65,53 @@ impl State {
         self.config.backups.clone()
     }
 
-    /// Keeps the content of the files an edit is about to change, once a turn.
-    pub(super) async fn keep_before(&mut self, changes: &[PathBuf]) {
+    /// Keep one copy per turn, but check for intervening edits before every call.
+    pub(super) async fn keep_before(
+        &mut self,
+        changes: &[PathBuf],
+    ) -> BTreeMap<PathBuf, FileState> {
         let Some(backups) = self.backups() else {
-            return;
-        };
-        let paths: Vec<PathBuf> = self
-            .real_paths(changes)
-            .into_iter()
-            .filter(|path| !self.kept.contains(path))
-            .collect();
-        let guard = self.policy.guard().clone();
-        for (path, state) in states(paths, move |path| backups.keep(path, &guard)).await {
-            self.kept.insert(path.clone());
-            self.mark(&Mark::Before { path, state });
-        }
-    }
-
-    /// What the edit left: a file that is different later was changed by something else.
-    pub(super) async fn note_after(&mut self, changes: &[PathBuf]) {
-        let Some(backups) = self.backups() else {
-            return;
+            return BTreeMap::new();
         };
         let paths = self.real_paths(changes);
+        let repeated: HashSet<_> = paths
+            .iter()
+            .filter(|path| self.kept.contains(*path))
+            .cloned()
+            .collect();
+        let guard = self.policy.guard().clone();
+        let before = states(paths, move |path| {
+            if repeated.contains(path) {
+                backups.state(path)
+            } else {
+                backups.keep(path, &guard)
+            }
+        })
+        .await;
+        for (path, state) in &before {
+            self.kept.insert(path.clone());
+            self.mark(&Mark::Before {
+                path: path.clone(),
+                state: state.clone(),
+            });
+        }
+        before
+    }
+
+    /// A failed patch can still change some paths. Do not claim the untouched ones.
+    pub(super) async fn note_after(
+        &mut self,
+        before: &BTreeMap<PathBuf, FileState>,
+        status: ToolOutcome,
+    ) {
+        let Some(backups) = self.backups() else {
+            return;
+        };
+        let paths = before.keys().cloned().collect();
         for (path, state) in states(paths, move |path| backups.state(path)).await {
-            self.mark(&Mark::After { path, state });
+            if status == ToolOutcome::Ok || before.get(&path) != Some(&state) {
+                self.mark(&Mark::After { path, state });
+            }
         }
     }
 
@@ -167,9 +191,9 @@ impl State {
 async fn states(
     paths: Vec<PathBuf>,
     state: impl Fn(&PathBuf) -> FileState + Send + 'static,
-) -> Vec<(PathBuf, FileState)> {
+) -> BTreeMap<PathBuf, FileState> {
     if paths.is_empty() {
-        return Vec::new();
+        return BTreeMap::new();
     }
     let look = move || {
         let with_state = |path: PathBuf| {

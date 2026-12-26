@@ -994,6 +994,36 @@ async fn mixed_line_endings_keep_untouched_lines() {
 }
 
 #[tokio::test]
+async fn consecutive_edits_use_the_line_endings_left_by_the_first_edit() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "mixed.txt", "a\r\nb\r\nc\nd\ne\n");
+    ok(&ReadFile, &ctx, json!({"path": "mixed.txt"})).await;
+    let trim = json!({"path": "mixed.txt", "old_string": "c\nd\ne\n", "new_string": ""});
+    ok(&EditFile, &ctx, trim.clone()).await;
+    assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\n");
+    ok(
+        &EditFile,
+        &ctx,
+        json!({"path": "mixed.txt", "old_string": "b", "new_string": "B"}),
+    )
+    .await;
+    assert_eq!(fs::read(&path).unwrap(), b"a\r\nB\r\n");
+
+    // The opposite change of majority, followed by a whole-file write.
+    fs::write(&path, "a\nb\nc\r\nd\r\ne\r\n").unwrap();
+    ok(&ReadFile, &ctx, json!({"path": "mixed.txt"})).await;
+    ok(&EditFile, &ctx, trim).await;
+    assert_eq!(fs::read(&path).unwrap(), b"a\nb\n");
+    ok(
+        &WriteFile,
+        &ctx,
+        json!({"path": "mixed.txt", "content": "a\nB\n"}),
+    )
+    .await;
+    assert_eq!(fs::read(path).unwrap(), b"a\nB\n");
+}
+
+#[tokio::test]
 async fn grep_skips_secret_files() {
     let (_dir, mut ctx) = setup();
     let secrets = [

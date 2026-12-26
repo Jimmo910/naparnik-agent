@@ -252,6 +252,39 @@ fn files_changed_by_something_else_are_asked_about_and_left_by_default() {
     }
 }
 
+#[test]
+fn the_outside_question_shows_even_a_long_path_in_full() {
+    let mut s = Screen::new();
+    let HostReply::RewindOffer(mut files) = offer(Vec::new()) else {
+        panic!("expected an offer");
+    };
+    let path = format!("/other/{}notes.txt", "sub/".repeat(20));
+    files.plan.changes.push(change(&path));
+    s.reply(HostReply::RewindOffer(files));
+    s.key(KeyCode::End);
+    assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+    assert!(s.shown().replace('\n', "").contains(&path));
+    s.key(KeyCode::Down);
+    let effects = s.key(KeyCode::Enter);
+    assert_eq!(sent(&effects).unwrap().files[1], change(&path));
+}
+
+#[test]
+fn agreeing_to_overwrite_conflicts_does_not_include_another_project() {
+    let mut s = Screen::new();
+    s.reply(offer(vec![change("mine.txt"), change("/other/notes.txt")]));
+    s.key(KeyCode::End);
+    s.key(KeyCode::Enter);
+    s.key(KeyCode::Down);
+    assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+    let shown = s.shown();
+    assert!(shown.contains("/other/notes.txt"), "{shown}");
+    assert!(!shown.contains("mine.txt"), "{shown}");
+    let effects = s.key(KeyCode::Enter);
+    let request = sent(&effects).unwrap();
+    assert_eq!(request.files, [change("a.txt"), change("mine.txt")]);
+}
+
 /// `о` is on the key of `j`, which moves the highlight to "overwrite".
 #[test]
 fn enter_after_a_paste_answers_nothing_about_the_files() {

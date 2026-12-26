@@ -11,11 +11,11 @@ use naparnik_api::{Budget, BudgetLimits, CompactStatus, OutgoingContent, Outgoin
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ResumeState};
 use naparnik_core::permissions::PermissionPolicy;
-use naparnik_core::protocol::{Event, Op};
-use naparnik_core::rewind::{Backups, Choice, FileState, Offer, Point, plan, points};
+use naparnik_core::protocol::{CallStatus, Event, Op};
+use naparnik_core::rewind::{Backups, Choice, FileState, Mark, Offer, Point, plan, points};
 use naparnik_core::session::{
-    Journal, JournalWriter, SessionMeta, fork_journal, last_answer, markdown, read_journal, recap,
-    remove_journal_files, summarize,
+    Journal, JournalRecord, JournalWriter, SessionMeta, fork_journal, last_answer, markdown,
+    read_journal, recap, remove_journal_files, summarize,
 };
 use naparnik_core::tool::ToolRegistry;
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
@@ -88,6 +88,10 @@ impl Session {
 
     /// A turn in which the model makes `calls`, one message each; every call must succeed.
     async fn turn(&mut self, text: &str, calls: &[(&str, Value)]) {
+        assert_eq!(self.first_failure(text, calls).await, None);
+    }
+
+    async fn first_failure(&mut self, text: &str, calls: &[(&str, Value)]) -> Option<Event> {
         self.turns += 1;
         let n = self.turns;
         let id = |what: &str, step: usize| format!("{what}{n}-{step}");
@@ -121,12 +125,10 @@ impl Session {
         let events = self
             .until(|e| matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
             .await;
-        let failed = events.iter().find(|e| {
-            matches!(e, Event::ToolCallFinished { status, .. }
-                if *status != naparnik_core::protocol::CallStatus::Ok)
-        });
-        assert_eq!(failed, None);
         assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+        events.into_iter().find(
+            |e| matches!(e, Event::ToolCallFinished { status, .. } if *status != CallStatus::Ok),
+        )
     }
 
     fn read(&self) -> Journal {
@@ -156,7 +158,7 @@ impl Session {
     async fn carry_out(&mut self, offer: &Offer, choice: Choice, overwrite: bool) -> Vec<String> {
         self.engine
             .ops
-            .send(offer.request(choice, overwrite))
+            .send(offer.request(choice, overwrite, false))
             .unwrap();
         let events = self.until(|e| matches!(e, Event::Notice { .. })).await;
         let warnings = events.into_iter().filter_map(|e| match e {
@@ -351,6 +353,75 @@ async fn a_file_changed_by_something_else_is_named_and_kept_until_the_user_says_
     assert_eq!(s.text("a.txt"), "1");
 }
 
+#[tokio::test]
+async fn a_refused_edit_does_not_claim_the_users_replacement() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    std::fs::write(s.file("a.txt"), "my one").unwrap();
+    let failure = s
+        .first_failure("edit", &[edit("a.txt", "one", "two")])
+        .await;
+    assert!(matches!(
+        failure,
+        Some(Event::ToolCallFinished {
+            status: CallStatus::Error,
+            ..
+        })
+    ));
+    let offer = s.offer("create");
+    assert_eq!(offer.plan.conflicts[0].path, s.file("a.txt"));
+    assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
+    assert_eq!(s.text("a.txt"), "my one");
+    let journal = s.read();
+    let writes = journal.records.iter().filter(|r| {
+        matches!(
+            r,
+            JournalRecord::Mark {
+                mark: Mark::After { .. },
+                ..
+            }
+        )
+    });
+    assert_eq!(writes.count(), 1);
+}
+
+#[tokio::test]
+async fn a_later_successful_edit_does_not_hide_a_change_between_turns() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    std::fs::write(s.file("a.txt"), "my one").unwrap();
+    s.turn("edit", &[read("a.txt"), edit("a.txt", "one", "two")])
+        .await;
+    let offer = s.offer("create");
+    assert_eq!(offer.plan.conflicts[0].path, s.file("a.txt"));
+    assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
+    assert_eq!(s.text("a.txt"), "my two");
+}
+
+#[tokio::test]
+async fn resuming_in_another_project_leaves_the_original_alone_by_default() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    let original = s.file("notes.txt");
+    std::fs::write(&original, "old").unwrap();
+    s.turn(
+        "edit",
+        &[read("notes.txt"), edit("notes.txt", "old", "new")],
+    )
+    .await;
+    s.root = s.root.with_file_name("other");
+    std::fs::create_dir(&s.root).unwrap();
+    std::fs::write(s.file("notes.txt"), "other").unwrap();
+    s.restart().await;
+    let offer = s.offer("edit");
+    assert!(offer.asks(Choice::Files));
+    assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "new");
+    assert_eq!(s.text("notes.txt"), "other");
+}
+
 /// A file the user has deleted since is "changed" too, and comes back on request.
 #[tokio::test]
 async fn a_deleted_file_comes_back_after_a_restart_of_the_session() {
@@ -462,7 +533,7 @@ async fn a_running_turn_is_not_rewound() {
     s.until(|e| matches!(e, Event::UserMessage { .. })).await;
     s.engine
         .ops
-        .send(offer.request(Choice::Conversation, false))
+        .send(offer.request(Choice::Conversation, false, false))
         .unwrap();
     s.until(|e| matches!(e, Event::Warning { .. })).await;
     s.engine.ops.send(Op::Interrupt).unwrap();

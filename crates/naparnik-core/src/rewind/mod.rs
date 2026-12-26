@@ -21,7 +21,7 @@ mod backups;
 mod tests;
 pub(crate) mod text;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ pub enum FileState {
 pub enum Mark {
     /// The last [`Event::UserMessage`] is about to be sent under `parent`.
     Point(Place),
-    /// Before the first change of the file in a turn, or before a rewind changes it.
+    /// Before an edit or a rewind. Only the first in a turn needs a saved copy.
     Before { path: PathBuf, state: FileState },
     /// After a change.
     After { path: PathBuf, state: FileState },
@@ -230,6 +230,7 @@ pub fn plan(
     let mut since = false;
     let mut then: BTreeMap<&Path, &FileState> = BTreeMap::new();
     let mut written: BTreeMap<&Path, &FileState> = BTreeMap::new();
+    let mut intervening = BTreeSet::new();
     for record in records {
         if let Some(point) = sent.see(record) {
             since |= point.message == message;
@@ -239,6 +240,13 @@ pub fn plan(
                 mark: Mark::Before { path, state },
                 ..
             } if since => {
+                // A later successful edit can include somebody else's work.
+                let path = path.as_path();
+                if let Some(last) = written.get(path).or_else(|| then.get(path))
+                    && (*last != state || *state == FileState::NotCovered)
+                {
+                    intervening.insert(path);
+                }
                 then.entry(path).or_insert(state);
             }
             JournalRecord::Mark {
@@ -260,7 +268,9 @@ pub fn plan(
         if now == *then {
             continue;
         }
-        let ours = written.get(path) == Some(&&now);
+        let ours = now != FileState::NotCovered
+            && !intervening.contains(path)
+            && written.get(path) == Some(&&now);
         let change = FileChange {
             path: path.to_owned(),
             now,
@@ -328,9 +338,20 @@ impl Offer {
         vec![Choice::Both, Choice::Conversation, Choice::Files]
     }
 
-    /// `choice` needs the answer to [`Offer::conflict_lines`].
+    /// `choice` needs at least one more answer.
     pub fn asks(&self, choice: Choice) -> bool {
-        choice.files() && !self.plan.conflicts.is_empty()
+        choice.files()
+            && (!self.plan.conflicts.is_empty()
+                || self.plan.changes.iter().any(|c| self.outside(c)))
+    }
+
+    fn outside(&self, change: &FileChange) -> bool {
+        change.path.has_root() && !change.path.starts_with(&self.root)
+    }
+
+    fn candidates(&self, overwrite: bool) -> impl Iterator<Item = &FileChange> {
+        let conflicts = self.plan.conflicts.iter().filter(move |_| overwrite);
+        self.plan.changes.iter().chain(conflicts)
     }
 
     /// Lines under the choices: the files, what is not covered.
@@ -349,6 +370,14 @@ impl Offer {
         let mut out = Vec::new();
         let paths = self.plan.conflicts.iter().map(|c| &c.path);
         self.named(text::REWIND_CONFLICTS, paths, &mut out);
+        out
+    }
+
+    /// A separate question, excluding any conflicts the user has already declined.
+    pub fn outside_lines(&self, overwrite: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let files = self.candidates(overwrite).filter(|c| self.outside(c));
+        self.named(text::REWIND_OUTSIDE, files.map(|c| &c.path), &mut out);
         out
     }
 
@@ -372,14 +401,14 @@ impl Offer {
         }
     }
 
-    /// The op for the user's answers; `overwrite`: also the files something else has changed.
-    pub fn request(&self, choice: Choice, overwrite: bool) -> Op {
+    /// A conflict outside the active project needs both answers to be yes.
+    pub fn request(&self, choice: Choice, overwrite: bool, outside: bool) -> Op {
         let mut files = Vec::new();
         if choice.files() {
-            files.extend(self.plan.changes.iter().cloned());
-            if overwrite {
-                files.extend(self.plan.conflicts.iter().cloned());
-            }
+            let chosen = self
+                .candidates(overwrite)
+                .filter(|c| outside || !self.outside(c));
+            files.extend(chosen.cloned());
         }
         Op::Rewind(Box::new(Request {
             message: self.point.message,
