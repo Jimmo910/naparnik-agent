@@ -19,7 +19,7 @@ use crate::assembler::{MessageAssembler, StreamEvent};
 use crate::base_url;
 use crate::error::{ApiError, BuildError, TimeoutKind};
 use crate::key::ApiKey;
-use crate::sse::{DecodeError, SseDecoder};
+use crate::sse::SseDecoder;
 use crate::text;
 use crate::types::{
     Budget, CompactStatus, ContextTokens, Conversation, ConversationList, ConversationParams,
@@ -32,9 +32,9 @@ pub const DEFAULT_BASE_URL: &str = "https://code.1c.ai";
 /// Events of one message stream. HTTP errors before the stream are returned by
 /// [`Client::send_message`] itself.
 ///
-/// Inside the stream, [`ApiError::Decode`] marks ONE packet that could not be decoded: the stream
-/// goes on, the consumer should log it and keep reading. Any other error (`Stream`, `Network`,
-/// `Timeout`) is the last item. A stream closed without what its request asked for ends with
+/// Log [`ApiError::Decode`] and keep reading. An oversized event ends the stream like EOF.
+/// Any other error (`Stream`, `Network`, `Timeout`) is the last item.
+/// A stream closed without what its request asked for ends with
 /// `Network` too ([`MessageAssembler::cut`]).
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send>>;
 
@@ -666,11 +666,12 @@ struct StreamState<S> {
 }
 
 impl<S> StreamState<S> {
-    fn push_packets(&mut self, packets: Vec<Result<crate::Packet, DecodeError>>) {
+    fn push_chunk(&mut self, bytes: Option<&[u8]>) {
+        let packets = match bytes {
+            Some(bytes) => self.decoder.feed(bytes),
+            None => self.decoder.finish(),
+        };
         for packet in packets {
-            if self.done {
-                return;
-            }
             match packet {
                 Ok(packet) => {
                     for event in self.assembler.feed(&packet) {
@@ -691,6 +692,10 @@ impl<S> StreamState<S> {
                 }
                 Err(e) => self.pending.push_back(Err(e.into())),
             }
+        }
+        if bytes.is_none() || self.decoder.stopped() {
+            self.pending.extend(self.assembler.cut().map(Err));
+            self.done = true;
         }
     }
 }
@@ -722,24 +727,14 @@ where
                         kind: TimeoutKind::StreamIdle,
                     }));
                 }
-                Ok(Some(Ok(bytes))) => {
-                    let packets = st.decoder.feed(&bytes);
-                    st.push_packets(packets);
-                }
+                Ok(Some(Ok(bytes))) => st.push_chunk(Some(&bytes)),
                 Ok(Some(Err(e))) => {
                     st.done = true;
                     st.pending.push_back(Err(ApiError::Network {
                         message: format!("{}: {}", text::STREAM_CUT, error_chain(&e)),
                     }));
                 }
-                Ok(None) => {
-                    let packets = st.decoder.finish();
-                    st.push_packets(packets);
-                    // An error packet among the last ones has ended the stream already.
-                    let cut = st.assembler.cut().filter(|_| !st.done);
-                    st.pending.extend(cut.map(Err));
-                    st.done = true;
-                }
+                Ok(None) => st.push_chunk(None),
             }
         }
     }))
@@ -751,6 +746,23 @@ mod tests {
 
     fn key() -> ApiKey {
         ApiKey::parse("unit-secret-key").unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_event_stops_reading_the_body() {
+        let chunk = Bytes::from(vec![b'x'; 64 * 1024]);
+        let body = futures_util::stream::iter((0..257).map(move |_| Ok(chunk.clone())))
+            .chain(futures_util::stream::pending());
+        let mut events = event_stream(body, Duration::from_secs(1), MessageAssembler::new());
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ApiError::Decode { .. }))
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ApiError::Network { .. }))
+        ));
+        assert!(events.next().await.is_none());
     }
 
     #[test]
