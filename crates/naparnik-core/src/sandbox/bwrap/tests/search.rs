@@ -111,3 +111,20 @@ fn a_socket_in_an_added_directory_is_found_once() {
     let scan = ProjectScan::walk(&policy, ScanLimits::default()).unwrap();
     assert_eq!(masks::in_write_roots(&policy, &scan, &[]), [socket]);
 }
+
+#[test]
+fn an_agent_scans_sockets_in_the_added_part_once() {
+    let (_tmp, base) = tree(&["p", "t/lib"]);
+    let socket = base.join("t/lib/s");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mut policy = SandboxPolicy {
+        project_root: base.join("p"),
+        write_roots: vec![base.join("p"), base.join("t")],
+        temp_dir: base.join("t"),
+        ..SandboxPolicy::default()
+    };
+    policy.search_git_in(&base.join("t/lib"));
+    let scan = ProjectScan::walk(&policy, ScanLimits::default()).unwrap();
+    assert_eq!(scan.sockets, std::slice::from_ref(&socket));
+    assert_eq!(masks::in_write_roots(&policy, &scan, &[]), [socket]);
+}

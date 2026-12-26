@@ -1145,8 +1145,7 @@ fn an_added_directory_gets_the_rules_of_the_project() {
     assert_eq!(secrets, [lib.join("conf/.env")]);
 }
 
-/// [`SandboxPolicy::search_git_in`]: the `.git` of a directory in the temp directory is read-only,
-/// and the policy is otherwise the same.
+/// An added directory under the temp directory gets the project rules once, without granting access.
 #[cfg(unix)]
 #[test]
 fn repositories_are_searched_for_where_commands_may_write() {
@@ -1154,6 +1153,10 @@ fn repositories_are_searched_for_where_commands_may_write() {
     let temp = s.base.join("tmp");
     let lib = temp.join("lib");
     fs::create_dir_all(lib.join("deep/.git")).unwrap();
+    touch(&lib.join("deep/.env"));
+    touch(&lib.join(".naparnik/config.toml"));
+    touch(&lib.join(crate::config::PROJECT_SETTINGS));
+    touch(&temp.join("other/.env"));
     let plain = policy_of(&s, &SandboxSettings::default());
     let read_only = |policy: &SandboxPolicy| {
         bwrap::resolve_mounts(policy, ScanLimits::default(), &[])
@@ -1166,15 +1169,74 @@ fn repositories_are_searched_for_where_commands_may_write() {
     let mut policy = plain.clone();
     policy.search_git_in(&lib);
     policy.search_git_in(&lib);
-    assert_eq!(policy.git_roots, [s.project.clone(), lib]);
-    assert!(read_only(&policy).contains(&git));
-    policy.git_roots.clone_from(&plain.git_roots);
-    assert_eq!(policy, plain);
+    assert_eq!(policy.git_roots, [s.project.clone(), lib.clone()]);
+    assert_eq!(policy.write_roots, plain.write_roots);
+    assert_eq!(policy.project_roots().collect::<Vec<_>>(), [&s.project]);
+    assert_eq!(
+        policy.write_deny.len(),
+        plain.write_deny.len() + PROJECT_WRITE_DENY.len()
+    );
+    let limits = ScanLimits::default();
+    assert_eq!(
+        policy.project_secrets(limits).unwrap(),
+        [lib.join("deep/.env")]
+    );
+    let mounts = bwrap::resolve_mounts(&policy, limits, &[]).unwrap();
+    assert!(mounts.read_only.contains(&git));
+    assert!(mounts.hidden_files.contains(&lib.join("deep/.env")));
+    for rel in PROJECT_WRITE_DENY {
+        assert!(mounts.read_only.contains(&lib.join(rel)));
+    }
+    assert!(mounts.guards.contains(&lib));
 
     // Of a directory that holds the temp directory only that part is searched.
+    let mut policy = plain;
     policy.search_git_in(&s.base);
-    assert_eq!(policy.git_roots, [s.project.clone(), temp]);
+    assert_eq!(policy.git_roots, [s.project.clone(), temp.clone()]);
+    assert!(policy.write_deny.contains(&temp.join(".naparnik")));
+    assert_eq!(
+        policy.project_secrets(limits).unwrap(),
+        [lib.join("deep/.env"), temp.join("other/.env")]
+    );
     assert!(read_only(&policy).contains(&git));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_applies_project_rules_inside_a_configured_write_root() {
+    let s = sample();
+    let cache = s.base.join("cache");
+    let lib = cache.join("lib");
+    touch(&lib.join("conf/.env"));
+    let settings = SandboxSettings {
+        writable: vec![cache],
+        ..SandboxSettings::default()
+    };
+    let mut policy = policy_of(&s, &settings);
+    let roots = policy.write_roots.clone();
+    let cache = SecretsCache::default();
+    let limits = ScanLimits::default();
+    assert!(cache.scan(&policy, limits).unwrap().secrets.is_empty());
+    policy.search_git_in(&lib);
+    assert_eq!(policy.write_roots, roots);
+    assert!(policy.write_deny.contains(&lib.join(".naparnik")));
+    let secrets = cache.scan(&policy, limits).unwrap().secrets;
+    assert_eq!(secrets, [lib.join("conf/.env")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn added_settings_behind_a_link_leave_the_target_alone() {
+    let s = sample();
+    let lib = s.base.join("tmp/lib");
+    fs::create_dir_all(&lib).unwrap();
+    std::os::unix::fs::symlink(&lib, lib.join(".naparnik")).unwrap();
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    policy.search_git_in(&lib);
+    let mounts = bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
+    assert!(!mounts.read_only.contains(&lib));
+    let backend = seatbelt::SeatbeltBackend::default();
+    assert!(backend.wrap(&policy, &[]).is_ok());
 }
 
 /// A directory outside the write roots is not searched: a `.git` there that is a symlink refuses no
@@ -1187,10 +1249,15 @@ fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
     let lib = s.base.join("lib");
     fs::create_dir_all(&lib).unwrap();
     std::os::unix::fs::symlink(s.project.join(".git"), lib.join(".git")).unwrap();
+    touch(&lib.join(".env"));
+    touch(&lib.join(".naparnik/config.toml"));
     let plain = policy_of(&s, &SandboxSettings::default());
     let mut policy = plain.clone();
     policy.search_git_in(&lib);
-    assert!(bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).is_ok());
+    let mounts = bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
+    assert!(!mounts.hidden_files.contains(&lib.join(".env")));
+    assert!(!mounts.read_only.contains(&lib.join(".naparnik")));
+    assert_eq!(seatbelt::profile(&policy), seatbelt::profile(&plain));
     assert_eq!(policy.linked_git, [lib.join(".git")]);
     policy.linked_git.clear();
     assert_eq!(policy, plain);
@@ -1203,6 +1270,7 @@ fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
     };
     private.search_git_in(Path::new("/tmp/lib"));
     assert!(private.git_roots.is_empty());
+    assert!(private.write_deny.is_empty());
 }
 
 /// A worktree outside the write roots, its main repository in the temp directory: the common git

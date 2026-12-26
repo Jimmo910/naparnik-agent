@@ -259,13 +259,13 @@ fn head_rules() -> Result<String, SandboxError> {
     ))
 }
 
-/// The directories strictly between the project root and each write-deny path under it
+/// The directories strictly between each settings root and the write-deny path under it
 /// (`.git` for `.git/hooks`): renaming or removing them would move the denied path away, so they
 /// are not writable themselves (their contents are).
 fn write_deny_parents(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for path in &policy.write_deny {
-        let Some(root) = policy.project_of(path) else {
+        let Some(root) = policy.setting_root(path) else {
             continue;
         };
         let mut cur = path.parent();
@@ -596,7 +596,7 @@ impl SandboxBackend for SeatbeltBackend {
     fn wrap(&self, policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
         self.refuse_hung()?;
         // The settings of the project may be behind a link ([`SandboxPolicy::is_linked_setting`]).
-        let outside = |path: &&PathBuf| policy.project_of(path).is_none();
+        let outside = |path: &&PathBuf| policy.setting_root(path).is_none();
         for path in policy.write_deny.iter().filter(outside) {
             if let Some(link) = super::bwrap::symlink_on_the_way(path, &policy.write_roots) {
                 return Err(SandboxError::ProtectedSymlink(link));
@@ -645,6 +645,7 @@ mod tests {
         SandboxPolicy {
             project_root: PathBuf::from("/p/proj"),
             extra_roots: Vec::new(),
+            restricted_roots: Vec::new(),
             home: None,
             readable: Vec::new(),
             tool_dirs: Vec::new(),

@@ -210,11 +210,11 @@ pub fn in_write_roots(
     let others: Vec<PathBuf> = policy
         .write_roots
         .iter()
-        .filter(|root| !private(root) && policy.project_of(root).is_none())
+        .filter(|root| !private(root) && !policy.scans(root))
         .cloned()
         .collect();
     let mut skipped = masked.to_vec();
-    skipped.extend(policy.project_roots().cloned());
+    skipped.extend(policy.scan_roots().cloned());
     out.extend(sockets_in(&others, &skipped));
     out
 }

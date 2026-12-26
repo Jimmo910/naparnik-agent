@@ -154,11 +154,12 @@ impl Cached {
 }
 
 /// The roots a scan of `policy` stops its stamps at: the project root, the write roots and the
-/// git roots.
+/// git roots, including the parts with additional project rules for an agent.
 fn roots(policy: &SandboxPolicy) -> Vec<&Path> {
     std::iter::once(&policy.project_root)
         .chain(&policy.write_roots)
         .chain(&policy.git_roots)
+        .chain(&policy.restricted_roots)
         .map(PathBuf::as_path)
         .collect()
 }

@@ -556,12 +556,12 @@ fn ran_with_own_tmpdir(name: &str) -> bool {
     true
 }
 
-/// A directory added to the session, inside the system temp directory: its repositories are searched
-/// for, and the agent gets no rights to it. On Linux commands write to the system temp directory
+/// The project rules apply to an added directory inside the system temp directory without giving
+/// the agent rights to it. On Linux commands write to the system temp directory
 /// only when `TMPDIR` names one, so the test starts itself with it. Windows needs no search.
 #[test]
 fn the_agent_searches_the_added_directories_for_repositories() {
-    use naparnik_core::sandbox::{SandboxPolicy, ScanLimits, bwrap};
+    use naparnik_core::sandbox::{PROJECT_WRITE_DENY, SandboxPolicy, ScanLimits, bwrap, seatbelt};
     const NAME: &str =
         "agents::tests::code::the_agent_searches_the_added_directories_for_repositories";
 
@@ -572,9 +572,11 @@ fn the_agent_searches_the_added_directories_for_repositories() {
     let base = tmp.path().canonicalize().unwrap();
     let (copy, original) = (base.join("copy"), base.join("proj"));
     let lib = base.join("lib");
-    for dir in [&copy, &original, &lib.join(".git")] {
+    for dir in [&copy, &original, &lib.join(".git"), &lib.join(".naparnik")] {
         std::fs::create_dir_all(dir).unwrap();
     }
+    let secret = lib.join(".env");
+    std::fs::write(&secret, "x").unwrap();
     let session = Arc::new(CommandSandbox::off());
     let start = sandbox_beside(&base.join("config"), &base, Arc::clone(&session));
     let before = start(&copy, &original).policy();
@@ -583,24 +585,48 @@ fn the_agent_searches_the_added_directories_for_repositories() {
     session.add_root(&lib, None).unwrap();
     let after = start(&copy, &original).policy();
     let git = lib.join(".git");
-    let expected = if cfg!(windows) {
-        vec![copy]
-    } else {
-        vec![copy, lib]
-    };
-    assert_eq!(after.git_roots, expected);
-    if cfg!(target_os = "linux") {
-        let read_only = |policy: &SandboxPolicy| {
-            bwrap::resolve_mounts(policy, ScanLimits::default(), &[])
-                .unwrap()
-                .read_only
-        };
-        assert!(!read_only(&before).contains(&git), "control");
-        assert!(read_only(&after).contains(&git));
-    }
     assert_eq!(after.write_roots, before.write_roots);
     assert_eq!(after.readable, before.readable);
     assert!(after.extra_roots.is_empty());
+    if cfg!(windows) {
+        assert_eq!(after, before);
+        return;
+    }
+    assert_eq!(after.git_roots, [copy, lib.clone()]);
+    let limits = ScanLimits::default();
+    assert_eq!(
+        after.project_secrets(limits).unwrap(),
+        std::slice::from_ref(&secret)
+    );
+    for rel in PROJECT_WRITE_DENY {
+        assert!(after.write_deny.contains(&lib.join(rel)));
+    }
+    if cfg!(target_os = "linux") {
+        let mounts = |p: &SandboxPolicy| bwrap::resolve_mounts(p, limits, &[]).unwrap();
+        let control = mounts(&before);
+        assert!(!control.read_only.contains(&git));
+        assert!(!control.hidden_files.contains(&secret));
+        let actual = mounts(&after);
+        assert!(actual.read_only.contains(&git));
+        assert!(actual.read_only.contains(&lib.join(".naparnik")));
+        assert!(actual.hidden_files.contains(&secret));
+    } else {
+        let profile = seatbelt::profile(&after).unwrap();
+        assert!(profile.text.lines().any(|line| {
+            line.starts_with("(deny file-read-data file-write*")
+                && line.contains(r"/\.[eE][nN][vV]")
+        }));
+        for rel in PROJECT_WRITE_DENY {
+            let path = lib.join(rel);
+            assert!(profile.params.iter().any(|(key, value)| {
+                key.starts_with("WRITE_DENY_")
+                    && Path::new(value) == path
+                    && profile.text.lines().any(|line| {
+                        line.starts_with("(deny file-write*") && line.contains(key.as_str())
+                    })
+            }));
+        }
+    }
 }
 
 /// The command sandbox of the copy: the copy is writable, the original project is not and cannot

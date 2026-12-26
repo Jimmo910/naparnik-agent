@@ -336,7 +336,7 @@ pub(in crate::sandbox) fn searched(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for path in &policy.readable {
         if let Readable::Shown(real) = readable(policy, path)
-            && policy.project_of(&real).is_none()
+            && !policy.scans(&real)
         {
             push_unique(&mut dirs, real);
         }
