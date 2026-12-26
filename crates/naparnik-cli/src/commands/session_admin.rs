@@ -288,7 +288,11 @@ fn refusal(kept: Kept, copies: Option<&str>) -> anyhow::Error {
             deleted_before(deleted),
             copies.map(|line| format!("\n{line}")).unwrap_or_default()
         ),
-        Kept::Unchecked => anyhow!(text::SESSION_DELETE_UNCHECKED),
+        Kept::Unchecked(error) => anyhow!(
+            "{}. {}",
+            text::SESSION_DELETE_UNCHECKED,
+            retention::check_detail(&error)
+        ),
     }
 }
 
@@ -436,11 +440,14 @@ mod tests {
         let data = tmp.path();
         let (_, path) = journal(data, data, &["first", "last"]);
         let (_, broken) = journal(data, data, &[]);
-        fs::write(broken, "bad header mentioning last").unwrap();
+        fs::write(&broken, "bad header mentioning last").unwrap();
         let backend = ScriptedBackend::new();
         let server = backend.shared();
         let reply = delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await;
-        assert!(why(reply).contains(text::SESSION_DELETE_UNCHECKED));
+        let said = why(reply);
+        assert!(said.contains(text::SESSION_DELETE_UNCHECKED), "{said}");
+        assert!(said.contains(&broken.display().to_string()), "{said}");
+        assert!(said.contains("заголовка"), "{said}");
         assert!(backend.calls().is_empty());
         assert!(path.exists());
     }

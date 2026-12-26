@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod archive;
 mod beginning;
 mod branch;
+mod check;
 mod export;
 mod fork;
 mod id;
@@ -28,6 +29,7 @@ pub use archive::{
     list_archived_sessions, list_sessions, restored_path, still_expired, unarchive,
 };
 pub use branch::{AnswerEnd, RECAP_USER_MESSAGES, Recap, recap};
+pub use check::check_journals;
 pub use export::{last_answer, last_code_block, markdown};
 pub use fork::{conversation_in_use, fork_journal, fork_journal_with_report};
 pub use id::{

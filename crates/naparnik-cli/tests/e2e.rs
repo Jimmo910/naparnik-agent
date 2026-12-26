@@ -678,6 +678,33 @@ fn assert_empty_login(sb: &Sandbox, mut cmd: Command) {
 }
 
 #[test]
+fn doctor_reports_a_bad_journal_without_printing_its_contents() {
+    let sb = Sandbox::new();
+    let id = "20261001T100000Z-aaaaaa";
+    let path = old_journal(&sb, "https://example.org", id, 1, None);
+    let header = r#"{"type":"session_meta","version":"private journal text"}"#;
+    std::fs::write(&path, header).unwrap();
+    let server = MockServer::start();
+    expect_budget(&server);
+    for args in [&["doctor"][..], &["doctor", "--offline"][..]] {
+        let result = run(sb.command(Some(&server.url()), true), args);
+        assert_eq!(result.code, Some(1), "{}", result.stdout);
+        let mut warnings = result
+            .stdout
+            .lines()
+            .filter(|line| line.contains("Очистка сессий"));
+        let line = warnings
+            .next()
+            .unwrap_or_else(|| panic!("{}", result.stdout));
+        assert!(line.contains(id) && line.contains("заголовка"), "{line}");
+        assert!(warnings.next().is_none());
+        assert!(!result.stdout.contains("private journal text"));
+    }
+    server.verify();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), header);
+}
+
+#[test]
 fn doctor_reports_key_source_and_reachability() {
     let sb = Sandbox::new();
     let server = MockServer::start();
@@ -2766,6 +2793,11 @@ fn sessions_delete_keeps_all_files_when_a_month_is_unreadable() {
         let r = sessions_cmd(sb, &url, &["delete", id, "--yes"]);
         assert_eq!(r.code, Some(1), "{}", r.stdout);
         assert!(r.stderr.contains("ничего не удалено"), "{}", r.stderr);
+        let month = sb.tmp.path().join("data/sessions/2000/01");
+        let cause = std::fs::read_dir(&month).unwrap_err().to_string();
+        for detail in [month.display().to_string(), cause] {
+            assert!(r.stderr.contains(&detail), "{}", r.stderr);
+        }
         assert!(server.received().is_empty());
         assert!(path.exists());
         for dir in [copies, patches] {

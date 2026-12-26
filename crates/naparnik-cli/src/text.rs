@@ -141,6 +141,7 @@ pub const DOCTOR_EXISTS: &str = "есть";
 pub const DOCTOR_ABSENT: &str = "нет";
 pub const DOCTOR_SERVER: &str = "Сервер";
 pub const DOCTOR_MODE: &str = "Режим";
+pub const DOCTOR_RETENTION: &str = "Очистка сессий может пропустить старые диалоги.";
 pub const DOCTOR_KEY: &str = "Ключ";
 pub const DOCTOR_KEY_FOUND: &str = "найден";
 pub const DOCTOR_KEY_NOT_FOUND: &str = "не найден";

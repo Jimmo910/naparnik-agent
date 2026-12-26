@@ -83,14 +83,32 @@ impl Claims {
         true
     }
 
-    /// The job is going to remove `session_id`. `false` when it is protected.
-    fn take(&self, session_id: &str) -> bool {
+    /// Only one worker can claim an unprotected session.
+    fn take<'a>(&'a self, session_id: &'a str) -> Option<Claim<'a>> {
         let mut sets = self.sets();
-        if sets.protected.contains(session_id) {
-            return false;
+        if sets.protected.contains(session_id) || !sets.taken.insert(session_id.to_owned()) {
+            return None;
         }
-        sets.taken.insert(session_id.to_owned());
-        true
+        Some(Claim {
+            claims: self,
+            session_id,
+            removed: false,
+        })
+    }
+}
+
+/// Dropped before the session lock, including on a read error or timeout.
+struct Claim<'a> {
+    claims: &'a Claims,
+    session_id: &'a str,
+    removed: bool,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if !self.removed {
+            self.claims.sets().taken.remove(self.session_id);
+        }
     }
 }
 
@@ -200,9 +218,10 @@ async fn run(
             // the files are removed, so nobody opens the session meanwhile.
             let _lock = SessionLock::acquire(&session.path).ok()?;
             // Another process may have resumed, archived or restored it since the listing.
-            if !still_expired(&session.path, keep_days, now) || !claims.take(&session.session_id) {
+            if !still_expired(&session.path, keep_days, now) {
                 return None;
             }
+            let mut claim = claims.take(&session.session_id)?;
             // Every conversation of the session, also the ones `/new` left behind.
             let path = session.path.clone();
             let journal = tokio::task::spawn_blocking(move || read_journal(&path))
@@ -220,6 +239,8 @@ async fn run(
             )
             .await
             .ok()?;
+            claim.removed = true;
+            drop(claim);
             Some(session.path)
         });
     }
@@ -241,7 +262,12 @@ pub enum Kept {
     /// the session are gone from the server.
     Files { error: io::Error, deleted: usize },
     /// The look at the other journals did not finish.
-    Unchecked,
+    Unchecked(io::Error),
+}
+
+/// Paths may contain terminal controls or line breaks.
+pub(crate) fn check_detail(error: &io::Error) -> String {
+    naparnik_core::display::sanitize(&error.to_string()).replace('\n', "\\n")
 }
 
 /// What the server did with the conversations of a session.
@@ -340,7 +366,7 @@ async fn unused_elsewhere(
         let mut own = Vec::new();
         for conversation in conversations {
             let shared = conversation_in_use(&data_dir, &conversation, &id, &base_url)
-                .map_err(|_| Kept::Unchecked)?;
+                .map_err(Kept::Unchecked)?;
             if !shared {
                 own.push(conversation);
             }
@@ -348,7 +374,7 @@ async fn unused_elsewhere(
         Ok(own)
     })
     .await
-    .map_err(|_| Kept::Unchecked)?
+    .map_err(|error| Kept::Unchecked(error.into()))?
 }
 
 #[cfg(test)]
@@ -429,12 +455,13 @@ mod tests {
             .expect_delete(Ok(()))
             .expect_delete(Err(api_error(404, "not_found")))
             .expect_delete(Err(api_error(500, "internal_error")));
+        let claims = Claims::protecting(&current);
         let mut removed = run(
             locations(data),
             30,
             "http://x",
             backend.shared(),
-            Claims::protecting(&current),
+            Arc::clone(&claims),
             SystemTime::now(),
             1,
         )
@@ -449,6 +476,7 @@ mod tests {
             })
             .collect();
         assert_eq!(deletes, ["c-deleted", "c-missing", "c-failing"]);
+        assert!(claims.protect(&failing_id));
 
         removed.sort();
         let mut want = vec![deleted.clone(), missing.clone(), empty.clone()];
@@ -566,6 +594,42 @@ mod tests {
         // The job took `gone`: switching to it is refused.
         assert!(!claims.protect(&gone));
         assert!(claims.protect(&switched));
+    }
+
+    #[tokio::test]
+    async fn a_session_can_be_resumed_after_a_failed_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (id, old) = journal(data, 31 * DAY, Some("c-old"));
+        let (_, broken) = journal(data, DAY, None);
+        std::fs::write(&broken, "bad header mentioning c-old").unwrap();
+        let claims = Claims::protecting("current");
+        let backend = ScriptedBackend::new();
+        let removed = run(
+            locations(data),
+            30,
+            "http://x",
+            backend.shared(),
+            Arc::clone(&claims),
+            SystemTime::now(),
+            1,
+        )
+        .await;
+        assert!(removed.is_empty());
+        assert!(backend.calls().is_empty());
+        assert!(old.exists() && broken.exists());
+        assert!(claims.protect(&id));
+    }
+
+    #[test]
+    fn an_unfinished_claim_excludes_other_workers_and_resume_until_dropped() {
+        let claims = Claims::default();
+        let claim = claims.take("old").unwrap();
+        assert!(claims.take("old").is_none());
+        assert!(!claims.protect("old"));
+        drop(claim);
+        assert!(claims.protect("old"));
+        assert!(claims.take("old").is_none());
     }
 
     #[tokio::test]

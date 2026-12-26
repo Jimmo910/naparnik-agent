@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::SessionState;
 use super::archive::{list_sessions, remove_marks};
 use super::beginning::{is_input_without_beginning, long_message};
+use super::check::at_path;
 use super::id::{id_of_journal, journal_path, sessions_dir};
 use super::writer::{CutAnswer, JOURNAL_VERSION, META_TYPE, STATE_TYPE, SessionMeta, StoppedAt};
 use crate::prompts::shown;
@@ -439,12 +440,12 @@ struct Scan {
 }
 
 impl Scan {
-    fn read<T>(&mut self, result: io::Result<T>) -> Option<T> {
+    fn read<T>(&mut self, path: &Path, result: io::Result<T>) -> Option<T> {
         match result {
             Ok(value) => Some(value),
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
-                    self.error = Some(e);
+                    self.error = Some(at_path(path, &e));
                 }
                 None
             }
@@ -452,13 +453,16 @@ impl Scan {
     }
 
     fn sub_dirs(&mut self, dir: &Path) -> Vec<PathBuf> {
-        let Some(entries) = self.read(fs::read_dir(dir)) else {
+        let Some(entries) = self.read(dir, fs::read_dir(dir)) else {
             return Vec::new();
         };
         entries
             .filter_map(|entry| {
-                let entry = self.read(entry)?;
-                self.read(entry.file_type())?.is_dir().then(|| entry.path())
+                let entry = self.read(dir, entry)?;
+                let path = entry.path();
+                self.read(&path, entry.file_type())?
+                    .is_dir()
+                    .then_some(path)
             })
             .collect()
     }
@@ -467,24 +471,26 @@ impl Scan {
         let mut found = Vec::new();
         for year in self.sub_dirs(&sessions_dir(data_dir)) {
             for month in self.sub_dirs(&year) {
-                if let Some(entries) = self.read(fs::read_dir(month)) {
-                    found.extend(entries.filter_map(|entry| self.journal_file(entry)));
+                if let Some(entries) = self.read(&month, fs::read_dir(&month)) {
+                    found.extend(entries.filter_map(|entry| {
+                        let entry = self.read(&month, entry)?;
+                        self.journal_file(&entry)
+                    }));
                 }
             }
         }
         found
     }
 
-    fn journal_file(&mut self, entry: io::Result<fs::DirEntry>) -> Option<JournalFile> {
-        let entry = self.read(entry)?;
+    fn journal_file(&mut self, entry: &fs::DirEntry) -> Option<JournalFile> {
         let path = entry.path();
         let session_id = id_of_journal(&path)?.to_owned();
-        let metadata = self.read(entry.metadata())?;
+        let metadata = self.read(&path, entry.metadata())?;
         if !metadata.is_file() {
             return None;
         }
         let modified = self
-            .read(metadata.modified())
+            .read(&path, metadata.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
         Some(JournalFile {
             path,

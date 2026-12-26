@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use super::check::{at_path, check_error};
 use super::reader::checked_journal_files;
 use super::{JournalWriter, SessionMeta, create_private_dir, read_journal, same_base_url};
 use crate::rewind::BACKUPS_EXT;
@@ -113,13 +114,13 @@ fn uses(path: &Path, conversation: &str, base_url: &str) -> io::Result<bool> {
         Ok(bytes) => bytes,
         // Another retention worker may have removed this journal since the listing.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+        Err(e) => return Err(at_path(path, &e)),
     };
     // The cheap test first: most journals never mention it.
     if !String::from_utf8_lossy(&bytes).contains(conversation) {
         return Ok(false);
     }
-    let journal = read_journal(path).map_err(io::Error::other)?;
+    let journal = read_journal(path).map_err(check_error)?;
     Ok(same_base_url(&journal.meta.base_url, base_url)
         && journal.conversations().iter().any(|c| c == conversation))
 }
@@ -236,7 +237,8 @@ mod tests {
         let result = conversation_in_use(data.path(), "shared", &first, "http://x");
         fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
         if denied {
-            assert!(result.is_err());
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&other.display().to_string()), "{error}");
         }
     }
 
