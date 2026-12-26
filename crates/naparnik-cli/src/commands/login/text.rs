@@ -12,7 +12,9 @@ pub(super) const LOGOUT_STAGING_FAILED: &str = "не удалось удалит
 pub(super) const LOGOUT_ENV_STILL_SET: &str = "Переменная NAPARNIK_API_KEY всё ещё задана";
 
 pub(super) fn logout_link(path: &Path, target: &Path) -> String {
-    let path = sanitize(&path.display().to_string());
-    let target = sanitize(&target.display().to_string());
-    format!("Удалена ссылка {path}. Напарник не удалял файл по ссылке ({target}).")
+    format!(
+        "Удалена ссылка {}. Напарник не удалял файл по ссылке ({}).",
+        sanitize(&path.to_string_lossy()),
+        sanitize(&target.to_string_lossy())
+    )
 }
