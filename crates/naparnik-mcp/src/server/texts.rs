@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use naparnik_core::config::McpTransport;
 use naparnik_core::display::sanitize;
+use rmcp::model::{ClientRequest, PingRequest};
 use rmcp::service::ServiceError;
 
 use super::{Conn, MAX_RESTARTS, Server};
@@ -47,7 +48,8 @@ impl Server {
             }
         };
         // Release the connection lock before waiting. Even "method not found" is a reply.
-        let reply = tokio::time::timeout(PING_LIMIT, peer.ping()).await;
+        let ping = ClientRequest::PingRequest(PingRequest::default());
+        let reply = tokio::time::timeout(PING_LIMIT, peer.send_request(ping)).await;
         if matches!(reply, Ok(Ok(_) | Err(ServiceError::McpError(_)))) {
             return None;
         }
