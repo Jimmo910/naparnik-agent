@@ -64,7 +64,7 @@ def require_whole_history():
 
 
 def require_tags_of_origin():
-    """Without a previous tag here: the origin must not know one that this clone lacks."""
+    """An older local tag can hide a missing release tag and bring back old changes."""
     if "origin" not in git("remote").split():
         return
     listed = git("ls-remote", "--refs", "origin", "refs/tags/v*")
@@ -100,9 +100,8 @@ def section_text(commit):
     os.chdir(git("rev-parse", "--show-toplevel").rstrip("\n"))
     require_whole_history()
     commit = git("rev-parse", "--verify", "--end-of-options", commit + "^{commit}").strip()
+    require_tags_of_origin()
     previous = previous_release(commit)
-    if not previous:
-        require_tags_of_origin()
     paths = added(previous, commit)
     if not paths:
         since = f"after {previous}" if previous else "yet"
