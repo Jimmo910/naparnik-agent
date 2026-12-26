@@ -8,6 +8,8 @@ pub(crate) const SERVER: &str = "MCP server";
 pub(crate) const ARGS_NOT_OBJECT: &str = "the arguments of an MCP tool must be a JSON object";
 pub(crate) const SERVER_DOWN: &str =
     "is not available (the process ended or the connection was closed); the call was not made";
+pub(crate) const CALL_LOST: &str = "is not available (the process ended or the connection was closed) \
+    while the call was running. Whether the call took effect is unknown. Check before repeating it";
 pub(crate) const RESTART_FAILED: &str = "could not be restarted";
 pub(crate) const START_TIMEOUT: &str = "did not answer within the startup timeout";
 pub(crate) const CALL_FAILED: &str = "call failed";
@@ -179,6 +181,21 @@ pub(crate) fn file_changed(file: &str) -> String {
 pub(crate) fn restart_limit(max: usize) -> String {
     format!(
         "after {max} restarts in a session it is not restarted again (it starts again in a new session)"
+    )
+}
+
+pub(crate) fn server_error(server: &str, status: u16) -> String {
+    format!(
+        "{SERVER} {server}: {CALL_FAILED}: HTTP {status}. Whether the call took effect is unknown. \
+         Check before repeating it."
+    )
+}
+
+/// The individual request lost its reply. The server may still be available for other calls.
+pub(crate) fn lost_reply(server: &str) -> String {
+    format!(
+        "{SERVER} {server} lost the connection during the call. Whether the call took effect is \
+         unknown. Check before repeating it."
     )
 }
 
