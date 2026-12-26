@@ -314,10 +314,11 @@ mod signals {
                 .spawn()?;
             Run(git).check_exit(0)?;
         }
-        let bin = dir.path().join("bin");
-        fs::create_dir(&bin)?;
+        // Worktree checks refuse a git in any directory open to commands,
+        // including the system temporary directory.
+        let bin = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
         write_executable(
-            &bin.join("git"),
+            &bin.path().join("git"),
             r#"#!/bin/sh
 if test -f "$HOME/armed"; then
     pwd > "$HOME/checking"
@@ -331,18 +332,33 @@ exec /usr/bin/git "$@"
         let answer = SseBuilder::answer("u1", "a1", "done").into_bytes();
         let response = MockResponse::sse_paused(Vec::new(), release.clone(), answer);
         server.expect_request(message().respond(response));
+        let limit = json!({"used_percent": 1.0, "resets_at": null});
+        let budget = json!({"limits": {"sliding_5h": limit, "weekly": limit}});
         server.expect_request(
-            Expectation::get("/public/v1/budget").respond(MockResponse::empty(400)),
+            Expectation::get("/public/v1/budget").respond(MockResponse::json(200, &budget)),
         );
+        let errors = dir.path().join("errors");
         let mut run = Run(cmd
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .stderr(fs::File::create(&errors)?)
             .arg("--worktree=sample")
             .spawn()?);
-        wait_for(30, || server.received().len() == 2);
+        wait_for(30, || {
+            server.received().len() == 2 || matches!(run.0.try_wait(), Ok(Some(_)))
+        });
+        assert_eq!(
+            server.received().len(),
+            2,
+            "{}",
+            fs::read_to_string(&errors)?
+        );
         fs::write(dir.path().join("home/armed"), "")?;
         release.notify_one();
         let marker = dir.path().join("home/checking");
-        wait_for(30, || marker.metadata().is_ok_and(|m| m.len() > 0));
+        wait_for(30, || {
+            marker.metadata().is_ok_and(|m| m.len() > 0) || matches!(run.0.try_wait(), Ok(Some(_)))
+        });
+        assert!(marker.exists(), "{}", fs::read_to_string(errors)?);
         run.signal("-TERM")?;
         run.check_exit(143)?;
         let copy = fs::read_to_string(marker)?;
