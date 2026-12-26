@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use naparnik_api::ClientTool;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -153,9 +154,32 @@ pub enum LineEnding {
 pub struct ReadRecord {
     pub mtime: Option<SystemTime>,
     pub len: u64,
+    /// SHA-256 of the bytes on disk, including any BOM and original line endings.
+    pub sha256: [u8; 32],
     pub encoding: TextEncoding,
     pub bom: bool,
     pub line_ending: LineEnding,
+}
+
+impl ReadRecord {
+    pub fn new(
+        meta: &std::fs::Metadata,
+        bytes: &[u8],
+        (encoding, bom, line_ending): (TextEncoding, bool, LineEnding),
+    ) -> Self {
+        Self {
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+            sha256: Self::digest(bytes),
+            encoding,
+            bom,
+            line_ending,
+        }
+    }
+
+    pub fn digest(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
 }
 
 /// Files read in this session, by canonical path. Shared by all tools of a session.
@@ -803,6 +827,7 @@ mod tests {
         let rec = ReadRecord {
             mtime: None,
             len: 3,
+            sha256: ReadRecord::digest(b"abc"),
             encoding: TextEncoding::Utf8,
             bom: false,
             line_ending: LineEnding::Lf,

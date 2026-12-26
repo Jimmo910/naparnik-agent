@@ -39,6 +39,15 @@ pub(super) const OUTPUT_LOST: &str = "клиент не принимает со�
 pub(super) const HIDDEN_CHARS: &str = "Внимание: в тексте правки есть невидимые или управляющие символы \
      (например, смены направления письма), в показанном diff их может быть не видно.";
 
+pub(super) fn special_spaces(spaces: impl IntoIterator<Item = char>) -> String {
+    let codes = spaces
+        .into_iter()
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("В сравнении есть особые пробелы ({codes}).")
+}
+
 pub(super) fn file_closed(name: &str) -> String {
     format!("Файл закрыт как секретный, его содержимое модели не отправлено: {name}")
 }

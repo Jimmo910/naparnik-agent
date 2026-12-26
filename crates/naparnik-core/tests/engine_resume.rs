@@ -106,6 +106,7 @@ async fn resume_sends_the_next_message_under_the_saved_leaf_with_the_note() {
         ReadRecord {
             mtime: None,
             len: 1,
+            sha256: ReadRecord::digest(b"x"),
             encoding: TextEncoding::Utf8,
             bom: false,
             line_ending: LineEnding::Lf,

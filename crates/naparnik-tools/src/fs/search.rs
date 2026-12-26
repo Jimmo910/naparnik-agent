@@ -244,20 +244,13 @@ impl Tool for Grep {
     }
 }
 
-/// Which files to search and how to name them in the output.
+/// Files to search under a directory and their relative names.
 fn grep_files(
     ctx: &ToolContext,
     root: &Path,
     path: &str,
     filter: Option<(&NameGlob, bool)>,
 ) -> Result<Vec<(PathBuf, String)>, ToolOutput> {
-    if root.is_file() {
-        // The policy denies an explicit secret path before the call; this is a second line.
-        if ctx.is_secret(root) {
-            return Err(ToolOutput::error(model_text::secret_file(path)));
-        }
-        return Ok(vec![(root.to_path_buf(), slash_path(Path::new(path)))]);
-    }
     if !root.is_dir() {
         return Err(no_dir(ctx, root, path));
     }
@@ -290,6 +283,14 @@ fn grep(ctx: &ToolContext, args: &GrepArgs) -> ToolOutput {
     };
     let by_path = args.glob.as_deref().is_some_and(|g| g.contains('/'));
     let root = ctx.resolve(Path::new(&args.path));
+    if root.is_file() {
+        // The policy denies an explicit secret path before the call; this is a second line.
+        if ctx.is_secret(&root) {
+            return ToolOutput::error(model_text::secret_file(&args.path));
+        }
+        let file = (root, slash_path(Path::new(&args.path)));
+        return grep_page::report(ctx, &regex, &[file], args.view, true);
+    }
     let files = match grep_files(
         ctx,
         &root,
@@ -299,5 +300,5 @@ fn grep(ctx: &ToolContext, args: &GrepArgs) -> ToolOutput {
         Ok(f) => f,
         Err(out) => return out,
     };
-    grep_page::report(ctx, &regex, &files, args.view)
+    grep_page::report(ctx, &regex, &files, args.view, false)
 }

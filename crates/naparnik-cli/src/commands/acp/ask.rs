@@ -126,7 +126,12 @@ fn approval(event: &Event, view: &View) -> Option<Asked> {
     let danger = call_danger(*kind, *risk, summary);
     let question = request_text(*kind, summary, reason.as_deref(), None, danger);
     let mut content = vec![block(&question)];
-    content.extend(call.content(preview.as_deref().unwrap_or_default()));
+    let preview = preview.as_deref().unwrap_or_default();
+    content.extend(if about.is_none() && *risk == Some(Risk::Edit) {
+        Call::agent_edit(preview)
+    } else {
+        call.content(preview)
+    });
 
     let op = |decision| Op::Approval {
         request_id: *request_id,
@@ -247,6 +252,41 @@ mod tests {
     use super::*;
     use naparnik_core::config::PermissionMode;
     use naparnik_core::user_question::QuestionOption;
+
+    #[test]
+    fn an_agents_edit_names_special_spaces_and_omitted_lines() {
+        let mut view = View::new(".".into());
+        view.update(&Event::ToolCallStarted {
+            call_id: "c1".into(),
+            name: "run_agent".into(),
+            summary: "code: example".into(),
+            kind: naparnik_core::protocol::ToolKind::Client,
+        });
+        let note = naparnik_core::display::diff::notice(1, &[3]);
+        let event = Event::ApprovalRequested {
+            request_id: 1,
+            call_id: Some("c1".into()),
+            kind: ApprovalKind::Tool,
+            summary: "f".into(),
+            risk: Some(Risk::Edit),
+            reason: None,
+            preview: Some(format!(
+                "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\u{a0}\n{note}"
+            )),
+            agent: Some(AgentQuestion::Other),
+            reads_outside: Vec::new(),
+            always: None,
+        };
+        let asked = Asked::of(&event, &view).unwrap();
+        let shown = asked.params()["toolCall"]["content"].to_string();
+        assert!(
+            shown.contains("-old") && shown.contains("+new\u{a0}"),
+            "{shown}"
+        );
+        assert!(shown.contains("U+00A0"), "{shown}");
+        assert!(shown.contains("Строк со скрытыми правками: 1"), "{shown}");
+        assert!(!shown.contains("partially shown"), "{shown}");
+    }
 
     fn approval_of(
         kind: ApprovalKind,

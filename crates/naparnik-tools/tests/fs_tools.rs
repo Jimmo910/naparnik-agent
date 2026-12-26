@@ -473,6 +473,234 @@ async fn edit_match_rules() {
 }
 
 #[tokio::test]
+async fn oversized_replace_all_is_refused_even_in_the_preview() {
+    let (_dir, ctx) = setup();
+    let original = "A".repeat(100_000);
+    let path = write(&ctx, "many.txt", &original);
+    ok(&ReadFile, &ctx, json!({"path": "many.txt"})).await;
+    let args = json!({
+        "path": "many.txt", "old_string": "A", "new_string": "B".repeat(1024), "replace_all": true
+    });
+    assert!(EditFile.preview(&args, &ctx).is_none());
+    let reason = err(&EditFile, &ctx, args).await;
+    assert!(reason.contains("32 MiB"), "{reason}");
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn a_long_diff_line_is_cut_in_the_preview_and_display_only() {
+    let (_dir, ctx) = setup();
+    let tail = "x".repeat(1_000_000);
+    let path = write(&ctx, "long.txt", format!("A{tail}"));
+    ok(&ReadFile, &ctx, json!({"path": "long.txt"})).await;
+    let args = json!({"path": "long.txt", "old_string": "A", "new_string": "B"});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    assert!(preview.len() < 5000 && preview.contains("line cut"));
+    let out = call(&EditFile, &ctx, args).await;
+    assert_eq!(out.status, ToolOutcome::Ok);
+    assert_eq!(out.display.unwrap(), preview);
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("B{tail}"));
+}
+
+#[tokio::test]
+async fn long_line_previews_keep_the_change_after_a_long_common_prefix() {
+    let (_dir, ctx) = setup();
+    let prefix = "я".repeat(3999);
+    let suffix = "z".repeat(998);
+    let path = write(&ctx, "long.txt", format!("{prefix}old{suffix}"));
+    ok(&ReadFile, &ctx, json!({"path": "long.txt"})).await;
+    let args = json!({"path": "long.txt", "old_string": "old", "new_string": "new"});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    let removed = preview
+        .lines()
+        .find(|s| s.starts_with('-') && s.contains("old"))
+        .unwrap();
+    let added = preview
+        .lines()
+        .find(|s| s.starts_with('+') && s.contains("new"))
+        .unwrap();
+    assert_ne!(&removed[1..], &added[1..]);
+    assert!(removed.contains("яoldz") && added.contains("яnewz"));
+    assert!(preview.contains("line cut") && !preview.contains(&prefix));
+    let out = call(&EditFile, &ctx, args).await;
+    assert_eq!(out.display.as_deref(), Some(preview.as_str()));
+    assert!(out.text.ends_with(&preview));
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{prefix}new{suffix}")
+    );
+}
+
+#[tokio::test]
+async fn a_new_empty_file_is_a_change_even_if_only_the_bom_is_written() {
+    let (_dir, ctx) = setup();
+    for (path, content) in [("empty", ""), ("marked", "\u{feff}")] {
+        let args = json!({"path":path, "content":content});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("[new empty file]"), "{preview}");
+        assert_eq!(preview.contains("UTF-8 BOM"), !content.is_empty());
+        assert!(!root(&ctx).join(path).exists());
+        let out = call(&WriteFile, &ctx, args.clone()).await;
+        assert_eq!(out.display.unwrap(), preview);
+        assert_eq!(fs::read(root(&ctx).join(path)).unwrap(), content.as_bytes());
+        assert_eq!(WriteFile.preview(&args, &ctx).unwrap(), "(no changes)");
+    }
+}
+
+#[tokio::test]
+async fn a_length_change_in_repeating_text_counts_one_incomplete_line() {
+    let (_dir, ctx) = setup();
+    let old = "0,1,".repeat(1250);
+    write(&ctx, "f", &old);
+    ok(&ReadFile, &ctx, json!({"path":"f"})).await;
+    let mut next = format!("7,{old}");
+    next.replace_range(3000..3001, "9");
+    let args = json!({"path":"f","content":next});
+    let diff = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(
+        diff.contains("[changed lines not fully shown: 1]"),
+        "{diff}"
+    );
+}
+
+#[tokio::test]
+async fn the_preview_counts_more_changes_in_a_long_line_only_when_they_are_hidden() {
+    let (_dir, ctx) = setup();
+    let mut line = "x".repeat(5000);
+    line.replace_range(10..11, "A");
+    line.replace_range(3000..3001, "A");
+    write(&ctx, "f", &line);
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path":"f", "old_string":"A", "new_string":"B", "replace_all":true});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("xBx") && preview.contains("[changed lines not fully shown: 1]"));
+    let out = call(&EditFile, &ctx, args).await;
+    assert_eq!(out.display.unwrap(), preview);
+    line.replace_range(3000..3001, "B");
+    let one = json!({"path":"f", "content":line});
+    assert!(
+        !WriteFile
+            .preview(&one, &ctx)
+            .unwrap()
+            .contains("changed lines not fully shown")
+    );
+}
+
+#[tokio::test]
+async fn inserted_deleted_and_moved_neighbours_do_not_hide_a_late_change() {
+    let (_dir, ctx) = setup();
+    let pad = "x".repeat(4000);
+    let tail = "y".repeat(997);
+    let a = format!("{pad}old{tail}\n");
+    let b = format!("{pad}new{tail}\n");
+    for (before, after) in [
+        (a.clone(), format!("extra\n{b}")),
+        (format!("extra\n{a}"), b.clone()),
+        (format!("short\n{a}"), format!("{b}other\n")),
+    ] {
+        write(&ctx, "f", before);
+        ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+        let args = json!({"path":"f", "content":after});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("xoldy") && preview.contains("xnewy"));
+        assert!(!preview.contains("changed lines not fully shown"));
+    }
+}
+
+#[tokio::test]
+async fn reordered_lines_cannot_turn_into_identical_excerpts_without_a_warning() {
+    let (_dir, ctx) = setup();
+    let a = "a".repeat(3000);
+    let b = "b".repeat(3000);
+    let common = "c".repeat(150);
+    write(&ctx, "f", format!("{a}{common}X\n{b}{common}Y\n"));
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path":"f", "content":format!("{b}{common}X\n{a}{common}Y\n")});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(
+        preview.contains("[changed lines not fully shown: 2]"),
+        "{preview}"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_insertion_or_a_replacement_past_the_window_is_reported() {
+    let (_dir, ctx) = setup();
+    let long = "a".repeat(5000);
+    let args = json!({"path":"f", "content":long});
+    let added = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(added.contains("[changed lines not fully shown: 1]"));
+    write(&ctx, "f", "b".repeat(5000));
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    assert!(
+        WriteFile
+            .preview(&args, &ctx)
+            .unwrap()
+            .contains("[changed lines not fully shown: 1]")
+    );
+}
+
+#[tokio::test]
+async fn carriage_returns_inside_or_at_the_end_of_a_line_stay_in_the_diff() {
+    let (_dir, ctx) = setup();
+    let original = format!("{}\rold\nend", "a".repeat(3000));
+    write(&ctx, "f", &original);
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path":"f", "content":format!("{}\r", original.replace("old", "new"))});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("\rold") && preview.contains("\rnew"));
+    assert!(preview.contains("\n-end\n") && preview.contains("\n+end\r"));
+}
+
+#[tokio::test]
+async fn both_sides_stay_aligned_when_only_the_new_line_exceeds_the_limit() {
+    let (_dir, ctx) = setup();
+    let prefix = "x".repeat(1999);
+    write(&ctx, "f", format!("{prefix}A\n"));
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path": "f", "content": format!("{prefix}BC\n")});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    let context = "x".repeat(100);
+    assert!(preview.lines().any(|s| s == format!("-{context}A")));
+    assert!(preview.lines().any(|s| s == format!("+{context}BC")));
+}
+
+#[tokio::test]
+async fn both_omissions_are_marked_and_their_hidden_characters_reported() {
+    let (_dir, ctx) = setup();
+    let padding = "x".repeat(4000);
+    let text = format!("\u{200b}{padding}old{padding}\u{202e}\n");
+    write(&ctx, "f", text);
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path": "f", "old_string": "old", "new_string": "new"});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    assert_eq!(preview.matches("line cut, first").count(), 2);
+    assert_eq!(preview.matches("line cut, last").count(), 2);
+    assert_eq!(
+        preview.matches("invisible or control characters").count(),
+        4
+    );
+    assert!(!preview.contains(['\u{200b}', '\u{202e}']));
+    assert!(preview.contains("xoldx") && preview.contains("xnewx"));
+}
+
+#[tokio::test]
+async fn the_diff_pairs_lines_in_a_block_and_keeps_an_appended_character() {
+    let (_dir, ctx) = setup();
+    let a = "a".repeat(3000);
+    let b = "b".repeat(5000);
+    write(&ctx, "long.txt", format!("{a}old\n{b}"));
+    ok(&ReadFile, &ctx, json!({"path": "long.txt"})).await;
+    let args = json!({"path": "long.txt", "content": format!("{a}new\n{b}!")});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    for fragment in ["aold", "anew", "b!"] {
+        assert!(preview.contains(fragment), "{fragment}");
+    }
+    let out = call(&WriteFile, &ctx, args).await;
+    assert_eq!(out.display.unwrap(), preview);
+}
+
+#[tokio::test]
 async fn edit_result_has_a_diff_and_display() {
     let (_dir, ctx) = setup();
     write(&ctx, "src/d.txt", "one\ntwo\nthree\n");
@@ -584,6 +812,56 @@ async fn edit_without_read_is_refused() {
 }
 
 #[tokio::test]
+async fn a_failed_read_neither_grants_a_write_nor_refreshes_a_stale_read() {
+    for read_first in [false, true] {
+        let (_dir, ctx) = setup();
+        let path = write(&ctx, "m.bsl", "first\nsecond\n");
+        if read_first {
+            ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+        }
+        let before = ctx.read_tracker.get(&path);
+        fs::write(&path, "mine\n").unwrap();
+        let failure = err(&ReadFile, &ctx, json!({"path": "m.bsl", "offset": 2})).await;
+        assert!(failure.contains("offset 2"), "{failure}");
+        let args = json!({"path": "m.bsl", "content": "replacement\n"});
+        assert_eq!(err(&WriteFile, &ctx, args).await, STALE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+        assert_eq!(ctx.read_tracker.get(&path), before);
+    }
+}
+
+#[tokio::test]
+async fn a_successful_read_of_an_empty_file_still_allows_a_write() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "empty.txt", "");
+    ok(&ReadFile, &ctx, json!({"path": "empty.txt"})).await;
+    let args = json!({"path": "empty.txt", "content": "first line"});
+    ok(&WriteFile, &ctx, args).await;
+    assert_eq!(fs::read_to_string(path).unwrap(), "first line");
+}
+
+#[tokio::test]
+async fn same_size_and_mtime_do_not_hide_a_change_from_either_writer() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "m.bsl", "A = 1;");
+    ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "A = 2;").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
+
+    let rewrite = json!({"path": "m.bsl", "content": "B = 1;"});
+    assert_eq!(WriteFile.preview(&rewrite, &ctx), None);
+    assert_eq!(err(&WriteFile, &ctx, rewrite).await, STALE);
+    let change = json!({"path": "m.bsl", "old_string": "A", "new_string": "B"});
+    assert_eq!(EditFile.preview(&change, &ctx), None);
+    assert_eq!(err(&EditFile, &ctx, change).await, STALE);
+    assert_eq!(fs::read_to_string(path).unwrap(), "A = 2;");
+}
+
+#[tokio::test]
 async fn edit_after_change_on_disk_is_refused() {
     let (_dir, ctx) = setup();
     let path = write(&ctx, "c.txt", "abc\n");
@@ -609,6 +887,57 @@ async fn edit_after_change_on_disk_is_refused() {
     )
     .await;
     assert_eq!(fs::read_to_string(&path).unwrap(), "x changed elsewhere\n");
+}
+
+#[tokio::test]
+async fn a_new_utf8_module_keeps_its_bom_on_the_next_edit() {
+    let (_dir, ctx) = setup();
+    let args = json!({"path": "m.bsl", "content": "\u{feff}A = 1;\n"});
+    ok(&WriteFile, &ctx, args).await;
+    let path = root(&ctx).join("m.bsl");
+    assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFA = 1;\n");
+    let edit = json!({"path": "m.bsl", "old_string": "1", "new_string": "2"});
+    ok(&EditFile, &ctx, edit).await;
+    assert_eq!(fs::read(path).unwrap(), b"\xEF\xBB\xBFA = 2;\n");
+}
+
+#[tokio::test]
+async fn adding_only_a_utf8_bom_is_a_visible_change() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "m.bsl", "same\n");
+    ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+    let args = json!({"path": "m.bsl", "content": "\u{feff}same\n"});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("UTF-8 BOM") && !preview.contains("no changes"));
+    assert_eq!(fs::read(&path).unwrap(), b"same\n");
+    let out = call(&WriteFile, &ctx, args.clone()).await;
+    assert!(out.text.ends_with(&preview));
+    assert_eq!(out.display.unwrap(), preview);
+    assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFsame\n");
+    assert_eq!(WriteFile.preview(&args, &ctx).unwrap(), "(no changes)");
+}
+
+#[tokio::test]
+async fn write_file_treats_a_leading_bom_as_encoding_information() {
+    let (_dir, ctx) = setup();
+    for (old, expected) in [
+        (b"\xEF\xBB\xBFold".to_vec(), b"\xEF\xBB\xBFnew".to_vec()),
+        (b"old".to_vec(), b"\xEF\xBB\xBFnew".to_vec()),
+        (utf16le_bom("old"), utf16le_bom("new")),
+        (vec![0xc0], b"new".to_vec()), // Windows-1251
+    ] {
+        let adds_bom = old == b"old";
+        let path = write(&ctx, "m.bsl", old);
+        ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+        let args = json!({"path": "m.bsl", "content": "\u{feff}new"});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("+new") && !preview.contains('\u{feff}'));
+        assert_eq!(preview.contains("UTF-8 BOM"), adds_bom);
+        let out = call(&WriteFile, &ctx, args).await;
+        assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+        assert_eq!(out.display.unwrap(), preview);
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
 }
 
 #[tokio::test]
@@ -868,6 +1197,69 @@ async fn grep_respects_gitignore_and_skips_binary() {
         ok(&Grep, &ctx, json!({"pattern": "zzz"})).await,
         "no matches found"
     );
+}
+
+#[tokio::test]
+async fn grep_reports_large_files_even_when_nothing_else_matches() {
+    let (_dir, mut ctx) = setup();
+    let body = "marker\n".to_owned() + &"x".repeat(21 * 1024 * 1024);
+    write(&ctx, "large.xml", body);
+    let named = json!({"path": "large.xml", "pattern": "marker"});
+    let error = err(&Grep, &ctx, named).await;
+    assert!(
+        error.contains("large.xml") && error.contains("20 MiB"),
+        "{error}"
+    );
+    let none = ok(&Grep, &ctx, json!({"pattern": "marker"})).await;
+    assert!(
+        none.contains("skipped 1 over 20 MiB (large.xml)") && none.contains("no matches found"),
+        "{none}"
+    );
+
+    write(&ctx, "hits.txt", "marker\n".repeat(30));
+    ctx.limits.max_output_chars = 160;
+    let counts = json!({"pattern": "marker", "output_mode": "count"});
+    let count = ok(&Grep, &ctx, counts).await;
+    assert!(count.contains("large.xml") && count.contains("total: 30 matching lines"));
+    let pages = grep_pages(&ctx, json!({"pattern": "marker"})).await;
+    assert!(pages.len() > 1);
+    for page in &pages {
+        assert!(page.chars().count() <= 160, "{page}");
+        assert!(
+            page.contains("large.xml") && page.contains("20 MiB"),
+            "{page}"
+        );
+    }
+    let hits = entries(&pages)
+        .into_iter()
+        .filter(|line| line.starts_with("hits.txt:"))
+        .count();
+    assert_eq!(hits, 30);
+}
+
+#[tokio::test]
+async fn grep_ignores_large_binaries_but_reports_large_utf16_files() {
+    let (_dir, ctx) = setup();
+    let large = |name, bytes: &[u8]| {
+        let path = write(&ctx, name, bytes);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(21 * 1024 * 1024).unwrap();
+    };
+    large("binary.dat", b"\0data");
+    let args = json!({"pattern": "needle"});
+    assert_eq!(ok(&Grep, &ctx, args.clone()).await, "no matches found");
+    large("wide.txt", &utf16le_bom("wide"));
+    let text = ok(&Grep, &ctx, args).await;
+    assert!(text.contains("skipped 1 over 20 MiB (wide.txt)"), "{text}");
+}
+
+#[tokio::test]
+async fn grep_refuses_an_explicit_binary_file() {
+    let (_dir, ctx) = setup();
+    write(&ctx, "data.bin", b"marker\0binary");
+    let named = json!({"path": "data.bin", "pattern": "marker"});
+    let error = err(&Grep, &ctx, named).await;
+    assert!(error.contains("binary file"), "{error}");
 }
 
 #[tokio::test]

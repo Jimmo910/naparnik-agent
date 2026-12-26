@@ -397,6 +397,7 @@ impl Tool for TrackedTool {
                     ReadRecord {
                         mtime: None,
                         len: 1,
+                        sha256: ReadRecord::digest(b"x"),
                         encoding: TextEncoding::Utf8,
                         bom: false,
                         line_ending: LineEnding::Lf,

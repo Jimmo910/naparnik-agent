@@ -301,6 +301,10 @@ fn both_questions_name_every_file_the_answer_would_affect() {
     }
     let offer = Offer::new(points(&message("write")).remove(0), plan, &b.root);
     assert!(offer.outside_lines(false).is_empty());
+    assert_eq!(
+        offer.conflict_lines()[0],
+        "В этих файлах могут быть ваши правки, правки программ или команд."
+    );
     for lines in [offer.conflict_lines(), offer.outside_lines(true)] {
         for change in &offer.plan.conflicts {
             let full = format!("  {}", change.path.display());
