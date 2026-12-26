@@ -79,15 +79,21 @@ const HEAD_DENIAL_MARKERS: &[&str] = &[
     "unable to write symref for HEAD",
 ];
 
-/// Prefer a directory diagnostic over git names in a path or elsewhere in the output.
+/// A refusal for the enclosing directory takes priority over errors in its git metadata.
 pub(super) fn git_denial(output: &str) -> bool {
-    let directory_denial = |line: &str| {
-        let Some(("mv" | "rm" | "rmdir", message)) = line.trim_start().split_once(':') else {
-            return false;
-        };
-        super::DENIAL_MARKERS.iter().any(|m| message.contains(m))
+    (output.contains(GIT_DIR) || output.contains("HEAD")) && !output.lines().any(directory_denial)
+}
+
+fn directory_denial(line: &str) -> bool {
+    let Some(("mv" | "rm" | "rmdir" | "mkdir" | "ln" | "cp", message)) =
+        line.trim_start().split_once(':')
+    else {
+        return false;
     };
-    (output.contains(".git") || output.contains("HEAD")) && !output.lines().any(directory_denial)
+    super::DENIAL_MARKERS.iter().any(|m| message.contains(m))
+        && !message
+            .split(['/', ' ', '\t', '\'', '"', ':'])
+            .any(|part| matches!(part, GIT_DIR | "HEAD"))
 }
 
 /// How much of the probe's error output goes into the reason.

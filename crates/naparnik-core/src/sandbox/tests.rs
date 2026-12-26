@@ -903,6 +903,10 @@ fn denial_hint_for_git_under_seatbelt() {
         "error: unable to write symref for HEAD: Operation not permitted\nfatal: unable to update \
          HEAD",
         "error: could not write config file .git/config: Operation not permitted",
+        "rm: .git/hooks/pre-commit: Operation not permitted",
+        "mv: rename .git to backup: Operation not permitted",
+        "rmdir: 'repo/.git': Operation not permitted",
+        "rm: \"repo/HEAD\": Permission denied",
         "mv: renamed output\nfatal: unable to update HEAD: Permission denied",
     ] {
         let hint = sandbox.denial_hint(refused, true).unwrap();
@@ -940,6 +944,9 @@ fn seatbelt_hint_explains_directory_moves() {
             "mv: rename project to tmp/p: Operation not permitted",
             "mv: rename docs.gitlab to tmp/p: Operation not permitted",
             "rmdir: HEAD-office: Operation not permitted",
+            "mkdir: site.github.io/.workmate: Operation not permitted",
+            "ln: docs.gitlab/.workmate: Operation not permitted",
+            "cp: HEAD-office/.workmate: Permission denied",
             "rm: project/.git/HEAD: Operation not permitted\nrm: project: Operation not permitted",
             "HEAD is main\nmv: rename project to tmp/p: Operation not permitted",
         ] {
@@ -956,6 +963,8 @@ fn seatbelt_hint_explains_directory_moves() {
         );
         assert!(hint.contains("unsandboxed: true"), "{hint}");
         assert!(hint.contains("cannot create .workmate"), "{hint}");
+        assert!(hint.contains("write_file"), "{hint}");
+        assert!(hint.contains(".workmate/WORKMATE.md"), "{hint}");
         assert!(!hint.contains("git checkout"), "{hint}");
         assert_eq!(hint.contains("Confirmations are off"), !asks);
     }

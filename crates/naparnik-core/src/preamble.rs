@@ -1080,7 +1080,8 @@ mod tests {
         let dirs = if cfg!(target_os = "macos") {
             " The project directory, added directories and the writable directories that contain \
              them cannot be renamed, moved or removed. Commands cannot create .workmate in the \
-             project root or in an added directory."
+             project root or in an added directory. Use write_file for project instructions in \
+             .workmate/WORKMATE.md. It creates the directory if needed."
         } else {
             ""
         };

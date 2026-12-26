@@ -90,7 +90,8 @@ fn home_paths(paths: &[&str]) -> String {
 
 const SEATBELT_DIRS: &str = " The project directory, added directories and the writable directories \
      that contain them cannot be renamed, moved or removed. Commands cannot create .workmate \
-     in the project root or in an added directory.";
+     in the project root or in an added directory. Use write_file for project instructions in \
+     .workmate/WORKMATE.md. It creates the directory if needed.";
 
 /// The preamble's sandbox section (only when the sandbox is active): exactly what is hidden and
 /// what is read-only. `asks`: an unsandboxed call is put to the user (false while confirmations
