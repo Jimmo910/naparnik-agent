@@ -30,8 +30,10 @@ pub(super) fn unknown_agent(name: &str) -> String {
 
 pub(super) const DELETE_TIMEOUT: &str = "сервер не ответил вовремя";
 
+pub(super) const FAILURE: &str = "сбой";
+
 pub(super) fn failed(why: &str) -> String {
-    format!("сбой: {why}")
+    format!("{FAILURE}: {why}")
 }
 
 /// Added to the outcome when the answer has references.
@@ -174,6 +176,8 @@ pub(super) fn patch(record: &Record) -> String {
     )
 }
 
+pub(super) const PATCH_UNSAVED: &str = "патч не сохранён";
+
 pub(super) fn patch_failed(error: &Error, copy: &Path, project: &Project) -> String {
     let why = match error {
         // The advice here is about removing the copy: a second command would only confuse.
@@ -182,7 +186,7 @@ pub(super) fn patch_failed(error: &Error, copy: &Path, project: &Project) -> Str
     };
     let copy = copy.display().to_string();
     format!(
-        "патч не сохранён ({why}). Напарник оставил копию в {copy} и не удалит её автоматически. {}",
+        "{PATCH_UNSAVED} ({why}). Напарник оставил копию в {copy} и не удалит её автоматически. {}",
         how_to_remove(&copy, project)
     )
 }

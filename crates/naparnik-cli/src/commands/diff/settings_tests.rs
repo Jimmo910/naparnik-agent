@@ -489,9 +489,9 @@ async fn a_slow_answer_about_an_included_file_shows_no_changes() {
     let start = std::time::Instant::now();
     let (patch, summary) = tokio::join!(changes(&mut for_patch, &of), stat(&mut for_summary, &of));
     let elapsed = start.elapsed();
-    // Allow for the preliminary git calls, but not a full per-command timeout.
+    // Allow for the preliminary git calls, but not the stand-in's full 30 seconds.
     assert!(
-        (TIME_LIMIT..super::CHECK_TIMEOUT).contains(&elapsed),
+        (TIME_LIMIT..Duration::from_secs(25)).contains(&elapsed),
         "{elapsed:?}"
     );
     assert_eq!(patch, Err(expected.clone()));

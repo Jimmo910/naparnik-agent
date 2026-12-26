@@ -94,8 +94,8 @@ async fn the_end_of_a_copy_counts_directories_added_during_the_dialogue() {
     let error = Error::Settings(SettingsError::Include(name.to_owned()));
     let root = copy.tree.root();
     for part in [
-        text::not_removed(root, &error),
-        text::how_to_remove(&copy.original, root, "naparnik/fix", false),
+        text::not_removed(root, "naparnik/fix", &error),
+        text::how_to_remove(&copy.original, root, "naparnik/fix", None),
     ] {
         assert!(line.contains(&part), "{line}");
     }
@@ -169,6 +169,55 @@ async fn a_skipped_directory_keeps_the_copy_and_explains_how_to_continue() {
         assert!(!line.contains("изменено файлов: 0"), "{line}");
     }
     assert!(copy.tree.root().join("a.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_locked_copy_with_pending_patches_gets_recovery_steps_before_removal() {
+    let place = Place::new();
+    let mut copy = place.open("fix").await.unwrap();
+    let root = copy.tree.root().to_owned();
+    git(
+        &place.project,
+        &["worktree", "lock", root.to_str().unwrap()],
+    );
+    let data = &place.dirs.data;
+    let meta = SessionMeta::new(root.clone(), root.clone(), "http://x".into());
+    drop(JournalWriter::create(data, &meta).unwrap());
+    let dir = agents::dir_of(data, &meta.session_id);
+    fs::create_dir_all(&dir).unwrap();
+    let top = root.canonicalize().unwrap();
+    let record = json!({"partial": false, "applied": false, "top": top, "files": ["a.txt"]});
+    fs::write(dir.join("agent-2.json"), record.to_string()).unwrap();
+    let normal = copy.close().await;
+    git(&place.project, &["config", "include.path", "../shared.cfg"]);
+    let refused = copy.close().await;
+    assert!(refused.contains("include"), "{refused}");
+    for line in [normal, refused] {
+        let (before, _) = line.split_once("git worktree unlock").unwrap();
+        assert!(before.contains("не применены патчи агентов"), "{line}");
+        assert!(
+            before.contains("agent-2 - naparnik --worktree fix resume"),
+            "{line}"
+        );
+        assert!(line.contains("git worktree remove --force"), "{line}");
+        assert!(!before.contains("git worktree remove"), "{line}");
+    }
+    assert!(root.join("a.txt").is_file());
+}
+
+#[tokio::test]
+async fn an_incomplete_check_names_the_branch_and_warns_about_edits() {
+    let place = Place::new();
+    let copy = place.open("fix").await.unwrap();
+    let error = Error::Unreadable(Directories {
+        shown: vec!["src".into()],
+        more: 0,
+    });
+    let line = copy.not_removed(&error, "");
+    let (before, _) = line.split_once("git worktree remove").unwrap();
+    assert!(before.contains("ветка naparnik/fix"), "{line}");
+    assert!(before.contains("новые или изменённые файлы"), "{line}");
+    assert!(before.contains("git worktree unlock"), "{line}");
 }
 
 #[tokio::test]
@@ -610,7 +659,7 @@ fn windows_advice_lists_the_directory_once_for_all_steps() {
         let note = format!("Каталог для команды: {path}. Подставьте его вместо <каталог>");
         for (message, steps) in [
             (common::git_untrusted(root), 1),
-            (text::how_to_remove(original, root, "topic", true), 2),
+            (text::how_to_remove(original, root, "topic", Some(true)), 2),
             (text::how_to_remove_ignored(original, root, "topic"), 1),
         ] {
             let (before, commands) = message.split_once(&note).unwrap();
