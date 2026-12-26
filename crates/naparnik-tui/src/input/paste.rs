@@ -16,7 +16,7 @@ const PASTE_LINES: usize = 10;
 const PASTE_CHARS: usize = 2000;
 /// A burst of fewer characters is typing: two keys can come as fast. The shortest mention, `@a:b`,
 /// has as many.
-const MIN_BURST_CHARS: usize = 4;
+pub(crate) const MIN_BURST_CHARS: usize = 4;
 
 impl InputState {
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing

@@ -5,6 +5,7 @@ use naparnik_core::protocol::Op;
 
 use super::*;
 use crate::app::{App, AppEffect, AppOptions, BURST_GAP};
+use crate::terminal::InputWork;
 
 fn app() -> App {
     App::new(AppOptions {
@@ -36,7 +37,7 @@ fn pass(at: Instant, events: impl IntoIterator<Item = TermEvent>) -> Pass {
         &mut codes,
         || at,
         async || match events.next() {
-            Some(event) => Some(Ok(event)),
+            Some(event) => Some(Record::Event(Ok(event))),
             None => std::future::pending().await,
         },
     )
@@ -51,6 +52,80 @@ fn apply(app: &mut App, mut pass: Pass) -> Vec<AppEffect> {
         effects.extend(app.handle_in_pass(input, pass.text_at));
     }
     effects
+}
+
+#[cfg(windows)]
+#[test]
+fn shift_records_do_not_split_the_console_queue() {
+    use crate::terminal::console_events::poll_record;
+
+    // Model a console poll consuming one down/up record, even for VK_SHIFT.
+    for (draft, text) in [("draft", "\nТекст (A)\n"), ("", "Да!\n")] {
+        let mut queue = VecDeque::new();
+        for c in text.chars() {
+            let shifted = c.is_uppercase() || matches!(c, '(' | ')' | '!');
+            if shifted {
+                queue.push_back((None, true));
+            }
+            queue.extend([(Some(c), true), (Some(c), false)]);
+            if shifted {
+                queue.push_back((None, false));
+            }
+        }
+        let mut codes = AltCodes::of_this_system();
+        let pass = read_pass(&mut codes, now, async || {
+            let (character, down) = queue.pop_front()?;
+            poll_record(
+                Ok(character.is_some()),
+                || !queue.is_empty(),
+                || {
+                    let c = character.unwrap();
+                    let code = if c == '\n' {
+                        KeyCode::Enter
+                    } else {
+                        KeyCode::Char(c)
+                    };
+                    let kind = if down {
+                        KeyEventKind::Press
+                    } else {
+                        KeyEventKind::Release
+                    };
+                    Ok(TermEvent::Key(KeyEvent::new_with_kind(
+                        code,
+                        KeyModifiers::NONE,
+                        kind,
+                    )))
+                },
+            )
+        })
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        assert!(queue.is_empty());
+        let mut app = app();
+        app.input.set_text(draft);
+        assert!(apply(&mut app, pass).is_empty());
+        assert_eq!(app.input.text(), format!("{draft}{text}"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_console_that_keeps_reporting_records_still_yields() {
+    use crate::terminal::console_events::poll_record;
+
+    let mut codes = AltCodes::of_this_system();
+    let mut attempts = 0;
+    let pass = read_pass(&mut codes, now, async || {
+        attempts += 1;
+        assert!(attempts <= PASS_LIMIT);
+        poll_record(Ok(false), || true, || panic!("no event to read"))
+    })
+    .now_or_never()
+    .unwrap()
+    .unwrap();
+    assert_eq!(attempts, PASS_LIMIT);
+    assert!(pass.inputs.is_empty());
 }
 
 #[test]
@@ -88,7 +163,7 @@ fn ready_events_keep_order_focus_and_one_time_up_to_the_limit() {
 fn a_read_error_follows_the_earlier_keys() {
     let mut codes = AltCodes::of_this_system();
     let mut stream = [Ok(key(KeyCode::Up)), Err(io::Error::other("read"))].into_iter();
-    let mut pass = read_pass(&mut codes, now, async || stream.next())
+    let mut pass = read_pass(&mut codes, now, async || stream.next().map(Record::Event))
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -174,7 +249,7 @@ fn processing_and_drawing_are_not_a_pause_between_passes() {
     ] {
         let mut app = app();
         assert!(apply(&mut app, pass(at, keys(before))).is_empty());
-        app.exclude_input_work(work);
+        InputWork::default().finish_frame(&mut app, Some(at), at, at + work);
         assert!(app.handle(AppInput::Tick(at + work)).is_empty());
         assert!(apply(&mut app, pass(at + work, keys(after))).is_empty());
         assert_eq!(app.input.text(), format!("{before}{after}"));
@@ -182,13 +257,160 @@ fn processing_and_drawing_are_not_a_pause_between_passes() {
 }
 
 #[test]
-fn human_typing_in_separate_passes_submits_at_once() {
+fn busy_engine_frames_cannot_hide_a_second_of_typing_pause() {
+    let at = Instant::now();
+    let step = Duration::from_millis(20);
+    for text in ["x", "plain", "plain\n"] {
+        let mut app = app();
+        assert!(apply(&mut app, pass(at, keys(text))).is_empty());
+        let mut work = InputWork::default();
+        work.finish_frame(&mut app, Some(at), at, at);
+        for frame in 1..=50 {
+            let end = at + step * frame;
+            work.finish_frame(&mut app, None, end - step, end);
+        }
+        let fx = apply(&mut app, pass(at + step * 50, keys("\n")));
+        assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
+    }
+}
+
+#[test]
+fn only_the_first_intervening_frame_counts_and_never_its_wait() {
+    let at = Instant::now();
+    let step = Duration::from_millis(20);
+    for (frames, idle, send) in [(1, 0, false), (2, 0, true), (1, 8, true)] {
+        let mut app = app();
+        let mut work = InputWork::default();
+        assert!(apply(&mut app, pass(at, keys("x"))).is_empty());
+        work.finish_frame(&mut app, Some(at), at, at + step);
+        let mut time = at + step + Duration::from_millis(idle);
+        for _ in 0..frames {
+            work.finish_frame(&mut app, None, time, time + step);
+            time += step;
+        }
+        let fx = apply(&mut app, pass(time, keys("\n")));
+        assert_eq!(app.input.is_empty(), send, "{fx:?}");
+    }
+}
+
+#[test]
+fn a_stalled_frame_cannot_hide_a_second_enter_after_a_line_break() {
+    let at = Instant::now();
+    let mut app = app();
+    assert!(apply(&mut app, pass(at, keys("plain\n"))).is_empty());
+    let later = at + Duration::from_secs(1);
+    InputWork::default().finish_frame(&mut app, Some(at), at, later);
+    let fx = apply(&mut app, pass(later, keys("\n")));
+    assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
+        text: "plain\n".into()
+    })));
+}
+
+fn enter_release() -> TermEvent {
+    TermEvent::Key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ))
+}
+
+#[tokio::test]
+async fn only_a_lone_enter_in_a_draft_waits_for_input() {
+    let at = Instant::now();
+    let mut codes = AltCodes::of_this_system();
+    for (text, draft) in [("\n", false), ("x\n", true), ("\n\n", true), ("\t", true)] {
+        let mut first = pass(at, keys(text));
+        assert_eq!(
+            first
+                .prepare(&mut codes, draft, async || panic!("unexpected wait"))
+                .await,
+            Some(at)
+        );
+    }
+    let mut release = pass(at, [enter_release()]);
+    assert_eq!(
+        release
+            .prepare(&mut codes, true, async || panic!("unexpected wait"))
+            .await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_lone_enter_waits_for_the_rest_of_the_paste_even_across_releases() {
+    let at = Instant::now();
+    for draft in ["draft", "/exit", "!echo x"] {
+        let mut app = app();
+        app.input.set_text(draft);
+        let mut codes = AltCodes::of_this_system();
+        let mut first = pass(at, keys("\n").chain([enter_release()]));
+        let mut rest = [enter_release()].into_iter().chain(keys("Текст\n"));
+        let started = first
+            .prepare(&mut codes, true, async || {
+                tokio::task::yield_now().await;
+                rest.next().map(|e| Record::Event(Ok(e)))
+            })
+            .await;
+        assert!(started.is_some());
+        assert!(apply(&mut app, first).is_empty());
+        assert!(apply(&mut app, pass(at, rest)).is_empty());
+        assert_eq!(app.input.text(), format!("{draft}\nТекст\n"));
+    }
+}
+
+#[test]
+fn a_second_enter_after_a_pause_sends_the_recalled_or_pasted_line() {
+    let at = Instant::now();
+    for (text, ms) in [("again", 8), ("plain\n", 50)] {
+        let mut app = app();
+        let first = if text == "again" {
+            app.input.set_history(vec![text.into()]);
+            pass(at, [key(KeyCode::Up)])
+        } else {
+            pass(at, keys(text))
+        };
+        assert!(apply(&mut app, first).is_empty());
+        let later = at + Duration::from_millis(ms);
+        let fx = apply(&mut app, pass(later, keys("\n")));
+        assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_release() {
+    let at = Instant::now();
+    for (text, ms, send) in [("x", 7, false), ("plain", 49, false), ("draft", 200, true)] {
+        let mut app = app();
+        assert!(apply(&mut app, pass(at, keys(text))).is_empty());
+        let mut codes = AltCodes::of_this_system();
+        let mut first = pass(at + Duration::from_millis(ms), keys("\n"));
+        let mut release = Some(enter_release());
+        let started = first
+            .prepare(&mut codes, true, async || match release.take() {
+                Some(e) => Some(Record::Event(Ok(e))),
+                None => std::future::pending().await,
+            })
+            .await;
+        assert!(started.is_some());
+        assert!(release.is_none());
+        let fx = apply(&mut app, first);
+        if send {
+            assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
+        } else {
+            assert!(fx.is_empty());
+            assert_eq!(app.input.text(), format!("{text}\n"));
+        }
+    }
+}
+
+#[test]
+fn human_typing_in_separate_passes_submits_on_the_first_enter() {
     let mut app = app();
     let mut at = Instant::now();
     for event in keys("hello") {
         at += Duration::from_millis(90);
         assert!(apply(&mut app, pass(at, [event])).is_empty());
-        app.exclude_input_work(Duration::from_millis(20));
+        InputWork::default().finish_frame(&mut app, Some(at), at, at + Duration::from_millis(20));
     }
     let fx = apply(
         &mut app,
@@ -197,6 +419,18 @@ fn human_typing_in_separate_passes_submits_at_once() {
     assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
         text: "hello".into()
     })));
+}
+
+#[test]
+fn the_longer_enter_window_does_not_mark_mentions_or_take_tab() {
+    let mut at = Instant::now();
+    let mut app = app();
+    app.input.set_files(vec!["example.txt".into()]);
+    for event in keys("@exa\t") {
+        at += Duration::from_millis(10);
+        assert!(apply(&mut app, pass(at, [event])).is_empty());
+    }
+    assert_eq!(app.input.text(), "@example.txt ");
 }
 
 #[test]

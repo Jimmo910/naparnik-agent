@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn a_paste_cancels_enter_and_exit_drops_the_rest_of_the_pass() {
         use crate::terminal::alt_codes::AltCodes;
-        use crate::terminal::events::read_pass;
+        use crate::terminal::events::{Record, read_pass};
         use crossterm::event::Event;
         use futures_util::FutureExt as _;
 
@@ -165,10 +165,12 @@ mod tests {
             asked.dialog.rows(40, 10);
             let mut codes = AltCodes::of_this_system();
             let mut events = [key(first), second].into_iter();
-            let pass = read_pass(&mut codes, Instant::now, async || events.next().map(Ok))
-                .now_or_never()
-                .unwrap()
-                .unwrap();
+            let pass = read_pass(&mut codes, Instant::now, async || {
+                events.next().map(Ok).map(Record::Event)
+            })
+            .now_or_never()
+            .unwrap()
+            .unwrap();
             assert_eq!(asked.pass(pass).unwrap(), expected);
             assert_eq!(asked.quiet(), Answer::Open);
         }

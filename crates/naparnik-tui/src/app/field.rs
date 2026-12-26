@@ -8,8 +8,10 @@ use naparnik_core::protocol::Op;
 use ratatui::text::Line;
 
 use super::{App, AppEffect, BURST_GAP, DOUBLE_PRESS};
+use crate::input::MIN_BURST_CHARS;
 use crate::text;
 
+const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
 const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
 
 impl App {
@@ -35,7 +37,7 @@ impl App {
     ) {
         if let Some(at) = at {
             self.last_key = Some(at);
-            self.fast_text = false;
+            self.fast_text = 0;
             self.send_pending(at, true, fx);
         }
         self.paste_noted(text, fx);
@@ -59,8 +61,17 @@ impl App {
         with_text: bool,
         fx: &mut Vec<AppEffect>,
     ) {
-        let protect = self.protect_key(key, at, with_text);
+        let gap = self.last_key.map_or(Duration::MAX, |previous| {
+            at.saturating_duration_since(previous)
+        });
+        let continuing = self.fast_text >= MIN_BURST_CHARS && gap < PASTE_ENTER_GAP;
+        let protect = match key.code {
+            KeyCode::Tab => with_text,
+            KeyCode::Enter => with_text || continuing,
+            _ => false,
+        };
         let burst = self.key_read(at, fx) || protect;
+        let before = self.input.text().len();
         if burst && key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.dialog_open() {
             self.quit_armed = None;
             self.rewind.disarm();
@@ -68,22 +79,24 @@ impl App {
         } else {
             self.handle_key(key, at, burst, fx);
         }
-        self.fast_text = self.input.looks_pasted();
+        self.fast_text = self.fast_run(key, before, gap, continuing);
     }
 
-    /// Look ahead within the pass. Only Enter has a longer window across passes,
-    /// so ordinary typing and the marking of pasted mentions keep their usual gap.
-    fn protect_key(&self, key: KeyEvent, at: Instant, with_text: bool) -> bool {
-        match key.code {
-            KeyCode::Tab => with_text,
-            KeyCode::Enter => {
-                with_text
-                    || (self.fast_text
-                        && self.last_key.is_some_and(|prev| {
-                            at.saturating_duration_since(prev) < PASTE_ENTER_GAP
-                        }))
-            }
-            _ => false,
+    /// Only Enter gets the wider window. After a fast line even a short
+    /// fragment or a newline on its own can continue the paste.
+    fn fast_run(&self, key: KeyEvent, before: usize, gap: Duration, continuing: bool) -> usize {
+        if self.input.looks_pasted() || (continuing && !self.input.is_empty()) {
+            return MIN_BURST_CHARS;
+        }
+        if self.input.text().len() <= before
+            || !matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::Enter)
+        {
+            return 0;
+        }
+        if gap <= FAST_CHAR_GAP {
+            self.fast_text + 1
+        } else {
+            1
         }
     }
 

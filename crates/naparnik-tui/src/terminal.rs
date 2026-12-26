@@ -507,6 +507,28 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// One engine batch or tick may win select while the next key is already
+/// waiting. Allow just that one extra frame, within the same time limit.
+#[derive(Default)]
+struct InputWork {
+    remaining: Duration,
+}
+
+impl InputWork {
+    fn finish_frame(&mut self, app: &mut App, key: Option<Instant>, woke: Instant, end: Instant) {
+        const LIMIT: Duration = Duration::from_millis(250);
+        let work = if let Some(start) = key {
+            let work = end.saturating_duration_since(start).min(LIMIT);
+            self.remaining = LIMIT - work;
+            work
+        } else {
+            end.saturating_duration_since(woke)
+                .min(std::mem::take(&mut self.remaining))
+        };
+        app.exclude_input_work(work);
+    }
+}
+
 /// The tick source and the stall log of one run of the loop, and how it pastes by key.
 struct Loop {
     ticker: crate::ticker::Ticker,
@@ -569,9 +591,8 @@ impl Loop {
         draw_frame(&mut screen.terminal, app.is_busy(), |frame| {
             draw(app, frame)
         })?;
-        let mut work_started = now();
+        let mut work = InputWork::default();
         loop {
-            app.exclude_input_work(now().saturating_duration_since(work_started));
             let mut inputs = Vec::new();
             let mut terminal = None;
             let woken_by = tokio::select! {
@@ -597,7 +618,7 @@ impl Loop {
                 }
                 () = terminate.recv() => return Ok(Exit::Quit),
             };
-            work_started = terminal.as_ref().map_or_else(now, |pass| pass.at);
+            let woke = now();
             if matches!(inputs.first(), Some(AppInput::Engine(_))) {
                 while inputs.len() < EVENT_BATCH {
                     match events.try_recv() {
@@ -611,7 +632,10 @@ impl Loop {
                 _ => None,
             });
             self.log.woke(woken_by, tick);
+            let mut input_started = None;
             if let Some(mut pass) = terminal {
+                let draft = !app.input.is_empty() && !app.dialog_open();
+                input_started = input.prepare_pass(&mut pass, draft).await;
                 let mut handled = false;
                 while let Some(event) = pass.next_input(&mut screen.signals.focused)? {
                     handled = true;
@@ -643,6 +667,7 @@ impl Loop {
             })?;
             self.log.part("frame");
             self.log.done();
+            work.finish_frame(app, input_started, woke, now());
         }
     }
 }

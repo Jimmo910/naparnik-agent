@@ -28,6 +28,25 @@ const QUIET: Duration = Duration::from_millis(20);
 
 /// Count raw records, including ignored events, so a flood still yields to the engine and drawing.
 const PASS_LIMIT: usize = 1024;
+const ENTER_WAIT: Duration = Duration::from_millis(10);
+
+/// A Windows poll can consume a record that does not produce an event.
+pub(super) enum Record {
+    Event(io::Result<TermEvent>),
+    #[cfg(windows)]
+    Skipped,
+}
+
+async fn next_record(events: &mut Events) -> Option<Record> {
+    #[cfg(windows)]
+    {
+        events.next_record().await
+    }
+    #[cfg(not(windows))]
+    {
+        events.next().await.map(Record::Event)
+    }
+}
 
 /// What a terminal event means for the app (`None`: nothing); a key carries `at`, the time it was
 /// read (the app tells typed keys from a burst and from keys in flight by it). A raw control
@@ -83,7 +102,16 @@ impl Reader {
 
     pub(super) async fn next_pass(&mut self) -> Option<Pass> {
         let events = &mut self.events;
-        read_pass(&mut self.alt_codes, now, async || events.next().await).await
+        read_pass(&mut self.alt_codes, now, async || next_record(events).await).await
+    }
+
+    /// Only after the pass has won select: cancelling a wait must not drop Enter.
+    pub(super) async fn prepare_pass(&mut self, pass: &mut Pass, draft: bool) -> Option<Instant> {
+        let events = &mut self.events;
+        pass.prepare(&mut self.alt_codes, draft, async || {
+            next_record(events).await
+        })
+        .await
     }
 
     /// Pointer motion and focus reports must not restart the trust dialog's quiet timer.
@@ -102,16 +130,20 @@ impl Reader {
 pub(super) struct Pass {
     pub(super) at: Instant,
     pub(super) text_at: Option<Instant>,
+    records: usize,
     inputs: VecDeque<(Option<bool>, AppInput)>,
     focus: Option<bool>,
     error: Option<io::Error>,
 }
 
 impl Pass {
-    fn push(&mut self, codes: &mut AltCodes, event: io::Result<TermEvent>) {
-        let event = match event {
-            Ok(event) => event,
-            Err(error) => {
+    fn push(&mut self, codes: &mut AltCodes, record: Record) {
+        self.records += 1;
+        let event = match record {
+            #[cfg(windows)]
+            Record::Skipped => return,
+            Record::Event(Ok(event)) => event,
+            Record::Event(Err(error)) => {
                 self.error = Some(error);
                 return;
             }
@@ -127,6 +159,71 @@ impl Pass {
             }
             self.inputs.push_back((self.focus.take(), input));
         }
+    }
+
+    /// Releases, focus changes and pointer movement do not type anything.
+    fn is_key(input: &AppInput) -> bool {
+        matches!(input, AppInput::Key(k, _) if k.kind == KeyEventKind::Press)
+            || matches!(input, AppInput::Paste(_))
+    }
+
+    fn has_room(&self) -> bool {
+        self.error.is_none() && self.records < PASS_LIMIT
+    }
+
+    /// Start the work clock only for keyboard input. Keep the original key
+    /// time and budget even if a lone Enter waits for a continuation.
+    async fn prepare(
+        &mut self,
+        codes: &mut AltCodes,
+        draft: bool,
+        mut next: impl AsyncFnMut() -> Option<Record>,
+    ) -> Option<Instant> {
+        let lone_enter = {
+            let mut keys = self
+                .inputs
+                .iter()
+                .map(|(_, i)| i)
+                .filter(|i| Self::is_key(i));
+            matches!(keys.next()?, AppInput::Key(k, _)
+                if k.code == KeyCode::Enter && k.modifiers.is_empty())
+                && keys.next().is_none()
+        };
+        if !draft || !lone_enter {
+            return Some(self.at);
+        }
+        // Expiry leaves the Enter decision to the field's ordinary time rules.
+        let _ = tokio::time::timeout(ENTER_WAIT, async {
+            while self.has_room() {
+                let Some(record) = next().await else { break };
+                let index = self.inputs.len();
+                self.push(codes, record);
+                if self.inputs.get(index).is_some_and(|(_, i)| Self::is_key(i)) {
+                    self.text_at = Some(self.at);
+                    self.drain_ready(codes, &mut next).await;
+                    break;
+                }
+            }
+        })
+        .await;
+        Some(now())
+    }
+
+    async fn drain_ready(
+        &mut self,
+        codes: &mut AltCodes,
+        next: &mut impl AsyncFnMut() -> Option<Record>,
+    ) {
+        poll_fn(|cx| {
+            while self.has_room() {
+                let Poll::Ready(Some(record)) = pin!(next()).poll(cx) else {
+                    break;
+                };
+                self.push(codes, record);
+            }
+            Poll::Ready(())
+        })
+        .await;
     }
 
     fn carries_text(&self, input: &AppInput) -> bool {
@@ -171,7 +268,7 @@ impl Pass {
 pub(super) async fn read_pass(
     codes: &mut AltCodes,
     clock: impl Fn() -> Instant,
-    mut next: impl AsyncFnMut() -> Option<io::Result<TermEvent>>,
+    mut next: impl AsyncFnMut() -> Option<Record>,
 ) -> Option<Pass> {
     // Stamp the successful poll itself. Getting the first ready record can also take time.
     let (at, first) = {
@@ -185,24 +282,13 @@ pub(super) async fn read_pass(
     let mut pass = Pass {
         at,
         text_at: None,
+        records: 0,
         inputs: VecDeque::new(),
         focus: None,
         error: None,
     };
     pass.push(codes, first?);
-    poll_fn(|cx| {
-        for _ in 1..PASS_LIMIT {
-            if pass.error.is_some() {
-                break;
-            }
-            let Poll::Ready(Some(event)) = pin!(next()).poll(cx) else {
-                break;
-            };
-            pass.push(codes, event);
-        }
-        Poll::Ready(())
-    })
-    .await;
+    pass.drain_ready(codes, &mut next).await;
     Some(pass)
 }
 

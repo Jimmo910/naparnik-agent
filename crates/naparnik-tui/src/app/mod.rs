@@ -238,8 +238,8 @@ pub struct App {
     quit_armed: Option<Option<Instant>>,
     /// When the last key was read, adjusted for time spent processing and drawing.
     last_key: Option<Instant>,
-    /// Keep the longer Enter window even if a tick already folded the paste.
-    fast_text: bool,
+    /// Consecutive fast insertions for Enter, independent of folding on ticks.
+    fast_text: usize,
     /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
     typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
@@ -302,7 +302,7 @@ impl App {
             last_tick: None,
             quit_armed: None,
             last_key: None,
-            fast_text: false,
+            fast_text: 0,
             typed: None,
             held: None,
             loops: loops::Loops::default(),

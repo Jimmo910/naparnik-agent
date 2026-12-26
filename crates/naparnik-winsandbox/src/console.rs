@@ -8,7 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
-use windows_sys::Win32::System::Console::GetConsoleWindow;
+use windows_sys::Win32::System::Console::{
+    GetConsoleWindow, GetNumberOfConsoleInputEvents, GetStdHandle, STD_INPUT_HANDLE,
+};
 
 // Declared here: the parts of `windows-sys` that have these calls are not in the program, and a new
 // part changes the reviewed package lists of the releases (`notices/graphs`).
@@ -39,6 +41,18 @@ const CF_UNICODETEXT: u32 = 13;
 /// Another program may have the clipboard open for a moment.
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(10);
+
+/// A zero-time poll may have consumed a modifier while more input is queued.
+/// Without a console the ordinary event reader handles waiting and errors.
+pub fn console_input_waiting() -> bool {
+    let mut count = 0;
+    // SAFETY: the standard input handle is borrowed. The system rejects invalid
+    // handles and writes at most one count into our local variable.
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        GetNumberOfConsoleInputEvents(input, &mut count) != 0 && count != 0
+    }
+}
 
 /// Whether the console draws its own window (`conhost.exe`): no other terminal shows this program.
 pub fn in_console_window() -> bool {

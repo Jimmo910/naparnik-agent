@@ -30,11 +30,14 @@ fn live_response_reflows_and_normal_exit_restores_the_console() {
     passes(tmp.path(), &server.url(), &gate, &json!({}));
     server.verify();
     let requests = server.received();
-    let message = requests
+    let mut messages = requests
         .iter()
-        .find(|r| r.method == "POST" && r.path.ends_with("/messages"))
+        .filter(|r| r.method == "POST" && r.path.ends_with("/messages"));
+    let message = messages
+        .next()
         .expect("one user message reached the mock")
         .json();
+    assert!(messages.next().is_none(), "a paste sent another message");
     let serialized = message.to_string();
     assert!(serialized.contains("check-reflow"));
     assert!(!serialized.contains("draft-keep"));

@@ -276,6 +276,33 @@ function Confirm-AltCodes {
     Write-Output 'ConPTY: characters without a key were typed once, releases typed nothing'
 }
 
+function Confirm-PastedLines {
+    # Windows PowerShell reads a script without a BOM in the system code page.
+    $word = -join [char[]](0x0422, 0x0435, 0x043A, 0x0441, 0x0442)
+    $short = -join [char[]](0x0414, 0x0430, 0x0021)
+    $prompt = [string][char]0x203A + ' '
+    Type-Keys $draft
+    [void](Await-Screen 'draft before paste' { param($s) $s.Rows[$s.CursorY] -ceq ($prompt + $draft) })
+    Start-Sleep -Milliseconds 300
+    $pty.Send("`r$word (A)`r")
+    Start-Sleep -Milliseconds 300
+    $s = Get-Snapshot ($deadline.Elapsed.TotalSeconds + 10)
+    $y = $s.CursorY
+    Assert-Scenario ($y -ge 2 -and $s.Rows[$y - 2] -ceq ($prompt + $draft) -and
+        $s.Rows[$y - 1] -ceq "  $word (A)" -and $s.Rows[$y] -ceq '' -and $s.CursorX -eq 2) 'paste lost the draft or a newline'
+    Type-Keys ([string][char]3)  # Ctrl+C clears all the lines of the draft.
+    [void](Await-Screen 'empty after draft' { param($s) (Row-Of $s $draft) -eq -1 -and $s.CursorX -eq 2 })
+
+    $pty.Send("$short`r")
+    Start-Sleep -Milliseconds 300
+    $s = Get-Snapshot ($deadline.Elapsed.TotalSeconds + 10)
+    $y = $s.CursorY
+    Assert-Scenario ($y -ge 1 -and $s.Rows[$y - 1] -ceq ($prompt + $short) -and
+        $s.Rows[$y] -ceq '' -and $s.CursorX -eq 2) 'shifted punctuation or trailing newline missing'
+    Type-Keys ([string][char]3)
+    [void](Await-Screen 'empty after short paste' { param($s) (Row-Of $s $short) -eq -1 -and $s.CursorX -eq 2 })
+}
+
 function Invoke-Smoke {
     $before = Await-File 'before.json' 20
     Assert-Scenario ((Row-Of $before $marker) -ge 0) 'missing shell marker before starting application'
@@ -351,6 +378,7 @@ function Invoke-Smoke {
     Type-Keys ([string][char]1 + [string][char]11)  # Ctrl+A then Ctrl+K clears the line.
     [void](Await-Screen 'cleared draft' { param($s) (Row-Of $s 'draft-keXep') -eq -1 })
     Confirm-AltCodes
+    Confirm-PastedLines
     Submit-Line '/exit'
     $after = Await-Exit
     Assert-Scenario ($after.screen.InputMode -eq $before.InputMode) 'console input mode was not restored'

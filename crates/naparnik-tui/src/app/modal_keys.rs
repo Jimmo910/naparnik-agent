@@ -53,7 +53,7 @@ impl App {
     }
 
     /// Some dialog has the keyboard.
-    pub(super) fn dialog_open(&self) -> bool {
+    pub(crate) fn dialog_open(&self) -> bool {
         self.approval.is_some()
             || self.trust.is_some()
             || self.resume.is_some()

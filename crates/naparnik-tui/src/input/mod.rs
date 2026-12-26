@@ -69,6 +69,7 @@ use history::History;
 use search::Search;
 
 pub(crate) use editor::clean;
+pub(crate) use paste::MIN_BURST_CHARS;
 
 pub use complete::CommandInfo;
 pub use control::normalize as normalize_control;

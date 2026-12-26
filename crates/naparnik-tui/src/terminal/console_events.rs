@@ -14,6 +14,8 @@ use std::time::Duration;
 use crossterm::event::{Event, poll, read};
 use tokio::sync::Notify;
 
+use super::events::Record;
+
 /// One step of the wait, and so the longest time that dropping [`Events`] takes. Input ends a step at once.
 const STEP: Duration = Duration::from_millis(50);
 
@@ -45,18 +47,42 @@ impl Events {
     /// stays in crossterm's queue, also for the next `Events`.
     pub(super) async fn next(&mut self) -> Option<io::Result<Event>> {
         loop {
-            match poll(Duration::ZERO) {
-                Ok(true) => return Some(read()),
-                Ok(false) => {}
-                Err(e) => return Some(Err(e)),
+            if let Record::Event(event) = self.next_record().await? {
+                return Some(event);
             }
-            if !self.asked {
-                self.asks.as_ref()?.send(()).ok()?;
-                self.asked = true;
-            }
-            self.ready.notified().await;
-            self.asked = false;
         }
+    }
+
+    pub(super) async fn next_record(&mut self) -> Option<Record> {
+        loop {
+            // A cancelled wait can leave the thread holding the reader lock.
+            if self.asked {
+                self.ready.notified().await;
+                self.asked = false;
+            }
+            let ready = poll(Duration::ZERO);
+            if let Some(record) =
+                poll_record(ready, naparnik_winsandbox::console_input_waiting, read)
+            {
+                return Some(record);
+            }
+            self.asks.as_ref()?.send(()).ok()?;
+            self.asked = true;
+        }
+    }
+}
+
+/// A Shift record, for example, gives no event. Count the attempt against
+/// the pass limit even if the poll merely missed the reader lock.
+pub(super) fn poll_record(
+    ready: io::Result<bool>,
+    waiting: impl FnOnce() -> bool,
+    read_event: impl FnOnce() -> io::Result<Event>,
+) -> Option<Record> {
+    match ready {
+        Ok(true) => Some(Record::Event(read_event())),
+        Ok(false) => waiting().then_some(Record::Skipped),
+        Err(error) => Some(Record::Event(Err(error))),
     }
 }
 
