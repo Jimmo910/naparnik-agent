@@ -309,6 +309,7 @@ async fn a_conversation_started_after_a_resume_has_no_title() {
     let mut config = config();
     config.journal = Some(Box::new(JournalWriter::create(data.path(), &meta).unwrap()));
     config.resume = Some(ResumeState {
+        context: Default::default(),
         conversation_uuid: "conv-1".into(),
         leaf_uuid: Some("a1".into()),
         pending_calls: Vec::new(),

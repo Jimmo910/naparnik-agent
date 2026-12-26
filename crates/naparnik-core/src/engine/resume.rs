@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use naparnik_api::{ApiError, ErrorKind, ToolCall};
+use naparnik_api::{ApiError, ErrorKind, ToolCall, ToolContent, ToolStatus};
 
-use super::{Pending, State, title};
-use crate::protocol::{Event, Op};
+use super::{CompactHold, Pending, State, title};
+use crate::protocol::{CallStatus, Event, Op, PlanItem};
 use crate::session::{Journal, JournalRecord, PendingCall, SessionState, StoppedAt};
 use crate::{model_text, text};
 
@@ -17,9 +17,10 @@ pub struct ResumeState {
     pub conversation_uuid: String,
     /// The parent of the next message.
     pub leaf_uuid: Option<String>,
-    /// Unanswered calls of the leaf: closed with `rejected` + `no_generate` before the first
-    /// new input.
+    /// Unanswered calls of the leaf, closed with `no_generate` before the first new input.
     pub pending_calls: Vec<PendingCall>,
+    /// Information recovered from events, absent when only a state line is available.
+    pub context: ResumeContext,
     /// As saved; a resume makes the preamble due anyway (the files must be read again).
     pub preamble_due: bool,
     /// `(context_tokens, max_context)` of the conversation's last [`Event::Usage`] (none after
@@ -35,6 +36,15 @@ pub struct ResumeState {
     /// The last answer under `leaf_uuid` was stopped, by the user or by the network, and nothing was
     /// sent after it.
     pub stopped: Option<StoppedAt>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeContext {
+    done: HashMap<String, ToolContent>,
+    last_plan: Option<(Option<String>, Vec<PlanItem>)>,
+    /// Context size before the last compaction and the measurements to replay after it.
+    compact_from: Option<u64>,
+    after_compact: Vec<(u64, u64)>,
 }
 
 impl ResumeState {
@@ -68,6 +78,7 @@ impl ResumeState {
             conversation_uuid: state.conversation_uuid.clone()?,
             leaf_uuid: state.leaf_uuid.clone(),
             pending_calls: state.pending_calls.clone(),
+            context: ResumeContext::default(),
             preamble_due: state.preamble_due,
             last_usage: None,
             title: state.title.clone(),
@@ -77,47 +88,136 @@ impl ResumeState {
         })
     }
 
-    /// From a journal: its last state line (see [`ResumeState::from_state`]) and the last
-    /// [`Event::Usage`] of the conversation, unless a compaction, a new conversation or
-    /// [`Op::NewConversation`] came after it.
+    /// Start with the last saved position. Only events since the last conversation reset
+    /// describe its plan, pending calls and context size.
     pub fn from_journal(journal: &Journal) -> Option<Self> {
         let mut resume = Self::from_state(journal.last_state.as_ref()?)?;
-        let last = journal
-            .records
+        let records = &journal.records;
+        let start = records
             .iter()
-            .rev()
-            .find_map(|record| match record {
-                JournalRecord::Event {
-                    event:
-                        Event::Usage {
-                            context_tokens,
-                            max_context,
-                            ..
-                        },
-                    ..
-                } => Some(Some((*context_tokens, *max_context))),
-                JournalRecord::Event {
-                    event: Event::Compacted { .. } | Event::ConversationStarted { .. },
-                    ..
-                }
-                | JournalRecord::Op {
-                    op: Op::NewConversation,
-                    ..
-                } => Some(None),
-                JournalRecord::Op {
-                    op: Op::Rewind(request),
-                    ..
-                } if request.to.is_some() => Some(None),
-                _ => None,
-            });
-        resume.last_usage = last.flatten();
-        resume.title_by_user = title::renamed_by_user(&journal.records);
+            .rposition(resets_context)
+            .map_or(0, |i| i + 1);
+        let current = &records[start..];
+        resume.restore_context(current);
+        if !resume.pending_calls.is_empty() {
+            resume.restore_results(current);
+        }
+        resume.title_by_user = title::renamed_by_user(records);
         // Another leaf: the calls of the stopped turn were closed after it.
-        resume.stopped = last_stop(&journal.records)
+        resume.stopped = last_stop(records)
             .filter(|stopped| stopped.leaf == resume.leaf_uuid)
             .cloned();
         Some(resume)
     }
+
+    fn restore_context(&mut self, records: &[JournalRecord]) {
+        let mut plan = None;
+        for record in records {
+            let JournalRecord::Event { event, .. } = record else {
+                continue;
+            };
+            match event {
+                Event::PlanUpdated { explanation, items } => plan = Some((explanation, items)),
+                Event::Compacted { .. } => {
+                    self.context.compact_from = Some(self.last_usage.take().map_or(0, |(n, _)| n));
+                    self.context.after_compact.clear();
+                }
+                Event::Usage {
+                    context_tokens,
+                    max_context,
+                    ..
+                } => {
+                    let usage = (*context_tokens, *max_context);
+                    self.last_usage = Some(usage);
+                    if self.context.compact_from.is_some() {
+                        self.context.after_compact.push(usage);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.context.last_plan = plan.map(|(why, items)| {
+            let heading = model_text::resumed_plan(why.as_deref());
+            (Some(heading), items.clone())
+        });
+    }
+
+    /// A call id can recur in an older answer. Keep only the last event per id at the leaf.
+    fn restore_results(&mut self, records: &[JournalRecord]) {
+        let mut latest = HashMap::new();
+        for record in records.iter().rev() {
+            let JournalRecord::Event { event, .. } = record else {
+                continue;
+            };
+            match event {
+                Event::AssistantMessage { uuid, .. } => {
+                    if Some(uuid) != self.leaf_uuid.as_ref() {
+                        return;
+                    }
+                    break;
+                }
+                Event::ToolCallStarted { call_id, .. }
+                | Event::ToolCallFinished { call_id, .. } => {
+                    latest.entry(call_id).or_insert(event);
+                }
+                _ => {}
+            }
+        }
+        for call in &self.pending_calls {
+            if let Some(result) = latest
+                .get(&call.id)
+                .and_then(|e| restored_result(&call.id, e))
+            {
+                self.context.done.insert(call.id.clone(), result);
+            }
+        }
+    }
+}
+
+fn resets_context(record: &JournalRecord) -> bool {
+    match record {
+        JournalRecord::Event {
+            event: Event::ConversationStarted { .. },
+            ..
+        }
+        | JournalRecord::Op {
+            op: Op::NewConversation,
+            ..
+        } => true,
+        JournalRecord::Op {
+            op: Op::Rewind(request),
+            ..
+        } => request.to.is_some(),
+        _ => false,
+    }
+}
+
+fn restored_result(id: &str, event: &Event) -> Option<ToolContent> {
+    let (status, text) = match event {
+        Event::ToolCallStarted { .. } => {
+            (ToolStatus::Rejected, model_text::UNKNOWN_CALL.to_owned())
+        }
+        Event::ToolCallFinished {
+            status,
+            output_preview,
+            ..
+        } => {
+            let status = match status {
+                CallStatus::Ok => ToolStatus::Ok,
+                CallStatus::Error => ToolStatus::Error,
+                CallStatus::Timeout => ToolStatus::Timeout,
+                // Never ask the server to run a previously approved call on closing.
+                CallStatus::Rejected | CallStatus::Accepted => return None,
+            };
+            (status, model_text::finished_call(output_preview))
+        }
+        _ => return None,
+    };
+    Some(ToolContent {
+        tool_call_id: id.to_owned(),
+        status,
+        content: Some(text),
+    })
 }
 
 /// Where the last answer was stopped, unless the user sent a message, went back or began a new
@@ -181,7 +281,7 @@ impl State {
                         arguments: String::new(),
                     })
                     .collect(),
-                done: HashMap::new(),
+                done: resume.context.done,
                 restored: true,
             }),
             _ => None,
@@ -190,6 +290,15 @@ impl State {
         self.leaf = resume.leaf_uuid;
         self.reported.stopped = resume.stopped;
         self.last_usage = resume.last_usage;
+        self.compact_hold = resume.context.compact_from.map(|base| CompactHold {
+            base,
+            measured: false,
+            low: None,
+        });
+        for (used, max) in resume.context.after_compact {
+            self.update_compact_hold(used, max);
+        }
+        self.last_plan = resume.context.last_plan;
         self.title = resume.title;
         self.dirs.restore = resume.extra_dirs;
         self.title_by_user = resume.title_by_user;

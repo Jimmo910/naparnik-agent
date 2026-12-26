@@ -293,6 +293,7 @@ async fn with_unanswered_calls_nothing_is_sent() {
     script.expect_get_conversation(Ok(()));
     let mut config = config();
     config.resume = Some(ResumeState {
+        context: Default::default(),
         conversation_uuid: "conv-1".into(),
         leaf_uuid: Some("a1".into()),
         pending_calls: vec![PendingCall {
