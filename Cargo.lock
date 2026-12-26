@@ -1925,6 +1925,7 @@ dependencies = [
  "naparnik-winsandbox",
  "process-wrap",
  "regex",
+ "rustix",
  "serde_json",
  "similar",
  "tempfile",

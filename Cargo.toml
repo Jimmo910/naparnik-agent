@@ -82,6 +82,8 @@ rpassword = "7.5"
 # The key handed over an inherited pipe at the restart (naparnik-cli keypipe.rs): `fcntl` and `close` of
 # a descriptor number without `unsafe`. Already in the tree through process-wrap.
 nix = { version = "0.32", default-features = false, features = ["fs"] }
+# Mount identity and flags for git settings. Already in the tree through cap-std.
+rustix = { version = "1.1", features = ["fs"] }
 # The second layer of the Linux command sandbox: safe calls of the kernel's Landlock (landlock-lsm project).
 landlock = "0.4.8"
 tracing = "0.1"

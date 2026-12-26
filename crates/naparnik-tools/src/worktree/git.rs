@@ -140,7 +140,7 @@ impl<'a> Git<'a> {
     /// The Git of [`Self::find`] after the checks of [`Self::open`]. `is_new` is for
     /// [`Self::open_new`].
     async fn checked((mut git, mut own): (Self, Vec<String>), is_new: bool) -> Result<Self> {
-        let (dirs, mut of_worktree) = git.check_place().await?;
+        let (dirs, mut of_worktree, mounts) = git.check_place().await?;
         // From here on Git does not look for the repository again.
         git.dirs = Some(dirs.clone());
         // The list of the settings in the places just checked. Only now something is done with the
@@ -150,7 +150,7 @@ impl<'a> Git<'a> {
             of_worktree.make_missing(&listed)?;
         }
         of_worktree.check(&listed)?;
-        if let Some(includes) = git.includes(&listed, &dirs).await? {
+        if let Some(includes) = git.includes(&listed, &dirs, mounts).await? {
             settings::add(&mut own, includes.settings())?;
             git.settings = Some(own.clone());
             listed = git.run(&LIST_SETTINGS).await?;
@@ -162,7 +162,12 @@ impl<'a> Git<'a> {
 
     /// The files that the settings `listed` of the repository include, all looked at; `dirs` are those
     /// of [`Self::check_place`].
-    async fn includes(&self, listed: &[u8], dirs: &Dirs) -> Result<Option<Includes>> {
+    async fn includes(
+        &self,
+        listed: &[u8],
+        dirs: &Dirs,
+        mounts: git_place::Mounts,
+    ) -> Result<Option<Includes>> {
         let repository = Repository {
             top: &self.root,
             common_dir: &dirs.common,
@@ -171,7 +176,7 @@ impl<'a> Git<'a> {
             projects: &self.program.projects,
             is_copied: true,
         };
-        let Some(mut includes) = Includes::find(listed, repository)? else {
+        let Some(mut includes) = Includes::find(listed, repository, mounts)? else {
             return Ok(None);
         };
         let answers = async {
@@ -215,7 +220,7 @@ impl<'a> Git<'a> {
 
     /// The directories of the repository, and whether the work tree has settings of its own. All of
     /// them have to lie where they may ([`git_place::check`]).
-    async fn check_place(&self) -> Result<(Dirs, WorktreeSettings)> {
+    async fn check_place(&self) -> Result<(Dirs, WorktreeSettings, git_place::Mounts)> {
         let args = ["rev-parse", "--git-common-dir", "--absolute-git-dir"];
         let dirs = self.line(&args).await.map_err(|error| match error {
             Error::Git(_) => Error::NotRepository,
@@ -232,12 +237,12 @@ impl<'a> Git<'a> {
             ..
         } = &self.program;
         let of_worktree = WorktreeSettings::of(&own);
-        git_place::check(&self.root, &own, &common, closed, projects)?;
+        let mounts = git_place::check(&self.root, &own, &common, closed, projects)?;
         git_place::check_temp(&common, &given.writable, &given.earlier, projects)?;
         // Git compares the two as text, and the joined one may be written in another way.
         let is_one = common.canonicalize()? == own.canonicalize()?;
         let common = if is_one { own.clone() } else { common };
-        Ok((Dirs { common, own }, of_worktree))
+        Ok((Dirs { common, own }, of_worktree, mounts))
     }
 
     pub async fn line(&self, args: &[&str]) -> Result<String> {

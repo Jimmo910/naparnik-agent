@@ -318,6 +318,24 @@ async fn a_repository_with_virtual_files_is_refused() {
     }
 }
 
+#[test]
+fn a_network_refusal_explains_how_to_view_the_diff() {
+    for error in [
+        super::SettingsError::Network(PathBuf::from("store/config")),
+        super::SettingsError::Include("store/config".to_owned()),
+    ] {
+        let message = super::refusal(&error);
+        for part in [
+            "сетевом диске",
+            "Включите песочницу",
+            "git diff",
+            "store/config",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+}
+
 /// The refusal of `/diff` in `r` to include `file`.
 async fn refuses_include(r: &Repo, file: &str) {
     let off = CommandSandbox::off();

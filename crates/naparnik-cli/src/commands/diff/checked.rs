@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use naparnik_tools::git_dirs::{WorktreeSettings, variables};
+use naparnik_tools::git_place::Mounts;
 use naparnik_tools::git_settings::LIST_SETTINGS;
 use tokio::process::Command;
 
@@ -32,19 +33,20 @@ impl<'a> Checked<'a> {
         git: &'a Path,
         root: &'a Path,
         overrides: &[String],
-    ) -> Result<(Self, Output), String> {
+    ) -> Result<(Self, Output, Mounts), String> {
         let common_dir = root.join(GIT_DIR);
         let of_worktree = WorktreeSettings::of(&common_dir);
+        let (top, mounts) = check_common_dir(git, root).await?;
         let checked = Self {
             git,
             root,
             common_dir,
-            top: check_common_dir(git, root).await?,
+            top,
         };
         let listed = checked.settings(overrides).await?;
         let known = of_worktree.check(listing(&listed)?);
         known.map_err(|error| refusal(&error))?;
-        Ok((checked, listed))
+        Ok((checked, listed, mounts))
     }
 
     /// The list of the settings with `overrides`, which git has to have taken.
