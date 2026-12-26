@@ -271,7 +271,7 @@ async fn settings_list(cmd: tokio::process::Command) -> Result<Output, String> {
     match output_within(cmd, CHECK_TIMEOUT).await {
         Some(Ok(output)) => Ok(output),
         Some(Err(e)) => Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        None => Err(timed_out(CHECK_TIMEOUT)),
+        None => Err(timed_out(text::SETTINGS_TIMEOUT, CHECK_TIMEOUT)),
     }
 }
 
@@ -454,7 +454,7 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<PathBuf, String
             ));
         }
         Some(Err(e)) => return Err(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)),
-        None => return Err(timed_out(CHECK_TIMEOUT)),
+        None => return Err(timed_out(text::REPOSITORY_TIMEOUT, CHECK_TIMEOUT)),
     };
     let (named, top) = two_lines(&output.stdout);
     let named = String::from_utf8_lossy(named);
@@ -603,20 +603,19 @@ async fn launched(
         Start::NotGit => return Err(Refused::NotGit),
         Start::Error(message) => return Err(Refused::Error(message)),
     };
+    let operation = match show {
+        Show::Patch | Show::Stat => text::REPL_DIFF_TIMEOUT,
+        Show::Untracked => text::UNTRACKED_TIMEOUT,
+    };
     output_within(cmd, of.limit)
         .await
-        .ok_or_else(|| Refused::Error(timed_out(of.limit)))?
+        .ok_or_else(|| Refused::Error(timed_out(operation, of.limit)))?
         .map_err(|e| Refused::Error(format!("{}: {e}", text::REPL_DIFF_RUN_FAILED)))
 }
 
 /// The message about a git that did not finish within `limit`.
-fn timed_out(limit: Duration) -> String {
-    format!(
-        "{} {} {}",
-        text::REPL_DIFF_TIMEOUT,
-        limit.as_secs(),
-        common::SECONDS_SHORT
-    )
+fn timed_out(operation: &str, limit: Duration) -> String {
+    format!("{operation} {} {}", limit.as_secs(), common::SECONDS_SHORT)
 }
 
 /// The changes as the line dialogue prints them: at most `limit` lines of the patch and as many

@@ -539,11 +539,29 @@ mod programs;
 mod settings;
 mod submodules;
 
+#[tokio::test(start_paused = true)]
+async fn removal_can_time_out_before_any_files_are_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let _held = super::REGISTRATIONS.lock().await;
+    let result = super::cleanup::without_git(
+        dir.path(),
+        dir.path(),
+        "naparnik-0123456789abcdef",
+        Error::Ownership,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(result, Err(Error::RemovalTimeout(d)) if d.as_secs() == 10));
+}
+
 #[test]
 fn only_a_failure_of_the_look_itself_is_inconclusive() {
     let io = std::io::Error::other("busy");
     for error in [
         Error::Timeout(super::CHECK_TIMEOUT),
+        Error::CheckTimeout(super::CHECK_TIMEOUT),
+        Error::IncludeTimeout(super::CHECK_TIMEOUT),
         Error::Cancelled,
         Error::Io(io),
     ] {
