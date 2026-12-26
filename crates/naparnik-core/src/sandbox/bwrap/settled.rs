@@ -1,6 +1,6 @@
 //! Mounts whose paths are all still there when `bwrap` starts.
 
-use super::BwrapMounts;
+use super::{BwrapMounts, SandboxError};
 
 impl BwrapMounts {
     /// Every path to mount is still there.
@@ -18,10 +18,12 @@ impl BwrapMounts {
 
 /// The mounts `resolve` finds; once more when one of their paths is gone by then (another
 /// program's socket, or its whole directory): `bwrap` would fail the command.
-pub(super) fn settled(resolve: impl Fn() -> BwrapMounts) -> BwrapMounts {
-    let mounts = resolve();
+pub(super) fn settled(
+    resolve: impl Fn() -> Result<BwrapMounts, SandboxError>,
+) -> Result<BwrapMounts, SandboxError> {
+    let mounts = resolve()?;
     if mounts.all_there() {
-        mounts
+        Ok(mounts)
     } else {
         resolve()
     }

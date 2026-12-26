@@ -14,10 +14,8 @@
 //!
 //! Nothing here opens what is closed: a place inside a hidden one is left out, a hidden one inside
 //! a shown place stays hidden. Secret names (`.env`, `*.key`) are looked for in the project, in
-//! `readable` ([`searched`]) and in the directories of `PATH` ([`secrets`]: with their subdirectories
-//! in the home, unless they are a known tool's), not in the directories of the system and the tools:
-//! these hold hundreds of thousands of files, public certificates and keys of test suites among
-//! them.
+//! `readable`, visible parts of added directories ([`searched`]) and the directories of `PATH`
+//! ([`secrets`]: with their subdirectories in the home, unless they are a known tool's).
 
 use std::ffi::OsString;
 use std::fs;
@@ -32,12 +30,14 @@ mod follow;
 mod hint;
 pub(in crate::sandbox) mod model_text;
 mod repo;
+mod search;
 mod secrets;
 pub(in crate::sandbox) mod text;
 
 use follow::real_path;
 pub use hint::hidden_path;
 pub(in crate::sandbox) use repo::{git_above, says_no_repository};
+pub(in crate::sandbox) use search::{Search, searched};
 
 /// The system, besides every `/lib*`. `/etc/resolv.conf` is often a link into `/run`.
 pub const SYSTEM: &[&str] = &[
@@ -328,25 +328,6 @@ pub fn warnings(policy: &SandboxPolicy, view: &View) -> Vec<String> {
     let left_out = left_out.map(|dir| text::too_big(dir, secrets::MAX_ENTRIES));
     let readable = policy.readable.iter().filter_map(line);
     readable.chain(left_out).collect()
-}
-
-/// The directories of `[sandbox] readable` whose secret names are looked for: not the wide ones
-/// (the warning says so), nor one inside the project or another of them.
-pub(in crate::sandbox) fn searched(policy: &SandboxPolicy) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for path in &policy.readable {
-        if let Readable::Shown(real) = readable(policy, path)
-            && policy.project_of(&real).is_none()
-        {
-            push_unique(&mut dirs, real);
-        }
-    }
-    let all = dirs.clone();
-    dirs.retain(|dir| {
-        !all.iter()
-            .any(|other| other != dir && dir.starts_with(other))
-    });
-    dirs
 }
 
 /// Collects the places of a [`View`].

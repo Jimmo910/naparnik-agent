@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::config::{Dirs, PROJECT_DIR, PROJECT_SETTINGS, SandboxSettings, expand_home};
 use crate::permissions::{SECRET_NAMES, SecretName, is_secret_name};
 
-use super::{SandboxError, windows};
+use super::{SandboxError, bwrap::view, windows};
+
+pub(super) mod added;
 
 /// Files and directories under the home directory that hold credentials of other programs (and
 /// shell histories, which often hold them too); commands never read or write them.
@@ -265,6 +267,12 @@ pub struct SandboxPolicy {
     /// [`crate::permissions::PermissionPolicy::add_root`]): write roots with the rules of the
     /// project (secrets, settings, git).
     pub extra_roots: Vec<PathBuf>,
+    /// Parts of the session's added directories already writable by a code agent. Only restrictions
+    /// apply here. These are never used to show a repository or grant access to a directory.
+    pub restricted_roots: Vec<PathBuf>,
+    /// Added directories outside the agent's write roots. Check secret names only where
+    /// the command can read. This list grants no access.
+    pub added_read_checks: Vec<PathBuf>,
     /// Secret file names denied for reading anywhere under the project root, also through
     /// symlinks: the same forms the file tools deny ([`crate::permissions::SECRET_NAMES`]). A
     /// backend that can match names (Seatbelt: `regex`) uses them directly; one that needs
@@ -291,7 +299,7 @@ pub struct SandboxPolicy {
     /// (`gitdir:`, `commondir`), is protected by a backend that needs concrete paths (bwrap,
     /// [`super::git::git_entries`]): the project root, the `[sandbox] writable` directories and
     /// those added to the project, of the system temp directory only what
-    /// [`SandboxPolicy::search_git_in`] names. On Windows they are the write roots
+    /// [`SandboxPolicy::restrict_added`] names. On Windows they are the write roots
     /// ([`windows::plan`]). Empty: no git rules there (a default policy).
     pub git_roots: Vec<PathBuf>,
     /// `.git` entries outside [`SandboxPolicy::git_roots`]: the directories they lead to are
@@ -500,6 +508,8 @@ impl SandboxPolicy {
             readable: readable.collect(),
             tool_dirs: Vec::new(),
             extra_roots: Vec::new(),
+            restricted_roots: Vec::new(),
+            added_read_checks: Vec::new(),
             secret_names: SECRET_NAMES,
             read_deny,
             write_roots,
@@ -516,46 +526,6 @@ impl SandboxPolicy {
             windows: inputs.settings.windows,
             env_pass: inputs.settings.env_pass.clone(),
         }
-    }
-
-    /// Adds a directory of the user's choice to the project ([`SandboxPolicy::extra_roots`]).
-    pub fn add_root(&mut self, dir: &Path, home: Option<&Path>) {
-        push_unique(&mut self.extra_roots, dir.to_path_buf());
-        push_unique(&mut self.write_roots, dir.to_path_buf());
-        push_unique(&mut self.git_roots, dir.to_path_buf());
-        for rel in PROJECT_WRITE_DENY {
-            push_unique(&mut self.write_deny, dir.join(rel));
-        }
-        if let Some(home) = home {
-            self.home_write_deny = home_write_deny(&canonical(home), &self.write_roots);
-        }
-    }
-
-    /// Repositories in `dir`, a directory these commands get no rights to (one the session has added,
-    /// for a code agent), are searched for where the commands may write anyway: the part of `dir` in
-    /// the system temp directory joins [`SandboxPolicy::git_roots`]. The `.git` of a `dir` outside it
-    /// may lead there (a worktree): it joins [`SandboxPolicy::linked_git`]. Nothing else changes. The
-    /// other write roots are git roots already. There is no such part on Windows (there the git roots
-    /// are what commands may write to, [`windows::plan`]) and where commands get a temp directory of
-    /// their own ([`super::bwrap::PRIVATE_DIRS`]).
-    pub fn search_git_in(&mut self, dir: &Path) {
-        let temp = &self.temp_dir;
-        let is_private = |(_, dest): &(&str, &str)| temp == Path::new(dest);
-        if cfg!(windows)
-            || !self.write_roots.contains(temp)
-            || super::bwrap::PRIVATE_DIRS.iter().any(is_private)
-        {
-            return;
-        }
-        let dir = canonical(dir);
-        if dir.starts_with(temp) {
-            push_unique(&mut self.git_roots, dir);
-            return;
-        }
-        if temp.starts_with(&dir) {
-            push_unique(&mut self.git_roots, temp.clone());
-        }
-        push_unique(&mut self.linked_git, dir.join(super::git::GIT_DIR));
     }
 
     /// Commands see `dir` too, the user's choice in another setting than `readable`: not when it is
@@ -591,7 +561,7 @@ impl SandboxPolicy {
     /// is applied from settings behind a link, so there is nothing to protect, and no command is
     /// refused because of it.
     pub(super) fn is_linked_setting(&self, path: &Path) -> bool {
-        self.project_of(path).is_some()
+        self.setting_root(path).is_some()
             && self.write_deny.iter().any(|deny| deny == path)
             && super::bwrap::symlink_on_the_way(path, &self.write_roots).is_some()
     }
@@ -615,8 +585,8 @@ impl SandboxPolicy {
         is_hidden_env(name) && !self.env_pass.iter().any(|pass| pass == name)
     }
 
-    /// The existing secret files and directories of the project, of the directories added to it and
-    /// of those the user made readable ([`super::bwrap::view::searched`]), for a backend that
+    /// The existing secret files and directories under [`Self::scan_roots`] and in the
+    /// read-only search ([`view::searched`]), for a backend that
     /// needs concrete paths (bwrap): every entry whose name is a secret name, and the target of
     /// every symlink whose own name or whose target's name is one (canonical, when it exists and
     /// is not already under [`SandboxPolicy::read_deny`]). Unlike the file tools' walk,
@@ -627,7 +597,8 @@ impl SandboxPolicy {
     /// Past [`ScanLimits`] the result is an error: the caller refuses the sandbox rather than
     /// run the command with secrets left readable.
     pub fn project_secrets(&self, limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
-        self.secrets_and_sockets(limits).map(|(secrets, _)| secrets)
+        self.secrets_and_sockets(limits, &view::searched(self, None, &[]))
+            .map(|(secrets, _)| secrets)
     }
 
     /// [`Self::project_secrets`] and, from the same walk, the socket files it met (those bwrap can
@@ -635,16 +606,20 @@ impl SandboxPolicy {
     pub(super) fn secrets_and_sockets(
         &self,
         limits: ScanLimits,
+        search: &view::Search,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), SandboxError> {
         let mut walk = Walk {
-            stack: self.project_roots().cloned().collect(),
+            stack: self.scan_roots().cloned().collect(),
             ..Walk::default()
         };
-        self.search(&mut walk, limits)?;
-        // The sockets there are left to the filter, as everywhere outside the write roots.
+        self.search(&mut walk, limits, None)?;
+        // Outside the write roots sockets are left to the filter.
         let sockets = std::mem::take(&mut walk.sockets);
-        walk.stack = super::bwrap::view::searched(self);
-        self.search(&mut walk, limits)?;
+        for path in &search.secrets {
+            walk.keep_secret(Some(path.clone()), limits)?;
+        }
+        walk.stack.clone_from(&search.dirs);
+        self.search(&mut walk, limits, Some(search))?;
         walk.sockets = sockets;
         walk.secrets.sort();
         // An added directory may hold the project.
@@ -654,8 +629,16 @@ impl SandboxPolicy {
     }
 
     /// Looks through the directories of `walk`.
-    fn search(&self, walk: &mut Walk, limits: ScanLimits) -> Result<(), SandboxError> {
+    fn search(
+        &self,
+        walk: &mut Walk,
+        limits: ScanLimits,
+        search: Option<&view::Search>,
+    ) -> Result<(), SandboxError> {
         while let Some(dir) = walk.stack.pop() {
+            if search.is_some_and(|s| s.skip.contains(&dir)) {
+                continue;
+            }
             // Unreadable for us: unreadable for the command too.
             let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
             for entry in entries {

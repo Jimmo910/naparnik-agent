@@ -1,0 +1,98 @@
+//! Project rules for directories added to the session and their use by a code agent.
+
+use std::path::{Path, PathBuf};
+
+use super::{PROJECT_WRITE_DENY, SandboxPolicy, canonical, home_write_deny, push_unique};
+use crate::sandbox::{bwrap::PRIVATE_DIRS, git::GIT_DIR};
+
+fn protect_settings(deny: &mut Vec<PathBuf>, dir: &Path) {
+    for rel in PROJECT_WRITE_DENY {
+        push_unique(deny, dir.join(rel));
+    }
+}
+
+/// The part of an added directory in a command's view or write root.
+pub(in crate::sandbox) fn overlap<'a>(dir: &'a Path, root: &'a Path) -> Option<&'a Path> {
+    if dir.starts_with(root) {
+        Some(dir)
+    } else {
+        root.starts_with(dir).then_some(root)
+    }
+}
+
+impl SandboxPolicy {
+    /// Adds a directory of the user's choice to the project ([`SandboxPolicy::extra_roots`]).
+    pub fn add_root(&mut self, dir: &Path, home: Option<&Path>) {
+        push_unique(&mut self.extra_roots, dir.to_path_buf());
+        push_unique(&mut self.write_roots, dir.to_path_buf());
+        push_unique(&mut self.git_roots, dir.to_path_buf());
+        protect_settings(&mut self.write_deny, dir);
+        if let Some(home) = home {
+            self.home_write_deny = home_write_deny(&canonical(home), &self.write_roots);
+        }
+    }
+
+    /// Apply project rules to the parts of `dir` accessible to the agent.
+    /// Only the shared temp directory needs additional git roots. On Windows the git roots
+    /// themselves grant write access ([`crate::sandbox::windows::plan`]) and temp is private.
+    pub fn restrict_added(&mut self, dir: &Path) {
+        let dir = canonical(dir);
+        let private = |root: &Path| PRIVATE_DIRS.iter().any(|(_, dest)| root == Path::new(dest));
+        let mut writable = false;
+        for root in self.write_roots.iter().filter(|root| !private(root)) {
+            if cfg!(windows) && !self.git_roots.contains(root) {
+                continue;
+            }
+            let temp = !cfg!(windows) && root == &self.temp_dir;
+            // A worktree outside the shared temp directory can still have its git directory there.
+            if temp && !dir.starts_with(root) {
+                push_unique(&mut self.linked_git, dir.join(GIT_DIR));
+            }
+            let Some(part) = overlap(&dir, root) else {
+                continue;
+            };
+            if temp {
+                push_unique(&mut self.git_roots, part.to_path_buf());
+            }
+            writable |= part == dir;
+            push_unique(&mut self.restricted_roots, part.to_path_buf());
+            protect_settings(&mut self.write_deny, part);
+        }
+        if !cfg!(windows) && !writable {
+            push_unique(&mut self.added_read_checks, dir);
+        }
+    }
+
+    /// Search for secrets and sockets in the project roots and the outermost restricted
+    /// directories that the project scan does not cover.
+    pub(in crate::sandbox) fn scan_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        let outermost = self.restricted_roots.iter().filter(move |root| {
+            !self.project_roots().any(|other| root.starts_with(other))
+                && !self
+                    .restricted_roots
+                    .iter()
+                    .any(|other| other != *root && root.starts_with(other))
+        });
+        self.project_roots().chain(outermost)
+    }
+
+    pub(in crate::sandbox) fn scans(&self, path: &Path) -> bool {
+        self.scan_roots().any(|dir| path.starts_with(dir))
+    }
+
+    /// For settings in a restricted directory, guard the way from the outermost write root.
+    /// Other denials (in particular the original project) keep their own symlink checks.
+    pub(in crate::sandbox) fn setting_root(&self, path: &Path) -> Option<&PathBuf> {
+        let setting = self.restricted_roots.iter().any(|root| {
+            path.strip_prefix(root)
+                .is_ok_and(|rel| PROJECT_WRITE_DENY.iter().any(|name| rel == Path::new(name)))
+        });
+        if !setting {
+            return self.project_of(path);
+        }
+        self.write_roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .min_by_key(|root| root.components().count())
+    }
+}

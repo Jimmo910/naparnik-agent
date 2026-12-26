@@ -324,7 +324,7 @@ fn check_root(policy: &SandboxPolicy, never: &[PathBuf], root: &Path) -> Result<
     let elsewhere = policy
         .write_deny
         .iter()
-        .filter(|path| policy.project_of(path).is_none());
+        .filter(|path| policy.setting_root(path).is_none());
     let mut closed = never
         .iter()
         .chain(&policy.read_deny)

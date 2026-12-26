@@ -11,6 +11,8 @@
 //! - it was made for the same roots: a command prepared with the old policy while a directory is
 //!   added ([`super::CommandSandbox::add_root`]) may leave its scan behind, without the secrets of
 //!   that directory;
+//! - it was made for the same read-only search ([`view::Search`]): what a command sees depends on
+//!   the program it starts;
 //! - every path it lists (secrets and `.git` entries) and every directory between it and the
 //!   write root it lies in (the root itself not) is still the same file system object with the
 //!   same modification time as when it was walked ([`Stamp`]: device, inode, mtime); a missing
@@ -29,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use super::{SandboxError, SandboxPolicy, ScanLimits, git};
+use super::{SandboxError, SandboxPolicy, ScanLimits, bwrap::view, git};
 
 /// How many commands one scan serves after the one it was made for.
 pub const SCAN_REUSES: usize = 10;
@@ -42,8 +44,8 @@ pub struct ProjectScan {
     /// [`git::git_entries`] of [`SandboxPolicy::git_roots`] (empty when there are none), then
     /// [`git::linked_dirs`] of [`SandboxPolicy::linked_git`].
     pub git: Vec<PathBuf>,
-    /// Socket files in the project. Not part of the stamps below: one made or moved meanwhile is
-    /// found by the next walk, and until then the socket filter closes it
+    /// Socket files under the scanned write roots. The next walk picks up new or moved
+    /// sockets. Until then the socket filter closes them
     /// ([`super::bwrap::seccomp`]).
     pub sockets: Vec<PathBuf>,
 }
@@ -51,7 +53,15 @@ pub struct ProjectScan {
 impl ProjectScan {
     /// Both walks for `policy` within `limits` (each walk has the limits on its own).
     pub fn walk(policy: &SandboxPolicy, limits: ScanLimits) -> Result<Self, SandboxError> {
-        let (secrets, sockets) = policy.secrets_and_sockets(limits)?;
+        Self::walk_in(policy, limits, &view::searched(policy, None, &[]))
+    }
+
+    pub(super) fn walk_in(
+        policy: &SandboxPolicy,
+        limits: ScanLimits,
+        search: &view::Search,
+    ) -> Result<Self, SandboxError> {
+        let (secrets, sockets) = policy.secrets_and_sockets(limits, search)?;
         let mut git = if policy.git_roots.is_empty() {
             Vec::new()
         } else {
@@ -136,6 +146,8 @@ struct Cached {
     result: Result<ProjectScan, SandboxError>,
     /// The [`roots`] it was made for.
     roots: Vec<PathBuf>,
+    /// Read-only paths vary with the program and the places shown at launch.
+    search: view::Search,
     uses_left: usize,
     /// [`stamps`] at the time of the walk (empty for a refusal).
     stamps: BTreeMap<PathBuf, Option<Stamp>>,
@@ -143,9 +155,10 @@ struct Cached {
 
 impl Cached {
     /// Still usable for `roots`: uses left and every stamp unchanged.
-    fn fresh(&self, roots: &[&Path]) -> bool {
+    fn fresh(&self, roots: &[&Path], search: &view::Search) -> bool {
         self.uses_left > 0
             && self.roots == roots
+            && self.search == *search
             && self
                 .stamps
                 .iter()
@@ -154,11 +167,12 @@ impl Cached {
 }
 
 /// The roots a scan of `policy` stops its stamps at: the project root, the write roots and the
-/// git roots.
+/// git roots, including the parts with additional project rules for an agent.
 fn roots(policy: &SandboxPolicy) -> Vec<&Path> {
     std::iter::once(&policy.project_root)
         .chain(&policy.write_roots)
         .chain(&policy.git_roots)
+        .chain(&policy.restricted_roots)
         .map(PathBuf::as_path)
         .collect()
 }
@@ -178,14 +192,23 @@ impl SecretsCache {
         policy: &SandboxPolicy,
         limits: ScanLimits,
     ) -> Result<ProjectScan, SandboxError> {
+        self.scan_in(policy, limits, view::searched(policy, None, &[]))
+    }
+
+    pub(super) fn scan_in(
+        &self,
+        policy: &SandboxPolicy,
+        limits: ScanLimits,
+        search: view::Search,
+    ) -> Result<ProjectScan, SandboxError> {
         let roots = roots(policy);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = state.as_mut().filter(|c| c.fresh(&roots)) {
+        if let Some(cached) = state.as_mut().filter(|c| c.fresh(&roots, &search)) {
             cached.uses_left -= 1;
             return cached.result.clone();
         }
         self.scans.fetch_add(1, Ordering::Relaxed);
-        let result = ProjectScan::walk(policy, limits);
+        let result = ProjectScan::walk_in(policy, limits, &search);
         let stamps = match &result {
             Ok(scan) => stamps(scan, &roots),
             Err(_) => BTreeMap::new(),
@@ -193,6 +216,7 @@ impl SecretsCache {
         *state = Some(Cached {
             result: result.clone(),
             roots: roots.into_iter().map(Path::to_path_buf).collect(),
+            search,
             uses_left: SCAN_REUSES,
             stamps,
         });
