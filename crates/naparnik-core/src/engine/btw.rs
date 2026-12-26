@@ -13,6 +13,7 @@ use naparnik_api::{ApiError, OutgoingMessage, StreamEvent};
 
 use super::{Gate, State, Stop, send_with_retry};
 use crate::model_text;
+use crate::preamble::compose_user_message;
 use crate::protocol::Event;
 
 impl State {
@@ -69,7 +70,10 @@ impl State {
         for event in attached.events {
             self.show(event);
         }
-        let content = self.compose(Some(model_text::BTW_NOTE), question) + &attached.text;
+        // The side branch needs the same warning, but cannot consume it for the main branch.
+        let note = super::gone::model_text::note(&self.steer.refused);
+        let before = compose_user_message(note.as_deref(), model_text::BTW_NOTE, None);
+        let content = self.compose(Some(&before), question) + &attached.text;
         let message = OutgoingMessage::user(Some(leaf), content, Vec::new());
         self.side_exchange(conversation, &message).await?;
         self.show(Event::Notice {

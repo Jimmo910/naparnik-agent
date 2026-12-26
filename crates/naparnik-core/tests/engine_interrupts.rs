@@ -20,6 +20,8 @@ const NOT_STARTED: &str = "The call was not run because the turn was interrupted
 const INTERRUPTED_SCREEN: &str = "Прервано пользователем";
 const RETRY_WARNING: &str = "сервер не подтвердил приём результатов. Перед следующим сообщением \
                              Напарник отправит их ещё раз";
+const AFTER_SLOW: &str = "It is unknown whether these calls ran. Check their effects before retrying.\n\
+                          run_command \"slow\" (c1)\n\nдальше";
 
 fn calls_stream(user: &str, assistant: &str, calls: &[(&str, &str, &str)]) -> SseBuilder {
     SseBuilder::new()
@@ -302,7 +304,7 @@ async fn a_closing_deadline_after_headers_does_not_repeat_unacknowledged_results
         h.turn().await.last(),
         Some(Event::TurnCompleted { .. })
     ));
-    assert_eq!(h.sent()[2], h.user(Some("a1"), "дальше"));
+    assert_eq!(h.sent()[2], h.user(Some("a1"), AFTER_SLOW));
     h.finish().await;
 }
 
@@ -427,7 +429,7 @@ async fn busy_retries_keep_the_edit_until_the_closing_gets_headers() {
     ));
     assert!(started.elapsed() >= Duration::from_secs(90));
     assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
-        if message.contains("edit-1") && !message.contains("cmd-2"))));
+        if message.contains("edit-1") && message.contains("cmd-2"))));
     let sent = h.sent();
     assert_eq!(sent[6], sent[1]);
     assert_eq!(h.script.open_streams(), 0);
@@ -442,7 +444,8 @@ async fn busy_retries_keep_the_edit_until_the_closing_gets_headers() {
     let naparnik_api::OutgoingContent::Text(text) = &sent[7].content else {
         panic!("expected the question");
     };
-    assert!(text.contains("edit_file") && text.contains("edit-1") && !text.contains("cmd-2"));
+    assert!(text.contains("edit_file") && text.contains("edit-1"));
+    assert!(text.contains("unknown whether") && text.contains("run_command \"slow\" (cmd-2)"));
     h.finish().await;
 }
 
@@ -466,13 +469,14 @@ async fn a_permanent_refusal_allows_the_question_with_the_edit_note() {
             panic!("expected the question");
         };
         assert!(text.contains("edit_file") && text.contains("a.txt") && text.contains("edit-1"));
-        assert!(!text.contains("cmd-2") && text.ends_with("дальше"));
+        assert!(text.contains("unknown whether") && text.contains("cmd-2"));
+        assert!(text.ends_with("дальше"));
         h.finish().await;
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn validation_after_a_deadline_names_only_the_call_that_ran() {
+async fn validation_after_a_deadline_distinguishes_finished_and_interrupted_calls() {
     let mut h = interrupted_after_edit().await;
     h.script
         .expect_send_err(ApiError::Http {
@@ -494,7 +498,9 @@ async fn validation_after_a_deadline_names_only_the_call_that_ran() {
     let naparnik_api::OutgoingContent::Text(text) = &sent[3].content else {
         panic!("expected a question");
     };
-    assert!(text.contains("ran") && text.contains("edit-1") && !text.contains("cmd-2"));
+    let (ran, uncertain) = text.split_once("It is unknown whether").unwrap();
+    assert!(ran.contains("ran") && ran.contains("edit-1") && !ran.contains("cmd-2"));
+    assert!(uncertain.contains("cmd-2") && !uncertain.contains("edit-1"));
     assert!(text.ends_with("дальше"));
     h.finish().await;
 }
@@ -519,13 +525,15 @@ async fn a_closing_rejected_after_a_timeout_does_not_block_new_input() {
     let events = h.turn().await;
     assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
     let warning = "сервер не принял результаты. Возможно, вызовы уже закрыты. Напарник больше не \
-                   будет отправлять эти результаты (ошибка сервера (HTTP 400): already closed)";
+                   будет отправлять эти результаты (ошибка сервера (HTTP 400): already closed) \
+                   Сервис не подтвердил результаты вызовов run_command (c1). Перед повтором \
+                   проверьте, что уже изменилось.";
     assert!(events.contains(&Event::Warning {
         message: warning.into(),
     }));
     let sent = h.sent();
     assert_eq!(sent[2], sent[1], "retry with the same results");
-    assert_eq!(sent[3], h.user(Some("a1"), "дальше"));
+    assert_eq!(sent[3], h.user(Some("a1"), AFTER_SLOW));
     h.finish().await;
 }
 

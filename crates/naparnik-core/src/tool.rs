@@ -186,6 +186,8 @@ impl ReadRecord {
 #[derive(Debug, Default)]
 pub struct ReadTracker {
     entries: Mutex<HashMap<PathBuf, ReadRecord>>,
+    /// During an answer, look up earlier versions here and keep new records local.
+    session: Option<Arc<Self>>,
 }
 
 impl ReadTracker {
@@ -193,28 +195,37 @@ impl ReadTracker {
         Self::default()
     }
 
+    pub(crate) fn for_answer(self: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            session: Some(Arc::clone(self)),
+            ..Self::default()
+        })
+    }
+
+    fn records(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publish once, after all the calls finish. A cancelled batch cannot refresh the session.
+    pub(crate) fn publish(&self) {
+        if let Some(session) = &self.session {
+            session.records().extend(self.records().drain());
+        }
+    }
+
     /// Remembers (or refreshes) a file after reading or writing it.
     pub fn record(&self, path: &Path, record: ReadRecord) {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_path_buf(), record);
+        self.records().insert(path.to_path_buf(), record);
     }
 
     /// Forgets every file (after a compaction or a resume the model must read them again).
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.records().clear();
     }
 
     pub fn get(&self, path: &Path) -> Option<ReadRecord> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-            .cloned()
+        let source = self.session.as_deref().unwrap_or(self);
+        source.records().get(path).cloned()
     }
 }
 

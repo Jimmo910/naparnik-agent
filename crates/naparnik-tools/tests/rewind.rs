@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use naparnik_api::{Budget, BudgetLimits, CompactStatus, OutgoingContent, OutgoingMessage, Role};
+use naparnik_api::{
+    Budget, BudgetLimits, CompactStatus, OutgoingContent, OutgoingMessage, Role, ToolStatus,
+};
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ResumeState};
 use naparnik_core::permissions::PermissionPolicy;
@@ -222,6 +224,77 @@ fn read(path: &str) -> (&'static str, Value) {
 fn edit(path: &str, old: &str, new: &str) -> (&'static str, Value) {
     let args = json!({"path": path, "old_string": old, "new_string": new});
     ("edit_file", args)
+}
+
+/// Both calls come in one answer. Only the first can succeed.
+async fn conflicting_calls(s: &mut Session, calls: &[(&str, Value); 2]) {
+    let [first, second] = calls;
+    let args = (first.1.to_string(), second.1.to_string());
+    let batch = [
+        ("first", first.0, args.0.as_str()),
+        ("second", second.0, args.1.as_str()),
+    ];
+    s.script
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("user", None)
+                .assistant_start("batch", "user")
+                .assistant_final("batch", "user", "", &batch, "tool_calls", None),
+        )
+        .expect_send(
+            SseBuilder::new()
+                .tool_message("t1", "batch", "first", first.0, "ok", None)
+                .tool_message("t2", "t1", "second", second.0, "error", None)
+                .assistant_start("end", "t2")
+                .assistant_final("end", "t2", "Done", &[], "stop", None),
+        );
+    s.engine
+        .ops
+        .send(Op::UserInput {
+            text: "batch".into(),
+        })
+        .unwrap();
+    let events = s
+        .until(|e| matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
+        .await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    let sent = s.script.sent();
+    let OutgoingContent::ToolResults(results) = &sent.last().unwrap().1.content else {
+        panic!("expected tool results");
+    };
+    assert_eq!(results[0].status, ToolStatus::Ok);
+    assert_eq!(results[1].status, ToolStatus::Error);
+    let text = results[1].content.as_deref().unwrap();
+    assert!(text.contains("read it again"));
+}
+
+#[tokio::test]
+async fn a_read_only_allows_a_write_in_a_later_answer() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    std::fs::write(s.file("a.txt"), "original").unwrap();
+    conflicting_calls(&mut s, &[read("./a.txt"), write("a.txt", "lost")]).await;
+    assert_eq!(s.text("a.txt"), "original");
+    assert_eq!(s.offer("batch").point.changed, 0);
+    s.turn("retry", &[write("a.txt", "updated")]).await;
+    assert_eq!(s.text("a.txt"), "updated");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_reread_or_edit_cannot_enable_another_edit_in_the_same_answer() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one two")]).await;
+    std::fs::write(s.file("a.txt"), "my one two").unwrap();
+    conflicting_calls(&mut s, &[read("a.txt"), edit("a.txt", "one", "1")]).await;
+    assert_eq!(s.text("a.txt"), "my one two");
+    let edits = [edit("a.txt", "one", "1"), edit("a.txt", "two", "2")];
+    conflicting_calls(&mut s, &edits).await;
+    assert_eq!(s.text("a.txt"), "my 1 two");
+    s.turn("retry", &[edit("a.txt", "two", "2")]).await;
+    assert_eq!(s.text("a.txt"), "my 1 2");
+    s.script.verify();
 }
 
 #[tokio::test]

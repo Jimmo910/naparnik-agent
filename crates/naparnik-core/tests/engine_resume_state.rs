@@ -198,28 +198,53 @@ async fn refusals_and_server_approvals_are_never_replayed_as_completed_commands(
     }
 }
 
+fn rejected(reason: &str) -> Event {
+    Event::ToolCallFinished {
+        call_id: "c1".into(),
+        status: CallStatus::Rejected,
+        output_preview: reason.into(),
+        missing: false,
+    }
+}
+
+const CLOSED: &str = "Вызов не выполнен: пользователь отправил новое сообщение";
+
 #[tokio::test]
-async fn an_old_closing_before_new_input_cannot_erase_an_earlier_approval() {
-    let closed = "Вызов не выполнен: пользователь отправил новое сообщение";
+async fn an_old_closing_before_new_input_cannot_erase_a_completed_call() {
+    let resume = saved(true, |w| {
+        w.event(&started()).unwrap();
+        w.event(&finished(CallStatus::Ok)).unwrap();
+        w.event(&rejected(CLOSED)).unwrap();
+    });
+    let sent = first_input(resume, Some("ok"), false).await;
+    let OutgoingContent::ToolResults(results) = &sent[0].content else {
+        panic!("expected tool results")
+    };
+    assert_eq!(results[0].status, ToolStatus::Ok);
+    let text = results[0].content.as_deref().unwrap();
+    assert!(text.contains("wrote report") && !text.contains("was not run"));
+}
+
+#[tokio::test]
+async fn an_old_closing_before_new_input_preserves_uncertainty_and_real_refusals() {
     let limit = "Ход остановлен: достигнут предел серверных инструментов \
         подряд без подтверждения, пользователь не разрешил продолжать";
-    for (accepted, reason, unknown) in [
-        (true, closed, true),
-        (false, closed, false),
-        (true, limit, false),
+    let approved = || finished(CallStatus::Accepted);
+    let stopped = || rejected("Ход прерван до запуска инструмента");
+    let interrupted = rejected("Прервано пользователем");
+    for (before, reason, unknown) in [
+        (vec![started(), approved()], CLOSED, true),
+        (vec![started()], CLOSED, true),
+        (vec![started(), interrupted], CLOSED, true),
+        (vec![started(), approved(), stopped()], CLOSED, false),
+        (vec![started(), approved()], limit, false),
+        (vec![], CLOSED, false),
     ] {
         let resume = saved(true, |w| {
-            w.event(&started()).unwrap();
-            if accepted {
-                w.event(&finished(CallStatus::Accepted)).unwrap();
+            for event in before {
+                w.event(&event).unwrap();
             }
-            w.event(&Event::ToolCallFinished {
-                call_id: "c1".into(),
-                status: CallStatus::Rejected,
-                output_preview: reason.into(),
-                missing: false,
-            })
-            .unwrap();
+            w.event(&rejected(reason)).unwrap();
         });
         let sent = first_input(resume, Some("rejected"), false).await;
         let OutgoingContent::ToolResults(results) = &sent[0].content else {

@@ -368,6 +368,31 @@ async fn an_interrupted_parallel_batch_leaves_queued_reads_unstarted() {
 }
 
 #[tokio::test]
+async fn a_refused_approval_is_not_an_unknown_outcome_even_after_a_restart() {
+    for status in [401, 402, 403, 422] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = with_calls(&[("c1", "RenameChat", "{}")]);
+        script
+            .expect_send_err(refused(status))
+            .expect_send_err(refused(500));
+        let (mut h, path) = start(dir.path(), script).await;
+        h.turn().await;
+        h.input("again");
+        h.turn().await;
+        let sent = h.sent();
+        assert_eq!(results_of(&sent[1])[0].status, ToolStatus::Accepted);
+        let retry = &results_of(&sent[2])[0];
+        assert_eq!(retry.status, ToolStatus::Rejected);
+        assert!(retry.content.as_deref().unwrap().contains("was not run"));
+        h.finish().await;
+        let (results, note) = resumed_closing(&path).await;
+        let text = results[0].content.as_deref().unwrap();
+        assert!(text.contains("was not run") && !text.contains("unknown whether"));
+        assert!(!note.contains("c1"));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_closing_after_a_failed_server_approval_keeps_the_outcome_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let script = with_calls(&[("c1", "RenameChat", "{}")]);
@@ -390,6 +415,35 @@ async fn a_failed_closing_after_a_failed_server_approval_keeps_the_outcome_unkno
     assert_eq!(results[0].status, ToolStatus::Rejected);
     assert_eq!(&results[0], retry);
     assert!(note.contains("unknown whether") && note.contains("(c1)"));
+}
+
+#[tokio::test]
+async fn a_side_question_carries_the_note_and_leaves_it_for_the_main_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = edit();
+    script
+        .expect_send_err(refused(500))
+        .expect_send_err(refused(413))
+        .expect_send_err(refused(500))
+        .expect_send(SseBuilder::answer("side-u", "side-a", "Done"))
+        .expect_send(answer("a1"));
+    let (mut h, _) = start(dir.path(), script).await;
+    h.turn().await;
+    h.input("next");
+    h.turn().await;
+    h.send(Op::Btw {
+        text: "side".into(),
+    });
+    h.turn().await;
+    h.input("main");
+    h.turn().await;
+    let sent = h.sent();
+    for (message, ending) in [(&sent[4], "side"), (&sent[5], "main")] {
+        assert_eq!(message.parent_uuid.as_deref(), Some("a1"));
+        let text = question(message);
+        assert!(text.contains("edit_file \"a.txt\" (c1)") && text.ends_with(ending));
+    }
+    h.finish().await;
 }
 
 #[tokio::test]
