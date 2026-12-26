@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use naparnik_core::tool::ToolOutcome;
 use naparnik_testkit::mcp::McpHttpServer;
-use naparnik_testkit::oauth::{Challenge, Metadata, OAuthMcpServer, OAuthScript};
+use naparnik_testkit::oauth::{Answers, Challenge, Metadata, OAuthMcpServer, OAuthScript};
 use sign_in::{echo, server, sign_in, start};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -100,6 +100,37 @@ async fn a_lost_http_reply_leaves_the_call_outcome_unknown() {
     assert!(out.display.unwrap().contains("неизвестно"));
     let log = site.log.lines();
     assert_eq!(log.iter().filter(|l| *l == "call echo").count(), 1);
+}
+
+#[tokio::test]
+async fn http_error_answers_keep_their_status_even_when_the_outcome_is_uncertain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = OAuthMcpServer::start(OAuthScript {
+        protected: &["tools/call"],
+        ..OAuthScript::default()
+    })
+    .await
+    .unwrap();
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    for status in [400, 403, 429, 502, 504] {
+        site.script(|script| script.answers = Answers::Broken(status, String::new()));
+        let out = echo(&manager).await;
+        let code = format!("HTTP {status}");
+        assert_eq!(out.status, ToolOutcome::Error, "{}", out.text);
+        assert!(out.text.contains(&code), "{}", out.text);
+        assert!(!out.text.contains("lost the connection"), "{}", out.text);
+        assert_eq!(out.text.contains("unknown"), status >= 500, "{}", out.text);
+        if status < 500 {
+            assert!(out.text.contains("call failed"), "{}", out.text);
+        } else {
+            let screen = out.display.unwrap();
+            assert!(screen.contains(&code), "{screen}");
+            assert!(screen.contains("неизвестно"), "{screen}");
+            assert!(!screen.contains("прервалась"), "{screen}");
+        }
+    }
+    site.script(|script| script.answers = Answers::Normally);
+    manager.shutdown().await;
 }
 
 #[tokio::test]

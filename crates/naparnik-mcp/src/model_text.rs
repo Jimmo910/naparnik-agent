@@ -184,6 +184,13 @@ pub(crate) fn restart_limit(max: usize) -> String {
     )
 }
 
+pub(crate) fn server_error(server: &str, status: u16) -> String {
+    format!(
+        "{SERVER} {server}: {CALL_FAILED}: HTTP {status}. Whether the call took effect is unknown. \
+         Check before repeating it."
+    )
+}
+
 /// The individual request lost its reply. The server may still be available for other calls.
 pub(crate) fn lost_reply(server: &str, why: &str) -> String {
     format!(

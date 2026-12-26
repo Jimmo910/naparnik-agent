@@ -135,6 +135,12 @@ pub(crate) fn too_many_arguments(names: &str, most: usize) -> String {
 pub(crate) fn same_prompts(count: usize) -> String {
     format!("пропущено запросов без имени или с именем, как у другого запроса: {count}")
 }
+pub(crate) fn server_error(server: &str, status: u16) -> String {
+    format!(
+        "При вызове инструмента сервера MCP {server} пришла ошибка HTTP {status}. \
+         Выполнен ли вызов, неизвестно. Перед повтором проверьте результат."
+    )
+}
 pub(crate) fn lost_reply(server: &str, why: &str) -> String {
     format!(
         "Связь с сервером MCP {server} прервалась во время вызова. Выполнен ли он, неизвестно. \

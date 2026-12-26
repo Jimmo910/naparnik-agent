@@ -7,10 +7,10 @@ use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 use rmcp::service::ServiceError;
+use rmcp::transport::streamable_http_client::StreamableHttpError;
 use serde_json::Value;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::oauth::SignedInClient;
 use crate::server::Server;
 use crate::{model_text, text};
 
@@ -173,12 +173,13 @@ impl McpTool {
             Err(_) => return Some(self.failed(error)),
             Ok(false) => {}
         }
-        let known = match self.server.why_not_renewed(error) {
-            Some(texts) => Some(texts),
-            None if refused(error) => return Some(self.failed(error)),
-            None => self.server.why_lost().await,
-        };
-        if let Some((model, screen)) = known {
+        if let Some((model, screen)) = self.server.why_not_renewed(error) {
+            return Some(ToolOutput::error(model).with_display(screen));
+        }
+        if let Some(output) = self.http_failure(error) {
+            return Some(output);
+        }
+        if let Some((model, screen)) = self.server.why_lost().await {
             return Some(ToolOutput::error(model).with_display(screen));
         }
         // An HTTP POST can fail on its own. A stdio connection may already have been replaced.
@@ -193,7 +194,36 @@ impl McpTool {
         })
     }
 
-    fn failed(&self, error: &ServiceError) -> ToolOutput {
+    /// A POST can be refused or fail before it goes out. A gateway error still leaves
+    /// open whether the server acted on the request.
+    fn http_failure(&self, error: &ServiceError) -> Option<ToolOutput> {
+        use StreamableHttpError as Http;
+
+        if error.is_authorization_required() {
+            return Some(self.failed(error));
+        }
+        match http_cause(error)? {
+            Http::Auth(_) | Http::AuthRequired(_) | Http::SessionExpired => {
+                Some(self.failed(error))
+            }
+            Http::InsufficientScope(_) => Some(self.failed(&format_args!("HTTP 403 ({error})"))),
+            Http::Client(e) if e.is_connect() => Some(self.failed(error)),
+            Http::UnexpectedServerResponse(s) if s.starts_with("HTTP 4") => {
+                Some(self.failed(error))
+            }
+            Http::HttpStatus(e) if (400..500).contains(&e.status) => Some(self.failed(error)),
+            Http::HttpStatus(e) if (500..600).contains(&e.status) => {
+                let name = self.server.name();
+                Some(
+                    ToolOutput::error(model_text::server_error(name, e.status))
+                        .with_display(text::server_error(name, e.status)),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn failed(&self, error: &impl std::fmt::Display) -> ToolOutput {
         ToolOutput::error(format!(
             "{} {}: {}: {}",
             model_text::SERVER,
@@ -204,16 +234,12 @@ impl McpTool {
     }
 }
 
-/// A 401 is a reply even when there is no way to sign in or no challenge header.
-fn refused(error: &ServiceError) -> bool {
+fn http_cause(error: &ServiceError) -> Option<&StreamableHttpError<reqwest::Error>> {
     let ServiceError::TransportSend(sent) = error else {
-        return false;
+        return None;
     };
     let cause: &(dyn std::error::Error + 'static) = sent.error.as_ref();
-    error.is_authorization_required()
-        || std::iter::successors(Some(cause), |e| e.source())
-            .filter_map(|e| e.downcast_ref())
-            .any(SignedInClient::is_401)
+    std::iter::successors(Some(cause), |e| e.source()).find_map(|e| e.downcast_ref())
 }
 
 #[async_trait]
@@ -305,6 +331,44 @@ fn to_output(result: &CallToolResult, max_chars: usize) -> ToolOutput {
 mod tests {
     use super::*;
 
+    async fn check_unsent_calls(tool: &McpTool, connection: usize) {
+        use rmcp::transport::DynamicTransportError;
+        use rmcp::transport::auth::AuthError;
+
+        // Reserve a port without listening on it.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let refused = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/mcp"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(refused.is_connect());
+        for cause in [
+            StreamableHttpError::Client(refused),
+            StreamableHttpError::Auth(AuthError::InternalError("token unavailable".into())),
+            StreamableHttpError::SessionExpired,
+        ] {
+            let why = cause.to_string();
+            let error = ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "http",
+                std::any::TypeId::of::<()>(),
+                Box::new(cause),
+            ));
+            let out = tool
+                .call_error(&error, connection, tool.server.call_deadline())
+                .await
+                .unwrap();
+            assert!(out.text.contains("call failed"), "{}", out.text);
+            assert!(out.text.contains(&why), "{}", out.text);
+            assert!(!out.text.contains("unknown"), "{}", out.text);
+        }
+    }
+
     /// Delay handling the two errors until the connection that carried the calls is gone.
     #[tokio::test]
     async fn a_late_error_distinguishes_a_reply_from_a_lost_connection() {
@@ -347,6 +411,7 @@ mod tests {
         let remote = rmcp::model::Tool::new("echo", "Echo", Arc::new(serde_json::Map::new()));
         let tool = McpTool::new(Arc::clone(server), &remote);
         let (_, old) = server.peer().await.unwrap();
+        check_unsent_calls(&tool, old).await;
         let reply = ServiceError::McpError(rmcp::ErrorData::invalid_params("missing text", None));
         server.signed_out().await;
         let out = tool
