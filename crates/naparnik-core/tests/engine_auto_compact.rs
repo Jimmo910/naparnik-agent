@@ -11,14 +11,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry, result, tool_msg};
-use naparnik_api::{ApiError, CompactStatus, ErrorKind, ToolStatus};
+use naparnik_api::{ApiError, CompactStatus, ErrorKind, TimeoutKind, ToolStatus};
 use naparnik_core::config::{CompactSettings, PermissionMode, Ratio};
 use naparnik_core::engine::{EngineConfig, PreambleSource};
 use naparnik_core::protocol::{Event, Op, PlanItem, PlanStatus, Risk};
 use naparnik_core::tool::{
-    LineEnding, ReadRecord, TextEncoding, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec,
+    LineEnding, ReadRecord, ReadTracker, TextEncoding, Tool, ToolContext, ToolOutput, ToolRegistry,
+    ToolSpec,
 };
-use naparnik_testkit::{BackendCall, ScriptedBackend, SseBuilder};
+use naparnik_testkit::{BackendCall, ScriptedBackend, ScriptedStream, SseBuilder};
 use serde_json::{Value, json};
 
 const ENV: &str = "<naparnik_env>env</naparnik_env>";
@@ -419,6 +420,173 @@ fn tracked_tools() -> ToolRegistry {
         r.register(Arc::new(TrackedTool(name))).unwrap();
     }
     r
+}
+
+const FILE_ARGS: &str = r#"{"path":"a.txt"}"#;
+
+fn too_large() -> ApiError {
+    ApiError::Http {
+        status: 413,
+        error_type: None,
+        message: "too large".into(),
+    }
+}
+
+async fn prepare_read() -> (Harness, Arc<ReadTracker>) {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(answer(
+            None,
+            "u1",
+            "a1",
+            &[("c1", "read_file", FILE_ARGS)],
+            100,
+        ))
+        .always_budget(Ok(budget()));
+    let config = compact_config(false);
+    let tracker = Arc::clone(&config.read_tracker);
+    let h = Harness::start(
+        script,
+        tracked_tools(),
+        policy(PermissionMode::AutoEdit),
+        config,
+    )
+    .await;
+    (h, tracker)
+}
+
+async fn tracked_read(refused: bool) -> Harness {
+    let (mut h, tracker) = prepare_read().await;
+    if refused {
+        // The first send fails. The next input tries to close the same call.
+        h.script.expect_send_err(too_large());
+    } else {
+        h.script
+            .expect_send(after("a1", &[("t1", "c1", "read_file")], "a2", &[], 120));
+    }
+    h.input("читай");
+    let events = h.turn().await;
+    assert_eq!(matches!(events.last(), Some(Event::Error { .. })), refused);
+    assert!(tracker.get(&Path::new(ROOT).join("a.txt")).is_some());
+    h
+}
+
+/// Try an edit, read the file again, then retry the edit in a later answer.
+async fn require_new_read(mut h: Harness, parent: Option<&str>) {
+    let missing = "файл не прочитан в этом сеансе: сначала read_file";
+    h.script
+        .expect_send(answer(
+            parent,
+            "u2",
+            "a3",
+            &[("c2", "edit_file", FILE_ARGS)],
+            100,
+        ))
+        .expect_send(
+            SseBuilder::new()
+                .tool_message("t2", "a3", "c2", "edit_file", "error", Some(missing))
+                .raw(&reply("t2", "a4", &[("c3", "read_file", FILE_ARGS)], 120).build()),
+        )
+        .expect_send(after(
+            "a4",
+            &[("t3", "c3", "read_file")],
+            "a5",
+            &[("c4", "edit_file", FILE_ARGS)],
+            140,
+        ))
+        .expect_send(after("a5", &[("t4", "c4", "edit_file")], "a6", &[], 160));
+    h.input("правь");
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    let sent = h.script.sent();
+    let results = &sent[sent.len() - 3..];
+    assert_eq!(
+        results[0].1,
+        tool_msg("a3", vec![result("c2", ToolStatus::Error, Some(missing))])
+    );
+    assert_eq!(
+        results[1].1,
+        tool_msg("a4", vec![result("c3", ToolStatus::Ok, Some("текст"))])
+    );
+    assert_eq!(
+        results[2].1,
+        tool_msg("a5", vec![result("c4", ToolStatus::Ok, Some("исправлено"))])
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn new_conversation_requires_a_new_read() {
+    let h = tracked_read(false).await;
+    h.send(Op::NewConversation);
+    h.script.expect_create("conv-2");
+    require_new_read(h, None).await;
+}
+
+#[tokio::test]
+async fn replacing_a_lost_conversation_requires_a_new_read() {
+    let h = tracked_read(false).await;
+    h.script
+        .expect_send_err(ApiError::Http {
+            status: 404,
+            error_type: Some("resource_not_found".into()),
+            message: "Conversation not found".into(),
+        })
+        .expect_create("conv-2");
+    require_new_read(h, None).await;
+}
+
+#[tokio::test]
+async fn permanently_refused_results_require_a_new_read() {
+    let h = tracked_read(true).await;
+    h.script.expect_send_err(too_large());
+    require_new_read(h, Some("a1")).await;
+}
+
+#[tokio::test]
+async fn interrupting_after_headers_before_the_result_echo_requires_a_new_read() {
+    let (mut h, tracker) = prepare_read().await;
+    h.script
+        .expect_send(ScriptedStream::new(Vec::<u8>::new()).hang());
+    h.input("читай");
+    let wait = async {
+        while h.sent().len() < 2 || h.script.open_streams() == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+        .await
+        .unwrap();
+    assert!(tracker.get(&Path::new(ROOT).join("a.txt")).is_some());
+    h.send(Op::Interrupt);
+    let events = h.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("read_file") && message.contains("c1"))));
+    require_new_read(h, Some("a1")).await;
+}
+
+#[tokio::test]
+async fn an_unknown_compaction_outcome_requires_a_new_read() {
+    for error in [
+        ApiError::Timeout {
+            kind: TimeoutKind::Request,
+        },
+        ApiError::Network {
+            message: "connection lost".into(),
+        },
+    ] {
+        let mut h = tracked_read(false).await;
+        let expected = error.kind();
+        h.script.expect_compact(Err(error));
+        h.send(Op::Compact {
+            instruction: String::new(),
+        });
+        let events = h.turn().await;
+        assert!(matches!(events.last(), Some(Event::Error { kind, .. }) if *kind == expected));
+        require_new_read(h, Some("a2")).await;
+    }
 }
 
 #[tokio::test]
