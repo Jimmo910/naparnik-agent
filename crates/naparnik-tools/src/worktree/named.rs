@@ -178,17 +178,19 @@ async fn tip(git: &Git<'_>, branch: &str) -> Result<Option<String>> {
     Ok(commit.map(str::to_owned))
 }
 
-/// Changed and untracked files. Git does not look into submodules: it would run by their settings.
+/// Git does not look into submodules: it would run by their settings.
+const STATUS: [&str; 6] = [
+    "status",
+    "--porcelain",
+    "-z",
+    "--no-renames",
+    "--untracked-files=all",
+    "--ignore-submodules=dirty",
+];
+
+/// Changed and untracked files outside the end-of-session removal checks.
 pub(super) async fn changes(git: &Git<'_>) -> Result<usize> {
-    let args = [
-        "status",
-        "--porcelain",
-        "-z",
-        "--no-renames",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-    ];
-    Ok(fields(&git.run(&args).await?).count())
+    Ok(fields(&git.run(&STATUS).await?).count())
 }
 
 /// The worktree at `root`, and no other repository around it, with the Git of the original.
@@ -233,7 +235,7 @@ async fn ignored(git: &Git<'_>) -> Result<Vec<String>> {
         "--directory",
         "-z",
     ];
-    let names = git.run(&args).await?;
+    let names = git.walk(&args).await?;
     let names = fields(&names).map(|name| String::from_utf8_lossy(name).into_owned());
     Ok(names.collect())
 }
@@ -329,7 +331,7 @@ impl Named {
         let tip = tip(&git, &self.branch).await?;
         let hidden = fields(&index).filter(|line| is_hidden(&git.root, line));
         let left = Left {
-            files: changes(&git).await?,
+            files: fields(&git.walk(&STATUS).await?).count(),
             commits: self.commits(&git, tip.as_deref()).await?,
             hidden: hidden.count(),
             operation: OPERATIONS.iter().any(|name| own_dir.join(name).exists()),

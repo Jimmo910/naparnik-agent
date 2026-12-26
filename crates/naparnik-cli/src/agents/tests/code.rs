@@ -800,6 +800,8 @@ fn agent_commands_quote_the_directory_like_safe_directory() {
         let remove = format!("git worktree remove --force --force {argument}");
         assert!(message.contains(&remove), "{message}");
     }
+    let model = model_text::patch_failed("busy", Path::new("a\x1bb"), &project);
+    assert!(model.contains("git worktree remove --force --force <directory>"));
 }
 
 #[test]
@@ -823,6 +825,10 @@ fn a_copy_timeout_has_separate_screen_and_model_texts() {
 
 #[test]
 fn slow_includes_are_not_a_request_for_a_commit() {
+    let limit = Duration::from_secs(3);
+    for error in [Error::IncludeTimeout(limit), Error::CheckTimeout(limit)] {
+        assert!(tool::no_copy(&error).text.contains("tell the user"));
+    }
     let result = tool::no_copy(&Error::IncludeTimeout(Duration::from_secs(3)));
     assert!(result.text.contains("included"), "{result:?}");
     assert!(result.text.contains("3 seconds"), "{result:?}");

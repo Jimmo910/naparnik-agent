@@ -39,11 +39,8 @@ const SLOW_GIT: &str = if cfg!(windows) {
     "#!/bin/sh\nexec sleep 10\n"
 };
 
-#[tokio::test]
-async fn a_directory_that_disappeared_during_add_does_not_block_the_patch() {
-    let dir = tempfile::tempdir().unwrap();
-    let cancel = CancellationToken::new();
-    let script = if cfg!(windows) {
+fn warns_once() -> &'static str {
+    if cfg!(windows) {
         "@echo off\r\n\
          if not exist calls 1>&2 echo warning: could not open directory 'gone/': No such file or directory\r\n\
          echo add>>calls\r\n"
@@ -53,18 +50,21 @@ async fn a_directory_that_disappeared_during_add_does_not_block_the_patch() {
              echo \"warning: could not open directory 'gone/': No such file or directory\" >&2\n\
          fi\n\
          echo add >>calls\n"
-    };
-    let git = scripted(dir.path(), script, &cancel);
+    }
+}
+
+#[tokio::test]
+async fn a_directory_that_disappeared_during_add_does_not_block_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let git = scripted(dir.path(), warns_once(), &cancel);
     git.stage().await.unwrap();
     let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
     assert_eq!(calls.lines().count(), 2);
 }
 
-#[tokio::test]
-async fn only_the_second_directory_warning_is_reported() {
-    let dir = tempfile::tempdir().unwrap();
-    let cancel = CancellationToken::new();
-    let script = if cfg!(windows) {
+fn warns_twice() -> &'static str {
+    if cfg!(windows) {
         "@echo off\r\n\
          if exist twice exit /b 1\r\n\
          if exist once echo add>twice\r\n\
@@ -77,12 +77,32 @@ async fn only_the_second_directory_warning_is_reported() {
          if [ -f once ]; then echo add >twice; name=locked; else name=gone; fi\n\
          echo \"warning: could not open directory '$name/': Permission denied\" >&2\n\
          echo add >once\n"
-    };
-    let git = scripted(dir.path(), script, &cancel);
+    }
+}
+
+#[tokio::test]
+async fn only_the_second_directory_warning_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let git = scripted(dir.path(), warns_twice(), &cancel);
     let Error::Staging(details) = git.stage().await.unwrap_err() else {
         panic!("expected a staging error");
     };
     assert_eq!(details.unreadable.shown, ["locked"]);
+}
+
+#[tokio::test]
+async fn a_walk_retries_once_and_uses_only_the_last_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let git = scripted(dir.path(), warns_once(), &cancel);
+    assert!(git.walk(&["status"]).await.unwrap().is_empty());
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+
+    let git = scripted(dir.path(), warns_twice(), &cancel);
+    let error = git.walk(&["ls-files", "--others"]).await.unwrap_err();
+    assert!(matches!(error, Error::Unreadable(dirs) if dirs.shown == ["locked"]));
 }
 
 #[tokio::test]

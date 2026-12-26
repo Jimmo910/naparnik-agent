@@ -64,6 +64,9 @@ pub enum Error {
     /// Work appeared in a named copy that was to be removed.
     #[error("the copy has changed")]
     Changed,
+    /// Git skipped part of a named copy while looking for work.
+    #[error("Git could not open directories in the copy: {0}")]
+    Unreadable(Directories),
     /// Without its reflog the commits left behind in a named copy cannot be seen.
     #[error("the copy has no reflog")]
     NoReflog,

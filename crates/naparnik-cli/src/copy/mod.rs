@@ -239,16 +239,17 @@ impl SessionCopy {
         }
     }
 
-    /// With the commands for the user when the settings keep the copy. What is in the copy has not
-    /// been looked at then.
+    /// Include recovery commands when the copy could not be checked.
     fn not_removed(&self, error: &Error) -> String {
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let why = text::not_removed(root, error);
-        if !matches!(error, Error::Settings(_)) {
-            return why;
-        }
+        let advice = match error {
+            Error::Settings(_) => text::NOT_LOOKED.to_owned(),
+            Error::Unreadable(_) => text::after_access(&self.name),
+            _ => return why,
+        };
         let how = text::how_to_remove(&self.original, root, branch, false);
-        format!("{why}. {} {how}", text::NOT_LOOKED)
+        format!("{why}. {advice} {how}")
     }
 }
 

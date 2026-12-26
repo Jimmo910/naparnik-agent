@@ -298,19 +298,38 @@ impl<'a> Git<'a> {
             })
     }
 
-    /// A directory can disappear as Git walks the tree. Retry once in the same temporary
-    /// index and judge only the last attempt.
+    /// A directory can disappear as Git walks the tree. Retry once with the same index
+    /// and judge only the last attempt.
+    async fn walk_output(&self, args: &[&str]) -> Result<Output> {
+        let output = self.launch(args, Stdio::null()).await?;
+        if output.status.success() && super::staging::skipped_directory(&output.stderr) {
+            return self.launch(args, Stdio::null()).await;
+        }
+        Ok(output)
+    }
+
+    /// A partial listing cannot establish that a named copy is safe to remove.
+    pub async fn walk(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self.walk_output(args).await?;
+        if super::staging::skipped_directory(&output.stderr) {
+            let dirs = super::staging::unreadable(&output.stderr);
+            return Err(Error::Unreadable(dirs));
+        }
+        self.stdout(output)
+    }
+
     pub async fn stage(&self) -> Result<()> {
         let args = ["add", "-A", "--ignore-errors", "--", "."];
-        let mut output = self.launch(&args, Stdio::null()).await?;
-        if output.status.success() && super::staging::skipped_directory(&output.stderr) {
-            output = self.launch(&args, Stdio::null()).await?;
-        }
+        let output = self.walk_output(&args).await?;
         super::staging::check(self, &output).await
     }
 
     async fn execute(&self, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
         let output = self.launch(args, input).await?;
+        self.stdout(output)
+    }
+
+    fn stdout(&self, output: Output) -> Result<Vec<u8>> {
         if output.status.success() {
             Ok(output.stdout)
         } else {

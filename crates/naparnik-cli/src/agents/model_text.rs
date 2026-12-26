@@ -168,11 +168,12 @@ pub(super) fn no_copy(error: &Error) -> String {
         }
         Error::IncludeTimeout(limit) => format!(
             "role code could not create a copy. Checking included Git settings took longer than \
-             {} seconds. Try again later. {OTHER_ROLES}",
+             {} seconds. Try again later. If it fails again, tell the user. {OTHER_ROLES}",
             limit.as_secs()
         ),
         Error::CheckTimeout(limit) => format!(
-            "role code could not check the repository within {} seconds. Try again later. {OTHER_ROLES}",
+            "role code could not check the repository within {} seconds. Try again later. \
+             If it fails again, tell the user. {OTHER_ROLES}",
             limit.as_secs()
         ),
         Error::Timeout(limit) => format!(
@@ -240,7 +241,7 @@ fn removal_steps(copy: &str, project: &Project) -> String {
         let steps = removal_command("<directory>", project);
         format!(
             "The directory for the command: {copy}. The user puts it in place of <directory> \
-             unchanged, quoted by the rules of their shell (cmd or PowerShell). {steps}"
+             unchanged, quoted by the rules of their shell. {steps}"
         )
     }
 }

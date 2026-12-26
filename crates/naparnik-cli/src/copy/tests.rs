@@ -142,6 +142,35 @@ async fn an_interrupted_look_keeps_the_copy() {
     assert!(copy.close().await.contains("удалены"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_skipped_directory_keeps_the_copy_and_explains_how_to_continue() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let place = Place::new();
+    let mut copy = place.open("fix").await.unwrap();
+    let dir = copy.tree.root().join("new work");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes"), "mine").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&dir).is_err();
+    let line = copy.close().await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        for part in [
+            "не удалена",
+            "не смог открыть каталог \"new work\"",
+            "Восстановите доступ",
+            "naparnik --worktree fix",
+            "git worktree remove --force",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(!line.contains("изменено файлов: 0"), "{line}");
+    }
+    assert!(copy.tree.root().join("a.txt").is_file());
+}
+
 #[tokio::test]
 async fn a_copy_in_use_is_refused_and_then_goes_on() {
     let place = Place::new();
@@ -549,7 +578,7 @@ fn only_plain_windows_paths_go_into_commands() {
     for c in special.chars().chain(quotes.chars()) {
         let path = format!("dir/a{c}b/repo");
         assert!(text::manual_path(&path, true), "{c:?}");
-        assert!(!text::manual_path(&path, false), "{c:?}");
+        assert_eq!(text::manual_path(&path, false), c.is_control(), "{c:?}");
     }
 }
 
@@ -572,6 +601,17 @@ fn windows_advice_lists_the_directory_once_for_all_steps() {
             assert_eq!(message.matches(path).count(), 1, "{message}");
             assert_eq!(message.lines().count(), 1, "{message}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_escaped_directory_is_not_a_shell_argument() {
+    for path in ["a\x1bb", "a\u{202e}b", "a\nb", "a\tb"] {
+        let argument = text::directory_argument(path);
+        assert_eq!(argument.word, "<каталог>");
+        assert!(argument.note.contains("исходный путь"));
+        assert_eq!(argument.note.lines().count(), 1);
     }
 }
 

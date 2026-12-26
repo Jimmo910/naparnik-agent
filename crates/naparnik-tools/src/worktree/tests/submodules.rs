@@ -325,11 +325,23 @@ fn a_multiline_warning_and_an_error_keep_both_paths() {
 }
 
 #[test]
+fn a_partial_directory_name_is_counted_without_losing_the_next_warning() {
+    let message = "warning: could not open directory 'a': b\nc/': Permission denied\n\
+                   warning: could not open directory 'next/': Permission denied\n";
+    let Error::Staging(details) = refusal(message, b"") else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.unreadable.shown, ["next"]);
+    assert_eq!(details.unreadable.more, 1);
+}
+
+#[test]
 fn an_ambiguous_diagnostic_does_not_identify_a_repository() {
     let message = "error: 'amb?/' does not have a commit checked out\n";
     let error = refusal(message, b"amb?/\0amb\x01/\0");
     assert!(!error.to_string().contains("\"amb?\""));
     assert!(!error.to_string().contains("\"amb\\u{1}\""));
+    assert!(matches!(error, Error::Staging(it) if it.nested.more == 1));
 }
 
 /// With this setting Git shows no change of the submodule at all.
