@@ -653,6 +653,19 @@ async fn a_command_is_answered_in_the_language_of_the_user() {
         "{first}"
     );
     assert_eq!(text(2), format!("{commit}\n\n(Reply in English.)"));
+
+    h.script
+        .expect_create("conv-2")
+        .expect_send(SseBuilder::answer("u4", "a4", "Four."));
+    h.send(Op::NewConversation);
+    h.input(&review);
+    h.turn().await;
+    let sent = h.script.sent();
+    assert_eq!(sent[3].0, "conv-2");
+    assert!(
+        matches!(&sent[3].1.content, naparnik_api::OutgoingContent::Text(t)
+            if t.ends_with(&format!("{review}\n\n(Reply in English.)")))
+    );
     h.finish().await;
 }
 
