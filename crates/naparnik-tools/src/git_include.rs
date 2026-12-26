@@ -93,12 +93,12 @@ enum Question {
     List(usize),
 }
 
-/// The directories where no included file may lie, whoever asks: those that commands may write, the
-/// data of the program with the copies of all sessions, and the projects.
+/// The directories where no included file may lie, whoever asks: those that commands may write or
+/// could write before, the data of the program with the copies of all sessions, and the projects.
 fn closed_dirs(repository: &Repository<'_>) -> Vec<PathBuf> {
-    let Closed { writable, data, .. } = repository.closed;
-    let data = std::slice::from_ref(data);
-    [writable.as_slice(), data, repository.projects].concat()
+    let data = std::slice::from_ref(&repository.closed.data);
+    let roots = repository.closed.roots();
+    [roots.as_slice(), data, repository.projects].concat()
 }
 
 impl Includes {

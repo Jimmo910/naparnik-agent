@@ -57,9 +57,9 @@ pub struct Cli {
     #[arg(skip)]
     pub renewals: naparnik_mcp::Renewals,
 
-    // This run already holds the lock of its copy (`--worktree`); not an argument.
+    // Present while this run holds its copy (`--worktree`), shared with each session.
     #[arg(skip)]
-    pub copy_is_held: bool,
+    pub(crate) copy_roots: Option<crate::copy::Roots>,
 }
 
 // Options shared by `exec` and the dialogue (no doc comment: clap would take it as `about`).

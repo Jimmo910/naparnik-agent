@@ -27,7 +27,8 @@ const PROJECT: &str = "project";
 /// Holds the path of the original when the project is itself a copy (`--worktree`), which may be
 /// gone; an older directory has no such file.
 const ORIGINAL: &str = "original";
-/// Holds [`Closed::writable`] as a JSON list; an older directory has no such file.
+/// Holds as a JSON list all directories that commands of the session could write; an older directory
+/// has no such file. Only the session itself writes it.
 const WRITABLE: &str = "writable";
 const COPY_PREFIX: &str = "naparnik-";
 /// A [`sweep`] may hold the lock for a moment: tries and the pause between them.
@@ -116,14 +117,38 @@ impl Store {
     pub(super) fn closed(&self) -> Closed {
         Closed {
             writable: self.sandbox.policy().write_roots.clone(),
+            earlier: Vec::new(),
             original: Some(self.original.clone()),
             data: data_of(&self.dir),
         }
     }
 
+    /// [`Self::closed`] with the saved list. The caller holds [`Self::lock`]: the agents of the
+    /// session share the file.
+    fn closed_with_saved(&self) -> worktree::Result<Closed> {
+        let mut closed = self.closed();
+        closed.earlier = saved_roots(&self.dir)?;
+        Ok(closed)
+    }
+
+    /// [`Self::closed_with_saved`]; the directories that commands may write now are saved too.
+    async fn remember_roots(&self) -> worktree::Result<Closed> {
+        let _guard = self.lock.lock().await;
+        let closed = self.closed_with_saved()?;
+        save_roots(&self.dir, &closed)?;
+        Ok(closed)
+    }
+
     /// Why [`Self::copy`] cannot work; looks only. `None` also when that is not known.
     pub(super) async fn obstacle(&self) -> Option<worktree::Error> {
-        let checked = worktree::check(&self.project, &self.dir, &self.closed()).await;
+        let closed = {
+            let _guard = self.lock.lock().await;
+            self.closed_with_saved()
+        };
+        let checked = match closed {
+            Ok(closed) => worktree::check(&self.project, &self.dir, &closed).await,
+            Err(error) => Err(error),
+        };
         checked.err().filter(|error| !error.is_inconclusive())
     }
 
@@ -131,15 +156,14 @@ impl Store {
     /// cancelled: a half-made copy could not be found again.
     pub(super) async fn copy(&self) -> worktree::Result<Worktree> {
         self.open().await?;
-        let closed = self.closed();
-        keep_writable(&self.dir, &closed.writable)?;
+        let closed = self.remember_roots().await?;
         let tree = worktree::create(&self.project, &self.dir, &closed, &Default::default()).await?;
         // Protect the copy before the first edit, even if saving later fails for lack of space.
         let record = tree.root().with_extension("unsaved");
         let marked = tokio::task::spawn_blocking(move || fs::File::create_new(record).map(drop));
         if let Err(error) = marked.await.map_err(io::Error::other).flatten() {
             // No agent has worked in it yet.
-            let _ = worktree::remove(&tree, &Default::default()).await;
+            let _ = self.remove(&tree).await;
             return Err(error.into());
         }
         Ok(tree)
@@ -165,9 +189,15 @@ impl Store {
         .map_err(io::Error::other)?
     }
 
-    /// Only after [`Self::release`].
+    pub(super) async fn finish(&self, tree: &Worktree) -> worktree::Result<Patch> {
+        let closed = self.remember_roots().await?;
+        worktree::finish(tree, &closed.writable, &Default::default()).await
+    }
+
+    /// Only after [`Self::release`] or when the initial record could not be made.
     pub(super) async fn remove(&self, tree: &Worktree) -> worktree::Result<()> {
-        worktree::remove(tree, &Default::default()).await?;
+        let closed = self.remember_roots().await?;
+        worktree::remove(tree, &closed.writable, &Default::default()).await?;
         forget_copy(tree.root()).await;
         Ok(())
     }
@@ -257,24 +287,46 @@ impl Store {
     }
 }
 
-/// Writes [`WRITABLE`] for [`closed_of`].
-fn keep_writable(dir: &Path, writable: &[PathBuf]) -> io::Result<()> {
-    let paths = writable.iter().map(|path| path.to_string_lossy());
-    fs::write(dir.join(WRITABLE), Value::from_iter(paths).to_string())
+/// The list in [`WRITABLE`]. A missing one is normal for the first copy and for older sessions.
+fn saved_roots(dir: &Path) -> worktree::Result<Vec<PathBuf>> {
+    let file = dir.join(WRITABLE);
+    let read = match fs::read(&file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    };
+    read.map_err(|error| worktree::Error::Roots { file, error })
 }
 
-/// [`Store::closed`] of the session with the directory `dir`, for the removal of its copies. Commands
-/// may always write the temporary directory.
-pub(super) fn closed_of(dir: &Path) -> Closed {
-    let text = fs::read_to_string(dir.join(WRITABLE)).unwrap_or_default();
-    let mut writable: Vec<PathBuf> = serde_json::from_str(&text).unwrap_or_default();
-    writable.push(std::env::temp_dir());
+/// Adds [`Closed::writable`] to the list `closed.earlier` read from [`WRITABLE`]. The file is
+/// replaced only by a whole one.
+fn save_roots(dir: &Path, closed: &Closed) -> io::Result<()> {
+    let mut all = closed.clone();
+    all.remember(&closed.writable);
+    if all.earlier.len() == closed.earlier.len() {
+        return Ok(());
+    }
+    let next = dir.join("writable.next");
+    let mut file = fs::File::create(&next)?;
+    file.write_all(&serde_json::to_vec(&all.earlier)?)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(next, dir.join(WRITABLE))
+}
+
+/// [`Store::closed`] of the session with the directory `dir`, for the removal of its copies by a
+/// session whose commands may write `writable`: that one leaves the saved list as it is. Commands may
+/// always write the temporary directory.
+pub(super) fn closed_of(dir: &Path, writable: &[PathBuf]) -> worktree::Result<Closed> {
     let original = fs::read_to_string(dir.join(ORIGINAL)).ok();
-    Closed {
+    let mut writable = writable.to_vec();
+    writable.push(std::env::temp_dir());
+    Ok(Closed {
         writable,
+        earlier: saved_roots(dir)?,
         original: original.map(PathBuf::from),
         data: data_of(dir),
-    }
+    })
 }
 
 fn load(dir: &Path, agent: &str) -> Option<Record> {
@@ -357,9 +409,9 @@ fn names(dir: &Path) -> Vec<String> {
 
 /// Removes what agents of sessions that do not run any more left: their copies, and the patches of
 /// sessions whose journal is gone.
-pub(crate) async fn sweep(data_dir: &Path, events: &UnboundedSender<Event>) {
+pub(crate) async fn sweep(data_dir: &Path, events: &UnboundedSender<Event>, writable: &[PathBuf]) {
     for session_id in names(&data_dir.join(DIR)) {
-        sweep_one(data_dir, &session_id, Some(events)).await;
+        sweep_one(data_dir, &session_id, Some(events), writable).await;
     }
 }
 
@@ -368,11 +420,30 @@ async fn forget_copy(root: &Path) {
     let _ = tokio::task::spawn_blocking(move || records.map(fs::remove_file)).await;
 }
 
+/// Removes the copy `name` through the repository of `project`: with git, or without it when the saved
+/// list of the session cannot be read.
+async fn remove_through(
+    project: &Path,
+    dir: &Path,
+    name: &str,
+    writable: &[PathBuf],
+) -> worktree::Result<()> {
+    let never = Default::default();
+    match closed_of(dir, writable) {
+        Ok(closed) => worktree::remove_stale(project, dir, name, &closed, &never).await,
+        Err(refusal) => worktree::without_git(project, dir, name, refusal, &never).await,
+    }
+}
+
 /// Removes the copy `name` through the repository of the project, or of its original when the project
 /// is gone. If neither is available, the copy stays for a retry until the session `is_deleted`: then
 /// the record is enough.
-async fn remove_copy(dir: &Path, name: &str, is_deleted: bool) -> worktree::Result<()> {
-    let (closed, never) = (closed_of(dir), Default::default());
+async fn remove_copy(
+    dir: &Path,
+    name: &str,
+    is_deleted: bool,
+    writable: &[PathBuf],
+) -> worktree::Result<()> {
     let mut failure = worktree::Error::NotRepository;
     let mut projects = Vec::new();
     for place in [PROJECT, ORIGINAL] {
@@ -384,7 +455,7 @@ async fn remove_copy(dir: &Path, name: &str, is_deleted: bool) -> worktree::Resu
             continue;
         }
         if project.is_dir() {
-            match worktree::remove_stale(&project, dir, name, &closed, &never).await {
+            match remove_through(&project, dir, name, writable).await {
                 Err(error @ worktree::Error::Registration(_)) => return Err(error),
                 Err(error) => failure = error,
                 Ok(()) => return Ok(()),
@@ -393,7 +464,7 @@ async fn remove_copy(dir: &Path, name: &str, is_deleted: bool) -> worktree::Resu
         projects.push(project);
     }
     if is_deleted {
-        return worktree::remove_orphan(projects, dir, name, &never).await;
+        return worktree::remove_orphan(projects, dir, name, &Default::default()).await;
     }
     Err(failure)
 }
@@ -411,11 +482,16 @@ fn report_left(root: &Path, error: &worktree::Error, events: Option<&UnboundedSe
 }
 
 /// Removing a journal must not consume the warning due at the next start.
-pub(crate) async fn sweep_session(data_dir: &Path, session_id: &str) {
-    sweep_one(data_dir, session_id, None).await;
+pub(crate) async fn sweep_session(data_dir: &Path, session_id: &str, writable: &[PathBuf]) {
+    sweep_one(data_dir, session_id, None, writable).await;
 }
 
-async fn sweep_one(data_dir: &Path, session_id: &str, events: Option<&UnboundedSender<Event>>) {
+async fn sweep_one(
+    data_dir: &Path,
+    session_id: &str,
+    events: Option<&UnboundedSender<Event>>,
+    writable: &[PathBuf],
+) {
     let dir = dir_of(data_dir, session_id);
     if !is_session_id(session_id) || !dir.is_dir() {
         return;
@@ -423,7 +499,7 @@ async fn sweep_one(data_dir: &Path, session_id: &str, events: Option<&UnboundedS
     if let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) {
         let journal = journal_path(data_dir, session_id);
         let is_deleted = journal.is_some_and(|journal| !journal.exists());
-        sweep_locked(dir, is_deleted, lock, events).await;
+        sweep_locked(dir, is_deleted, lock, events, writable).await;
     }
 }
 
@@ -433,6 +509,7 @@ pub(super) async fn sweep_locked(
     is_deleted: bool,
     lock: SessionLock,
     events: Option<&UnboundedSender<Event>>,
+    writable: &[PathBuf],
 ) {
     let entries = names(&dir);
     let copies = || entries.iter().filter(|name| name.starts_with(COPY_PREFIX));
@@ -451,7 +528,7 @@ pub(super) async fn sweep_locked(
                 .is_ok_and(|m| m.is_file())
         {
             let root = dir.join(name);
-            match remove_copy(&dir, name, is_deleted).await {
+            match remove_copy(&dir, name, is_deleted, writable).await {
                 Ok(()) => forget_copy(&root).await,
                 Err(error) => report_left(&root, &error, events),
             }

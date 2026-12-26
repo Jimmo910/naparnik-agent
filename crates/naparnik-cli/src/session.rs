@@ -182,17 +182,29 @@ pub(crate) fn guarded_paths(ctx: &Context) -> Vec<PathBuf> {
 
 /// Closes the session's command sandbox when the session is dropped (its temp directory
 /// goes with the session, not with the last reference a task may still hold).
-pub struct SandboxEnd(Arc<CommandSandbox>);
+pub struct SandboxEnd {
+    sandbox: Arc<CommandSandbox>,
+    copy_roots: Option<crate::copy::Roots>,
+}
 
 impl SandboxEnd {
-    pub(crate) fn new(sandbox: Arc<CommandSandbox>) -> Self {
-        Self(sandbox)
+    pub(crate) fn new(
+        sandbox: Arc<CommandSandbox>,
+        copy_roots: Option<crate::copy::Roots>,
+    ) -> Self {
+        Self {
+            sandbox,
+            copy_roots,
+        }
     }
 }
 
 impl Drop for SandboxEnd {
     fn drop(&mut self) {
-        self.0.close();
+        if let Some(roots) = &self.copy_roots {
+            roots.remember(&self.sandbox.policy().write_roots);
+        }
+        self.sandbox.close();
     }
 }
 
@@ -337,7 +349,10 @@ fn open_journal(ctx: &Context, source: Source) -> anyhow::Result<Opened> {
 pub fn start_retention(ctx: &Context, session: &Session) -> crate::retention::Retention {
     let backend: Arc<dyn naparnik_core::backend::Backend> = session.client.clone();
     crate::retention::Retention::spawn(
-        ctx.dirs.data.clone(),
+        crate::retention::Locations {
+            data: ctx.dirs.data.clone(),
+            writable: Arc::from(session.sandbox.policy().write_roots.as_slice()),
+        },
         ctx.config.settings.sessions.keep_days,
         ctx.config.settings.base_url.clone(),
         backend,
@@ -489,7 +504,7 @@ pub async fn start(
     let policy =
         permission_policy(ctx, mode, confirmations)?.with_skill_dirs(&files.0.user_skill_dirs());
     let sandbox = command_sandbox(ctx, policy.guard().extra_roots(), Vec::new());
-    let sandbox_end = SandboxEnd(Arc::clone(&sandbox));
+    let sandbox_end = SandboxEnd::new(Arc::clone(&sandbox), ctx.copy_roots.clone());
     let id = (opened.session_id.as_str(), &sandbox);
     let agents = agents::setup(ctx, setup, id, &mut registry, &client, &onec, &files)?;
     let (workmate, rules) = files;
@@ -673,7 +688,7 @@ mod tests {
             backend.clone(),
             &Passes,
         ));
-        let end = SandboxEnd(Arc::clone(&sandbox));
+        let end = SandboxEnd::new(Arc::clone(&sandbox), None);
         assert!(matches!(
             sandbox.prepare(&["true".to_owned()]),
             Prepared::Wrapped(_)

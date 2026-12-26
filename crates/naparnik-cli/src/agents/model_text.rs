@@ -162,8 +162,10 @@ const OTHER_ROLES: &str = "If no files are to be changed, use role run for comma
 /// Why there is no copy of the project to work in, and what fits instead.
 pub(super) fn no_copy(error: &Error) -> String {
     match error {
-        // The error ends with the directory.
-        Error::Untrusted(_) => format!("role code cannot work here. {OTHER_ROLES}. {error}"),
+        // The error ends with the directory or the file.
+        Error::Untrusted(_) | Error::Roots { .. } => {
+            format!("role code cannot work here. {OTHER_ROLES}. {error}")
+        }
         Error::Timeout(limit) => format!(
             "role code could not create a copy: Git did not finish within {} seconds. It may work \
              later; if it fails again, tell the user. {OTHER_ROLES}",

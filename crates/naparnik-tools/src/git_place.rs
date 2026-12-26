@@ -89,14 +89,17 @@ fn check_own_by(
     Ok(())
 }
 
-/// Refuses a common directory in the directory for temporary files, when that is one of `writable`
-/// and no other of them, nor one of `projects`, holds it. Commands may write there.
+/// Refuses a common directory in the directory for temporary files, when commands may write that
+/// (`writable`) or could before (`earlier`), and no other of `writable`, nor one of `projects`, holds
+/// the common one: the sandbox protects a `.git` in the directories that are open now.
 pub fn check_temp(
     common_dir: &Path,
     writable: &[PathBuf],
+    earlier: &[PathBuf],
     projects: &[PathBuf],
 ) -> Result<(), SettingsError> {
-    let checked = shared_temp().map(|temp| check_temp_at(&temp, common_dir, writable, projects));
+    let checked =
+        shared_temp().map(|temp| check_temp_at(&temp, common_dir, writable, earlier, projects));
     checked.unwrap_or(Ok(()))
 }
 
@@ -104,6 +107,7 @@ fn check_temp_at(
     temp: &Path,
     common_dir: &Path,
     writable: &[PathBuf],
+    earlier: &[PathBuf],
     projects: &[PathBuf],
 ) -> Result<(), SettingsError> {
     let real = common_dir.canonicalize();
@@ -113,8 +117,9 @@ fn check_temp_at(
             .is_ok_and(|dir| common_dir.starts_with(dir))
     };
     let is_temp = |dir: &PathBuf| dir.canonicalize().is_ok_and(|dir| dir == temp);
-    let mut holders = writable.iter().filter(|dir| holds(dir)).peekable();
-    if holders.peek().is_some() && holders.all(is_temp) && !projects.iter().any(holds) {
+    let is_open = common_dir.starts_with(temp) && writable.iter().chain(earlier).any(is_temp);
+    let others = writable.iter().filter(|dir| !is_temp(dir));
+    if is_open && !others.chain(projects).any(holds) {
         return Err(SettingsError::Temporary(common_dir));
     }
     Ok(())

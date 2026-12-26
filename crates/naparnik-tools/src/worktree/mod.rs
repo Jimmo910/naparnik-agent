@@ -14,7 +14,7 @@ mod tests;
 
 use crate::git_program::ProgramError;
 use crate::git_settings::SettingsError;
-pub use cleanup::remove_orphan;
+pub use cleanup::{remove_orphan, without_git};
 use git::{Git, Program, Step};
 pub use litter::Litter;
 use std::fs;
@@ -78,6 +78,14 @@ pub enum Error {
     /// Git could not be kept from starting the programs its settings name.
     #[error(transparent)]
     Settings(#[from] SettingsError),
+    /// The saved list of the directories that commands could write is not readable. Without it no Git
+    /// is started for the copies beside it.
+    #[error(
+        "the file with the list of directories that were open to commands cannot be read ({error}). \
+         Tell the user to start a new session: {}",
+        .file.display()
+    )]
+    Roots { file: PathBuf, error: String },
     #[error("git: {0}")]
     Git(String),
     /// Git would put the files of a patch there, not into the top they were checked in.
@@ -117,14 +125,33 @@ impl Error {
 /// What is closed besides the project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Closed {
-    /// Directories that sandboxed commands may write.
+    /// Directories that sandboxed commands may write now.
     pub writable: Vec<PathBuf>,
+    /// Those that they could write before, and the directory of the copies. They are closed too, but
+    /// never the reason to accept a place ([`crate::git_place::check_temp`]).
+    pub earlier: Vec<PathBuf>,
     /// What the project is a copy of; may be the project itself. The settings of the repository may
     /// be on its network drive.
     pub original: Option<PathBuf>,
     /// The data directory of the program, where the copies of all sessions are. No file in it may be
     /// included by the settings of a repository.
     pub data: PathBuf,
+}
+
+impl Closed {
+    /// Adds `roots` to [`Self::earlier`].
+    pub fn remember(&mut self, roots: &[PathBuf]) {
+        for root in roots {
+            if !self.earlier.contains(root) {
+                self.earlier.push(root.clone());
+            }
+        }
+    }
+
+    /// [`Self::writable`] and [`Self::earlier`].
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
+        [self.writable.as_slice(), self.earlier.as_slice()].concat()
+    }
 }
 
 #[derive(Debug)]
@@ -152,6 +179,15 @@ impl Worktree {
     }
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// What is closed when commands may write `writable` now. The directories of the creation stay
+    /// closed.
+    fn closed_now(&self, writable: &[PathBuf]) -> Closed {
+        let mut closed = self.closed.clone();
+        closed.remember(&self.closed.writable);
+        closed.writable = writable.to_vec();
+        closed
     }
 }
 
@@ -207,7 +243,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// `closed` with the directory of the copies.
 fn closed_with(parent_dir: &Path, closed: &Closed) -> Closed {
     let mut closed = closed.clone();
-    closed.writable.push(parent_dir.to_owned());
+    closed.remember(&[parent_dir.to_owned()]);
     closed
 }
 
@@ -327,7 +363,7 @@ pub async fn create(
         untracked_names,
     };
     if let Err(error) = make_project(&wt.root, &relative) {
-        remove(&wt, &CancellationToken::new()).await?;
+        remove(&wt, &wt.closed.writable, &CancellationToken::new()).await?;
         return Err(error.into());
     }
     Ok(wt)
@@ -363,9 +399,14 @@ fn make_project(root: &Path, relative: &Path) -> std::io::Result<()> {
 }
 
 /// Capture the final files regardless of intermediate agent commits or staging. Changes of
-/// submodules and new by-products of tools are left out and named.
-pub async fn finish(wt: &Worktree, cancel: &CancellationToken) -> Result<Patch> {
-    let program = git::program(&wt.source, &wt.closed)?;
+/// submodules and new by-products of tools are left out and named. `writable` comes from the
+/// session at the time the patch is made.
+pub async fn finish(
+    wt: &Worktree,
+    writable: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<Patch> {
+    let program = git::program(&wt.source, &wt.closed_now(writable))?;
     let mut git = Git::open(&program, &wt.root, cancel).await?;
     if git.root.canonicalize()? != wt.root.canonicalize()? {
         return Err(Error::Ownership);
@@ -468,9 +509,11 @@ async fn verify(
     })
 }
 
-pub async fn remove(wt: &Worktree, cancel: &CancellationToken) -> Result<()> {
+/// Check Git against the roots of creation and those writable at removal.
+pub async fn remove(wt: &Worktree, writable: &[PathBuf], cancel: &CancellationToken) -> Result<()> {
     let parent = wt.root.parent().ok_or(Error::Ownership)?;
-    remove_stale(&wt.source, parent, &wt.id, &wt.closed, cancel).await
+    let closed = wt.closed_now(writable);
+    remove_stale(&wt.source, parent, &wt.id, &closed, cancel).await
 }
 
 /// The session owner creates this record beside the copy only after saving its work.

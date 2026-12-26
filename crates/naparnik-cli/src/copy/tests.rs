@@ -66,16 +66,76 @@ impl Place {
 }
 
 impl SessionCopy {
-    async fn close(&self) -> String {
+    async fn close(&mut self) -> String {
         self.end(std::future::pending()).await
     }
+}
+
+#[tokio::test]
+async fn the_end_of_a_copy_counts_directories_added_during_the_dialogue() {
+    use naparnik_core::sandbox::CommandSandbox;
+    use std::sync::Arc;
+
+    let place = Place::new();
+    let shared = tempfile::tempdir().unwrap();
+    let file = shared.path().join("shared.cfg");
+    fs::write(&file, "[core]\n\tabbrev = 12\n").unwrap();
+    let name = file.to_str().unwrap();
+    git(&place.project, &["config", "include.path", name]);
+    let mut control = place.open("control").await.unwrap();
+    assert!(control.close().await.contains("удалены"));
+
+    let mut copy = place.open("fix").await.unwrap();
+    let sandbox = Arc::new(CommandSandbox::off());
+    let end = crate::session::SandboxEnd::new(Arc::clone(&sandbox), Some(copy.roots.clone()));
+    sandbox.add_root(shared.path(), None).unwrap();
+    drop(end);
+    let line = copy.close().await;
+    let error = Error::Settings(SettingsError::Include(name.to_owned()));
+    let root = copy.tree.root();
+    for part in [
+        text::not_removed(root, &error),
+        text::how_to_remove(&copy.original, root, "naparnik/fix", false),
+    ] {
+        assert!(line.contains(&part), "{line}");
+    }
+    assert!(line.contains("/add-dir"), "{line}");
+    assert!(root.join("a.txt").is_file());
+}
+
+/// What the test above does by hand: the session itself hands its directories over at its end.
+#[tokio::test]
+async fn a_session_leaves_its_directories_for_the_end_of_the_copy() {
+    use crate::session::{self, Mcp, Setup, Source};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake-key").unwrap();
+    let roots = Roots::default();
+    ctx.copy_roots = Some(roots.clone());
+    let setup = Setup {
+        mode: None,
+        max_rounds: None,
+        non_interactive: false,
+        persist_rules: false,
+        ignore_budget: true,
+        prefetch_budget: false,
+        yolo: false,
+    };
+    let new = Source::New { journal: false };
+    let session = session::start(&ctx, setup, new, Mcp::Start).await.unwrap();
+    let opened = tmp.path().join("opened");
+    session.sandbox.add_root(&opened, None).unwrap();
+    session.mcp.shutdown().await;
+    assert!(!roots.0.lock().unwrap().contains(&opened));
+    drop(session);
+    assert!(roots.0.lock().unwrap().contains(&opened));
 }
 
 /// Ctrl+C while the copy is looked at ends that at once, and the copy stays whole.
 #[tokio::test]
 async fn an_interrupted_look_keeps_the_copy() {
     let place = Place::new();
-    let copy = place.open("fix").await.unwrap();
+    let mut copy = place.open("fix").await.unwrap();
     let line = copy.end(std::future::ready(())).await;
     assert!(line.contains("не удалена: прервано"), "{line}");
     assert!(copy.tree.root().join("a.txt").is_file());
@@ -85,12 +145,12 @@ async fn an_interrupted_look_keeps_the_copy() {
 #[tokio::test]
 async fn a_copy_in_use_is_refused_and_then_goes_on() {
     let place = Place::new();
-    let copy = place.open("a.b").await.unwrap();
+    let mut copy = place.open("a.b").await.unwrap();
     let error = place.open("a.b").await.unwrap_err().to_string();
     assert!(error.contains("копия a.b занята"), "{error}");
     let root = copy.tree.root().to_owned();
     // A name with the same beginning has a lock of its own.
-    let other = place.open("a.c").await.unwrap();
+    let mut other = place.open("a.c").await.unwrap();
     assert!(other.close().await.contains("naparnik/a.c удалены"));
 
     fs::write(root.join("new.txt"), "x").unwrap();
@@ -105,7 +165,7 @@ async fn a_copy_in_use_is_refused_and_then_goes_on() {
         assert!(line.contains(part), "{part}: {line}");
     }
     drop(copy);
-    let again = place.reopen(&place.project, "a.b").await;
+    let mut again = place.reopen(&place.project, "a.b").await;
     assert!(again.tree.exists());
     assert_eq!(again.tree.root(), root);
     fs::rename(root.join("new.txt"), place.tmp.path().join("new.txt")).unwrap();
@@ -138,7 +198,7 @@ async fn a_start_inside_the_copy_keeps_it() {
     let first = place.open("fix").await.unwrap();
     let root = first.tree.root().to_owned();
     drop(first);
-    let inside = place.reopen(&root, "fix").await;
+    let mut inside = place.reopen(&root, "fix").await;
     assert_eq!(inside.tree.root(), root);
     assert!(inside.close().await.contains("осталась"));
     assert!(root.join("a.txt").is_file());
@@ -152,12 +212,12 @@ async fn a_start_with_cwd_in_the_copy_counts_and_keeps_the_work() {
     let root = first.tree.root().to_owned();
     git(&root, &["commit", "-qm", "own", "--allow-empty"]);
     drop(first);
-    let again = place.reopen(&root, "fix").await;
+    let mut again = place.reopen(&root, "fix").await;
     assert!(again.close().await.contains("коммитов: 1"));
     drop(again);
     git(&place.project, &["merge", "-q", "naparnik/fix"]);
     // The shell is elsewhere.
-    let again = place.retry(&root, &place.project, "fix").await;
+    let mut again = place.retry(&root, &place.project, "fix").await;
     let line = again.close().await;
     assert!(line.contains("осталась") && line.contains("коммитов: 0"));
     let from = format!("из каталога {}", place.project.display());
@@ -221,7 +281,7 @@ async fn a_file_in_the_data_of_the_program_is_not_included() {
     let error = place.open("fix").await.unwrap_err().to_string();
     assert!(error.contains("(include)"), "{error}");
     include(&place.tmp.path().join("shared.cfg"));
-    let copy = place.open("fix").await.unwrap();
+    let mut copy = place.open("fix").await.unwrap();
     assert!(copy.close().await.contains("удалены"));
 }
 
@@ -348,7 +408,7 @@ async fn ignored_files_keep_the_copy_and_three_are_named() {
     let info = place.project.join(".git/info");
     fs::create_dir_all(&info).unwrap();
     fs::write(info.join("exclude"), "*.skip\n").unwrap();
-    let copy = place.open("fix").await.unwrap();
+    let mut copy = place.open("fix").await.unwrap();
     let root = copy.tree.root().to_owned();
     for name in ["a.skip", "b.skip", "c.skip", "d.skip", "e.skip"] {
         fs::write(root.join(name), "mine").unwrap();
@@ -375,7 +435,7 @@ async fn ignored_files_keep_the_copy_and_three_are_named() {
 #[tokio::test]
 async fn a_patch_that_is_not_applied_keeps_the_copy() {
     let place = Place::new();
-    let copy = place.open("fix").await.unwrap();
+    let mut copy = place.open("fix").await.unwrap();
     let root = copy.tree.root().to_owned();
     let top = root.canonicalize().unwrap();
     let data = &place.dirs.data;
