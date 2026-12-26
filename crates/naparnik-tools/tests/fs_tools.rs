@@ -15,7 +15,8 @@ use naparnik_tools::fs::{EditFile, Glob, Grep, ListDir, ReadFile, WriteFile};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const STALE: &str = "the file has changed or was not read: read it again";
+const STALE: &str =
+    "the file has changed or was not read: read it again, then retry in your next answer";
 
 fn setup() -> (TempDir, ToolContext) {
     let dir = tempfile::tempdir().unwrap();
