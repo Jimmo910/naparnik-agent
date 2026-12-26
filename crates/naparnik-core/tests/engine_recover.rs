@@ -277,6 +277,7 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
         (2, Err(refused), Some("u1")),
     ];
     for (packets, answer, parent) in cases {
+        let found_question = answer.is_ok() && parent.is_some();
         let script = ScriptedBackend::new();
         let cut = ScriptedStream::sse(SseBuilder::answer("u1", "a1", "Готово."));
         script
@@ -298,7 +299,11 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
             ),
             "{events:?}"
         );
-        assert_eq!(notices(&events), 0, "{events:?}");
+        assert_eq!(notices(&events), usize::from(found_question), "{events:?}");
+        if found_question {
+            assert!(events.iter().any(|e| matches!(e, Event::Notice { message }
+                if message.contains("сохранил сообщение") && message.contains("ответ"))));
+        }
         h.input("два");
         let events = h.turn().await;
         assert!(completed_at(&events, "a2"), "{events:?}");

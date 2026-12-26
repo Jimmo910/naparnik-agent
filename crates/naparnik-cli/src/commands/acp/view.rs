@@ -33,6 +33,8 @@ pub(super) struct View {
     /// The arguments of the calls that have not started yet.
     arguments: HashMap<String, String>,
     calls: HashMap<String, Call>,
+    /// Server calls still waiting for a result.
+    accepted: BTreeSet<String>,
     /// Text already sent to the client for the current message.
     streamed: String,
 }
@@ -66,12 +68,21 @@ impl View {
             cwd,
             arguments: HashMap::new(),
             calls: HashMap::new(),
+            accepted: BTreeSet::new(),
             streamed: String::new(),
         }
     }
 
     pub(super) fn call(&self, call_id: &str) -> Option<&Call> {
         self.calls.get(call_id)
+    }
+
+    /// An approval can leave the turn without a server result, even on a failed send.
+    pub(super) fn close_accepted(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.accepted)
+            .into_iter()
+            .map(|id| call_status(&id, "failed"))
+            .collect()
     }
 
     /// The update for `event`; `None`: the client is not told.
@@ -96,11 +107,16 @@ impl View {
                 summary,
                 kind,
             } => Some(self.started(call_id, name, summary, *kind)),
-            // The server runs it now; `ServerToolResult` ends it.
+            // Sending the approval may still fail.
             Event::ToolCallFinished {
+                call_id,
                 status: CallStatus::Accepted,
                 ..
-            } => None,
+            } => {
+                self.call(call_id)?;
+                self.accepted.insert(call_id.clone());
+                None
+            }
             Event::ToolCallFinished {
                 call_id,
                 status,
@@ -175,6 +191,7 @@ impl View {
         if call.kind != EDIT {
             update["rawInput"] = arguments;
         }
+        self.accepted.remove(call_id);
         self.calls.insert(call_id.to_owned(), call);
         update
     }
@@ -190,8 +207,10 @@ impl View {
 
     /// `None` for a call the client never heard of: after a cancel or a refusal the engine also
     /// closes the calls it has not started.
-    fn finished(&self, call_id: &str, status: CallStatus, output: &str) -> Option<Value> {
-        let call = self.call(call_id)?;
+    fn finished(&mut self, call_id: &str, status: CallStatus, output: &str) -> Option<Value> {
+        // A refusal before start may reuse the id of a server call still awaiting a result.
+        let call = self.calls.get(call_id)?;
+        self.accepted.remove(call_id);
         let status = if status == CallStatus::Ok {
             "completed"
         } else {
@@ -450,6 +469,28 @@ fn hunk_lines(line: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_before_start_leaves_the_earlier_accepted_call_to_close() {
+        let mut view = View::new(".".into());
+        view.started("s1", "RenameChat", "", ToolKind::Server);
+        let finish = |status| Event::ToolCallFinished {
+            call_id: "s1".into(),
+            status,
+            output_preview: String::new(),
+            missing: false,
+        };
+        assert_eq!(view.update(&finish(CallStatus::Accepted)), None);
+        let repeated = ToolCallInfo {
+            id: "s1".into(),
+            name: "RenameChat".into(),
+            arguments: "{}".into(),
+        };
+        view.assistant_message("", &[repeated]);
+        assert_eq!(view.update(&finish(CallStatus::Rejected)), None);
+        assert_eq!(view.close_accepted(), [call_status("s1", "failed")]);
+        assert!(view.close_accepted().is_empty());
+    }
 
     #[test]
     fn the_final_message_completes_or_corrects_the_stream() {

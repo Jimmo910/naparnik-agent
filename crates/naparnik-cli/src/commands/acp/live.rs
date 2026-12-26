@@ -460,6 +460,7 @@ impl Live {
 
     /// Answers the prompt; a cancelled one always as cancelled.
     fn end(&mut self, reason: &str) {
+        self.close_accepted();
         if let Some(turn) = self.turn.take() {
             let reason = if turn.cancelled { "cancelled" } else { reason };
             let result = json!({"stopReason": reason});
@@ -467,7 +468,14 @@ impl Live {
         }
     }
 
+    fn close_accepted(&mut self) {
+        for update in self.view.close_accepted() {
+            self.update(&update);
+        }
+    }
+
     fn failed(&mut self, kind: ErrorKind, message: &str) {
+        self.close_accepted();
         let message = errors::describe_error(kind, message);
         let message = sanitize(&message).into_owned();
         match self.turn.take_if(|turn| !turn.cancelled) {

@@ -301,6 +301,34 @@ async fn a_prompt_streams_thoughts_and_text() {
 }
 
 #[tokio::test]
+async fn a_failed_approval_send_closes_the_server_call_in_the_editor() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let calls = [("s1", "RenameChat", "{}")];
+    let first = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .assistant_final("a1", "u1", "", &calls, "tool_calls", None);
+    expect_message(&server, MockResponse::sse(first.into_bytes()));
+    server.expect_request(
+        Expectation::post(&messages_path()).respond(MockResponse::text(500, "server error")),
+    );
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        client.error(&json!(3)).await;
+        assert_eq!(client.updates("tool_call")[0]["status"], "in_progress");
+        let updates = client.updates("tool_call_update");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["toolCallId"], "s1");
+        assert_eq!(updates[0]["status"], "failed");
+    })
+    .await;
+    server.verify();
+    assert_eq!(sent_status(&server), "accepted");
+}
+
+#[tokio::test]
 async fn an_allowed_edit_is_made_and_shown_as_a_diff() {
     let place = Place::new();
     let server = MockServer::start();
