@@ -280,19 +280,19 @@ async fn a_crashed_server_is_restarted_once_on_the_next_call() {
 
     let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Error);
+    assert!(f.log("t").iter().any(|line| line == "call crash"));
     // The model gets English; the screen (the display) shows Russian.
     assert!(
         out.text.starts_with("MCP server t: is not available"),
         "{}",
         out.text
     );
-    assert!(
-        out.display
-            .as_deref()
-            .is_some_and(|d| d.starts_with("сервер MCP t: недоступен")),
-        "{:?}",
-        out.display
-    );
+    assert!(out.text.contains("unknown"), "{}", out.text);
+    assert!(!out.text.contains("the call was not made"), "{}", out.text);
+    let screen = out.display.as_deref().unwrap();
+    assert!(screen.starts_with("сервер MCP t: недоступен"), "{screen}");
+    assert!(screen.contains("неизвестно"), "{screen}");
+    assert!(!screen.contains("вызов не выполнен"), "{screen}");
     assert_eq!(manager.status()[0].state, McpServerState::Crashed);
 
     let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
@@ -301,6 +301,54 @@ async fn a_crashed_server_is_restarted_once_on_the_next_call() {
     assert_ne!(second_pid, first_pid);
     assert_eq!(manager.status()[0].state, McpServerState::Running);
     assert_eq!(manager.status()[0].pid, Some(second_pid));
+    manager.shutdown().await;
+}
+
+/// On Unix the sleeper inherits the pipes. On Windows it gets null streams instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timeout_after_a_crash_restarts_the_server_on_the_next_call() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let f = Fixture::new();
+    let mut config = f.server("t", &[]);
+    config.tool_timeout = Duration::from_secs(1);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    let first = manager.status()[0].pid.unwrap();
+    let out = call(&manager, &f.ctx(), "mcp__t__sleeper", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let sleeper: u32 = out.text.parse().unwrap();
+
+    let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert_eq!(manager.status()[0].state, McpServerState::Crashed);
+    let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let second: u32 = out.text.parse().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(manager.status()[0].pid, Some(second));
+    wait_until("the sleeper is gone", || !alive(sleeper)).await;
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_answers_after_its_launcher_exits_keeps_running() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let f = Fixture::new();
+    // Save stdin before the shell redirects it for the background command.
+    let args = ["-c", r#"exec 3<&0; "$1" <&3 &"#, "sh", SERVER_EXE];
+    let config = command_server("t", "sh", &args, BTreeMap::new());
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    let launcher = manager.status()[0].pid.unwrap();
+    wait_until("the launcher exited", || !alive(launcher)).await;
+    let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    assert_ne!(out.text.parse::<u32>().unwrap(), launcher);
+    assert_eq!(manager.status()[0].pid, Some(launcher));
     manager.shutdown().await;
 }
 
@@ -648,15 +696,21 @@ async fn a_server_that_keeps_crashing_is_restarted_at_most_three_times() {
     let f = Fixture::new();
     let manager =
         McpManager::start(&servers(vec![f.server("t", &[])]), f.options(false, &[])).await;
-    let mut last = String::new();
-    for _ in 0..6 {
+    for attempt in 1..=6 {
         let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
         assert_eq!(out.status, ToolOutcome::Error, "{}", out.text);
-        last = out.text;
+        if attempt >= 4 {
+            assert!(out.text.contains("after 3 restarts"), "{}", out.text);
+        }
+        if attempt <= 4 {
+            assert!(out.text.contains("unknown"), "{}", out.text);
+        } else {
+            assert!(out.text.contains("the call was not made"), "{}", out.text);
+            assert!(out.display.unwrap().contains("вызов не выполнен"));
+        }
     }
     let starts = f.log("t").iter().filter(|l| *l == "start").count();
     assert_eq!(starts, 4, "{:?}", f.log("t"));
-    assert!(last.contains("after 3 restarts"), "{last}");
     let state = manager.status()[0].state.clone();
     assert!(
         matches!(&state, McpServerState::Failed(e) if e.contains("после 3 перезапусков")),

@@ -2,7 +2,9 @@
 //! a call cannot be made.
 
 use std::fmt::Display;
+use std::sync::PoisonError;
 
+use naparnik_core::config::McpTransport;
 use naparnik_core::display::sanitize;
 
 use super::{Conn, MAX_RESTARTS, Server};
@@ -24,7 +26,26 @@ impl Server {
             }
             _ => return None,
         }
-        Some(self.down_texts())
+        Some(self.unavailable(model_text::CALL_LOST, text::CALL_LOST))
+    }
+
+    /// A descendant may keep the pipes open after the server exits. Check only after a timeout:
+    /// a launcher can exit while the server it started keeps answering.
+    pub(crate) async fn check_after_timeout(&self, connection: usize) {
+        if !matches!(self.config.transport, McpTransport::Stdio { .. }) {
+            return;
+        }
+        let mut conn = self.conn.lock().await;
+        if matches!(&*conn, Conn::Live(live) if live.id == connection) && self.child_exited() {
+            self.mark_down(&mut conn);
+        }
+    }
+
+    fn child_exited(&self) -> bool {
+        let mut slot = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.guard
+            .as_mut()
+            .is_some_and(|guard| matches!(guard.child.try_wait(), Ok(Some(_))))
     }
 
     /// `message` with every remembered secret value replaced by `***`.
@@ -56,13 +77,12 @@ impl Server {
             let problem = Problem::sign_in(self.name());
             return (problem.model, problem.screen);
         }
-        let mut model = format!(
-            "{} {}: {}",
-            model_text::SERVER,
-            self.name(),
-            model_text::SERVER_DOWN
-        );
-        let mut screen = format!("{} {}: {}", text::SERVER, self.name(), text::SERVER_DOWN);
+        self.unavailable(model_text::SERVER_DOWN, text::SERVER_DOWN)
+    }
+
+    fn unavailable(&self, model: &str, screen: &str) -> (String, String) {
+        let mut model = format!("{} {}: {model}", model_text::SERVER, self.name());
+        let mut screen = format!("{} {}: {screen}", text::SERVER, self.name());
         if self.restarts_used_up() {
             model.push_str("; ");
             model.push_str(&model_text::restart_limit(MAX_RESTARTS));

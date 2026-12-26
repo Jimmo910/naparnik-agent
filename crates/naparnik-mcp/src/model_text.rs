@@ -8,6 +8,8 @@ pub(crate) const SERVER: &str = "MCP server";
 pub(crate) const ARGS_NOT_OBJECT: &str = "the arguments of an MCP tool must be a JSON object";
 pub(crate) const SERVER_DOWN: &str =
     "is not available (the process ended or the connection was closed); the call was not made";
+pub(crate) const CALL_LOST: &str = "is not available (the process ended or the connection was closed) \
+    while the call was running. Whether the call took effect is unknown. Check before repeating it";
 pub(crate) const RESTART_FAILED: &str = "could not be restarted";
 pub(crate) const START_TIMEOUT: &str = "did not answer within the startup timeout";
 pub(crate) const CALL_FAILED: &str = "call failed";

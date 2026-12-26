@@ -271,6 +271,8 @@ pub(crate) fn sign_in_timeout(minutes: u64) -> String {
 // A server that is down, as the screen shows it (the model gets `model_text`).
 pub(crate) const SERVER_DOWN: &str =
     "недоступен (процесс завершился или соединение закрыто); вызов не выполнен";
+pub(crate) const CALL_LOST: &str = "недоступен. Связь прервалась во время вызова. \
+    Выполнен ли он, неизвестно. Перед повтором проверьте результат";
 pub(crate) const RESTART_FAILED: &str = "не удалось перезапустить";
 pub(crate) const RESTART_LIMIT: &str = "после";
 pub(crate) const RESTART_LIMIT_END: &str =
