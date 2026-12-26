@@ -11,8 +11,8 @@ fn protect_settings(deny: &mut Vec<PathBuf>, dir: &Path) {
     }
 }
 
-/// The part of an added directory in a write root, whichever contains the other.
-fn overlap<'a>(dir: &'a Path, root: &'a Path) -> Option<&'a Path> {
+/// The part of an added directory in a command's view or write root.
+pub(in crate::sandbox) fn overlap<'a>(dir: &'a Path, root: &'a Path) -> Option<&'a Path> {
     if dir.starts_with(root) {
         Some(dir)
     } else {
@@ -32,17 +32,18 @@ impl SandboxPolicy {
         }
     }
 
-    /// Apply the session's project rules where the agent can already write inside `dir`.
+    /// Apply project rules to the parts of `dir` accessible to the agent.
     /// Only the shared temp directory needs additional git roots. On Windows the git roots
     /// themselves grant write access ([`crate::sandbox::windows::plan`]) and temp is private.
-    pub fn search_git_in(&mut self, dir: &Path) {
-        if cfg!(windows) {
-            return;
-        }
+    pub fn restrict_added(&mut self, dir: &Path) {
         let dir = canonical(dir);
         let private = |root: &Path| PRIVATE_DIRS.iter().any(|(_, dest)| root == Path::new(dest));
+        let mut writable = false;
         for root in self.write_roots.iter().filter(|root| !private(root)) {
-            let temp = root == &self.temp_dir;
+            if cfg!(windows) && !self.git_roots.contains(root) {
+                continue;
+            }
+            let temp = !cfg!(windows) && root == &self.temp_dir;
             // A worktree outside the shared temp directory can still have its git directory there.
             if temp && !dir.starts_with(root) {
                 push_unique(&mut self.linked_git, dir.join(GIT_DIR));
@@ -53,12 +54,17 @@ impl SandboxPolicy {
             if temp {
                 push_unique(&mut self.git_roots, part.to_path_buf());
             }
+            writable |= part == dir;
             push_unique(&mut self.restricted_roots, part.to_path_buf());
             protect_settings(&mut self.write_deny, part);
         }
+        if !cfg!(windows) && !writable {
+            push_unique(&mut self.added_read_checks, dir);
+        }
     }
 
-    /// Keep each setting's root, but walk nested directories just once.
+    /// Search for secrets and sockets in the project roots and the outermost restricted
+    /// directories that the project scan does not cover.
     pub(in crate::sandbox) fn scan_roots(&self) -> impl Iterator<Item = &PathBuf> {
         let outermost = self.restricted_roots.iter().filter(move |root| {
             !self.project_roots().any(|other| root.starts_with(other))

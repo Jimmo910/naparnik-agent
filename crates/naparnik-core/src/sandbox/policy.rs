@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::config::{Dirs, PROJECT_DIR, PROJECT_SETTINGS, SandboxSettings, expand_home};
 use crate::permissions::{SECRET_NAMES, SecretName, is_secret_name};
 
-use super::{SandboxError, windows};
+use super::{SandboxError, bwrap::view, windows};
 
-mod added;
+pub(super) mod added;
 
 /// Files and directories under the home directory that hold credentials of other programs (and
 /// shell histories, which often hold them too); commands never read or write them.
@@ -270,6 +270,9 @@ pub struct SandboxPolicy {
     /// Parts of the session's added directories already writable by a code agent. Only restrictions
     /// apply here. These are never used to show a repository or grant access to a directory.
     pub restricted_roots: Vec<PathBuf>,
+    /// Added directories outside the agent's write roots. Check secret names only where
+    /// the command can read. This list grants no access.
+    pub added_read_checks: Vec<PathBuf>,
     /// Secret file names denied for reading anywhere under the project root, also through
     /// symlinks: the same forms the file tools deny ([`crate::permissions::SECRET_NAMES`]). A
     /// backend that can match names (Seatbelt: `regex`) uses them directly; one that needs
@@ -296,7 +299,7 @@ pub struct SandboxPolicy {
     /// (`gitdir:`, `commondir`), is protected by a backend that needs concrete paths (bwrap,
     /// [`super::git::git_entries`]): the project root, the `[sandbox] writable` directories and
     /// those added to the project, of the system temp directory only what
-    /// [`SandboxPolicy::search_git_in`] names. On Windows they are the write roots
+    /// [`SandboxPolicy::restrict_added`] names. On Windows they are the write roots
     /// ([`windows::plan`]). Empty: no git rules there (a default policy).
     pub git_roots: Vec<PathBuf>,
     /// `.git` entries outside [`SandboxPolicy::git_roots`]: the directories they lead to are
@@ -506,6 +509,7 @@ impl SandboxPolicy {
             tool_dirs: Vec::new(),
             extra_roots: Vec::new(),
             restricted_roots: Vec::new(),
+            added_read_checks: Vec::new(),
             secret_names: SECRET_NAMES,
             read_deny,
             write_roots,
@@ -581,8 +585,8 @@ impl SandboxPolicy {
         is_hidden_env(name) && !self.env_pass.iter().any(|pass| pass == name)
     }
 
-    /// The existing secret files and directories under [`Self::scan_roots`] and in directories
-    /// the user made readable ([`super::bwrap::view::searched`]), for a backend that
+    /// The existing secret files and directories under [`Self::scan_roots`] and in the
+    /// read-only search ([`view::searched`]), for a backend that
     /// needs concrete paths (bwrap): every entry whose name is a secret name, and the target of
     /// every symlink whose own name or whose target's name is one (canonical, when it exists and
     /// is not already under [`SandboxPolicy::read_deny`]). Unlike the file tools' walk,
@@ -593,7 +597,8 @@ impl SandboxPolicy {
     /// Past [`ScanLimits`] the result is an error: the caller refuses the sandbox rather than
     /// run the command with secrets left readable.
     pub fn project_secrets(&self, limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
-        self.secrets_and_sockets(limits).map(|(secrets, _)| secrets)
+        self.secrets_and_sockets(limits, &view::searched(self, None, &[]))
+            .map(|(secrets, _)| secrets)
     }
 
     /// [`Self::project_secrets`] and, from the same walk, the socket files it met (those bwrap can
@@ -601,16 +606,20 @@ impl SandboxPolicy {
     pub(super) fn secrets_and_sockets(
         &self,
         limits: ScanLimits,
+        search: &view::Search,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), SandboxError> {
         let mut walk = Walk {
             stack: self.scan_roots().cloned().collect(),
             ..Walk::default()
         };
-        self.search(&mut walk, limits)?;
-        // The sockets there are left to the filter, as everywhere outside the write roots.
+        self.search(&mut walk, limits, None)?;
+        // Outside the write roots sockets are left to the filter.
         let sockets = std::mem::take(&mut walk.sockets);
-        walk.stack = super::bwrap::view::searched(self);
-        self.search(&mut walk, limits)?;
+        for path in &search.secrets {
+            walk.keep_secret(Some(path.clone()), limits)?;
+        }
+        walk.stack.clone_from(&search.dirs);
+        self.search(&mut walk, limits, Some(search))?;
         walk.sockets = sockets;
         walk.secrets.sort();
         // An added directory may hold the project.
@@ -620,8 +629,16 @@ impl SandboxPolicy {
     }
 
     /// Looks through the directories of `walk`.
-    fn search(&self, walk: &mut Walk, limits: ScanLimits) -> Result<(), SandboxError> {
+    fn search(
+        &self,
+        walk: &mut Walk,
+        limits: ScanLimits,
+        search: Option<&view::Search>,
+    ) -> Result<(), SandboxError> {
         while let Some(dir) = walk.stack.pop() {
+            if search.is_some_and(|s| s.skip.contains(&dir)) {
+                continue;
+            }
             // Unreadable for us: unreadable for the command too.
             let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
             for entry in entries {

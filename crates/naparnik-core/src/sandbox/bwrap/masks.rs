@@ -192,10 +192,9 @@ pub fn note_socket(kind: fs::FileType, path: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// The socket files in the write roots of `policy`: those `scan` found in the project
-/// and the directories added to it that are still sockets (the scan is cached: a file that took such a place stays visible), and those of a
-/// [`sockets_in`] of the other write roots (`TMPDIR`, `[sandbox] writable`) but for the project,
-/// `masked` and the host's `/tmp` and `/var/tmp`, which commands do not see.
+/// Keep the sockets from [`SandboxPolicy::scan_roots`] that are still sockets.
+/// [`sockets_in`] searches the other write roots, skipping the scanned directories,
+/// `masked` and the host's private mount destinations.
 pub fn in_write_roots(
     policy: &SandboxPolicy,
     scan: &ProjectScan,

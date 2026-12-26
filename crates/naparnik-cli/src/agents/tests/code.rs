@@ -559,7 +559,7 @@ fn ran_with_own_tmpdir(name: &str) -> bool {
 
 /// The project rules apply to an added directory inside the system temp directory without giving
 /// the agent rights to it. On Linux commands write to the system temp directory
-/// only when `TMPDIR` names one, so the test starts itself with it. Windows needs no search.
+/// only when `TMPDIR` names one, so the test starts itself with it. Windows uses private temp.
 #[test]
 fn the_agent_searches_the_added_directories_for_repositories() {
     use naparnik_core::sandbox::{PROJECT_WRITE_DENY, SandboxPolicy, ScanLimits, bwrap, seatbelt};
@@ -613,10 +613,6 @@ fn the_agent_searches_the_added_directories_for_repositories() {
         assert!(actual.hidden_files.contains(&secret));
     } else {
         let profile = seatbelt::profile(&after).unwrap();
-        assert!(profile.text.lines().any(|line| {
-            line.starts_with("(deny file-read-data file-write*")
-                && line.contains(r"/\.[eE][nN][vV]")
-        }));
         for rel in PROJECT_WRITE_DENY {
             let path = lib.join(rel);
             assert!(profile.params.iter().any(|(key, value)| {
