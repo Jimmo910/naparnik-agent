@@ -136,7 +136,7 @@ impl Named {
             }
         };
         if made.is_ok() {
-            made = fs::remove_file(&self.mark).map_err(Error::from);
+            made = self.remove_mark().await;
         }
         if made.is_err() {
             let _ = self.clear(Cleanup::Interrupted).await;
@@ -147,6 +147,14 @@ impl Named {
     async fn write_mark(&self, base: &str) -> Result<()> {
         let (mark, base) = (self.mark.clone(), base.to_owned());
         tokio::task::spawn_blocking(move || fs::write(mark, base))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
+    async fn remove_mark(&self) -> Result<()> {
+        let mark = self.mark.clone();
+        tokio::task::spawn_blocking(move || fs::remove_file(mark))
             .await
             .map_err(std::io::Error::other)??;
         Ok(())
@@ -165,7 +173,7 @@ impl Named {
             let made = git.run(&["update-ref", &name, head, ""]).await;
             if matches!(made, Err(Error::Git(_))) {
                 // Somebody else has just made it, and it is not to be deleted.
-                fs::remove_file(&self.mark)?;
+                self.remove_mark().await?;
             }
             made?;
         }
@@ -213,7 +221,7 @@ impl Named {
             }
             self.delete_branch(&git, &base).await?;
         }
-        fs::remove_file(&self.mark)?;
+        self.remove_mark().await?;
         Ok(false)
     }
 

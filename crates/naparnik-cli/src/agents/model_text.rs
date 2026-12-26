@@ -216,23 +216,17 @@ pub(super) fn patch(record: &Record) -> String {
 }
 
 pub(super) fn ignored(record: &Record) -> String {
-    let mut note = String::new();
-    let ignored = &record.ignored;
-    if let Some(root) = &ignored.kept {
-        note.push_str(&format!(
-            "\nPossible moves to ignored paths went unchecked ({}). The copy was kept at {}. \
-             Tell the user to check it for files missing from the patch. Do not remove it.",
-            list(&ignored.unchecked),
-            root.display()
-        ));
-    }
-    if !ignored.copies.is_empty() {
-        note.push_str(&format!(
-            "\nExact copies of deleted files were left out of the patch ({})",
-            list(&ignored.copies)
-        ));
-    }
-    note
+    super::work::ignored(&record.ignored, unchecked, |paths| {
+        format!("Exact copies of deleted files were left out of the patch ({paths})")
+    })
+}
+
+fn unchecked(places: &str, root: &Path) -> String {
+    format!(
+        "Possible moves to ignored paths went unchecked ({places}). The copy was kept at {}. \
+         Tell the user to check it for files missing from the patch. Do not remove it.",
+        root.display()
+    )
 }
 
 pub(super) fn patch_failed(why: &str, copy: &Path, project: &Project) -> String {

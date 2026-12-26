@@ -177,23 +177,17 @@ pub(super) fn patch(record: &Record) -> String {
 }
 
 pub(super) fn ignored(record: &Record) -> String {
-    let mut note = String::new();
-    let ignored = &record.ignored;
-    if let Some(root) = &ignored.kept {
-        note.push_str(&format!(
-            "\nНапарнику не удалось проверить переносы в игнорируемые места ({}). \
-             Он сохранил копию в {}. Проверьте, нет ли там нужных файлов.",
-            list(&ignored.unchecked),
-            root.display()
-        ));
-    }
-    if !ignored.copies.is_empty() {
-        note.push_str(&format!(
-            "\nВ патч не вошли точные копии удалённых файлов ({})",
-            list(&ignored.copies)
-        ));
-    }
-    note
+    super::work::ignored(&record.ignored, unchecked, |paths| {
+        format!("В патч не вошли точные копии удалённых файлов ({paths})")
+    })
+}
+
+fn unchecked(places: &str, root: &Path) -> String {
+    format!(
+        "Напарнику не удалось проверить переносы в игнорируемые места ({places}). \
+         Он сохранил копию в {}. Проверьте, нет ли там нужных файлов.",
+        root.display()
+    )
 }
 
 pub(super) const PATCH_UNSAVED: &str = "патч не сохранён";

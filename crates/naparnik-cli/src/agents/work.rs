@@ -1,11 +1,13 @@
 //! The report about the commands of an agent and the work of a code agent, for the model and for
 //! the screen.
 
-use naparnik_tools::worktree::Change;
+use std::path::Path;
+
+use naparnik_tools::worktree::{Change, Ignored};
 
 use super::runner::Ran;
 use super::workspace::{Saved, Work};
-use super::{model_text, text};
+use super::{list, model_text, text};
 
 /// Commands named in the report: the last ones.
 const COMMANDS: usize = 30;
@@ -33,6 +35,24 @@ pub(super) fn for_model(ran: &[Ran]) -> Vec<String> {
 
 pub(super) fn for_screen(ran: &[Ran]) -> Vec<String> {
     lines(ran, text::more_commands, text::command)
+}
+
+/// The same paths in the same order when the patch is made and when it is applied.
+pub(super) fn ignored(
+    report: &Ignored,
+    unchecked: fn(&str, &Path) -> String,
+    copies: fn(&str) -> String,
+) -> String {
+    let mut note = String::new();
+    if let Some(root) = &report.kept {
+        note.push('\n');
+        note.push_str(&unchecked(&list(&report.unchecked), root));
+    }
+    if !report.copies.is_empty() {
+        note.push('\n');
+        note.push_str(&copies(&list(&report.copies)));
+    }
+    note
 }
 
 impl Work {
