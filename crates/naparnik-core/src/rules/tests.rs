@@ -377,7 +377,7 @@ fn all_rules_together_stay_within_the_limit() {
     assert_eq!(update.matches("cc").count(), 5, "{update}");
     let files = rules.files();
     assert!(
-        files.report.contains("вошло не целиком"),
+        files.report.contains("не помещается целиком"),
         "{}",
         files.report
     );
@@ -402,6 +402,14 @@ fn a_numbered_read_supplies_only_the_rules_it_shows_in_full() {
     let result = read(&path, full);
     assert_eq!(result.matches("unique marker").count(), 1, "{result}");
     assert!(result.contains("Apply lines 1-2 of the output above to this directory."));
+    #[cfg(unix)]
+    {
+        let alias = project.path("alias.md");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        for indirect in [alias, project.path("sub/deep/../AGENTS.md")] {
+            assert_eq!(read(&indirect, full), result);
+        }
+    }
     write(&path, "unique marker\r\nsecond line  \r\n\r\n");
     let padded = read(&path, &format!("{full}  \n3\t"));
     assert_eq!(padded.matches("unique marker").count(), 1, "{padded}");

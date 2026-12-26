@@ -218,16 +218,18 @@ fn probe_edt(dir: &Path, head: &mut impl FnMut(&Path) -> Option<Vec<u8>>) -> boo
     true
 }
 
-/// Prune for any metadata class. If the file was unreadable or the file budget ran out,
-/// keep the name-based cutoff so a large dump cannot exhaust the directory budget.
+/// Only a different document element rules out metadata. Keep the name-based cutoff
+/// when the head is missing or inconclusive so a large dump cannot exhaust the budget.
 fn prune_xml(head: Option<&[u8]>) -> bool {
     let Some(head) = head else { return true };
-    let mut metadata = false;
+    let mut prune = true;
     let _ = scan(&String::from_utf8_lossy(head), |node| {
-        metadata = matches!(node, XmlNode::Start { path: [root], .. } if root == "MetaDataObject");
+        if let XmlNode::Start { path: [root], .. } = node {
+            prune = root == "MetaDataObject";
+        }
         ControlFlow::Break(())
     });
-    metadata
+    prune
 }
 
 /// Reads the head of `path` into the listing if the file budget allows; returns a copy.
