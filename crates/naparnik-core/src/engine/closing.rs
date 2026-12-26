@@ -24,6 +24,18 @@ fn close_timeout(note: Note) -> Duration {
 }
 
 impl State {
+    /// Keep the closing request uninterruptible, but still forward the result of a tool
+    /// that outlived its turn. The front end can leave before the network deadline.
+    pub(super) async fn while_closing<F: Future>(&mut self, request: F) -> F::Output {
+        let mut request = std::pin::pin!(request);
+        loop {
+            tokio::select! {
+                Some(event) = self.tool_events.recv() => self.on_tool_event(event),
+                result = &mut request => return result,
+            }
+        }
+    }
+
     pub(super) async fn conclude(&mut self, text: String) {
         self.closing = true;
         self.turn(text).await;
