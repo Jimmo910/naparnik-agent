@@ -211,19 +211,13 @@ impl View {
         // A refusal before start may reuse the id of a server call still awaiting a result.
         let call = self.calls.get(call_id)?;
         self.accepted.remove(call_id);
+        let content = call.render(output, Some(status));
         let status = if status == CallStatus::Ok {
             "completed"
         } else {
             "failed"
         };
         let mut update = call_status(call_id, status);
-        // A result can end inside the last promised line. Only the engine's preview
-        // adds this marker at the character limit, never the permission question.
-        let content = if call.kind == EDIT && cut_preview(output) {
-            Call::incomplete(&split_diff(output).0, output)
-        } else {
-            call.content(output)
-        };
         if !content.is_empty() {
             update["content"] = Value::Array(content);
         }
@@ -237,26 +231,42 @@ fn cut_preview(text: &str) -> bool {
 }
 
 impl Call {
-    /// The plan the call presents and [`Self::output`].
+    /// A permission question has no engine preview limit.
     pub(super) fn content(&self, text: &str) -> Vec<Value> {
+        self.render(text, None)
+    }
+
+    fn render(&self, text: &str, status: Option<CallStatus>) -> Vec<Value> {
         let plan = self.plan.iter().map(|plan| block(&sanitize(plan)));
-        plan.chain(self.output(text)).collect()
+        plan.chain(self.output(text, status)).collect()
     }
 
     /// What the call gives or would change: the diffs of an edit, any other text as it is.
-    fn output(&self, text: &str) -> Vec<Value> {
+    fn output(&self, text: &str, status: Option<CallStatus>) -> Vec<Value> {
         if text.trim().is_empty() {
             return Vec::new();
         }
         let Some(path) = self.path.as_ref().filter(|_| self.kind == EDIT) else {
             return vec![block(&fenced(text.trim_end()))];
         };
-        let (hunks, rest, incomplete) = split_diff(text);
-        if incomplete {
+        let plain = || vec![block(&fenced(&text.trim_end().replace("\r\n", "\n")))];
+        if status.is_some_and(|s| s != CallStatus::Ok) {
+            return plain();
+        }
+        // File lines carry a sign. The first empty line separates the checks, whose
+        // output may itself contain hunk headers.
+        let (comparison, checks) = text.split_once("\n\n").unwrap_or((text, ""));
+        let (hunks, mut rest, incomplete) = split_diff(comparison);
+        if hunks.is_empty() {
+            return plain();
+        }
+        // The engine may cut the last counted line or a following annotation.
+        if incomplete || (status.is_some() && checks.is_empty() && cut_preview(text)) {
             return Self::incomplete(&hunks, text);
         }
-        if hunks.is_empty() {
-            return vec![block(&fenced(&text.trim_end().replace("\r\n", "\n")))];
+        if !checks.is_empty() {
+            rest.push('\n');
+            rest.push_str(checks);
         }
         let path = path.to_string_lossy();
         let diff = |hunk: &Hunk| {
@@ -533,30 +543,85 @@ mod tests {
         );
     }
 
+    fn cut_after(prefix: &str, suffix: &str) -> String {
+        let chars = prefix.chars().count() + suffix.chars().count();
+        let fill = "я".repeat(naparnik_core::engine::PREVIEW_CHARS - chars);
+        format!("{prefix}{fill}{suffix}…")
+    }
+
+    fn edit_result(name: &str, status: CallStatus, text: &str) -> Value {
+        let mut view = View::new(".".into());
+        let args = if name == "apply_agent_patch" {
+            json!({"agent": "helper"})
+        } else {
+            json!({"path": "f"})
+        };
+        view.arguments.insert("c1".into(), args.to_string());
+        view.started("c1", name, "", ToolKind::Client);
+        view.finished("c1", status, text).unwrap()["content"].take()
+    }
+
+    #[test]
+    fn a_cut_check_preserves_the_complete_comparison() {
+        let diff = "@@ -1 +1 @@\n-old\n+new";
+        let header = "\n\n--- проверка после правки: x ---\n";
+        for check in ["output", "@@ -2 +2 @@\n-more\n+"] {
+            let text = cut_after(&format!("{diff}{header}{check}"), "");
+            let blocks = edit_result("edit_file", CallStatus::Ok, &text);
+            assert_eq!(blocks.as_array().unwrap().len(), 2);
+            assert_eq!(blocks[0]["type"], "diff");
+            assert_eq!(blocks[0]["oldText"], "old\n");
+            assert_eq!(blocks[0]["newText"], "new\n");
+            assert_eq!(blocks[1], block(&fenced(&text[diff.len() + 1..])));
+        }
+    }
+
+    #[test]
+    fn a_long_edit_error_is_only_text() {
+        let error = cut_after("old_string not found\nMost similar fragment:\n1\t", "");
+        let blocks = edit_result("edit_file", CallStatus::Error, &error);
+        assert_eq!(blocks, json!([block(&fenced(&error))]));
+    }
+
+    #[test]
+    fn a_long_list_of_patched_files_is_only_text() {
+        let mut files: String = (0..150).map(|i| format!("src/module-{i}.bsl\n")).collect();
+        files.truncate(naparnik_core::engine::PREVIEW_CHARS);
+        files.push('…');
+        let blocks = edit_result("apply_agent_patch", CallStatus::Ok, &files);
+        assert_eq!(blocks, json!([block(&fenced(&files))]));
+    }
+
+    #[test]
+    fn a_check_after_creating_an_empty_file_is_only_text() {
+        let text = cut_after("[new empty file]\n\n--- проверка после правки: x ---\n", "");
+        let blocks = edit_result("write_file", CallStatus::Ok, &text);
+        assert_eq!(blocks, json!([block(&fenced(&text))]));
+    }
+
+    #[test]
+    fn a_cut_in_the_next_header_or_annotation_still_marks_the_comparison() {
+        for end in [
+            "\n@@ -9 +9,",
+            "\n\\ No newline at end",
+            "\n… [line cut, first",
+        ] {
+            let text = cut_after("@@ -1 +1 @@\n-old\n+", end);
+            let blocks = edit_result("write_file", CallStatus::Ok, &text);
+            assert_eq!(blocks[0], block(crate::text::INCOMPLETE_DIFF));
+            assert_eq!(blocks[1], block(&fenced(&text)));
+        }
+    }
+
     #[test]
     fn a_preview_cut_in_the_last_line_is_not_file_text() {
-        let mut view = View::new(".".into());
-        view.calls.insert(
-            "c1".into(),
-            Call {
-                kind: EDIT,
-                path: Some("f".into()),
-                ..Call::default()
-            },
-        );
         let head = "@@ -0,0 +1 @@\n+";
-        let line = "я".repeat(naparnik_core::engine::PREVIEW_CHARS - head.len());
-        let cut = format!("{head}{line}…");
-        let update = view.finished("c1", CallStatus::Ok, &cut).unwrap();
-        assert_eq!(
-            update["content"][0],
-            block("Сравнение показано не полностью.")
-        );
-        assert_eq!(update["content"][1], block(&fenced(&cut)));
-        let whole = view
-            .finished("c1", CallStatus::Ok, &format!("{head}x…"))
-            .unwrap();
-        assert_eq!(whole["content"][0]["newText"], "x…\n");
+        let cut = cut_after(head, "");
+        let blocks = edit_result("write_file", CallStatus::Ok, &cut);
+        assert_eq!(blocks[0], block("Сравнение показано не полностью."));
+        assert_eq!(blocks[1], block(&fenced(&cut)));
+        let whole = edit_result("write_file", CallStatus::Ok, &format!("{head}x…"));
+        assert_eq!(whole[0]["newText"], "x…\n");
     }
 
     #[test]
