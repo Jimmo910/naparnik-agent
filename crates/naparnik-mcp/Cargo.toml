@@ -30,6 +30,9 @@ tokio-util.workspace = true
 # program. rmcp writes the authorization code of a sign-in to its debug log.
 tracing = { workspace = true, features = ["max_level_info"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 naparnik-api.workspace = true
 naparnik-testkit.workspace = true
