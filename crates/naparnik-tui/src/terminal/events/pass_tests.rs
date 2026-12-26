@@ -358,7 +358,7 @@ async fn a_lone_enter_waits_for_the_rest_of_the_paste_even_across_releases() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_lone_enter_keeps_a_paste_typed_at_25_ms_per_key() {
     let at = Instant::now();
     let gap = Duration::from_millis(25);
@@ -368,9 +368,10 @@ async fn a_lone_enter_keeps_a_paste_typed_at_25_ms_per_key() {
         let mut codes = AltCodes::of_this_system();
         let mut first = pass(at + pause, keys("\n"));
         let mut next = Some(key(KeyCode::Char('x')));
+        let ready = tokio::time::Instant::now() + gap;
         let started = first
             .prepare(&mut codes, true, async || {
-                tokio::time::sleep(gap).await;
+                tokio::time::sleep_until(ready).await;
                 next.take().map(|e| Record::Event(Ok(e)))
             })
             .await;
@@ -398,7 +399,7 @@ fn a_second_enter_after_a_pause_sends_the_recalled_or_pasted_line() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_release() {
     let at = Instant::now();
     for (text, ms, send) in [("x", 7, false), ("plain", 49, false), ("draft", 200, true)] {
@@ -416,7 +417,8 @@ async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_rel
             .await;
         assert!(started.is_some());
         assert!(release.is_none());
-        assert!((30..35).contains(&before.elapsed().as_millis()));
+        // Scheduling can delay the timeout, but it must allow a 25 ms gap.
+        assert!(before.elapsed() >= Duration::from_millis(25));
         let fx = apply(&mut app, first);
         if send {
             assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));

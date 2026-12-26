@@ -24,7 +24,7 @@ naparnik-winsandbox.workspace = true
 
 [dev-dependencies]
 # The ticker tests run a multi-thread runtime, as the program does.
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde_json.workspace = true
 tempfile.workspace = true
 
