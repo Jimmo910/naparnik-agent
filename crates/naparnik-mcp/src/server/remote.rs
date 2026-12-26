@@ -12,7 +12,7 @@ use rmcp::model::Tool;
 use rmcp::service::{ClientInitializeError, ServiceError, ServiceExt as _};
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::{
-    StreamableHttpClientTransportConfig, StreamableHttpClientWorker, StreamableHttpError,
+    StreamableHttpClientTransportConfig, StreamableHttpClientWorker,
 };
 use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, WorkerTransport};
 use tokio::time::Instant;
@@ -25,8 +25,12 @@ use crate::lists::List;
 use crate::oauth::{self, Address, Records, SignedInClient};
 use crate::text;
 
-/// How `rmcp` words a 401 without the header that names the way to sign in.
-const BARE_401: &str = "HTTP 401";
+/// The record seen when connecting, even if the server's metadata did not let us use it.
+#[derive(Default)]
+pub(super) struct SignInAttempt {
+    mark: Option<String>,
+    used: bool,
+}
 
 /// A server refused a request: it does not know who asks.
 struct Refusal {
@@ -37,16 +41,16 @@ struct Refusal {
 impl Refusal {
     /// 401, or 403 for a sign-in with too few rights, as the answer to the first request.
     fn at_start(error: &ClientInitializeError) -> Option<Self> {
-        let bare = of_transport(error).is_some_and(is_bare_401);
+        let unauthorized = of_transport(error).is_some_and(is_401);
         let challenge = error.auth_challenge().map(str::to_owned);
-        let refused = bare || challenge.is_some() || error.is_authorization_required();
+        let refused = unauthorized || challenge.is_some() || error.is_authorization_required();
         refused.then_some(Self { challenge })
     }
 
     /// 401 as the answer to a later request. (403 may be about one tool only.)
     fn later(error: &ServiceError) -> Option<Self> {
-        let bare = matches!(error, ServiceError::TransportSend(error) if is_bare_401(error));
-        let refused = bare || error.is_authorization_required();
+        let unauthorized = matches!(error, ServiceError::TransportSend(error) if is_401(error));
+        let refused = unauthorized || error.is_authorization_required();
         refused.then(|| Self {
             challenge: error.auth_challenge().map(str::to_owned),
         })
@@ -68,15 +72,10 @@ fn chain(error: &DynamicTransportError) -> impl Iterator<Item = &(dyn Error + 's
     std::iter::successors(Some(first), |&error| error.source())
 }
 
-fn is_bare_401(error: &DynamicTransportError) -> bool {
-    let answer = chain(error).find_map(|error| match error.downcast_ref() {
-        Some(StreamableHttpError::<reqwest::Error>::UnexpectedServerResponse(answer)) => {
-            Some(answer)
-        }
-        _ => None,
-    });
-    // The rest is what the server wrote.
-    answer.is_some_and(|answer| answer.starts_with(BARE_401))
+fn is_401(error: &DynamicTransportError) -> bool {
+    chain(error)
+        .filter_map(|cause| cause.downcast_ref())
+        .any(SignedInClient::is_401)
 }
 
 /// The token could not be refreshed, which may pass: what `rmcp` says about it. (A refusal is a 401 or
@@ -152,7 +151,13 @@ impl Server {
         let mark = self.stored_mark();
         let signed_in = self.stored_sign_in(url).await?;
         let with_sign_in = signed_in.is_some();
-        self.set_tried_sign_in(mark.filter(|_| with_sign_in));
+        *self
+            .sign_in_tried
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = SignInAttempt {
+            mark,
+            used: with_sign_in,
+        };
         let served = match signed_in {
             Some(signed_in) => {
                 let signed_in = signed_in.until(closed.clone());
@@ -227,11 +232,14 @@ impl Server {
         Some(self.not_renewed_texts(problem))
     }
 
-    /// No connection for now, because the sign-in could not be checked or renewed: the next call or `/mcp`
-    /// connects, once each. A server that has not been connected yet has offered nothing to call, so the new
-    /// state names `/mcp`; it in words.
+    /// The next call or `/mcp` retries the HTTP connection. At first start there are no tools to call,
+    /// so the failure message names `/mcp`.
     pub(super) fn connect_later(&self, conn: &mut Conn, problem: &Problem) -> String {
-        *conn = Conn::Due { signed_in: true };
+        if problem.not_renewed || matches!(conn, Conn::Idle) {
+            *conn = Conn::Due {
+                signed_in: problem.not_renewed || self.stored_mark().is_some(),
+            };
+        }
         let why = text::connect_again(&self.clean(&problem.screen));
         self.set_state(McpServerState::Failed(why.clone()));
         why
@@ -323,16 +331,21 @@ impl Server {
         }
     }
 
+    pub(crate) fn records(&self) -> Option<&Records> {
+        self.context.records.as_ref()
+    }
+
     /// The sign-in stored now.
     fn stored_mark(&self) -> Option<String> {
         self.records()?.mark(&self.sign_in_address()?)
     }
 
-    fn set_tried_sign_in(&self, mark: Option<String>) {
-        *self
-            .sign_in_tried
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = mark;
+    /// Disconnects the server and returns the last connection for an orderly close on logout.
+    pub(super) fn sign_in_needed(&self, conn: &mut Conn) -> Conn {
+        self.stop_retired.send_replace(());
+        let old = std::mem::replace(conn, Conn::Idle);
+        self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
+        old
     }
 
     /// It waits for a sign-in. Until there is one, nothing of what it said before is offered: neither to
@@ -344,15 +357,20 @@ impl Server {
     /// The server waits for a sign-in, and there is one it has not refused: of another `naparnik` or of
     /// `naparnik mcp login`, or one that could not be used while the server did not publish its metadata.
     pub(super) fn has_new_sign_in(&self) -> bool {
-        if !self.wants_sign_in() {
+        self.wants_sign_in() && self.sign_in_available(true)
+    }
+
+    /// A working anonymous connection only needs a new record. A server waiting for a sign-in
+    /// can also try the same record again if it was never sent.
+    fn sign_in_available(&self, retry_unused: bool) -> bool {
+        let Some(stored) = self.stored_mark() else {
             return false;
-        }
-        let stored = self.stored_mark();
+        };
         let tried = self
             .sign_in_tried
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        stored.is_some() && stored != *tried
+        tried.mark.as_ref() != Some(&stored) || (retry_unused && !tried.used)
     }
 
     /// Whether the sign-in of `conn` was removed meanwhile, by another `naparnik` or `naparnik mcp logout`;
@@ -384,23 +402,24 @@ impl Server {
         std::mem::replace(conn, Conn::Due { signed_in })
     }
 
-    /// The live connection has lost its stream of events for good ([`super::stream`]): a new one is due. It
-    /// is no restart that counts, the server may have been out of reach for a while. The calls under way on
-    /// the old connection may still end.
-    pub(super) fn stream_lost(&self, conn: &mut Conn) {
-        let signed_in = matches!(&*conn, Conn::Live(live) if live.signed_in);
+    /// Replace a connection after losing its stream or picking up a sign-in. Give calls on the
+    /// previous connection time to finish.
+    pub(super) fn retire(&self, conn: &mut Conn, signed_in: bool) {
         if let Conn::Live(live) = self.connection_due(conn, signed_in) {
             let calls_end = tokio::time::sleep(self.config.tool_timeout);
+            let mut stop = self.stop_retired.subscribe();
             tokio::spawn(async move {
-                calls_end.await;
+                tokio::select! {
+                    () = calls_end => {}
+                    _ = stop.changed() => {}
+                }
                 live.stop().await;
             });
         }
     }
 
-    /// Connects now if the next call would without a crash: after a sign-in made elsewhere, when the
-    /// connection after a sign-in was given up or failed, or when the stream of events is lost. Disconnects
-    /// after a logout made elsewhere.
+    /// On `/mcp`, retry a failed HTTP start, pick up a sign-in or logout made elsewhere and replace
+    /// a connection that lost its stream of events.
     pub(crate) async fn pick_up(self: &Arc<Self>) {
         if !matches!(self.config.transport, McpTransport::Http { .. }) {
             // Only a call restarts it: a restart that holds its connection is not waited for.
@@ -412,7 +431,13 @@ impl Server {
         }
         match &*conn {
             Conn::Due { .. } => {}
-            Conn::Live(live) if live.streams.are_lost() => self.stream_lost(&mut conn),
+            Conn::Live(live) if !live.signed_in && self.sign_in_available(false) => {
+                self.retire(&mut conn, true);
+            }
+            Conn::Live(live) if live.streams.are_lost() => {
+                let signed_in = live.signed_in;
+                self.retire(&mut conn, signed_in);
+            }
             Conn::Idle if self.has_new_sign_in() => drop(self.connection_due(&mut conn, true)),
             _ => return,
         }
@@ -473,9 +498,7 @@ impl Server {
         if matches!(*conn, Conn::Stopped) {
             return;
         }
-        let old = std::mem::replace(&mut *conn, Conn::Idle);
-        self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
-        if let Conn::Live(live) = old {
+        if let Conn::Live(live) = self.sign_in_needed(&mut conn) {
             live.stop().await;
         }
     }
@@ -489,13 +512,14 @@ mod tests {
     use naparnik_core::config::{FilePins, McpServerConfig, McpServerName, McpServers, McpSource};
     use naparnik_core::sandbox::CommandSandbox;
     use naparnik_testkit::oauth::{OAuthMcpServer, OAuthScript, browse};
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
 
     use super::*;
     use crate::{McpManager, McpStartOptions};
 
     fn refused() -> ServiceError {
         let answer =
-            StreamableHttpError::<reqwest::Error>::UnexpectedServerResponse(BARE_401.into());
+            StreamableHttpError::<reqwest::Error>::UnexpectedServerResponse("HTTP 401".into());
         let error = DynamicTransportError::from_parts("http", TypeId::of::<()>(), Box::new(answer));
         ServiceError::TransportSend(error)
     }
@@ -531,6 +555,15 @@ mod tests {
         McpManager::prepare(&McpServers::from([(name, config)]), options, Some(sign_ins))
     }
 
+    async fn sign_in(manager: &McpManager) {
+        let opened = |address: &str| {
+            let address = address.to_owned();
+            drop(tokio::spawn(async move { browse(&address).await }));
+        };
+        let end = manager.sign_in("demo", opened, std::future::pending());
+        end.await.unwrap().connected.unwrap();
+    }
+
     /// The refusal of a call that comes late, when the user has signed in again meanwhile, closes only
     /// the connection the call was made on.
     #[tokio::test]
@@ -538,23 +571,59 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
         let manager = manager(&site.url, tmp.path().join("mcp-auth"));
-        let sign_in = async || {
-            let opened = |address: &str| {
-                let address = address.to_owned();
-                drop(tokio::spawn(async move { browse(&address).await }));
-            };
-            let end = manager.sign_in("demo", opened, std::future::pending());
-            end.await.unwrap().connected.unwrap();
-            manager.servers[0].peer().await.unwrap().1
-        };
-        let (before, now) = (sign_in().await, sign_in().await);
-        assert_ne!(before, now);
         let server = &manager.servers[0];
+        sign_in(&manager).await;
+        let before = server.peer().await.unwrap().1;
+        sign_in(&manager).await;
+        let now = server.peer().await.unwrap().1;
+        assert_ne!(before, now);
         assert!(server.lost_sign_in(&refused(), before).await);
         assert_eq!(server.state(), McpServerState::Running);
         assert_eq!(server.peer().await.unwrap().1, now);
         assert!(server.lost_sign_in(&refused(), now).await);
         assert!(matches!(server.state(), McpServerState::NeedsSignIn(_)));
+    }
+
+    #[tokio::test]
+    async fn logout_and_shutdown_end_calls_on_previous_connections() {
+        for by in ["logout", "terminal", "shutdown"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
+            let session = manager(&site.url, tmp.path().join("mcp-auth"));
+            sign_in(&session).await;
+            let server = &session.servers[0];
+            let (old, id) = server.peer().await.unwrap();
+            let slow = rmcp::model::CallToolRequestParams::new("slow")
+                .with_arguments(rmcp::object!({"seconds": 20}));
+            let call = tokio::spawn(async move { old.call_tool(slow).await });
+            let started = async {
+                while !site.log.lines().iter().any(|line| line == "call slow") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), started)
+                .await
+                .unwrap();
+            match &*server.conn.lock().await {
+                Conn::Live(live) => live.streams.lose(),
+                _ => panic!("{:?}", server.state()),
+            }
+            assert_ne!(server.peer().await.unwrap().1, id);
+            assert!(!call.is_finished());
+            match by {
+                "logout" => {
+                    session.sign_out("demo").await.unwrap();
+                }
+                "terminal" => {
+                    let terminal = manager(&site.url, tmp.path().join("mcp-auth"));
+                    terminal.sign_out("demo").await.unwrap();
+                    session.pick_up_sign_ins().await;
+                }
+                _ => session.shutdown().await,
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(5), call).await;
+            assert!(ended.unwrap().unwrap().is_err(), "{by}");
+        }
     }
 
     /// The library has given up the stream of events: the next call or `/mcp` connects anew, as often as

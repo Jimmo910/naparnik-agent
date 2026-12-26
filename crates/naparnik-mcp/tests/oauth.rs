@@ -441,6 +441,21 @@ async fn an_expired_token_is_refreshed_without_the_user() {
 }
 
 #[tokio::test]
+async fn a_401_without_a_challenge_refreshes_the_token_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let manager = start(server("demo", &site.url, None), tmp.path()).await;
+    sign_in(&manager).await.unwrap().connected.unwrap();
+    site.script(|script| script.challenge = Challenge::Missing);
+    site.expire_access();
+    let out = echo(&manager).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    assert_eq!(count(&site, "token refresh_token"), 1);
+    assert_eq!(state(&manager), McpServerState::Running);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_rejected_refresh_asks_for_a_sign_in_and_removes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let site = site().await;
@@ -641,6 +656,32 @@ async fn a_start_given_up_after_the_handshake_asks_for_no_stream() {
     settle().await;
     let sent = sent();
     assert_eq!(sent.len(), 1, "a start that was given up goes on: {sent:?}");
+}
+
+#[tokio::test]
+async fn a_session_retries_a_failed_start_with_the_stored_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = site().await;
+    let mut config = server("demo", &site.url, None);
+    let first = prepare(config.clone(), tmp.path());
+    sign_in(&first).await.unwrap().connected.unwrap();
+    first.shutdown().await;
+
+    config.startup_timeout = Duration::from_secs(3);
+    for answers in [Answers::Broken(503, "busy".to_owned()), Answers::Stalled] {
+        site.script(|script| script.answers = answers);
+        let session = start(config.clone(), tmp.path()).await;
+        assert!(matches!(state(&session), McpServerState::Failed(_)));
+        assert!(session.tools().is_empty());
+        assert!(state(&session).describe().ends_with("/mcp"));
+
+        site.script(|script| script.answers = Answers::Normally);
+        session.pick_up_sign_ins().await;
+        assert_eq!(state(&session), McpServerState::Running);
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        session.shutdown().await;
+    }
+    assert_eq!(count(&site, "token authorization_code"), 1);
 }
 
 /// The first request of a session, for the metadata of the sign-in, fails for a while: the sign-in stays,
@@ -937,6 +978,49 @@ async fn a_list_that_wants_a_sign_in_takes_no_tools_away() {
         assert_eq!((status.resource_count, status.prompt_count), (7, 6));
         assert!(status.notes.iter().all(|note| !note.contains("вход")));
     }
+}
+
+#[tokio::test]
+async fn a_server_with_public_tools_picks_up_a_sign_in_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = OAuthScript {
+        protected: LISTS,
+        tools: McpScript {
+            offers: Some(0),
+            ..McpScript::default()
+        },
+        ..OAuthScript::default()
+    };
+    let site = OAuthMcpServer::start(script).await.unwrap();
+    let config = server("demo", &site.url, None);
+    let session = start(config.clone(), tmp.path()).await;
+    assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+    assert_eq!(session.status()[0].resource_count, 0);
+    assert_eq!(session.status()[0].prompt_count, 0);
+
+    let terminal = prepare(config, tmp.path());
+    sign_in(&terminal).await.unwrap().connected.unwrap();
+    terminal.shutdown().await;
+    session.pick_up_sign_ins().await;
+    let status = &session.status()[0];
+    assert_eq!(status.state, McpServerState::Running);
+    assert_eq!((status.resource_count, status.prompt_count), (7, 6));
+    assert!(status.notes.iter().all(|note| !note.contains("вход")));
+    let lists = count(&site, "list resources");
+    session.pick_up_sign_ins().await;
+    assert_eq!(count(&site, "list resources"), lists);
+    session.shutdown().await;
+
+    // A new session can only connect anonymously while the metadata are missing.
+    // Seeing the same unusable record again is no reason to reconnect.
+    site.script(|script| script.metadata = Metadata::Missing);
+    let public = start(server("demo", &site.url, None), tmp.path()).await;
+    assert_eq!(state(&public), McpServerState::Running);
+    assert_eq!(public.status()[0].resource_count, 0);
+    let before = count(&site, "mcp none");
+    public.pick_up_sign_ins().await;
+    assert_eq!(count(&site, "mcp none"), before);
+    public.shutdown().await;
 }
 
 /// The same where a sign-in does not help: nobody is sent to one, and what is wrong is said.

@@ -170,11 +170,10 @@ impl McpServerState {
 }
 
 enum Conn {
-    /// Never started (disabled, untrusted, or failed at start), or waiting for a sign-in.
+    /// Never started (disabled, untrusted, or a failed stdio start), or waiting for a sign-in.
     Idle,
-    /// There is a sign-in no connection has been made with yet, or the connection before has lost its
-    /// stream of events ([`Streams`]). The next call or `/mcp` connects, however the attempts before it
-    /// ended, until the server takes the connection or refuses the sign-in.
+    /// An HTTP start failed, a new sign-in is available or the stream of events was lost.
+    /// The next call or `/mcp` connects until the server accepts or refuses the sign-in.
     Due {
         /// It will be made with the stored sign-in.
         signed_in: bool,
@@ -194,6 +193,8 @@ pub(crate) struct Server {
     /// Our side of its connections, with the roots if this server gets them.
     client: Client,
     conn: Mutex<Conn>,
+    /// Each retired connection listens from the time it was replaced until logout or shutdown.
+    stop_retired: watch::Sender<()>,
     child: StdMutex<ChildSlot>,
     /// The stderr of the last child started, until a failed start takes it.
     stderr: StdMutex<Option<Stderr>>,
@@ -201,8 +202,7 @@ pub(crate) struct Server {
     restarts: AtomicUsize,
     /// Connections so far, for [`Live::id`].
     connections: AtomicUsize,
-    /// The stored sign-in the server was last asked with ([`Records::mark`]).
-    sign_in_tried: StdMutex<Option<String>>,
+    sign_in_tried: StdMutex<remote::SignInAttempt>,
     /// How the refreshes of its token end.
     renewal: Renewal,
     state: StdMutex<McpServerState>,
@@ -228,11 +228,12 @@ impl Server {
             context,
             client,
             conn: Mutex::new(Conn::Idle),
+            stop_retired: watch::Sender::default(),
             child: StdMutex::new(ChildSlot::default()),
             stderr: StdMutex::new(None),
             restarts: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
-            sign_in_tried: StdMutex::new(None),
+            sign_in_tried: StdMutex::default(),
             renewal,
             state: StdMutex::new(McpServerState::Stopped),
             offered: watch::Sender::default(),
@@ -271,10 +272,6 @@ impl Server {
             self.state(),
             McpServerState::Disabled | McpServerState::Untrusted | McpServerState::TrustChanged
         )
-    }
-
-    pub(crate) fn records(&self) -> Option<&Records> {
-        self.context.records.as_ref()
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
@@ -360,13 +357,7 @@ impl Server {
         (warnings, lists)
     }
 
-    fn sign_in_needed(&self, conn: &mut Conn) {
-        *conn = Conn::Idle;
-        self.set_state(McpServerState::NeedsSignIn(self.name().to_owned()));
-    }
-
-    /// [`Self::start`] on the connection `conn`, which stays as it is while this runs and when it is
-    /// dropped or fails. Once it is live it can be used: the wait for the lists does not hold it.
+    /// [`Self::start`] on the connection `conn`. Once it is live it can be used while the lists load.
     async fn start_on(
         self: &Arc<Self>,
         mut conn: tokio::sync::MutexGuard<'_, Conn>,
@@ -382,7 +373,9 @@ impl Server {
                 self.sign_in_needed(&mut conn);
                 return Err(text::needs_sign_in(self.name()));
             }
-            Err(error) if error.not_renewed => return Err(self.connect_later(&mut conn, &error)),
+            Err(error) if matches!(self.config.transport, McpTransport::Http { .. }) => {
+                return Err(self.connect_later(&mut conn, &error));
+            }
             Err(error) => error.screen,
         };
         // The child of a start that failed or timed out is not left running.
@@ -413,7 +406,8 @@ impl Server {
             if live.is_closed() {
                 self.mark_down(&mut conn);
             } else if live.streams.are_lost() {
-                self.stream_lost(&mut conn);
+                let signed_in = live.signed_in;
+                self.retire(&mut conn, signed_in);
             } else {
                 return Ok((live.peer(), live.id));
             }
@@ -520,6 +514,7 @@ impl Server {
     /// ([`Renewals`]).
     pub(crate) async fn shutdown(&self) {
         let old = std::mem::replace(&mut *self.conn.lock().await, Conn::Stopped);
+        self.stop_retired.send_replace(());
         if let Conn::Live(live) = old {
             live.stop().await;
         }
@@ -543,6 +538,7 @@ impl Server {
     /// Kills the child's tree without waiting (for `Drop` and a second Ctrl+C), also while a
     /// restart holds the connection lock; a child that restart starts later is killed at once.
     pub(crate) fn kill_now(&self) {
+        self.stop_retired.send_replace(());
         {
             let mut slot = self.child.lock().unwrap_or_else(PoisonError::into_inner);
             slot.killed = true;
