@@ -159,6 +159,11 @@ pub const EXEC_EMPTY_PROMPT: &str = "пустой текст задачи";
 pub const EXEC_KEPT: &str = "Диалог сохранён:";
 pub const EXEC_DELETE_FAILED: &str = "не удалось удалить диалог";
 pub const EXEC_DELETE_TIMEOUT: &str = "сервер не ответил за отведённое время";
+pub const EXEC_NO_CONVERSATION_ID: &str =
+    "Сервер не прислал идентификатор диалога. Диалог мог остаться на сервере.";
+pub const EXEC_STOP_TIMEOUT: &str = "Напарник не успел остановить сеанс и запросить удаление диалога. Диалог мог остаться на сервере.";
+pub const EXEC_RESUME_KEPT: &str =
+    "Сеанс прервался при запуске. Напарник не запросил удаление прежнего диалога.";
 pub const ENGINE_GONE: &str = "движок агента завершился раньше времени";
 pub const INTERRUPTED: &str = "Прервано";
 

@@ -40,7 +40,7 @@ use anyhow::bail;
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_mcp::{McpManager, Renewals};
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::{mpsc::UnboundedSender, oneshot, watch};
 use tokio::task::JoinSet;
 
 use self::structured::Structured;
@@ -84,7 +84,12 @@ impl Outcome {
     }
 }
 
-pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8> {
+pub(super) async fn run(
+    cli: &Cli,
+    opts: &ExecArgs,
+    task: String,
+    termination: &mut Termination,
+) -> anyhow::Result<u8> {
     let prompt = Prompt::new(opts, task);
     let args = &opts.session;
     let (ctx, source) = match &opts.resume {
@@ -131,7 +136,12 @@ pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8>
     let (notify, signal) = oneshot::channel();
     // Dropping the set aborts the watcher on every return, including errors.
     let mut watcher = JoinSet::new();
-    watcher.spawn(leave.clone().watch(Interrupts::new()?, notify));
+    termination.listen();
+    watcher.spawn(
+        leave
+            .clone()
+            .watch(Interrupts::new()?, termination.clone(), notify),
+    );
     tokio::select! {
         biased;
         Ok(code) = signal => {
@@ -155,10 +165,15 @@ async fn drive(
     let retention = session::start_retention(ctx, session);
     let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
     let started = tokio::select! {
-        started = startup(session, &mut out, &mut prompt) => started?,
+        started = startup(session, &mut out, &mut prompt) => started,
         () = interrupts.next() => exit_now(leave, interrupts).await,
     };
-    if let Err(message) = started {
+    if let Err(message) = started.inspect_err(|_| {
+        // A resumed conversation has not necessarily passed validation yet.
+        if opts.deletes_conversation() && session.resumed_conversation.is_some() {
+            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_RESUME_KEPT);
+        }
+    })? {
         out.error(&message);
         let _ = session.handle.ops.send(Op::Shutdown);
         leave.mcp.shutdown().await;
@@ -173,7 +188,14 @@ async fn drive(
         .await;
     // The reader can close the pipe after the server has created the conversation.
     // Keep the original error but still honor --no-session and --ephemeral.
-    let _ = session.handle.ops.send(Op::Shutdown);
+    if outcome.is_err() && opts.deletes_conversation() {
+        tokio::select! {
+            () = turns.close_after_error(session) => {}
+            () = interrupts.next() => exit_now(leave, interrupts).await,
+        }
+    } else {
+        let _ = session.handle.ops.send(Op::Shutdown);
+    }
     wind_down(ctx, opts, session, turns, retention, leave, interrupts).await;
     outcome.map(Outcome::exit_code)
 }
@@ -322,6 +344,45 @@ async fn wait_started(
     }
 }
 
+/// The Unix handlers stay installed for the life of the process. Keep the same
+/// subscription and its first signal across the handoff to worktree cleanup.
+#[derive(Clone, Default)]
+pub(super) struct Termination(Option<watch::Receiver<i32>>);
+
+impl Termination {
+    fn listen(&mut self) {
+        let signal = signals::terminated();
+        let (send, recv) = watch::channel(0);
+        self.0 = Some(recv);
+        tokio::spawn(async move {
+            let _ = send.send(signal.await);
+        });
+    }
+
+    pub(super) async fn wait(&mut self) -> i32 {
+        if let Some(recv) = &mut self.0
+            && let Ok(code) = recv.wait_for(|code| *code != 0).await
+        {
+            return *code;
+        }
+        std::future::pending().await
+    }
+
+    /// From here on even the last diagnostic on stderr can block. No removal
+    /// is in progress any more, so the listener can exit on its own.
+    pub(super) fn finish(mut self) {
+        if let Some(recv) = &self.0 {
+            let code = *recv.borrow();
+            if code != 0 {
+                std::process::exit(code);
+            }
+            tokio::spawn(async move {
+                std::process::exit(self.wait().await);
+            });
+        }
+    }
+}
+
 /// What a forced exit releases itself: `process::exit` runs no destructors.
 #[derive(Clone)]
 struct Leave {
@@ -343,9 +404,14 @@ impl Leave {
 
     /// A blocked write stops the main task polling signals. Another runtime thread can
     /// still hear them. Leave a single Ctrl+C to the normal turn and its cleanup.
-    async fn watch(self, mut interrupts: Interrupts, notify: oneshot::Sender<i32>) {
+    async fn watch(
+        self,
+        mut interrupts: Interrupts,
+        mut termination: Termination,
+        notify: oneshot::Sender<i32>,
+    ) {
         let code = tokio::select! {
-            code = signals::terminated() => code,
+            code = termination.wait() => code,
             () = async {
                 interrupts.next().await;
                 interrupts.next().await;
