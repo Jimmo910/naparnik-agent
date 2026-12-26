@@ -86,8 +86,11 @@ fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBu
     out
 }
 
-/// Component keys for protected paths. Keep roots, drive prefixes and component boundaries.
+/// Explicit protected paths use the platform's case policy. Keep roots and drive prefixes.
 pub(super) fn folded(path: &Path) -> PathBuf {
+    if !super::PATHS_CASE_INSENSITIVE {
+        return path.to_path_buf();
+    }
     let mut out = PathBuf::new();
     for part in path.components() {
         if let Component::Normal(name) = part

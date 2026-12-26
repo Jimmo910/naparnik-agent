@@ -12,10 +12,14 @@ fn direct_access_and_walks_compare_protected_components() {
     let root = place.project();
     let guard = PathGuard::new(&root, &[root.join("keys/secret")]);
     let walk = guard.walk_check();
+    let exact = Path::new("keys/secret/x");
+    assert!(walk(exact));
+    assert!(guard.is_protected(exact, &root));
     for path in ["\u{212a}eys/\u{17f}ecret", "keys/SE\u{200c}CRET. /x"] {
         let path = Path::new(path);
-        assert!(walk(path));
-        assert!(guard.is_protected(path, &root));
+        let same = crate::permissions::PATHS_CASE_INSENSITIVE;
+        assert_eq!(walk(path), same);
+        assert_eq!(guard.is_protected(path, &root), same);
     }
     assert!(!walk(Path::new("keys/secrets")));
 }

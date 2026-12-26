@@ -230,7 +230,7 @@ fn secret_regex(form: SecretName) -> Result<String, SandboxError> {
         SecretName::Prefix(t) => format!("{}[^/]*", names::component(t)?),
         SecretName::Suffix(t) => format!("[^/]*{}", names::component(t)?),
     };
-    Ok(format!("#\"/{body}(/|$)\""))
+    Ok(names::regex(&format!("/{body}(/|$)")))
 }
 
 /// The regexes of the git rules ([`super::git`]), for every `.git` anywhere (outside the write
@@ -240,16 +240,19 @@ fn secret_regex(form: SecretName) -> Result<String, SandboxError> {
 /// back it would bring a new `attributes` along). Letter case is ignored (APFS folds it).
 fn git_regexes() -> Result<Vec<String>, SandboxError> {
     let git = names::component(GIT_DIR)?;
-    let mut out = vec![format!("#\"/{git}$\"")];
+    let mut out = vec![names::regex(&format!("/{git}$"))];
     for entry in GIT_WRITE_DENY {
         let parts = entry
             .split('/')
             .map(names::component)
             .collect::<Result<Vec<_>, _>>()?;
         for depth in 1..parts.len() {
-            out.push(format!("#\"/{git}/{}$\"", parts[..depth].join("/")));
+            out.push(names::regex(&format!(
+                "/{git}/{}$",
+                parts[..depth].join("/")
+            )));
         }
-        out.push(format!("#\"/{git}/{}(/|$)\"", parts.join("/")));
+        out.push(names::regex(&format!("/{git}/{}(/|$)", parts.join("/"))));
     }
     Ok(out)
 }
@@ -259,7 +262,7 @@ fn git_regexes() -> Result<Vec<String>, SandboxError> {
 /// those below [`GIT_KEEP_TREES`] in any `.git` cannot be renamed or removed.
 fn head_rules() -> Result<String, SandboxError> {
     let git = names::component(GIT_DIR)?;
-    let head = names::component(HEAD)?;
+    let head = names::regex(&format!("/{}$", names::component(HEAD)?));
     let log_git = regex_fragment(GIT_DIR)?;
     let log = HEAD_LOG
         .split('/')
@@ -268,13 +271,13 @@ fn head_rules() -> Result<String, SandboxError> {
         .join("/");
     let mut keep = Vec::new();
     for dir in GIT_KEEP_DIRS {
-        keep.push(format!("#\"/{git}/{}$\"", names::component(dir)?));
+        keep.push(names::regex(&format!("/{git}/{}$", names::component(dir)?)));
     }
     for dir in GIT_KEEP_TREES {
-        keep.push(format!("#\"/{git}/{}/\"", names::component(dir)?));
+        keep.push(names::regex(&format!("/{git}/{}/", names::component(dir)?)));
     }
     Ok(format!(
-        "(deny file-write* (require-all (regex #\"/{head}$\") \
+        "(deny file-write* (require-all (regex {head}) \
          (require-not (regex #\"/{log_git}/{log}$\"))))\n\
          (deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex {})))\n",
         keep.join(" ")
@@ -770,12 +773,20 @@ mod tests {
         (deny file-read-data file-write* (subpath (param \"READ_DENY_0\")) \
         (subpath (param \"READ_DENY_1\")))\n";
         let mut out = String::new();
-        for (index, part) in rules.split('`').enumerate() {
-            if index.is_multiple_of(2) {
-                out.push_str(part);
-            } else {
-                out.push_str(&names::component(part).unwrap());
+        let mut pieces = rules.split("#\"");
+        out.push_str(pieces.next().unwrap());
+        for piece in pieces {
+            let (template, rest) = piece.split_once('"').unwrap();
+            let mut pattern = String::new();
+            for (index, part) in template.split('`').enumerate() {
+                if index.is_multiple_of(2) {
+                    pattern.push_str(part);
+                } else {
+                    pattern.push_str(&names::component(part).unwrap());
+                }
             }
+            out.push_str(&names::regex(&pattern));
+            out.push_str(rest);
         }
         out
     }
@@ -794,6 +805,20 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .to_vec()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_name_patterns_use_short_literals() {
+        let mut policy = sample();
+        policy
+            .write_deny
+            .push(policy.project_root.join(crate::config::PROJECT_SETTINGS));
+        let text = profile(&policy).unwrap().text;
+        for literal in text.split("#\"").skip(1) {
+            let (value, _) = literal.split_once('"').unwrap();
+            assert!(value.len() <= 384, "literal of {} bytes", value.len());
+        }
     }
 
     #[cfg(unix)]

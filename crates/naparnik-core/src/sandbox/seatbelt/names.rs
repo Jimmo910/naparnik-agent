@@ -5,6 +5,26 @@ use crate::names::{HFS_IGNORED, SHORT_NAMES, protected_key};
 use crate::sandbox::PROJECT_WRITE_DENY;
 use std::path::Path;
 
+/// SBPL reads short raw literals and joins them into one expression before compiling the regex.
+pub(super) fn regex(mut pattern: &str) -> String {
+    const CHUNK: usize = 384;
+    if pattern.len() <= CHUNK {
+        return format!("#\"{pattern}\"");
+    }
+    let mut out = String::from("(string-append");
+    while pattern.len() > CHUNK {
+        let mut end = pattern.floor_char_boundary(CHUNK);
+        if pattern[..end].ends_with('\\') {
+            end -= 1;
+        }
+        let (chunk, rest) = pattern.split_at(end);
+        out.push_str(&format!(" #\"{chunk}\""));
+        pattern = rest;
+    }
+    out.push_str(&format!(" #\"{pattern}\")"));
+    out
+}
+
 fn letters(form: &str, gap: &str) -> Result<String, SandboxError> {
     Ok(form
         .chars()
@@ -83,13 +103,14 @@ pub(super) fn settings(
                 name.push('/');
                 name.push_str(&component(part)?);
                 if parts.peek().is_some() {
+                    let parent = regex(&format!("{name}$"));
                     text.push_str(&format!(
                         "(deny file-write-create file-write-unlink (require-all \
-                         (subpath (param \"{key}\")) (regex #\"{name}$\")))\n"
+                         (subpath (param \"{key}\")) (regex {parent})))\n"
                     ));
                 }
             }
-            paths.push(format!("#\"{name}(/|$)\""));
+            paths.push(regex(&format!("{name}(/|$)")));
         }
         if !paths.is_empty() {
             let paths = paths.join(" ");
@@ -112,6 +133,28 @@ mod tests {
         let base = setting_base(path, crate::config::PROJECT_SETTINGS);
         assert_eq!(base, Some(Path::new("proj")));
         assert_eq!(setting_base(path, ".naparnik"), None);
+    }
+
+    #[test]
+    fn raw_chunks_reconstruct_one_pattern() {
+        let pattern = format!(
+            "{}\\.{}",
+            "a".repeat(383),
+            component("config.worktree").unwrap()
+        );
+        let joined = regex(&pattern);
+        let parts = joined
+            .strip_prefix("(string-append #\"")
+            .unwrap()
+            .strip_suffix("\")")
+            .unwrap();
+        let chunks: Vec<_> = parts.split("\" #\"").collect();
+        assert!(
+            chunks
+                .iter()
+                .all(|part| part.len() <= 384 && !part.ends_with('\\'))
+        );
+        assert_eq!(chunks.concat(), pattern);
     }
 
     #[test]

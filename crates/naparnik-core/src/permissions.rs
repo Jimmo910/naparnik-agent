@@ -89,8 +89,8 @@
 //! does the guard there), the rest is kept lexically. The result is
 //! compared with the canonicalised project root by whole components (on Windows ignoring case,
 //! `/` vs `\` and the `\\?\` prefix that `canonicalize` adds). A protected path (a key file, a home
-//! secret) is compared by [`crate::names::protected_key`], and a link that lies in one is refused even
-//! when it leads elsewhere ([`protected`]).
+//! secret) is compared by [`crate::names::protected_key`] on macOS and Windows and exactly on Linux.
+//! A link that lies in one is refused even when it leads elsewhere ([`protected`]).
 
 mod always;
 mod call;
