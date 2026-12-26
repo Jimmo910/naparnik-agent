@@ -288,7 +288,11 @@ fn refusal(kept: Kept, copies: Option<&str>) -> anyhow::Error {
             deleted_before(deleted),
             copies.map(|line| format!("\n{line}")).unwrap_or_default()
         ),
-        Kept::Unchecked => anyhow!(text::SESSION_DELETE_UNCHECKED),
+        Kept::Unchecked(error) => anyhow!(
+            "{}. {}",
+            text::SESSION_DELETE_UNCHECKED,
+            retention::check_detail(&error)
+        ),
     }
 }
 
@@ -428,6 +432,24 @@ mod tests {
         assert!(gone(&reply, &path), "{reply:?}");
         assert!(!path.exists());
         backend.verify();
+    }
+
+    #[tokio::test]
+    async fn the_list_keeps_every_conversation_if_the_last_check_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, path) = journal(data, data, &["first", "last"]);
+        let (_, broken) = journal(data, data, &[]);
+        fs::write(&broken, "bad header mentioning last").unwrap();
+        let backend = ScriptedBackend::new();
+        let server = backend.shared();
+        let reply = delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await;
+        let said = why(reply);
+        assert!(said.contains(text::SESSION_DELETE_UNCHECKED), "{said}");
+        assert!(said.contains(&broken.display().to_string()), "{said}");
+        assert!(said.contains("заголовка"), "{said}");
+        assert!(backend.calls().is_empty());
+        assert!(path.exists());
     }
 
     /// The id in the header of a copy is that of the original: nothing is done by it.
