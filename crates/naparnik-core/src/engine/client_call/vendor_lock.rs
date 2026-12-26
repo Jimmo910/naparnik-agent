@@ -8,7 +8,7 @@ use super::{State, Stop};
 use crate::config::SupportMode;
 use crate::onec::support::LockedObject;
 use crate::onec::support::text::vendor_lock;
-use crate::permissions::protected::resolve_opened;
+use crate::permissions::protected::{opened, resolve_links};
 use crate::permissions::{PolicyDecision, resolve_path};
 use crate::refusal::{DenyReason, Note};
 
@@ -33,21 +33,39 @@ fn as_written(file: &Path, project: &Path, root: &Path) -> PathBuf {
             Component::ParentDir => {
                 path.pop();
             }
-            #[cfg(windows)]
-            Component::Normal(name) => path.push(windows_name(name)),
             _ => path.push(part),
         }
     }
     path
 }
 
-/// Match the component spelling used by `resolve_opened` before it follows links.
-#[cfg(windows)]
-fn windows_name(typed: &std::ffi::OsStr) -> &std::ffi::OsStr {
-    let file = typed.to_str().and_then(|name| name.split(':').next());
-    let name = file.map(|name| name.trim_end_matches(['.', ' ']));
-    name.filter(|name| !name.is_empty())
-        .map_or(typed, std::ffi::OsStr::new)
+/// The file to compare before writing, and its other paths for looking up owners in dumps.
+fn edit_target(
+    file: &Path,
+    cwd: &Path,
+    project: &Path,
+    root: &Path,
+    other: &mut Vec<PathBuf>,
+) -> PathBuf {
+    let file = opened(file, cfg!(windows));
+    let mut names = vec![as_written(&cwd.join(&file), project, root)];
+    let target = resolve_links(&file, cwd, |link, rest| {
+        let mut prefix = link.to_owned();
+        // Follow a chain one link at a time, bounding the work if the links change during the walk.
+        for _ in 0..40 {
+            let name = as_written(&prefix.join(rest), project, root);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            let Ok(next) = prefix.read_link() else {
+                break;
+            };
+            prefix.pop();
+            prefix.push(next);
+        }
+    });
+    other.extend(names.into_iter().filter(|name| *name != target));
+    target
 }
 
 impl State {
@@ -59,14 +77,12 @@ impl State {
         let project = cwd.join(&self.config.project_root);
         let check = tokio::task::spawn_blocking(move || {
             let root = resolve_path(&project, &cwd);
-            let targets = files.iter().map(|file| resolve_opened(file, &cwd));
+            let mut other = Vec::new();
+            let targets = files
+                .iter()
+                .map(|file| edit_target(file, &cwd, &project, &root, &mut other));
             let mut paths: Vec<_> = targets.collect();
-            for (i, file) in files.iter().enumerate() {
-                let written = as_written(&cwd.join(file), &project, &root);
-                if written != paths[i] {
-                    paths.push(written);
-                }
-            }
+            paths.extend(other);
             let checked = support.check(&root, &paths);
             // Only the resolved targets take part in the comparison before writing.
             paths.truncate(files.len());

@@ -189,8 +189,7 @@ impl SupportLock {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The locked objects of the resolved and written paths in `files`, without those the user
-    /// agreed to. Reads files.
+    /// The locked objects along the paths in `files`, without those the user agreed to. Reads files.
     pub(crate) fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
         let mut out = Checked::default();
         if self.mode == SupportMode::Off {
