@@ -192,9 +192,7 @@ impl App {
         let Some(waiting) = self.workmate.waiting.take() else {
             return false;
         };
-        if waiting.skill.is_none() {
-            fx.push(AppEffect::Host(HostRequest::PromptStop));
-        }
+        fx.push(AppEffect::Host(HostRequest::PromptStop));
         self.quit_armed = None;
         self.note(text::COMMAND_STOPPED, self.theme.dim(), fx);
         self.no_message(waiting.run.is_some(), fx);

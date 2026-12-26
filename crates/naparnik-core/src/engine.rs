@@ -516,33 +516,14 @@ struct State {
 
 impl State {
     async fn run(mut self) {
-        let resume = match self.config.resume.take() {
-            Some(resume) => Some((self.check_resume(&resume.conversation_uuid).await, resume)),
-            None => None,
-        };
         let mut after_start = None;
-        if let Some((check, resume)) = resume {
-            match check {
+        if let Some(resume) = &self.config.resume {
+            let conversation = resume.conversation_uuid.clone();
+            match self.check_resume(&conversation).await {
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AccessDenied) => {
-                    let message = if e.kind() == ErrorKind::NotFound {
-                        text::CONVERSATION_DELETED.to_owned()
-                    } else {
-                        text::conversation_unavailable(&e.to_string())
-                    };
-                    after_start = Some(Event::ResumeFailed {
-                        conversation_uuid: resume.conversation_uuid,
-                        kind: e.kind(),
-                        message,
-                    });
+                    after_start = Some(resume::failure(conversation, &e));
                 }
-                check => {
-                    if let Err(e) = check {
-                        after_start = Some(Event::Warning {
-                            message: text::resume_unchecked(&e.to_string()),
-                        });
-                    }
-                    self.apply_resume(resume);
-                }
+                check => after_start = self.apply_resume(check.err()),
             }
         }
         for message in std::mem::take(&mut self.config.start_warnings) {
@@ -575,8 +556,16 @@ impl State {
                 Op::Btw { text } => self.btw(&text).await,
                 Op::Compact { instruction } => self.compact(&instruction).await,
                 Op::SetMode { mode } => self.change_mode(mode),
-                Op::NewConversation => self.forget_conversation(),
-                Op::Rewind(request) => self.rewind(*request).await,
+                Op::NewConversation => {
+                    self.config.resume = None;
+                    self.forget_conversation();
+                }
+                Op::Rewind(request) => {
+                    if request.to.is_some() {
+                        self.config.resume = None;
+                    }
+                    self.rewind(*request).await;
+                }
                 Op::Rename { title } => self.rename(title).await,
                 Op::Shutdown => self.shutdown = true,
             }
@@ -608,6 +597,10 @@ impl State {
     }
 
     fn session_state(&self) -> SessionState {
+        // During the check and after a refusal the saved position is for retries only.
+        if let Some(resume) = &self.config.resume {
+            return resume.saved_state(self);
+        }
         SessionState {
             conversation_uuid: self.conversation.clone(),
             leaf_uuid: self.leaf.clone(),
@@ -772,10 +765,9 @@ impl State {
                 });
             }
             Err(Stop::Interrupted) => {
-                // The turn ends as interrupted either way; calls that could not be closed stay
-                // pending and are closed before the next input.
+                // The stream can fail after the server has taken the results.
                 if let Err(Stop::Api(e)) = self.close_pending(Note::Interrupted).await {
-                    self.warn(text::close_failed(&e.to_string()));
+                    self.warn(text::close_failed(&e.to_string(), self.pending.is_some()));
                 }
                 self.emit(Event::TurnInterrupted);
             }
