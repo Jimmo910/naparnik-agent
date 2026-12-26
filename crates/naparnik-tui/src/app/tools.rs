@@ -35,8 +35,6 @@ pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"
 
 /// Tools whose calls only read; finished ones in a row are grouped.
 const READ_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
-/// Tools whose display is a diff.
-const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
 const COMMAND_TOOL: &str = "run_command";
 /// Its live output is the progress of the agent, its preview starts with the outcome.
 const AGENT_TOOL: &str = "run_agent";
@@ -498,7 +496,7 @@ fn details(entry: &ToolEntry, width: u16, theme: Theme) -> Vec<Line<'static>> {
         }
         State::Running | State::Interrupted => Vec::new(),
         State::Missing => dim_first_line(&entry.preview, theme),
-        State::Done(CallStatus::Ok) if EDIT_TOOLS.contains(&entry.name.as_str()) => {
+        State::Done(CallStatus::Ok) if naparnik_core::display::diff::file_edit(&entry.name) => {
             diff_lines(&entry.preview, theme)
         }
         State::Done(CallStatus::Ok) if entry.name == COMMAND_TOOL => command_result(entry, theme),

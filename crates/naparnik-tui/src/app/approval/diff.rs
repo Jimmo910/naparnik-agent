@@ -1,7 +1,10 @@
 //! A bounded approval preview. Allocate space for the warning before optional context.
 //! A warning that needs more than the available rows keeps the dialog unanswerable.
 
-use naparnik_core::display::{diff, hides, sanitize};
+use std::borrow::Cow;
+use std::ops::Range;
+
+use naparnik_core::display::{diff, sanitize};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -11,51 +14,60 @@ use crate::app::lines::{truncate, wrap};
 use crate::app::tools::{diff_lines_within, diff_style};
 use crate::theme::Theme;
 
-pub(super) fn preview(diff: &str, theme: Theme, room: usize, width: u16) -> Vec<Line<'static>> {
-    if !diff
-        .lines()
-        .any(|line| line.starts_with("@@ ") || line == "[+ UTF-8 BOM]")
-    {
-        return diff_lines_within(diff, theme, room)
+pub(super) fn preview(
+    input: &str,
+    file_edit: bool,
+    theme: Theme,
+    room: usize,
+    width: u16,
+) -> Vec<Line<'static>> {
+    if !file_edit {
+        return diff_lines_within(input, theme, room)
             .into_iter()
             .map(|line| truncate(line, width))
             .collect();
     }
-    approval_diff(diff, width, room)
+    let (lines, notes) = layout(input, width, room);
+    lines
         .into_iter()
         .map(|line| {
             let style = diff_style(&line, theme);
             Line::from(Span::styled(line, style))
         })
+        .chain(
+            notes
+                .into_iter()
+                .map(|s| Line::from(Span::styled(s, theme.warning()))),
+        )
         .collect()
 }
 
-/// The rows of an edit preview for a terminal of the given width and available height.
-/// The line dialog passes an unrestricted width.
+/// A single-file edit in the line dialog, with the same limits and warnings as the TUI.
 pub fn approval_diff(input: &str, width: u16, room: usize) -> Vec<String> {
-    let lines: Vec<_> = input.split_terminator('\n').collect();
-    let omitted = lines
-        .iter()
-        .find_map(|line| diff::notice_count(line))
-        .unwrap_or_default();
-    let hidden = lines
-        .iter()
-        .any(|line| line.starts_with(diff::HIDDEN_IN_CUT));
-    let lines: Vec<_> = lines
-        .into_iter()
-        .filter(|line| {
-            diff::notice_count(line).is_none()
-                && !line.starts_with(diff::HIDDEN_IN_CUT)
-                && !line.starts_with("… [line cut,")
-        })
-        .collect();
+    let (mut lines, notes) = layout(input, width, room);
+    lines.extend(notes);
+    lines
+}
+
+fn layout(input: &str, width: u16, room: usize) -> (Vec<String>, Vec<String>) {
+    let mut omitted = 0;
+    let mut hidden = false;
+    let mut partial = Vec::new();
+    let mut lines = Vec::new();
+    for line in input.split_terminator('\n') {
+        if let Some(n) = diff::notice_count(line) {
+            omitted = n;
+            let offset = usize::from(lines.first() == Some(&"[+ UTF-8 BOM]"));
+            partial.extend(diff::partial_rows(line).map(|i| i + offset));
+        } else if line.starts_with(diff::HIDDEN_IN_CUT) {
+            hidden = true;
+        } else if !line.starts_with("… [line cut,") {
+            lines.push(line);
+        }
+    }
     let rows = diff::rows(&lines);
-    let pieces: Vec<_> = rows
-        .iter()
-        .map(|row| fit(row, usize::from(width)))
-        .collect();
+    let pieces = excerpts(&rows, usize::from(width));
     let order = priority(&rows);
-    // Escaped controls or the ellipsis itself can coincide with literal text.
     let bodies: Vec<_> = pieces
         .iter()
         .map(|p| p.text.get(1..).unwrap_or_default())
@@ -63,26 +75,31 @@ pub fn approval_diff(input: &str, width: u16, room: usize) -> Vec<String> {
     let ambiguous = diff::ambiguous(&rows, &bodies);
     let mut limit = room.min(MAX_DIFF_LINES).min(rows.len());
     loop {
+        let mut visible = vec![false; rows.len()];
         let mut ends = vec![None; rows.len()];
         for &i in &order[..limit] {
+            visible[i] = true;
             if !ambiguous[i] {
                 ends[i] = Some(pieces[i].end);
             }
         }
-        let count = omitted.saturating_add(diff::omitted(&rows, &ends));
+        let more = diff::omitted(&rows, &ends)
+            .iter()
+            .filter(|i| !partial.contains(i))
+            .count();
         let invisible = hidden
-            || pieces
-                .iter()
-                .enumerate()
-                .any(|(i, piece)| piece.hidden || (ends[i].is_none() && hides(rows[i].line)));
-        let notes = warnings(count, invisible, width);
+            || pieces.iter().enumerate().any(|(i, piece)| {
+                piece.hidden || (ends[i].is_none() && diff::hidden(rows[i].line))
+            });
+        let notes = warnings(omitted.saturating_add(more), invisible, width);
         let slots = room.saturating_sub(notes.len());
         if limit <= slots {
-            let visible = pieces
+            let shown = pieces
                 .into_iter()
-                .zip(ends)
-                .filter_map(|(piece, end)| end.map(|_| piece.text));
-            return visible.chain(notes).collect();
+                .zip(visible)
+                .filter_map(|(piece, show)| show.then_some(piece.text))
+                .collect();
+            return (shown, notes);
         }
         limit = slots;
     }
@@ -96,7 +113,7 @@ fn priority(rows: &[diff::Row<'_>]) -> Vec<usize> {
         let row = &rows[i];
         let rank = if row.peer.is_some() {
             0
-        } else if row.changed() {
+        } else if row.changed() || row.line.starts_with("\\ No newline") {
             1
         } else if row.line.starts_with("@@ ") {
             2
@@ -125,53 +142,79 @@ struct Piece {
     hidden: bool,
 }
 
-fn fit(row: &diff::Row<'_>, width: usize) -> Piece {
-    let mut clean = sanitize(row.line).into_owned();
-    if clean.contains('\t') {
-        clean = clean.replace('\t', "⇥");
-    }
-    let tail = clean.trim_end_matches(' ').len();
-    if tail < clean.len() && !row.sign().is_empty() {
-        clean.replace_range(tail.., &"␣".repeat(clean.len() - tail));
-    }
-    let body = row.body;
-    if clean.width() <= width {
-        return Piece {
-            text: clean,
-            end: body.len(),
-            hidden: false,
-        };
-    }
-    let start = window_start(body, row.prefix, width / 3);
-    let mut text = row.sign().to_owned();
-    if start > 0 {
-        text.push('…');
-    }
-    let mut end = start;
-    let mut room = width.saturating_sub(text.width());
-    let tail = body.trim_end_matches(' ').len();
-    for g in body[start..].graphemes(true) {
-        let shown = match g {
-            "\t" => "⇥".into(),
-            " " if end >= tail => "␣".into(),
-            _ => sanitize(g),
-        };
-        let more = end + g.len() < body.len();
-        if shown.width() + usize::from(more) > room {
-            if room > 0 {
+fn excerpts(rows: &[diff::Row<'_>], width: usize) -> Vec<Piece> {
+    let windows: Vec<_> = rows.iter().map(|row| fit(row, width)).collect();
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let Range { start, mut end } = windows[i];
+            // Keep equal tails equal even when the replacement is wider than the original.
+            if let Some(j) = row.peer
+                && let Some(tail) = windows[j].end.checked_sub(rows[j].end)
+            {
+                end = end.min(row.end + tail);
+            }
+            let mut text = row.sign().to_owned();
+            if start > 0 {
                 text.push('…');
             }
+            let mut shown = visible_text(&row.body[start..end]);
+            if end == row.body.len() && !row.sign().is_empty() {
+                let tail = shown.trim_end_matches(' ').len();
+                if tail < shown.len() {
+                    let marks = "␣".repeat(shown.len() - tail);
+                    shown.to_mut().replace_range(tail.., &marks);
+                }
+            }
+            text.push_str(&shown);
+            if end < row.body.len() && text.width() < width {
+                text.push('…');
+            }
+            Piece {
+                text,
+                end,
+                hidden: diff::hidden(&row.body[..start]) || diff::hidden(&row.body[end..]),
+            }
+        })
+        .collect()
+}
+
+fn visible_text(s: &str) -> Cow<'_, str> {
+    let clean = sanitize(s);
+    if !clean.contains('\t') && !clean.contains(diff::special_space) {
+        return clean;
+    }
+    let mut out = String::new();
+    for c in clean.chars() {
+        if c == '\t' {
+            out.push('⇥');
+        } else if diff::special_space(c) {
+            out.push_str(&format!("\\x{:02x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn fit(row: &diff::Row<'_>, width: usize) -> Range<usize> {
+    let body = row.body;
+    if visible_text(row.line).width() <= width {
+        return 0..body.len();
+    }
+    let start = window_start(body, row.prefix, width / 3);
+    let mut room = width.saturating_sub(row.sign().len() + usize::from(start > 0));
+    let mut end = start;
+    for g in body[start..].graphemes(true) {
+        let cols = visible_text(g).width();
+        let more = end + g.len() < body.len();
+        if cols + usize::from(more) > room {
             break;
         }
-        room -= shown.width();
+        room -= cols;
         end += g.len();
-        text.push_str(&shown);
     }
-    Piece {
-        text,
-        end,
-        hidden: hides(&body[..start]) || hides(&body[end..]),
-    }
+    start..end
 }
 
 /// Leave up to a third of the width for context before the first different grapheme.
@@ -182,7 +225,7 @@ fn window_start(body: &str, common: usize, mut room: usize) -> usize {
     let mut start = body.len();
     for (at, g) in body.grapheme_indices(true).rev() {
         if at + g.len() <= common {
-            let Some(left) = room.checked_sub(sanitize(g).width().max(1)) else {
+            let Some(left) = room.checked_sub(visible_text(g).width().max(1)) else {
                 break;
             };
             room = left;

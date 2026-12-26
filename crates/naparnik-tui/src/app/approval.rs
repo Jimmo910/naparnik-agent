@@ -88,6 +88,7 @@ pub struct ApprovalPrompt {
     pub reason: Option<String>,
     /// What the call would change (the diff of an edit), from the engine.
     pub preview: Option<String>,
+    file_edit: bool,
     /// What "всегда" allows (a permission rule, or a server tool for this session); `None` when
     /// there is no such choice.
     pub always: Option<String>,
@@ -259,6 +260,7 @@ impl ApprovalPrompt {
             summary,
             reason,
             preview,
+            file_edit: tool.is_some_and(naparnik_core::display::diff::file_edit),
             always,
             danger,
             risk,
@@ -519,7 +521,7 @@ impl ApprovalPrompt {
         let preview = self
             .preview
             .as_deref()
-            .map(|diff| diff::preview(diff, theme, room, width))
+            .map(|diff| diff::preview(diff, self.file_edit, theme, room, width))
             .unwrap_or_default();
         head.into_iter().chain(preview).chain(tail).collect()
     }
@@ -1018,11 +1020,56 @@ mod tests {
         let lines = p.lines(80, Theme::default(), rows + 1);
         p.drawn(lines.len() <= rows + 1);
         assert!(p.on_screen.get());
+        assert!(lines.iter().any(|line| line.spans.iter().any(|s| {
+            s.content.contains("Строк со скрытыми") && s.style == Theme::default().warning()
+        })));
         assert!(
             lines
                 .iter()
-                .any(|l| l.to_string() == "Скрыто фрагментов правки: 2")
+                .any(|l| l.to_string() == "Строк со скрытыми правками: 1")
         );
+    }
+
+    #[test]
+    fn a_git_patch_keeps_its_file_headers_modes_and_binary_notice_in_order() {
+        let patch = "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n--- a/a\n+++ b/a\n\
+            @@ -1 +1 @@\n-old\r\n+new\r\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n\
+            @@ -1 +1 @@\n-two\r\n+three\r\ndiff --git a/logo b/logo\nGIT binary patch\nliteral 1\nA";
+        let p = ApprovalPrompt::new(
+            1,
+            ApprovalKind::Tool,
+            "a, b, logo".into(),
+            Some(Risk::Edit),
+            None,
+            Some(patch.into()),
+            Some("apply_agent_patch"),
+        )
+        .always_for(Some("apply_agent_patch".into()));
+        let frame = |height| {
+            let room = usize::from(crate::terminal::viewport_rows(height)) - 3;
+            p.lines(80, Theme::default(), room)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (height, shown) in [(50, 10), (24, 2)] {
+            let view = frame(height);
+            let first = patch.lines().take(shown).collect::<Vec<_>>().join("\n");
+            let note = text::more_lines(patch.lines().count() - shown);
+            assert!(view.contains(&format!("{first}\n{note}")), "{view}");
+            assert!(
+                !view.contains("\\x0d") && !view.contains("невидимые"),
+                "{view}"
+            );
+        }
+        let full = p.lines(80, Theme::default(), 40);
+        let full = full
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full.contains(&patch.replace("\r\n", "\n")), "{full}");
     }
 
     #[test]

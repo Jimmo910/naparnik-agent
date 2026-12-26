@@ -1691,7 +1691,7 @@ fn the_dialog_shows_the_preview_of_an_edit() {
     let wide = format!("@@ -1 +1 @@\n-first{a}x{b}z\n+other{a}\u{200b}{b}!");
     app.approval.as_mut().unwrap().preview = Some(wide);
     let small = screen(&app, 60, 15);
-    assert!(small.contains("Скрыто фрагментов правки: 2"), "{small}");
+    assert!(small.contains("Строк со скрытыми правками: 1"), "{small}");
     assert!(small.contains("невидимые"), "{small}");
 
     // A short dialog favours both sides of the actual edit over headers and context.
@@ -1708,7 +1708,7 @@ fn the_dialog_shows_the_preview_of_an_edit() {
     app.approval.as_mut().unwrap().preview = Some(diff);
     let tall = screen(&app, 60, 80);
     assert!(
-        tall.contains("+line 37\nСкрыто фрагментов правки: 22"),
+        tall.contains("+line 37\nСтрок со скрытыми правками: 22"),
         "{tall}"
     );
     assert!(!tall.contains("+line 38"), "{tall}");
@@ -1716,7 +1716,7 @@ fn the_dialog_shows_the_preview_of_an_edit() {
     assert!(short.contains("4. Нет, с пояснением (Tab)"), "{short}");
     assert!(short.contains("› Сообщение"), "{short}");
     assert!(
-        short.contains("Скрыто фрагментов правки: 56\n  1. Да (y)"),
+        short.contains("Строк со скрытыми правками: 56\n  1. Да (y)"),
         "{short}"
     );
     assert_eq!(short.lines().count(), 16);
@@ -1741,7 +1741,7 @@ fn an_edit_never_loses_the_warning_in_a_tiny_or_narrow_window() {
     let diff = "@@ -1 +1 @@\n-aXbYc\n+a1b2c";
     for room in [0, 1] {
         let shown = approval_diff(diff, 60, room);
-        assert_eq!(shown, ["Скрыто фрагментов правки: 2"]);
+        assert_eq!(shown, ["Строк со скрытыми правками: 1"]);
     }
     let long = format!(
         "@@ -1 +1 @@\n-old{}X\n+new{}Y",
@@ -1752,11 +1752,14 @@ fn an_edit_never_loses_the_warning_in_a_tiny_or_narrow_window() {
     assert!(shown.iter().all(|line| line.width() <= 16));
     let text = shown.join("");
     assert!(text.contains("old") && text.contains("new"), "{text}");
-    assert!(text.contains("Скрыто фрагментов правки: 1"), "{text}");
+    assert!(text.contains("Строк со скрытыми правками: 1"), "{text}");
 
     // An escaped control character can look exactly like the literal text it replaces.
     let escaped = approval_diff("@@ -1 +1 @@\n-a\\x0d\n+a\r", 60, 6).join("\n");
-    assert!(escaped.contains("Скрыто фрагментов правки: 1"), "{escaped}");
+    assert!(
+        escaped.contains("Строк со скрытыми правками: 1"),
+        "{escaped}"
+    );
     assert!(escaped.contains("невидимые"), "{escaped}");
 
     let spaces = approval_diff("@@ -1 +1 @@\n-a \n+a\t", 60, 6).join("\n");
@@ -1765,7 +1768,33 @@ fn an_edit_never_loses_the_warning_in_a_tiny_or_narrow_window() {
     let pad = "c".repeat(50);
     let swapped = format!("@@ -1,2 +1,2 @@\n-aaa{pad}X\n-bbb{pad}Y\n+bbb{pad}X\n+aaa{pad}Y");
     let shown = approval_diff(&swapped, 30, 6).join("\n");
-    assert!(shown.contains("Скрыто фрагментов правки: 2"), "{shown}");
+    assert!(shown.contains("Строк со скрытыми правками: 2"), "{shown}");
+    for end in ["X", "Y"] {
+        assert_eq!(shown.matches(end).count(), 2, "{shown}");
+    }
+    for space in ['\u{a0}', '\u{202f}', '\u{2007}', '\u{3000}'] {
+        let diff = format!("@@ -1 +1 @@\n-a b\n+a{space}b");
+        let shown = approval_diff(&diff, 60, 4).join("\n");
+        assert!(
+            shown.contains(&format!("+a\\x{:02x}b", u32::from(space))),
+            "{shown}"
+        );
+        assert!(!shown.contains("Строк со скрытыми"), "{shown}");
+    }
+}
+
+#[test]
+fn only_a_changed_final_newline_needs_a_warning_when_its_marker_does_not_fit() {
+    use naparnik_tui::app::approval_diff;
+
+    let marker = "\\ No newline at end of file";
+    let same = format!("@@ -1 +1 @@\n-old\n{marker}\n+new\n{marker}");
+    assert_eq!(approval_diff(&same, 60, 2), ["-old", "+new"]);
+    let changed = format!("@@ -1 +1 @@\n-old\n{marker}\n+old");
+    let short = approval_diff(&changed, 60, 2).join("\n");
+    assert!(short.contains("Строк со скрытыми правками: 1"), "{short}");
+    let whole = approval_diff(&changed, 60, 3);
+    assert_eq!(whole, ["-old", marker, "+old"]);
 }
 
 #[test]
@@ -1777,7 +1806,7 @@ fn a_terminal_shows_the_edit_even_when_an_extra_line_is_inserted_first() {
     let shown = approval_diff(&diff, 36, 3).join("\n");
     assert!(shown.contains("aold") && shown.contains("anew"), "{shown}");
     assert!(
-        shown.contains("+extra") && !shown.contains("Скрыто"),
+        shown.contains("+extra") && !shown.contains("Строк со скрытыми"),
         "{shown}"
     );
 }

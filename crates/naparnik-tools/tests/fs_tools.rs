@@ -532,6 +532,38 @@ async fn long_line_previews_keep_the_change_after_a_long_common_prefix() {
 }
 
 #[tokio::test]
+async fn a_new_empty_file_is_a_change_even_if_only_the_bom_is_written() {
+    let (_dir, ctx) = setup();
+    for (path, content) in [("empty", ""), ("marked", "\u{feff}")] {
+        let args = json!({"path":path, "content":content});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("[new empty file]"), "{preview}");
+        assert_eq!(preview.contains("UTF-8 BOM"), !content.is_empty());
+        assert!(!root(&ctx).join(path).exists());
+        let out = call(&WriteFile, &ctx, args.clone()).await;
+        assert_eq!(out.display.unwrap(), preview);
+        assert_eq!(fs::read(root(&ctx).join(path)).unwrap(), content.as_bytes());
+        assert_eq!(WriteFile.preview(&args, &ctx).unwrap(), "(no changes)");
+    }
+}
+
+#[tokio::test]
+async fn a_length_change_in_repeating_text_counts_one_incomplete_line() {
+    let (_dir, ctx) = setup();
+    let old = "0,1,".repeat(1250);
+    write(&ctx, "f", &old);
+    ok(&ReadFile, &ctx, json!({"path":"f"})).await;
+    let mut next = format!("7,{old}");
+    next.replace_range(3000..3001, "9");
+    let args = json!({"path":"f","content":next});
+    let diff = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(
+        diff.contains("[changed lines not fully shown: 1]"),
+        "{diff}"
+    );
+}
+
+#[tokio::test]
 async fn the_preview_counts_more_changes_in_a_long_line_only_when_they_are_hidden() {
     let (_dir, ctx) = setup();
     let mut line = "x".repeat(5000);
@@ -541,7 +573,7 @@ async fn the_preview_counts_more_changes_in_a_long_line_only_when_they_are_hidde
     ok(&ReadFile, &ctx, json!({"path": "f"})).await;
     let args = json!({"path":"f", "old_string":"A", "new_string":"B", "replace_all":true});
     let preview = EditFile.preview(&args, &ctx).unwrap();
-    assert!(preview.contains("xBx") && preview.contains("[more changes: 1]"));
+    assert!(preview.contains("xBx") && preview.contains("[changed lines not fully shown: 1]"));
     let out = call(&EditFile, &ctx, args).await;
     assert_eq!(out.display.unwrap(), preview);
     line.replace_range(3000..3001, "B");
@@ -550,7 +582,7 @@ async fn the_preview_counts_more_changes_in_a_long_line_only_when_they_are_hidde
         !WriteFile
             .preview(&one, &ctx)
             .unwrap()
-            .contains("more changes")
+            .contains("changed lines not fully shown")
     );
 }
 
@@ -571,7 +603,7 @@ async fn inserted_deleted_and_moved_neighbours_do_not_hide_a_late_change() {
         let args = json!({"path":"f", "content":after});
         let preview = WriteFile.preview(&args, &ctx).unwrap();
         assert!(preview.contains("xoldy") && preview.contains("xnewy"));
-        assert!(!preview.contains("more changes"));
+        assert!(!preview.contains("changed lines not fully shown"));
     }
 }
 
@@ -585,7 +617,10 @@ async fn reordered_lines_cannot_turn_into_identical_excerpts_without_a_warning()
     ok(&ReadFile, &ctx, json!({"path": "f"})).await;
     let args = json!({"path":"f", "content":format!("{b}{common}X\n{a}{common}Y\n")});
     let preview = WriteFile.preview(&args, &ctx).unwrap();
-    assert!(preview.contains("[more changes: 2]"), "{preview}");
+    assert!(
+        preview.contains("[changed lines not fully shown: 2]"),
+        "{preview}"
+    );
 }
 
 #[tokio::test]
@@ -594,14 +629,14 @@ async fn a_cut_insertion_or_a_replacement_past_the_window_is_reported() {
     let long = "a".repeat(5000);
     let args = json!({"path":"f", "content":long});
     let added = WriteFile.preview(&args, &ctx).unwrap();
-    assert!(added.contains("[more changes: 1]"));
+    assert!(added.contains("[changed lines not fully shown: 1]"));
     write(&ctx, "f", "b".repeat(5000));
     ok(&ReadFile, &ctx, json!({"path": "f"})).await;
     assert!(
         WriteFile
             .preview(&args, &ctx)
             .unwrap()
-            .contains("[more changes: 1]")
+            .contains("[changed lines not fully shown: 1]")
     );
 }
 

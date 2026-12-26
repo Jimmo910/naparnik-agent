@@ -18,7 +18,7 @@ use similar::TextDiff;
 use super::encoding::{Decoded, Unmappable, decode, encode, restore_line_endings, to_lf};
 use super::{args, blocking, missing_for_edit, split_lines, summary_of, write_access};
 use crate::model_text;
-use diff::{unified_diff, write_diff};
+use diff::{new_file_diff, unified_diff, write_diff};
 
 /// Most lines of the closest fragment shown when `old_string` is not found.
 const MAX_FRAGMENT_LINES: usize = 20;
@@ -544,7 +544,10 @@ fn apply_write(
                 None,
                 None,
             )?;
-            Ok((model_text::created(path), unified_diff(&name, "", content)))
+            Ok((
+                model_text::created(path),
+                new_file_diff(&name, content, bom),
+            ))
         }
     }
 }
@@ -561,7 +564,7 @@ fn preview_write(ctx: &ToolContext, path: &str, content: &str) -> Option<String>
         }
         WritePlan::New => {
             ctx.resolve(Path::new(path)).file_name()?;
-            (String::new(), false)
+            return Some(new_file_diff(&name, content, bom));
         }
     };
     Some(write_diff(&name, &old, content, added))
@@ -663,13 +666,32 @@ mod tests {
     }
 
     #[test]
+    fn the_diff_limit_counts_replaced_lines_once_even_across_the_cut() {
+        let old = "old\n".repeat(300);
+        let new = "new\n".repeat(300);
+        let diff = unified_diff("f", &old, &new);
+        assert!(
+            diff.contains("[changed lines not fully shown: 300]"),
+            "{diff}"
+        );
+        let same = "unchanged\n".repeat(6);
+        let old = format!("{}{same}old\n", "gone\n".repeat(200));
+        let new = format!("{same}new\n");
+        let diff = unified_diff("f", &old, &new);
+        assert!(
+            diff.contains("[changed lines not fully shown: 4]"),
+            "{diff}"
+        );
+    }
+
+    #[test]
     fn diff_is_capped() {
         use crate::fs::MAX_DIFF_LINES;
 
         let old: String = (0..500).map(|i| format!("{i}\n")).collect();
         let diff = unified_diff("f", &old, "");
         assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 2);
-        assert!(diff.contains("[more changes: 303]"));
+        assert!(diff.contains("[changed lines not fully shown: 303]"));
         assert!(
             diff.ends_with(&model_text::diff_cut(503 - MAX_DIFF_LINES)),
             "{}",

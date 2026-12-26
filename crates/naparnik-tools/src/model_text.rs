@@ -45,6 +45,7 @@ pub(crate) const OLD_EQUALS_NEW: &str = "old_string and new_string are equal: no
 pub(crate) const NOT_IN_1251: &str =
     "the text has characters that the file's encoding (Windows-1251) does not have";
 pub(crate) const NO_CHANGES: &str = "(no changes)";
+pub(crate) const NEW_EMPTY: &str = "[new empty file]";
 pub(crate) const ADD_BOM: &str = "[+ UTF-8 BOM]";
 
 pub(crate) fn diff_line_cut(count: usize, total: usize, first: bool, hidden: bool) -> String {

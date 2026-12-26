@@ -10,16 +10,49 @@ use std::collections::HashMap;
 pub use model_text::HIDDEN_IN_CUT;
 pub use text::{HIDDEN, warning};
 
-/// The tool writes this outside the hunk's file lines. Clients translate it for the user.
-pub fn notice(count: usize) -> String {
-    format!("{}{count}]", model_text::MORE)
+/// Only these tools emit the bounded, single-file preview with cut annotations.
+pub fn file_edit(tool: &str) -> bool {
+    matches!(tool, "edit_file" | "write_file")
+}
+
+/// One-based rows of the unified diff, before annotations. A second cut in the
+/// terminal must not count a line already counted by the tool.
+pub fn notice(count: usize, partial: &[usize]) -> String {
+    let mut note = format!("{}{count}]", model_text::MORE);
+    if !partial.is_empty() {
+        note.push_str(model_text::PARTIAL);
+        note.push_str(
+            &partial
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    note
 }
 
 pub fn notice_count(line: &str) -> Option<usize> {
     line.strip_prefix(model_text::MORE)?
-        .strip_suffix(']')?
+        .split_once(']')?
+        .0
         .parse()
         .ok()
+}
+
+pub fn partial_rows(line: &str) -> impl Iterator<Item = usize> + '_ {
+    line.split_once(model_text::PARTIAL)
+        .into_iter()
+        .flat_map(|(_, list)| list.split(','))
+        .filter_map(|s| s.parse::<usize>().ok()?.checked_sub(1))
+}
+
+pub fn special_space(c: char) -> bool {
+    !c.is_ascii() && c.is_whitespace()
+}
+
+pub fn hidden(text: &str) -> bool {
+    super::hides(text) || text.contains(special_space)
 }
 
 /// Offsets are UTF-8 boundaries in the body, without its diff sign.
@@ -29,7 +62,7 @@ pub struct Row<'a> {
     pub body: &'a str,
     pub prefix: usize,
     pub peer: Option<usize>,
-    end: usize,
+    pub end: usize,
     signed: bool,
 }
 
@@ -47,7 +80,7 @@ impl<'a> Row<'a> {
     }
 
     pub fn changed(&self) -> bool {
-        self.signed || self.line == "[+ UTF-8 BOM]" || self.line.starts_with("\\ No newline")
+        self.signed || matches!(self.line, "[+ UTF-8 BOM]" | "[new empty file]")
     }
 
     pub fn sign(&self) -> &'a str {
@@ -166,44 +199,27 @@ pub fn ambiguous(rows: &[Row<'_>], bodies: &[&str]) -> Vec<bool> {
     hidden
 }
 
-/// The window starts in the common prefix. Its end is a byte offset in the body, or
-/// None if the entire row was dropped. A replacement is counted once, not once per side.
-pub fn omitted(rows: &[Row<'_>], ends: &[Option<usize>]) -> usize {
-    let mut total = 0;
+/// Canonical row of each change not fully visible. Pair members share the
+/// deletion's index. A missing final newline belongs to its line, not a new edit.
+pub fn omitted(rows: &[Row<'_>], ends: &[Option<usize>]) -> Vec<usize> {
+    let cut = |i: usize| ends[i].is_none_or(|end| end < rows[i].end);
+    let marker = |i: usize| {
+        rows.get(i + 1)
+            .is_some_and(|r| r.line.starts_with("\\ No newline"))
+    };
+    let mut missing = Vec::new();
     for (i, row) in rows.iter().enumerate().filter(|(_, row)| row.changed()) {
-        match row.peer {
-            None => total += usize::from(ends[i].is_none_or(|end| end < row.end)),
-            Some(j) if i < j => total += missed_pair(row, &rows[j], ends[i], ends[j]),
-            Some(_) => {}
+        let j = row.peer.unwrap_or(i);
+        if j < i {
+            continue;
+        }
+        let newline = (i == j || marker(i) != marker(j))
+            && ((marker(i) && cut(i + 1)) || (marker(j) && cut(j + 1)));
+        if cut(i) || cut(j) || newline {
+            missing.push(i);
         }
     }
-    total
-}
-
-fn missed_pair(a: &Row<'_>, b: &Row<'_>, old: Option<usize>, new: Option<usize>) -> usize {
-    let missing = usize::from(old.is_none() || new.is_none());
-    let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
-    if old >= a.end && new >= b.end {
-        return missing;
-    }
-    // Ignore the unchanged suffix even after an insertion shifted it. Count separate
-    // runs of differing characters in the part still outside either window.
-    let mut x = a.body[a.prefix..a.end].char_indices();
-    let mut y = b.body[b.prefix..b.end].char_indices();
-    let mut count = 0;
-    let mut inside = false;
-    loop {
-        let (l, r) = (x.next(), y.next());
-        if l.is_none() && r.is_none() {
-            break;
-        }
-        let hidden = l.is_some_and(|(at, _)| a.prefix + at >= old)
-            || r.is_some_and(|(at, _)| b.prefix + at >= new);
-        let different = hidden && l.map(|(_, c)| c) != r.map(|(_, c)| c);
-        count += usize::from(different && !inside);
-        inside = different;
-    }
-    count.max(missing)
+    missing
 }
 
 #[cfg(test)]
@@ -223,7 +239,7 @@ mod tests {
         let lines = ["@@ -1 +1,2 @@", "-abtail", "+axother", "+a12btail"];
         let diff = rows(&lines);
         assert_eq!(diff[1].peer, Some(3));
-        assert_eq!(omitted(&diff, &[None, Some(1), Some(7), Some(3)]), 0);
-        assert_eq!(omitted(&diff, &[None, Some(1), None, Some(2)]), 2);
+        assert!(omitted(&diff, &[None, Some(1), Some(7), Some(3)]).is_empty());
+        assert_eq!(omitted(&diff, &[None, Some(1), None, Some(2)]), [1, 2]);
     }
 }

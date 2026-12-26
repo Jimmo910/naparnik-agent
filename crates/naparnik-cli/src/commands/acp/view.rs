@@ -1,6 +1,6 @@
 //! The events of the engine as `session/update` notifications.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use naparnik_core::display::{self, sanitize};
@@ -227,6 +227,14 @@ impl Call {
         if hunks.iter().any(Hunk::hides) || rest.contains(naparnik_tools::fs::HIDDEN_IN_CUT) {
             content.push(block(screen::HIDDEN_CHARS));
         }
+        let spaces: BTreeSet<_> = hunks
+            .iter()
+            .flat_map(|h| h.old.chars().chain(h.new.chars()))
+            .filter(|&c| display::diff::special_space(c))
+            .collect();
+        if !spaces.is_empty() {
+            content.push(block(&screen::special_spaces(spaces)));
+        }
         let rest = rest
             .lines()
             .filter(|line| display::diff::notice_count(line).is_none())
@@ -441,6 +449,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_cut_twice_counts_once_alongside_other_changes() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::WriteFile;
+        use naparnik_tui::app::approval_diff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root);
+        let content = format!("{}\n{}", "x".repeat(5000), "short\n".repeat(299));
+        let args = json!({"path":"f","content":content});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        // Of the tool's 197 additions one is partial. Another 103 are outside the diff.
+        let call = Call {
+            kind: EDIT,
+            path: Some("f".into()),
+            ..Call::default()
+        };
+        assert!(
+            call.content(&preview)
+                .contains(&block("Строк со скрытыми правками: 104"))
+        );
+        // Three additions fit above the warning. Only two are complete.
+        let shown = approval_diff(&preview, 40, 4);
+        assert_eq!(shown.len(), 4);
+        assert_eq!(shown[3], "Строк со скрытыми правками: 298");
+    }
+
+    #[tokio::test]
+    async fn resized_edits_share_the_same_tail_and_count_each_line_only_once() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{ReadFile, WriteFile};
+        use naparnik_tui::app::approval_diff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let call = Call {
+            kind: EDIT,
+            path: Some(root.join("f")),
+            ..Call::default()
+        };
+        let before = "a".repeat(1000);
+        let tail = "the next value depends on this setting. ".repeat(100);
+        let old = format!("{before}old{tail}\n");
+        std::fs::write(root.join("f"), &old).unwrap();
+        ReadFile.run(json!({"path":"f"}), &ctx).await;
+        let warning = "Строк со скрытыми правками: 1";
+        for word in ["x", "newer"] {
+            let mut next = old.replace("old", word);
+            for late in [false, true] {
+                if late {
+                    next.replace_range(4000..4001, "!");
+                }
+                let args = json!({"path":"f", "content":next});
+                let preview = WriteFile.preview(&args, &ctx).unwrap();
+                let blocks = call.content(&preview);
+                assert_eq!(blocks.contains(&block(warning)), late, "{blocks:?}");
+                if !late {
+                    let old = blocks[0]["oldText"].as_str().unwrap();
+                    let new = blocks[0]["newText"].as_str().unwrap();
+                    assert_eq!(old.replace("old", word), new);
+                }
+                for width in [80, 40] {
+                    let lines = approval_diff(&preview, width, 6);
+                    if !late {
+                        let old = lines.iter().find_map(|s| s.strip_prefix("-…")).unwrap();
+                        let new = lines.iter().find_map(|s| s.strip_prefix("+…")).unwrap();
+                        assert_eq!(old.replace("old", word), new);
+                    }
+                    let shown = lines.join("");
+                    assert!(shown.contains("old") && shown.contains(word), "{shown}");
+                    assert_eq!(shown.contains("Строк со скрытыми"), late, "{shown}");
+                    if late {
+                        assert!(shown.contains(warning), "{shown}");
+                        assert_eq!(approval_diff(&preview, width, 1).join(""), warning);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_editor_and_terminal_account_for_the_same_long_edit() {
         use naparnik_core::tool::{Tool, ToolContext};
         use naparnik_tools::fs::{EditFile, ReadFile, WriteFile};
@@ -469,7 +559,7 @@ mod tests {
             assert!(shown.len() <= room);
             let text = shown.join("\n");
             assert!(text.contains("aoldz") && text.contains("anewz"), "{text}");
-            assert!(!text.contains("Скрыто"), "{text}");
+            assert!(!text.contains("Строк со скрытыми"), "{text}");
         }
         let preview = |content: &str| {
             let args = json!({"path":"f", "content":content});
@@ -486,11 +576,11 @@ mod tests {
             both.replace_range(at..at + 1, "b");
         }
         let twice = preview(&both);
-        let warning = block("Скрыто фрагментов правки: 1");
+        let warning = block("Строк со скрытыми правками: 1");
         assert!(call.content(&twice).contains(&warning));
         assert!(!call.content(&diff).contains(&warning));
         assert!(
-            approval_diff(&twice, 60, 6).contains(&String::from("Скрыто фрагментов правки: 1"))
+            approval_diff(&twice, 60, 6).contains(&String::from("Строк со скрытыми правками: 1"))
         );
     }
 
@@ -563,6 +653,9 @@ mod tests {
             assert_eq!(content[1], block(screen::HIDDEN_CHARS));
         }
         assert_eq!(call.content("@@ -0,0 +1 @@\n+\tb\r\n").len(), 1);
+        let spaces = call.content("@@ -1 +1 @@\n-a b\n+a\u{202f}b\u{a0}");
+        assert_eq!(spaces[0]["newText"], "a\u{202f}b\u{a0}\n");
+        assert!(spaces[1].to_string().contains("U+00A0, U+202F"));
     }
 
     #[test]
