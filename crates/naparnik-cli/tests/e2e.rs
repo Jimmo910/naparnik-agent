@@ -3143,6 +3143,12 @@ fn budget_at(used_5h: f64) -> Value {
 
 #[test]
 fn repl_checks_the_budget_it_just_showed_before_sending_a_message() {
+    for command in ["/budget", "/status", "/status all"] {
+        check_budget_before_message(command);
+    }
+}
+
+fn check_budget_before_message(command: &str) {
     let sb = Sandbox::new();
     let server = MockServer::start();
     server.expect_request(
@@ -3151,12 +3157,43 @@ fn repl_checks_the_budget_it_just_showed_before_sending_a_message() {
     let r = run_with_stdin(
         sb.command(Some(&server.url()), true),
         &["--no-tui"],
-        "n\n/budget\nПривет\nn\n\n/quit\n",
+        &format!("n\n{command}\nПривет\nn\n\n/quit\n"),
     );
     assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
     assert!(r.stdout.contains("98 %"), "{}", r.stdout);
     assert!(r.stderr.contains("лимит почти исчерпан"), "{}", r.stderr);
     server.verify();
+}
+
+#[test]
+fn repl_loops_still_check_the_key_limits_after_new_and_rewind() {
+    for (command, reset) in [
+        ("/budget", "/new"),
+        ("/budget", "/rewind\n1\n1"),
+        ("/status", "/new"),
+    ] {
+        let sb = Sandbox::new();
+        let server = MockServer::start();
+        let mut input = String::from("n\n");
+        if reset.starts_with("/rewind") {
+            expect_create(&server);
+            expect_user_message(&server, text_round("u1", "a1", "Ответ"));
+            expect_budget(&server);
+            input.push_str("Привет\n");
+        }
+        // The command reads the limits, then the stopped loop looks up the reset time.
+        for _ in 0..2 {
+            server.expect_request(
+                Expectation::get(&p("/budget")).respond(MockResponse::json(200, &budget_at(98.0))),
+            );
+        }
+        input.push_str(&format!("{command}\n{reset}\n/loop 1m /tools\n/quit\n"));
+        let r = run_with_stdin(sb.command(Some(&server.url()), true), &["--no-tui"], &input);
+        assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("budget.stop_percent"), "{}", r.stdout);
+        assert!(!r.stdout.contains("[цикл 1, повтор 1]"), "{}", r.stdout);
+        server.verify();
+    }
 }
 
 #[test]

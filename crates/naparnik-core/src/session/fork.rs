@@ -91,17 +91,18 @@ fn copy_new(source: &mut impl io::Read, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A journal other than that of the session `except`, recorded against the server `base_url`,
-/// uses the server conversation. On error keep both the conversation and its journal.
+/// Only the expected path of `except` is excluded. A copy in another directory can still use
+/// the conversation on `base_url`. On error keep both the conversation and its journal.
 pub fn conversation_in_use(
     data_dir: &Path,
     conversation: &str,
     except: &str,
     base_url: &str,
 ) -> io::Result<bool> {
+    let own = super::journal_path(data_dir, except);
     let mut shared = false;
     for file in checked_journal_files(data_dir)? {
-        if file.session_id != except {
+        if own.as_deref() != Some(file.path.as_path()) {
             // Even a known fork must not mask a failed check of another journal.
             shared |= uses(&file.path, conversation, base_url)?;
         }

@@ -567,10 +567,11 @@ pub(crate) const CMD_FIND: &str =
     "поиск в загруженной истории TUI; без текста - к последнему сообщению";
 pub const CMD_FIND_UNAVAILABLE: &str =
     "Поиск доступен только в адаптивном терминальном интерфейсе.";
-pub(crate) const CMD_FINISH: &str = "работающие агенты заканчивают и отдают найденное";
+pub(crate) const CMD_FINISH: &str = "работающие агенты заканчивают и отдают найденное (только TUI)";
 pub const CMD_FINISH_UNAVAILABLE: &str = "Команда /finish работает только в терминальном \
      интерфейсе (TUI). Здесь ответьте o на вопрос агента.";
-pub(crate) const CMD_MOUSE: &str = "мышь: у программы (колесо прокручивает диалог) или у терминала";
+pub(crate) const CMD_MOUSE: &str =
+    "передать мышь терминалу или вернуть прокрутку диалога колесом (только TUI)";
 pub const CMD_MOUSE_UNAVAILABLE: &str = "Мышь нужна только терминальному интерфейсу (TUI).";
 /// `/context` and `/status`.
 pub(crate) const CMD_VIEW_ARGS: &str = "[all]";

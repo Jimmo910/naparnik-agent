@@ -67,6 +67,9 @@ INPUT_HINT = "Сообщение (/ команды, @ файлы)"
 STATUS_BAR_MARKS = ("✓ доверенный", "✗ недоверенный")
 # Gap between typed keys: well above the paste-burst threshold of the input (8 ms).
 KEY_GAP = 0.03
+# A command typed during a stall can be read in one pass. Give Enter more than 50 ms
+# once the field shows the whole command, even with another redraw in between.
+SUBMIT_GAP = 0.1
 # The tool line of the approval in the `turn` scenario and its spinner (braille frames).
 APPROVAL_TOOL_LINE = "run_command echo smoke-ok"
 # SGR mouse reports (button 64: the wheel up, 65: down, 0: the left button) and scrolling keys.
@@ -289,11 +292,9 @@ class Tui:
         for ch in text:
             self.keys(ch.encode())
 
-    def enter(self):
-        """Enter, for a caller that has seen on the screen what the key before it did. The program
-        has read that key by then, so the gap holds however slow the program is. Without it both
-        may be read at once: a burst, where Enter is a line break of pasted text."""
-        self.pump(KEY_GAP)
+    def enter(self, gap=KEY_GAP):
+        """Enter after the caller has seen on screen what the preceding key did."""
+        self.pump(gap)
         self.keys(b"\r")
 
     def resize(self, rows, cols):
@@ -580,7 +581,7 @@ def command(tui, text):
     tui.wait_field(INPUT_HINT)
     tui.type(text)
     tui.wait_field(text)
-    tui.enter()
+    tui.enter(SUBMIT_GAP)
 
 
 def check_trust_mouse(tui):

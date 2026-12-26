@@ -36,7 +36,7 @@ impl Repl {
         self.stop_goal();
         self.send(Op::NewConversation)?;
         self.conversation = None;
-        self.status = None;
+        super::signals::clear_context(&mut self.status);
         self.usage = None;
         println!("{}", text::REPL_NEW);
         Ok(())
@@ -55,8 +55,8 @@ impl Repl {
 
     /// Switches to a new branch of this session.
     async fn fork(&mut self) -> anyhow::Result<()> {
-        let journal = self.session.journal_path.as_deref();
-        let forked = match journal_commands::fork(&self.ctx.dirs.data, journal).await {
+        let journal = self.session.journal();
+        let forked = match journal_commands::fork(&self.ctx.dirs.data, &journal).await {
             Ok(forked) => forked,
             Err(e) => {
                 eprintln!("{}: {e}", text::ERROR);
@@ -87,16 +87,15 @@ impl Repl {
             project_root: &self.ctx.config.project_root,
         };
         let guard = self.session.handle.policy.borrow().guard().clone();
-        let journal = self.session.journal_path.as_deref();
-        match journal_commands::export(journal, what, &guard).await {
+        match journal_commands::export(&self.session.journal(), what, &guard).await {
             Ok(line) => println!("{line}"),
             Err(e) => eprintln!("{}: {e}", text::ERROR),
         }
     }
 
     async fn copy(&mut self, what: CopyWhat) -> anyhow::Result<()> {
-        let journal = self.session.journal_path.as_deref();
-        let (content, warning) = match journal_commands::copy_text(journal, what).await {
+        let journal = self.session.journal();
+        let (content, warning) = match journal_commands::copy_text(&journal, what).await {
             Ok(found) => found,
             Err(e) => {
                 println!("{e}");

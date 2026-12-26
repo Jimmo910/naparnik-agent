@@ -552,6 +552,15 @@ pub(crate) fn omitted(chars: usize) -> String {
     format!("[… {chars} characters omitted …]")
 }
 
+pub(crate) fn batch_cut(chars: usize) -> String {
+    format!(
+        "\n[Result truncated. {chars} characters omitted here. Lines in this gap were not shown, \
+         even if a range below includes them. Read files in smaller ranges or by page. \
+         Use command_output with the saved output ID if given. Do not rerun commands or \
+         repeat other actions just to recover output.]\n"
+    )
+}
+
 pub(crate) fn picture(what: &str) -> String {
     format!(
         "{what} is a picture: the service does not accept pictures, so its content cannot be seen; \

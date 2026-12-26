@@ -118,6 +118,22 @@ fn a_paste_names_nothing_and_what_is_typed_beside_it_does() {
 }
 
 #[test]
+fn a_tab_in_a_pasted_mention_never_takes_the_highlighted_resource() {
+    let mut app = app();
+    let at = Instant::now();
+    for code in [KeyCode::Char('@'), KeyCode::Char('s')] {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(app.handle(AppInput::Key(key, at)).is_empty());
+    }
+    assert!(app.input.is_popup_open());
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(tab, at)).is_empty());
+    assert_eq!(app.input.text(), "@s    ");
+    assert!(!app.input.is_popup_open());
+    assert_eq!(ops(&enter(&mut app)), ["typed: \n", "message: @s    "]);
+}
+
+#[test]
 fn a_folded_paste_and_one_typed_as_keys_name_nothing() {
     let long = [LOG; 12].join("\n");
     let mut app = app();

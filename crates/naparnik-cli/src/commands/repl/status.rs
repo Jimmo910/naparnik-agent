@@ -21,7 +21,7 @@ fn width() -> u16 {
 
 impl Repl {
     /// `None`: an unknown argument.
-    pub(super) async fn status(&self, view: Option<View>) {
+    pub(super) async fn status(&mut self, view: Option<View>) {
         let Some(view) = view else {
             println!("{STATUS_USAGE}");
             return;
@@ -36,7 +36,20 @@ impl Repl {
             width: width(),
         };
         let facts = StatusFacts::new(&self.ctx, &self.session);
-        println!("{}", facts.report(&snapshot).await);
+        let (report, reading) = facts.report(&snapshot).await;
+        println!("{report}");
+        if let Some(budget) = reading
+            && let Err(e) = self.update_budget(budget).await
+        {
+            eprintln!("{}: {e}", crate::text::ERROR);
+        }
+    }
+
+    /// Wait for the reading before the next command can start a loop.
+    async fn update_budget(&mut self, budget: naparnik_api::Budget) -> anyhow::Result<()> {
+        self.send(Op::BudgetRead(budget))?;
+        self.wait(|e| matches!(e, Event::Status { .. })).await?;
+        Ok(())
     }
 
     /// `None`: an unknown argument.

@@ -20,6 +20,8 @@ pub(super) const LIMITS_FAILED: &str = "не удалось получить:";
 pub(super) const JOURNAL_ON: &str = "ведётся";
 pub(super) const JOURNAL_OFF: &str = "не ведётся";
 pub(super) const JOURNAL_OFF_SHORT: &str = "не ведётся, продолжить этот сеанс потом будет нельзя";
+pub(super) const JOURNAL_INTERRUPTED: &str =
+    "запись прервана из-за ошибки. Диалог до сбоя сохранился. Его можно продолжить.";
 /// Before the settings an untrusted project does not get.
 pub(super) const IGNORED: &str = "его настройки не действуют:";
 /// Before the directories of `/add-dir`.
