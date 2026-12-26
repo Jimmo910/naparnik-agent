@@ -106,6 +106,73 @@ async fn a_walk_retries_once_and_uses_only_the_last_result() {
 }
 
 #[tokio::test]
+async fn a_failed_walk_keeps_the_directory_and_the_cause_instead_of_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n\
+         echo partial\r\n\
+         1>&2 echo warning: could not open directory 'src/': Permission denied\r\n\
+         1>&2 echo fatal: index file corrupt\r\n\
+         exit /b 1\r\n"
+    } else {
+        "#!/bin/sh\n\
+         echo partial\n\
+         echo \"warning: could not open directory 'src/': Permission denied\" >&2\n\
+         echo 'fatal: index file corrupt' >&2\n\
+         exit 1\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    for command in ["status", "ls-files"] {
+        let message = git.walk(&[command]).await.unwrap_err().to_string();
+        assert!(message.contains("src"), "{message}");
+        assert!(message.contains("fatal: index file corrupt"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_listing_recovers_only_complete_unambiguous_names_from_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let message = "error: 'plain/' does not have a commit checked out\n\
+                   error: 'lost?/' does not have a commit checked out\n\
+                   error: 'bad\u{fffd}/' does not have a commit checked out\n\
+                   error: 'line\nbreak/' does not have a commit checked out\n\
+                   error: 'cut/' does not have a commit checked out";
+    fs::write(dir.path().join("message"), message).unwrap();
+    let script = if cfg!(windows) {
+        "@echo off\r\n1>&2 type message\r\nexit /b 1\r\n"
+    } else {
+        "#!/bin/sh\ncat message >&2\nexit 1\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    let Error::Staging(details) = git.stage().await.unwrap_err() else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.nested.shown, ["plain"]);
+    assert_eq!(details.nested.more, 4);
+}
+
+#[tokio::test]
+async fn a_listing_after_the_add_deadline_cannot_replace_the_original_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let git = scripted(dir.path(), warns_once(), &cancel);
+    let failed = if cfg!(windows) {
+        "@echo off\r\n1>&2 echo error: 'inner/' does not have a commit checked out\r\nexit /b 1\r\n"
+    } else {
+        "#!/bin/sh\necho \"error: 'inner/' does not have a commit checked out\" >&2\nexit 1\n"
+    };
+    let other = tempfile::tempdir().unwrap();
+    let add = scripted(other.path(), failed, &cancel);
+    let deadline = std::future::ready(());
+    let output = add.walk_output(&["add"]).await.unwrap();
+    let result = crate::worktree::staging::check(&git, &output, deadline).await;
+    assert!(matches!(result, Err(Error::Staging(it)) if it.nested.shown == ["inner"]));
+    assert!(!dir.path().join("calls").exists());
+}
+
+#[tokio::test]
 async fn only_a_status_walk_refuses_a_tracked_file_access_error() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();

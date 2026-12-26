@@ -54,28 +54,35 @@ pub(super) fn skipped_directory(stderr: &[u8]) -> bool {
 
 /// Only a failed add needs ls-files. The files it could stage are already in the temporary
 /// index, so the other directories are candidates for its refusals.
-pub(super) async fn check(git: &Git<'_>, output: &Output) -> Result<()> {
+pub(super) async fn check(
+    git: &Git<'_>,
+    output: &Output,
+    deadline: impl Future<Output = ()>,
+) -> Result<()> {
     let unreadable = skipped_directory(&output.stderr);
     if output.status.success() && !unreadable {
         return Ok(());
     }
     let message = String::from_utf8_lossy(&output.stderr);
-    let mut paths = Vec::new();
     if !output.status.success() && message.contains(NO_COMMIT) {
         let args = ["ls-files", "--others", "--exclude-standard", "-z"];
-        paths = match git.run(&args).await {
-            Ok(paths) => paths,
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            // Keep the original failure even when the names cannot be recovered.
-            Err(_) => Vec::new(),
+        let listing = tokio::select! {
+            biased;
+            () = deadline => None,
+            result = git.run(&args) => match result {
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                other => other.ok(),
+            },
         };
-    } else if !unreadable {
+        return Err(refusal(&message, listing.as_deref()));
+    }
+    if !unreadable {
         return Err(match failure(&output.stderr) {
             Error::Git(text) => Error::Git(shortened(text)),
             other => other,
         });
     }
-    Err(refusal(&message, &paths))
+    Err(refusal(&message, Some(b"")))
 }
 
 /// Git's error uses %s, regardless of core.quotePath. It keeps tabs and line feeds but prints
@@ -101,10 +108,10 @@ fn candidates(paths: &[u8]) -> HashMap<String, Option<&str>> {
 
 /// Look through embedded newlines only for a complete match with a known path. Git's reporting
 /// buffer is 4096 bytes. An unmatched diagnostic must not swallow the next error.
-fn nested<'a, 'p>(
+fn nested<'a>(
     message: &'a str,
-    names: &HashMap<String, Option<&'p str>>,
-) -> Option<(Option<&'p str>, &'a str)> {
+    names: Option<&HashMap<String, Option<&'a str>>>,
+) -> Option<(Option<&'a str>, &'a str)> {
     let text = message.strip_prefix("error: '")?;
     let mut end = 0;
     for line in text.split_inclusive('\n') {
@@ -115,6 +122,11 @@ fn nested<'a, 'p>(
         let record = text[..end].trim_end_matches(['\r', '\n']);
         if let Some(path) = record.strip_suffix(NO_COMMIT) {
             let key = path.trim_end_matches('/');
+            let Some(names) = names else {
+                let rest = &text[end..];
+                let name = fallback(&text[..end], key, rest);
+                return Some((name, rest));
+            };
             if !key.contains('\u{fffd}')
                 && let Some(name) = names.get(key)
             {
@@ -126,6 +138,21 @@ fn nested<'a, 'p>(
         }
     }
     None
+}
+
+/// Without a listing there is no way to reconstruct a lossy or split name. Require
+/// a whole record and a clear boundary before the next diagnostic.
+fn fallback<'a>(record: &str, name: &'a str, rest: &str) -> Option<&'a str> {
+    let line = record.strip_suffix('\n')?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if name.is_empty()
+        || name.contains(['?', '\u{fffd}'])
+        || line.contains(['\n', '\r'])
+        || (!rest.is_empty() && !diagnostic(rest))
+    {
+        return None;
+    }
+    Some(name)
 }
 
 fn diagnostic(line: &str) -> bool {
@@ -165,7 +192,7 @@ fn directory(warning: &str) -> (Option<&str>, &str) {
     (None, warning.split_once('\n').map_or("", |(_, rest)| rest))
 }
 
-pub(super) fn refusal(message: &str, paths: &[u8]) -> Error {
+pub(super) fn refusal(message: &str, paths: Option<&[u8]>) -> Error {
     let problem = diagnostics(message, paths);
     if problem.nested.is_empty() && problem.unreadable.is_empty() {
         return Error::Git(problem.other);
@@ -174,15 +201,26 @@ pub(super) fn refusal(message: &str, paths: &[u8]) -> Error {
 }
 
 pub(super) fn unreadable(stderr: &[u8]) -> Directories {
-    diagnostics(&String::from_utf8_lossy(stderr), b"").unreadable
+    diagnostics(&String::from_utf8_lossy(stderr), Some(b"")).unreadable
 }
 
-fn diagnostics(mut message: &str, paths: &[u8]) -> Staging {
-    let names = candidates(paths);
+pub(super) fn walk_cause(stderr: &[u8]) -> String {
+    let message = String::from_utf8_lossy(stderr);
+    let mut lines: Vec<_> = message.lines().filter(|line| is_cause(line)).collect();
+    if lines.is_empty() {
+        lines.extend(message.lines().filter(|line| !line.starts_with(UNREADABLE)));
+    } else if lines.len() > NAMED {
+        lines.sort_by_key(|line| !line.starts_with("fatal: "));
+    }
+    shortened(lines.join("\n")).replace('\n', " ")
+}
+
+fn diagnostics<'a>(mut message: &'a str, paths: Option<&'a [u8]>) -> Staging {
+    let names = paths.map(candidates);
     let mut problem = Staging::default();
     let mut other = Vec::new();
     while !message.is_empty() {
-        if let Some((path, rest)) = nested(message, &names) {
+        if let Some((path, rest)) = nested(message, names.as_ref()) {
             problem.nested.push(path);
             message = rest;
             continue;

@@ -318,6 +318,13 @@ impl<'a> Git<'a> {
         let output = self.walk_output(args).await?;
         if super::staging::skipped_directory(&output.stderr) {
             let dirs = super::staging::unreadable(&output.stderr);
+            if !output.status.success() {
+                let mut cause = super::staging::walk_cause(&output.stderr);
+                if cause.is_empty() {
+                    cause = output.status.to_string();
+                }
+                return Err(Error::WalkFailed { dirs, cause });
+            }
             return Err(Error::Unreadable(dirs));
         }
         if output.status.success()
@@ -331,8 +338,10 @@ impl<'a> Git<'a> {
 
     pub async fn stage(&self) -> Result<()> {
         let args = ["add", "-A", "--ignore-errors", "--", "."];
+        // Looking up names after a failure gets only the time left by add.
+        let deadline = tokio::time::sleep(self.timeout);
         let output = self.walk_output(&args).await?;
-        super::staging::check(self, &output).await
+        super::staging::check(self, &output, deadline).await
     }
 
     async fn execute(&self, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
