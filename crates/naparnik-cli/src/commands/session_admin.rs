@@ -97,16 +97,47 @@ async fn delete_asked(cli: &Cli, data_dir: &Path, id: &str, yes: bool) -> anyhow
             return Ok(text::SESSION_DELETE_CANCELLED.to_owned());
         }
     }
-    let turn = Mutex::new(());
-    let cleared = on_server(data_dir, base_url, &client, &session, &turn).await?;
-    let missing = &cleared.missing;
-    if !files_go(missing, yes, &mut io::stdin().lock(), &mut io::stderr())? {
-        let gone = deleted_before(cleared.deleted);
-        return Ok(format!("{}{gone}", text::SESSION_FILES_KEPT));
-    }
     let settings = &ctx.config.settings.sandbox;
     let policy = crate::session::sandbox_policy(&ctx.dirs, settings, &[], &ctx.config.project_root);
-    remove_local(data_dir, &session, cleared, &policy.write_roots).await
+    let ask =
+        |missing: &[String]| files_go(missing, yes, &mut io::stdin().lock(), &mut io::stderr());
+    delete_confirmed(
+        data_dir,
+        base_url,
+        &client,
+        &session,
+        &policy.write_roots,
+        (!yes).then_some(ask),
+    )
+    .await
+}
+
+/// The caller keeps the session locked even while the user decides about its files.
+async fn delete_confirmed(
+    data_dir: &Path,
+    base_url: &str,
+    backend: &dyn Backend,
+    session: &JournalSummary,
+    writable: &[PathBuf],
+    ask: Option<impl FnOnce(&[String]) -> io::Result<bool>>,
+) -> anyhow::Result<String> {
+    let turn = Mutex::new(());
+    let clear = |done| on_server(data_dir, base_url, backend, session, &turn, done);
+    let mut cleared = clear(Vec::new()).await?;
+    if let Some(ask) = ask
+        && !cleared.missing.is_empty()
+    {
+        let deleted = std::mem::take(&mut cleared.deleted);
+        let missing = std::mem::take(&mut cleared.missing);
+        drop(cleared);
+        if !ask(&missing)? {
+            let gone = deleted_before(deleted.len());
+            return Ok(format!("{}{gone}", text::SESSION_FILES_KEPT));
+        }
+        // Other branches could have gone away while the removal lock was free.
+        cleared = clear(deleted).await?;
+    }
+    remove_local(data_dir, session, cleared, writable).await
 }
 
 /// Whether the local files go although the server does not know the conversations `missing`:
@@ -219,21 +250,27 @@ async fn on_server<'a>(
     backend: &dyn Backend,
     session: &JournalSummary,
     turn: &'a Mutex<()>,
+    already_deleted: Vec<String>,
 ) -> anyhow::Result<Cleared<'a>> {
     check_server(session, base_url)?;
     let path = session.path.clone();
-    let journal = tokio::task::spawn_blocking(move || read_journal(&path)).await??;
-    let conversations = journal.conversations();
+    let journal = tokio::task::spawn_blocking(move || read_journal(&path))
+        .await?
+        .map_err(|error| anyhow!("{error}{}", deleted_before(already_deleted.len())))?;
+    let mut conversations = journal.conversations();
+    conversations.retain(|id| !already_deleted.contains(id));
     let clear = || retention::clear_server(backend, data_dir, session, &conversations, turn);
     let result = match clear().await {
-        // No server request has been sent yet. Give the other removal time to finish.
+        // This attempt sent no server request. Give the other removal time to finish.
         Err(Kept::Busy) => {
             tokio::time::sleep(Duration::from_millis(250)).await;
             clear().await
         }
         result => result,
     };
-    result.map_err(|kept| refusal(kept, None))
+    let mut cleared = result.map_err(|kept| refusal(kept, None, already_deleted.len()))?;
+    cleared.deleted.extend(already_deleted);
+    Ok(cleared)
 }
 
 /// The second step: the local files; the line to show.
@@ -248,7 +285,7 @@ async fn remove_local(
     let had_copies = copies.exists();
     match retention::remove_files(data_dir, session, cleared, writable).await {
         Ok(()) => Ok(line),
-        Err(kept) => Err(refusal(kept, had_copies.then(|| copies_gone(&copies)))),
+        Err(kept) => Err(refusal(kept, had_copies.then(|| copies_gone(&copies)), 0)),
     }
 }
 
@@ -281,21 +318,31 @@ fn deleted_before(deleted: usize) -> String {
 }
 
 /// Why the session is still there, and what of it is gone already.
-fn refusal(kept: Kept, copies: Option<&str>) -> anyhow::Error {
+fn refusal(kept: Kept, copies: Option<&str>, earlier: usize) -> anyhow::Error {
     let again = text::SESSION_DELETE_AGAIN;
     match kept {
-        Kept::Busy => anyhow!("{} {again}", text::SESSION_DELETE_BUSY),
+        Kept::Busy => anyhow!(
+            "{} {again}{}",
+            text::SESSION_DELETE_BUSY,
+            deleted_before(earlier)
+        ),
         Kept::Server { error, deleted } => anyhow!(
             "{}: {}{}\n{again}",
             text::SESSION_DELETE_SERVER,
             describe_api_error(&error),
-            deleted_before(deleted)
+            deleted_before(earlier + deleted)
         ),
         Kept::Files { error, deleted } => anyhow!(
             "{}: {error}{}{}\n{again}",
             text::SESSION_DELETE_FILES,
             deleted_before(deleted),
             copies.map(|line| format!("\n{line}")).unwrap_or_default()
+        ),
+        Kept::Unchecked(error) if earlier > 0 => anyhow!(
+            "{}. {}{}",
+            text::SESSION_RECHECK_FAILED,
+            retention::check_detail(&error),
+            deleted_before(earlier)
         ),
         Kept::Unchecked(error) => anyhow!(
             "{}. {}",
@@ -347,13 +394,13 @@ async fn delete_row(
     let session = own(data_dir, path)?;
     let _lock = SessionLock::acquire(&session.path)?;
     let turn = Mutex::new(());
-    let cleared = on_server(data_dir, base_url, backend, &session, &turn).await?;
+    let cleared = on_server(data_dir, base_url, backend, &session, &turn, Vec::new()).await?;
     if !cleared.missing.is_empty() {
         // The list has no second question: the command asks it.
         bail!(
             "{}{}\n{} {}",
             missing_line(&cleared.missing),
-            deleted_before(cleared.deleted),
+            deleted_before(cleared.deleted.len()),
             text::SESSION_DELETE_BY_COMMAND,
             session.session_id
         );
@@ -452,7 +499,7 @@ mod tests {
         let backend = ScriptedBackend::new();
         let turn = Mutex::new(());
         let session = own(data, &first).unwrap();
-        let cleared = on_server(data, "http://x", &backend, &session, &turn)
+        let cleared = on_server(data, "http://x", &backend, &session, &turn, Vec::new())
             .await
             .unwrap();
         let reply = delete_listed(data, "http://x", &backend, second.clone(), &[]).await;
@@ -464,6 +511,97 @@ mod tests {
         let reply = delete_listed(data, "http://x", &backend, second.clone(), &[]).await;
         assert!(gone(&reply, &second), "{reply:?}");
         assert!(first.exists() && !second.exists());
+        backend.verify();
+    }
+
+    #[tokio::test]
+    async fn the_list_removes_the_session_if_the_lock_is_released_during_the_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, first) = journal(data, data, &["shared"]);
+        let (_, second) = journal(data, data, &["shared"]);
+        let backend = ScriptedBackend::new();
+        let lock = SessionLock::acquire(&data.join("sessions/removal")).unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(lock);
+        };
+        // If both timers are ready, release the lock before polling the retry.
+        let ((), reply) = tokio::join!(
+            biased;
+            release,
+            delete_listed(data, "http://x", &backend, second.clone(), &[])
+        );
+        assert!(gone(&reply, &second), "{reply:?}");
+        assert!(first.exists() && !second.exists());
+        assert!(backend.calls().is_empty());
+        backend.verify();
+    }
+
+    #[tokio::test]
+    async fn the_question_releases_the_removal_lock_and_a_yes_rechecks_the_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, path) = journal(data, data, &["deleted", "missing", "shared"]);
+        let (_, fork) = journal(data, data, &["shared"]);
+        let session = own(data, &path).unwrap();
+        let _lock = SessionLock::acquire(&path).unwrap();
+        let backend = ScriptedBackend::new();
+        backend
+            .expect_delete(Ok(()))
+            .expect_delete(Err(api_error(404, "not_found")))
+            .expect_delete(Err(api_error(404, "not_found")))
+            .expect_delete(Ok(()));
+        let ask = |missing: &[String]| {
+            assert_eq!(missing, ["missing"]);
+            let _turn = SessionLock::acquire(&data.join("sessions/removal")).unwrap();
+            fs::remove_file(&fork)?;
+            Ok(true)
+        };
+        let line = delete_confirmed(data, "http://x", &backend, &session, &[], Some(ask))
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        assert!(
+            line.contains("missing") && !line.contains("deleted"),
+            "{line}"
+        );
+        let deletes: Vec<_> = backend
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                naparnik_testkit::BackendCall::DeleteConversation { conversation } => {
+                    Some(conversation)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deletes, ["deleted", "missing", "missing", "shared"]);
+        backend.verify();
+    }
+
+    #[tokio::test]
+    async fn a_failed_recheck_keeps_the_journal_after_a_yes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, path) = journal(data, data, &["deleted", "missing", "shared"]);
+        let (_, fork) = journal(data, data, &["shared"]);
+        let session = own(data, &path).unwrap();
+        let backend = ScriptedBackend::new();
+        backend
+            .expect_delete(Ok(()))
+            .expect_delete(Err(api_error(404, "not_found")));
+        let ask = |_: &[String]| {
+            fs::write(&fork, "broken header mentioning shared")?;
+            Ok(true)
+        };
+        let error = delete_confirmed(data, "http://x", &backend, &session, &[], Some(ask))
+            .await
+            .unwrap_err();
+        let said = render(&error);
+        assert!(said.contains(&deleted_before(1)), "{said}");
+        assert!(said.contains(&fork.display().to_string()), "{said}");
+        assert!(path.exists() && fork.exists());
         backend.verify();
     }
 

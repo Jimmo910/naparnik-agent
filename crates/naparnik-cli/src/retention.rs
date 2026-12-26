@@ -280,8 +280,8 @@ pub(crate) fn check_detail(error: &io::Error) -> String {
 /// What the server did with the conversations of a session.
 #[derive(Debug)]
 pub struct Cleared<'a> {
-    /// Deleted now.
-    pub deleted: usize,
+    /// Already deleted. A check after a question must not request their deletion again.
+    pub deleted: Vec<String>,
     /// Those it does not know (404): deleted before, or of another API key.
     pub missing: Vec<String>,
     /// How many stay for the other journals.
@@ -334,13 +334,18 @@ pub async fn clear_server<'a>(
         own = unused_elsewhere(data_dir, session, conversations).await?;
     }
     let elsewhere = conversations.len() - own.len();
-    let mut deleted = 0;
+    let mut deleted = Vec::new();
     let mut missing = Vec::new();
     for conversation in own {
         match backend.delete_conversation(&conversation).await {
-            Ok(()) => deleted += 1,
+            Ok(()) => deleted.push(conversation),
             Err(e) if e.kind() == ErrorKind::NotFound => missing.push(conversation),
-            Err(error) => return Err(Kept::Server { error, deleted }),
+            Err(error) => {
+                return Err(Kept::Server {
+                    error,
+                    deleted: deleted.len(),
+                });
+            }
         }
     }
     Ok(Cleared {
@@ -361,7 +366,7 @@ pub async fn remove_files(
 ) -> Result<(), Kept> {
     let failed = remove_journal_files(std::slice::from_ref(&session.path)).pop();
     if let Some((_, error)) = failed {
-        let deleted = cleared.deleted;
+        let deleted = cleared.deleted.len();
         return Err(Kept::Files { error, deleted });
     }
     drop(cleared);
@@ -433,13 +438,17 @@ mod tests {
             .unwrap();
         let path = writer.path().unwrap().to_path_buf();
         drop(writer);
+        set_modified(&path, at);
+        (meta.session_id, path)
+    }
+
+    fn set_modified(path: &Path, at: SystemTime) {
         std::fs::File::options()
             .write(true)
-            .open(&path)
+            .open(path)
             .unwrap()
             .set_modified(at)
             .unwrap();
-        (meta.session_id, path)
     }
 
     fn api_error(status: u16, error_type: &str) -> ApiError {
@@ -526,20 +535,12 @@ mod tests {
     async fn cleanup_keeps_a_renamed_journal_with_or_without_the_original() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path();
-        let (id, original) = journal(data, 31 * DAY, None);
+        let (id, original) = journal(data, 31 * DAY, Some("c"));
         let last = if id.ends_with('a') { 'b' } else { 'a' };
         let renamed = original.with_file_name(format!("{}{last}.jsonl", &id[..id.len() - 1]));
         let modified = original.metadata().unwrap().modified().unwrap();
-        let restore_age = |path: &Path| {
-            std::fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(modified)
-                .unwrap();
-        };
         std::fs::rename(&original, &renamed).unwrap();
-        restore_age(&renamed);
+        set_modified(&renamed, modified);
         let backups = renamed.with_extension(naparnik_core::rewind::BACKUPS_EXT);
         std::fs::create_dir(&backups).unwrap();
         let backend = ScriptedBackend::new();
@@ -547,9 +548,28 @@ mod tests {
         assert!(renamed.exists() && backups.exists());
 
         std::fs::copy(&renamed, &original).unwrap();
-        restore_age(&original);
+        set_modified(&original, modified);
         assert_eq!(run_now(data, &backend).await, [original]);
         assert!(renamed.exists() && backups.exists());
+        assert!(backend.calls().is_empty());
+        backend.verify();
+    }
+
+    #[tokio::test]
+    async fn a_copy_with_the_same_name_in_another_folder_keeps_the_conversation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, original) = journal(data, 31 * DAY, Some("c"));
+        let folder = sessions_dir(data).join("2026-backup").join("12");
+        std::fs::create_dir_all(&folder).unwrap();
+        let copy = folder.join(original.file_name().unwrap());
+        std::fs::copy(&original, &copy).unwrap();
+        set_modified(&copy, original.metadata().unwrap().modified().unwrap());
+
+        let backend = ScriptedBackend::new();
+        assert_eq!(run_now(data, &backend).await, [original]);
+        assert!(copy.exists());
+        assert!(backend.calls().is_empty());
         backend.verify();
     }
 
