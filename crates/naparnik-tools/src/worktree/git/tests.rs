@@ -55,7 +55,8 @@ async fn a_slow_answer_about_an_included_file_is_a_timeout() {
     let git = scripted(&root, SLOW_GIT, &cancel);
     let listed = b"local\0file:.git/config\0include.path\n../../shared\0";
     assert_eq!(TIME_LIMIT, Duration::from_secs(3));
-    let answer = git.includes(listed, &dirs).await.map(|_| ());
+    let mounts = git_place::Mounts::read();
+    let answer = git.includes(listed, &dirs, mounts).await.map(|_| ());
     assert!(
         matches!(answer, Err(Error::Timeout(limit)) if limit == TIME_LIMIT),
         "{answer:?}"
