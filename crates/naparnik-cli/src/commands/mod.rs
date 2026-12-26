@@ -67,7 +67,7 @@ pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result
         };
         report = Some(copy.leave(interrupted).await);
     }
-    termination.finish();
+    termination.finish().await;
     if let Some(report) = report {
         eprintln!("{report}");
     }

@@ -136,7 +136,7 @@ pub(super) async fn run(
     let (notify, signal) = oneshot::channel();
     // Dropping the set aborts the watcher on every return, including errors.
     let mut watcher = JoinSet::new();
-    termination.listen();
+    termination.listen(&ctx.renewals);
     watcher.spawn(
         leave
             .clone()
@@ -347,20 +347,20 @@ async fn wait_started(
 /// The Unix handlers stay installed for the life of the process. Keep the same
 /// subscription and its first signal across the handoff to worktree cleanup.
 #[derive(Clone, Default)]
-pub(super) struct Termination(Option<watch::Receiver<i32>>);
+pub(super) struct Termination(Option<(watch::Receiver<i32>, Renewals)>);
 
 impl Termination {
-    fn listen(&mut self) {
+    fn listen(&mut self, renewals: &Renewals) {
         let signal = signals::terminated();
         let (send, recv) = watch::channel(0);
-        self.0 = Some(recv);
+        self.0 = Some((recv, renewals.clone()));
         tokio::spawn(async move {
             let _ = send.send(signal.await);
         });
     }
 
     pub(super) async fn wait(&mut self) -> i32 {
-        if let Some(recv) = &mut self.0
+        if let Some((recv, _)) = &mut self.0
             && let Ok(code) = recv.wait_for(|code| *code != 0).await
         {
             return *code;
@@ -368,17 +368,28 @@ impl Termination {
         std::future::pending().await
     }
 
-    /// From here on even the last diagnostic on stderr can block. No removal
-    /// is in progress any more, so the listener can exit on its own.
-    pub(super) fn finish(mut self) {
-        if let Some(recv) = &self.0 {
-            let code = *recv.borrow();
-            if code != 0 {
-                std::process::exit(code);
-            }
-            tokio::spawn(async move {
-                std::process::exit(self.wait().await);
+    /// A late signal can race the wait in main. Give the same renewals time
+    /// to store the replacement token before ending the process here too.
+    async fn final_code(mut self) -> i32 {
+        let code = self.wait().await;
+        if let Some((_, renewals)) = self.0 {
+            crate::mcp::last_renewals(&renewals, std::future::pending()).await;
+        }
+        code
+    }
+
+    /// The last diagnostic on stderr can block, so keep listening on a separate
+    /// task. A signal already seen during cleanup takes precedence over the report
+    /// and the ordinary exit code.
+    pub(super) async fn finish(self) {
+        if let Some((recv, _)) = &self.0 {
+            let signalled = *recv.borrow() != 0;
+            let exit = tokio::spawn(async move {
+                std::process::exit(self.final_code().await);
             });
+            if signalled {
+                let _ = exit.await;
+            }
         }
     }
 }
@@ -541,7 +552,37 @@ fn print_line(line: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
+
+    #[tokio::test]
+    async fn late_termination_waits_for_the_sign_in_renewal() -> anyhow::Result<()> {
+        for (code, during_check) in [(143, true), (129, false)] {
+            let setup = crate::mcp::held_renewal();
+            let (renewals, release) =
+                tokio::time::timeout(Duration::from_secs(30), setup).await??;
+            let (send, recv) = watch::channel(0);
+            let mut termination = Termination(Some((recv, renewals.clone())));
+            let limit = Duration::from_secs(5);
+            if during_check {
+                send.send(code)?;
+                assert_eq!(tokio::time::timeout(limit, termination.wait()).await?, code);
+            }
+            let mut exit = std::pin::pin!(termination.final_code());
+            if !during_check {
+                assert!(exit.as_mut().now_or_never().is_none());
+                send.send(code)?;
+            }
+            drop(send);
+            // The signal is known but the server still holds the new token.
+            assert!(exit.as_mut().now_or_never().is_none());
+            release();
+            assert_eq!(tokio::time::timeout(limit, exit).await?, code);
+            assert!(crate::mcp::last_renewals(&renewals, std::future::ready(())).await);
+        }
+        Ok(())
+    }
 
     #[test]
     fn exit_codes() {
