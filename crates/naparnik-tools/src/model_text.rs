@@ -20,8 +20,8 @@ pub(crate) const LIST_DIR_DESC: &str = "Lists a directory.";
 pub(crate) const GLOB_DESC: &str =
     "Finds files by glob pattern, ignoring case, honouring .gitignore.";
 
-pub(crate) const GREP_DESC: &str = "Searches text files up to 20 MiB with a Rust regex, honouring \
-     .gitignore. Returns up to 500 lines. For broad searches use output_mode=files first.";
+pub(crate) const GREP_DESC: &str = "Rust regex, honours .gitignore. 20 MiB per file, 500 lines per \
+     call. Start broad searches with output_mode=files.";
 
 pub(crate) const EDIT_FILE_DESC: &str = "Replaces exact text in a file read with read_file; \
      old_string must be unique unless replace_all.";
