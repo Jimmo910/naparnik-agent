@@ -550,6 +550,9 @@ pub(crate) fn omitted(chars: usize) -> String {
     format!("[… {chars} characters omitted …]")
 }
 
+pub(crate) const BATCH_CUT: &str =
+    "\n[Result truncated. Read a smaller range or request one page at a time.]\n";
+
 pub(crate) fn picture(what: &str) -> String {
     format!(
         "{what} is a picture: the service does not accept pictures, so its content cannot be seen; \

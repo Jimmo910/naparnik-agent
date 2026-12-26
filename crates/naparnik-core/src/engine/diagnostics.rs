@@ -155,9 +155,16 @@ impl State {
     pub(super) async fn exchange(
         &mut self,
         conversation: &str,
-        message: OutgoingMessage,
+        mut message: OutgoingMessage,
         closing: Option<Note>,
     ) -> Result<(), Stop> {
+        if !super::results::limit_batch(&mut message) {
+            // Like a permanent refusal, keep the note for the next question.
+            self.commit_results();
+            self.sync_state();
+            self.warn(text::BATCH_TOO_LARGE.to_owned());
+            return Ok(());
+        }
         // Keep the confirmations even if the closing deadline drops the stream.
         let mut sent = Sent::new(message);
         let result = match closing {

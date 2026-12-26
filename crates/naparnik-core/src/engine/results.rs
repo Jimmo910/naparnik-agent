@@ -1,8 +1,11 @@
 //! The result of a client call: what the model gets and what the screen shows.
 
-use naparnik_api::{ToolContent, ToolStatus};
+use std::io;
+
+use naparnik_api::{OutgoingContent, OutgoingMessage, ToolContent, ToolStatus};
 
 use super::{State, TurnStats, preview};
+use crate::model_text::BATCH_CUT;
 use crate::protocol::{CallStatus, Event};
 use crate::tool::{ToolOutcome, ToolOutput, truncate_for_both};
 
@@ -62,4 +65,102 @@ pub(super) fn call_status(status: ToolStatus) -> CallStatus {
         ToolStatus::Rejected | ToolStatus::Ignored => CallStatus::Rejected,
         ToolStatus::Accepted => CallStatus::Accepted,
     }
+}
+
+// docs/NAPARNIK_API.md §§1,3 and the synthetic API fixtures show a single JSON
+// request, but no byte limit. Allow eight default 30,000-character ASCII reads
+// plus room for the envelope. The 384,000-token context is a separate limit.
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+/// Count the same compact JSON as the API client without allocating another
+/// copy of a potentially very large batch.
+struct Size(usize);
+
+impl io::Write for Size {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Apply to the outgoing copy after adding notes and choosing no_generate.
+/// False means even the mandatory fields and truncation notices cannot fit.
+pub(super) fn limit_batch(message: &mut OutgoingMessage) -> bool {
+    if !matches!(message.content, OutgoingContent::ToolResults(_)) {
+        return true;
+    }
+    let mut size = Size(0);
+    if serde_json::to_writer(&mut size, message).is_err() {
+        return false;
+    }
+    match &mut message.content {
+        OutgoingContent::ToolResults(results) if size.0 > MAX_BATCH_BYTES => {
+            fit_results(results, size.0 - MAX_BATCH_BYTES)
+        }
+        _ => true,
+    }
+}
+
+/// Leave small results whole. Share the rest equally among the largest,
+/// sorting references only so call order and statuses cannot change.
+fn fit_results(results: &mut [ToolContent], excess: usize) -> bool {
+    let mut texts: Vec<_> = results
+        .iter_mut()
+        .filter_map(|result| result.content.as_mut())
+        .filter(|text| text.chars().count() >= BATCH_CUT.len())
+        .map(|text| (encoded_len(text), text))
+        .collect();
+    texts.sort_unstable_by_key(|(len, _)| *len);
+    let total: usize = texts.iter().map(|(len, _)| len).sum();
+    let Some(mut room) = total.checked_sub(excess) else {
+        return false;
+    };
+    let notice = encoded_len(BATCH_CUT);
+    let count = texts.len();
+    for (i, (len, text)) in texts.into_iter().enumerate() {
+        let share = room / (count - i);
+        if len <= share {
+            room -= len;
+        } else if share >= notice {
+            shorten(text, share - notice);
+            room -= share;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bytes between the quotes of a JSON string, including escape sequences.
+fn encoded_len(text: &str) -> usize {
+    text.chars().map(encoded_char).sum()
+}
+
+fn encoded_char(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
+/// Preserve both ends (including continuation hints) and never increase the
+/// character count, even when a few six-byte escapes would pay for the notice.
+fn shorten(text: &mut String, mut bytes: usize) {
+    let pairs = (text.chars().count() - BATCH_CUT.len()) / 2;
+    let (mut head, mut tail) = (0, text.len());
+    for (first, last) in text.chars().zip(text.chars().rev()).take(pairs) {
+        let cost = encoded_char(first) + encoded_char(last);
+        if cost > bytes {
+            break;
+        }
+        bytes -= cost;
+        head += first.len_utf8();
+        tail -= last.len_utf8();
+    }
+    text.replace_range(head..tail, BATCH_CUT);
 }

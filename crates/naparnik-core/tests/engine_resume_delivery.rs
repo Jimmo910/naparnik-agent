@@ -203,6 +203,139 @@ fn results_of(message: &OutgoingMessage) -> &[ToolContent] {
     results
 }
 
+const BATCH_BYTES: usize = 256 * 1024;
+
+#[tokio::test]
+async fn a_batch_that_cannot_even_hold_the_ids_is_reported_and_does_not_block_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "c".repeat(BATCH_BYTES);
+    let script = with_calls(&[(&id, "edit_file", r#"{"path":"a.txt"}"#)]);
+    script.expect_send(answer("a1")).always_budget(Ok(budget()));
+    let (mut h, _) = start(dir.path(), script).await;
+    let events = h.turn().await;
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("слишком много места"))));
+    assert_eq!(h.sent().len(), 1);
+    h.input("continue");
+    assert!(matches!(
+        h.turn().await.last(),
+        Some(Event::TurnCompleted { .. })
+    ));
+    assert!(question(&h.sent()[1]).contains("edit_file \"a.txt\""));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn large_reads_fit_in_one_message_even_after_restoring_the_previews() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids: Vec<_> = (0..36).map(|i| format!("read-{i}")).collect();
+    let calls: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), "read_file", "{}"))
+        .collect();
+    let script = with_calls(&calls);
+    script.expect_send_err(refused(500));
+    let mut read = FakeTool::new("read_file", Risk::ReadOnly, &Log::default());
+    // Even the 2,000-character screen previews exceed the byte limit together.
+    read.output = "🌍".repeat(1999);
+    let preview = format!("{} ", read.output);
+    let tools = registry(vec![read]);
+    let (mut h, path) = start_with_tools(dir.path(), script, PermissionMode::FullAuto, tools).await;
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::Error { .. })));
+    assert!(events.iter().any(|event| matches!(
+        event, Event::ToolCallFinished { output_preview, .. } if output_preview == &preview
+    )));
+    let sent = h.sent();
+    h.finish().await;
+
+    let mut echoes = SseBuilder::new();
+    let mut parent = "a1".to_owned();
+    for id in &ids {
+        let uuid = format!("echo-{id}");
+        echoes = echoes.tool_message(&uuid, &parent, id, "read_file", "ok", None);
+        parent = uuid;
+    }
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send(echoes)
+        .expect_send(answer(&parent));
+    let h = resume(snapshot(&path), script, None).await;
+    let restored = h.sent();
+    h.finish().await;
+    assert!(restored[0].no_generate);
+    assert_eq!(restored[1].parent_uuid.as_ref(), Some(&parent));
+    for message in [&sent[1], &restored[0]] {
+        assert!(serde_json::to_vec(message).unwrap().len() <= BATCH_BYTES);
+        let results = results_of(message);
+        assert_eq!(results.len(), ids.len());
+        for (result, id) in results.iter().zip(&ids) {
+            assert_eq!(&result.tool_call_id, id);
+            assert_eq!(result.status, ToolStatus::Ok);
+            let text = result.content.as_deref().unwrap();
+            assert!(text.contains('🌍') && text.contains("truncated"));
+            assert!(text.contains("smaller range") && text.contains("page"));
+            assert_eq!(text.contains("previous session"), message.no_generate);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_exact_fit_is_shortened_only_when_the_retry_adds_no_generate() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = [
+        ("big", "read_file", r#"{"path":"big"}"#),
+        ("small", "read_file", r#"{"path":"small"}"#),
+        ("other", "read_file", r#"{"path":"other"}"#),
+    ];
+    let script = with_calls(&calls);
+    script
+        .expect_send_err(refused(500))
+        .expect_send(
+            SseBuilder::new()
+                .tool_message("t1", "a1", "big", "read_file", "ok", None)
+                .tool_message("t2", "t1", "small", "read_file", "ok", None)
+                .tool_message("t3", "t2", "other", "read_file", "ok", None),
+        )
+        .expect_send(answer("t3"))
+        .always_budget(Ok(budget()));
+    // Each control character takes six bytes on the wire.
+    let big = "\u{1}".repeat(23_000);
+    let other = "\u{2}".repeat(20_000);
+    let body = common::tool_msg(
+        "a1",
+        vec![
+            common::result("big", ToolStatus::Ok, Some(&big)),
+            common::result("small", ToolStatus::Ok, Some("")),
+            common::result("other", ToolStatus::Ok, Some(&other)),
+        ],
+    );
+    let small = "x".repeat(BATCH_BYTES - serde_json::to_vec(&body).unwrap().len());
+    let files = common::Files::default();
+    files.lock().unwrap().extend([
+        ("big".into(), big),
+        ("small".into(), small),
+        ("other".into(), other),
+    ]);
+    let tools = common::mem_tools(&files);
+    let (mut h, _) = start_with_tools(dir.path(), script, PermissionMode::FullAuto, tools).await;
+    assert!(matches!(h.turn().await.last(), Some(Event::Error { .. })));
+    h.input("continue");
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert!(!events.iter().any(|e| matches!(e, Event::Warning { .. })));
+    let sent = h.sent();
+    h.finish().await;
+    assert_eq!(serde_json::to_vec(&sent[1]).unwrap().len(), BATCH_BYTES);
+    assert!(sent[2].no_generate);
+    assert!(serde_json::to_vec(&sent[2]).unwrap().len() <= BATCH_BYTES);
+    let retry = results_of(&sent[2]);
+    assert_eq!(retry[1..], results_of(&sent[1])[1..]);
+    let cut = retry[0].content.as_deref().unwrap();
+    assert!(cut.contains("truncated") && cut.chars().count() <= 23_000);
+}
+
 async fn resumed_closing(path: &Path) -> (Vec<ToolContent>, String) {
     let script = ScriptedBackend::new();
     script
