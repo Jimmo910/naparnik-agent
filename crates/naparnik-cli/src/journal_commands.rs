@@ -210,6 +210,7 @@ mod tests {
             .state(&SessionState {
                 conversation_uuid: Some("shared".into()),
                 leaf_uuid: Some("a".into()),
+                unconfirmed_calls: Vec::new(),
                 pending_calls: Vec::new(),
                 preamble_due: false,
                 mode: PermissionMode::Ask,

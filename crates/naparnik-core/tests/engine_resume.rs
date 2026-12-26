@@ -29,6 +29,7 @@ fn resume(conversation: &str, leaf: &str, pending: &[(&str, &str)]) -> ResumeSta
     ResumeState::from_state(&SessionState {
         conversation_uuid: Some(conversation.to_owned()),
         leaf_uuid: Some(leaf.to_owned()),
+        unconfirmed_calls: Vec::new(),
         pending_calls: pending
             .iter()
             .map(|(id, name)| PendingCall {
@@ -82,6 +83,7 @@ fn resume_state_needs_a_conversation() {
     let state = SessionState {
         conversation_uuid: None,
         leaf_uuid: None,
+        unconfirmed_calls: Vec::new(),
         pending_calls: vec![],
         preamble_due: true,
         mode: PermissionMode::Ask,
@@ -507,6 +509,7 @@ fn journal_with(dir: &Path, events: &[Event]) -> PathBuf {
     w.state(&SessionState {
         conversation_uuid: Some("conv-1".into()),
         leaf_uuid: Some("a7".into()),
+        unconfirmed_calls: Vec::new(),
         pending_calls: vec![],
         preamble_due: false,
         mode: PermissionMode::Ask,

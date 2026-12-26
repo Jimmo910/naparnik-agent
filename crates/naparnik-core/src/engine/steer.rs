@@ -7,6 +7,7 @@ use crate::model_text;
 use crate::prompts::typed_words;
 use crate::protocol::Event;
 use crate::queue::{self, Message, MessageQueue};
+use crate::session::UnconfirmedCall;
 
 #[derive(Debug, Default)]
 pub(super) struct Steer {
@@ -18,8 +19,8 @@ pub(super) struct Steer {
     /// The last message the hooks ran for and what they said, until it is answered: the same text
     /// sent next is the same message, sent again.
     hooked: Option<(String, String)>,
-    /// The leaf with unconfirmed results and the note for its next question.
-    pub(super) refused: Option<(String, String)>,
+    /// Results to mention on this branch until a user message is committed.
+    pub(super) refused: Vec<UnconfirmedCall>,
 }
 
 impl Steer {
@@ -85,16 +86,11 @@ impl State {
         added: &str,
     ) -> Result<(), Stop> {
         let preamble = self.prefix(input);
-        let refused = self
-            .steer
-            .refused
-            .as_ref()
-            .filter(|(parent, _)| Some(parent) == self.leaf.as_ref())
-            .map(|(_, text)| text.as_str());
+        let refused = super::gone::model_text::note(&self.steer.refused);
         let parts: Vec<&str> = preamble
             .as_deref()
             .into_iter()
-            .chain(refused)
+            .chain(refused.as_deref())
             .chain(note)
             .collect();
         let before = (!parts.is_empty()).then(|| parts.join("\n\n"));
@@ -118,7 +114,7 @@ impl State {
 
     /// The server took a user message: with it, the ones from the queue.
     pub(super) fn steered(&mut self) {
-        self.steer.refused = None;
+        self.steer.refused.clear();
         for message in std::mem::take(&mut self.steer.taken) {
             let text = message.text;
             self.emit(Event::UserMessage { text });

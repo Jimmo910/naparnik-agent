@@ -171,6 +171,7 @@ fn write_inventory_journal(
     journal.state(&SessionState {
         conversation_uuid: Some("00000000-0000-4000-8000-000000000001".to_owned()),
         leaf_uuid: None,
+        unconfirmed_calls: Vec::new(),
         pending_calls: Vec::new(),
         preamble_due: false,
         mode: PermissionMode::Ask,

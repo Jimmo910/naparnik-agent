@@ -37,6 +37,7 @@ fn state(conversation: Option<&str>, leaf: Option<&str>) -> SessionState {
     SessionState {
         conversation_uuid: conversation.map(str::to_owned),
         leaf_uuid: leaf.map(str::to_owned),
+        unconfirmed_calls: Vec::new(),
         pending_calls: vec![PendingCall {
             id: "call_1".into(),
             name: "read_file".into(),
@@ -124,6 +125,7 @@ fn header_op_event_and_state_lines_have_the_exact_shape() {
     w.state(&SessionState {
         conversation_uuid: None,
         leaf_uuid: None,
+        unconfirmed_calls: Vec::new(),
         pending_calls: vec![],
         preamble_due: false,
         mode: PermissionMode::Ask,
