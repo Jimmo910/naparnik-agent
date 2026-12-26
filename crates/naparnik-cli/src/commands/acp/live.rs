@@ -5,6 +5,7 @@ mod slash;
 mod tests;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -86,12 +87,17 @@ pub(super) async fn run(mut opening: Opening) {
     let servers = StartingServers::default();
     let mut starting = start_aside(&opening, gone, servers.clone());
     let started = tokio::select! {
-        started = &mut starting => started,
-        // Nothing can come for a session without an id: the client is gone.
+        // A close already received takes priority even if the start is ready too.
+        biased;
         _ = opening.commands.recv() => {
             drop(stay);
+            if opening.past.is_some() {
+                let failure = Failure::new(INVALID_REQUEST, text::LOAD_CANCELLED);
+                opening.peer.fail(&opening.request, &failure);
+            }
             return abandon(starting, servers, CLOSE_WAIT).await;
         }
+        started = &mut starting => started,
     };
     let started = match started {
         Ok(Some(started)) => started,
@@ -200,6 +206,8 @@ struct Live {
     /// The commands the client was last told of.
     told: Option<Value>,
     view: View,
+    /// Calls shown as running for which the client still needs a final status.
+    open_calls: BTreeSet<String>,
     turn: Option<Turn>,
     /// The op of the turn while the engine is starting, so that a cancel can take it back.
     held: Option<Op>,
@@ -228,6 +236,7 @@ impl Live {
             retention: session::start_retention(&ctx, &session),
             session,
             view: View::new(ctx.cwd.clone()),
+            open_calls: BTreeSet::new(),
             ctx,
             known: slash::Known::default(),
             told: None,
@@ -309,7 +318,23 @@ impl Live {
         let _ = self.session.handle.ops.send(op);
     }
 
-    fn update(&self, update: &Value) {
+    fn track_call(&mut self, update: &Value) {
+        let Some(id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        match update["status"].as_str() {
+            Some("in_progress") if update["sessionUpdate"] == "tool_call" => {
+                self.open_calls.insert(id.to_owned());
+            }
+            Some("completed" | "failed") => {
+                self.open_calls.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn update(&mut self, update: &Value) {
+        self.track_call(update);
         let params = json!({"sessionId": self.id, "update": update});
         self.peer.notify("session/update", &params);
     }
@@ -460,7 +485,7 @@ impl Live {
 
     /// Answers the prompt; a cancelled one always as cancelled.
     fn end(&mut self, reason: &str) {
-        self.close_accepted();
+        self.close_calls();
         if let Some(turn) = self.turn.take() {
             let reason = if turn.cancelled { "cancelled" } else { reason };
             let result = json!({"stopReason": reason});
@@ -468,14 +493,23 @@ impl Live {
         }
     }
 
-    fn close_accepted(&mut self) {
+    fn close_calls(&mut self) {
+        // Each final update also removes the id from open_calls.
         for update in self.view.close_accepted() {
-            self.update(&update);
+            self.unknown_result(update);
+        }
+        while let Some(id) = self.open_calls.pop_first() {
+            self.unknown_result(view::call_status(&id, "failed"));
         }
     }
 
+    fn unknown_result(&mut self, mut update: Value) {
+        update["content"] = json!([view::block(text::CALL_UNKNOWN)]);
+        self.update(&update);
+    }
+
     fn failed(&mut self, kind: ErrorKind, message: &str) {
-        self.close_accepted();
+        self.close_calls();
         let message = errors::describe_error(kind, message);
         let message = sanitize(&message).into_owned();
         match self.turn.take_if(|turn| !turn.cancelled) {

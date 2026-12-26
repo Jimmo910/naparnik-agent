@@ -300,28 +300,71 @@ async fn a_prompt_streams_thoughts_and_text() {
     server.verify();
 }
 
-#[tokio::test]
-async fn a_failed_approval_send_closes_the_server_call_in_the_editor() {
-    let place = Place::new();
-    let server = MockServer::start();
+fn expect_server_call(server: &MockServer, response: MockResponse) {
     let calls = [("s1", "RenameChat", "{}")];
     let first = SseBuilder::new()
         .user_echo("u1", None)
         .assistant_start("a1", "u1")
         .assistant_final("a1", "u1", "", &calls, "tool_calls", None);
-    expect_message(&server, MockResponse::sse(first.into_bytes()));
-    server.expect_request(
-        Expectation::post(&messages_path()).respond(MockResponse::text(500, "server error")),
-    );
+    expect_message(server, MockResponse::sse(first.into_bytes()));
+    server.expect_request(Expectation::post(&messages_path()).respond(response));
+}
+
+fn assert_unfinished_call(client: &Client, id: &str) {
+    let calls = client.updates("tool_call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["toolCallId"], id);
+    assert_eq!(calls[0]["status"], "in_progress");
+    let updates = client.updates("tool_call_update");
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["toolCallId"], id);
+    assert_eq!(updates[0]["status"], "failed");
+    let note = &updates[0]["content"][0]["content"]["text"];
+    assert_eq!(note, "Результат вызова неизвестен.");
+}
+
+#[tokio::test]
+async fn a_failed_approval_send_closes_the_server_call_in_the_editor() {
+    let place = Place::new();
+    let server = MockServer::start();
+    expect_server_call(&server, MockResponse::text(500, "server error"));
     connect(&place, place.load(&server.url()), async |mut client| {
         let session = client.started().await;
         client.prompt(3, &session);
         client.error(&json!(3)).await;
-        assert_eq!(client.updates("tool_call")[0]["status"], "in_progress");
-        let updates = client.updates("tool_call_update");
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0]["toolCallId"], "s1");
-        assert_eq!(updates[0]["status"], "failed");
+        assert_unfinished_call(&client, "s1");
+    })
+    .await;
+    server.verify();
+    assert_eq!(sent_status(&server), "accepted");
+}
+
+#[tokio::test]
+async fn cancelling_after_server_progress_closes_the_call_before_the_prompt_reply() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let release = Arc::new(Notify::new());
+    // Progress itself has no ACP update. A delta after it tells the client when to cancel.
+    let stream = SseBuilder::new()
+        .progress("s1", "RenameChat")
+        .assistant_start("a2", "a1")
+        .reasoning("a2", "думаю");
+    let paused = MockResponse::sse_paused(stream.into_bytes(), Arc::clone(&release), Vec::new());
+    expect_server_call(&server, paused);
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        while client.updates("agent_thought_chunk").is_empty() {
+            let message = client.next().await;
+            assert_eq!(message["method"], "session/update", "{message}");
+            client.updates.push(message["params"]["update"].clone());
+        }
+        client.cancel(&session);
+        let reply = client.reply().await;
+        release.notify_one();
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
+        assert_unfinished_call(&client, "s1");
     })
     .await;
     server.verify();
@@ -406,6 +449,28 @@ async fn a_connection_closed_at_a_question_is_a_refusal() {
     server.verify();
     assert_eq!(sent_status(&server), "rejected");
     assert!(!place.project().join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn closing_at_a_question_ends_the_open_call_before_the_prompt_reply() {
+    let place = Place::new();
+    let server = MockServer::start();
+    expect_write(&server, "rejected", false);
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        assert_eq!(client.reply().await["method"], "session/request_permission");
+        client.request(4, "session/close", &json!({"sessionId": session}));
+        let reply = client.reply().await;
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
+        assert_unfinished_call(&client, "c1");
+        assert_eq!(client.reply().await["id"], 4);
+        assert_eq!(client.updates("tool_call_update").len(), 1);
+    })
+    .await;
+    server.verify();
+    assert_eq!(sent_status(&server), "rejected");
 }
 
 #[tokio::test]
@@ -566,6 +631,26 @@ async fn one_prompt_at_a_time_and_a_cancel_stops_it() {
     })
     .await;
     server.verify();
+}
+
+#[tokio::test]
+async fn the_next_line_collects_finished_tasks() {
+    let place = Place::new();
+    let (out, _lines) = unbounded_channel();
+    let mut server = super::Server {
+        peer: std::rc::Rc::new(rpc::Peer::new(out)),
+        load: place.load("https://example.invalid"),
+        data: place.data(),
+        initialized: false,
+        sessions: Vec::new(),
+        tasks: tokio::task::JoinSet::new(),
+    };
+    let finished = server.tasks.spawn(async {});
+    while !finished.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    server.line(rpc::Line::Text(Vec::new()));
+    assert!(server.tasks.is_empty());
 }
 
 #[tokio::test]

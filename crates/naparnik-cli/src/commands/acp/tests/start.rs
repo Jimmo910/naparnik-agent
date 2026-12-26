@@ -5,7 +5,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
-use naparnik_core::session::{SessionLock, list_sessions};
+use naparnik_core::protocol::Event;
+use naparnik_core::session::{
+    JournalSink as _, JournalWriter, SessionLock, SessionMeta, list_sessions,
+};
 
 use super::*;
 
@@ -31,6 +34,57 @@ impl Client {
         let params = json!({"cwd": self.cwd.to_str().unwrap(), "mcpServers": []});
         self.request(id, "session/new", &params);
     }
+}
+
+#[tokio::test]
+async fn closing_during_load_skips_history_and_allows_an_immediate_reload() {
+    let place = Place::new();
+    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+    let ctx = load(&place.project()).unwrap();
+    let meta = SessionMeta::new(
+        ctx.cwd,
+        ctx.config.project_root,
+        ctx.config.settings.base_url,
+    );
+    JournalWriter::create(&place.data(), &meta)
+        .unwrap()
+        .event(&Event::UserMessage {
+            text: "вопрос".into(),
+        })
+        .unwrap();
+    let id = meta.session_id;
+    connect(&place, load, async |mut client| {
+        client.initialize().await;
+        let params = json!({"cwd": client.cwd, "sessionId": id});
+        client.request(2, "session/load", &params);
+        blocked.recv().await.unwrap();
+
+        // Only close may address the session before the load has answered.
+        client.prompt(3, &id);
+        assert_eq!(client.error(&json!(3)).await, rpc::NOT_FOUND);
+        let mode = json!({"sessionId": id, "modeId": "plan"});
+        client.request(4, "session/set_mode", &mode);
+        assert_eq!(client.error(&json!(4)).await, rpc::NOT_FOUND);
+
+        client.request(5, "session/close", &json!({"sessionId": id}));
+        assert_eq!(client.error(&json!(2)).await, rpc::INVALID_REQUEST);
+        release.send(()).unwrap();
+        let closed = client.reply().await;
+        assert_eq!(closed["id"], 5);
+        assert_eq!(closed["result"], json!({}));
+        assert!(client.updates.is_empty(), "{:?}", client.updates);
+
+        client.request(6, "session/load", &params);
+        blocked.recv().await.unwrap();
+        release.send(()).unwrap();
+        let loaded = client.reply().await;
+        assert_eq!(loaded["id"], 6);
+        assert!(loaded["result"].is_object(), "{loaded}");
+        let history = client.updates("user_message_chunk");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["content"]["text"], "вопрос");
+    })
+    .await;
 }
 
 #[tokio::test]
