@@ -134,6 +134,22 @@ fn bad_parameters_are_an_error() {
     assert!(err.to_string().contains("\"строка\""), "{err}");
 }
 
+#[tokio::test]
+async fn the_skill_tool_keeps_double_dashes_inside_parameter_values() {
+    use crate::tool::{Tool, ToolContext, ToolOutcome};
+    let f = Fixture::new();
+    write(
+        &f.dir(Level::User).join("skills/v/SKILL.md"),
+        "${text} (line ${line})",
+    );
+    let tool = SkillTool::new(std::sync::Arc::new(f.load()));
+    let ctx = ToolContext::new(f.project.clone(), f.project.clone());
+    let args = json!({"id": "v", "params": "text=Fix login -- urgent;line=7"});
+    let out = tool.run(args, &ctx).await;
+    assert_eq!(out.status, ToolOutcome::Ok);
+    assert_eq!(out.text, "Fix login -- urgent (line 7)");
+}
+
 /// The same for the model: a bad `params` string of the `skill` tool is an error, not ignored.
 #[tokio::test]
 async fn the_skill_tool_refuses_bad_params() {

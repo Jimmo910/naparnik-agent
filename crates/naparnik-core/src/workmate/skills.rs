@@ -244,7 +244,7 @@ pub fn parse_params(args: &str) -> Result<(BTreeMap<String, String>, String), St
 }
 
 /// `key=value;key=value`; the error is the first piece that is not `key=value` with a valid key.
-fn pairs(text: &str) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn pairs(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     for piece in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (key, value) = piece
