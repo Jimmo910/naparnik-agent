@@ -531,6 +531,22 @@ fn assert_asked(root: &Path, path: &str, name: &str, state: ObjectSupport) {
 }
 
 #[test]
+fn approvals_use_the_full_catalog_path() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let lock = SupportLock::default();
+    let suffix = "я".repeat(79);
+    let files = ["А", "Б"]
+        .map(|prefix| root.join(format!("Catalogs/{prefix}{suffix}/Ext/ObjectModule.bsl")));
+    let first = lock.check(&root, &files[..1]);
+    assert_eq!(first.locked.len(), 1);
+    lock.agree(&first.locked);
+    assert!(lock.check(&root, &files[..1]).locked.is_empty());
+    assert_eq!(lock.check(&root, &files[1..]).locked.len(), 1);
+    assert_eq!(SupportLock::default().check(&root, &files).locked.len(), 2);
+}
+
+#[test]
 fn an_object_that_is_not_described_is_asked_about() {
     let (_tmp, root) = place();
     dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));

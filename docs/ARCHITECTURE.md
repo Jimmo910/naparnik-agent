@@ -1410,11 +1410,17 @@ LoadOptions)` читает `commands/*.md` и `skills/*/SKILL.md` (с `tools/*.j
   [EDT-MCP](https://github.com/DitriXNew/EDT-MCP/tree/HEAD/tests/SupportedConfiguration), сверка значений с
   [md-sparrow](https://github.com/yellow-hammer/md-sparrow) и [ibcmd-rs](https://github.com/Untru/ibcmd-rs); код не заимствован.
   На живом проекте EDT не проверено.
+  Для `metadata_object` метод `SupportLock::object` проверяет канонический путь файла поддержки до обращения к кешу.
+  Он читает файл внутри соответствующей выгрузки. Если путь ведёт за её пределы, метод возвращает `Unknown`.
+  Метод `look_at` объединяет объекты на замке по указанному пути и по пути после перехода по ссылкам.
+  В `Seen::targets` он сохраняет пути после перехода по ссылкам для повторной проверки перед записью.
   Движок (`engine/client_call/vendor_lock.rs`) добавляет вопрос к решению политики: отказ политики остаётся,
   `Allow` и `Ask` становятся вопросом без "всегда", а в `exec` и при `[onec] support = "deny"` - отказом
   `DenyReason::VendorLock`. Отказ при `Unknown`, `Undescribed`, `PartsLocked` и `SupportFile` называет
   выход: обычный диалог или `support = "off"`. Согласие хранится по пути выгрузки от проекта (у копии агента он тот же) и `uuid` объекта; `SupportLock` один на сессию и её агентов
   (`EngineConfig::support`, `ToolContext::support`). `run_command` и инструменты MCP не проверяются.
+  Если `uuid` неизвестен, в ключ согласия входит полный путь объекта от корня выгрузки (`ObjectId::Named`).
+  Для показа имени `LockedObject::name` использует сокращённый путь (`display_path`).
   Пути в вопросах, отказах и предупреждениях - от корня проекта; выгрузка вне проекта названа полным путём через
   `permissions::shown_root` (в Windows без приставки `\\?\`).
 

@@ -1,7 +1,7 @@
 //! Edits of objects locked by vendor support ([`crate::onec::support`]): asked about in every mode,
 //! whatever the rules and the confirmations switch allow; a refusal of the policy stands.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use super::{State, Stop};
@@ -21,18 +21,45 @@ pub(super) struct Seen {
     pub(super) locked: Vec<LockedObject>,
 }
 
+/// Follow links up to the project root, keeping the names of the directories in the dump.
+fn as_written(file: &Path, project: &Path, root: &Path) -> PathBuf {
+    let (mut path, rest) = match file.strip_prefix(project) {
+        Ok(rest) => (root.to_owned(), rest),
+        Err(_) => (PathBuf::new(), file),
+    };
+    for part in rest.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                path.pop();
+            }
+            _ => path.push(part),
+        }
+    }
+    path
+}
+
 impl State {
     pub(super) async fn look_at(&mut self, files: Vec<PathBuf>) -> Result<Seen, Stop> {
         if files.is_empty() {
             return Ok(Seen::default());
         }
         let (support, cwd) = (Arc::clone(&self.config.support), self.config.cwd.clone());
-        let project = self.config.project_root.clone();
+        let project = cwd.join(&self.config.project_root);
         let check = tokio::task::spawn_blocking(move || {
+            let root = resolve_path(&project, &cwd);
             let targets = files.iter().map(|file| resolve_opened(file, &cwd));
-            let targets: Vec<PathBuf> = targets.collect();
-            let checked = support.check(&resolve_path(&project, &cwd), &targets);
-            (targets, checked)
+            let mut paths: Vec<_> = targets.collect();
+            for (i, file) in files.iter().enumerate() {
+                let written = as_written(&cwd.join(file), &project, &root);
+                if written != paths[i] {
+                    paths.push(written);
+                }
+            }
+            let checked = support.check(&root, &paths);
+            // Only the resolved targets take part in the comparison before writing.
+            paths.truncate(files.len());
+            (paths, checked)
         });
         let (targets, checked) = self.race(check).await?.unwrap_or_default();
         for warning in checked.warnings {

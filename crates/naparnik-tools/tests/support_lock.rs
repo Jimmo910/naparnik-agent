@@ -543,6 +543,22 @@ async fn a_support_file_of_the_other_format_unlocks_nothing() {
 
 const LOCK: &str = "on vendor support and locked: Catalogs/Товары.";
 
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_checks_the_catalog_of_a_linked_module_directory() {
+    let (_tmp, root) = dump();
+    let modules = root.join("Catalogs/Товары/Ext");
+    let shared = root.join("shared");
+    fs::rename(&modules, &shared).unwrap();
+    std::os::unix::fs::symlink(&shared, modules).unwrap();
+
+    let (questions, results) = write(&root, &exec(), &[LOCKED_FILE], &Decision::Allow).await;
+    assert!(questions.is_empty());
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[0].1.contains(LOCK), "{results:?}");
+    assert!(!shared.join("ObjectModule.bsl").exists());
+}
+
 /// All calls of a message are decided before any of them runs, when there is no patch yet.
 #[tokio::test]
 async fn a_patch_is_checked_when_it_is_applied() {
@@ -766,6 +782,32 @@ async fn metadata_object_shows_the_support() {
             let output = tool.run(json!({"name": name}), &ctx).await;
             assert!(output.text.contains(state), "{}", output.text);
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metadata_object_uses_the_support_file_of_its_dump() {
+    for ((_tmp, root), file) in [
+        (dump(), SUPPORT_FILE),
+        (edt_project(), "src/Configuration/Configuration.distr"),
+    ] {
+        let roots = naparnik_core::onec::detect(&root);
+        let tool = MetadataObject::new(roots.detection.roots().to_vec());
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let query = || tool.run(json!({"name": "Справочник.Товары"}), &ctx);
+        let text = query().await.text;
+        assert!(text.contains("Vendor support: locked"), "{text}");
+
+        let other = tempfile::tempdir().unwrap();
+        let path = root.join(file);
+        let target = other.path().join(path.file_name().unwrap());
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let text = query().await.text;
+        assert!(text.contains("Vendor support: unknown"), "{text}");
+        assert!(!text.contains("Vendor support: locked"), "{text}");
     }
 }
 
