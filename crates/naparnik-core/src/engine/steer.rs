@@ -18,7 +18,7 @@ pub(super) struct Steer {
     /// The last message the hooks ran for and what they said, until it is answered: the same text
     /// sent next is the same message, sent again.
     hooked: Option<(String, String)>,
-    /// The leaf whose results were refused and the note for its next question.
+    /// The leaf with unconfirmed results and the note for its next question.
     pub(super) refused: Option<(String, String)>,
 }
 

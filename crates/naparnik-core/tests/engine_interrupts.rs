@@ -340,12 +340,19 @@ async fn busy_retries_keep_the_edit_until_the_closing_gets_headers() {
         .expect_send_err(busy(409))
         // The backend returns the last 423 after its own retries.
         .expect_send_err(busy(423))
+        .expect_send_err(busy(503))
         .expect_send(ScriptedStream::new(Vec::<u8>::new()).hang())
         .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
-    for (kind, count) in [(ErrorKind::Conflict, 4), (ErrorKind::Other, 5)] {
+    for (kind, count) in [
+        (ErrorKind::Conflict, 4),
+        (ErrorKind::Other, 5),
+        (ErrorKind::Server, 6),
+    ] {
         h.input("ещё");
         let events = timed_turn(&mut h, 12).await;
         assert!(matches!(events.last(), Some(Event::Error { kind: k, .. }) if *k == kind));
+        assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+            if message.contains("не отправлено") && message.contains("/new") && message.contains("/rewind"))));
         let sent = h.sent();
         assert_eq!(sent.len(), count);
         assert!(sent[2..].iter().all(|m| m == &sent[1]));
@@ -361,16 +368,49 @@ async fn busy_retries_keep_the_edit_until_the_closing_gets_headers() {
         })
     ));
     assert!(started.elapsed() >= Duration::from_secs(90));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("edit-1") && !message.contains("cmd-2"))));
     let sent = h.sent();
-    assert_eq!(sent[5], sent[1]);
+    assert_eq!(sent[6], sent[1]);
     assert_eq!(h.script.open_streams(), 0);
     h.input("дальше");
     assert!(matches!(
         h.turn().await.last(),
         Some(Event::TurnCompleted { .. })
     ));
-    assert_eq!(h.sent()[6], h.user(Some("a1"), "дальше"));
+    let sent = h.sent();
+    assert_eq!(sent.len(), 8);
+    assert_eq!(sent[7].parent_uuid.as_deref(), Some("a1"));
+    let naparnik_api::OutgoingContent::Text(text) = &sent[7].content else {
+        panic!("expected the question");
+    };
+    assert!(text.contains("edit_file") && text.contains("edit-1") && !text.contains("cmd-2"));
     h.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_refusal_allows_the_question_with_the_edit_note() {
+    for status in [410, 413, 424] {
+        let mut h = interrupted_after_edit().await;
+        h.script
+            .expect_send_err(ApiError::from_http_body(status, b"refused"))
+            .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+        h.input("дальше");
+        let events = h.turn().await;
+        assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+            if message.contains(&status.to_string()))));
+        let sent = h.sent();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[2], sent[1]);
+        assert_eq!(sent[3].parent_uuid.as_deref(), Some("a1"));
+        let naparnik_api::OutgoingContent::Text(text) = &sent[3].content else {
+            panic!("expected the question");
+        };
+        assert!(text.contains("edit_file") && text.contains("a.txt") && text.contains("edit-1"));
+        assert!(!text.contains("cmd-2") && text.ends_with("дальше"));
+        h.finish().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

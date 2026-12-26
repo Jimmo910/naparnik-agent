@@ -497,6 +497,32 @@ mod tests {
         session::start(ctx, setup, new, Mcp::Start).await
     }
 
+    #[tokio::test]
+    async fn the_budget_reply_already_sent_the_same_reading_to_the_engine() {
+        use naparnik_testkit::{Expectation, MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start();
+        let ctx = Context::fixture(tmp.path(), &server.url(), "fake-key").unwrap();
+        let session = session_of(&ctx).await.unwrap();
+        let mut host = Host::new(&ctx, &session);
+        let (ops, mut received) = unbounded_channel();
+        host.ops = ops;
+        let limit = serde_json::json!({"used_percent": 98.0, "resets_at": null});
+        let body = serde_json::json!({"limits": {"sliding_5h": limit, "weekly": null}});
+        server.expect_request(
+            Expectation::get("/public/v1/budget").respond(MockResponse::json(200, &body)),
+        );
+        let reply = host.answer(HostRequest::Budget).await;
+        assert!(matches!(reply, HostReply::Text(text) if text.contains("98 %")));
+        let Op::BudgetRead(reading) = received.try_recv().unwrap() else {
+            panic!("expected budget");
+        };
+        assert_eq!(reading.limits.sliding_5h.unwrap().used_percent, 98.0);
+        server.verify();
+        session.mcp.shutdown().await;
+    }
+
     /// The directory of an included file is opened as by `/add-dir`: the copy of the deleted session
     /// stays.
     #[tokio::test]

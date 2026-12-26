@@ -396,6 +396,130 @@ async fn a_cut_before_the_first_packet_keeps_only_unsaved_results_pending() {
 }
 
 #[tokio::test]
+async fn interrupting_a_lookup_after_a_cut_closes_with_the_real_result() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(first_call(("c1", "read_file", READ_A)))
+        .expect_send(ScriptedStream::sse(SseBuilder::new()).cut_after(0))
+        .expect_get_that_hangs()
+        .expect_send(SseBuilder::new().tool_message("t1", "a1", "c1", "read_file", "ok", None))
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+    let log = Log::default();
+    let mut h = start(script, &log, config()).await;
+    h.input("читай");
+    let looking = async {
+        while !matches!(
+            h.script.calls().last(),
+            Some(BackendCall::GetConversation { .. })
+        ) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), looking)
+        .await
+        .unwrap();
+    h.send(Op::Interrupt);
+    assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+    let done = result("c1", ToolStatus::Ok, Some("read_file done a.txt"));
+    assert_eq!(h.sent()[2], tool_msg("a1", vec![done]).without_generation());
+    h.input("дальше");
+    assert!(completed_at(&h.turn().await, "a2"));
+    assert_eq!(h.sent()[3], h.user(Some("t1"), "дальше"));
+    assert_eq!(log.lines().len(), 2);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_first_error_packet_keeps_the_result_for_the_next_input() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(first_call(("c1", "read_file", READ_A)))
+        .expect_send(SseBuilder::new().error("internal", "failed"))
+        .expect_send(SseBuilder::new().tool_message("t1", "a1", "c1", "read_file", "ok", None))
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+    let log = Log::default();
+    let mut h = start(script, &log, config()).await;
+    h.input("читай");
+    assert!(matches!(
+        h.turn().await.last(),
+        Some(Event::Error {
+            kind: ErrorKind::Server,
+            ..
+        })
+    ));
+    h.input("дальше");
+    assert!(completed_at(&h.turn().await, "a2"));
+    let sent = h.sent();
+    assert_eq!(sent[2], sent[1].clone().without_generation());
+    assert_eq!(sent[3], h.user(Some("t1"), "дальше"));
+    assert_eq!(log.lines().len(), 2);
+    h.finish().await;
+}
+
+fn cut_batch(received: usize, both_saved: bool) -> ScriptedBackend {
+    let script = ScriptedBackend::new();
+    let calls = [("c1", "read_file", READ_A), ("c2", "read_file", READ_B)];
+    let request = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .assistant_final("a1", "u1", "", &calls, "tool_calls", None);
+    let echo = SseBuilder::new().tool_message("t1", "a1", "c1", "read_file", "ok", None);
+    let mut saved = vec![saved_result("t1", "a1", "c1", "read_file")];
+    if both_saved {
+        saved.push(saved_result("t2", "t1", "c2", "read_file"));
+    }
+    script
+        .expect_create("conv-1")
+        .expect_send(request)
+        .expect_send(ScriptedStream::sse(echo).cut_after(received))
+        .expect_saved(saved)
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+    script
+}
+
+#[tokio::test]
+async fn one_echo_does_not_confirm_the_rest_of_the_batch() {
+    for received in [0, 1] {
+        let log = Log::default();
+        let mut h = start(cut_batch(received, false), &log, config()).await;
+        h.input("читай");
+        let events = h.turn().await;
+        assert!(events.last().is_some_and(network_error));
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Warning { message }
+            if message.contains("read_file") && message.contains("c2") && !message.contains("c1")))
+        );
+        h.input("дальше");
+        assert!(completed_at(&h.turn().await, "a2"));
+        let sent = h.sent();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2].parent_uuid.as_deref(), Some("t1"));
+        let naparnik_api::OutgoingContent::Text(text) = &sent[2].content else {
+            panic!("expected the question");
+        };
+        assert!(text.contains("read_file") && text.contains("b.txt") && text.contains("c2"));
+        assert!(!text.contains("c1") && !text.contains("a.txt"));
+        assert_eq!(log.lines().len(), 4);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_saved_second_result_after_a_streamed_echo_confirms_the_whole_batch() {
+    let mut h = start(cut_batch(1, true), &Log::default(), config()).await;
+    h.input("читай");
+    let events = h.turn().await;
+    assert!(events.last().is_some_and(network_error));
+    assert!(!events.iter().any(|e| matches!(e, Event::Warning { .. })));
+    h.input("дальше");
+    assert!(completed_at(&h.turn().await, "a2"));
+    assert_eq!(h.sent()[2], h.user(Some("t2"), "дальше"));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn stopping_before_the_first_packet_keeps_user_context_but_never_recloses_results() {
     for tools in [false, true] {
         let script = ScriptedBackend::new();
@@ -419,15 +543,23 @@ async fn stopping_before_the_first_packet_keeps_user_context_but_never_recloses_
             .await
             .unwrap();
         h.send(Op::Interrupt);
-        assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+        let events = h.turn().await;
+        assert_eq!(events.last(), Some(&Event::TurnInterrupted));
         h.input("дальше");
         assert!(completed_at(&h.turn().await, "a2"));
-        let expected = if tools {
-            h.user(Some("a1"), "дальше")
+        let sent = h.sent();
+        if tools {
+            assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+                if message.contains("read_file") && message.contains("c1"))));
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[2].parent_uuid.as_deref(), Some("a1"));
+            let naparnik_api::OutgoingContent::Text(text) = &sent[2].content else {
+                panic!("expected the question");
+            };
+            assert!(text.contains("read_file") && text.contains("c1") && text.ends_with("дальше"));
         } else {
-            h.user(None, "ENV\n\nдальше")
-        };
-        assert_eq!(h.sent().last(), Some(&expected));
+            assert_eq!(sent[1], h.user(None, "ENV\n\nдальше"));
+        }
         h.finish().await;
     }
 }

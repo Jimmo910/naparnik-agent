@@ -1,5 +1,22 @@
 //! What the user reads when the conversation is gone or the results are refused.
 
+use naparnik_api::ToolCall;
+
+pub(super) const WAITING: &str = "Сообщение не отправлено. Напарник сохранил результаты инструментов \
+    и повторит отправку перед следующим сообщением. Чтобы продолжить без этих результатов, \
+    начните новый диалог командой /new или вернитесь к предыдущему сообщению командой /rewind.";
+
+pub(super) fn unconfirmed(calls: &[&ToolCall]) -> String {
+    let list = calls
+        .iter()
+        .map(|call| format!("{} ({})", call.name, call.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Сервис не подтвердил результаты вызовов {list}. Напарник сообщит модели, что они выполнились."
+    )
+}
+
 pub(super) fn refused(error: &str) -> String {
     format!(
         "Сервис отклонил результаты инструментов. Отправляю сообщение без них. Причина отказа: {error}"

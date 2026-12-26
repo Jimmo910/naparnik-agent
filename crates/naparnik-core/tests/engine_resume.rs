@@ -372,7 +372,7 @@ async fn an_unreachable_server_keeps_the_resumed_conversation_with_a_warning() {
 }
 
 #[tokio::test]
-async fn a_4xx_to_closing_restored_calls_drops_them_only_on_validation() {
+async fn restored_calls_survive_a_conflict_and_close_on_validation_failure() {
     let script = ScriptedBackend::new();
     let busy = || ApiError::Http {
         status: 409,

@@ -2982,6 +2982,24 @@ fn budget_at(used_5h: f64) -> Value {
 }
 
 #[test]
+fn repl_checks_the_budget_it_just_showed_before_sending_a_message() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::get(&p("/budget")).respond(MockResponse::json(200, &budget_at(98.0))),
+    );
+    let r = run_with_stdin(
+        sb.command(Some(&server.url()), true),
+        &["--no-tui"],
+        "n\n/budget\nПривет\nn\n\n/quit\n",
+    );
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("98 %"), "{}", r.stdout);
+    assert!(r.stderr.contains("лимит почти исчерпан"), "{}", r.stderr);
+    server.verify();
+}
+
+#[test]
 fn exec_budget_stop_exits_3_with_the_reset_time_and_ignore_budget_runs() {
     let sb = Sandbox::new();
     let server = MockServer::start();

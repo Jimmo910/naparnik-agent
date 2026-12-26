@@ -911,23 +911,22 @@ impl State {
         }
     }
 
-    /// Sends `message` and reads its stream to the end, updating the leaf and the pending calls. If
+    /// Sends the message and reads its stream to the end, updating the leaf and the pending calls. If
     /// the stream is cut, the answer may still be taken from the server ([`recover`]).
     async fn send_and_read(
         &mut self,
         conversation: &str,
-        message: OutgoingMessage,
+        sent: &mut recover::Sent,
         interruptible: bool,
     ) -> Result<(), Stop> {
-        let mut sent = recover::Sent::new(&message);
         let send = send_with_retry(
             Arc::clone(&self.backend),
             Arc::clone(&self.config.sleep),
             conversation.to_owned(),
-            message,
+            &sent.message,
         );
         let mut stream = if interruptible {
-            self.race_answer(send, &sent).await??
+            self.race_answer(send, sent).await??
         } else {
             send.await?
         };
@@ -935,11 +934,11 @@ impl State {
         // headers so the next input cannot resend the results, even without an echo.
         // Accepted server tools can also keep running without a first event.
         if !interruptible || sent.accepts_calls() {
-            self.commit_message(&mut sent);
+            self.commit_message(sent);
         }
         loop {
             let item = if interruptible {
-                self.after_headers(stream.next(), &mut sent).await?
+                self.after_headers(stream.next(), sent).await?
             } else {
                 stream.next().await
             };
@@ -949,12 +948,12 @@ impl State {
                     return Ok(());
                 }
                 Some(Ok(event)) => {
-                    self.commit_message(&mut sent);
+                    self.commit_message(sent);
                     sent.note(&event);
                     self.on_stream_event(self.tools.with_real_names(event));
                 }
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
-                Some(Err(e)) => return self.after_cut(conversation, sent, e).await,
+                Some(Err(e)) => return self.after_cut(conversation, sent, e, interruptible).await,
             }
         }
     }
@@ -1310,12 +1309,12 @@ async fn send_with_retry(
     backend: Arc<dyn Backend>,
     sleep: SleepFn,
     conversation: String,
-    message: OutgoingMessage,
+    message: &OutgoingMessage,
 ) -> Result<EventStream, ApiError> {
-    match backend.send(&conversation, &message).await {
+    match backend.send(&conversation, message).await {
         Err(e) if e.kind() == ErrorKind::Conflict => {
             sleep(CONFLICT_RETRY_DELAY).await;
-            backend.send(&conversation, &message).await
+            backend.send(&conversation, message).await
         }
         other => other,
     }

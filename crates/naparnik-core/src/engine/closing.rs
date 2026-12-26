@@ -126,10 +126,10 @@ impl State {
     pub(super) async fn send_closing(
         &mut self,
         conversation: &str,
-        message: OutgoingMessage,
+        sent: &mut super::recover::Sent,
         note: Note,
     ) -> Result<(), Stop> {
-        let closing = self.send_and_read(conversation, message, false);
+        let closing = self.send_and_read(conversation, sent, false);
         match tokio::time::timeout(close_timeout(note), closing).await {
             Ok(result) => result,
             Err(_) => {

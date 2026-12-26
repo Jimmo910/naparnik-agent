@@ -151,7 +151,53 @@ async fn refused_results_are_named_in_the_question_until_it_gets_through() {
         panic!("expected a question");
     };
     assert!(text.contains("ran") && text.contains("edit-9") && text.ends_with("дальше"));
+    assert!(text.contains("may not have reached you"));
+    assert!(text.find("edit_file").unwrap() < text.find("a.txt").unwrap());
+    assert!(text.find("a.txt").unwrap() < text.find("edit-9").unwrap());
     assert_eq!(sent[5], h.user(Some("a2"), "ещё"));
+    assert_eq!(log.lines().len(), 2);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_cut_closing_is_not_repeated_and_names_the_command_that_ran() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(calls_stream(
+            "u1",
+            "a1",
+            &[("cmd-1", "run_command", r#"{"command":"echo demo"}"#)],
+        ))
+        .expect_send_err(server_error())
+        .expect_send(ScriptedStream::sse(SseBuilder::new()).cut_after(0))
+        .expect_send(answer_under("u2", "a1", "a2"))
+        .always_budget(Ok(budget()));
+    let log = Log::default();
+    let command = FakeTool::new("run_command", Risk::Execute, &log);
+    let mut h = Harness::start(
+        script,
+        registry(vec![command]),
+        policy(PermissionMode::FullAuto),
+        config(),
+    )
+    .await;
+    h.input("запусти");
+    h.turn().await;
+    h.input("раз");
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::Error { .. })));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("cmd-1") && !message.contains("/new"))));
+    h.input("два");
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    let sent = h.sent();
+    assert_eq!(sent.len(), 4);
+    let naparnik_api::OutgoingContent::Text(text) = &sent[3].content else {
+        panic!("expected the question");
+    };
+    assert!(text.contains("run_command") && text.contains("echo demo") && text.contains("cmd-1"));
     assert_eq!(log.lines().len(), 2);
     h.finish().await;
 }
