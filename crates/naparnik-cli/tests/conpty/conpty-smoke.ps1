@@ -284,12 +284,13 @@ function Confirm-PastedLines {
     Type-Keys $draft
     [void](Await-Screen 'draft before paste' { param($s) $s.Rows[$s.CursorY] -ceq ($prompt + $draft) })
     Start-Sleep -Milliseconds 300
-    $pty.Send("`r$word (A)`r")
+    # On a US keyboard the very first character after Enter needs Shift.
+    $pty.Send("`r(A) $word`r")
     Start-Sleep -Milliseconds 300
     $s = Get-Snapshot ($deadline.Elapsed.TotalSeconds + 10)
     $y = $s.CursorY
     Assert-Scenario ($y -ge 2 -and $s.Rows[$y - 2] -ceq ($prompt + $draft) -and
-        $s.Rows[$y - 1] -ceq "  $word (A)" -and $s.Rows[$y] -ceq '' -and $s.CursorX -eq 2) 'paste lost the draft or a newline'
+        $s.Rows[$y - 1] -ceq "  (A) $word" -and $s.Rows[$y] -ceq '' -and $s.CursorX -eq 2) 'paste lost the draft or a newline'
     Type-Keys ([string][char]3)  # Ctrl+C clears all the lines of the draft.
     [void](Await-Screen 'empty after draft' { param($s) (Row-Of $s $draft) -eq -1 -and $s.CursorX -eq 2 })
 

@@ -28,7 +28,8 @@ const QUIET: Duration = Duration::from_millis(20);
 
 /// Count raw records, including ignored events, so a flood still yields to the engine and drawing.
 const PASS_LIMIT: usize = 1024;
-const ENTER_WAIT: Duration = Duration::from_millis(10);
+/// Allow the next key of a paste to arrive even at 25 ms per character.
+const ENTER_WAIT: Duration = Duration::from_millis(30);
 
 /// A Windows poll can consume a record that does not produce an event.
 pub(super) enum Record {

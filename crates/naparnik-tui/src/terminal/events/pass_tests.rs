@@ -358,6 +358,28 @@ async fn a_lone_enter_waits_for_the_rest_of_the_paste_even_across_releases() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lone_enter_keeps_a_paste_typed_at_25_ms_per_key() {
+    let at = Instant::now();
+    let gap = Duration::from_millis(25);
+    for (text, pause) in [("draft", Duration::from_secs(1)), ("}", gap)] {
+        let mut app = app();
+        assert!(apply(&mut app, pass(at, keys(text))).is_empty());
+        let mut codes = AltCodes::of_this_system();
+        let mut first = pass(at + pause, keys("\n"));
+        let mut next = Some(key(KeyCode::Char('x')));
+        let started = first
+            .prepare(&mut codes, true, async || {
+                tokio::time::sleep(gap).await;
+                next.take().map(|e| Record::Event(Ok(e)))
+            })
+            .await;
+        assert!(started.is_some());
+        assert!(apply(&mut app, first).is_empty());
+        assert_eq!(app.input.text(), format!("{text}\nx"));
+    }
+}
+
 #[test]
 fn a_second_enter_after_a_pause_sends_the_recalled_or_pasted_line() {
     let at = Instant::now();
@@ -376,7 +398,7 @@ fn a_second_enter_after_a_pause_sends_the_recalled_or_pasted_line() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_release() {
     let at = Instant::now();
     for (text, ms, send) in [("x", 7, false), ("plain", 49, false), ("draft", 200, true)] {
@@ -385,6 +407,7 @@ async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_rel
         let mut codes = AltCodes::of_this_system();
         let mut first = pass(at + Duration::from_millis(ms), keys("\n"));
         let mut release = Some(enter_release());
+        let before = tokio::time::Instant::now();
         let started = first
             .prepare(&mut codes, true, async || match release.take() {
                 Some(e) => Some(Record::Event(Ok(e))),
@@ -393,6 +416,7 @@ async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_rel
             .await;
         assert!(started.is_some());
         assert!(release.is_none());
+        assert!((30..35).contains(&before.elapsed().as_millis()));
         let fx = apply(&mut app, first);
         if send {
             assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
