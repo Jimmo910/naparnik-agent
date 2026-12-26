@@ -548,7 +548,11 @@ async fn stdout_of(
     if !output.status.success() {
         return Err(Refused::Error(diff_text(&output)));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(if show == Show::Patch {
+        crate::patch_text::decode(&output.stdout)
+    } else {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    })
 }
 
 /// What git has said for `show`. When it has not worked, git is asked whether it takes the project for
@@ -699,6 +703,30 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn changes_show_windows_1251_lines_under_a_utf8_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        let file = root.join("Модуль.bsl");
+        std::fs::write(&file, b"// \xc0\r\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "module"]);
+        std::fs::write(file, b"// \xc1\r\n").unwrap();
+        let path = std::env::var_os("PATH");
+        let of = Project {
+            path: path.as_deref(),
+            cwd: root,
+            root,
+            sandbox: &CommandSandbox::off(),
+            limit: Duration::from_secs(20),
+        };
+        let patch = changes(&mut None, &of).await.unwrap().patch;
+        assert!(patch.contains("Модуль.bsl"), "{patch}");
+        assert!(patch.contains("-// А\r\n+// Б\r\n"), "{patch}");
     }
 
     /// The options of [`filter_overrides`] alone.

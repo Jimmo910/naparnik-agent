@@ -415,6 +415,17 @@ async fn a_file_in_the_data_of_the_program_is_not_included() {
 }
 
 #[test]
+fn cancellation_names_the_kept_directory_and_explains_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("unfinished");
+    fs::create_dir(&root).unwrap();
+    let message = creation_error(&Error::Cancelled, &root).to_string();
+    assert!(message.contains("unfinished"), "{message}");
+    assert!(message.contains("с тем же именем"), "{message}");
+    assert!(message.contains("проверит"), "{message}");
+}
+
+#[test]
 fn an_unfinished_copy_names_the_directory_and_warns_about_submodules() {
     let message = text::no_worktree(&Error::Unfinished("copies/fix".into()));
     for part in ["copies/fix", "подмодули", "сохраните свою работу"] {

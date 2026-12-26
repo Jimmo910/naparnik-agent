@@ -66,6 +66,13 @@ fn refused(error: &Error) -> anyhow::Error {
     anyhow!(text::no_copy(error))
 }
 
+fn creation_error(error: &Error, root: &Path) -> anyhow::Error {
+    if matches!(error, Error::Cancelled) && root.is_dir() {
+        return anyhow!(text::interrupted(root));
+    }
+    refused(error)
+}
+
 /// One session at a time works in the copy `name` in `parent`.
 fn lock(parent: &Path, name: &str) -> anyhow::Result<SessionLock> {
     // `with_extension` of the lock would take a part of `a.b` away.
@@ -189,7 +196,7 @@ impl SessionCopy {
         if let Some(commit) = tree
             .make_with_report(signals::pressed(None))
             .await
-            .map_err(|e| refused(&e))?
+            .map_err(|e| creation_error(&e, tree.root()))?
         {
             eprintln!("{}", text::reused(tree.branch(), &commit));
         }
