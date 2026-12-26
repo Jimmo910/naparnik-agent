@@ -334,6 +334,15 @@ fn several_nested_repositories_are_all_named() {
     assert!(many.contains("lib/a, lib/b и ещё в 3 есть"), "{many}");
 }
 
+#[test]
+fn a_network_refusal_names_the_settings_path_and_the_project_disk() {
+    let file = SettingsError::Network(PathBuf::from("store/config"));
+    let message = text::no_worktree(&Error::Settings(file));
+    for part in ["сетевом диске", "оригинала", "Путь: store/config"] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
 /// A session without a copy works in such a repository, so the message is about copies and patches.
 #[test]
 fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {

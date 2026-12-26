@@ -1,6 +1,6 @@
 //! Where a file may lie that the settings of a repository include. Git goes the whole way to it each
 //! time it is started. So the file, every directory and every link on the way have to be outside of
-//! everything that commands may write, and in Windows on a disk of this computer or on the network
+//! everything that commands may write, and on a disk of this computer or on the network
 //! drive of the project. A `.git` is no exception. A relative path begins at the settings: it may go
 //! up from there out of the project, and from the first directory above the project on the rule holds.
 
@@ -9,7 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Open, elsewhere, is_near, present};
+use super::{Mounts, Open, elsewhere, is_near, present};
 use crate::git_settings::SettingsError;
 
 /// As many as Linux follows.
@@ -28,6 +28,8 @@ pub(crate) struct Outside {
     missing: Vec<(PathBuf, OsString)>,
     /// Canonical.
     projects: Vec<PathBuf>,
+    /// The same mounts as for the repository settings. Absent for a git program lookup.
+    mounts: Option<Mounts>,
 }
 
 /// What is at a place outside.
@@ -53,11 +55,17 @@ impl Outside {
             ids: dirs.filter_map(|dir| id(dir)).collect(),
             missing: writable.iter().filter_map(|dir| missing(dir)).collect(),
             projects: present(projects),
+            mounts: None,
             open: Open {
                 top,
                 writable: writable_now,
             },
         })
+    }
+
+    pub(crate) fn with_mounts(mut self, mounts: Mounts) -> Self {
+        self.mounts = Some(mounts);
+        self
     }
 
     /// Goes to `file`, a relative path from the directory `base`, which has to be a place that was
@@ -109,9 +117,11 @@ impl Outside {
         let Ok(real) = path.canonicalize() else {
             return false;
         };
-        is_near(&real, &self.projects)
-            && !self.open.holds(&real)
-            && id(&real).is_none_or(|it| !self.ids.contains(&it))
+        let near = match &self.mounts {
+            Some(mounts) => mounts.near(&real, &self.projects),
+            None => is_near(&real, &self.projects),
+        };
+        near && !self.open.holds(&real) && id(&real).is_none_or(|it| !self.ids.contains(&it))
     }
 
     /// Whether commands cannot make the `name` that is missing at the end of `way`.

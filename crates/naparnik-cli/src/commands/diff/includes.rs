@@ -5,6 +5,7 @@ use std::process::Output;
 
 use naparnik_core::sandbox::SandboxPolicy;
 use naparnik_tools::git_include::{Includes, Repository, TIME_LIMIT};
+use naparnik_tools::git_place::Mounts;
 use naparnik_tools::worktree::Closed;
 
 use super::checked::Checked;
@@ -20,6 +21,7 @@ pub(super) async fn with_includes(
     policy: &SandboxPolicy,
     overrides: Vec<String>,
     listed: &Output,
+    mounts: Mounts,
 ) -> Result<Vec<String>, String> {
     let git_dir = git.root.join(".git");
     let listed = listing(listed)?;
@@ -36,7 +38,7 @@ pub(super) async fn with_includes(
         projects: &[git.root.to_owned()],
         is_copied: false,
     };
-    let found = Includes::find(listed, repository).map_err(|error| refusal(&error))?;
+    let found = Includes::find(listed, repository, mounts).map_err(|error| refusal(&error))?;
     let Some(mut includes) = found else {
         return Ok(overrides);
     };

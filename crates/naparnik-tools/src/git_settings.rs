@@ -112,7 +112,7 @@ pub enum SettingsError {
     /// ([`crate::git_place::check_temp`]).
     #[error("git settings: they are in the temporary directory: {}", .0.display())]
     Temporary(PathBuf),
-    /// The repository keeps its settings in this directory on a network drive.
+    /// A directory or file of the repository settings is on another network drive.
     #[error("git settings: they are on a network drive: {}", .0.display())]
     Network(PathBuf),
     /// The repository sets `core.virtualfilesystem`.

@@ -1,8 +1,10 @@
 //! Where the settings of a repository may lie. The program looks at them before it starts git with them
 //! (`/diff` without a sandbox, the copies of a repository), so they must lie where nobody but the user
-//! changes them in between: in `.git`, or outside of everything that commands may write, and on a disk
-//! of this computer. For the files that the settings include only the second will do ([`outside`]).
+//! changes them in between: in `.git`, or outside of everything that commands may write. On a network
+//! drive the project must be there too. Included files have to be outside ([`outside`]).
 
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 pub(crate) mod outside;
 
 use std::ffi::OsStr;
@@ -22,12 +24,63 @@ const COMMON: &str = "commondir";
 /// The directories in a `.git` that have settings of their own. Commands cannot write there.
 const INNER: [&str; 2] = ["modules", "worktrees"];
 
+/// The mounts for one check, passed on to [`crate::git_include::Includes::find`].
+#[derive(Debug)]
+pub struct Mounts {
+    #[cfg(target_os = "linux")]
+    table: linux::Table,
+}
+
+impl Mounts {
+    pub(crate) fn read() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            table: fs::File::open(naparnik_core::sandbox::bwrap::mountinfo::MOUNTINFO)
+                .map(linux::Table::read)
+                .unwrap_or_default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn near(&self, path: &Path, projects: &[PathBuf]) -> bool {
+        self.table.allows(path, projects)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn near(&self, path: &Path, projects: &[PathBuf]) -> bool {
+        use rustix::fs::statfs;
+
+        // Darwin's <sys/mount.h>.
+        const MNT_LOCAL: u32 = 0x0000_1000;
+        let Ok(here) = statfs(path) else {
+            return false;
+        };
+        here.f_flags & MNT_LOCAL != 0
+            || projects
+                .iter()
+                .any(|project| statfs(project).is_ok_and(|own| own.f_fsid == here.f_fsid))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn near(&self, path: &Path, projects: &[PathBuf]) -> bool {
+        is_near(path, projects)
+    }
+
+    fn check(&self, path: &Path, projects: &[PathBuf]) -> Result<(), SettingsError> {
+        if self.near(path, projects) {
+            Ok(())
+        } else {
+            Err(SettingsError::Network(path.to_owned()))
+        }
+    }
+}
+
 /// Checks the places of the settings that git reads for the work tree `top`: `git_dir` and
 /// `common_dir` are the answers of `rev-parse --absolute-git-dir` and `--git-common-dir`. Commands may
 /// write `top` and `writable`. `projects`: the project of the user and, when that is a copy, its
 /// original. `top` may be a copy on another disk, and it is what git says, so it does not count as
 /// one. What is refused:
-/// - a directory on a network drive, unless one of `projects` is there;
+/// - a directory or file on a network drive, unless one of `projects` is there;
 /// - a directory that commands may write, except a `.git` (of `top` only its own);
 /// - a common directory that is not the one of a linked worktree (`<common>/worktrees/<name>`);
 /// - a link in place of a file with settings, and one that commands may replace on the way there;
@@ -39,7 +92,7 @@ pub fn check(
     common_dir: &Path,
     writable: &[PathBuf],
     projects: &[PathBuf],
-) -> Result<(), SettingsError> {
+) -> Result<Mounts, SettingsError> {
     let real = |path: &Path| path.canonicalize().map_err(|_| elsewhere(path));
     let (top, git_dir, common_dir) = (real(top)?, real(git_dir)?, real(common_dir)?);
     let open = Open {
@@ -47,10 +100,9 @@ pub fn check(
         writable: present(writable),
     };
     let projects = present(projects);
+    let mounts = Mounts::read();
     for dir in [&common_dir, &git_dir] {
-        if !is_near(dir, &projects) {
-            return Err(SettingsError::Network(dir.clone()));
-        }
+        mounts.check(dir, &projects)?;
         if !open.keeps(dir) {
             return Err(elsewhere(dir));
         }
@@ -59,14 +111,15 @@ pub fn check(
     if git_dir != common_dir && git_dir.parent() != Some(linked.as_path()) {
         return Err(elsewhere(&common_dir));
     }
-    check_files(&top, &git_dir, &common_dir)?;
+    check_files(&top, &git_dir, &common_dir, &mounts, &projects)?;
     open.leads(&top.join(GIT), "gitdir: ", &git_dir)?;
-    open.leads(&git_dir.join(COMMON), "", &common_dir)
+    open.leads(&git_dir.join(COMMON), "", &common_dir)?;
+    Ok(mounts)
 }
 
 /// [`check`] for a project with everything in the `.git` of its own directory `root`, where any
 /// directory is open to commands.
-pub fn check_own(root: &Path) -> Result<(), SettingsError> {
+pub fn check_own(root: &Path) -> Result<Mounts, SettingsError> {
     check_own_by(root, Path::canonicalize)
 }
 
@@ -75,18 +128,23 @@ pub fn check_own(root: &Path) -> Result<(), SettingsError> {
 fn check_own_by(
     root: &Path,
     real: impl Fn(&Path) -> io::Result<PathBuf>,
-) -> Result<(), SettingsError> {
+) -> Result<Mounts, SettingsError> {
     let own = root.join(GIT);
     let has_no_path = real(root).is_err() && real(&own).is_err();
     if !has_no_path || own.is_symlink() || !own.is_dir() {
         return check(root, &own, &own, &[], &[root.to_owned()]);
     }
-    check_files(root, &own, &own)?;
+    let mounts = Mounts::read();
+    let projects = [root.to_owned()];
+    if cfg!(unix) {
+        mounts.check(&own, &projects)?;
+    }
+    check_files(root, &own, &own, &mounts, &projects)?;
     let common = own.join(COMMON);
     if common.exists() {
         return Err(elsewhere(&common));
     }
-    Ok(())
+    Ok(mounts)
 }
 
 /// Refuses a common directory in the directory for temporary files, when commands may write that
@@ -138,7 +196,13 @@ fn shared_temp() -> Option<PathBuf> {
 
 /// The files that hold the settings or lead to them have to be ordinary ones with one name: what a
 /// link leads to, or a file by its other name, may be changed there.
-fn check_files(top: &Path, git_dir: &Path, common_dir: &Path) -> Result<(), SettingsError> {
+fn check_files(
+    top: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    mounts: &Mounts,
+    projects: &[PathBuf],
+) -> Result<(), SettingsError> {
     let settings = [
         common_dir.join("config"),
         git_dir.join("config.worktree"),
@@ -148,8 +212,15 @@ fn check_files(top: &Path, git_dir: &Path, common_dir: &Path) -> Result<(), Sett
         return Err(SettingsError::Linked(link.clone()));
     }
     let pointer = Some(top.join(GIT)).filter(|file| file.is_file());
-    let mut files = settings.into_iter().chain(pointer);
-    files.try_for_each(check_names)
+    for file in settings.into_iter().chain(pointer) {
+        let count = names(&file);
+        // A file on Unix may itself be a mount point.
+        if cfg!(unix) && count.is_ok() {
+            mounts.check(&file, projects)?;
+        }
+        one_name(file, count)?;
+    }
+    Ok(())
 }
 
 /// Refuses the file `path` when it has another name (a hard link), and when that is not known.

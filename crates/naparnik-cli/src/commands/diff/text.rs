@@ -31,9 +31,9 @@ pub const REPL_DIFF_SYSTEM_ERROR: &str = "; ошибка системы:";
 pub const REPL_DIFF_NO_WORKTREE_FILE: &str = "/diff не запускает git без песочницы: в настройках \
      репозитория включено extensions.worktreeConfig, а файла, который git тогда читает, нет, и проверить \
      его настройки нельзя. Создайте пустой файл с этим именем. Файл:";
-/// Followed by the directory.
-pub const REPL_DIFF_NETWORK_SETTINGS: &str =
-    "/diff не запускает git без песочницы: настройки репозитория лежат на сетевом диске:";
+/// Followed by the directory or file.
+pub const REPL_DIFF_NETWORK_SETTINGS: &str = "/diff не запускает git без песочницы. Настройки репозитория \
+     должны лежать на локальном диске или на том же сетевом диске, что и проект. Путь:";
 /// Followed by the file.
 pub const REPL_DIFF_INCLUDE: &str = "/diff не запускает git без песочницы: настройки репозитория \
      подключают другой файл (include), и он может измениться уже после проверки. Включите песочницу \
