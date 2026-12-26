@@ -580,11 +580,9 @@ impl App {
                 self.status.mode = mode;
             }
             Event::Compacted { status } => {
-                self.note(
-                    &format!("{} ({status})", text::COMPACTED),
-                    self.theme.dim(),
-                    fx,
-                );
+                self.status.context_percent = None;
+                let note = format!("{} ({status})", text::COMPACTED);
+                self.note(&note, self.theme.dim(), fx);
             }
             Event::Warning { message } => {
                 self.note(

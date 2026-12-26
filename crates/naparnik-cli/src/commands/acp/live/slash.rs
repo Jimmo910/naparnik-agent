@@ -61,6 +61,7 @@ impl Known {
                 self.conversation = Some(conversation_uuid.clone());
             }
             Event::ResumeFailed { .. } => self.conversation = None,
+            Event::Compacted { .. } => self.context_percent = None,
             Event::Status {
                 context_percent, ..
             } => self.context_percent = *context_percent,
@@ -251,7 +252,11 @@ impl Live {
             width: u16::MAX,
         };
         let facts = StatusFacts::new(&self.ctx, &self.session);
-        facts.report(&snapshot).await
+        let (report, reading) = facts.report(&snapshot).await;
+        if let Some(budget) = reading {
+            self.op(Op::BudgetRead(budget));
+        }
+        report
     }
 
     async fn export(&self, file: &str) -> String {
@@ -261,8 +266,7 @@ impl Live {
             project_root: &self.ctx.config.project_root,
         };
         let guard = self.session.handle.policy.borrow().guard().clone();
-        let journal = self.session.journal_path.as_deref();
-        let done = journal_commands::export(journal, what, &guard).await;
+        let done = journal_commands::export(&self.session.journal(), what, &guard).await;
         done.unwrap_or_else(|why| why)
     }
 }
@@ -317,6 +321,22 @@ mod tests {
     use naparnik_core::workmate::{LoadOptions, Locations};
 
     use super::*;
+
+    #[test]
+    fn compaction_clears_the_context_percentage_in_the_editor() {
+        let mut known = Known::default();
+        known.observe(&Event::Status {
+            context_percent: Some(85.0),
+            sliding_5h_percent: None,
+            weekly_percent: None,
+            mode: naparnik_core::config::PermissionMode::Ask,
+        });
+        assert_eq!(known.context_percent, Some(85.0));
+        known.observe(&Event::Compacted {
+            status: "compact_finished".into(),
+        });
+        assert_eq!(known.context_percent, None);
+    }
 
     fn catalog(root: &std::path::Path, trusted: bool) -> Catalog {
         let locations = Locations {
