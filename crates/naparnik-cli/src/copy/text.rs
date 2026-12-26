@@ -277,6 +277,14 @@ pub(super) fn making(root: &Path, branch: &str) -> String {
     format!("Создаю рабочую копию {} на ветке {branch}", shown(root))
 }
 
+pub(super) fn interrupted(root: &Path, name: &str) -> String {
+    format!(
+        "Создание рабочей копии прервано. Напарник оставил каталог {} и отметку о начале копирования. \
+         При запуске с тем же именем Напарник снова проверит файлы.\nnaparnik --worktree {name}",
+        shown(root)
+    )
+}
+
 pub(super) fn reused(branch: &str, commit: &str) -> String {
     format!("Рабочая копия на сохранённой ветке {branch}, коммит {commit}")
 }
