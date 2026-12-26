@@ -113,7 +113,11 @@ impl State {
     /// Refuses every call, server tools included, without a question.
     pub(super) fn refuse_calls(&mut self, calls: &[ToolCall], stats: &mut TurnStats) {
         for call in calls {
-            let kind = match self.tools.get(&call.name) {
+            let kind = match self
+                .tools
+                .get(&call.name)
+                .or_else(|| self.offered.get(&call.name))
+            {
                 Some(_) => ToolKind::Client,
                 None => ToolKind::Server,
             };

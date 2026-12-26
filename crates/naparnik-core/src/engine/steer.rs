@@ -1,13 +1,14 @@
 //! The user's messages for a running turn ([`crate::queue`]).
 
-use naparnik_api::{OutgoingMessage, ToolContent, ToolStatus};
+use naparnik_api::{OutgoingMessage, ToolCall, ToolContent, ToolStatus};
 
-use super::{State, Stop};
-use crate::model_text;
+use super::{Planned, State, Stop, TurnStats};
 use crate::prompts::typed_words;
 use crate::protocol::Event;
 use crate::queue::{self, Message, MessageQueue};
 use crate::session::UnconfirmedCall;
+use crate::tool::ToolContext;
+use crate::{model_text, text};
 
 #[derive(Debug, Default)]
 pub(super) struct Steer {
@@ -96,7 +97,8 @@ impl State {
         let before = (!parts.is_empty()).then(|| parts.join("\n\n"));
         let content = self.compose(before.as_deref(), input) + added;
         let registry = self.tools.clone();
-        let tools = self.race(registry.current_tools()).await?;
+        let (tools, offered) = self.race(registry.for_message()).await?;
+        self.offered = offered;
         let parent = self.leaf.clone();
         let message = OutgoingMessage::user(parent.clone(), content, tools);
         let result = self.exchange(conversation, message, None).await;
@@ -110,6 +112,37 @@ impl State {
             self.steer.hooked = None;
         }
         result
+    }
+
+    /// Use the current implementation of the name sent with the message. A tool that
+    /// temporarily stops offering itself can explain why (for example, a sign-in is due).
+    pub(super) async fn plan_call(
+        &mut self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        stats: &mut TurnStats,
+    ) -> Result<Option<Planned>, Stop> {
+        if let Some(tool) = self.tools.get(&call.name) {
+            return self.plan_client(call, tool, ctx, stats).await;
+        }
+        let Some(tool) = self.offered.get(&call.name) else {
+            self.decide_server(call, stats).await?;
+            return Ok(None);
+        };
+        if !tool.offered() {
+            return self.plan_client(call, tool, ctx, stats).await;
+        }
+        // The server replaced its list. Apply the call's usual rules and question,
+        // then report that this definition is no longer available.
+        if self.decide_client(call, tool, ctx, stats).await?.is_some() {
+            self.finish(
+                &call.id,
+                ToolStatus::Error,
+                Some(model_text::TOOL_GONE.to_owned()),
+                (Some(text::TOOL_GONE.to_owned()), false),
+            );
+        }
+        Ok(None)
     }
 
     /// The server took a user message: with it, the ones from the queue.

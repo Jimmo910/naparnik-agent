@@ -7,15 +7,17 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy_with};
 use naparnik_api::{OutgoingContent, OutgoingMessage, ToolStatus};
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::context_report::ContextSources;
 use naparnik_core::preamble::{PreambleFacts, build_preamble};
-use naparnik_core::protocol::{Event, Risk};
-use naparnik_core::tool::ToolRegistry;
+use naparnik_core::protocol::{ApprovalKind, Decision, Event, Op, Risk, ToolKind};
+use naparnik_core::tool::{SharedTools, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
+use serde_json::Value;
 
 /// Two names with the same first 73 characters, and what the model gets for them.
 const DAY: &str = "mcp__warehouse-reports__get_turnover_of_goods_by_warehouse_and_period_by_day";
@@ -135,6 +137,209 @@ async fn calls_by_short_names_reach_the_tools_with_the_real_ones() {
             ("c2", ToolStatus::Rejected),
             ("c3", ToolStatus::Ok)
         ]
+    );
+    h.finish().await;
+}
+
+async fn question(h: &mut Harness) -> Vec<Event> {
+    h.until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await
+}
+
+fn two_rounds(first: &[(&str, &str, &str)], calls: &[(&str, &str, &str)]) -> ScriptedBackend {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("u1", None)
+                .assistant_start("a1", "u1")
+                .assistant_final("a1", "u1", "", first, "tool_calls", None),
+        )
+        .expect_send(SseBuilder::new().assistant_final("a2", "a1", "", calls, "tool_calls", None))
+        .expect_send(SseBuilder::new().assistant_final("a3", "a2", "Done", &[], "stop", None))
+        .always_budget(Ok(budget()));
+    script
+}
+
+fn two_messages() -> ScriptedBackend {
+    let first = [("start", FITS, r#"{"must_ask":"start"}"#)];
+    let calls = [
+        ("d", DAY_SHORT, "{}"),
+        ("m", MONTH_SHORT, "{}"),
+        ("f", FITS, "{}"),
+    ];
+    let script = two_rounds(&first, &calls);
+    let next = [("new", DAY_SHORT, "{}")];
+    script
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("u2", Some("a3"))
+                .assistant_start("a4", "u2")
+                .assistant_final("a4", "u2", "", &next, "tool_calls", None),
+        )
+        .expect_send(SseBuilder::new().assistant_final("a5", "a4", "Done", &[], "stop", None));
+    script
+}
+
+/// A server publishes a new list between two rounds. The names sent with the user message
+/// still identify the client calls and their rules. A replacement is used right away.
+#[tokio::test]
+async fn the_tools_of_a_message_keep_their_names_and_rules_until_the_next_message() {
+    let shared = SharedTools::default();
+    let old = Log::default();
+    let tool = |name| Arc::new(FakeTool::new(name, Risk::Network, &old));
+    shared.replace("demo", vec![tool(DAY), tool(MONTH), tool(FITS)]);
+    let mut registry = ToolRegistry::new();
+    registry.share(shared.clone());
+    let rules = PermissionRules {
+        ask: vec![DAY.to_owned()],
+        deny: vec![MONTH.to_owned()],
+        ..PermissionRules::default()
+    };
+    let policy = policy_with(PermissionMode::FullAuto, rules);
+    let mut h = Harness::start(two_messages(), registry, policy, config()).await;
+    h.input("go");
+    let first = question(&mut h).await;
+    assert_eq!(offered(&h.sent()[0]), [DAY_SHORT, MONTH_SHORT, FITS]);
+    shared.replace("demo", vec![]);
+    let new = Log::default();
+    shared.replace(
+        "demo",
+        vec![Arc::new(FakeTool::new(FITS, Risk::Network, &new))],
+    );
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&first),
+        decision: Decision::Allow,
+    });
+    let asked = question(&mut h).await;
+    assert_eq!(called(&asked), [DAY, MONTH, FITS]);
+    assert!(asked.iter().any(|e| matches!(e, Event::ToolCallStarted {
+        name, kind: ToolKind::Client, ..
+    } if name == DAY)));
+    assert!(matches!(
+        asked.last(),
+        Some(Event::ApprovalRequested {
+            kind: ApprovalKind::Tool,
+            risk: Some(Risk::Network),
+            ..
+        })
+    ));
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&asked),
+        decision: Decision::Allow,
+    });
+    h.turn().await;
+    let sent = h.sent();
+    let OutgoingContent::ToolResults(results) = &sent[2].content else {
+        unreachable!()
+    };
+    assert_eq!(results[0].status, ToolStatus::Error);
+    assert!(
+        results[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("no longer available")
+    );
+    assert_eq!(results[1].status, ToolStatus::Rejected);
+    assert_eq!(results[2].status, ToolStatus::Ok);
+    assert_eq!(old.lines().len(), 2);
+    assert_eq!(new.lines().len(), 2);
+
+    // The short name is now itself the real name of a new tool.
+    shared.replace(
+        "demo",
+        vec![Arc::new(FakeTool::new(DAY_SHORT, Risk::Network, &new))],
+    );
+    h.input("next");
+    let events = h.turn().await;
+    assert_eq!(called(&events), [DAY_SHORT]);
+    assert_eq!(new.lines().len(), 4);
+    h.finish().await;
+}
+
+struct SignedIn(AtomicBool);
+
+#[async_trait::async_trait]
+impl Tool for SignedIn {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: DAY.into(),
+            description: "Report".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn offered(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
+        Risk::Network
+    }
+
+    fn summary(&self, _: &Value, _: &ToolContext) -> String {
+        DAY.into()
+    }
+
+    async fn run(&self, _: Value, _: &ToolContext) -> ToolOutput {
+        assert!(!self.offered());
+        ToolOutput::error("Sign in to use this tool")
+    }
+}
+
+#[tokio::test]
+async fn a_tool_waiting_for_sign_in_gives_its_own_answer() {
+    let shared = SharedTools::default();
+    let tool = Arc::new(SignedIn(AtomicBool::new(true)));
+    shared.replace("demo", vec![tool.clone()]);
+    let mut registry = ToolRegistry::new();
+    registry.share(shared);
+    let script = two_rounds(&[("s", "service_search", "{}")], &[("d", DAY_SHORT, "{}")]);
+    let mut h = Harness::start(
+        script,
+        registry,
+        common::policy(PermissionMode::Ask),
+        config(),
+    )
+    .await;
+    h.input("go");
+    let first = question(&mut h).await;
+    assert!(matches!(
+        first.last(),
+        Some(Event::ApprovalRequested {
+            kind: ApprovalKind::ServerTool,
+            ..
+        })
+    ));
+    tool.0.store(false, Ordering::Relaxed);
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&first),
+        decision: Decision::Deny { comment: None },
+    });
+    let asked = question(&mut h).await;
+    assert_eq!(started(&asked), [DAY]);
+    assert!(matches!(
+        asked.last(),
+        Some(Event::ApprovalRequested {
+            kind: ApprovalKind::Tool,
+            ..
+        })
+    ));
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&asked),
+        decision: Decision::Allow,
+    });
+    h.turn().await;
+    let sent = h.sent();
+    let OutgoingContent::ToolResults(results) = &sent[2].content else {
+        unreachable!()
+    };
+    assert_eq!(results[0].status, ToolStatus::Error);
+    assert_eq!(
+        results[0].content.as_deref(),
+        Some("Sign in to use this tool")
     );
     h.finish().await;
 }
