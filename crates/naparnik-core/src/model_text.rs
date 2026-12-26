@@ -457,6 +457,8 @@ pub(crate) fn plan_note(explanation: Option<&str>, items: &[crate::protocol::Pla
 // ---- Results of refused and closed calls (`refusal.rs`, `engine.rs`).
 pub(crate) const INTERRUPTED: &str = "Interrupted by the user";
 pub(crate) const NOT_STARTED: &str = "The call was not run because the turn was interrupted";
+pub(crate) const APPROVAL_REFUSED: &str =
+    "The call was not run because the service refused the approval request";
 pub(crate) const PLAN_LEFT: &str =
     "The user did not approve the plan and stopped the turn. The mode is still plan";
 pub(crate) const NON_INTERACTIVE: &str =

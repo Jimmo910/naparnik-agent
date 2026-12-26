@@ -1,7 +1,8 @@
 //! `accepted` or `rejected` for a call of one of the server's own tools.
 
-use naparnik_api::{ToolCall, ToolStatus};
+use naparnik_api::{ApiError, ToolCall, ToolStatus};
 
+use super::recover::Sent;
 use super::{State, Stop, ToolQuestion, TurnStats, server_summary};
 use crate::protocol::{ApprovalKind, Decision, Event, ToolKind};
 use crate::refusal::Note;
@@ -9,6 +10,20 @@ use crate::server_tools::decision::Decision as ServerDecision;
 use crate::{model_text, server_tools, text};
 
 impl State {
+    /// These HTTP refusals precede execution. A lost connection or a server error is ambiguous.
+    pub(super) fn check_approval_refusal(&mut self, sent: &Sent, error: &ApiError) {
+        if matches!(error.status(), Some(401..=403 | 422)) {
+            for id in sent.accepted_under(self.leaf.as_ref()) {
+                self.finish(
+                    &id,
+                    ToolStatus::Rejected,
+                    Some(model_text::APPROVAL_REFUSED.to_owned()),
+                    (Some(text::APPROVAL_REFUSED.to_owned()), false),
+                );
+            }
+        }
+    }
+
     pub(super) async fn decide_server(
         &mut self,
         call: &ToolCall,
