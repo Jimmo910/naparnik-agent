@@ -276,6 +276,8 @@ pub fn approval_preview_cut(n: usize) -> String {
 pub const APPROVAL_PROMPT: &str = "Разрешить? [y] да  [a] всегда  [n] нет: ";
 /// Before the rule "always" saves for a call that names files.
 pub const APPROVAL_ALWAYS_FOR: &str = "Да, всегда для";
+pub const APPROVAL_AGENT_SERVER_TOOL: &str =
+    "Да, разрешить инструмент до конца работы этого агента";
 /// Without "always".
 pub const APPROVAL_PROMPT_ONCE: &str = "Разрешить? [y] да  [n] нет: ";
 pub const APPROVAL_UNSANDBOXED: &str = "запуск без песочницы:";

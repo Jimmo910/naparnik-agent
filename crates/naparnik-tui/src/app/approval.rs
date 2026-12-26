@@ -728,12 +728,22 @@ mod tests {
         assert!(!once.choices().contains(&Choice::Always));
         assert!(!shown(&once).contains("всегда"));
         assert_eq!(once.handle_key(key(KeyCode::Char('a'))), Outcome::Open);
-        let forwarded = server
-            .clone()
-            .about_agent(Some(AgentQuestion::Other))
-            .always_for(Some("search".into()));
-        assert!(!forwarded.choices().contains(&Choice::Always));
+        let forwarded = server.clone().about_agent(Some(AgentQuestion::Other));
+        let mut once = forwarded.clone().always_for(None);
+        assert!(!once.choices().contains(&Choice::Always));
+        assert_eq!(once.handle_key(key(KeyCode::Char('a'))), Outcome::Open);
+        let mut forwarded = forwarded.always_for(Some("search".into()));
+        assert!(forwarded.choices().contains(&Choice::Always));
         assert!(forwarded.choices().contains(&Choice::FinishAgent));
+        assert!(shown(&forwarded).contains("search до конца работы этого агента (a)"));
+        let narrow = forwarded.lines(40, Theme::default(), 20);
+        let labels: String = narrow.iter().map(ToString::to_string).collect();
+        let labels = labels.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(labels.contains("search до конца работы этого агента (a)"));
+        assert_eq!(
+            forwarded.handle_key(key(KeyCode::Char('a'))),
+            Outcome::Decided(Decision::AllowAlways)
+        );
         let server = server.always_for(Some("search".into()));
         assert_eq!(server.always.as_deref(), Some("search в этой сессии"));
         assert!(server.choices().contains(&Choice::Always));

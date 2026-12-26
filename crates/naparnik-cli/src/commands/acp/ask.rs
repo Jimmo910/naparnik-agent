@@ -177,11 +177,16 @@ fn yes_no(kind: ApprovalKind) -> (&'static str, &'static str) {
 
 /// What "always" covers.
 fn always_name(kind: ApprovalKind, rule: Option<&str>, agent: Option<AgentQuestion>) -> String {
+    if kind == ApprovalKind::ServerTool {
+        return match agent {
+            Some(_) => crate::text::APPROVAL_AGENT_SERVER_TOOL.to_owned(),
+            None => text::ALWAYS_SERVER_TOOL.to_owned(),
+        };
+    }
     if let Some(label) = agent.and_then(AgentQuestion::always_label) {
         return label.to_owned();
     }
     match rule {
-        _ if kind == ApprovalKind::ServerTool => text::ALWAYS_SERVER_TOOL.to_owned(),
         Some(rule) => format!("{}: {}", text::ALWAYS, sanitize(rule)),
         None => text::ALWAYS.to_owned(),
     }
@@ -348,7 +353,14 @@ mod tests {
         assert_eq!(kinds(&once), [ONCE, REJECT]);
         let other = Some(AgentQuestion::Other);
         let forwarded = approval_of(ApprovalKind::ServerTool, Some("srv"), other);
-        assert_eq!(kinds(&forwarded), [ONCE, REJECT, REJECT]);
+        assert_eq!(kinds(&forwarded), [ONCE, ALWAYS, REJECT, REJECT]);
+        assert_eq!(
+            forwarded.choices[1].name,
+            crate::text::APPROVAL_AGENT_SERVER_TOOL
+        );
+        assert_eq!(decided(&forwarded, Some(&select(1))), Decision::AllowAlways);
+        let once = approval_of(ApprovalKind::ServerTool, None, other);
+        assert_eq!(kinds(&once), [ONCE, REJECT, REJECT]);
         let server = approval_of(ApprovalKind::ServerTool, Some("srv"), None);
         assert_eq!(kinds(&server), [ONCE, ALWAYS, REJECT]);
         assert_eq!(server.choices[1].name, text::ALWAYS_SERVER_TOOL);

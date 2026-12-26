@@ -9,14 +9,19 @@ use crate::app::lines::{wrap_all, wrap_words};
 use crate::text;
 
 impl ApprovalPrompt {
-    /// What "всегда" saves for a tool. A server tool is remembered only for this session.
+    /// A server tool is remembered by the session or by the agent that asked.
     #[must_use]
     pub fn always_for(mut self, always: Option<String>) -> Self {
         self.always = match self.kind {
             ApprovalKind::Tool => always,
-            ApprovalKind::ServerTool if self.agent.is_none() => always.map(|name| {
+            ApprovalKind::ServerTool => always.map(|name| {
                 let name = server_tools::display_name(&name);
-                format!("{name} {}", text::APPROVAL_THIS_SESSION)
+                let scope = if self.agent.is_some() {
+                    text::APPROVAL_THIS_AGENT
+                } else {
+                    text::APPROVAL_THIS_SESSION
+                };
+                format!("{name} {scope}")
             }),
             _ => None,
         };
@@ -28,7 +33,9 @@ impl ApprovalPrompt {
         if choice != Choice::Always {
             return vec![label];
         }
-        if self.agents_always().is_some() {
+        if self.agents_always().is_some()
+            || (self.kind == ApprovalKind::ServerTool && self.agent.is_some())
+        {
             return wrap_words(&label, width);
         }
         if !matches!(self.risk, Some(Risk::ReadOnly | Risk::Edit)) {
