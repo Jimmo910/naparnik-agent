@@ -1282,16 +1282,33 @@ fn a_later_key_continues_the_draft_even_without_a_tick() {
     assert_eq!(app.input.text(), "a\nb");
 }
 
-/// Without a paste marker a pause before Enter ends the burst, even after many characters.
+/// At the limit an isolated newline looks just like a deliberate Enter.
+/// Pin that boundary even after a tick has marked the paste.
 #[test]
-fn a_pause_before_enter_restores_normal_submission() {
-    for ms in [20, 49, 50, 200] {
-        for line in ["plain", "one\ntwo\nthree", "/exit", "!echo x"] {
+fn enter_in_the_next_pass_depends_on_the_run_and_the_gap() {
+    for ms in [0, 7, 8, 20, 49, 50, 200] {
+        for line in [
+            "абв",
+            "абвг",
+            "plain",
+            "one\ntwo\nthree",
+            "/exit",
+            "!echo x",
+        ] {
             let mut app = app(80);
             paste_keys(&mut app, line);
             advance(Duration::from_millis(ms));
+            assert!(tick_now(&mut app).is_empty());
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             let fx = app.handle(AppInput::Key(enter, now()));
+            let limit = if line == "абв" { 8 } else { 50 };
+            if ms < limit {
+                assert!(fx.is_empty(), "{line:?}, {ms} ms: {fx:?}");
+                advance(Duration::from_secs(1));
+                assert!(tick_now(&mut app).is_empty());
+                assert_eq!(app.input.text(), format!("{line}\n"));
+                continue;
+            }
             let expected = match line {
                 "/exit" => AppEffect::Quit,
                 "!echo x" => AppEffect::SendOp(Op::UserCommand {
@@ -1305,7 +1322,69 @@ fn a_pause_before_enter_restores_normal_submission() {
 }
 
 #[test]
-fn enter_after_ordinary_typing_sends_immediately() {
+fn a_fast_run_can_span_passes_but_slow_typing_does_not_count() {
+    for ms in [7, 8, 10, 25, 26, 40] {
+        let mut app = app(80);
+        let keys = ['a', 'b', 'c', 'd'].map(KeyCode::Char);
+        assert!(burst(&mut app, &keys, Duration::from_millis(ms)).is_empty());
+        let fx = burst(&mut app, &[KeyCode::Enter], Duration::from_millis(49));
+        if ms <= 25 {
+            assert!(fx.is_empty());
+            assert_eq!(app.input.text(), "abcd\n");
+        } else {
+            // Outside the fast run the same Enter is ordinary submission.
+            assert_eq!(
+                fx.last().unwrap(),
+                r#"op {"type":"user_input","text":"abcd"}"#
+            );
+        }
+    }
+}
+
+#[test]
+fn short_fragments_keep_the_longer_enter_window_until_a_pause() {
+    for part in ["\n", "\n}", "ab", "}"] {
+        let mut app = app(80);
+        paste_keys(&mut app, "Текст");
+        for piece in [part, "\n"] {
+            advance(Duration::from_millis(20));
+            assert!(tick_now(&mut app).is_empty());
+            paste_keys(&mut app, piece);
+        }
+        assert_eq!(app.input.text(), format!("Текст{part}\n"));
+        advance(Duration::from_millis(50));
+        paste_keys(&mut app, "x");
+        let fx = burst(&mut app, &[KeyCode::Enter], BURST_GAP);
+        assert!(!fx.is_empty());
+        assert!(app.input.is_empty());
+    }
+}
+
+#[test]
+fn a_terminal_typing_a_command_every_ten_ms_does_not_run_it() {
+    for line in ["/exit", "!echo x"] {
+        let mut app = app(80);
+        for code in line.chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            advance(Duration::from_millis(10));
+            assert!(tick_now(&mut app).is_empty());
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(app.handle(AppInput::Key(key, now())).is_empty());
+        }
+        assert_eq!(app.input.text(), format!("{line}\n"));
+    }
+}
+
+#[test]
+fn a_second_newline_after_a_fast_line_keeps_the_blank_line() {
+    let mut app = app(80);
+    paste_keys(&mut app, "first\n");
+    advance(Duration::from_millis(49));
+    paste_keys(&mut app, "\n");
+    assert_eq!(app.input.text(), "first\n\n");
+}
+
+#[test]
+fn enter_after_ordinary_typing_sends_on_the_first_press() {
     let mut app = app(80);
     type_text(&mut app, "hello");
     let fx = burst(&mut app, &[KeyCode::Enter], Duration::from_millis(100));
