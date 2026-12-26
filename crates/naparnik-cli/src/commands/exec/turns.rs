@@ -1,6 +1,8 @@
 //! The turns of one run: the task, and with `--output-schema` the requests to repair the answer.
 //! A repair is a turn without tools ([`Op::Conclude`]).
 
+use std::io::Write as _;
+
 use anyhow::bail;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::{Event, Op};
@@ -91,6 +93,11 @@ impl Turns {
             tokio::select! {
                 event = session.handle.events.recv() => {
                     let Some(event) = event else {
+                        // Shutdown during session_start ends the engine without a turn event.
+                        if self.interrupted && !started {
+                            let _ = writeln!(std::io::stderr(), "{}", text::INTERRUPTED);
+                            return Ok((Outcome::Interrupted, None));
+                        }
                         out.error(text::ENGINE_GONE);
                         return Ok((Outcome::Failed, None));
                     };
@@ -106,14 +113,11 @@ impl Turns {
                     if self.interrupted {
                         exit_now(leave, interrupts).await;
                     }
-                    self.interrupted = true;
-                    let _ = session.handle.ops.send(Op::Interrupt);
-                    if !started {
-                        // A session_start hook can consume the first interrupt while the
-                        // task is queued. The engine polls ops before its first request.
-                        // Without a hook the idle engine ignores the extra interrupt.
-                        let _ = session.handle.ops.send(Op::Interrupt);
-                    }
+                    // An interrupt can end just the session_start hook. Shutdown also
+                    // prevents the engine taking the queued task. Keep draining events
+                    // in case the turn has already started and created a conversation.
+                    let op = if started { Op::Interrupt } else { Op::Shutdown };
+                    self.interrupted = session.handle.ops.send(op).is_ok();
                 }
             }
         }
