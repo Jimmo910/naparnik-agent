@@ -341,7 +341,7 @@ impl Tool for ApplyAgentPatch {
     fn preview(&self, args: &Value, _ctx: &ToolContext) -> Option<String> {
         let record = self.record(args).filter(|record| !record.applied)?;
         let diff = std::fs::read(&record.patch).ok()?;
-        Some(String::from_utf8_lossy(&diff).into_owned())
+        Some(crate::patch_text::decode(&diff))
     }
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
@@ -404,6 +404,35 @@ mod tests {
     use naparnik_tools::git_settings::SettingsError;
 
     use super::*;
+
+    #[test]
+    fn preview_of_a_saved_patch_keeps_windows_1251_letters_distinct() {
+        use naparnik_core::sandbox::CommandSandbox;
+        use naparnik_tools::worktree::{Change, Patch};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sandbox = Arc::new(CommandSandbox::off());
+        let store = Store::new(root, "session", root, root, sandbox);
+        std::fs::create_dir_all(super::super::store::dir_of(root, "session")).unwrap();
+        let patch = Patch {
+            bytes: b"--- a/m.bsl\n+++ b/m.bsl\n@@ -1 +1 @@\n-// \xc0\r\n+// \xc1\r\n".to_vec(),
+            files: vec![Change {
+                path: "m.bsl".into(),
+                added: None,
+                removed: None,
+            }],
+            submodules: Vec::new(),
+            litter: Default::default(),
+            ignored: Default::default(),
+        };
+        let saved = store.save(&patch, false, root).unwrap();
+        let tool = ApplyAgentPatch(Arc::new(store), Arc::default());
+        let ctx = ToolContext::new(root.into(), root.into());
+        let shown = tool.preview(&json!({"agent": saved.agent}), &ctx).unwrap();
+        assert!(shown.ends_with("-// А\r\n+// Б\r\n"), "{shown}");
+        assert_eq!(saved.checked_bytes().unwrap(), patch.bytes);
+    }
 
     #[tokio::test]
     async fn concurrent_and_late_requests_are_refused_before_any_write() {

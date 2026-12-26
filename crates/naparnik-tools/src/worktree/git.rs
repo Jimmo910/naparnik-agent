@@ -342,7 +342,7 @@ impl<'a> Git<'a> {
             return Err(Error::Unreadable(dirs));
         }
         if output.status.success()
-            && args.first() == Some(&"status")
+            && args.contains(&"status")
             && let Some(error) = denied_file(&output.stderr)
         {
             return Err(error);

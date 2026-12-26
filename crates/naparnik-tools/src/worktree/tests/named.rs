@@ -533,6 +533,28 @@ async fn an_interrupted_start_leaves_nothing() {
 }
 
 #[tokio::test]
+async fn a_timed_out_check_after_interruption_keeps_the_copy_until_restart() {
+    let repo = Repo::new();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    let file = copy.root().join("other");
+    let mark = repo.parent.join(".fix.making");
+    let stop = async {
+        while !copy.root().join(".git").is_file() {
+            tokio::task::yield_now().await;
+        }
+        // A prefix of the tracked file would pass the check and be removed.
+        fs::write(&file, "orig").unwrap();
+    };
+    let made = copy.make_with_limit(stop, Duration::ZERO).await;
+    assert!(matches!(made, Err(Error::Cancelled)));
+    assert!(mark.is_file() && repo.has_branch());
+    assert_eq!(fs::read(&file).unwrap(), b"orig");
+    let again = repo.named(&repo.root).await;
+    assert!(!again.exists() && !mark.exists());
+    assert_eq!(fs::read(file).unwrap(), b"original\n");
+}
+
+#[tokio::test]
 async fn an_interruption_keeps_an_edit_to_a_tracked_file() {
     let repo = Repo::new();
     let copy = repo.look(&repo.root, "fix").await.unwrap();
@@ -575,6 +597,28 @@ async fn a_checkout_interrupted_mid_file_frees_the_name() {
         assert_eq!(fs::read(root.join("other")).unwrap(), b"original\n");
         assert!(root.join("src dir/code").is_file());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn changing_only_the_execute_bit_keeps_the_unfinished_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let (root, mark) = repo.half_made();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    let file = root.join("other");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o744)).unwrap();
+    assert!(matches!(
+        copy.make(pending()).await,
+        Err(Error::Unfinished(_))
+    ));
+    git(&root, &["config", "core.filemode", "false"]);
+    let found = repo.look(&repo.root, "fix").await;
+    assert!(matches!(found, Err(Error::Unfinished(_))));
+    assert!(mark.is_file());
+    assert_eq!(fs::read(&file).unwrap(), b"original\n");
+    assert_ne!(file.metadata().unwrap().permissions().mode() & 0o100, 0);
 }
 
 #[tokio::test]
