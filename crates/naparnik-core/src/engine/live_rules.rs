@@ -129,7 +129,13 @@ impl State {
         let Some(rules) = rules.filter(|_| status == ToolStatus::Ok) else {
             return (content, screen);
         };
-        let below = rules.for_call(call_id);
+        let read = self.pending.as_ref().is_some_and(|pending| {
+            pending
+                .calls
+                .iter()
+                .any(|call| call.id == call_id && call.name == "read_file")
+        });
+        let below = rules.for_call(call_id, read.then_some(content.as_str()));
         for warning in below.warnings {
             self.warn(warning);
         }
