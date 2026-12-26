@@ -10,14 +10,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use common::{Harness, Log, ROOT, config, policy};
+use common::{Harness, Log, ROOT, budget, config, policy};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::engine::{SkillToolCall, SkillToolResults};
 use naparnik_core::permissions::Confirmations;
-use naparnik_core::protocol::{Op, Risk};
+use naparnik_core::protocol::{Event, Op, Risk};
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
-use naparnik_testkit::ScriptedBackend;
+use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use serde_json::{Value, json};
+use tokio::sync::{Barrier, mpsc};
+use tokio_util::sync::CancellationToken;
 
 /// A tool that reads (or, with `risk: Edit`, writes) the `path` argument and answers
 /// `<repeat> x "text of <path>"`; it logs every run.
@@ -25,6 +27,7 @@ struct PathTool {
     name: &'static str,
     risk: Risk,
     log: Log,
+    blocked: Option<mpsc::UnboundedSender<CancellationToken>>,
 }
 
 fn path_of(args: &Value) -> PathBuf {
@@ -62,10 +65,15 @@ impl Tool for PathTool {
         args.get("must_ask")?.as_str().map(str::to_owned)
     }
 
-    async fn run(&self, args: Value, _: &ToolContext) -> ToolOutput {
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let path = path_of(&args);
         self.log
             .push(format!("run {} {}", self.name, path.display()));
+        if let Some(started) = &self.blocked {
+            started.send(ctx.cancel.clone()).unwrap();
+            // A read that cannot itself observe cancellation.
+            Barrier::new(2).wait().await;
+        }
         let repeat = usize::try_from(args["repeat"].as_u64().unwrap_or(1)).unwrap();
         ToolOutput::ok(format!("text of {}", path.display()).repeat(repeat))
     }
@@ -79,6 +87,7 @@ fn tools(log: &Log) -> ToolRegistry {
                 name,
                 risk,
                 log: log.clone(),
+                blocked: None,
             }))
             .unwrap();
     }
@@ -94,6 +103,41 @@ fn read(path: &str) -> SkillToolCall {
 
 fn refused(results: &SkillToolResults, i: usize) -> bool {
     results.results[i].contains("was not run") && results.results[i].contains("read_file")
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_skill_cancels_the_read_and_frees_the_engine() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(SseBuilder::answer("u1", "a1", "Ок."))
+        .always_budget(Ok(budget()));
+    let (started, mut tokens) = mpsc::unbounded_channel();
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(PathTool {
+            name: "read_file",
+            risk: Risk::ReadOnly,
+            log: Log::default(),
+            blocked: Some(started),
+        }))
+        .unwrap();
+    let mut h = Harness::start(script, registry, policy(PermissionMode::Ask), config()).await;
+    let calls = vec![
+        read(&format!("{ROOT}/a.txt")),
+        read(&format!("{ROOT}/b.txt")),
+    ];
+    let token = tokio::select! {
+        answer = h.engine.skill_tools.run(calls) => panic!("unexpected answer: {answer:?}"),
+        token = tokens.recv() => token.unwrap(),
+    };
+    // The losing run future is gone. The barrier is still closed.
+    h.input("дальше");
+    assert_eq!(h.next().await, Event::TurnStarted);
+    assert!(token.is_cancelled());
+    assert!(tokens.try_recv().is_err(), "the second read never starts");
+    h.turn().await;
+    h.finish().await;
 }
 
 /// `full-auto` with confirmations off reads outside the project without a question; after

@@ -1,5 +1,5 @@
 //! `/rewind` in the line dialogue: a numbered list of messages, a numbered list of what goes
-//! back, and one question about files something else has changed. An empty answer cancels.
+//! back, and separate questions about conflicts and other projects. An empty answer cancels.
 
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
@@ -29,7 +29,8 @@ impl Repl {
             return Ok(());
         };
         let message = points[index].message;
-        match rewind::offer(self.session.journal_path.as_deref(), message).await {
+        let journal = self.session.journal_path.as_deref();
+        match rewind::offer(journal, message, &self.ctx.config.project_root).await {
             Ok(offer) => self.rewind_to(&offer).await,
             Err(e) => {
                 failed(&e);
@@ -46,19 +47,18 @@ impl Repl {
             return Ok(());
         };
         let choice = choices[index];
-        let mut overwrite = false;
+        let (mut overwrite, mut outside) = (false, false);
         if offer.asks(choice) {
-            print_lines(&offer.conflict_lines());
-            let Some(answer) = self.rewind_answer(text::REWIND_OVERWRITE).await else {
-                return Ok(());
-            };
-            let Some(yes) = parse_yes_no(&answer) else {
-                println!("{}", text::REWIND_CANCELLED);
+            let Some(yes) = self.confirm_files(&offer.conflict_lines()).await else {
                 return Ok(());
             };
             overwrite = yes;
+            let Some(yes) = self.confirm_files(&offer.outside_lines(overwrite)).await else {
+                return Ok(());
+            };
+            outside = yes;
         }
-        self.send(offer.request(choice, overwrite))?;
+        self.send(offer.request(choice, overwrite, outside))?;
         self.wait(|e| matches!(e, Event::Notice { .. })).await?;
         if choice.conversation() {
             // The user takes over: the goal would go on at once from the place gone back to.
@@ -68,6 +68,19 @@ impl Repl {
             self.conversation = offer.point.place.conversation();
         }
         Ok(())
+    }
+
+    async fn confirm_files(&mut self, lines: &[String]) -> Option<bool> {
+        if lines.is_empty() {
+            return Some(false);
+        }
+        print_lines(lines);
+        let answer = self.rewind_answer(text::REWIND_OVERWRITE).await?;
+        let yes = parse_yes_no(&answer);
+        if yes.is_none() {
+            println!("{}", text::REWIND_CANCELLED);
+        }
+        yes
     }
 
     /// Shows a numbered list and asks for a number; `None`: cancelled.

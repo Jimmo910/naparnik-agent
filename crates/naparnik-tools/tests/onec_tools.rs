@@ -141,6 +141,91 @@ async fn metadata_list_is_the_same_in_both_formats() {
     );
 }
 
+fn write_edt(root: &Path, configuration: &str) {
+    fs::copy(
+        onec_fixtures().join("edt/DemoConfig/.project"),
+        root.join(".project"),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/Configuration")).unwrap();
+    fs::write(
+        root.join("src/Configuration/Configuration.mdo"),
+        configuration,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn metadata_list_reads_properties_past_the_first_16_kib() {
+    let gap = "\n ".repeat(9000);
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("Catalogs")).unwrap();
+    fs::write(
+        dir.path().join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><Catalog>Лист</Catalog>\
+         </ChildObjects></Configuration></MetaDataObject>",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Catalogs/Лист.xml"),
+        format!(
+            "<MetaDataObject><Catalog><Properties><Name>Лист</Name>{gap}\
+             <Synonym><item><lang>ru</lang><content>Цветная бумага</content></item></Synonym>\
+             </Properties></Catalog></MetaDataObject>"
+        ),
+    )
+    .unwrap();
+    let (ctx, roots) = project(dir.path());
+    let args = json!({"pattern": "бумага"});
+    let list = ok(&MetadataList::new(roots), &ctx, args).await;
+    assert_eq!(object_lines(&list), ["Справочник.Лист \"Цветная бумага\""]);
+
+    let dir = tempfile::tempdir().unwrap();
+    write_edt(
+        dir.path(),
+        "<Configuration><catalogs>Catalog.Лист</catalogs></Configuration>",
+    );
+    fs::create_dir_all(dir.path().join("src/Catalogs/Лист")).unwrap();
+    fs::write(
+        dir.path().join("src/Catalogs/Лист/Лист.mdo"),
+        format!(
+            "<Catalog><name>Лист</name>{gap}<objectBelonging>Adopted</objectBelonging></Catalog>"
+        ),
+    )
+    .unwrap();
+    let (ctx, roots) = project(dir.path());
+    let list = ok(&MetadataList::new(roots), &ctx, json!({})).await;
+    assert_eq!(
+        object_lines(&list),
+        ["Справочник.Лист [adopted into the extension]"]
+    );
+}
+
+#[tokio::test]
+async fn edt_languages_are_listed_and_opened_from_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    write_edt(
+        dir.path(),
+        "<Configuration><name>Пример</name>\
+         <languages><name>Первый</name></languages>\
+         <languages><name>Второй</name><synonym><key>ru</key><value>Язык примера</value>\
+         </synonym></languages></Configuration>",
+    );
+    let (ctx, roots) = project(dir.path());
+    let args = json!({"kind": "Language", "pattern": "ПРИМЕРА"});
+    let list = ok(&MetadataList::new(roots.clone()), &ctx, args).await;
+    assert_eq!(object_lines(&list), ["Язык.Второй \"Язык примера\""]);
+    let tool = MetadataObject::new(roots);
+    let text = ok(&tool, &ctx, json!({"name": "Язык.второй"})).await;
+    assert!(text.starts_with("Язык.Второй \"Язык примера\"\n"), "{text}");
+    assert!(
+        text.ends_with("; file src/Configuration/Configuration.mdo"),
+        "{text}"
+    );
+    let missing = run(&tool, &ctx, json!({"name": "Язык.Третий"})).await;
+    assert_eq!(missing.status, ToolOutcome::Error);
+}
+
 #[tokio::test]
 async fn metadata_object_is_the_same_in_both_formats() {
     let (cctx, croots) = configurator();
@@ -151,6 +236,7 @@ async fn metadata_object_is_the_same_in_both_formats() {
         "Документ.ЗаказКлиента",
         "ОбщийМодуль.ОбщегоНазначенияСервер",
         "Роль.Администратор",
+        "Язык.Русский",
     ] {
         let c = logical(&croots, &cctx, name);
         let e = logical(&eroots, &ectx, name);

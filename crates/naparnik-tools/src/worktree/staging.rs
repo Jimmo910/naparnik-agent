@@ -2,7 +2,7 @@
 mod model_text;
 
 use super::git::{Git, failure};
-use super::{Error, Result, fields};
+use super::{Change, Error, Result, fields, utf8};
 use std::collections::HashMap;
 use std::process::Output;
 
@@ -44,6 +44,22 @@ impl Directories {
         let names: Vec<_> = self.shown.iter().map(|s| format!("{s:?}")).collect();
         names.join(", ")
     }
+}
+
+/// One NUL-delimited entry of the staged diff's numstat output.
+pub(super) fn change(record: &[u8]) -> Result<Change> {
+    let mut parts = utf8(record)?.splitn(3, '\t');
+    let invalid = || Error::Git("invalid numstat".into());
+    let mut count = || match parts.next() {
+        Some("-") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(|_| invalid()),
+        None => Err(invalid()),
+    };
+    Ok(Change {
+        added: count()?,
+        removed: count()?,
+        path: parts.next().ok_or_else(invalid)?.to_owned(),
+    })
 }
 
 pub(super) fn skipped_directory(stderr: &[u8]) -> bool {

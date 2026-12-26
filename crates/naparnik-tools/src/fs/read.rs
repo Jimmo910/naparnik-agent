@@ -107,33 +107,23 @@ fn read_file(
     cut_pdf: bool,
 ) -> Result<String, ToolOutput> {
     let abs = ctx.resolve(Path::new(path));
-    let (decoded, meta) = if cut_pdf {
+    let (decoded, record) = if cut_pdf {
         read_cut_pdf(ctx, &abs, path)?
     } else {
         read_decoded(ctx, &abs, path)?
     };
-    let canonical =
-        fs::canonicalize(&abs).map_err(|e| ToolOutput::error(model_text::io_failed(path, &e)))?;
-    ctx.read_tracker.record(
-        &canonical,
-        ReadRecord {
-            mtime: meta.modified().ok(),
-            len: meta.len(),
-            encoding: decoded.encoding,
-            bom: decoded.bom,
-            line_ending: decoded.line_ending,
-        },
-    );
-
     let lines = split_lines(&decoded.text);
     let total = lines.len();
+    let start = offset.unwrap_or(1).max(1);
+    if total > 0 && start > total {
+        return Err(ToolOutput::error(model_text::offset_past_end(start, total)));
+    }
+    let canonical =
+        fs::canonicalize(&abs).map_err(|e| ToolOutput::error(model_text::io_failed(path, &e)))?;
+    ctx.read_tracker.record(&canonical, record);
     let budget = ctx.limits.max_output_chars;
     if total == 0 {
         return Ok(first_chars(model_text::EMPTY_FILE, budget).to_owned());
-    }
-    let start = offset.unwrap_or(1).max(1);
-    if start > total {
-        return Err(ToolOutput::error(model_text::offset_past_end(start, total)));
     }
     let limit = limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
     let note = if cut_pdf {
@@ -150,7 +140,7 @@ fn read_cut_pdf(
     ctx: &ToolContext,
     abs: &Path,
     path: &str,
-) -> Result<(Decoded, fs::Metadata), ToolOutput> {
+) -> Result<(Decoded, ReadRecord), ToolOutput> {
     read_decoded(ctx, abs, path)
         .ok()
         .filter(|(decoded, _)| !decoded.text.contains('\0'))
@@ -247,7 +237,7 @@ pub(crate) fn read_decoded(
     ctx: &ToolContext,
     abs: &Path,
     path: &str,
-) -> Result<(Decoded, fs::Metadata), ToolOutput> {
+) -> Result<(Decoded, ReadRecord), ToolOutput> {
     // Checked before opening: opening a FIFO would block until a writer appears.
     let before = fs::metadata(abs).map_err(|e| match e.kind() {
         ErrorKind::NotFound => missing_file(ctx, path),
@@ -269,11 +259,12 @@ fn decode_file(
     abs: &Path,
     path: &str,
     max: u64,
-) -> Result<(Decoded, fs::Metadata), String> {
+) -> Result<(Decoded, ReadRecord), String> {
     check_readable(before, path, max)?;
     let (bytes, meta) = read_bytes(abs, path, max, model_text::too_large)?;
     let decoded = decode(&bytes).map_err(|Binary| model_text::binary(path))?;
-    Ok((decoded, meta))
+    let form = (decoded.encoding, decoded.bom, decoded.line_ending);
+    Ok((decoded, ReadRecord::new(&meta, &bytes, form)))
 }
 
 /// The bytes of the regular file `abs`, at most `max`; `too_large` words the refusal (the path,

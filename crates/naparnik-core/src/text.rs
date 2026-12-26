@@ -105,7 +105,10 @@ pub(crate) const RULE_UNBALANCED: &str =
 pub(crate) const RULE_EMPTY_PATTERN: &str = "пустой образец в скобках правила";
 // Engine (`engine.rs`, `refusal.rs`): how refused and closed calls look on the screen (the model
 // gets the English texts of `model_text.rs`) and notices for the user.
+// Keep INTERRUPTED, NOT_STARTED and CLOSED_BEFORE_INPUT distinct and stable for journal replay.
 pub(crate) const INTERRUPTED: &str = "Прервано пользователем";
+pub(crate) const NOT_STARTED: &str = "Ход прерван до запуска инструмента";
+pub(crate) const APPROVAL_REFUSED: &str = "Сервис отклонил разрешение на вызов инструмента";
 pub(crate) const NON_INTERACTIVE: &str = "запуск без интерфейса: действие не разрешено режимом";
 pub(crate) const USER_DENIED: &str = "Пользователь отказал в выполнении этого вызова";
 pub(crate) const CLOSED_BEFORE_INPUT: &str =
@@ -308,19 +311,22 @@ pub(crate) fn journal_failed(error: &str) -> String {
     format!("журнал сеанса не записан, запись журнала отключена: {error}")
 }
 
-/// A warning when the server refused the closing of the calls restored on resume.
+/// The calls may already be closed after a resume or a timeout.
 pub(crate) fn restored_calls_dropped(error: &str) -> String {
     format!(
-        "сервер не принял закрытие незавершённых вызовов из сохранённого сеанса (видимо, они уже \
-         закрыты); вызовы отброшены: {error}"
+        "сервер не принял результаты. Возможно, вызовы уже закрыты. Напарник больше не \
+         будет отправлять эти результаты ({error})"
     )
 }
 
-/// A notice when the calls could not be closed after an interrupt.
-pub(crate) fn close_failed(error: &str) -> String {
-    format!(
-        "не удалось закрыть прерванные вызовы, они будут закрыты перед следующим сообщением: {error}"
-    )
+/// Only results still pending will be sent again.
+pub(crate) fn close_failed(error: &str, pending: bool) -> String {
+    let message = if pending {
+        "сервер не подтвердил приём результатов. Перед следующим сообщением Напарник отправит их ещё раз"
+    } else {
+        "ответ сервера пришёл не полностью. Напарник не будет отправлять результаты повторно"
+    };
+    format!("{message} ({error})")
 }
 
 // Saving settings (`config/persist.rs`).

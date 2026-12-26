@@ -1,5 +1,5 @@
 //! `/rewind` and Esc twice on an empty idle field: the list of the user's messages, then what
-//! goes back, then one question about files something else has changed. Like the `/resume` list
+//! goes back, then questions about conflicts and other projects. Like the `/resume` list
 //! it has the keyboard while it is open; Esc closes it at any step and nothing is changed.
 
 #[cfg(test)]
@@ -13,7 +13,8 @@ use naparnik_core::named_files;
 use naparnik_core::rewind::{Choice, Offer};
 use ratatui::text::{Line, Span};
 
-use super::lines::truncate;
+use super::approval::Scroll;
+use super::lines::{truncate, wrap_all};
 use super::resume::{Move, move_selection, pick_rows};
 use super::{ANSWER_DELAY, App, AppEffect, DOUBLE_PRESS};
 use crate::host::{HostRequest, RewindEntry};
@@ -31,6 +32,7 @@ pub(super) struct Rewind {
 struct Dialog {
     step: Step,
     selected: usize,
+    paths: Scroll,
     /// Enter held down on the step before does not answer this one: when it was last seen.
     enter: Option<Instant>,
     /// Text was pasted or typed in a burst: Enter chooses nothing until an arrow does.
@@ -62,6 +64,8 @@ enum Step {
     What(Box<Offer>, Vec<Choice>),
     /// The files something else has changed: leave them (first) or overwrite them.
     Conflicts(Box<Offer>, Choice),
+    /// Outside the active project. The last field keeps the answer about conflicts.
+    Outside(Box<Offer>, Choice, bool),
 }
 
 impl Step {
@@ -74,6 +78,7 @@ impl Step {
                 format!("{} {}", text::REWIND_TO, sanitize(&words.join(" ")))
             }
             Self::Conflicts(offer, _) => offer.conflict_lines().join("\n"),
+            Self::Outside(offer, _, overwrite) => offer.outside_lines(*overwrite).join("\n"),
         }
     }
 
@@ -85,7 +90,7 @@ impl Step {
                 .map(|(n, entry)| format!("{}. {}", n + 1, sanitize(&entry.label)))
                 .collect(),
             Self::What(_, choices) => choices.iter().map(|c| c.label().to_owned()).collect(),
-            Self::Conflicts(..) => [text::REWIND_LEAVE, text::REWIND_OVERWRITE]
+            Self::Conflicts(..) | Self::Outside(..) => [text::REWIND_LEAVE, text::REWIND_OVERWRITE]
                 .map(str::to_owned)
                 .into(),
         }
@@ -94,7 +99,7 @@ impl Step {
     fn notes(&self) -> Vec<String> {
         match self {
             Self::What(offer, _) => offer.notes(),
-            Self::Messages(_) | Self::Conflicts(..) => Vec::new(),
+            Self::Messages(_) | Self::Conflicts(..) | Self::Outside(..) => Vec::new(),
         }
     }
 }
@@ -116,6 +121,7 @@ impl Rewind {
         self.dialog = Some(Dialog {
             step,
             selected: 0,
+            paths: Scroll::default(),
             enter: now,
             text_refused: false,
         });
@@ -128,7 +134,7 @@ impl Rewind {
         }
     }
 
-    pub(super) fn lines(&self, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    pub(super) fn lines(&self, width: u16, theme: Theme, room: usize) -> Vec<Line<'static>> {
         let Some(dialog) = &self.dialog else {
             return Vec::new();
         };
@@ -138,6 +144,16 @@ impl Rewind {
             .lines()
             .map(|line| Line::from(Span::styled(sanitize(line).into_owned(), theme.bold())))
             .collect();
+        if matches!(step, Step::Conflicts(..) | Step::Outside(..)) {
+            // Both choices and the keys stay in view while the paths scroll.
+            let fixed = 3 + usize::from(dialog.text_refused);
+            out = dialog.paths.scrolled(
+                wrap_all(out, width),
+                room.saturating_sub(fixed),
+                theme,
+                text::asked_scroll,
+            );
+        }
         out.extend(pick_rows(&step.rows(), dialog.selected, theme));
         let dim = |line: &str| Line::from(Span::styled(sanitize(line).into_owned(), theme.dim()));
         out.extend(step.notes().iter().map(|note| dim(note)));
@@ -220,7 +236,7 @@ impl App {
             self.rewind.close();
             return;
         }
-        if dialog.drops(key, burst) {
+        if dialog.drops(key, burst) || dialog.paths.key(key) {
             return;
         }
         if key.code == KeyCode::Enter {
@@ -251,15 +267,34 @@ impl App {
                 let Some(choice) = choices.get(selected).copied() else {
                     return;
                 };
-                if offer.asks(choice) {
+                if choice.files() && !offer.plan.conflicts.is_empty() {
                     self.rewind.open(Step::Conflicts(offer, choice), Some(at));
                 } else {
-                    self.send_rewind(&offer, choice, false, fx);
+                    self.after_conflicts(offer, choice, false, at, fx);
                 }
             }
             Step::Conflicts(offer, choice) => {
-                self.send_rewind(&offer, choice, selected == 1, fx);
+                self.after_conflicts(offer, choice, selected == 1, at, fx);
             }
+            Step::Outside(offer, choice, overwrite) => {
+                self.send_rewind(&offer, choice, overwrite, selected == 1, fx);
+            }
+        }
+    }
+
+    fn after_conflicts(
+        &mut self,
+        offer: Box<Offer>,
+        choice: Choice,
+        overwrite: bool,
+        at: Instant,
+        fx: &mut Vec<AppEffect>,
+    ) {
+        if choice.files() && !offer.outside_lines(overwrite).is_empty() {
+            self.rewind
+                .open(Step::Outside(offer, choice, overwrite), Some(at));
+        } else {
+            self.send_rewind(&offer, choice, overwrite, false, fx);
         }
     }
 
@@ -268,9 +303,10 @@ impl App {
         offer: &Offer,
         choice: Choice,
         overwrite: bool,
+        outside: bool,
         fx: &mut Vec<AppEffect>,
     ) {
-        fx.push(AppEffect::SendOp(offer.request(choice, overwrite)));
+        fx.push(AppEffect::SendOp(offer.request(choice, overwrite, outside)));
         if !choice.conversation() {
             return;
         }

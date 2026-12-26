@@ -99,6 +99,8 @@ impl fmt::Display for DenyReason {
 pub(crate) enum Note {
     /// The user interrupted the turn.
     Interrupted,
+    /// The turn ended before execution or sending an approval.
+    NotStarted,
     /// The user left the question about a plan without approving it.
     PlanLeft,
     /// `exec`: the mode would ask, and nobody can answer.
@@ -121,6 +123,7 @@ impl Note {
     pub(crate) fn model(self) -> &'static str {
         match self {
             Self::Interrupted => model_text::INTERRUPTED,
+            Self::NotStarted => model_text::NOT_STARTED,
             Self::PlanLeft => model_text::PLAN_LEFT,
             Self::NonInteractive => model_text::NON_INTERACTIVE,
             Self::UserDenied => model_text::USER_DENIED,
@@ -135,6 +138,7 @@ impl Note {
     pub(crate) fn screen(self) -> &'static str {
         match self {
             Self::Interrupted => text::INTERRUPTED,
+            Self::NotStarted => text::NOT_STARTED,
             Self::PlanLeft => crate::user_question::text::PLAN_LEFT,
             Self::NonInteractive => text::NON_INTERACTIVE,
             Self::UserDenied => text::USER_DENIED,
@@ -202,6 +206,7 @@ mod tests {
         );
         for note in [
             Note::Interrupted,
+            Note::NotStarted,
             Note::PlanLeft,
             Note::NonInteractive,
             Note::UserDenied,

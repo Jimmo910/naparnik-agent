@@ -3,20 +3,47 @@
 //! conversation, once. Results of tool calls cannot go there, the calls they answer are not in it:
 //! the turn ends, and the next message starts the new conversation.
 
+pub(super) mod model_text;
 mod text;
 
 use std::sync::Arc;
 
-use naparnik_api::{ApiError, ErrorKind};
+use naparnik_api::{ApiError, ErrorKind, ToolStatus};
 
-use super::{State, Stop, already_closed};
+use super::{State, Stop};
 use crate::protocol::{Event, Op};
 use crate::refusal::Note;
+use crate::session::UnconfirmedCall;
 use crate::text::restored_calls_dropped;
 
 /// The answer to a request of a conversation says that there is no such conversation.
 pub(super) fn is_gone(error: &ApiError) -> bool {
     error.status() == Some(404) && error.kind() == ErrorKind::NotFound
+}
+
+/// Key, tariff, quota and access refusals apply across conversations.
+pub(super) fn account_refusal(error: &ApiError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::Unauthorized
+            | ErrorKind::BudgetExceeded
+            | ErrorKind::NoActiveTariff
+            | ErrorKind::AccessDenied
+    )
+}
+
+/// Repeating this body cannot help with a permanent client error, including 413.
+/// Keep results for temporary failures and problems with the key or conversation.
+fn permanent_refusal(error: &ApiError) -> bool {
+    let Some(status @ 400..=499) = error.status() else {
+        return false;
+    };
+    !matches!(status, 401..=404 | 408 | 409 | 423 | 429)
+        && !account_refusal(error)
+        && !matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::RateLimited | ErrorKind::Server
+        )
 }
 
 impl State {
@@ -57,12 +84,12 @@ impl State {
         };
         if self.pending.is_some() {
             match self.close_pending(Note::NewInput).await {
-                Err(Stop::Api(e))
-                    if self.pending.as_ref().is_some_and(|p| p.restored) && already_closed(&e) =>
-                {
-                    self.reported.closed(self.pending.take());
-                    self.partial.clear();
-                    self.warn(restored_calls_dropped(&e.to_string()));
+                Err(Stop::Api(e)) if permanent_refusal(&e) => self.drop_refused_calls(&e),
+                Err(Stop::Api(e)) if self.pending.is_some() && !is_gone(&e) => {
+                    let suggest_new =
+                        !matches!(e.status(), Some(401..=403)) && !account_refusal(&e);
+                    self.warn(text::waiting(suggest_new));
+                    return Err(Stop::Api(e));
                 }
                 other => other?,
             }
@@ -73,12 +100,69 @@ impl State {
         Ok(conversation)
     }
 
+    /// The service will mark unanswered calls ignored. Tell the model which ones had
+    /// results, even if the question itself has to be sent again later.
+    fn drop_refused_calls(&mut self, error: &ApiError) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let mut warning = if pending.restored {
+            restored_calls_dropped(&error.to_string())
+        } else {
+            text::refused(&error.to_string())
+        };
+        let from = self.commit_results();
+        if let Some(missing) = self.unconfirmed_warning(from) {
+            warning.push(' ');
+            warning.push_str(&missing);
+        }
+        // The model may never have received the file contents in these results.
+        self.config.read_tracker.clear();
+        self.partial.clear();
+        self.warn(warning);
+    }
+
+    /// Replace pending calls with the note in the same journal state. Even a closing
+    /// committed at HTTP headers can be interrupted before the first echo. Earlier
+    /// batches stay outside this batch's range, even if a call id is reused.
+    pub(super) fn commit_results(&mut self) -> usize {
+        let from = self.steer.refused.len();
+        let Some(pending) = self.pending.take() else {
+            return from;
+        };
+        for call in &pending.calls {
+            let uncertain = pending.uncertain.contains(&call.id);
+            let ran = self.partial.get(&call.id).is_some_and(|r| {
+                matches!(
+                    r.status,
+                    ToolStatus::Ok | ToolStatus::Error | ToolStatus::Timeout
+                )
+            });
+            if ran || uncertain {
+                self.steer.refused.push(UnconfirmedCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    detail: model_text::detail(call),
+                    uncertain,
+                });
+            }
+        }
+        self.reported.closed(Some(pending));
+        from
+    }
+
+    pub(super) fn unconfirmed_warning(&self, from: usize) -> Option<String> {
+        let missing = self.steer.refused.get(from..)?;
+        (!missing.is_empty()).then(|| text::unconfirmed(missing))
+    }
+
     async fn open_conversation(&mut self) -> Result<String, Stop> {
         let backend = Arc::clone(&self.backend);
         let params = self.conversation_params();
         let created = self
             .race(async move { backend.create_conversation(&params).await })
             .await??;
+        self.config.resume = None;
         self.conversation = Some(created.clone());
         self.leaf = None;
         self.pending = None;

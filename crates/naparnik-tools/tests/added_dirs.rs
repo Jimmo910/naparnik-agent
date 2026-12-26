@@ -88,6 +88,7 @@ impl Session {
         });
         config.rules = Some(Arc::new(live));
         config.resume = extra.map(|extra_dirs| ResumeState {
+            context: Default::default(),
             conversation_uuid: "conv-1".into(),
             leaf_uuid: Some("a0".into()),
             pending_calls: Vec::new(),
@@ -189,9 +190,111 @@ fn calls(script: &ScriptedBackend, n: usize, tool: &str, args: &serde_json::Valu
         )
         .expect_send(
             SseBuilder::new()
+                .tool_message(&results, &first, &id, tool, "ok", None)
                 .assistant_start(&second, &results)
                 .assistant_final(&second, &results, "Готово.", &[], "stop", None),
         );
+}
+
+#[tokio::test]
+async fn reading_nested_rules_in_full_and_in_part() {
+    for partial in [false, true] {
+        let script = ScriptedBackend::new();
+        script.expect_create("conv-1");
+        let mut args = json!({"path": "sub/AGENTS.md"});
+        if partial {
+            args["limit"] = json!(1);
+        }
+        calls(&script, 1, "read_file", &args);
+        let mut session = Session::start(script, None, false);
+        let rules = "SUB-RULES\nsecond rule";
+        write(&session.base.join("proj/sub/AGENTS.md"), rules);
+        session.turn("прочитай правила").await;
+        let (status, content) = session.result(1);
+        assert_eq!(status, ToolStatus::Ok);
+        assert!(content.starts_with("1\tSUB-RULES\n"), "{content}");
+        if partial {
+            assert!(!content.contains("2\tsecond rule"), "{content}");
+            assert!(content.contains(rules), "{content}");
+        } else {
+            assert_eq!(content.matches("SUB-RULES").count(), 1, "{content}");
+            assert!(content.contains("2\tsecond rule"), "{content}");
+            assert!(content.contains("Apply lines 1-2 of the output above to this directory."));
+        }
+        session.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_batch_cut_keeps_nested_rules_and_every_line_they_refer_to() {
+    for path in ["sub/a.txt", "sub/AGENTS.md"] {
+        let ids: Vec<_> = (0..12).map(|i| format!("read-{i}")).collect();
+        let first = json!({"path": path}).to_string();
+        let other = r#"{"path":"large.txt"}"#;
+        let calls: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let args = if i == 0 { first.as_str() } else { other };
+                (id.as_str(), "read_file", args)
+            })
+            .collect();
+        let mut reply = SseBuilder::new();
+        let mut parent = "a1".to_owned();
+        for id in &ids {
+            let uuid = format!("echo-{id}");
+            reply = reply.tool_message(&uuid, &parent, id, "read_file", "ok", None);
+            parent = uuid;
+        }
+        let script = ScriptedBackend::new();
+        script
+            .expect_create("conv-1")
+            .expect_send(
+                SseBuilder::new()
+                    .user_echo("u1", None)
+                    .assistant_start("a1", "u1")
+                    .assistant_final("a1", "u1", "", &calls, "tool_calls", None),
+            )
+            .expect_send(reply.assistant_start("a2", &parent).assistant_final(
+                "a2",
+                &parent,
+                "Done",
+                &[],
+                "stop",
+                None,
+            ));
+        let mut session = Session::start(script, None, false);
+        let line = "Я".repeat(1400);
+        let rules = [line.as_str(); 20].join("\n");
+        write(&session.base.join("proj/sub/AGENTS.md"), &rules);
+        write(&session.base.join("proj/large.txt"), &rules);
+        write(
+            &session.base.join("proj/sub/a.txt"),
+            &rules.replace('Я', "Ф"),
+        );
+        session.turn("read").await;
+        let sent = session.script.sent();
+        assert!(serde_json::to_vec(&sent[1].1).unwrap().len() <= 512 * 1024);
+        let OutgoingContent::ToolResults(results) = &sent[1].1.content else {
+            panic!("expected tool results")
+        };
+        assert_eq!(results.len(), ids.len());
+        assert!(results[1].content.as_deref().unwrap().contains("truncated"));
+        let first = results[0].content.as_deref().unwrap();
+        assert!(first.contains("project instructions of the directory"));
+        if path == "sub/AGENTS.md" {
+            assert!(first.contains("Apply lines 1-20 of the output above"));
+            let numbered = (1..=20)
+                .map(|n| format!("{n}\t{line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(first.starts_with(&numbered));
+        } else {
+            assert!(first.contains("truncated"));
+            assert!(first.ends_with(&rules));
+        }
+        session.stop().await;
+    }
 }
 
 #[tokio::test]

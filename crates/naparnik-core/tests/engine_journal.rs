@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use common::{FakeTool, Harness, Log, budget, config, policy, registry};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::protocol::{Decision, Event, Op, Risk};
-use naparnik_core::session::{JournalSink, PendingCall, SessionState};
+use naparnik_core::session::{JournalSink, PendingCall, SessionState, UnconfirmedCall};
 use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +93,7 @@ fn state(
     SessionState {
         conversation_uuid: conversation.map(str::to_owned),
         leaf_uuid: leaf.map(str::to_owned),
+        unconfirmed_calls: Vec::new(),
         pending_calls: pending
             .iter()
             .map(|(id, name)| PendingCall {
@@ -302,7 +303,7 @@ async fn wait_for_state(sink: &RecordingSink, expected: &SessionState) {
 
 /// One `read_file` round whose answer stream delivers `answer` and then hangs (the model
 /// thinks); the state line must already be `expected`. The turn is then interrupted.
-async fn state_while_the_model_thinks(answer: ScriptedStream, expected: SessionState) {
+async fn state_while_the_model_thinks(answer: ScriptedStream, mut expected: SessionState) {
     let script = ScriptedBackend::new();
     script
         .expect_create("conv-1")
@@ -330,18 +331,42 @@ async fn state_while_the_model_thinks(answer: ScriptedStream, expected: SessionS
     h.input("читай");
     h.until(|e| matches!(e, Event::ToolCallFinished { .. }))
         .await;
+    // The pending state was already written before the tool ran. Check it after headers.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while h.script.open_streams() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     wait_for_state(&sink, &expected).await;
     h.send(Op::Interrupt);
     assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+    if !expected.pending_calls.is_empty() {
+        expected.pending_calls.clear();
+        expected.unconfirmed_calls.push(UnconfirmedCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            detail: Some("a.txt".into()),
+            uncertain: false,
+        });
+    }
+    wait_for_state(&sink, &expected).await;
+    assert_eq!(h.sent().len(), 2, "no closing after the interrupt");
     h.finish().await;
 }
 
 #[tokio::test]
-async fn the_state_is_saved_as_soon_as_the_results_are_accepted() {
-    // No packet yet: the calls are answered, the leaf is still the assistant message.
+async fn before_the_first_event_results_stay_pending_until_interrupted() {
     state_while_the_model_thinks(
         ScriptedStream::new(Vec::<u8>::new()),
-        state(Some("conv-1"), Some("a1"), &[], false, PermissionMode::Ask),
+        state(
+            Some("conv-1"),
+            Some("a1"),
+            &[("c1", "read_file")],
+            false,
+            PermissionMode::Ask,
+        ),
     )
     .await;
 }

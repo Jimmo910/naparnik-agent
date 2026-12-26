@@ -269,6 +269,20 @@ impl<'a> Git<'a> {
         }
     }
 
+    /// Only a negative answer from `exists` means there is no log. A failed probe
+    /// must never allow cleanup of a checkout that may have commits of its own.
+    pub(super) async fn reflog(&self, name: &str) -> Result<Vec<u8>> {
+        let probe = self
+            .launch(&["reflog", "exists", name], Stdio::null())
+            .await?;
+        if probe.status.code() == Some(1) && probe.stderr.is_empty() {
+            return Err(Error::NoReflog);
+        }
+        self.stdout(probe)?;
+        let args = ["reflog", "show", "--no-show-signature", "--format=%H", name];
+        self.run(&args).await
+    }
+
     /// The error of a Git that has said `stderr`. Only while it looks for the repository itself does it
     /// refuse one.
     fn failure(&self, stderr: &[u8]) -> Error {
@@ -285,6 +299,14 @@ impl<'a> Git<'a> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let result = self.patch_command(bytes, step).await;
+        match step {
+            Step::Apply => result.map_err(|cause| Error::ApplyFailed(Box::new(cause))),
+            _ => result,
+        }
+    }
+
+    async fn patch_command(&self, bytes: &[u8], step: Step) -> Result<()> {
         let options: &[&str] = match step {
             Step::Check => &["--check"],
             Step::Apply => &[],
@@ -292,20 +314,26 @@ impl<'a> Git<'a> {
         };
         let mut args = vec!["apply", "--binary", "--whitespace=nowarn"];
         args.extend(options);
-        self.fed(&args, bytes)
-            .await
-            .map(|_| ())
-            .map_err(|err| match (err, step) {
-                (cause, Step::Apply) => Error::ApplyFailed(Box::new(cause)),
-                (Error::Git(message), Step::Check) => Error::Conflict(message),
-                (Error::Git(message), Step::Verify) => Error::Partial(message),
-                (other, _) => other,
-            })
+        let output = self.launch(&args, input(bytes)?).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let cause = if output.stderr.is_empty() {
+            Error::Git(output.status.to_string())
+        } else {
+            self.failure(&output.stderr)
+        };
+        // Only exit code 1 from a check says that the patch does not fit.
+        Err(match (output.status.code(), step, cause) {
+            (Some(1), Step::Check, Error::Git(message)) => Error::Conflict(message),
+            (Some(1), Step::Verify, Error::Git(message)) => Error::Partial(message),
+            (_, _, other) => other,
+        })
     }
 
     /// A directory can disappear as Git walks the tree. Retry once with the same index
     /// and judge only the last attempt.
-    async fn walk_output(&self, args: &[&str]) -> Result<Output> {
+    pub(super) async fn walk_output(&self, args: &[&str]) -> Result<Output> {
         let output = self.launch(args, Stdio::null()).await?;
         if output.status.success() && super::staging::skipped_directory(&output.stderr) {
             return self.launch(args, Stdio::null()).await;
@@ -328,7 +356,7 @@ impl<'a> Git<'a> {
             return Err(Error::Unreadable(dirs));
         }
         if output.status.success()
-            && args.first() == Some(&"status")
+            && args.contains(&"status")
             && let Some(error) = denied_file(&output.stderr)
         {
             return Err(error);

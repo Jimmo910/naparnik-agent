@@ -1,4 +1,7 @@
-//! `edit_file` and `write_file`: read-before-write, encoding-preserving, atomic.
+//! `edit_file` and `write_file`: read-before-write, encoding-preserving, atomic replacement.
+
+mod create;
+mod diff;
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -13,15 +16,16 @@ use serde_json::{Value, json};
 use similar::TextDiff;
 
 use super::encoding::{Decoded, Unmappable, decode, encode, restore_line_endings, to_lf};
-use super::{
-    MAX_DIFF_LINES, args, blocking, missing_for_edit, split_lines, summary_of, write_access,
-};
+use super::{args, blocking, missing_for_edit, split_lines, summary_of, write_access};
 use crate::model_text;
+use diff::{new_file_diff, unified_diff, write_diff};
 
 /// Most lines of the closest fragment shown when `old_string` is not found.
 const MAX_FRAGMENT_LINES: usize = 20;
 /// Work budget (characters compared) for the closest-fragment search.
 const FRAGMENT_BUDGET: usize = 20_000_000;
+/// Limit on the replacement result in UTF-8, allowing for expansion from Windows-1251.
+const MAX_EDIT_MIB: usize = 32;
 
 /// The tracker entry for `canonical`, if the file is unchanged since it was read.
 fn fresh_record(
@@ -35,14 +39,14 @@ fn fresh_record(
     }
 }
 
-/// Writes `bytes` to `target` through a temporary file in the same directory and a rename.
-/// `permissions` are applied to the new file (the old file's, so the mode survives an edit);
-/// `None`: there is no old file.
+/// Replace by rename or publish a new file without clobbering another writer.
+/// `planned` is the metadata from the read, or `None` for a new file.
+/// `false` means the existing file no longer matches the plan.
 fn atomic_write(
     target: &Path,
     bytes: &[u8],
-    permissions: Option<fs::Permissions>,
-) -> std::io::Result<()> {
+    planned: Option<&fs::Metadata>,
+) -> std::io::Result<bool> {
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -50,20 +54,29 @@ fn atomic_write(
     let mut builder = tempfile::Builder::new();
     builder.prefix(".naparnik-").suffix(".tmp");
     // Until the old mode is set, the copy of an old file stays private (0600).
-    let mut tmp = if permissions.is_none() {
+    let mut tmp = if planned.is_none() {
         temporary_for_a_new_file(&builder, dir)?
     } else {
         builder.tempfile_in(dir)?
     };
-    // No fsync: the rename alone keeps readers from seeing a half-written file, and an fsync per
-    // edit costs seconds on a busy disk.
+    // No fsync: a rename alone publishes the complete file on systems supporting it.
     tmp.write_all(bytes)?;
-    if let Some(perms) = permissions {
-        tmp.as_file().set_permissions(perms)?;
+    let Some(old) = planned else {
+        return create::persist(tmp, target, bytes);
+    };
+    tmp.as_file().set_permissions(old.permissions())?;
+    if !still_current(target, old) {
+        return Ok(false);
     }
-    // On failure the temporary file is removed when `tmp` (inside the error) drops.
     tmp.persist(target).map_err(|e| e.error)?;
-    Ok(())
+    Ok(true)
+}
+
+fn still_current(target: &Path, old: &fs::Metadata) -> bool {
+    let (Ok(now), Ok(time)) = (fs::symlink_metadata(target), old.modified()) else {
+        return false;
+    };
+    now.is_file() && now.len() == old.len() && now.modified().ok() == Some(time)
 }
 
 /// The temporary file of a file that does not exist yet, opened the way any program creates a
@@ -107,7 +120,11 @@ fn encode_for(
     form: (TextEncoding, bool, LineEnding),
     old: Option<&Decoded>,
 ) -> Result<Vec<u8>, String> {
-    let (encoding, bom, line_ending) = form;
+    let (encoding, bom, recorded) = form;
+    // A previous edit may have removed all lines with the old majority ending.
+    let line_ending = old
+        .filter(|file| !file.line_ends.is_empty())
+        .map_or(recorded, |file| file.line_ending);
     match old {
         Some(old) if old.mixed_endings() => {
             let raw = restore_line_endings(&old.text, &old.line_ends, new_text, line_ending);
@@ -125,47 +142,21 @@ fn write_and_track(
     canonical: &Path,
     new_text: &str,
     form: (TextEncoding, bool, LineEnding),
-    permissions: Option<fs::Permissions>,
+    planned: Option<&fs::Metadata>,
     old: Option<&Decoded>,
 ) -> Result<(), String> {
-    let (encoding, bom, line_ending) = form;
     let bytes = encode_for(new_text, form, old)?;
-    atomic_write(canonical, &bytes, permissions).map_err(|e| model_text::write_failed(path, &e))?;
+    let saved =
+        atomic_write(canonical, &bytes, planned).map_err(|e| model_text::write_failed(path, &e))?;
+    if !saved {
+        return Err(model_text::STALE.to_owned());
+    }
     // The sandbox's cached secrets scan no longer describes the project.
     ctx.sandbox.files_changed();
     let meta = fs::metadata(canonical).map_err(|e| model_text::io_failed(path, &e))?;
-    ctx.read_tracker.record(
-        canonical,
-        ReadRecord {
-            mtime: meta.modified().ok(),
-            len: meta.len(),
-            encoding,
-            bom,
-            line_ending,
-        },
-    );
+    ctx.read_tracker
+        .record_write(canonical, ReadRecord::new(&meta, &bytes, form));
     Ok(())
-}
-
-/// A unified diff of two `\n` texts, capped at [`MAX_DIFF_LINES`].
-fn unified_diff(name: &str, old: &str, new: &str) -> String {
-    let diff = TextDiff::from_lines(old, new);
-    let full = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{name}"), &format!("b/{name}"))
-        .to_string();
-    if full.is_empty() {
-        return model_text::NO_CHANGES.to_owned();
-    }
-    let lines: Vec<&str> = full.lines().collect();
-    if lines.len() <= MAX_DIFF_LINES {
-        return full.trim_end_matches('\n').to_owned();
-    }
-    let mut out = lines[..MAX_DIFF_LINES].join("\n");
-    out.push('\n');
-    out.push_str(&model_text::diff_cut(lines.len() - MAX_DIFF_LINES));
-    out
 }
 
 /// Similarity of two lines, leading and trailing whitespace ignored, in `0.0..=1.0`.
@@ -286,15 +277,31 @@ impl Tool for EditFile {
 
 /// An edit checked and computed, not written yet.
 struct EditPlan {
-    canonical: PathBuf,
-    meta: fs::Metadata,
-    record: ReadRecord,
-    old: Decoded,
+    file: Existing,
     new_text: String,
     count: usize,
 }
 
-impl EditPlan {
+impl Existing {
+    /// Apply the requested form to the plan and tell the preview whether the BOM is new.
+    fn add_bom(&mut self, requested: bool) -> bool {
+        let add = requested && self.record.encoding == TextEncoding::Utf8 && !self.record.bom;
+        self.record.bom |= add;
+        add
+    }
+
+    fn write(&self, ctx: &ToolContext, path: &str, content: &str) -> Result<(), String> {
+        write_and_track(
+            ctx,
+            path,
+            &self.canonical,
+            content,
+            self.form(),
+            Some(&self.meta),
+            Some(&self.old),
+        )
+    }
+
     fn form(&self) -> (TextEncoding, bool, LineEnding) {
         (
             self.record.encoding,
@@ -308,32 +315,22 @@ impl EditPlan {
 /// `explain`: a missing `old_string` is explained with the closest fragment of the file (for
 /// the model; a preview, which only needs to know the edit fails, skips that search).
 fn plan_edit(ctx: &ToolContext, args: &EditArgs, explain: bool) -> Result<EditPlan, ToolOutput> {
-    let path = args.path.as_str();
-    let abs = ctx.resolve(Path::new(path));
-    let meta = fs::metadata(&abs).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => missing_for_edit(ctx, path),
-        _ => ToolOutput::error(model_text::io_failed(path, &e)),
-    })?;
-    plan_replacement(ctx, args, explain, &abs, meta).map_err(ToolOutput::error)
+    let WritePlan::Existing(file) = plan_write(ctx, &args.path).map_err(ToolOutput::error)? else {
+        return Err(missing_for_edit(ctx, &args.path));
+    };
+    plan_replacement(args, explain, *file).map_err(ToolOutput::error)
 }
 
-/// [`plan_edit`] of the file `abs` that is there.
-fn plan_replacement(
-    ctx: &ToolContext,
-    args: &EditArgs,
-    explain: bool,
-    abs: &Path,
-    meta: fs::Metadata,
-) -> Result<EditPlan, String> {
+/// Size in bytes before encoding, computed before allocating the replacement or its preview.
+fn replacement_size(len: usize, args: &EditArgs, count: usize) -> Option<usize> {
+    let kept = len.checked_sub(count.checked_mul(args.old.len())?)?;
+    kept.checked_add(count.checked_mul(args.new.len())?)
+}
+
+/// [`plan_edit`] of a file that is there.
+fn plan_replacement(args: &EditArgs, explain: bool, file: Existing) -> Result<EditPlan, String> {
     let path = args.path.as_str();
-    if meta.is_dir() {
-        return Err(model_text::is_a_dir(path));
-    }
-    let canonical = fs::canonicalize(abs).map_err(|e| model_text::io_failed(path, &e))?;
-    let record = fresh_record(ctx, &canonical, &meta)?;
-    let bytes = fs::read(&canonical).map_err(|e| model_text::io_failed(path, &e))?;
-    let decoded = decode_for_change(&bytes, path)?;
-    let old_text = decoded.text.as_str();
+    let old_text = file.old.text.as_str();
 
     let count = old_text.matches(args.old.as_str()).count();
     if count == 0 {
@@ -359,16 +356,13 @@ fn plan_replacement(
     if count > 1 && !args.replace_all {
         return Err(model_text::many_matches(count));
     }
-    let new_text = if args.replace_all {
-        old_text.replace(args.old.as_str(), &args.new)
-    } else {
-        old_text.replacen(args.old.as_str(), &args.new, 1)
-    };
+    let size = replacement_size(old_text.len(), args, count);
+    if size.is_none_or(|n| n > MAX_EDIT_MIB * 1024 * 1024) {
+        return Err(model_text::edit_too_large(MAX_EDIT_MIB));
+    }
+    let new_text = old_text.replace(args.old.as_str(), &args.new);
     Ok(EditPlan {
-        canonical,
-        meta,
-        record,
-        old: decoded,
+        file,
         new_text,
         count,
     })
@@ -377,29 +371,22 @@ fn plan_replacement(
 fn edit_file(ctx: &ToolContext, args: &EditArgs) -> Result<(String, String), ToolOutput> {
     let path = args.path.as_str();
     let plan = plan_edit(ctx, args, true)?;
-    write_and_track(
-        ctx,
-        path,
-        &plan.canonical,
-        &plan.new_text,
-        plan.form(),
-        Some(plan.meta.permissions()),
-        Some(&plan.old),
-    )
-    .map_err(ToolOutput::error)?;
+    plan.file
+        .write(ctx, path, &plan.new_text)
+        .map_err(ToolOutput::error)?;
     let name = super::display_path(Path::new(path), ctx);
     Ok((
         model_text::edited(path, plan.count),
-        unified_diff(&name, &plan.old.text, &plan.new_text),
+        unified_diff(&name, &plan.file.old.text, &plan.new_text),
     ))
 }
 
 /// The diff `edit_file` would write, if it would succeed.
 fn preview_edit(ctx: &ToolContext, args: &EditArgs) -> Option<String> {
     let plan = plan_edit(ctx, args, false).ok()?;
-    encode_for(&plan.new_text, plan.form(), Some(&plan.old)).ok()?;
+    encode_for(&plan.new_text, plan.file.form(), Some(&plan.file.old)).ok()?;
     let name = super::display_path(Path::new(&args.path), ctx);
-    Some(unified_diff(&name, &plan.old.text, &plan.new_text))
+    Some(unified_diff(&name, &plan.file.old.text, &plan.new_text))
 }
 
 /// `write_file(path, content)`.
@@ -475,7 +462,7 @@ fn canonical_new(abs: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
-/// An existing file `write_file` replaces, read before and unchanged since.
+/// A file read before and unchanged since, for both kinds of edits.
 struct Existing {
     canonical: PathBuf,
     meta: fs::Metadata,
@@ -500,6 +487,9 @@ fn plan_write(ctx: &ToolContext, path: &str) -> Result<WritePlan, String> {
             let canonical = fs::canonicalize(&abs).map_err(|e| model_text::io_failed(path, &e))?;
             let record = fresh_record(ctx, &canonical, &meta)?;
             let bytes = fs::read(&canonical).map_err(|e| model_text::io_failed(path, &e))?;
+            if ReadRecord::digest(&bytes) != record.sha256 {
+                return Err(model_text::STALE.to_owned());
+            }
             let old = decode_for_change(&bytes, path)?;
             Ok(WritePlan::Existing(Box::new(Existing {
                 canonical,
@@ -514,27 +504,32 @@ fn plan_write(ctx: &ToolContext, path: &str) -> Result<WritePlan, String> {
 }
 
 fn write_file(ctx: &ToolContext, path: &str, content: &str) -> Result<(String, String), String> {
+    apply_write(ctx, path, content, plan_write(ctx, path)?)
+}
+
+/// A leading U+FEFF specifies the UTF-8 BOM. Other encodings keep their original form.
+fn write_content(content: &str) -> (&str, bool) {
+    match content.strip_prefix('\u{feff}') {
+        Some(text) => (text, true),
+        None => (content, false),
+    }
+}
+
+fn apply_write(
+    ctx: &ToolContext,
+    path: &str,
+    content: &str,
+    plan: WritePlan,
+) -> Result<(String, String), String> {
     let name = super::display_path(Path::new(path), ctx);
-    match plan_write(ctx, path)? {
-        WritePlan::Existing(file) => {
-            let Existing {
-                canonical,
-                meta,
-                record,
-                old,
-            } = *file;
-            write_and_track(
-                ctx,
-                path,
-                &canonical,
-                content,
-                (record.encoding, record.bom, record.line_ending),
-                Some(meta.permissions()),
-                Some(&old),
-            )?;
+    let (content, bom) = write_content(content);
+    match plan {
+        WritePlan::Existing(mut file) => {
+            let added = file.add_bom(bom);
+            file.write(ctx, path, content)?;
             Ok((
                 model_text::rewritten(path),
-                unified_diff(&name, &old.text, content),
+                write_diff(&name, &file.old.text, content, added),
             ))
         }
         WritePlan::New => {
@@ -545,11 +540,14 @@ fn write_file(ctx: &ToolContext, path: &str, content: &str) -> Result<(String, S
                 path,
                 &canonical,
                 content,
-                (TextEncoding::Utf8, false, LineEnding::Lf),
+                (TextEncoding::Utf8, bom, LineEnding::Lf),
                 None,
                 None,
             )?;
-            Ok((model_text::created(path), unified_diff(&name, "", content)))
+            Ok((
+                model_text::created(path),
+                new_file_diff(&name, content, bom),
+            ))
         }
     }
 }
@@ -557,22 +555,19 @@ fn write_file(ctx: &ToolContext, path: &str, content: &str) -> Result<(String, S
 /// The diff `write_file` would write, if it would succeed (a new file: no directory is made).
 fn preview_write(ctx: &ToolContext, path: &str, content: &str) -> Option<String> {
     let name = super::display_path(Path::new(path), ctx);
-    let old = match plan_write(ctx, path).ok()? {
-        WritePlan::Existing(file) => {
-            let form = (
-                file.record.encoding,
-                file.record.bom,
-                file.record.line_ending,
-            );
-            encode_for(content, form, Some(&file.old)).ok()?;
-            file.old.text
+    let (content, bom) = write_content(content);
+    let (old, added) = match plan_write(ctx, path).ok()? {
+        WritePlan::Existing(mut file) => {
+            let added = file.add_bom(bom);
+            encode_for(content, file.form(), Some(&file.old)).ok()?;
+            (file.old.text, added)
         }
         WritePlan::New => {
             ctx.resolve(Path::new(path)).file_name()?;
-            String::new()
+            return Some(new_file_diff(&name, content, bom));
         }
     };
-    Some(unified_diff(&name, &old, content))
+    Some(write_diff(&name, &old, content, added))
 }
 
 #[cfg(test)]
@@ -582,6 +577,46 @@ mod tests {
     thread_local! {
         /// Calls of [`closest_fragment`] on this thread.
         pub(super) static FRAGMENT_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_file_created_after_the_write_plan_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let plan = plan_write(&ctx, "f.txt").unwrap();
+        assert!(matches!(plan, WritePlan::New));
+        let path = root.join("f.txt");
+        fs::write(&path, "mine").unwrap();
+        let error = apply_write(&ctx, "f.txt", "new", plan).unwrap_err();
+        assert_eq!(error, model_text::STALE);
+        assert_eq!(fs::read_to_string(path).unwrap(), "mine");
+    }
+
+    #[test]
+    fn an_edit_rechecks_size_and_modification_time_before_replacing() {
+        let args =
+            edit_args(&json!({"path": "f.txt", "old_string": "one", "new_string": "two"})).unwrap();
+        for replacement in ["longer", "own"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_owned();
+            let ctx = ToolContext::new(root.clone(), root.clone());
+            let path = root.join("f.txt");
+            write_file(&ctx, "f.txt", "one").unwrap();
+            let plan = plan_edit(&ctx, &args, true).unwrap();
+            fs::write(&path, replacement).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let time = if replacement.len() == 3 {
+                std::time::UNIX_EPOCH
+            } else {
+                plan.file.meta.modified().unwrap()
+            };
+            file.set_modified(time).unwrap();
+            drop(file);
+            let result = plan.file.write(&ctx, "f.txt", &plan.new_text);
+            assert_eq!(result.unwrap_err(), model_text::STALE);
+            assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+        }
     }
 
     #[tokio::test]
@@ -624,10 +659,49 @@ mod tests {
     }
 
     #[test]
+    fn preserving_lone_cr_does_not_confuse_it_with_literal_bytes() {
+        let diff = unified_diff("f", "x\0r\r\n", "y\0n\r");
+        assert!(diff.contains("\n-x\0r\r\n"), "{diff:?}");
+        assert!(diff.contains("\n+y\0n\r\n\\ No newline"), "{diff:?}");
+    }
+
+    #[test]
+    fn a_no_break_space_in_clipped_context_is_not_a_hidden_edit() {
+        let context = format!("{}\u{a0}\n", "a".repeat(2500));
+        let old = format!("{context}old\n");
+        let diff = unified_diff("f", &old, &format!("{context}new\n"));
+        assert!(!diff.contains(crate::fs::HIDDEN_IN_CUT), "{diff}");
+        let removed = unified_diff("f", &old, "new\n");
+        assert!(removed.contains(crate::fs::HIDDEN_IN_CUT), "{removed}");
+    }
+
+    #[test]
+    fn the_diff_limit_counts_replaced_lines_once_even_across_the_cut() {
+        let old = "old\n".repeat(300);
+        let new = "new\n".repeat(300);
+        let diff = unified_diff("f", &old, &new);
+        assert!(
+            diff.contains("[changed lines not fully shown: 300]"),
+            "{diff}"
+        );
+        let same = "unchanged\n".repeat(6);
+        let old = format!("{}{same}old\n", "gone\n".repeat(200));
+        let new = format!("{same}new\n");
+        let diff = unified_diff("f", &old, &new);
+        assert!(
+            diff.contains("[changed lines not fully shown: 4]"),
+            "{diff}"
+        );
+    }
+
+    #[test]
     fn diff_is_capped() {
+        use crate::fs::MAX_DIFF_LINES;
+
         let old: String = (0..500).map(|i| format!("{i}\n")).collect();
         let diff = unified_diff("f", &old, "");
-        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 1);
+        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 2);
+        assert!(diff.contains("[changed lines not fully shown: 303]"));
         assert!(
             diff.ends_with(&model_text::diff_cut(503 - MAX_DIFF_LINES)),
             "{}",

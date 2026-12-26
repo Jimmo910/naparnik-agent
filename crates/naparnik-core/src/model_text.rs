@@ -401,6 +401,16 @@ pub(crate) const UNSANDBOXED_NON_INTERACTIVE: &str = "Run without a user interfa
 pub(crate) const RESUMED_NOTE: &str =
     "The session was resumed: read files again before you edit them.";
 
+pub(crate) const UNKNOWN_CALL: &str =
+    "It is unknown whether this call ran. Check the current state before repeating it.";
+
+pub(crate) fn finished_call(preview: &str) -> String {
+    format!(
+        "This call ran in the previous session. The full result is unavailable. \
+         Check the current state before repeating it.\nSaved output preview:\n{preview}"
+    )
+}
+
 /// In front of a message the user typed while the model was working.
 pub(crate) const STEER_NOTE: &str = "(The user sent this message while you were working on the \
      task. Take it into account now and go on with the task, unless the message says otherwise.)";
@@ -414,14 +424,25 @@ pub(crate) const BTW_NOTE: &str = "(A side question of the user. Answer it now, 
 pub(crate) const REWOUND_NOTE: &str = "The user went back to an earlier state: files may differ \
      from what you remember. Read files again before you edit them.";
 
-/// The plan kept over a compaction, for the preamble refresh.
+const SAVED_PLAN: &str = "Current plan from the session journal:";
+
+/// A resume refreshes the preamble even when the conversation was never compacted.
+pub(crate) fn resumed_plan(explanation: Option<&str>) -> String {
+    match explanation.filter(|e| !e.trim().is_empty()) {
+        Some(text) => format!("{SAVED_PLAN}\n{text}"),
+        None => SAVED_PLAN.to_owned(),
+    }
+}
+
+/// A saved plan already has a heading. A live plan only needs one after compaction.
 pub(crate) fn plan_note(explanation: Option<&str>, items: &[crate::protocol::PlanItem]) -> String {
     use crate::protocol::PlanStatus;
-    let mut out = String::from("Current plan (kept over the compaction of the conversation):");
-    if let Some(explanation) = explanation.filter(|e| !e.trim().is_empty()) {
-        out.push('\n');
-        out.push_str(explanation);
-    }
+    let heading = "Current plan (kept over the compaction of the conversation):";
+    let mut out = match explanation.filter(|e| !e.trim().is_empty()) {
+        Some(text) if text.starts_with(SAVED_PLAN) => text.to_owned(),
+        Some(text) => format!("{heading}\n{text}"),
+        None => heading.to_owned(),
+    };
     for item in items {
         let mark = match item.status {
             PlanStatus::Pending => "[ ]",
@@ -435,6 +456,9 @@ pub(crate) fn plan_note(explanation: Option<&str>, items: &[crate::protocol::Pla
 
 // ---- Results of refused and closed calls (`refusal.rs`, `engine.rs`).
 pub(crate) const INTERRUPTED: &str = "Interrupted by the user";
+pub(crate) const NOT_STARTED: &str = "The call was not run because the turn was interrupted";
+pub(crate) const APPROVAL_REFUSED: &str =
+    "The call was not run because the service refused the approval request";
 pub(crate) const PLAN_LEFT: &str =
     "The user did not approve the plan and stopped the turn. The mode is still plan";
 pub(crate) const NON_INTERACTIVE: &str =
@@ -526,6 +550,15 @@ pub(crate) const SUPPORT_UNKNOWN: &str = "unknown, the vendor support file is no
 /// Replaces the middle of a long tool result (`tool::truncate_middle`).
 pub(crate) fn omitted(chars: usize) -> String {
     format!("[… {chars} characters omitted …]")
+}
+
+pub(crate) fn batch_cut(chars: usize) -> String {
+    format!(
+        "\n[Result truncated. {chars} characters omitted here. Lines in this gap were not shown, \
+         even if a range below includes them. Read files in smaller ranges or by page. \
+         Use command_output with the saved output ID if given. Do not rerun commands or \
+         repeat other actions just to recover output.]\n"
+    )
 }
 
 pub(crate) fn picture(what: &str) -> String {

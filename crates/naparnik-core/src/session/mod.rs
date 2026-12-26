@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod archive;
 mod beginning;
 mod branch;
+mod check;
 mod export;
 mod fork;
 mod id;
@@ -24,11 +25,13 @@ mod time;
 mod writer;
 
 pub use archive::{
-    ARCHIVE_EXT, RESTORED_EXT, archive, archive_path, is_archived, restored_path, unarchive,
+    ARCHIVE_EXT, RESTORED_EXT, archive, archive_path, expired_sessions, is_archived,
+    list_archived_sessions, list_sessions, restored_path, still_expired, unarchive,
 };
 pub use branch::{AnswerEnd, RECAP_USER_MESSAGES, Recap, recap};
+pub use check::check_journals;
 pub use export::{last_answer, last_code_block, markdown};
-pub use fork::{conversation_in_use, fork_journal};
+pub use fork::{conversation_in_use, fork_journal, fork_journal_with_report};
 pub use id::{
     JOURNAL_EXT, SESSIONS_DIR, is_session_id, journal_path, new_session_id, new_session_id_at,
     sessions_dir,
@@ -36,9 +39,8 @@ pub use id::{
 pub use lock::{LOCK_EXT, LockError, LockInfo, SessionLock, lock_path};
 pub use reader::{
     Journal, JournalError, JournalFile, JournalRecord, JournalSummary, JournalWarning,
-    SUMMARY_HEAD_BYTES, SUMMARY_TAIL_BYTES, expired_sessions, find_session, latest_for_project,
-    list_archived_sessions, list_journal_files, list_sessions, read_journal, remove_journal_files,
-    same_base_url, summarize,
+    SUMMARY_HEAD_BYTES, SUMMARY_TAIL_BYTES, find_session, latest_for_project, list_journal_files,
+    read_journal, remove_journal_files, same_base_url, summarize,
 };
 pub use time::{format_compact, format_rfc3339};
 pub use writer::{
@@ -58,6 +60,17 @@ pub struct PendingCall {
     pub name: String,
 }
 
+/// A result we will not resend, to mention with the next question on this branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedCall {
+    pub id: String,
+    pub name: String,
+    /// A short path or command, if the tool had one.
+    pub detail: Option<String>,
+    /// The journal had a start but no finish, so even execution is uncertain.
+    pub uncertain: bool,
+}
+
 /// The engine state a resume needs; written as a `{"type": "state", ...}` line whenever it
 /// changes. The last such line of a journal wins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +78,8 @@ pub struct SessionState {
     pub conversation_uuid: Option<String>,
     pub leaf_uuid: Option<String>,
     pub pending_calls: Vec<PendingCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_calls: Vec<UnconfirmedCall>,
     pub preamble_due: bool,
     pub mode: PermissionMode,
     /// The title of the conversation (`RenameChat` or `/rename`); shown in the session lists.

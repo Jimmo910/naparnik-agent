@@ -128,9 +128,6 @@ impl IdlePresses {
     }
 }
 
-/// How long a switch waits for the old engine to stop.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
-
 /// An answer to `Разрешить? [y] да  [a] всегда  [n] нет`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -402,7 +399,6 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     };
     repl.startup().await?;
     let result = repl.run().await;
-    let _ = repl.session.handle.ops.send(Op::Shutdown);
     repl.session.close().await;
     result?;
     repl.retention.finish().await;
@@ -527,7 +523,11 @@ impl Repl {
                 );
             }
             Command::Budget => match self.session.client.budget().await {
-                Ok(b) => print!("{}", budget::render(&b)),
+                Ok(b) => {
+                    print!("{}", budget::render(&b));
+                    self.send(Op::BudgetRead(b))?;
+                    self.wait(|e| matches!(e, Event::Status { .. })).await?;
+                }
                 Err(e) => eprintln!("{}: {}", text::ERROR, describe_api_error(&e)),
             },
             Command::Compact(instruction) => {
@@ -857,9 +857,38 @@ mod tests {
     }
 
     #[test]
+    fn the_line_dialog_keeps_a_git_patch_in_order_and_counts_all_cut_lines() {
+        let patch = "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n--- a/a\n+++ b/a\n\
+            @@ -1 +1 @@\n-old\r\n+new\r\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n\
+            @@ -1 +1 @@\n-two\r\n+three\r\ndiff --git a/logo b/logo\nGIT binary patch\nliteral 1\nA";
+        let long = format!("{patch}\n{}", "+data\r\n".repeat(40));
+        let shown = approval_text(
+            ApprovalKind::Tool,
+            "files",
+            None,
+            Some(question::Preview::Other(&long)),
+        );
+        let expected = long
+            .lines()
+            .take(APPROVAL_PREVIEW_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown.starts_with(&format!("{expected}\n… ещё строк: 18\n")),
+            "{shown}"
+        );
+        assert!(!shown.contains("\\x0d") && !shown.contains("невидимые"));
+    }
+
+    #[test]
     fn an_approval_prints_the_preview_before_the_question() {
         let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\x1b[2J\n+new";
-        let shown = approval_text(ApprovalKind::Tool, "a.txt", None, Some(diff));
+        let shown = approval_text(
+            ApprovalKind::Tool,
+            "a.txt",
+            None,
+            Some(question::Preview::File(diff)),
+        );
         assert_eq!(
             shown,
             format!(
@@ -872,11 +901,29 @@ mod tests {
             approval_question(ApprovalKind::Tool, "a.txt", None)
         );
         let long: String = (0..55).map(|i| format!("+{i}\n")).collect();
-        let shown = approval_text(ApprovalKind::Tool, "a.txt", None, Some(&long));
+        let shown = approval_text(
+            ApprovalKind::Tool,
+            "a.txt",
+            None,
+            Some(question::Preview::Other(&long)),
+        );
         let lines: Vec<&str> = shown.lines().collect();
         assert_eq!(lines.len(), APPROVAL_PREVIEW_LINES + 2);
         assert_eq!(lines[APPROVAL_PREVIEW_LINES - 1], "+39");
         assert_eq!(lines[APPROVAL_PREVIEW_LINES], "… ещё строк: 15");
+
+        let diff = "@@ -1 +1 @@\n-a\n+b\n… [changed lines not fully shown: 3]";
+        let shown = approval_text(
+            ApprovalKind::Tool,
+            "f",
+            None,
+            Some(question::Preview::File(diff)),
+        );
+        assert!(
+            shown.contains("-a\n+b\nСтрок со скрытыми правками: 3"),
+            "{shown}"
+        );
+        assert!(!shown.contains("changed lines not fully shown"));
     }
 
     #[tokio::test]

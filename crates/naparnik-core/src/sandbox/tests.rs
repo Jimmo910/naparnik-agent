@@ -545,6 +545,63 @@ fn project_secrets_lists_existing_secret_paths() {
 }
 
 #[test]
+fn project_secrets_counts_a_nested_project_only_once() {
+    let mut s = sample();
+    let outer = s.base.join("export");
+    s.project = outer.join("configuration");
+    let secret = s.project.join(".env");
+    touch(&secret);
+    touch(&s.project.join("module.bsl"));
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    policy.add_root(&outer, None);
+    let limits = ScanLimits {
+        max_entries: 3,
+        max_found: 1,
+    };
+    assert_eq!(policy.project_secrets(limits).unwrap(), [secret]);
+    touch(&outer.join("extra"));
+    assert_eq!(
+        policy.project_secrets(limits),
+        Err(SandboxError::TooManyEntries { limit: 3 })
+    );
+}
+
+#[test]
+fn a_secret_directory_and_secrets_inside_its_nested_project_are_both_found() {
+    let mut s = sample();
+    let outer = s.base.join("export");
+    let private = outer.join("sub/keys.pem");
+    s.project = private.join("configuration");
+    let secret = s.project.join(".env");
+    touch(&secret);
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    policy.add_root(&outer, None);
+    assert_eq!(
+        policy.project_secrets(ScanLimits::default()).unwrap(),
+        [private, secret]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_project_can_be_reached_even_when_its_parent_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut s = sample();
+    let outer = s.base.join("export");
+    let parent = outer.join("sub");
+    s.project = parent.join("configuration");
+    let secret = s.project.join(".env");
+    touch(&secret);
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    policy.add_root(&outer, None);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+    let found = policy.project_secrets(ScanLimits::default());
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(found.unwrap(), [secret]);
+}
+
+#[test]
 fn project_secrets_refuses_past_its_limits() {
     let s = sample();
     for name in ["a.pem", "b.pem", "c.pem"] {

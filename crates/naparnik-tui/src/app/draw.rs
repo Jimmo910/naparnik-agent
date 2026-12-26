@@ -58,41 +58,38 @@ fn parts(app: &App, area: Rect) -> Parts {
         .as_ref()
         .map(|p| p.lines(width, theme))
         .unwrap_or_default();
-    // The dialog's preview gets the rows the status line, the input field and its separator
-    // leave.
-    let dialog_rows = area
-        .height
-        .saturating_sub(app.input.desired_height(width).saturating_add(2));
-    let approval = dialog_lines(app, area, dialog_rows);
     Parts {
         stream,
         tools,
         plan,
-        approval,
+        approval: dialog_lines(app, width, area.height),
         queue: app.queue_lines(width),
     }
 }
 
-/// The open dialog: an approval comes before the trust question, which waits for its end.
-fn dialog_lines(app: &App, area: Rect, room: u16) -> Vec<Line<'static>> {
-    let (width, theme) = (area.width, app.theme);
+/// The open dialog at the given viewport size. An approval comes before the trust question.
+pub fn dialog_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
+    let theme = app.theme;
+    // Reserve the status line, the input field and its separator.
+    let room = height.saturating_sub(app.input.desired_height(width).saturating_add(2));
     if let Some(approval) = &app.approval {
         return approval.window(width, theme, usize::from(room));
     }
     if let Some(trust) = &app.trust {
         // On a low screen the input field makes room (only the status line stays).
-        return trust.fitted(width, room.max(area.height.saturating_sub(1).min(8)));
+        return trust.fitted(width, room.max(height.saturating_sub(1).min(8)));
     }
     // The order of the keys (`App::dialog_key`).
     if let Some(list) = &app.resume {
         return list.lines(width, theme, &app.removing);
     }
     if app.rewind.is_open() {
-        return app.rewind.lines(width, theme);
+        let rows = usize::from(height.saturating_sub(1));
+        return app.rewind.lines(width, theme, rows);
     }
     if let Some(view) = &app.diff {
         // The whole area but the status line.
-        return view.lines(width, theme, usize::from(area.height.saturating_sub(1)));
+        return view.lines(width, theme, usize::from(height.saturating_sub(1)));
     }
     if let Some(list) = app.themes {
         return list.lines(width, theme);

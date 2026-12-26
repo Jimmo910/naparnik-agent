@@ -9,17 +9,12 @@ use super::{PathGuard, components_under};
 /// applied in order (on Windows before any link is followed, as the system does); components that
 /// do not exist yet are appended as they are.
 pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
-    resolve_links(path, cwd, |_| {})
-}
-
-/// [`resolve_path`] for the file the OS opens when a tool is given `path`.
-pub(crate) fn resolve_opened(path: &Path, cwd: &Path) -> PathBuf {
-    resolve_path(&opened(path, cfg!(windows)), cwd)
+    resolve_links(path, cwd, |_, _| {})
 }
 
 /// `path` with every name as the OS takes it: on Windows (`windows`) `X.xml.`, `X.xml ` and the
 /// stream `X.xml::$DATA` are the file `X.xml`. A resolved path keeps such a name as it is typed.
-fn opened(path: &Path, windows: bool) -> PathBuf {
+pub(crate) fn opened(path: &Path, windows: bool) -> PathBuf {
     if !windows {
         return path.to_owned();
     }
@@ -55,9 +50,12 @@ fn without_dots(path: PathBuf, windows: bool) -> PathBuf {
     out
 }
 
-/// [`resolve_path`], telling `link` every path it replaces by another one (a link, another
-/// spelling of the name), as it was before.
-fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBuf {
+/// [`resolve_path`], passing each prefix it replaces and the remaining path to `link`.
+pub(crate) fn resolve_links(
+    path: &Path,
+    cwd: &Path,
+    mut link: impl FnMut(&Path, &Path),
+) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -65,7 +63,8 @@ fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBu
     };
     let joined = without_dots(joined, cfg!(windows));
     let mut out = PathBuf::new();
-    for component in joined.components() {
+    let mut parts = joined.components();
+    while let Some(component) = parts.next() {
         match component {
             Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
             Component::CurDir => {}
@@ -76,7 +75,7 @@ fn resolve_links(path: &Path, cwd: &Path, mut link: impl FnMut(&Path)) -> PathBu
                 out.push(name);
                 if let Ok(real) = std::fs::canonicalize(&out) {
                     if real != out {
-                        link(&out);
+                        link(&out, parts.as_path());
                     }
                     out = real;
                 }
@@ -118,7 +117,7 @@ impl PathGuard {
     /// lies in a protected place and leads out of it (`~/.kube/config` -> elsewhere).
     pub(super) fn resolve_protected(&self, path: &Path, cwd: &Path) -> (PathBuf, bool) {
         let mut links = Vec::new();
-        let resolved = resolve_links(path, cwd, |link| links.push(link.to_path_buf()));
+        let resolved = resolve_links(path, cwd, |link, _| links.push(link.to_path_buf()));
         let lands = self.in_copy(&resolved);
         let through = |link: &PathBuf| self.covers(link, lands || self.in_copy(link));
         let protected = self.covers(&resolved, lands) || links.iter().any(through);

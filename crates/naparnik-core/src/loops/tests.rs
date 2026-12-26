@@ -177,6 +177,27 @@ fn loop_commands_are_parsed() {
 }
 
 #[test]
+fn zero_runs_stops_a_loop_and_a_goal_before_their_first_turn() {
+    let limits = LoopLimits {
+        max_runs: 0,
+        ..LoopLimits::default()
+    };
+    let mut s = Scheduler::new(limits, LoopPace::new());
+    let now = Instant::now();
+    let number = s.create(Some(MIN), "a", now).unwrap();
+    let stopped = |number| Stopped {
+        number,
+        reason: StopReason::MaxRuns(0),
+    };
+    assert_eq!(s.take_due(now, None), (None, vec![stopped(number)]));
+    assert!(s.is_empty());
+    goal(&mut s, "b", now);
+    assert_eq!(s.take_due(now, None), (None, vec![stopped(0)]));
+    assert!(s.is_empty());
+    assert!(!s.is_running());
+}
+
+#[test]
 fn limits_max_loops_max_runs_and_max_age() {
     let limits = LoopLimits {
         max_loops: 2,
@@ -260,10 +281,12 @@ fn a_self_paced_loop_follows_the_model() {
     assert!(pace.offered());
     let run = start(&mut s, t0);
     assert!(run.self_paced);
-    assert!(run.message().starts_with(
-        "/loop следи\n\n[naparnik command]\nследи\n\n[This task runs in a loop, run 1."
-    ));
-    assert!(run.message().contains("loop_next(delay_seconds, reason)"));
+    let first = run.message();
+    assert_eq!(first.matches(&run.task).count(), 1);
+    assert!(
+        first.starts_with("/loop следи\n\n[naparnik command]\n[This task runs in a loop, run 1.")
+    );
+    assert!(first.contains("loop_next(delay_seconds, reason)"));
     assert!(pace.decide(PaceDecision::Next(clamp_delay(5))));
     assert!(s.run_finished(RunOutcome::Completed, t0 + MIN).is_empty());
     assert_eq!(
@@ -371,7 +394,8 @@ fn a_goal_goes_on_until_the_model_reports_it_met() {
     assert_eq!(run.mark(), "[цель, ход 1]");
     let first = run.message();
     let typed = "/goal тесты проходят\n\n[naparnik command]\n";
-    assert!(first.starts_with(&format!("{typed}тесты проходят\n\n[This is a goal: ")));
+    assert_eq!(first.matches(&run.task).count(), 1);
+    assert!(first.starts_with(&format!("{typed}[This is a goal: ")));
     assert!(first.contains("turn 1. Before you end the turn"), "{first}");
     assert!(!pace.decide(PaceDecision::Next(MIN)), "not a loop");
 

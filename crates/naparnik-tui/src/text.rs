@@ -198,6 +198,7 @@ pub(crate) const APPROVAL_YES: &str = "Да (y)";
 pub(crate) const APPROVAL_ALWAYS_FOR: &str = "Да, всегда для";
 /// What "всегда" covers for a server tool.
 pub(crate) const APPROVAL_THIS_SESSION: &str = "в этой сессии";
+pub(crate) const APPROVAL_THIS_AGENT: &str = "до конца работы этого агента";
 pub(crate) const APPROVAL_NO: &str = "Нет (n)";
 pub(crate) const APPROVAL_NO_COMMENT: &str = "Нет, с пояснением (Tab)";
 /// Where the window of a command that does not fit is: "строки 1-10 из 40; PgDn/PgUp - ...".

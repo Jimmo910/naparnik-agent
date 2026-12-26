@@ -19,7 +19,7 @@ use crate::assembler::{MessageAssembler, StreamEvent};
 use crate::base_url;
 use crate::error::{ApiError, BuildError, TimeoutKind};
 use crate::key::ApiKey;
-use crate::sse::{DecodeError, SseDecoder};
+use crate::sse::SseDecoder;
 use crate::text;
 use crate::types::{
     Budget, CompactStatus, ContextTokens, Conversation, ConversationList, ConversationParams,
@@ -32,9 +32,9 @@ pub const DEFAULT_BASE_URL: &str = "https://code.1c.ai";
 /// Events of one message stream. HTTP errors before the stream are returned by
 /// [`Client::send_message`] itself.
 ///
-/// Inside the stream, [`ApiError::Decode`] marks ONE packet that could not be decoded: the stream
-/// goes on, the consumer should log it and keep reading. Any other error (`Stream`, `Network`,
-/// `Timeout`) is the last item. A stream closed without what its request asked for ends with
+/// Log [`ApiError::Decode`] and keep reading. An oversized event ends the stream like EOF.
+/// Any other error (`Stream`, `Network`, `Timeout`) is the last item.
+/// A stream closed without what its request asked for ends with
 /// `Network` too ([`MessageAssembler::cut`]).
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send>>;
 
@@ -188,6 +188,7 @@ impl ClientBuilder {
         headers.insert(header::AUTHORIZATION, auth_header(&self.key)?);
         let mut http = reqwest::Client::builder()
             .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(self.user_agent)
             .connect_timeout(self.connect_timeout);
         if let Some(resolver) = self.resolver {
@@ -284,11 +285,11 @@ impl Client {
         &self,
         params: &ConversationParams,
     ) -> Result<CreatedConversation, ApiError> {
-        let body = encode(params)?;
+        let body = self.encode(params)?;
         let bytes = self
             .call(Method::POST, self.url(&["conversations"], &[]), Some(body))
             .await?;
-        parse(&bytes)
+        self.parse(&bytes)
     }
 
     /// `GET /conversations?limit=&offset=` (`limit` 1-100).
@@ -301,7 +302,7 @@ impl Client {
         let bytes = self
             .call(Method::GET, self.url(&["conversations"], &query), None)
             .await?;
-        parse(&bytes)
+        self.parse(&bytes)
     }
 
     /// `GET /conversations/{uuid}`.
@@ -313,7 +314,7 @@ impl Client {
                 None,
             )
             .await?;
-        parse(&bytes)
+        self.parse(&bytes)
     }
 
     /// `DELETE /conversations/{uuid}`.
@@ -337,14 +338,14 @@ impl Client {
                 None,
             )
             .await?;
-        parse::<TitleResponse>(&bytes)?
+        self.parse::<TitleResponse>(&bytes)?
             .title
-            .ok_or_else(|| missing_field("title"))
+            .ok_or_else(|| self.missing_field("title"))
     }
 
     /// `PUT /conversations/{uuid}/title`.
     pub async fn set_title(&self, conversation: &str, title: &str) -> Result<(), ApiError> {
-        let body = encode(&serde_json::json!({ "title": title }))?;
+        let body = self.encode(&serde_json::json!({ "title": title }))?;
         self.call(
             Method::PUT,
             self.url(&["conversations", conversation, "title"], &[]),
@@ -360,7 +361,7 @@ impl Client {
         conversation: &str,
         instruction: &str,
     ) -> Result<CompactStatus, ApiError> {
-        let body = encode(&serde_json::json!({ "instruction": instruction }))?;
+        let body = self.encode(&serde_json::json!({ "instruction": instruction }))?;
         let bytes = self
             .call_with_timeout(
                 Method::POST,
@@ -369,11 +370,11 @@ impl Client {
                 self.compact_timeout,
             )
             .await?;
-        parse::<CompactResponse>(&bytes)?
+        self.parse::<CompactResponse>(&bytes)?
             .result
             .and_then(|r| r.status)
             .map(|s| CompactStatus::parse(&s))
-            .ok_or_else(|| missing_field("result.status"))
+            .ok_or_else(|| self.missing_field("result.status"))
     }
 
     /// `GET /conversations/{uuid}/context_tokens[?branch=]`; `branch` is `latest` or a message
@@ -394,7 +395,7 @@ impl Client {
                 None,
             )
             .await?;
-        parse(&bytes)
+        self.parse(&bytes)
     }
 
     /// `GET /budget`.
@@ -402,7 +403,7 @@ impl Client {
         let bytes = self
             .call(Method::GET, self.url(&["budget"], &[]), None)
             .await?;
-        parse(&bytes)
+        self.parse(&bytes)
     }
 
     /// `POST /conversations/{uuid}/messages`: sends one message and returns its event stream.
@@ -417,7 +418,7 @@ impl Client {
         message: &OutgoingMessage,
     ) -> Result<EventStream, ApiError> {
         let url = self.url(&["conversations", conversation, "messages"], &[]);
-        let body = encode(message)?;
+        let body = self.encode(message)?;
         let mut attempt = 0u32;
         let mut connect_failures = 0u32;
         let response = loop {
@@ -443,26 +444,27 @@ impl Client {
                             (self.sleep)(self.retry.base_delay).await;
                             continue;
                         }
-                        return Err(transport_error(&e));
+                        return Err(self.transport_error(&e));
                     }
                     Ok(Ok(r)) => r,
                 };
-            let status = response.status().as_u16();
-            if status < 400 {
+            if response.status().is_success() {
                 break response;
             }
+            let status = response.status().as_u16();
             let retry_after = retry_after(response.headers());
             let bytes = self.read_error_body(response).await;
             if matches!(status, 423 | 429) && attempt < self.retry.rate_limit_attempts {
                 (self.sleep)(self.rate_limit_delay(attempt, retry_after)).await;
                 continue;
             }
-            return Err(self.redact(ApiError::from_http_body(status, &bytes)));
+            return Err(self.http_error(status, &bytes));
         };
         Ok(event_stream(
             response.bytes_stream(),
             self.stream_idle_timeout,
             MessageAssembler::for_outgoing(message),
+            self.key.clone(),
         ))
     }
 
@@ -473,20 +475,26 @@ impl Client {
         }
     }
 
-    /// Replaces the key in a server error message with `***`.
-    fn redact(&self, error: ApiError) -> ApiError {
-        let secret = self.key.expose_secret();
-        match error {
-            ApiError::Http {
-                status,
-                error_type,
-                message,
-            } if message.contains(secret) => ApiError::Http {
-                status,
-                error_type,
-                message: message.replace(secret, "***"),
-            },
-            other => other,
+    fn http_error(&self, status: u16, body: &[u8]) -> ApiError {
+        ApiError::http_body(status, body, Some(&self.key))
+    }
+
+    /// A connect timeout (it covers DNS too) is [`TimeoutKind::Connect`].
+    /// reqwest marks it both "connect" and "timeout".
+    fn transport_error(&self, e: &reqwest::Error) -> ApiError {
+        if e.is_connect() && e.is_timeout() {
+            ApiError::Timeout {
+                kind: TimeoutKind::Connect,
+            }
+        } else if e.is_timeout() {
+            ApiError::Timeout {
+                kind: TimeoutKind::Request,
+            }
+        } else {
+            ApiError::Network {
+                message: error_chain(e),
+            }
+            .redact(&self.key)
         }
     }
 
@@ -541,28 +549,17 @@ impl Client {
         let mut server_errors = 0u32;
         loop {
             attempt += 1;
-            let mut request = self
-                .http
-                .request(method.clone(), url.clone())
-                .timeout(timeout);
+            let mut request = self.http.request(method.clone(), url.clone());
             if let Some(body) = &body {
                 request = request
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(body.clone());
             }
             tracing::debug!(%method, url = %url, attempt, "request");
-            let outcome = match request.send().await {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    let retry_after = retry_after(response.headers());
-                    response.bytes().await.map(|b| (status, retry_after, b))
-                }
-                Err(e) => Err(e),
-            };
-            let (status, retry_after, bytes) = match outcome {
+            let (status, retry_after, bytes) = match read_response(request.timeout(timeout)).await {
                 Ok(parts) => parts,
                 Err(e) => {
-                    let error = transport_error(&e);
+                    let error = self.transport_error(&e);
                     if network_failures < self.retry.network_retries
                         && (idempotent || e.is_connect())
                     {
@@ -574,6 +571,10 @@ impl Client {
                     return Err(error);
                 }
             };
+            if status.is_success() {
+                return Ok(bytes);
+            }
+            let status = status.as_u16();
             if matches!(status, 423 | 429) && attempt < self.retry.rate_limit_attempts {
                 (self.sleep)(self.rate_limit_delay(attempt, retry_after)).await;
                 continue;
@@ -586,30 +587,41 @@ impl Client {
                 (self.sleep)(self.retry.base_delay).await;
                 continue;
             }
-            if status >= 400 {
-                return Err(self.redact(ApiError::from_http_body(status, &bytes)));
-            }
-            return Ok(bytes);
+            return Err(self.http_error(status, &bytes));
         }
     }
-}
 
-fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
-    serde_json::to_vec(value).map_err(|e| ApiError::Decode {
-        message: format!("{}: {e}", text::ENCODE_ERROR),
-    })
-}
-
-fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
-    serde_json::from_slice(bytes).map_err(|e| ApiError::Decode {
-        message: e.to_string(),
-    })
-}
-
-fn missing_field(name: &str) -> ApiError {
-    ApiError::Decode {
-        message: format!("{} {name}", text::MISSING_FIELD),
+    fn encode<T: serde::Serialize>(&self, value: &T) -> Result<Vec<u8>, ApiError> {
+        serde_json::to_vec(value)
+            .map_err(|e| self.decode_error(format!("{}: {e}", text::ENCODE_ERROR)))
     }
+
+    fn parse<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T, ApiError> {
+        serde_json::from_slice(bytes).map_err(|e| self.decode_error(e.to_string()))
+    }
+
+    fn missing_field(&self, name: &str) -> ApiError {
+        self.decode_error(format!("{} {name}", text::MISSING_FIELD))
+    }
+
+    fn decode_error(&self, message: String) -> ApiError {
+        ApiError::Decode { message }.redact(&self.key)
+    }
+}
+
+async fn read_response(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<(reqwest::StatusCode, Option<Duration>, Bytes)> {
+    let response = request.send().await?;
+    let status = response.status();
+    let retry_after = retry_after(response.headers());
+    let bytes = if status.is_success() {
+        response.bytes().await?
+    } else {
+        // The headers determine the error and when to retry, even without its description.
+        response.bytes().await.unwrap_or_default()
+    };
+    Ok((status, retry_after, bytes))
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -638,26 +650,9 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     message
 }
 
-/// A failure of the HTTP stack. A connect timeout (it covers DNS too) is
-/// [`TimeoutKind::Connect`]; reqwest marks it both "connect" and "timeout".
-fn transport_error(e: &reqwest::Error) -> ApiError {
-    if e.is_connect() && e.is_timeout() {
-        ApiError::Timeout {
-            kind: TimeoutKind::Connect,
-        }
-    } else if e.is_timeout() {
-        ApiError::Timeout {
-            kind: TimeoutKind::Request,
-        }
-    } else {
-        ApiError::Network {
-            message: error_chain(e),
-        }
-    }
-}
-
 struct StreamState<S> {
     body: Pin<Box<S>>,
+    key: ApiKey,
     decoder: SseDecoder,
     assembler: MessageAssembler,
     pending: VecDeque<Result<StreamEvent, ApiError>>,
@@ -666,11 +661,12 @@ struct StreamState<S> {
 }
 
 impl<S> StreamState<S> {
-    fn push_packets(&mut self, packets: Vec<Result<crate::Packet, DecodeError>>) {
+    fn push_chunk(&mut self, bytes: Option<&[u8]>) {
+        let packets = match bytes {
+            Some(bytes) => self.decoder.feed(bytes),
+            None => self.decoder.finish(),
+        };
         for packet in packets {
-            if self.done {
-                return;
-            }
             match packet {
                 Ok(packet) => {
                     for event in self.assembler.feed(&packet) {
@@ -692,15 +688,20 @@ impl<S> StreamState<S> {
                 Err(e) => self.pending.push_back(Err(e.into())),
             }
         }
+        if bytes.is_none() || self.decoder.stopped() {
+            self.pending.extend(self.assembler.cut().map(Err));
+            self.done = true;
+        }
     }
 }
 
-fn event_stream<S>(body: S, idle: Duration, assembler: MessageAssembler) -> EventStream
+fn event_stream<S>(body: S, idle: Duration, assembler: MessageAssembler, key: ApiKey) -> EventStream
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
 {
     let state = StreamState {
         body: Box::pin(body),
+        key,
         decoder: SseDecoder::new(),
         assembler,
         pending: VecDeque::new(),
@@ -710,7 +711,7 @@ where
     Box::pin(futures_util::stream::unfold(state, |mut st| async move {
         loop {
             if let Some(item) = st.pending.pop_front() {
-                return Some((item, st));
+                return Some((item.map_err(|e| e.redact(&st.key)), st));
             }
             if st.done {
                 return None;
@@ -722,24 +723,14 @@ where
                         kind: TimeoutKind::StreamIdle,
                     }));
                 }
-                Ok(Some(Ok(bytes))) => {
-                    let packets = st.decoder.feed(&bytes);
-                    st.push_packets(packets);
-                }
+                Ok(Some(Ok(bytes))) => st.push_chunk(Some(&bytes)),
                 Ok(Some(Err(e))) => {
                     st.done = true;
                     st.pending.push_back(Err(ApiError::Network {
                         message: format!("{}: {}", text::STREAM_CUT, error_chain(&e)),
                     }));
                 }
-                Ok(None) => {
-                    let packets = st.decoder.finish();
-                    st.push_packets(packets);
-                    // An error packet among the last ones has ended the stream already.
-                    let cut = st.assembler.cut().filter(|_| !st.done);
-                    st.pending.extend(cut.map(Err));
-                    st.done = true;
-                }
+                Ok(None) => st.push_chunk(None),
             }
         }
     }))
@@ -751,6 +742,23 @@ mod tests {
 
     fn key() -> ApiKey {
         ApiKey::parse("unit-secret-key").unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_event_stops_reading_the_body() {
+        let chunk = Bytes::from(vec![b'x'; 64 * 1024]);
+        let body = futures_util::stream::iter((0..257).map(move |_| Ok(chunk.clone())))
+            .chain(futures_util::stream::pending());
+        let mut events = event_stream(body, Duration::from_secs(1), MessageAssembler::new(), key());
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ApiError::Decode { .. }))
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ApiError::Network { .. }))
+        ));
+        assert!(events.next().await.is_none());
     }
 
     #[test]

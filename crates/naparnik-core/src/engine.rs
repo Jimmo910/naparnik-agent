@@ -28,17 +28,18 @@
 //!
 //! Auto-compaction ([`EngineConfig::compact`], `docs/NAPARNIK_API.md` §9): when the last
 //! [`Event::Usage`] shows `context_tokens / max_context >= auto_threshold`, the next input first
-//! compacts the conversation; inside a turn the same happens after a round's results were sent
-//! when the share reaches [`IN_TURN_COMPACT_THRESHOLD`] (or `auto_threshold` if higher) and the
-//! model asked for more calls. After any compaction the leaf stays, the preamble is due again
+//! compacts the conversation. Before each round of tool calls, including the first, the same
+//! happens when the share reaches [`IN_TURN_COMPACT_THRESHOLD`] (or `auto_threshold` if higher).
+//! After any compaction the leaf stays, the preamble is due again
 //! (with the last plan, if any) and the read tracker is emptied. A compaction (of any outcome)
 //! holds auto-compaction back (both checks, between turns and in a turn) until a usage report
 //! since it showed the context below the threshold of the check, or at least
 //! [`COMPACT_REGROWTH`] of `max_context` added on top of the size after the compaction (or
 //! [`Op::NewConversation`]): a compaction that did not shrink the context is not repeated every
-//! round. `compact_limited` and a failed auto-compaction warn once per conversation.
+//! round. Quota and access refusals stop the turn. `compact_limited` and other recoverable
+//! failures warn once per conversation.
 //!
-//! Budget ([`EngineConfig::budget`]): every fetched budget warns once per limit and session when
+//! Budget ([`EngineConfig::budget`]): the engine's own checks warn once per limit and session when
 //! the limit's use reaches `warn_percent`. When the last known use of a limit is at or above
 //! `stop_percent`, the next turn first asks [`ApprovalKind::ContinueTurn`] (a refusal ends it
 //! with [`Event::TurnInterrupted`], nothing is sent); without an interface it ends with
@@ -46,7 +47,8 @@
 //! exit code 3), unless [`EngineConfig::ignore_budget`]. Each completed turn ends with
 //! [`Event::Budget`] (if fetched), [`Event::Status`], then [`Event::TurnCompleted`]. The event
 //! says how much each limit grew since the reading before it ([`crate::limit_growth`]); a new
-//! conversation keeps that reading, as the limits belong to the key.
+//! conversation keeps that reading, as the limits belong to the key. [`Op::BudgetRead`] updates
+//! the reading and status between checks.
 
 mod added_dirs;
 mod agent_answers;
@@ -75,7 +77,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use naparnik_api::{
     ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, EventStream,
-    OutgoingMessage, Role, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
+    OutgoingMessage, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -354,6 +356,7 @@ impl Engine {
             title: None,
             title_by_user: false,
             partial: HashMap::new(),
+            started: closing::Started::default(),
             reported: diagnostics::Reported::default(),
             closing: false,
             steer,
@@ -374,15 +377,20 @@ impl Engine {
 }
 
 /// Unanswered tool calls of the assistant message `parent` (the leaf).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Pending {
     parent: String,
     calls: Vec<ToolCall>,
     /// Results computed for some of `calls` in an earlier turn whose send failed (the edits and
     /// commands did run): they are sent when the calls are closed, not replaced by `rejected`.
     done: HashMap<String, ToolContent>,
-    /// Restored from the journal on resume: the server may have closed them already (the
-    /// journal can lag behind it), so a 4xx answer to their closing drops them.
+    /// Start of the rules in each result that carries them. Zero for a reference
+    /// to the numbered output itself. Keep these offsets across failed sends.
+    rules_from: HashMap<String, usize>,
+    /// Execution may have started, but the outcome is unknown.
+    uncertain: HashSet<String>,
+    /// After resume or a closing deadline before headers, the server may already have
+    /// the results. This affects the warning on validation failure, never the retry policy.
     restored: bool,
 }
 
@@ -500,6 +508,7 @@ struct State {
     title_by_user: bool,
     /// Results of the calls being handled, by call id (kept on interrupt).
     partial: HashMap<String, ToolContent>,
+    started: closing::Started,
     reported: diagnostics::Reported,
     /// The turn has no tools ([`Op::Conclude`]).
     closing: bool,
@@ -516,33 +525,14 @@ struct State {
 
 impl State {
     async fn run(mut self) {
-        let resume = match self.config.resume.take() {
-            Some(resume) => Some((self.check_resume(&resume.conversation_uuid).await, resume)),
-            None => None,
-        };
         let mut after_start = None;
-        if let Some((check, resume)) = resume {
-            match check {
+        if let Some(resume) = &self.config.resume {
+            let conversation = resume.conversation_uuid.clone();
+            match self.check_resume(&conversation).await {
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AccessDenied) => {
-                    let message = if e.kind() == ErrorKind::NotFound {
-                        text::CONVERSATION_DELETED.to_owned()
-                    } else {
-                        text::conversation_unavailable(&e.to_string())
-                    };
-                    after_start = Some(Event::ResumeFailed {
-                        conversation_uuid: resume.conversation_uuid,
-                        kind: e.kind(),
-                        message,
-                    });
+                    after_start = Some(resume::failure(conversation, &e));
                 }
-                check => {
-                    if let Err(e) = check {
-                        after_start = Some(Event::Warning {
-                            message: text::resume_unchecked(&e.to_string()),
-                        });
-                    }
-                    self.apply_resume(resume);
-                }
+                check => after_start = self.apply_resume(check.err()),
             }
         }
         for message in std::mem::take(&mut self.config.start_warnings) {
@@ -561,6 +551,7 @@ impl State {
             && let Some(op) = self.next_op().await
         {
             match op {
+                Op::BudgetRead(budget) => self.budget_read(budget),
                 Op::Typed { words } => {
                     self.steer.typed = Some(words);
                     continue;
@@ -575,8 +566,16 @@ impl State {
                 Op::Btw { text } => self.btw(&text).await,
                 Op::Compact { instruction } => self.compact(&instruction).await,
                 Op::SetMode { mode } => self.change_mode(mode),
-                Op::NewConversation => self.forget_conversation(),
-                Op::Rewind(request) => self.rewind(*request).await,
+                Op::NewConversation => {
+                    self.config.resume = None;
+                    self.forget_conversation();
+                }
+                Op::Rewind(request) => {
+                    if request.to.is_some() {
+                        self.config.resume = None;
+                    }
+                    self.rewind(*request).await;
+                }
                 Op::Rename { title } => self.rename(title).await,
                 Op::Shutdown => self.shutdown = true,
             }
@@ -584,6 +583,9 @@ impl State {
             self.steer.typed = None;
             self.sync_state();
         }
+        // Shutdown can win the select against a tool that has already sent its result.
+        self.tool_events.close();
+        self.forward_tool_events();
     }
 
     fn emit(&self, event: Event) {
@@ -608,18 +610,17 @@ impl State {
     }
 
     fn session_state(&self) -> SessionState {
+        // During the check and after a refusal the saved position is for retries only.
+        if let Some(resume) = &self.config.resume {
+            return resume.saved_state(self);
+        }
         SessionState {
             conversation_uuid: self.conversation.clone(),
             leaf_uuid: self.leaf.clone(),
             pending_calls: self.pending.as_ref().map_or_else(Vec::new, |p| {
-                p.calls
-                    .iter()
-                    .map(|c| PendingCall {
-                        id: c.id.clone(),
-                        name: c.name.clone(),
-                    })
-                    .collect()
+                p.calls.iter().map(PendingCall::from).collect()
             }),
+            unconfirmed_calls: self.steer.refused.clone(),
             preamble_due: self.preamble_due,
             mode: self.policy.mode(),
             title: self.title.clone(),
@@ -683,6 +684,10 @@ impl State {
                 true
             }
             Some(Op::Interrupt) => true,
+            Some(Op::BudgetRead(budget)) => {
+                self.budget_read(budget);
+                false
+            }
             Some(Op::SetMode { mode }) => {
                 self.change_mode(mode);
                 self.sync_state();
@@ -772,11 +777,14 @@ impl State {
                 });
             }
             Err(Stop::Interrupted) => {
-                // The turn ends as interrupted either way; calls that could not be closed stay
-                // pending and are closed before the next input.
+                // Dropping a call can produce a notice. Show it before the server round trip.
+                self.forward_tool_events();
+                // The stream can fail after the server has taken the results.
                 if let Err(Stop::Api(e)) = self.close_pending(Note::Interrupted).await {
-                    self.warn(text::close_failed(&e.to_string()));
+                    self.warn(text::close_failed(&e.to_string(), self.pending.is_some()));
                 }
+                // The tool may have finished during that exchange.
+                self.forward_tool_events();
                 self.emit(Event::TurnInterrupted);
             }
             Err(Stop::Api(e)) => self.emit_error(&e),
@@ -818,6 +826,11 @@ impl State {
         let max_rounds = self.max_rounds();
         let mut rounds = 0u32;
         while let Some(pending) = self.pending.clone() {
+            // Compaction keeps the unanswered calls on the same leaf (API §9).
+            let in_turn = IN_TURN_COMPACT_THRESHOLD.max(self.config.compact.auto_threshold.get());
+            if self.compact_due(in_turn) {
+                self.auto_compact(conversation).await?;
+            }
             if rounds >= max_rounds {
                 let go_on = if self.config.non_interactive {
                     self.warn(text::round_limit(max_rounds));
@@ -839,7 +852,6 @@ impl State {
                 };
                 if !go_on {
                     stats.stopped = !self.config.non_interactive;
-                    self.partial.clear();
                     self.close_pending(Note::RoundLimit).await?;
                     return Ok(());
                 }
@@ -849,14 +861,6 @@ impl State {
             self.answer_calls(conversation, pending.parent, results)
                 .await?;
             rounds += 1;
-            // The leaf is now an assistant message with unanswered calls. Compacting there is
-            // safe: the server answers `compact_finished` and then takes the `role: tool` answer
-            // under the same parent (probe of 18.12, `docs/NAPARNIK_API.md` §9, "Сжатие при
-            // неотвеченном вызове").
-            let in_turn = IN_TURN_COMPACT_THRESHOLD.max(self.config.compact.auto_threshold.get());
-            if self.pending.is_some() && self.compact_due(in_turn) {
-                self.auto_compact(conversation).await?;
-            }
         }
         Ok(())
     }
@@ -893,8 +897,7 @@ impl State {
         hold.low = Some(hold.low.map_or(used, |low| low.min(used)));
     }
 
-    /// A failed auto-compaction is a warning (once per conversation); the turn goes on, unless the
-    /// conversation is [gone].
+    /// Only recoverable failures let the turn continue with a warning.
     async fn auto_compact(&mut self, conversation: &str) -> Result<(), Stop> {
         match self.compact_now(conversation, "").await {
             Ok(limited) => {
@@ -904,7 +907,7 @@ impl State {
                 }
                 Ok(())
             }
-            Err(Stop::Api(e)) if !gone::is_gone(&e) => {
+            Err(Stop::Api(e)) if can_skip_compaction(&e) => {
                 self.last_usage = None;
                 if !self.compact_failed_warned {
                     self.compact_failed_warned = true;
@@ -916,56 +919,53 @@ impl State {
         }
     }
 
-    /// Sends `message` and reads its stream to the end, updating the leaf and the pending calls. If
+    /// Sends the message and reads its stream to the end, updating the leaf and the pending calls. If
     /// the stream is cut, the answer may still be taken from the server ([`recover`]).
     async fn send_and_read(
         &mut self,
         conversation: &str,
-        message: OutgoingMessage,
+        sent: &mut recover::Sent,
         interruptible: bool,
     ) -> Result<(), Stop> {
-        let is_user = message.role == Role::User;
-        let mut sent = recover::Sent::new(&message);
         let send = send_with_retry(
             Arc::clone(&self.backend),
             Arc::clone(&self.config.sleep),
             conversation.to_owned(),
-            message,
+            &sent.message,
         );
         let mut stream = if interruptible {
-            self.race_answer(send, &sent).await??
+            let send = self.started.clone().sending(&sent.message, send);
+            self.race_answer(send, sent)
+                .await?
+                .inspect_err(|e| self.check_approval_refusal(sent, e))?
         } else {
-            send.await?
+            self.while_closing(send).await?
         };
-        // The server took the message: it answers the pending calls (or follows their closing).
-        // Saved at once, so a kill while the model thinks does not leave stale pending calls.
-        self.reported.closed(self.pending.take());
-        if is_user {
-            self.preamble_due = false;
-            self.refresh_note = None;
-            self.prefix_taken();
-            self.config.background.message_arrived();
-            self.user_context.clear();
-            self.steered();
+        // A closing deadline can drop this future at the next await. Commit on successful
+        // headers so the next input cannot resend the results, even without an echo.
+        // Accepted server tools can also keep running without a first event.
+        if !interruptible || sent.accepts_calls() {
+            self.commit_message(sent);
         }
-        self.sync_state();
         loop {
             let item = if interruptible {
-                self.race_answer(stream.next(), &sent).await?
+                self.after_headers(stream.next(), sent).await?
             } else {
-                stream.next().await
+                self.while_closing(stream.next()).await
             };
             match item {
                 None => {
+                    self.commit_message(sent);
                     self.sync_state();
                     return Ok(());
                 }
                 Some(Ok(event)) => {
-                    sent.note(&event);
+                    self.commit_message(sent);
+                    sent.note(&event, &mut self.steer.refused);
                     self.on_stream_event(self.tools.with_real_names(event));
                 }
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
-                Some(Err(e)) => return self.after_cut(conversation, sent, e).await,
+                Some(Err(e)) => return self.after_cut(conversation, sent, e, interruptible).await,
             }
         }
     }
@@ -1026,12 +1026,14 @@ impl State {
 
     /// `perhaps_cut`: as in [`Event::AssistantMessage`].
     fn on_answer(&mut self, m: AssistantMessage, perhaps_cut: bool) {
+        // An interrupt can arrive before handle_calls, even with reused call ids.
+        self.started.clear();
+        self.partial.clear();
         self.leaf = Some(m.uuid.clone());
         self.pending = (!m.tool_calls.is_empty()).then(|| Pending {
             parent: m.uuid.clone(),
             calls: m.tool_calls.clone(),
-            done: HashMap::new(),
-            restored: false,
+            ..Pending::default()
         });
         if let Some(usage) = &m.usage {
             let (used, max) = (
@@ -1063,13 +1065,13 @@ impl State {
         cancel: &CancellationToken,
         stats: &mut TurnStats,
     ) -> Result<Vec<ToolContent>, Stop> {
-        self.partial.clear();
         self.host.reset();
         if self.closing {
             self.refuse_calls(calls, stats);
             return Ok(self.results(calls));
         }
-        let ctx = self.tool_context(cancel.clone());
+        let mut ctx = self.tool_context(cancel.clone());
+        ctx.read_tracker = self.config.read_tracker.for_answer();
         let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
             match self.tools.get(&call.name) {
@@ -1081,30 +1083,30 @@ impl State {
             }
         }
 
+        let started = self.started.clone();
         let batch = futures_util::stream::iter(parallel.into_iter().map(|run| {
+            let started = &started;
             let mut ctx = ctx.for_call(&run.call_id);
             ctx.unsandboxed = run.unsandboxed;
             async move {
+                started.record(&run.call_id);
                 let output = run.tool.run(run.args, &ctx).await;
                 (run.call_id, output)
             }
         }))
         .buffer_unordered(MAX_PARALLEL_READS);
         let mut batch = std::pin::pin!(batch);
-        loop {
-            match self.race(batch.next()).await {
-                Ok(Some((call_id, output))) => self.finish_run(&call_id, output, stats),
-                Ok(None) => break,
-                Err(stop) => {
-                    cancel.cancel();
-                    return Err(stop);
-                }
-            }
+        while let Some((call_id, output)) = self
+            .race(batch.next())
+            .await
+            .inspect_err(|_| cancel.cancel())?
+        {
+            self.finish_run(&call_id, output, stats);
         }
-        if let Err(stop) = self.run_in_order(in_order, &ctx, stats).await {
-            cancel.cancel();
-            return Err(stop);
-        }
+        self.run_in_order(in_order, &ctx, stats)
+            .await
+            .inspect_err(|_| cancel.cancel())?;
+        ctx.read_tracker.publish();
         Ok(self.results(calls))
     }
 
@@ -1198,6 +1200,11 @@ impl State {
         self.last_budget = Some(budget);
     }
 
+    fn budget_read(&mut self, budget: Budget) {
+        self.last_budget = Some(budget);
+        self.emit_status();
+    }
+
     /// Whether the turn may start: the stop threshold of the budget (see the module docs).
     async fn budget_gate(&mut self) -> Result<Gate, Stop> {
         if self.config.ignore_budget || self.closing {
@@ -1285,16 +1292,16 @@ impl State {
     async fn compact_now(&mut self, conversation: &str, instruction: &str) -> Result<bool, Stop> {
         let started = self.last_usage.map_or(0, |(used, _)| used);
         let backend = Arc::clone(&self.backend);
-        let conversation = conversation.to_owned();
-        let instruction = instruction.to_owned();
-        let compact = async move { backend.compact(&conversation, &instruction).await };
-        let answer = self.race(compact).await;
+        let answer = self.race(backend.compact(conversation, instruction)).await;
         self.compact_hold = Some(CompactHold {
             base: started,
             measured: false,
             low: None,
         });
-        if answer.is_err() {
+        if matches!(
+            answer,
+            Err(_) | Ok(Err(ApiError::Timeout { .. } | ApiError::Network { .. }))
+        ) {
             // The server may have compacted already: refresh as after a compaction.
             self.after_compaction();
         }
@@ -1316,34 +1323,19 @@ async fn send_with_retry(
     backend: Arc<dyn Backend>,
     sleep: SleepFn,
     conversation: String,
-    message: OutgoingMessage,
+    message: &OutgoingMessage,
 ) -> Result<EventStream, ApiError> {
-    match backend.send(&conversation, &message).await {
+    match backend.send(&conversation, message).await {
         Err(e) if e.kind() == ErrorKind::Conflict => {
             sleep(CONFLICT_RETRY_DELAY).await;
-            backend.send(&conversation, &message).await
+            backend.send(&conversation, message).await
         }
         other => other,
     }
 }
 
-/// A 4xx answer that says the request itself was not accepted (not the key, the budget, the
-/// access or the rate): for the closing of restored calls it means they were closed already.
-fn already_closed(error: &ApiError) -> bool {
-    matches!(
-        error,
-        ApiError::Http {
-            status: 400..=499,
-            ..
-        }
-    ) && !matches!(
-        error.kind(),
-        ErrorKind::Unauthorized
-            | ErrorKind::BudgetExceeded
-            | ErrorKind::NoActiveTariff
-            | ErrorKind::AccessDenied
-            | ErrorKind::RateLimited
-    )
+fn can_skip_compaction(error: &ApiError) -> bool {
+    !gone::is_gone(error) && !gone::account_refusal(error)
 }
 
 /// What [`State::budget_gate`] decided.

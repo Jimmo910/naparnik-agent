@@ -145,6 +145,11 @@ fn several_roots_in_one_project_breadth_first() {
     .unwrap();
 
     let roots = roots_of(&detect(root));
+    // Unrelated XML above the dumps must not stop the walk.
+    fs::write(root.join("Configuration.xml"), "<settings/>").unwrap();
+    assert_eq!(roots_of(&detect(root)), roots);
+    fs::write(root.join("src.xml"), "<x/>").unwrap();
+    assert_eq!(roots_of(&detect(root)), roots);
     let got: Vec<(RootKind, DumpFormat, String)> = roots
         .iter()
         .map(|r| (r.kind, r.format, display_path(&r.path)))
@@ -253,11 +258,33 @@ fn a_wide_tree_is_read_within_the_limits() {
 }
 
 #[test]
+fn only_a_known_non_metadata_root_opens_the_subdirectory() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, xml) in [("empty", ""), ("broken", "<"), ("other", "<settings/>")] {
+        fs::create_dir(tmp.path().join(name)).unwrap();
+        fs::write(tmp.path().join(format!("{name}.xml")), xml).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        fs::create_dir(tmp.path().join("missing")).unwrap();
+        std::os::unix::fs::symlink("absent", tmp.path().join("missing.xml")).unwrap();
+    }
+    let listing = probe(&mut RealFs::new(tmp.path()), &ProbeLimits::default());
+    assert_eq!(listing.files.len(), 3);
+    assert_eq!(listing.dirs.len(), 2);
+    assert_eq!(listing.dirs[1].path, Path::new("other"));
+}
+
+#[test]
 fn the_probe_stops_at_the_file_budget() {
     let tmp = tempfile::tempdir().unwrap();
     for i in 0..40 {
         fs::create_dir_all(tmp.path().join(format!("Обработка{i}"))).unwrap();
-        fs::write(tmp.path().join(format!("Обработка{i}.xml")), "<x/>").unwrap();
+        fs::write(
+            tmp.path().join(format!("Обработка{i}.xml")),
+            "<MetaDataObject><Catalog/></MetaDataObject>",
+        )
+        .unwrap();
     }
     let mut real = RealFs::new(tmp.path());
     let limits = ProbeLimits::default();

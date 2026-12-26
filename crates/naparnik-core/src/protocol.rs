@@ -14,9 +14,12 @@ use crate::text;
 use crate::user_question::UserQuestion;
 
 /// A command from the front end.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
+    /// The reading displayed by `/budget`. Updates the gate and emits a status. Not journaled.
+    #[serde(skip)]
+    BudgetRead(naparnik_api::Budget),
     /// Before a [`Op::UserInput`] or [`Op::Btw`] with pasted text in it: the words of that message the
     /// user typed. Only they name resources (`@server:address`). Not journaled.
     Typed { words: String },
@@ -291,9 +294,11 @@ pub enum Event {
         /// the journal have the reason).
         #[serde(skip)]
         reads_outside: Vec<PathBuf>,
-        /// The rule [`Decision::AllowAlways`] saves for a call of a client tool
-        /// ([`crate::permissions::PermissionPolicy::always_rule`]); `None`: "always" is not
-        /// offered, unless [`AgentQuestion::consent`] gives it a meaning. Only inside the process.
+        /// [`Decision::AllowAlways`] saves a client tool's rule
+        /// ([`crate::permissions::PermissionPolicy::always_rule`]) or remembers a server tool's
+        /// name until the session ends or, if an agent asked, until that agent ends.
+        /// With `None` only [`AgentQuestion::consent`] can offer "always".
+        /// Only inside the process.
         #[serde(skip)]
         always: Option<String>,
     },

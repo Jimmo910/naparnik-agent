@@ -103,6 +103,8 @@ pub(super) async fn stage_the_rest(git: &Git<'_>) -> Result<Vec<Submodule>> {
 /// What is not in the patch of an agent.
 #[derive(Default)]
 pub(super) struct LeftOut {
+    /// The patch deletes an ordinary file outside the submodules.
+    pub(super) has_deletions: bool,
     /// Submodules, and [`LIST`] with them when it differs.
     submodules: Vec<String>,
     /// Ordinary files in the place of a submodule.
@@ -140,7 +142,10 @@ pub(super) async fn left_out(
         }
     }
     if submodules.is_empty() {
-        return Ok(LeftOut::default());
+        return Ok(LeftOut {
+            has_deletions: others.iter().any(|entry| entry.is_deleted),
+            ..LeftOut::default()
+        });
     }
     if let Some(path) = submodules.iter().find(|path| is_cut_off(&git.root, path)) {
         return Err(Error::CutOff(path.clone()));
@@ -150,14 +155,18 @@ pub(super) async fn left_out(
         .partition(|entry| submodules.iter().any(|path| entry.is_below(path)));
     let files = inside.into_iter().filter(|entry| !entry.is_deleted);
     let files: Vec<String> = files.map(|entry| entry.path).collect();
-    let mut deleted = others.iter().filter(|entry| entry.is_deleted);
-    if !files.is_empty() && deleted.any(|entry| entry.path != LIST) {
+    let has_deletions = others.iter().any(|e| e.is_deleted && e.path != LIST);
+    if !files.is_empty() && has_deletions {
         return Err(Error::Stranded(some(&files)));
     }
     if others.iter().any(|entry| entry.path == LIST) {
         submodules.push(LIST.to_owned());
     }
-    Ok(LeftOut { submodules, files })
+    Ok(LeftOut {
+        has_deletions,
+        submodules,
+        files,
+    })
 }
 
 /// The first of `files`, and how many more there are.

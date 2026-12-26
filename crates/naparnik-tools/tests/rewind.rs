@@ -7,17 +7,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use naparnik_api::{Budget, BudgetLimits, CompactStatus, OutgoingContent, OutgoingMessage, Role};
+use async_trait::async_trait;
+use naparnik_api::{
+    Budget, BudgetLimits, CompactStatus, OutgoingContent, OutgoingMessage, Role, ToolStatus,
+};
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ResumeState};
 use naparnik_core::permissions::PermissionPolicy;
-use naparnik_core::protocol::{Event, Op};
-use naparnik_core::rewind::{Backups, Choice, FileState, Offer, Point, plan, points};
+use naparnik_core::protocol::{CallStatus, Event, Op, Risk};
+use naparnik_core::rewind::{Backups, Choice, FileState, Mark, Offer, Point, plan, points};
 use naparnik_core::session::{
-    Journal, JournalWriter, SessionMeta, fork_journal, last_answer, markdown, read_journal, recap,
-    remove_journal_files, summarize,
+    Journal, JournalRecord, JournalWriter, SessionMeta, fork_journal, last_answer, markdown,
+    read_journal, recap, remove_journal_files, summarize,
 };
-use naparnik_core::tool::ToolRegistry;
+use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use serde_json::{Value, json};
 
@@ -39,6 +42,7 @@ fn start(root: &Path, journal: &Path, script: &ScriptedBackend) -> EngineHandle 
     config.journal = Some(Box::new(JournalWriter::append(journal).unwrap()));
     let mut tools = ToolRegistry::new();
     naparnik_tools::register_file_tools(&mut tools).unwrap();
+    tools.register(Arc::new(FakeCommand)).unwrap();
     let mode = PermissionMode::FullAuto;
     let policy =
         PermissionPolicy::new(mode, &PermissionRules::default(), root, Vec::new()).unwrap();
@@ -88,6 +92,10 @@ impl Session {
 
     /// A turn in which the model makes `calls`, one message each; every call must succeed.
     async fn turn(&mut self, text: &str, calls: &[(&str, Value)]) {
+        assert_eq!(self.first_failure(text, calls).await, None);
+    }
+
+    async fn first_failure(&mut self, text: &str, calls: &[(&str, Value)]) -> Option<Event> {
         self.turns += 1;
         let n = self.turns;
         let id = |what: &str, step: usize| format!("{what}{n}-{step}");
@@ -121,12 +129,10 @@ impl Session {
         let events = self
             .until(|e| matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
             .await;
-        let failed = events.iter().find(|e| {
-            matches!(e, Event::ToolCallFinished { status, .. }
-                if *status != naparnik_core::protocol::CallStatus::Ok)
-        });
-        assert_eq!(failed, None);
         assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+        events.into_iter().find(
+            |e| matches!(e, Event::ToolCallFinished { status, .. } if *status != CallStatus::Ok),
+        )
     }
 
     fn read(&self) -> Journal {
@@ -156,7 +162,7 @@ impl Session {
     async fn carry_out(&mut self, offer: &Offer, choice: Choice, overwrite: bool) -> Vec<String> {
         self.engine
             .ops
-            .send(offer.request(choice, overwrite))
+            .send(offer.request(choice, overwrite, false))
             .unwrap();
         let events = self.until(|e| matches!(e, Event::Notice { .. })).await;
         let warnings = events.into_iter().filter_map(|e| match e {
@@ -220,6 +226,196 @@ fn read(path: &str) -> (&'static str, Value) {
 fn edit(path: &str, old: &str, new: &str) -> (&'static str, Value) {
     let args = json!({"path": path, "old_string": old, "new_string": new});
     ("edit_file", args)
+}
+
+/// A point between edits where the user saves a file or interrupts the turn.
+struct FakeCommand;
+
+#[async_trait]
+impl Tool for FakeCommand {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "test_command".into(),
+            description: "Simulate a command".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
+        Risk::Execute
+    }
+
+    fn summary(&self, args: &Value, _: &ToolContext) -> String {
+        args["command"].as_str().unwrap().into()
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        if args["command"] == "wait" {
+            ctx.emit(Event::Notice {
+                message: "waiting".into(),
+            });
+            return std::future::pending().await;
+        }
+        assert_eq!(args["command"], "save");
+        let path = ctx.cwd.join("a.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("my {text}")).unwrap();
+        ToolOutput::ok("saved")
+    }
+}
+
+/// All calls come in one answer. Only the last may fail or be interrupted.
+async fn batch(s: &mut Session, calls: &[(&str, Value)], last: ToolStatus) {
+    let args: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| (format!("c{i}"), *name, args.to_string()))
+        .collect();
+    let batch: Vec<_> = args
+        .iter()
+        .map(|(id, name, args)| (id.as_str(), *name, args.as_str()))
+        .collect();
+    s.script.expect_send(
+        SseBuilder::new()
+            .user_echo("user", None)
+            .assistant_start("batch", "user")
+            .assistant_final("batch", "user", "", &batch, "tool_calls", None),
+    );
+    let mut reply = SseBuilder::new();
+    let mut parent = "batch".to_owned();
+    for (i, (id, name, _)) in batch.iter().enumerate() {
+        let status = match (i + 1 == calls.len(), last) {
+            (true, ToolStatus::Error) => "error",
+            (true, ToolStatus::Rejected) => "rejected",
+            _ => "ok",
+        };
+        let result = format!("t{i}");
+        reply = reply.tool_message(&result, &parent, id, name, status, None);
+        parent = result;
+    }
+    if last != ToolStatus::Rejected {
+        reply = reply.assistant_start("end", &parent).assistant_final(
+            "end",
+            &parent,
+            "Done",
+            &[],
+            "stop",
+            None,
+        );
+    }
+    s.script.expect_send(reply);
+    s.engine
+        .ops
+        .send(Op::UserInput {
+            text: "batch".into(),
+        })
+        .unwrap();
+    if last == ToolStatus::Rejected {
+        s.until(|e| matches!(e, Event::Notice { message } if message == "waiting"))
+            .await;
+        s.engine.ops.send(Op::Interrupt).unwrap();
+        s.until(|e| matches!(e, Event::TurnInterrupted)).await;
+    } else {
+        let events = s
+            .until(|e| matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
+            .await;
+        assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    }
+    let sent = s.script.sent();
+    let OutgoingContent::ToolResults(results) = &sent.last().unwrap().1.content else {
+        panic!("expected tool results");
+    };
+    assert_eq!(results.len(), calls.len());
+    let (result, earlier) = results.split_last().unwrap();
+    assert!(earlier.iter().all(|r| r.status == ToolStatus::Ok));
+    assert_eq!(result.status, last);
+    if last == ToolStatus::Error {
+        let text = result.content.as_deref().unwrap();
+        assert!(text.contains("read it again"));
+        assert!(text.contains("in your next answer"));
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_allows_a_write_in_a_later_answer() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    std::fs::write(s.file("a.txt"), "original").unwrap();
+    let calls = [read("./a.txt"), write("a.txt", "lost")];
+    batch(&mut s, &calls, ToolStatus::Error).await;
+    assert_eq!(s.text("a.txt"), "original");
+    assert_eq!(s.offer("batch").point.changed, 0);
+    s.turn("retry", &[write("a.txt", "updated")]).await;
+    assert_eq!(s.text("a.txt"), "updated");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_reread_must_reach_the_model_before_it_can_apply_both_edits() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one two")]).await;
+    std::fs::write(s.file("a.txt"), "my one two").unwrap();
+    let calls = [read("a.txt"), edit("a.txt", "one", "1")];
+    batch(&mut s, &calls, ToolStatus::Error).await;
+    assert_eq!(s.text("a.txt"), "my one two");
+    let edits = [edit("a.txt", "one", "1"), edit("a.txt", "two", "2")];
+    batch(&mut s, &edits, ToolStatus::Ok).await;
+    assert_eq!(s.text("a.txt"), "my 1 2");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_file_can_be_created_and_edited_in_one_answer() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    let calls = [write("a.txt", "one"), edit("a.txt", "one", "two")];
+    batch(&mut s, &calls, ToolStatus::Ok).await;
+    assert_eq!(s.text("a.txt"), "two");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_reread_does_not_replace_the_record_of_a_later_edit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    let calls = [read("./a.txt"), edit("a.txt", "one", "two")];
+    batch(&mut s, &calls, ToolStatus::Ok).await;
+    s.turn("again", &[edit("a.txt", "two", "three")]).await;
+    assert_eq!(s.text("a.txt"), "three");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn an_edit_before_an_interrupted_command_allows_the_next_edit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    let calls = [
+        edit("a.txt", "one", "two"),
+        ("test_command", json!({"command": "wait"})),
+    ];
+    batch(&mut s, &calls, ToolStatus::Rejected).await;
+    assert_eq!(s.text("a.txt"), "two");
+    s.turn("again", &[edit("a.txt", "two", "three")]).await;
+    assert_eq!(s.text("a.txt"), "three");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_user_change_between_two_edits_of_one_answer_stops_the_second_edit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one two")]).await;
+    let calls = [
+        edit("a.txt", "one", "1"),
+        ("test_command", json!({"command": "save"})),
+        edit("a.txt", "two", "2"),
+    ];
+    batch(&mut s, &calls, ToolStatus::Error).await;
+    assert_eq!(s.text("a.txt"), "my 1 two");
+    s.script.verify();
 }
 
 #[tokio::test]
@@ -351,6 +547,83 @@ async fn a_file_changed_by_something_else_is_named_and_kept_until_the_user_says_
     assert_eq!(s.text("a.txt"), "1");
 }
 
+#[tokio::test]
+async fn a_refused_edit_does_not_claim_the_users_replacement() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    std::fs::write(s.file("a.txt"), "my one").unwrap();
+    let failure = s
+        .first_failure("edit", &[edit("a.txt", "one", "two")])
+        .await;
+    assert!(matches!(
+        failure,
+        Some(Event::ToolCallFinished {
+            status: CallStatus::Error,
+            ..
+        })
+    ));
+    assert_eq!(s.offer("edit").point.changed, 0);
+    let offer = s.offer("create");
+    assert_eq!(offer.plan.conflicts[0].path, s.file("a.txt"));
+    assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
+    assert_eq!(s.text("a.txt"), "my one");
+    let journal = s.read();
+    let writes = journal.records.iter().filter(|r| {
+        matches!(
+            r,
+            JournalRecord::Mark {
+                mark: Mark::After { .. },
+                ..
+            }
+        )
+    });
+    assert_eq!(writes.count(), 1);
+}
+
+#[tokio::test]
+async fn a_later_successful_edit_does_not_hide_a_change_between_turns() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    std::fs::write(s.file("a.txt"), "my one").unwrap();
+    s.turn("edit", &[read("a.txt"), edit("a.txt", "one", "two")])
+        .await;
+    let offer = s.offer("create");
+    assert_eq!(offer.plan.conflicts[0].path, s.file("a.txt"));
+    assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
+    assert_eq!(s.text("a.txt"), "my two");
+
+    // The manual change is exactly what undoing just the second turn should restore.
+    let edit = s.offer("edit");
+    assert!(edit.plan.conflicts.is_empty());
+    assert!(!edit.asks(Choice::Files));
+    assert_eq!(s.carry_out(&edit, Choice::Files, false).await, [""; 0]);
+    assert_eq!(s.text("a.txt"), "my one");
+}
+
+#[tokio::test]
+async fn resuming_in_another_project_leaves_the_original_alone_by_default() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    let original = s.file("notes.txt");
+    std::fs::write(&original, "old").unwrap();
+    s.turn(
+        "edit",
+        &[read("notes.txt"), edit("notes.txt", "old", "new")],
+    )
+    .await;
+    s.root = s.root.with_file_name("other");
+    std::fs::create_dir(&s.root).unwrap();
+    std::fs::write(s.file("notes.txt"), "other").unwrap();
+    s.restart().await;
+    let offer = s.offer("edit");
+    assert!(offer.asks(Choice::Files));
+    assert_eq!(s.carry_out(&offer, Choice::Files, false).await, [""; 0]);
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "new");
+    assert_eq!(s.text("notes.txt"), "other");
+}
+
 /// A file the user has deleted since is "changed" too, and comes back on request.
 #[tokio::test]
 async fn a_deleted_file_comes_back_after_a_restart_of_the_session() {
@@ -462,7 +735,7 @@ async fn a_running_turn_is_not_rewound() {
     s.until(|e| matches!(e, Event::UserMessage { .. })).await;
     s.engine
         .ops
-        .send(offer.request(Choice::Conversation, false))
+        .send(offer.request(Choice::Conversation, false, false))
         .unwrap();
     s.until(|e| matches!(e, Event::Warning { .. })).await;
     s.engine.ops.send(Op::Interrupt).unwrap();

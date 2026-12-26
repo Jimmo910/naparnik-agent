@@ -51,7 +51,8 @@ impl Screen {
     }
 
     fn shown(&self) -> String {
-        let lines = self.app.rewind.lines(70, self.app.theme);
+        let room = usize::from(self.app.live_cap(24) - 1);
+        let lines = self.app.rewind.lines(70, self.app.theme, room);
         lines.iter().map(|line| format!("{line}\n")).collect()
     }
 
@@ -250,6 +251,69 @@ fn files_changed_by_something_else_are_asked_about_and_left_by_default() {
         assert_eq!((request.files.len(), &request.to), (files, &None));
         assert!(s.app.input.is_empty());
     }
+}
+
+#[test]
+fn both_file_questions_scroll_without_moving_the_selection() {
+    let mut s = Screen::new();
+    s.app.set_adaptive_screen(true);
+    let conflicts = (0..12)
+        .map(|i| change(&format!("/other/file-{i}.txt")))
+        .collect();
+    s.reply(offer(conflicts));
+    s.key(KeyCode::End);
+    s.key(KeyCode::Enter);
+    for question in ["ваши правки", "за пределами"] {
+        let first = s.shown();
+        assert!(first.contains(question), "{first}");
+        assert!(first.contains("/other/file-0.txt") && first.contains("PgDn"));
+        assert!(!first.contains("/other/file-11.txt"));
+        s.key(KeyCode::PageDown);
+        let last = s.shown();
+        assert!(last.contains("/other/file-11.txt"), "{last}");
+        assert!(last.contains("› Оставить эти файлы"), "{last}");
+        s.key(KeyCode::PageUp);
+        assert_eq!(s.shown(), first);
+        if question == "ваши правки" {
+            s.key(KeyCode::Down);
+            assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+        }
+    }
+    let effects = s.key(KeyCode::Enter);
+    assert_eq!(sent(&effects).unwrap().files, [change("a.txt")]);
+}
+
+#[test]
+fn the_outside_question_shows_even_a_long_path_in_full() {
+    let mut s = Screen::new();
+    let HostReply::RewindOffer(mut files) = offer(Vec::new()) else {
+        panic!("expected an offer");
+    };
+    let path = format!("/other/{}notes.txt", "sub/".repeat(20));
+    files.plan.changes.push(change(&path));
+    s.reply(HostReply::RewindOffer(files));
+    s.key(KeyCode::End);
+    assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+    assert!(s.shown().replace('\n', "").contains(&path));
+    s.key(KeyCode::Down);
+    let effects = s.key(KeyCode::Enter);
+    assert_eq!(sent(&effects).unwrap().files[1], change(&path));
+}
+
+#[test]
+fn agreeing_to_overwrite_conflicts_does_not_include_another_project() {
+    let mut s = Screen::new();
+    s.reply(offer(vec![change("mine.txt"), change("/other/notes.txt")]));
+    s.key(KeyCode::End);
+    s.key(KeyCode::Enter);
+    s.key(KeyCode::Down);
+    assert_eq!(sent(&s.key(KeyCode::Enter)), None);
+    let shown = s.shown();
+    assert!(shown.contains("/other/notes.txt"), "{shown}");
+    assert!(!shown.contains("mine.txt"), "{shown}");
+    let effects = s.key(KeyCode::Enter);
+    let request = sent(&effects).unwrap();
+    assert_eq!(request.files, [change("a.txt"), change("mine.txt")]);
 }
 
 /// `о` is on the key of `j`, which moves the highlight to "overwrite".

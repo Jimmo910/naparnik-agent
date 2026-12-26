@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use naparnik_core::display::sanitize;
-use naparnik_core::protocol::Op;
+use naparnik_core::protocol::{Event, Op};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -354,6 +354,15 @@ impl App {
             rows.filter(move |row| row.anchor.block >= first)
                 .map(|row| &row.line),
         )
+    }
+
+    /// Keep the live styling without driving loops or sending ops to the closing session.
+    pub fn append_notice(&mut self, event: &Event) {
+        if matches!(event, Event::Notice { .. } | Event::Warning { .. }) {
+            let mut effects = Vec::new();
+            self.on_event(event.clone(), &mut effects);
+            self.record_transcript(&effects);
+        }
     }
 
     /// Add a plain startup or resume recap using the same sanitization as live notes.

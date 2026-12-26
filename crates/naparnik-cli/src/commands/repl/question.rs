@@ -40,16 +40,15 @@ pub(super) fn approval_question(kind: ApprovalKind, summary: &str, reason: Optio
     sanitize(&line).into_owned()
 }
 
-/// "Always" is an answer to the question: a client tool's one names a rule it saves or is about
-/// agents, a server tool is allowed until the session ends. Elsewhere it is asked again.
+/// The asking engine can remember a server tool, a client tool's rule or consent for agents.
 pub(in crate::commands) fn offers_always(
     kind: ApprovalKind,
-    rule: Option<&str>,
+    always: Option<&str>,
     agent: Option<AgentQuestion>,
 ) -> bool {
     match kind {
-        ApprovalKind::Tool => rule.is_some() || agent.and_then(AgentQuestion::consent).is_some(),
-        ApprovalKind::ServerTool => true,
+        ApprovalKind::Tool => always.is_some() || agent.and_then(AgentQuestion::consent).is_some(),
+        ApprovalKind::ServerTool => always.is_some(),
         ApprovalKind::ContinueTurn
         | ApprovalKind::ServerToolLimit
         | ApprovalKind::Unsandboxed
@@ -70,16 +69,50 @@ pub(super) fn file_rule(rule: Option<&str>, risk: Option<Risk>) -> String {
 /// Lines of an approval preview (the diff of an edit) printed before the question.
 pub(super) const APPROVAL_PREVIEW_LINES: usize = 40;
 
+#[derive(Clone, Copy)]
+pub(in crate::commands) enum Preview<'a> {
+    File(&'a str),
+    Other(&'a str),
+}
+
+fn request_preview<'a>(
+    event: &'a Event,
+    renderer: &crate::render::Renderer<impl std::io::Write, impl std::io::Write>,
+) -> Option<Preview<'a>> {
+    let Event::ApprovalRequested {
+        call_id,
+        risk,
+        preview: Some(text),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    // A running agent forwards the edit under its own call.
+    Some(
+        if *risk == Some(Risk::Edit) && !renderer.agent_patch(call_id.as_deref()) {
+            Preview::File(text)
+        } else {
+            Preview::Other(text)
+        },
+    )
+}
+
 /// What is printed for an approval request: the preview of the change, if any (escaped, at most
 /// [`APPROVAL_PREVIEW_LINES`] lines), then the question line ([`approval_question`]).
 pub(super) fn approval_text(
     kind: ApprovalKind,
     summary: &str,
     reason: Option<&str>,
-    preview: Option<&str>,
+    preview: Option<Preview<'_>>,
 ) -> String {
     let mut out = String::new();
-    if let Some(preview) = preview {
+    if let Some(Preview::File(diff)) = preview {
+        for line in naparnik_tui::app::approval_diff(diff, u16::MAX, APPROVAL_PREVIEW_LINES) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    } else if let Some(Preview::Other(preview)) = preview {
         let lines: Vec<&str> = preview.lines().collect();
         for line in lines.iter().take(APPROVAL_PREVIEW_LINES) {
             out.push_str(&sanitize(line));
@@ -115,7 +148,7 @@ pub(in crate::commands) fn request_text(
     kind: ApprovalKind,
     summary: &str,
     reason: Option<&str>,
-    preview: Option<&str>,
+    preview: Option<Preview<'_>>,
     danger: Option<Danger>,
 ) -> String {
     let mut out = approval_text(kind, summary, reason, preview);
@@ -156,8 +189,11 @@ pub(super) fn tool_answer(line: &str, always: bool) -> Option<Answer> {
 
 /// The lines above the prompt of a question about an agent: what "always" means there and the
 /// answer of its own, as the TUI words them. Empty for any other question.
-pub(super) fn agent_answers(agent: Option<AgentQuestion>) -> String {
-    let always = agent.and_then(AgentQuestion::always_label);
+fn agent_answers(agent: Option<AgentQuestion>, kind: ApprovalKind, offered: bool) -> String {
+    let always = match (agent, kind, offered) {
+        (Some(_), ApprovalKind::ServerTool, true) => Some(text::APPROVAL_AGENT_SERVER_TOOL),
+        _ => agent.and_then(AgentQuestion::always_label),
+    };
     let finish = agent
         .is_some_and(AgentQuestion::can_finish)
         .then_some(AgentQuestion::FINISH_LABEL);
@@ -205,7 +241,6 @@ impl Repl {
             summary,
             risk,
             reason,
-            preview,
             agent,
             always,
             ..
@@ -215,14 +250,13 @@ impl Repl {
         };
         let danger = call_danger(*kind, *risk, summary);
         let mut question = self.renderer.agent_call(call_id.as_ref(), *kind, summary);
-        let (reason, preview) = (reason.as_deref(), preview.as_deref());
-        question += &request_text(*kind, summary, reason, preview, danger);
-        let rule = always.as_deref();
-        if agent.and_then(AgentQuestion::consent).is_none() {
-            question += &file_rule(rule, *risk);
+        let preview = request_preview(event, &self.renderer);
+        question += &request_text(*kind, summary, reason.as_deref(), preview, danger);
+        if *kind == ApprovalKind::Tool && agent.and_then(AgentQuestion::consent).is_none() {
+            question += &file_rule(always.as_deref(), *risk);
         }
-        question += &agent_answers(*agent);
-        let always = offers_always(*kind, rule, *agent);
+        let always = offers_always(*kind, always.as_deref(), *agent);
+        question += &agent_answers(*agent, *kind, always);
         self.signals.asked(*request_id, super::now());
         let answer = self.approval(&question, *kind, always, *agent).await?;
         self.signals.answered(super::now());
@@ -314,6 +348,91 @@ impl Terminal {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn both_dialogs_show_the_edit_a_running_agent_asks_about() {
+        use naparnik_core::config::PermissionMode;
+        use naparnik_core::protocol::ToolKind;
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{EditFile, ReadFile};
+        use naparnik_tui::{App, AppInput, AppOptions};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let line = format!(
+            "{}old{}old{}\n",
+            "a".repeat(1000),
+            "b".repeat(2997),
+            "c".repeat(997)
+        );
+        std::fs::write(root.join("f"), line).unwrap();
+        ReadFile.run(json!({"path":"f"}), &ctx).await;
+        let started = Event::ToolCallStarted {
+            call_id: "c1".into(),
+            name: "run_agent".into(),
+            summary: "code: example".into(),
+            kind: ToolKind::Client,
+        };
+        let mut renderer = crate::render::Renderer::new(Vec::new(), Vec::new());
+        renderer.event(&started).unwrap();
+        for all in [false, true] {
+            let (old, new) = if all {
+                ("old", "new")
+            } else {
+                ("oldb", "newb")
+            };
+            let args = json!({"path":"f", "old_string":old, "new_string":new, "replace_all":all});
+            let event = Event::ApprovalRequested {
+                request_id: 1,
+                call_id: Some("c1".into()),
+                kind: ApprovalKind::Tool,
+                summary: "f".into(),
+                risk: Some(Risk::Edit),
+                reason: None,
+                preview: Some(EditFile.preview(&args, &ctx).unwrap()),
+                agent: Some(AgentQuestion::Other),
+                reads_outside: Vec::new(),
+                always: None,
+            };
+            let check = |shown: &str| {
+                assert!(
+                    shown.contains("aoldb") && shown.contains("anewb"),
+                    "{shown}"
+                );
+                assert_eq!(
+                    shown.contains("Строк со скрытыми правками: 1"),
+                    all,
+                    "{shown}"
+                );
+                assert!(!shown.contains("partially shown"), "{shown}");
+            };
+            let preview = request_preview(&event, &renderer);
+            check(&request_text(ApprovalKind::Tool, "f", None, preview, None));
+            for width in [80, 40] {
+                let mut app = App::new(AppOptions {
+                    width,
+                    height: 40,
+                    no_color: false,
+                    mode: PermissionMode::Ask,
+                    trusted: true,
+                });
+                for e in [Event::TurnStarted, started.clone(), event.clone()] {
+                    app.handle(AppInput::Engine(e));
+                }
+                let height = naparnik_tui::terminal::viewport_rows(app.height());
+                let lines = naparnik_tui::app::dialog_lines(&app, width, height);
+                check(
+                    &lines
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        }
+    }
+
     /// The answers of a question about an agent: named above the prompt, taken only where they are
     /// offered, with the Russian layout too.
     #[test]
@@ -341,7 +460,7 @@ mod tests {
                 Some(&on),
             ),
         ] {
-            assert_eq!(agent_answers(Some(agent)), shown);
+            assert_eq!(agent_answers(Some(agent), ApprovalKind::Tool, true), shown);
             let typed = |line| typed_decision(line, ApprovalKind::Tool, true, Some(agent));
             for key in ["o", "щ", "Щ"] {
                 assert_eq!(typed(key).as_ref(), finish, "{agent:?} {key}");
@@ -354,7 +473,7 @@ mod tests {
             assert_eq!(typed("ф"), Some(Decision::AllowAlways));
             assert_eq!(typed("н"), Some(Decision::Allow));
         }
-        assert_eq!(agent_answers(None), "");
+        assert_eq!(agent_answers(None, ApprovalKind::Tool, true), "");
         for key in ["g", "o", "п", "щ"] {
             assert_eq!(typed_decision(key, ApprovalKind::Tool, true, None), None);
         }
@@ -377,15 +496,25 @@ mod tests {
             (ApprovalKind::Tool, None, call, true),
             (ApprovalKind::Tool, None, None, false),
             (ApprovalKind::Tool, None, other, false),
-            (ApprovalKind::ServerTool, None, None, true),
+            (ApprovalKind::ServerTool, Some("srv"), None, true),
+            (ApprovalKind::ServerTool, Some("srv"), other, true),
+            (ApprovalKind::ServerTool, None, None, false),
+            (ApprovalKind::ServerTool, None, other, false),
             (ApprovalKind::ContinueTurn, None, None, false),
             (ApprovalKind::ServerToolLimit, None, None, false),
             (ApprovalKind::Unsandboxed, None, None, false),
         ] {
             assert_eq!(offers_always(kind, rule, agent), offered, "{kind:?}");
             let answer = typed_decision("a", kind, offered, agent);
-            assert_eq!(answer.is_some(), offered, "{kind:?}");
+            assert_eq!(answer, offered.then_some(Decision::AllowAlways), "{kind:?}");
             assert_eq!(approval_prompt(kind, offered).contains("[a]"), offered);
+            if kind == ApprovalKind::ServerTool {
+                let labels = agent_answers(agent, kind, offered);
+                assert_eq!(
+                    labels.contains("до конца работы этого агента"),
+                    offered && agent.is_some()
+                );
+            }
         }
         let shown = file_rule(rule, Some(Risk::ReadOnly));
         assert_eq!(shown, "\n[a] Да, всегда для read_file(/x/a.md)");

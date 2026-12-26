@@ -6,7 +6,7 @@ use std::path::Path;
 
 use naparnik_core::display::sanitize;
 use naparnik_core::named_files;
-use naparnik_core::protocol::{CallStatus, Event, Op};
+use naparnik_core::protocol::{CallStatus, Event, Op, ToolCallInfo};
 use naparnik_core::session::{
     Journal, JournalRecord, JournalSummary, find_session, format_rfc3339, list_sessions, shown,
 };
@@ -107,6 +107,10 @@ pub(super) fn replay(journal: &Journal, cwd: &Path, limit: usize) -> Vec<Value> 
             _ => {}
         }
     }
+    if !journal.warnings.is_empty() {
+        let note = crate::text::HISTORY_UNREADABLE_RECORDS;
+        replay.say(AGENT, &format!("\n\n> {note}"));
+    }
     replay.last(limit)
 }
 
@@ -147,13 +151,9 @@ impl Replay {
             Event::AssistantMessage {
                 text: answer,
                 perhaps_cut,
+                tool_calls,
                 ..
-            } if !answer.trim().is_empty() => {
-                self.say(AGENT, answer);
-                if *perhaps_cut {
-                    self.note(text::PERHAPS_CUT);
-                }
-            }
+            } => self.assistant_message(answer, *perhaps_cut, tool_calls),
             Event::ToolCallStarted { call_id, .. } => {
                 if let Some(update) = update {
                     self.call(call_id, update);
@@ -173,6 +173,18 @@ impl Replay {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn assistant_message(&mut self, answer: &str, perhaps_cut: bool, calls: &[ToolCallInfo]) {
+        for call in calls {
+            self.calls.remove(&call.id);
+        }
+        if !answer.trim().is_empty() {
+            self.say(AGENT, answer);
+            if perhaps_cut {
+                self.note(text::PERHAPS_CUT);
+            }
         }
     }
 

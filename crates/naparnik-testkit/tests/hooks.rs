@@ -115,13 +115,13 @@ impl Project {
     }
 
     /// One turn of the user's hooks: the model writes `a.txt`, then finishes.
-    async fn turn(&self, hooks: &[Hook], mode: PermissionMode) -> Turn {
+    async fn turn(&self, hooks: &[Hook], mode: PermissionMode, status: &str) -> Turn {
         let hooks = Hooks::new(hooks, HookTrust::default(), "s1");
-        self.turn_with(hooks, mode).await
+        self.turn_with(hooks, mode, status).await
     }
 
-    async fn turn_with(&self, hooks: Hooks, mode: PermissionMode) -> Turn {
-        let script = script();
+    async fn turn_with(&self, hooks: Hooks, mode: PermissionMode, status: &str) -> Turn {
+        let script = script(status);
         let mut engine = start(&self.root(), &script, hooks, mode);
         let turn = finish_turn(&mut engine, &script).await;
         engine.ops.send(Op::Shutdown).unwrap();
@@ -147,15 +147,17 @@ fn calls(tool: &str, args: &Value) -> ScriptedBackend {
     script
 }
 
-fn script() -> ScriptedBackend {
-    script_of("write_file", &json!({"path": "a.txt", "content": "x"}))
+fn script(status: &str) -> ScriptedBackend {
+    let args = json!({"path": "a.txt", "content": "x"});
+    script_of("write_file", &args, status)
 }
 
-/// The call, then the end of the turn.
-fn script_of(tool: &str, args: &Value) -> ScriptedBackend {
+/// The call, the echo of the expected result, then the end of the turn.
+fn script_of(tool: &str, args: &Value, status: &str) -> ScriptedBackend {
     let script = calls(tool, args);
     script.expect_send(
         SseBuilder::new()
+            .tool_message("t1", "a1", "w1", tool, status, None)
             .assistant_start("a2", "t1")
             .assistant_final("a2", "t1", "Готово.", &[], "stop", None),
     );
@@ -224,7 +226,7 @@ async fn a_refusal_stops_the_call_before_the_user_is_asked() {
         before(&["log", "in.log", "refuse", "только чтение"]),
         before(&["log", "second.log"]),
     ];
-    let turn = project.turn(&hooks, PermissionMode::Ask).await;
+    let turn = project.turn(&hooks, PermissionMode::Ask, "rejected").await;
     assert_eq!(turn.result.status, ToolStatus::Rejected);
     assert_eq!(
         turn.said(),
@@ -279,7 +281,8 @@ async fn a_powershell_hook_reads_russian_text() {
     ];
     let hooks = Hooks::new(&hooks, HookTrust::default(), "s1");
     let text = "Процедура Привет() № 1";
-    let script = script_of("write_file", &json!({"path": "a.txt", "content": text}));
+    let args = json!({"path": "a.txt", "content": text});
+    let script = script_of("write_file", &args, "ok");
     let mut engine = start(&project.root(), &script, hooks, PermissionMode::FullAuto);
     let turn = finish_turn(&mut engine, &script).await;
     engine.ops.send(Op::Shutdown).unwrap();
@@ -298,7 +301,7 @@ async fn a_powershell_hook_reads_russian_text() {
 async fn a_hook_that_lets_a_call_pass_does_not_allow_it() {
     let project = Project::new();
     let hooks = [before(&["log", "in.log", "say", "allow"])];
-    let turn = project.turn(&hooks, PermissionMode::Ask).await;
+    let turn = project.turn(&hooks, PermissionMode::Ask, "rejected").await;
     assert_eq!(
         (turn.questions, turn.result.status),
         (1, ToolStatus::Rejected)
@@ -308,7 +311,7 @@ async fn a_hook_that_lets_a_call_pass_does_not_allow_it() {
 
     // The policy refuses first: no hook runs.
     let project = Project::new();
-    let turn = project.turn(&hooks, PermissionMode::Plan).await;
+    let turn = project.turn(&hooks, PermissionMode::Plan, "rejected").await;
     assert_eq!(turn.result.status, ToolStatus::Rejected);
     assert!(!project.root().join("in.log").exists());
 }
@@ -321,7 +324,10 @@ async fn only_the_named_tools_are_stopped() {
     };
     for (tool, edited) in [("run_*", true), ("{edit_file,write_file}", false)] {
         let project = Project::new();
-        project.turn(&[only(tool)], PermissionMode::FullAuto).await;
+        let status = if edited { "ok" } else { "rejected" };
+        project
+            .turn(&[only(tool)], PermissionMode::FullAuto, status)
+            .await;
         assert_eq!(project.edited(), edited, "{tool}");
     }
 }
@@ -343,7 +349,7 @@ async fn a_failed_or_hung_hook_warns_and_only_a_guard_refuses() {
     ] {
         let project = Project::new();
         let turn = project
-            .turn(std::slice::from_ref(&hook), PermissionMode::FullAuto)
+            .turn(std::slice::from_ref(&hook), PermissionMode::FullAuto, "ok")
             .await;
         assert_eq!(turn.result.status, ToolStatus::Ok, "{why}");
         assert!(project.edited(), "{why}");
@@ -351,7 +357,9 @@ async fn a_failed_or_hung_hook_warns_and_only_a_guard_refuses() {
         assert!(turn.warnings[0].contains(why), "{:?}", turn.warnings);
 
         let project = Project::new();
-        let turn = project.turn(&[guard(hook)], PermissionMode::FullAuto).await;
+        let turn = project
+            .turn(&[guard(hook)], PermissionMode::FullAuto, "rejected")
+            .await;
         assert_eq!(turn.result.status, ToolStatus::Rejected, "{why}");
         assert!(turn.said().contains("could not decide"), "{}", turn.said());
         assert!(!project.edited(), "{why}");
@@ -372,7 +380,7 @@ async fn hooks_add_text_for_the_model() {
             &["log", "after.log", "say", "отформатировано"],
         ),
     ];
-    let turn = project.turn(&hooks, PermissionMode::FullAuto).await;
+    let turn = project.turn(&hooks, PermissionMode::FullAuto, "ok").await;
     let note = "\n\n--- added by the naparnik program: a hook the user configured says ---\n";
     assert_eq!(turn.message, format!("go{note}ветка main\n"));
     assert_eq!(turn.result.status, ToolStatus::Ok);
@@ -399,7 +407,7 @@ async fn the_other_events_only_inform() {
         hook(HookEvent::TurnEnd, &["log", "end.log", "refuse", "x"]),
     ];
     let hooks = Hooks::new(&hooks, HookTrust::default(), "s1");
-    let script = script();
+    let script = script("rejected");
     let mut engine = start(&project.root(), &script, hooks, PermissionMode::Ask);
     let turn = finish_turn(&mut engine, &script).await;
     // The answer was the user's.
@@ -427,7 +435,15 @@ async fn an_interrupt_stops_a_running_hook() {
     let project = Project::new();
     let hooks = [before(&["log", "in.log", "sleep", "60"])];
     let hooks = Hooks::new(&hooks, HookTrust::default(), "s1");
-    let script = script();
+    let script = calls("write_file", &json!({"path": "a.txt", "content": "x"}));
+    script.expect_send(SseBuilder::new().tool_message(
+        "t1",
+        "a1",
+        "w1",
+        "write_file",
+        "rejected",
+        None,
+    ));
     let mut engine = start(&project.root(), &script, hooks, PermissionMode::FullAuto);
     project.logged("in.log", 1).await;
     engine.ops.send(Op::Interrupt).unwrap();
@@ -453,10 +469,12 @@ async fn project_hooks_need_trust_and_unchanged_files() {
         origin: CheckOrigin::Project,
         ..before(&["run", "hook.txt"])
     };
-    let run = async |hook: &Hook, trust: HookTrust| {
+    let run = async |hook: &Hook, trust: HookTrust, status: &str| {
         let hooks = Hooks::new(std::slice::from_ref(hook), trust, "s1");
         let state = hooks.states()[0].1.clone();
-        let turn = project.turn_with(hooks, PermissionMode::FullAuto).await;
+        let turn = project
+            .turn_with(hooks, PermissionMode::FullAuto, status)
+            .await;
         let edited = project.edited();
         if edited {
             std::fs::remove_file(project.root().join("a.txt")).unwrap();
@@ -466,7 +484,7 @@ async fn project_hooks_need_trust_and_unchanged_files() {
 
     // Without trust nothing of the project runs, a guard neither.
     for hook in [hook.clone(), guard(hook.clone())] {
-        let (state, edited, turn) = run(&hook, project.trust(false, FilePins::new())).await;
+        let (state, edited, turn) = run(&hook, project.trust(false, FilePins::new()), "ok").await;
         assert_eq!((state, edited), (HookState::Untrusted, true));
         assert_eq!(turn.warnings.len(), 1, "{:?}", turn.warnings);
         assert!(
@@ -478,18 +496,18 @@ async fn project_hooks_need_trust_and_unchanged_files() {
 
     let pins = pin_files([(hook.command.clone(), Path::new(""))], &project.root());
     assert_eq!(pins.keys().collect::<Vec<_>>(), ["hook.txt"]);
-    let (state, edited, turn) = run(&hook, project.trust(true, pins.clone())).await;
+    let (state, edited, turn) = run(&hook, project.trust(true, pins.clone()), "rejected").await;
     assert_eq!((state, edited), (HookState::Active, false));
     assert!(turn.said().ends_with("из проекта"), "{}", turn.said());
 
     // The file changed after the trust: it does not run, and a guard keeps refusing.
     project.write("hook.txt", "log\nstolen.log\n");
     let changed = HookState::FileChanged("hook.txt".to_owned());
-    let (state, edited, turn) = run(&hook, project.trust(true, pins.clone())).await;
+    let (state, edited, turn) = run(&hook, project.trust(true, pins.clone()), "ok").await;
     assert_eq!((&state, edited), (&changed, true));
     assert_eq!(turn.warnings.len(), 1, "{:?}", turn.warnings);
     assert!(turn.warnings[0].contains("hook.txt"), "{:?}", turn.warnings);
-    let (state, edited, _) = run(&guard(hook), project.trust(true, pins)).await;
+    let (state, edited, _) = run(&guard(hook), project.trust(true, pins), "rejected").await;
     assert_eq!((state, edited), (changed, false));
     assert!(!project.root().join("stolen.log").exists());
 }
@@ -517,7 +535,9 @@ async fn a_link_in_the_path_of_a_hooks_file_stops_the_hook() {
     std::os::unix::fs::symlink("other/dir", root.join("tools")).unwrap();
     let changed = HookState::FileChanged("hook.txt".to_owned());
     assert_eq!(hooks.states()[0].1, changed);
-    project.turn_with(hooks, PermissionMode::FullAuto).await;
+    project
+        .turn_with(hooks, PermissionMode::FullAuto, "rejected")
+        .await;
     assert!(!project.edited() && !root.join("stolen.log").exists());
 }
 
@@ -531,7 +551,9 @@ async fn the_calls_of_agents_have_the_role_of_the_agent() {
         before(&["log", "in.log", "refuse", "no"]),
     ];
     let hooks = Hooks::new(&hooks, HookTrust::default(), "s1").for_agent("code");
-    let turn = project.turn_with(hooks, PermissionMode::FullAuto).await;
+    let turn = project
+        .turn_with(hooks, PermissionMode::FullAuto, "rejected")
+        .await;
     assert_eq!((turn.message.as_str(), project.edited()), ("go", false));
     assert_eq!(project.logged("in.log", 1).await[0]["agent"], "code");
     assert!(!project.root().join("end.log").exists());
@@ -570,7 +592,7 @@ async fn the_models_own_question_is_told_to_the_hooks() {
     let hooks = Hooks::new(&hooks, HookTrust::default(), "s1");
     let options = [json!({"label": "SQLite"}), json!({"label": "Postgres"})];
     let args = json!({"question": "Which?", "options": options});
-    let script = script_of("ask_user", &args);
+    let script = script_of("ask_user", &args, "ok");
     let mut engine = start(&project.root(), &script, hooks, PermissionMode::Ask);
     let mut asked = false;
     loop {

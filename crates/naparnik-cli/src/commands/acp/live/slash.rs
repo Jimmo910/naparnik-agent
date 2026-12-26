@@ -204,7 +204,11 @@ impl Live {
             }
             Command::Context(None) => slash::CONTEXT_USAGE.to_owned(),
             Command::Budget => match session.client.budget().await {
-                Ok(limits) => budget::render(&limits),
+                Ok(limits) => {
+                    let text = budget::render(&limits);
+                    self.op(Op::BudgetRead(limits));
+                    text
+                }
                 Err(e) => describe_api_error(&e),
             },
             Command::Memory(words) if words.is_empty() => session.rules.files().report,

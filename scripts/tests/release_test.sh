@@ -205,6 +205,11 @@ changed_in "$C"
 expect "changes: the nearest tag, also behind a merge" changed_is "## Что изменилось" "" "### Новое" "" "- Из ветки. (#8)"
 git clone -q --no-tags "file://$C" "$T/tagless" 2> /dev/null
 expect "changes: a clone without tags is refused" refused_with "$T/tagless" "lacks tags of its origin (v0.3.3, v0.3.9)"
+git -C "$T/tagless" fetch -q origin tag v0.3.3
+expect "changes: an older tag alone is not enough" refused_with "$T/tagless" "lacks tags of its origin (v0.3.9)"
+git -C "$T/tagless" fetch -q --tags origin
+expect "changes: fetching all tags restores the preview" changed_in "$T/tagless"
+expect "changes: the preview omits earlier releases" changed_is "## Что изменилось" "" "### Новое" "" "- Из ветки. (#8)"
 git clone -q --depth 1 "file://$C" "$T/shallow-changes" 2> /dev/null
 expect "changes: a shallow clone is refused" refused_with "$T/shallow-changes" "a shallow clone"
 fragment feature-x "- Неизвестный раздел. (#9)"
@@ -336,6 +341,20 @@ if ! command -v x86_64-w64-mingw32-gcc > /dev/null 2>&1; then
     expect "windows without mingw: not packed" bash -c "! python3 -I '$R/scripts/release_pack.py' pack '$version' '$out/build' '$dist' x86_64-pc-windows-gnu 2> /dev/null"
 fi
 mv "$T/mingw.off" "$T/bin/x86_64-w64-mingw32-gcc"
+
+# Run the workflow's build step with the fake tools. Only the second target lacks a runner.
+awk '
+    /^      - name: Build and smoke check / { step = 1 }
+    step && /^        run: [|]$/ { body = 1; next }
+    body && !/^          / { exit }
+    body { print }
+' "$source_repo/.github/workflows/release.yml" > "$T/build-step.sh"
+(cd "$R" && VERSION="$version" COMMIT="$commit" TARGETS="$native $cross" NAPARNIK_REQUIRE_SMOKE=1 \
+    bash -eo pipefail "$T/build-step.sh") > "$T/build-step.log" 2>&1
+expect "required smoke check without a runner: exit 1" test $? -eq 1
+expect "required smoke check: the native program ran" grep -qF "smoke-ok(native)" "$T/build-step.log"
+expect "required smoke check: the other target blocks packaging" \
+    grep -qxF "RESULT $cross failed smoke-required" "$T/build-step.log"
 
 # ---- the smoke check compares the version and the commit ----
 FAKE_BAKED_COMMIT=deadbee build "$native" "$cross" x86_64-pc-windows-gnu

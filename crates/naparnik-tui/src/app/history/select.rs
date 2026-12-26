@@ -164,6 +164,16 @@ fn pick(line: &Line<'_>, columns: &RangeInclusive<usize>, indent: usize) -> Stri
         .collect()
 }
 
+fn block_rows(
+    rows: &[Row],
+    block: usize,
+    block_of: impl Fn(&Row) -> usize,
+) -> impl Iterator<Item = &Row> {
+    let first = rows.partition_point(|row| block_of(row) < block);
+    let end = rows.partition_point(|row| block_of(row) <= block);
+    rows[first..end].iter()
+}
+
 impl Transcript {
     /// The row at `y` rows from the top of a view of `height` rows; past its rows the nearest one.
     fn row_at(&self, height: usize, y: usize) -> Option<&Row> {
@@ -185,7 +195,7 @@ impl Transcript {
             return joins(source, self.width);
         }
         let hanging = self.hanging.contains_key(&block);
-        let rows = self.rows.iter().filter(|row| row.anchor.block == block);
+        let rows = block_rows(&self.rows, block, |row| row.anchor.block);
         rows.enumerate()
             .filter(|(_, row)| row.line.alignment == CONTINUES)
             .map(|(index, row)| {
@@ -543,6 +553,29 @@ fn screen_point(y: u16) -> Anchor {
         block: usize::from(y),
         offset: 0,
     }
+}
+
+#[test]
+fn doubling_plain_blocks_does_not_quadruple_row_visits() {
+    fn visits(count: usize) -> usize {
+        let rows: Vec<_> = (0..count)
+            .map(|block| Row {
+                anchor: Anchor { block, offset: 0 },
+                line: Line::from("x"),
+            })
+            .collect();
+        let seen = std::cell::Cell::new(0);
+        for block in 0..count {
+            let mut found = block_rows(&rows, block, |row| {
+                seen.set(seen.get() + 1);
+                row.anchor.block
+            });
+            assert_eq!(found.next().map(|row| row.anchor.block), Some(block));
+            assert!(found.next().is_none());
+        }
+        seen.get()
+    }
+    assert!(visits(2_000) < 3 * visits(1_000));
 }
 
 #[cfg(test)]

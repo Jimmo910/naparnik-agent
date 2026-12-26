@@ -22,12 +22,14 @@ mod tui_host;
 
 mod project_info;
 
+use naparnik_core::config::{Dirs, SystemEnv};
 use tokio::task::JoinError;
 
 use crate::cli::{Cli, Command, McpCommand, SandboxCommand, SessionArgs};
 use crate::context::Context;
 use crate::copy::SessionCopy;
 use crate::errors::EXIT_INTERRUPTED;
+use crate::keypipe::ProgramEnv;
 use crate::signals::Interrupts;
 use crate::{text, ui};
 
@@ -122,7 +124,14 @@ async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
         }
         Some(Command::Budget) => budget::run(&Context::load(&cli)?).await,
         Some(Command::Login) => login::login(&Context::load(&cli)?).await,
-        Some(Command::Logout) => login::logout(&Context::load(&cli)?),
+        Some(Command::Logout) => {
+            let env = ProgramEnv {
+                piped: &cli.piped_key,
+                #[cfg(test)]
+                key_reads: None,
+            };
+            login::logout(&Dirs::system(&SystemEnv)?, &env)
+        }
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
         Some(Command::Doctor { offline: false }) => Box::pin(doctor(&cli)).await,
         Some(Command::Exec(args)) => exec::run(&cli, args, task).await,

@@ -6,6 +6,7 @@
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
 use naparnik_core::queue::{Deliveries, MessageQueue, Queued};
+use naparnik_core::session::shown;
 use naparnik_core::slash::{AgentsCommand, shell_command};
 use ratatui::text::{Line, Span};
 
@@ -81,13 +82,20 @@ impl App {
     /// that starts a turn.
     pub(super) fn send_queued(&mut self, fx: &mut Vec<AppEffect>) {
         while let Some((entry, typed)) = self.queue.shared.take_next_typed() {
-            let text = entry.text().to_owned();
-            // What is behind them is the user's to send.
-            let leaves = self.leaves_session(&text);
-            self.submit_typed(text, typed, fx);
-            if leaves {
-                self.return_queued(fx);
-                return;
+            match entry {
+                // The message already includes any instructions for the model.
+                Queued::Message(text) => self.with_typed(typed, fx, |app, fx| {
+                    app.echo(shown(&text), fx);
+                    app.send_at_transcript_tail(text, fx);
+                }),
+                Queued::Command(text) => {
+                    let leaves = self.leaves_session(&text);
+                    self.submit_typed(text, typed, fx);
+                    if leaves {
+                        self.return_queued(fx);
+                        return;
+                    }
+                }
             }
             self.queue.starting = fx.iter().any(starts_turn);
             if self.queue.starting || self.is_workmate_pending() {

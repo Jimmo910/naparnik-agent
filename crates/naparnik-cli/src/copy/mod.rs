@@ -66,6 +66,13 @@ fn refused(error: &Error) -> anyhow::Error {
     anyhow!(text::no_copy(error))
 }
 
+fn creation_error(error: &Error, root: &Path, name: &str) -> anyhow::Error {
+    if matches!(error, Error::Cancelled) && root.is_dir() {
+        return anyhow!(text::interrupted(root, name));
+    }
+    refused(error)
+}
+
 /// One session at a time works in the copy `name` in `parent`.
 fn lock(parent: &Path, name: &str) -> anyhow::Result<SessionLock> {
     // `with_extension` of the lock would take a part of `a.b` away.
@@ -186,9 +193,13 @@ impl SessionCopy {
                 warn(&text::many_files(tree.tracked));
             }
         }
-        tree.make(signals::pressed(None))
+        if let Some(commit) = tree
+            .make_with_report(signals::pressed(None))
             .await
-            .map_err(|e| refused(&e))?;
+            .map_err(|e| creation_error(&e, tree.root(), &name))?
+        {
+            eprintln!("{}", text::reused(tree.branch(), &commit));
+        }
         Ok(Self {
             name,
             tree,
@@ -232,11 +243,15 @@ impl SessionCopy {
                 let kept = text::kept_for_patches(root, branch);
                 kept + &pending + &text::how_to_remove(&self.original, root, branch, Some(false))
             }
-            Ok(_) => match self.tree.remove().await {
-                Ok(with_branch) => text::removed(branch, with_branch),
-                Err(e) => self.not_removed(&e, &pending),
-            },
+            Ok(_) => self.remove().await,
             Err(e) => self.not_removed(&e, &pending),
+        }
+    }
+
+    async fn remove(&self) -> String {
+        match self.tree.remove_with_report().await {
+            Ok(removal) => text::removed(self.tree.branch(), &removal),
+            Err(e) => self.not_removed(&e, ""),
         }
     }
 
@@ -245,6 +260,7 @@ impl SessionCopy {
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let why = text::not_removed(root, branch, error);
         let advice = match error {
+            Error::RemovalBusy => return why + &text::return_later(&self.name),
             Error::Settings(_) => text::NOT_LOOKED.to_owned(),
             Error::Unreadable(_) | Error::WalkFailed { .. } => text::after_access(&self.name),
             _ => return why,

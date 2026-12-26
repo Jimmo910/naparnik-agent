@@ -110,10 +110,6 @@ pub const LOGIN_ENV_OVERRIDES: &str =
 pub const LOGIN_SETTING_OVERRIDES: &str =
     "В настройках указан api_key_file - используется он, а не сохранённый ключ:";
 pub const LOGIN_CHECK_HINT: &str = "Проверить ключ: naparnik doctor";
-pub const LOGOUT_DONE: &str = "Ключ удалён:";
-pub const LOGOUT_NONE: &str = "Сохранённого ключа нет:";
-pub const LOGOUT_FAILED: &str = "не удалось удалить файл ключа";
-pub const LOGOUT_ENV_STILL_SET: &str = "Переменная NAPARNIK_API_KEY всё ещё задана";
 
 // The start without the key in the environment (`keypipe.rs`).
 /// macOS: the restart without `NAPARNIK_API_KEY` failed; the key stays in the variable.
@@ -141,6 +137,7 @@ pub const DOCTOR_EXISTS: &str = "есть";
 pub const DOCTOR_ABSENT: &str = "нет";
 pub const DOCTOR_SERVER: &str = "Сервер";
 pub const DOCTOR_MODE: &str = "Режим";
+pub const DOCTOR_RETENTION: &str = "Очистка сессий может пропустить старые диалоги.";
 pub const DOCTOR_KEY: &str = "Ключ";
 pub const DOCTOR_KEY_FOUND: &str = "найден";
 pub const DOCTOR_KEY_NOT_FOUND: &str = "не найден";
@@ -204,6 +201,9 @@ pub const TOOL_REJECTED: &str = "отклонено";
 pub const TOOL_ACCEPTED: &str = "разрешён, выполняется на сервере";
 pub const SERVER_TOOL_RUNNING: &str = "выполняется на сервере:";
 pub const FINAL_TEXT_DIFFERS: &str = "итоговый текст отличается от показанного:";
+pub const INCOMPLETE_DIFF: &str = "Сравнение показано не полностью.";
+pub const HISTORY_UNREADABLE_RECORDS: &str = "Часть записей журнала не удалось прочитать. \
+     Модель может помнить меньше, чем показано в истории.";
 pub const PLAN: &str = "План:";
 pub const COMPACTED: &str = "Диалог сжат";
 pub const USAGE: &str = "Токены: запрос";
@@ -279,6 +279,8 @@ pub fn approval_preview_cut(n: usize) -> String {
 pub const APPROVAL_PROMPT: &str = "Разрешить? [y] да  [a] всегда  [n] нет: ";
 /// Before the rule "always" saves for a call that names files.
 pub const APPROVAL_ALWAYS_FOR: &str = "Да, всегда для";
+pub const APPROVAL_AGENT_SERVER_TOOL: &str =
+    "Да, разрешить инструмент до конца работы этого агента";
 /// Without "always".
 pub const APPROVAL_PROMPT_ONCE: &str = "Разрешить? [y] да  [n] нет: ";
 pub const APPROVAL_UNSANDBOXED: &str = "запуск без песочницы:";
@@ -315,6 +317,8 @@ pub const TRUST_FILE: &str = "Файл настроек";
 pub const TRUST_OPTIONS: &str = "Изменить со следующего запуска — /trust yes или /trust no.";
 pub const TRUST_RESTART: &str =
     "Решение сохранено. Перезапустите Напарник, чтобы применить его. Текущая сессия не изменилась.";
+pub const TRUST_NOT_SAVED: &str = "Не удалось сохранить ответ \"Продолжить без доверия\". \
+    Напарник продолжит работу без доверия к проекту. При следующем запуске вопрос появится снова.";
 pub const TRUST_SESSION: &str = "В этой сессии";
 pub const TRUST_RACE: &str = "Настройки изменились. Проверьте их заново.";
 pub const TRUST_IGNORED: &str = "расширение разрешений:";
@@ -322,6 +326,7 @@ pub const TRUST_SERVER: &str = "запуск сервера MCP";
 pub const TRUST_CHECK: &str = "проверка после правок:";
 pub const TRUST_HOOK: &str = "хук:";
 pub const TRUST_SKILLS: &str = "навыки проекта:";
+
 /// `exec --skill X --params ...` for a skill of the format Agent Skills.
 pub fn skill_takes_no_params(id: &str) -> String {
     let id = naparnik_core::display::sanitize(id);
@@ -512,7 +517,7 @@ fn personal_rule_notice_is_a_single_short_line() {
     assert!(note.chars().count() < 80);
 }
 
-/// `/export`, `/copy`, `/fork`.
+/// `/export`, `/copy`.
 pub const NO_JOURNAL: &str = "журнал сессии не ведётся";
 pub const EXPORTED: &str = "Разговор сохранён:";
 pub const EXPORT_EXISTS: &str = "файл уже есть, он не перезаписывается:";
@@ -523,9 +528,6 @@ pub const COPY_NO_CODE: &str = "копировать нечего: в ответ
 pub const COPY_DONE: &str = "Скопировано.";
 pub const COPY_TERMINAL: &str = "Передано в буфер обмена терминала (OSC 52).";
 pub const COPY_FAILED: &str = "Не скопировано";
-pub const FORK_NOTHING: &str = "ветвить нечего: в этой сессии ещё нет диалога с сервером";
-pub const FORK_FAILED: &str = "не удалось создать ветку сессии";
-pub const EXEC_KEPT_SHARED: &str = "Диалог общий с другой сессией и оставлен на сервере:";
 
 /// What became of the invisible characters ([`text_warning`]).
 pub const KEPT_COPIED: &str = "скопированы";
@@ -565,11 +567,6 @@ fn codes(found: &[char]) -> String {
         ""
     };
     format!("{}{more}", shown.join(", "))
-}
-
-/// After `/fork`.
-pub fn forked(new: &str, old: &str) -> String {
-    format!("Новая ветка разговора: сессия {new}. Прежняя остаётся: naparnik resume {old}.")
 }
 
 /// After the lines of `/diff` that the line dialogue does not print.

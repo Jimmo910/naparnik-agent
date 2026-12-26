@@ -68,7 +68,9 @@ impl Repo {
     }
 
     fn has_no_copies(&self) -> bool {
-        fs::read_dir(&self.parent).unwrap().next().is_none()
+        fs::read_dir(&self.parent)
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == ".remove.lock")
     }
 }
 

@@ -23,6 +23,7 @@ use naparnik_api::{ConversationMessage, Diagnostics, OutgoingMessage, ToolCall};
 
 use super::recover::Sent;
 use super::{BUDGET_TIMEOUT, Pending, State, Stop};
+use crate::refusal::Note;
 use crate::session::StoppedAt;
 
 /// A report names a message by the first characters of its uuid, so many of them.
@@ -40,7 +41,7 @@ pub(super) struct Reported {
     reanchored: bool,
     ignored: bool,
     /// The calls answered or dropped last: a report on them comes when they are not pending any more.
-    calls: Vec<ToolCall>,
+    pub(super) calls: Vec<ToolCall>,
     /// The last answer was stopped or cut; forgotten after the next message has
     /// been answered.
     pub(super) stopped: Option<StoppedAt>,
@@ -154,12 +155,32 @@ impl State {
     pub(super) async fn exchange(
         &mut self,
         conversation: &str,
-        message: OutgoingMessage,
-        interruptible: bool,
+        mut message: OutgoingMessage,
+        closing: Option<Note>,
     ) -> Result<(), Stop> {
-        let result = self
-            .send_and_read(conversation, message, interruptible)
-            .await;
+        if !super::results::limit_batch(&mut message, self.pending.as_ref()) {
+            // No delivery at all. Offer nested rules again on the next touch.
+            if let Some(rules) = &self.config.rules
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| !p.rules_from.is_empty())
+            {
+                rules.forget();
+            }
+            // Like a permanent refusal, keep the note for the next question.
+            self.commit_results();
+            self.sync_state();
+            self.warn(text::BATCH_TOO_LARGE.to_owned());
+            return Ok(());
+        }
+        // Keep the confirmations even if the closing deadline drops the stream.
+        let mut sent = Sent::new(message);
+        let result = match closing {
+            Some(note) => self.send_closing(conversation, &mut sent, note).await,
+            None => self.send_and_read(conversation, &mut sent, true).await,
+        };
+        self.finish_delivery(&sent);
         let unsure = self.reported.unsure.take();
         if result.is_ok() {
             self.reported.stopped = None;
@@ -167,7 +188,7 @@ impl State {
         match unsure {
             // Not when calls are closed: they stand under an answer, never under a message that
             // could have one.
-            Some(moved) if result.is_ok() && interruptible => {
+            Some(moved) if result.is_ok() && closing.is_none() => {
                 self.look_behind(conversation, &moved).await
             }
             Some(_) => {

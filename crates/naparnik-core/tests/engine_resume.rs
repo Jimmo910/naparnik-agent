@@ -29,6 +29,7 @@ fn resume(conversation: &str, leaf: &str, pending: &[(&str, &str)]) -> ResumeSta
     ResumeState::from_state(&SessionState {
         conversation_uuid: Some(conversation.to_owned()),
         leaf_uuid: Some(leaf.to_owned()),
+        unconfirmed_calls: Vec::new(),
         pending_calls: pending
             .iter()
             .map(|(id, name)| PendingCall {
@@ -82,6 +83,7 @@ fn resume_state_needs_a_conversation() {
     let state = SessionState {
         conversation_uuid: None,
         leaf_uuid: None,
+        unconfirmed_calls: Vec::new(),
         pending_calls: vec![],
         preamble_due: true,
         mode: PermissionMode::Ask,
@@ -106,6 +108,7 @@ async fn resume_sends_the_next_message_under_the_saved_leaf_with_the_note() {
         ReadRecord {
             mtime: None,
             len: 1,
+            sha256: ReadRecord::digest(b"x"),
             encoding: TextEncoding::Utf8,
             bom: false,
             line_ending: LineEnding::Lf,
@@ -252,6 +255,98 @@ async fn a_deleted_conversation_is_a_typed_resume_failure_and_a_new_one_starts()
     h.finish().await;
 }
 
+async fn refused_resume(path: &Path) -> Harness {
+    let script = ScriptedBackend::new();
+    script.expect_get_conversation(Err(ApiError::Http {
+        status: 403,
+        error_type: Some("access_denied".into()),
+        message: "Unavailable".into(),
+    }));
+    let journal = read_journal(path).unwrap();
+    let mut config = resumed_config(ResumeState::from_journal(&journal).unwrap());
+    config.journal = Some(Box::new(JournalWriter::append(path).unwrap()));
+    let (mut h, _) = start(script, config).await;
+    assert!(matches!(h.next().await, Event::ResumeFailed { .. }));
+    h
+}
+
+#[tokio::test]
+async fn failed_creation_after_a_refused_resume_keeps_the_old_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = journal_with(tmp.path(), &[]);
+    let saved = read_journal(&path).unwrap().last_state.unwrap();
+    let mut h = refused_resume(&path).await;
+    h.script
+        .expect_create_err(ApiError::Network {
+            message: "offline".into(),
+        })
+        .always_budget(Ok(budget()));
+    h.input("привет");
+    assert!(matches!(h.turn().await.last(), Some(Event::Error { .. })));
+    h.finish().await;
+    assert_eq!(read_journal(&path).unwrap().last_state, Some(saved));
+}
+
+#[tokio::test]
+async fn refused_resume_saves_a_rename_and_added_directory_without_a_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = journal_with(tmp.path(), &[]);
+    let mut saved = read_journal(&path).unwrap().last_state.unwrap();
+    saved.title = Some("Original".into());
+    saved.extra_dirs.push(tmp.path().join("previous"));
+    JournalWriter::append(&path).unwrap().state(&saved).unwrap();
+
+    let mut h = refused_resume(&path).await;
+    h.send(Op::Rename {
+        title: "Edited".into(),
+    });
+    assert!(matches!(h.next().await, Event::Notice { .. }));
+    let added = tempfile::tempdir().unwrap();
+    let dir = added.path().canonicalize().unwrap();
+    h.send(Op::AddDir { path: dir.clone() });
+    assert!(matches!(h.next().await, Event::Notice { .. }));
+    h.finish().await;
+
+    saved.title = Some("Edited".into());
+    saved.extra_dirs.push(dir);
+    assert_eq!(read_journal(&path).unwrap().last_state, Some(saved));
+}
+
+#[tokio::test]
+async fn failed_resume_keeps_the_journal_position_until_a_new_conversation_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = journal_with(tmp.path(), &[]);
+    let mut saved = read_journal(&path).unwrap().last_state.unwrap();
+    saved.title = Some("Saved".into());
+    saved.extra_dirs.push(tmp.path().to_owned());
+    saved.pending_calls.push(PendingCall {
+        id: "c1".into(),
+        name: "edit_file".into(),
+    });
+    JournalWriter::append(&path).unwrap().state(&saved).unwrap();
+
+    for send in [false, true] {
+        let mut h = refused_resume(&path).await;
+        if send {
+            h.script
+                .expect_create("conv-new")
+                .expect_send(SseBuilder::answer("u1", "a1", "Ответ"))
+                .always_budget(Ok(budget()));
+            h.input("привет");
+            h.turn().await;
+        }
+        h.finish().await;
+        let last = read_journal(&path).unwrap().last_state.unwrap();
+        if send {
+            assert_eq!(last.conversation_uuid.as_deref(), Some("conv-new"));
+            assert_eq!(last.leaf_uuid.as_deref(), Some("a1"));
+            assert!(last.pending_calls.is_empty());
+        } else {
+            assert_eq!(last, saved);
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_unreachable_server_keeps_the_resumed_conversation_with_a_warning() {
     let script = ScriptedBackend::new();
@@ -280,10 +375,17 @@ async fn an_unreachable_server_keeps_the_resumed_conversation_with_a_warning() {
 }
 
 #[tokio::test]
-async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
+async fn restored_calls_survive_a_conflict_and_close_on_validation_failure() {
     let script = ScriptedBackend::new();
+    let busy = || ApiError::Http {
+        status: 409,
+        error_type: Some("conflict".into()),
+        message: "busy".into(),
+    };
     script
         .expect_get_conversation(Ok(()))
+        .expect_send_err(busy())
+        .expect_send_err(busy())
         .expect_send_err(ApiError::Http {
             status: 422,
             error_type: Some("validation".into()),
@@ -293,6 +395,22 @@ async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
         .always_budget(Ok(budget()));
     let config = resumed_config(resume("conv-1", "a7", &[("c1", "edit_file")]));
     let (mut h, _) = start(script, config).await;
+
+    h.input("первый вопрос");
+    let events = h.turn().await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::Error {
+            kind: ErrorKind::Conflict,
+            ..
+        })
+    ));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("в терминале /new") && message.contains("/rewind")
+            && !message.contains("сохранил результаты"))));
+    let closing =
+        tool_msg("a7", vec![result("c1", ToolStatus::Rejected, Some(CLOSED))]).without_generation();
+    assert_eq!(h.sent(), [closing.clone(), closing.clone()]);
 
     h.input("дальше");
     let events = h.turn().await;
@@ -311,13 +429,10 @@ async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
         "{events:?}"
     );
     let sent = h.sent();
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[2], closing);
     assert_eq!(
-        sent[0],
-        tool_msg("a7", vec![result("c1", ToolStatus::Rejected, Some(CLOSED))]).without_generation()
-    );
-    assert_eq!(
-        sent[1],
+        sent[3],
         h.user(Some("a7"), &format!("{ENV}\n{NOTE}\n\nдальше"))
     );
 
@@ -325,13 +440,12 @@ async fn a_4xx_to_closing_restored_calls_drops_them_with_a_warning() {
     h.script.expect_send(answer_under("a8", "u9", "a9"));
     h.input("ещё");
     h.turn().await;
-    assert_eq!(h.sent()[2], h.user(Some("a8"), "ещё"));
+    assert_eq!(h.sent()[4], h.user(Some("a8"), "ещё"));
     h.finish().await;
 }
 
 #[tokio::test]
-async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
-    // Calls left by an interrupt in this process are not "restored": a 422 ends the turn.
+async fn a_4xx_to_closing_calls_of_this_process_does_not_block_the_question() {
     let script = ScriptedBackend::new();
     script
         .expect_get_conversation(Ok(()))
@@ -350,7 +464,9 @@ async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
             status: 422,
             error_type: Some("validation".into()),
             message: "bad".into(),
-        });
+        })
+        .expect_send(answer_under("a8", "u9", "a9"))
+        .always_budget(Ok(budget()));
     let (mut h, _) = start(script, resumed_config(resume("conv-1", "a7", &[]))).await;
     h.input("дальше");
     h.until(|e| matches!(e, Event::ApprovalRequested { .. }))
@@ -361,15 +477,12 @@ async fn a_4xx_to_closing_calls_of_this_process_is_still_an_error() {
     h.input("снова");
     let events = h.turn().await;
     assert!(
-        matches!(
-            events.last(),
-            Some(Event::Error {
-                kind: ErrorKind::Validation,
-                ..
-            })
-        ),
-        "{events:?}"
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("bad")))
     );
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert_eq!(h.sent()[3], h.user(Some("a8"), "снова"));
     h.finish().await;
 }
 
@@ -397,6 +510,7 @@ fn journal_with(dir: &Path, events: &[Event]) -> PathBuf {
     w.state(&SessionState {
         conversation_uuid: Some("conv-1".into()),
         leaf_uuid: Some("a7".into()),
+        unconfirmed_calls: Vec::new(),
         pending_calls: vec![],
         preamble_due: false,
         mode: PermissionMode::Ask,

@@ -120,7 +120,7 @@ impl State {
     /// The result `content` of a call with the rules of the directories it was the first to touch;
     /// `screen` keeps showing the result alone.
     pub(super) fn add_rules(
-        &self,
+        &mut self,
         (call_id, status): (&str, ToolStatus),
         content: String,
         screen: Option<String>,
@@ -129,7 +129,13 @@ impl State {
         let Some(rules) = rules.filter(|_| status == ToolStatus::Ok) else {
             return (content, screen);
         };
-        let below = rules.for_call(call_id);
+        let read = self.pending.as_ref().is_some_and(|pending| {
+            pending
+                .calls
+                .iter()
+                .any(|call| call.id == call_id && call.name == "read_file")
+        });
+        let below = rules.for_call(call_id, read.then_some(content.as_str()));
         for warning in below.warnings {
             self.warn(warning);
         }
@@ -139,6 +145,14 @@ impl State {
         self.emit(Event::Notice {
             message: rules_screen::added_below(&below.files),
         });
+        if let Some(pending) = &mut self.pending {
+            let start = if below.references_output {
+                0
+            } else {
+                content.len()
+            };
+            pending.rules_from.insert(call_id.to_owned(), start);
+        }
         let with_rules = format!("{content}\n\n{text}");
         (with_rules, screen.or(Some(content)))
     }

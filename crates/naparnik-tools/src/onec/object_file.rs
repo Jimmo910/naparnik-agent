@@ -7,7 +7,31 @@ use naparnik_core::onec::{DumpFormat, OnecRoot};
 use naparnik_core::tool::ToolContext;
 
 use super::kinds::{self, Kind};
-use super::{external_kind, is_external, root_abs, valid_name};
+use super::{
+    FoundObject, display_path, external_kind, is_external, list_root, root_abs, valid_name,
+};
+
+/// In EDT a language belongs to the configuration file and has no modules of its own.
+pub(super) fn read_language(
+    root: &OnecRoot,
+    name: &str,
+    ctx: &ToolContext,
+) -> Result<Option<FoundObject>, String> {
+    if !valid_name(name) {
+        return Ok(None);
+    }
+    let folded = kinds::fold(name);
+    let found = list_root(root, ctx)?
+        .into_iter()
+        .filter_map(|item| item.inline)
+        .filter(|node| kinds::fold(&node.name) == folded)
+        .min_by_key(|node| node.name != name);
+    Ok(found.map(|node| FoundObject {
+        node: *node,
+        modules: Vec::new(),
+        file: display_path(&root_abs(ctx, &root.descriptor), ctx),
+    }))
+}
 
 /// The file describing object `name` of `kind` in `root`, if it exists. Names are matched
 /// exactly first, then without regard to letter case. With `real_names` the path carries the

@@ -12,6 +12,7 @@ use naparnik_core::session::{
 use naparnik_core::slash::{self, Command};
 
 use super::super::sessions::{MAX_HISTORY, list, replay};
+use super::super::view::View;
 use super::*;
 
 const UNKNOWN: &str = "20260101T000000Z-aaaaaa";
@@ -68,6 +69,7 @@ impl Place {
         let state = SessionState {
             conversation_uuid: Some(CONVERSATION.into()),
             leaf_uuid: Some("a2".into()),
+            unconfirmed_calls: Vec::new(),
             pending_calls: Vec::new(),
             preamble_due: false,
             mode: PermissionMode::FullAuto,
@@ -140,6 +142,88 @@ async fn a_loaded_session_shows_its_history_and_goes_on_from_its_last_message() 
     })
     .await;
     server.verify();
+}
+
+#[tokio::test]
+async fn a_session_with_a_torn_state_loads_and_warns_after_more_events() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let first = [
+        Event::TurnStarted,
+        user("первый"),
+        answer("раз", Vec::new()),
+    ];
+    let id = place.save(&place.project(), &server.url(), &first);
+    let path = place.journal(&id);
+    let mut writer = JournalWriter::append(&path).unwrap();
+    writer.event(&Event::TurnStarted).unwrap();
+    writer.event(&user("второй")).unwrap();
+    drop(writer);
+    let mut raw = std::fs::read_to_string(&path).unwrap();
+    raw.push_str(r#"{"type":"state","leaf_uuid":"a3"#);
+    std::fs::write(&path, raw).unwrap();
+    let torn = read_journal(&path).unwrap();
+    assert!(torn.warnings.is_empty());
+    assert_eq!(replay(&torn, &place.project(), MAX_HISTORY).len(), 3);
+
+    let mut writer = JournalWriter::append(&path).unwrap();
+    writer.event(&answer("два", Vec::new())).unwrap();
+    drop(writer);
+    let journal = read_journal(&path).unwrap();
+    assert_eq!(journal.last_state.unwrap().leaf_uuid.as_deref(), Some("a2"));
+    assert_eq!(journal.warnings.len(), 1);
+    super::stopped::expect_check(&server);
+    connect(&place, place.load(&server.url()), async |mut client| {
+        client.initialize().await;
+        client.load(2, &id);
+        let reply = client.reply().await;
+        assert!(reply["result"].is_object(), "{reply}");
+        let history: Vec<_> = client
+            .updates
+            .iter()
+            .map(|u| u["content"]["text"].as_str().unwrap())
+            .collect();
+        let note = "\n\n> Часть записей журнала не удалось прочитать. \
+                    Модель может помнить меньше, чем показано в истории.";
+        assert_eq!(history, ["первый", "раз", "второй", "два", note]);
+        while server.received().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    server.verify();
+}
+
+#[test]
+fn rejecting_an_unstarted_call_with_a_reused_id_keeps_the_earlier_result() {
+    let place = Place::new();
+    let mut events = talk();
+    let repeated = ToolCallInfo {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: json!({"path": "b.txt"}).to_string(),
+    };
+    events.push(answer("", vec![repeated]));
+    let rejected = Event::ToolCallFinished {
+        call_id: "c1".into(),
+        status: CallStatus::Rejected,
+        output_preview: String::new(),
+        missing: false,
+    };
+    let mut view = View::new(place.project());
+    for event in &events {
+        view.update(event);
+    }
+    assert_eq!(view.update(&rejected), None);
+
+    events.push(rejected);
+    let id = place.save(&place.project(), "https://example.invalid", &events);
+    let journal = read_journal(&place.journal(&id)).unwrap();
+    let history = replay(&journal, &place.project(), MAX_HISTORY);
+    assert_eq!(history[1]["toolCallId"], "c1");
+    assert_eq!(history[1]["status"], "completed");
+    let output = &history[1]["content"][0]["content"]["text"];
+    assert_eq!(output, "```\nстрока\n```");
 }
 
 #[tokio::test]

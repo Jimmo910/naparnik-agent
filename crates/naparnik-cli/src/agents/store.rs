@@ -3,6 +3,8 @@
 //! `agent-<n>.json`). A running session holds `session.lock` in it, so that [`sweep`] of another
 //! process never touches a running agent. The records beside the copies survive a crash.
 
+mod journal;
+
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -12,14 +14,14 @@ use std::time::Duration;
 use naparnik_core::protocol::Event;
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::session::{SessionLock, create_private_dir, is_session_id, journal_path};
-use naparnik_tools::worktree::{self, Closed, Litter, Patch, Worktree};
+use naparnik_tools::worktree::{self, Closed, Ignored, Litter, Patch, Worktree};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::text;
 
-const DIR: &str = "agents";
+pub(super) const DIR: &str = "agents";
 /// The lock is `session.lock`.
 const LOCK: &str = "session";
 /// Holds the project's path: a left copy is removed through its repository.
@@ -37,6 +39,7 @@ const LOCK_PAUSE: Duration = Duration::from_millis(100);
 
 pub(super) struct Store {
     dir: PathBuf,
+    journal: Option<PathBuf>,
     project: PathBuf,
     /// The project itself or the one it is a copy of.
     original: PathBuf,
@@ -65,7 +68,7 @@ impl Project {
         }
     }
 
-    fn of_copy(root: &Path) -> Self {
+    pub(super) fn of_copy(root: &Path) -> Self {
         let read = |name: &str| fs::read_to_string(root.parent()?.join(name)).ok();
         let saved = read(ORIGINAL).or_else(|| read(PROJECT));
         saved.map_or(Self::Unknown, |path| Self::at(path.into()))
@@ -78,6 +81,8 @@ pub(super) struct Record {
     /// `agent-<n>`, unique in the session.
     pub(super) agent: String,
     pub(super) patch: PathBuf,
+    /// Older records do not have a byte count or a SHA-256 digest.
+    pub(super) integrity: Option<(u64, String)>,
     /// The agent was stopped before its end.
     pub(super) partial: bool,
     pub(super) applied: bool,
@@ -88,6 +93,7 @@ pub(super) struct Record {
     pub(super) submodules: Vec<String>,
     /// [`Patch::litter`].
     pub(super) litter: Litter,
+    pub(super) ignored: Ignored,
 }
 
 impl Store {
@@ -101,6 +107,7 @@ impl Store {
     ) -> Self {
         Self {
             dir: dir_of(data_dir, session_id),
+            journal: journal_path(data_dir, session_id),
             project: project.to_path_buf(),
             original: original.to_path_buf(),
             sandbox,
@@ -221,7 +228,7 @@ impl Store {
             }
             tries = tries.saturating_sub(1);
         }
-        Ok(())
+        self.update_journal_mark()
     }
 
     /// Saves `patch` (its files relative to `top`) under the next free name.
@@ -237,44 +244,50 @@ impl Store {
             }
         };
         file.write_all(&patch.bytes)?;
+        file.sync_all()?;
+        let hash = super::patch_hash(&path, &patch.bytes)?;
         let record = Record {
             agent,
             patch: path,
+            integrity: Some((patch.bytes.len() as u64, hash)),
             partial,
             applied: false,
             top: top.to_path_buf(),
             files: patch.files.iter().map(|file| file.path.clone()).collect(),
             submodules: patch.submodules.clone(),
             litter: patch.litter.clone(),
+            ignored: patch.ignored.clone(),
         };
-        self.write(&record)?;
+        Self::write(&record, false)?;
         Ok(record)
     }
 
-    fn write(&self, record: &Record) -> io::Result<()> {
+    fn write(record: &Record, applied: bool) -> io::Result<()> {
         let top = record.top.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let value = json!({
+        let mut value = json!({
             "partial": record.partial,
-            "applied": record.applied,
+            "applied": applied,
             "top": top,
             "files": record.files,
             "submodules": record.submodules,
             "litter": {"files": record.litter.files, "places": record.litter.places},
+            "ignored": {
+                "copies": record.ignored.copies,
+                "moves": record.ignored.moves,
+                "unchecked": record.ignored.unchecked,
+                "kept": record.ignored.kept,
+            },
         });
-        fs::write(record.patch.with_extension("json"), value.to_string())
+        if let Some((bytes, sha256)) = &record.integrity {
+            value["bytes"] = json!(bytes);
+            value["sha256"] = json!(sha256);
+        }
+        let path = record.patch.with_extension("json");
+        replace(&path, &serde_json::to_vec(&value)?)
     }
 
-    pub(super) fn mark_applied(&self, record: &Record) -> io::Result<()> {
-        self.write(&Record {
-            agent: record.agent.clone(),
-            patch: record.patch.clone(),
-            top: record.top.clone(),
-            files: record.files.clone(),
-            submodules: record.submodules.clone(),
-            litter: record.litter.clone(),
-            partial: record.partial,
-            applied: true,
-        })
+    pub(super) fn mark_applied(record: &Record) -> io::Result<()> {
+        Self::write(record, true)
     }
 
     pub(super) fn load(&self, agent: &str) -> Option<Record> {
@@ -306,12 +319,17 @@ fn save_roots(dir: &Path, closed: &Closed) -> io::Result<()> {
     if all.earlier.len() == closed.earlier.len() {
         return Ok(());
     }
-    let next = dir.join("writable.next");
-    let mut file = fs::File::create(&next)?;
-    file.write_all(&serde_json::to_vec(&all.earlier)?)?;
+    replace(&dir.join(WRITABLE), &serde_json::to_vec(&all.earlier)?)
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let id = naparnik_core::session::new_session_id();
+    let next = path.with_extension(format!("{id}.next"));
+    let mut file = fs::File::create_new(&next)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(next, dir.join(WRITABLE))
+    fs::rename(next, path)
 }
 
 /// [`Store::closed`] of the session with the directory `dir`, for the removal of its copies by a
@@ -346,20 +364,32 @@ fn load(dir: &Path, agent: &str) -> Option<Record> {
         files: litter["files"].as_u64().unwrap_or_default() as usize,
         places: names(&litter["places"]).unwrap_or_default(),
     };
+    let ignored = &value["ignored"];
     Some(Record {
         agent: agent.to_owned(),
         patch,
+        integrity: match (value.get("bytes"), value.get("sha256")) {
+            (None, None) => None,
+            (Some(bytes), Some(hash)) => Some((bytes.as_u64()?, hash.as_str()?.into())),
+            _ => return None,
+        },
         partial: value["partial"].as_bool()?,
         applied: value["applied"].as_bool()?,
         top: value["top"].as_str()?.into(),
         files: names(&value["files"])?,
-        // An older record has neither.
+        // Older records lack some or all of these fields.
         submodules: names(&value["submodules"]).unwrap_or_default(),
         litter,
+        ignored: Ignored {
+            copies: names(&ignored["copies"]).unwrap_or_default(),
+            moves: serde_json::from_value(ignored["moves"].clone()).unwrap_or_default(),
+            unchecked: names(&ignored["unchecked"]).unwrap_or_default(),
+            kept: ignored["kept"].as_str().map(PathBuf::from),
+        },
     })
 }
 
-fn unapplied(dir: &Path) -> Vec<Record> {
+pub(super) fn unapplied(dir: &Path) -> Vec<Record> {
     let mut records: Vec<Record> = names(dir)
         .iter()
         .filter_map(|name| load(dir, name.strip_suffix(".json")?))
@@ -367,27 +397,6 @@ fn unapplied(dir: &Path) -> Vec<Record> {
         .collect();
     records.sort_by_key(|record| (record.agent.len(), record.agent.clone()));
     records
-}
-
-/// The patches made in the project at `top` that are not applied yet: each session that can go on
-/// (its journal is there) with its agents.
-pub(crate) fn unapplied_from(data_dir: &Path, top: &Path) -> Vec<(String, Vec<String>)> {
-    let Ok(top) = top.canonicalize() else {
-        return Vec::new();
-    };
-    let mut sessions = names(&data_dir.join(DIR));
-    sessions.retain(|id| journal_path(data_dir, id).is_some_and(|journal| journal.exists()));
-    sessions.sort();
-    let agents = |id: &String| -> Vec<String> {
-        let records = unapplied(&dir_of(data_dir, id)).into_iter();
-        let made_here = records.filter(|record| record.top == top);
-        made_here.map(|record| record.agent).collect()
-    };
-    let found = sessions.into_iter().map(|id| (agents(&id), id));
-    found
-        .filter(|(agents, _)| !agents.is_empty())
-        .map(|(agents, id)| (id, agents))
-        .collect()
 }
 
 /// Where the copies and patches of the agents of a session are.
@@ -400,7 +409,7 @@ fn data_of(dir: &Path) -> PathBuf {
     dir.ancestors().nth(2).unwrap_or(dir).to_owned()
 }
 
-fn names(dir: &Path) -> Vec<String> {
+pub(super) fn names(dir: &Path) -> Vec<String> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     entries
         .filter_map(|entry| entry.file_name().into_string().ok())
@@ -498,7 +507,9 @@ async fn sweep_one(
     }
     if let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) {
         let journal = journal_path(data_dir, session_id);
-        let is_deleted = journal.is_some_and(|journal| !journal.exists());
+        let is_deleted = journal.is_some_and(|path| matches!(path.try_exists(), Ok(false)))
+            // Only the startup sweep needs to infer deletion from a missing journal.
+            && !events.is_some_and(|tx| journal::keep_patches(&dir, tx));
         sweep_locked(dir, is_deleted, lock, events, writable).await;
     }
 }
