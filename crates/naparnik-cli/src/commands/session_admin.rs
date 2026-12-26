@@ -9,6 +9,7 @@ mod text;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use naparnik_core::backend::Backend;
@@ -223,9 +224,16 @@ async fn on_server<'a>(
     let path = session.path.clone();
     let journal = tokio::task::spawn_blocking(move || read_journal(&path)).await??;
     let conversations = journal.conversations();
-    retention::clear_server(backend, data_dir, session, &conversations, turn)
-        .await
-        .map_err(|kept| refusal(kept, None))
+    let clear = || retention::clear_server(backend, data_dir, session, &conversations, turn);
+    let result = match clear().await {
+        // No server request has been sent yet. Give the other removal time to finish.
+        Err(Kept::Busy) => {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            clear().await
+        }
+        result => result,
+    };
+    result.map_err(|kept| refusal(kept, None))
 }
 
 /// The second step: the local files; the line to show.
@@ -276,6 +284,7 @@ fn deleted_before(deleted: usize) -> String {
 fn refusal(kept: Kept, copies: Option<&str>) -> anyhow::Error {
     let again = text::SESSION_DELETE_AGAIN;
     match kept {
+        Kept::Busy => anyhow!("{} {again}", text::SESSION_DELETE_BUSY),
         Kept::Server { error, deleted } => anyhow!(
             "{}: {}{}\n{again}",
             text::SESSION_DELETE_SERVER,
@@ -431,6 +440,30 @@ mod tests {
         let reply = delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await;
         assert!(gone(&reply, &path), "{reply:?}");
         assert!(!path.exists());
+        backend.verify();
+    }
+
+    #[tokio::test]
+    async fn the_list_suggests_retrying_when_another_removal_is_still_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, first) = journal(data, data, &["shared"]);
+        let (_, second) = journal(data, data, &["shared"]);
+        let backend = ScriptedBackend::new();
+        let turn = Mutex::new(());
+        let session = own(data, &first).unwrap();
+        let cleared = on_server(data, "http://x", &backend, &session, &turn)
+            .await
+            .unwrap();
+        let reply = delete_listed(data, "http://x", &backend, second.clone(), &[]).await;
+        let said = why(reply);
+        assert!(said.contains(text::SESSION_DELETE_AGAIN), "{said}");
+        assert!(first.exists() && second.exists());
+        assert!(backend.calls().is_empty());
+        drop(cleared);
+        let reply = delete_listed(data, "http://x", &backend, second.clone(), &[]).await;
+        assert!(gone(&reply, &second), "{reply:?}");
+        assert!(first.exists() && !second.exists());
         backend.verify();
     }
 

@@ -7,7 +7,8 @@
 //! the `DELETE`s succeeded or answered 404 (a journal without a conversation is removed at once).
 //! A conversation that another journal uses too (`/fork`) is not deleted: it goes with the last
 //! of them ([`conversation_in_use`]), and such sessions are removed one at a time.
-//! Archived sessions are left alone, and a session brought back from the archive has a new term.
+//! Archived sessions and journals outside the path given by their header are left alone.
+//! A session brought back from the archive has a new term.
 //! `naparnik sessions delete` removes one session by the same two steps ([`clear_server`], then
 //! [`remove_files`]), but asks about a conversation the server answers 404 to.
 //! Only journals recorded against the current base URL are touched; the others are kept. At most [`RETENTION_PARALLEL`] deletions
@@ -33,8 +34,8 @@ use naparnik_api::{ApiError, ErrorKind};
 use naparnik_core::backend::Backend;
 use naparnik_core::protocol::Event;
 use naparnik_core::session::{
-    JournalSummary, SessionLock, conversation_in_use, expired_sessions, read_journal,
-    remove_journal_files, same_base_url, still_expired,
+    JournalSummary, LockError, SessionLock, conversation_in_use, expired_sessions, journal_path,
+    read_journal, remove_journal_files, same_base_url, sessions_dir, still_expired,
 };
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
@@ -217,6 +218,10 @@ async fn run(
             // A journal another process runs right now is left alone; the lock is held until
             // the files are removed, so nobody opens the session meanwhile.
             let _lock = SessionLock::acquire(&session.path).ok()?;
+            // A renamed copy must not claim the original session's id.
+            if journal_path(&data_dir, &session.session_id)? != session.path {
+                return None;
+            }
             // Another process may have resumed, archived or restored it since the listing.
             if !still_expired(&session.path, keep_days, now) {
                 return None;
@@ -263,6 +268,8 @@ pub enum Kept {
     Files { error: io::Error, deleted: usize },
     /// The look at the other journals did not finish.
     Unchecked(io::Error),
+    /// Another removal is checking or deleting shared conversations.
+    Busy,
 }
 
 /// Paths may contain terminal controls or line breaks.
@@ -279,8 +286,16 @@ pub struct Cleared<'a> {
     pub missing: Vec<String>,
     /// How many stay for the other journals.
     pub shared: usize,
-    /// Held until the journal is gone: sessions that share a conversation take turns.
-    _turn: Option<tokio::sync::MutexGuard<'a, ()>>,
+    /// Held until the journal is gone. Release the file before waking the next worker.
+    _turn: Option<(SessionLock, tokio::sync::MutexGuard<'a, ()>)>,
+}
+
+/// Shared by cleanup and manual deletions in every process using this data directory.
+fn removal_lock(data_dir: &Path) -> Result<SessionLock, Kept> {
+    SessionLock::acquire(&sessions_dir(data_dir).join("removal")).map_err(|error| match error {
+        LockError::Held { .. } => Kept::Busy,
+        error => Kept::Unchecked(io::Error::other(error)),
+    })
 }
 
 /// Deletes the conversations of a session that no other journal uses, then its journal and the
@@ -314,7 +329,8 @@ pub async fn clear_server<'a>(
     if own.len() < conversations.len() {
         // Looked at again in turn: the other journal may be gone by now, and of two sessions
         // removed together the second must still delete what they shared.
-        turn = Some(shared.lock().await);
+        let worker = shared.lock().await;
+        turn = Some((removal_lock(data_dir)?, worker));
         own = unused_elsewhere(data_dir, session, conversations).await?;
     }
     let elsewhere = conversations.len() - own.len();
@@ -504,6 +520,71 @@ mod tests {
             RETENTION_PARALLEL,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_a_renamed_journal_with_or_without_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (id, original) = journal(data, 31 * DAY, None);
+        let last = if id.ends_with('a') { 'b' } else { 'a' };
+        let renamed = original.with_file_name(format!("{}{last}.jsonl", &id[..id.len() - 1]));
+        let modified = original.metadata().unwrap().modified().unwrap();
+        let restore_age = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        std::fs::rename(&original, &renamed).unwrap();
+        restore_age(&renamed);
+        let backups = renamed.with_extension(naparnik_core::rewind::BACKUPS_EXT);
+        std::fs::create_dir(&backups).unwrap();
+        let backend = ScriptedBackend::new();
+        assert!(run_now(data, &backend).await.is_empty());
+        assert!(renamed.exists() && backups.exists());
+
+        std::fs::copy(&renamed, &original).unwrap();
+        restore_age(&original);
+        assert_eq!(run_now(data, &backend).await, [original]);
+        assert!(renamed.exists() && backups.exists());
+        backend.verify();
+    }
+
+    #[tokio::test]
+    async fn independent_removals_take_turns_until_the_first_journal_is_gone() {
+        use naparnik_core::session::summarize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let (_, first) = journal(data, 31 * DAY, Some("c-shared"));
+        let (_, second) = journal(data, 32 * DAY, Some("c-shared"));
+        let first = summarize(&first).unwrap();
+        let second = summarize(&second).unwrap();
+        let conversations = ["c-shared".to_owned()];
+        let backend = ScriptedBackend::new();
+        let one = tokio::sync::Mutex::new(());
+        let two = tokio::sync::Mutex::new(());
+        let cleared = clear_server(&backend, data, &first, &conversations, &one)
+            .await
+            .unwrap();
+        assert_eq!(cleared.shared, 1);
+        let other = clear_server(&backend, data, &second, &conversations, &two).await;
+        assert!(other.is_err(), "{other:?}");
+        assert!(run_now(data, &backend).await.is_empty());
+        assert!(first.path.exists() && second.path.exists());
+        assert!(backend.calls().is_empty());
+
+        remove_files(data, &first, cleared, &[]).await.unwrap();
+        backend.expect_delete(Ok(()));
+        let kept = remove(&backend, data, &second, &conversations, &two, &[])
+            .await
+            .unwrap();
+        assert_eq!(kept, 0);
+        assert!(!first.path.exists() && !second.path.exists());
+        backend.verify();
     }
 
     /// `/fork`: two journals go on in one server conversation. Removing one of them must not
