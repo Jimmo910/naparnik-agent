@@ -228,10 +228,10 @@ impl McpManager {
         Ok(end)
     }
 
-    /// Connects the servers that wait for a sign-in the user has made elsewhere meanwhile (`naparnik mcp
-    /// login`, another session), and those whose connection after a sign-in was given up or failed; all at
-    /// once. Disconnects those whose sign-in was removed elsewhere. Dropped, it gives the connections up,
-    /// and the next call or this connects.
+    /// Retries failed HTTP starts, replaces connections that lost their event stream and picks up
+    /// sign-ins made elsewhere, including for servers already offering public tools. Disconnects
+    /// servers whose sign-in was removed elsewhere. Attempts run in parallel. An interrupted
+    /// connection attempt can be retried on the next call or `/mcp`.
     pub async fn pick_up_sign_ins(&self) {
         let mut connections = tokio::task::JoinSet::new();
         for server in &self.servers {

@@ -136,6 +136,67 @@ async fn unreachable_http_server_is_one_warning() {
 }
 
 #[tokio::test]
+async fn invalid_http_headers_give_no_retry_hint() {
+    let site = McpHttpServer::start().await.unwrap();
+    for (name, value, reason) in [
+        ("X-Test", "${MISSING}", "MISSING"),
+        ("Bad Name", "test", "недопустимый заголовок HTTP"),
+        ("X-Test", "bad\nvalue", "недопустимый заголовок HTTP"),
+    ] {
+        let manager = start(http_server("h", &site.url, &[(name, value)]), &[]).await;
+        let McpServerState::Failed(why) = &manager.status()[0].state else {
+            panic!("expected a header error for {name}");
+        };
+        assert!(why.contains(reason), "{why}");
+        assert!(!why.contains("Подключиться снова"), "{why}");
+        assert!(!manager.warnings()[0].contains("Подключиться снова"));
+    }
+}
+
+/// Close incoming connections until the upstream server is ready, then forward them.
+async fn forward(listener: &tokio::net::TcpListener, upstream: Option<&McpHttpServer>) {
+    loop {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let Some(site) = upstream else { continue };
+        let address = site.url.strip_prefix("http://").unwrap();
+        let address = address.strip_suffix("/mcp").unwrap();
+        let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_session_retries_a_failed_http_start_without_a_sign_in() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let manager = tokio::select! {
+        manager = start(http_server("h", &url, &[]), &[]) => manager,
+        () = forward(&listener, None) => unreachable!(),
+    };
+    assert!(manager.warnings()[0].ends_with("Подключиться снова: /mcp"));
+    assert!(matches!(
+        manager.status()[0].state,
+        McpServerState::Failed(_)
+    ));
+    let site = McpHttpServer::start().await.unwrap();
+    let retry = async {
+        manager.pick_up_sign_ins().await;
+        assert_eq!(manager.status()[0].state, McpServerState::Running);
+        let mut tools = manager.tools().into_iter();
+        let echo = tools.find(|t| t.spec().name == "mcp__h__echo").unwrap();
+        let out = echo.run(json!({"text": "ready"}), &ctx()).await;
+        assert_eq!((out.status, out.text.as_str()), (ToolOutcome::Ok, "ready"));
+        manager.shutdown().await;
+    };
+    tokio::select! {
+        () = retry => {}
+        () = forward(&listener, Some(&site)) => unreachable!(),
+    }
+}
+
+#[tokio::test]
 async fn exact_tool_definition_sent_to_naparnik() {
     let server = McpHttpServer::start().await.unwrap();
     let manager = start(http_server("its", &server.url, &[]), &[]).await;

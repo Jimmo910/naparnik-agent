@@ -201,6 +201,9 @@ pub const TOOL_REJECTED: &str = "отклонено";
 pub const TOOL_ACCEPTED: &str = "разрешён, выполняется на сервере";
 pub const SERVER_TOOL_RUNNING: &str = "выполняется на сервере:";
 pub const FINAL_TEXT_DIFFERS: &str = "итоговый текст отличается от показанного:";
+pub const INCOMPLETE_DIFF: &str = "Сравнение показано не полностью.";
+pub const HISTORY_UNREADABLE_RECORDS: &str = "Часть записей журнала не удалось прочитать. \
+     Модель может помнить меньше, чем показано в истории.";
 pub const PLAN: &str = "План:";
 pub const COMPACTED: &str = "Диалог сжат";
 pub const USAGE: &str = "Токены: запрос";
