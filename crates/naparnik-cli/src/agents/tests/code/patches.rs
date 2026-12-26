@@ -56,8 +56,106 @@ async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
         .await
         .unwrap();
     session.op(Op::Interrupt);
-    assert_eq!(session.turn().await.last(), Some(&Event::TurnInterrupted));
+    let events = session.turn().await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted));
+    let mut before_rejection = events
+        .iter()
+        .take_while(|e| !matches!(e, Event::ToolCallFinished { .. }));
+    assert!(
+        before_rejection.any(|e| matches!(e, Event::Notice { message }
+        if message.contains("git ещё работает с патчем"))),
+        "{events:?}"
+    );
     (session, hold)
+}
+
+#[tokio::test]
+async fn exit_prints_an_unread_outcome_once() {
+    let (mut session, hold) = interrupted().await;
+    drop(hold);
+    // Git has finished while the line dialogue is still at its prompt.
+    tokio::time::timeout(WAIT, async {
+        while session.engine.events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut err = Vec::new();
+    crate::session::shutdown::finish_on_exit(
+        &mut session.engine,
+        &session.agents,
+        &Default::default(),
+        &mut err,
+    )
+    .await;
+    let printed = String::from_utf8(err).unwrap();
+    assert_eq!(
+        printed.matches("патч agent-1 применён").count(),
+        1,
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn switching_waits_for_git_and_keeps_the_warning_after_engine_shutdown() {
+    let (mut session, hold) = interrupted().await;
+    fs::write(session.root().join("src/a.rs"), "mine\n").unwrap();
+    let mut messages = Vec::new();
+    let (sent, waiting) = tokio::sync::oneshot::channel();
+    let mut sent = Some(sent);
+    let show = |event: &Event| {
+        if let Event::Notice { message } = event {
+            assert!(message.contains("дождитесь результата"));
+            sent.take().unwrap().send(()).unwrap();
+        }
+        if let Event::Warning { message } = event {
+            messages.push(message.clone());
+        }
+    };
+    let release = async {
+        tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        drop(hold);
+    };
+    let background = Default::default();
+    let leave =
+        crate::session::shutdown::finish(&mut session.engine, &session.agents, &background, show);
+    tokio::join!(leave, release);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("конфликт"));
+    assert_eq!(session.file("src/a.rs"), "mine\n");
+    assert!(!session.root().join("new").exists());
+}
+
+#[tokio::test]
+async fn shutdown_does_not_overtake_a_partial_patch_warning() {
+    let mut session = Session::start(
+        Fake::new(vec![(PARENT, vec![say("Готов.")])]),
+        &Options::default(),
+    );
+    session.turn().await;
+    let message = text::partly_applied("src/a.rs");
+    session
+        .engine
+        .tool_events
+        .send(Event::Warning { message })
+        .unwrap();
+    // Both queues are ready before the engine can run again.
+    let mut err = Vec::new();
+    crate::session::shutdown::finish_on_exit(
+        &mut session.engine,
+        &session.agents,
+        &Default::default(),
+        &mut err,
+    )
+    .await;
+    let printed = String::from_utf8(err).unwrap();
+    assert_eq!(
+        printed.matches("применён не полностью").count(),
+        1,
+        "{printed}"
+    );
+    assert!(printed.contains("src/a.rs"));
 }
 
 #[tokio::test]
@@ -66,21 +164,18 @@ async fn an_interrupted_apply_reports_the_failure_before_settling() {
     // Make git refuse the patch when the task resumes.
     fs::write(session.root().join("src/a.rs"), "mine\n").unwrap();
     {
-        let mut settled = std::pin::pin!(session.agents.settled());
+        let mut settled = std::pin::pin!(session.agents.settled(|_| {}));
         tokio::select! {
             biased;
-            () = &mut settled => panic!("the patch is still running"),
+            _ = &mut settled => panic!("the patch is still running"),
             () = std::future::ready(()) => {}
         }
         drop(hold);
-        tokio::time::timeout(WAIT, settled).await.unwrap();
+        let late = tokio::time::timeout(WAIT, settled).await.unwrap();
+        assert!(matches!(late, Some(Event::Warning { message })
+            if message.contains("конфликт") && message.contains("src/a.rs")));
     }
-    session
-        .until(|e| {
-            matches!(e, Event::Warning { message }
-                if message.contains("конфликт") && message.contains("src/a.rs"))
-        })
-        .await;
+    assert!(session.engine.events.is_empty());
     assert_eq!(session.file("src/a.rs"), "mine\n");
     assert!(!session.root().join("new").exists());
 }
@@ -191,7 +286,40 @@ async fn a_session_that_never_had_a_journal_keeps_its_unapplied_patch() {
     let warnings = sweep(&data).await;
     assert_eq!(fs::read(&patch.patch).unwrap(), made.bytes);
     let path = dir.display().to_string();
-    assert!(warnings.iter().any(|w| w.contains(&path)));
-    sweep(&data).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(&path) && w.contains("git apply") && w.contains("удалить"))
+    );
+    assert!(sweep(&data).await.is_empty());
     assert!(patch.patch.exists());
+}
+
+#[tokio::test]
+async fn a_returning_journal_clears_the_mark_and_known_deletion_expires_patches() {
+    let tmp = repository();
+    let data = tmp.path().join("data");
+    let dir = agents_dir(tmp.path());
+    let mark = dir.join("no-journal");
+    let told = dir.join("patches-told");
+    let patch = saved(tmp.path()).patch;
+    fs::write(&mark, "").unwrap();
+    fs::write(&told, "").unwrap();
+    let journal = journal_path(&data, SESSION).unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::write(&journal, "").unwrap();
+    let store = store_at(tmp.path(), SESSION);
+    let copy = store.copy().await.unwrap();
+    assert!(!mark.exists());
+    assert!(!told.exists());
+    assert!(patch.exists());
+    store.discard(&copy).await;
+    drop(store);
+
+    // Even a stale mark cannot override a confirmed deletion.
+    fs::write(&mark, "").unwrap();
+    fs::remove_file(journal).unwrap();
+    drop(locked(&dir).await);
+    sweep_session(&data, SESSION, &[]).await;
+    assert!(!patch.exists());
 }

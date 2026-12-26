@@ -26,6 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use naparnik_core::protocol::Event;
 use naparnik_core::session::journal_path;
 use naparnik_core::tool::{RegistryError, ToolRegistry};
 use tokio::sync::Semaphore;
@@ -109,10 +110,11 @@ impl Agents {
         registry.register(Arc::new(tool::RunAgent::new(host, Arc::clone(&self.0))))
     }
 
-    /// Called after telling the engine to stop. Only agent cleanup has a timeout: git must
+    /// Called at the start of shutdown. Only agent cleanup has a timeout: git must
     /// finish writing the project's files and report the result before runtime shutdown.
-    pub(crate) async fn settled(&self) {
-        tokio::join!(self.1.settled(), self.wait_agents());
+    pub(crate) async fn settled(&self, waiting: impl FnOnce(&Event)) -> Option<Event> {
+        let (late, ()) = tokio::join!(self.1.settled(waiting), self.wait_agents());
+        late
     }
 
     async fn wait_agents(&self) {

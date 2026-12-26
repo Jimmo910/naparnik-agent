@@ -448,8 +448,8 @@ impl Session {
 
     /// Every agent is gone, and so are its conversation and its stream.
     async fn cleaned_up(&self, conversations: &[&str]) {
-        let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
-        settled.expect("the agents did not settle");
+        let settled = tokio::time::timeout(WAIT, self.agents.settled(|_| {})).await;
+        assert!(settled.expect("the agents did not settle").is_none());
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
         let mut deleted = self.fake.server().deleted.clone();
         deleted.sort();

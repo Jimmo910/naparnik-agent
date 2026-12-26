@@ -3,6 +3,8 @@
 //! `agent-<n>.json`). A running session holds `session.lock` in it, so that [`sweep`] of another
 //! process never touches a running agent. The records beside the copies survive a crash.
 
+mod journal;
+
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,6 @@ const ORIGINAL: &str = "original";
 /// Holds as a JSON list all directories that commands of the session could write; an older directory
 /// has no such file. Only the session itself writes it.
 const WRITABLE: &str = "writable";
-const NO_JOURNAL: &str = "no-journal";
 const COPY_PREFIX: &str = "naparnik-";
 /// A [`sweep`] may hold the lock for a moment: tries and the pause between them.
 const LOCK_TRIES: u32 = 50;
@@ -207,14 +208,6 @@ impl Store {
         Ok(())
     }
 
-    fn mark_without_journal(&self) -> io::Result<()> {
-        let mark = self.dir.join(NO_JOURNAL);
-        if self.journal.as_ref().is_none_or(|path| !path.is_file()) && !mark.try_exists()? {
-            fs::File::create_new(mark)?.sync_all()?;
-        }
-        Ok(())
-    }
-
     /// Takes the directory for the rest of the session.
     async fn open(&self) -> io::Result<()> {
         let mut lock = self.lock.lock().await;
@@ -223,7 +216,6 @@ impl Store {
             create_private_dir(&self.dir)?;
             match SessionLock::acquire(&self.dir.join(LOCK)) {
                 Ok(held) => {
-                    self.mark_without_journal()?;
                     for (name, path) in [(PROJECT, &self.project), (ORIGINAL, &self.original)] {
                         let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
                         fs::write(self.dir.join(name), path)?;
@@ -235,7 +227,7 @@ impl Store {
             }
             tries = tries.saturating_sub(1);
         }
-        Ok(())
+        self.update_journal_mark()
     }
 
     /// Saves `patch` (its files relative to `top`) under the next free name.
@@ -501,33 +493,10 @@ async fn sweep_one(
     if let Ok(lock) = SessionLock::acquire(&dir.join(LOCK)) {
         let journal = journal_path(data_dir, session_id);
         let is_deleted = journal.is_some_and(|path| matches!(path.try_exists(), Ok(false)))
-            && !keep_patches(&dir, events);
+            // Only the startup sweep needs to infer deletion from a missing journal.
+            && !events.is_some_and(|tx| journal::keep_patches(&dir, tx));
         sweep_locked(dir, is_deleted, lock, events, writable).await;
     }
-}
-
-/// Without a journal, absence at startup tells us nothing about deletion. A missing or
-/// unreadable record is not proof that its patch was applied, either.
-fn keep_patches(dir: &Path, events: Option<&UnboundedSender<Event>>) -> bool {
-    if matches!(dir.join(NO_JOURNAL).try_exists(), Ok(false)) {
-        return false;
-    }
-    let Ok(mut entries) = fs::read_dir(dir) else {
-        return true;
-    };
-    let pending = entries.any(|entry| {
-        let Ok(entry) = entry else { return true };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.strip_suffix(".patch")
-            .is_some_and(|agent| load(dir, agent).is_none_or(|r| !r.applied))
-    });
-    if pending && let Some(events) = events {
-        let _ = events.send(Event::Warning {
-            message: text::patches_left(dir),
-        });
-    }
-    pending
 }
 
 /// `is_deleted`: the journal of the session is gone.

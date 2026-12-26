@@ -2,6 +2,7 @@
 
 pub(crate) mod consent;
 mod isolation;
+pub(crate) mod shutdown;
 mod tools;
 
 use std::path::PathBuf;
@@ -125,14 +126,6 @@ impl Session {
     /// The names of all client tools offered to the model now.
     pub fn tool_names(&self) -> Vec<String> {
         self.context.tool_names(&self.tools)
-    }
-
-    /// The end of an interactive session whose engine was told to stop: stops its background
-    /// commands, waits for its agents to clean up, then stops the MCP servers.
-    pub async fn close(&self) {
-        self.background.close().await;
-        self.agents.settled().await;
-        self.mcp.shutdown().await;
     }
 }
 

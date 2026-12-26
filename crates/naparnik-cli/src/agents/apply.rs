@@ -10,7 +10,6 @@ use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutcome, ToolOutput, ToolSpec};
 use naparnik_tools::worktree::{self, Error, Litter};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::store::{Record, Store};
@@ -43,7 +42,8 @@ impl Record {
 
 #[derive(Default)]
 pub(super) struct Patches {
-    active: Arc<Mutex<()>>,
+    // When the engine has stopped, the front end takes the undelivered result here.
+    active: Arc<Mutex<Option<Event>>>,
     closing: AtomicBool,
     #[cfg(test)]
     pub(super) started: tokio::sync::Notify,
@@ -52,7 +52,7 @@ pub(super) struct Patches {
 }
 
 impl Patches {
-    fn start(&self) -> Result<OwnedMutexGuard<()>, ToolOutput> {
+    fn start(&self) -> Result<OwnedMutexGuard<Option<Event>>, ToolOutput> {
         let Ok(active) = Arc::clone(&self.active).try_lock_owned() else {
             return Err(ToolOutput::error(model_text::BUSY).with_display(text::BUSY));
         };
@@ -62,9 +62,33 @@ impl Patches {
         Ok(active)
     }
 
-    pub(super) async fn settled(&self) {
+    pub(super) async fn settled(&self, waiting: impl FnOnce(&Event)) -> Option<Event> {
         self.closing.store(true, Ordering::Release);
-        let _idle = self.active.lock().await;
+        let mut idle = std::pin::pin!(self.active.lock());
+        tokio::select! {
+            biased;
+            mut result = &mut idle => result.take(),
+            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                waiting(&Event::Notice { message: text::WAIT_FOR_PATCH.into() });
+                idle.await.take()
+            }
+        }
+    }
+}
+
+/// If the turn is interrupted, tell the user before the engine returns to the prompt.
+struct Pending<'a> {
+    task: tokio::task::JoinHandle<(ToolOutput, Delivery)>,
+    ctx: &'a ToolContext,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.task.is_finished() {
+            self.ctx.emit(Event::Notice {
+                message: text::PATCH_RUNNING.into(),
+            });
+        }
     }
 }
 
@@ -74,7 +98,7 @@ struct Delivery {
     event: Option<Event>,
     ctx: ToolContext,
     patches: Arc<Patches>,
-    _active: OwnedMutexGuard<()>,
+    active: OwnedMutexGuard<Option<Event>>,
 }
 
 impl Delivery {
@@ -100,15 +124,13 @@ impl Drop for Delivery {
         let Some(event) = self.event.take() else {
             return;
         };
-        // At exit the terminal has stopped reading events, even if the engine is still up.
-        let events = self.ctx.events.as_ref();
-        if self.patches.closing.load(Ordering::Acquire)
-            || events.is_some_and(UnboundedSender::is_closed)
-        {
-            let mut renderer = crate::render::Renderer::new(std::io::sink(), std::io::stderr());
-            let _ = renderer.event(&event);
-        }
-        self.ctx.emit(event);
+        // Only the front end knows whether the alternate screen is still up.
+        *self.active = match &self.ctx.events {
+            Some(tx) if !self.patches.closing.load(Ordering::Acquire) => {
+                tx.send(event).err().map(|error| error.0)
+            }
+            _ => Some(event),
+        };
     }
 }
 
@@ -307,7 +329,7 @@ impl Tool for ApplyAgentPatch {
             event: None,
             ctx: ctx.clone(),
             patches: Arc::clone(&self.1),
-            _active: active,
+            active,
         };
         // A task of its own: an interrupt must not stop git halfway through the files.
         let task = tokio::spawn(async move {
@@ -328,7 +350,8 @@ impl Tool for ApplyAgentPatch {
             };
             delivery.finish(output)
         });
-        match task.await {
+        let mut pending = Pending { task, ctx };
+        match (&mut pending.task).await {
             Ok((output, mut delivered)) => {
                 delivered.claim();
                 output
@@ -343,6 +366,39 @@ mod tests {
     use naparnik_tools::git_settings::SettingsError;
 
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_and_late_requests_are_refused_before_any_write() {
+        let patches = Patches::default();
+        let active = patches.start().unwrap();
+        let busy = patches.start().unwrap_err();
+        assert_eq!(busy.display.as_deref(), Some(text::BUSY));
+        drop(active);
+        assert!(patches.settled(|_| {}).await.is_none());
+        let closing = patches.start().unwrap_err();
+        assert_eq!(closing.display.as_deref(), Some(text::CLOSING));
+    }
+
+    #[tokio::test]
+    async fn a_partial_result_survives_a_closed_engine_as_a_warning() {
+        let patches = Arc::new(Patches::default());
+        let mut ctx = ToolContext::new(PathBuf::new(), PathBuf::new());
+        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        ctx.events = Some(send);
+        drop(recv);
+        let delivery = Delivery {
+            event: None,
+            ctx,
+            patches: Arc::clone(&patches),
+            active: patches.start().unwrap(),
+        };
+        let partial = git_failed(Error::Partial("file.rs".into()), &[]);
+        drop(delivery.finish(partial));
+        let event = patches.settled(|_| {}).await;
+        assert!(matches!(event, Some(Event::Warning { message })
+            if message.contains("применён не полностью") && message.contains("file.rs")));
+        assert!(patches.settled(|_| {}).await.is_none());
+    }
 
     #[test]
     fn a_timeout_leaves_the_project_in_doubt_only_during_the_write() {

@@ -72,6 +72,13 @@ enum Next {
 }
 
 impl State {
+    /// Forwards the events tools emitted so far.
+    pub(super) fn forward_tool_events(&mut self) {
+        while let Ok(event) = self.tool_events.try_recv() {
+            self.on_tool_event(event);
+        }
+    }
+
     /// The next op: one that waited for the end of a turn (journaled when it came), else a new one,
     /// journaled here; the skill tool requests that come before it are served.
     /// `None`: the ops channel is closed. Meanwhile the events of what a stopped call left

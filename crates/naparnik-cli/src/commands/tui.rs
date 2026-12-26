@@ -18,7 +18,7 @@ use std::time::Duration;
 use naparnik_core::config::{EnvSource as _, SystemEnv};
 use naparnik_core::loops::LoopLimits;
 use naparnik_core::permissions::{PathGuard, PermissionPolicy, mode_label, shown_root};
-use naparnik_core::protocol::Op;
+use naparnik_core::protocol::Event;
 use naparnik_core::session::{Journal, LockError};
 use naparnik_tui::host::{HostReply, HostRequest, ResumeEntry};
 use naparnik_tui::input::{FileIndex, scan_files};
@@ -114,14 +114,9 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     let stall_log = stall_log_path();
     let log = stall_log.as_deref();
     let result = run_terminal(&ctx, setup, &retention, &mut session, &mut app, log).await;
-    let _ = session.handle.ops.send(Op::Shutdown);
     session.close().await;
-    if result.is_err() {
-        // The screen is restored. Let the engine finish its journal and say how to continue.
-        let _ = tokio::time::timeout(SHUTDOWN_WAIT, &mut session.handle.task).await;
-        if session.journal_path.is_some() {
-            eprintln!("{} {}", text::SESSION_SAVED, session.session_id);
-        }
+    if result.is_err() && session.journal_path.is_some() {
+        eprintln!("{} {}", text::SESSION_SAVED, session.session_id);
     }
     retention.finish().await;
     app.prepare_transcript();
@@ -203,13 +198,12 @@ async fn run_terminal(
                 let mode = app.take_fork_mode().or(setup.mode);
                 let setup = Setup { mode, ..setup };
                 let switched = tokio::select! {
-                    switched = switch(ctx, setup, retention, session, &entry, app) => switched,
+                    switched = open_next(ctx, setup, retention, session, &entry, app) => switched,
                     () = terminal.wait_for_interrupt() => break Ok(EXIT_INTERRUPTED),
                 };
-                match switched {
-                    Ok(Some(sent)) => app.input.resume_history(sent),
-                    Ok(None) => {}
-                    Err(e) => break Err(e),
+                if let Some(next) = switched? {
+                    // Once shutdown begins, a second interrupt must not drop the old session.
+                    switch(session, next, app, &mut terminal).await;
                 }
                 app.host_replaced();
                 app.status.mode = session.mode;
@@ -304,9 +298,6 @@ fn stall_log_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// How long a switch waits for the old engine to stop.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
-
 /// The messages the user sent in a journal, oldest first: the input field's history on resume.
 fn sent_messages(journal: &Journal) -> Vec<String> {
     journal
@@ -316,15 +307,21 @@ fn sent_messages(journal: &Journal) -> Vec<String> {
         .collect()
 }
 
-/// Switches to `entry` without leaving the screen. Reports recoverable issues in the transcript.
-async fn switch(
+struct Next {
+    session: Session,
+    recap: String,
+    sent: Vec<String>,
+}
+
+/// On a recoverable error the current session remains usable.
+async fn open_next(
     ctx: &Context,
     setup: Setup,
     retention: &Retention,
     session: &mut Session,
     entry: &ResumeEntry,
     app: &mut App,
-) -> anyhow::Result<Option<Vec<String>>> {
+) -> anyhow::Result<Option<Next>> {
     if !retention.protect(&entry.session_id) {
         app.append_transcript_text(text::REPL_RESUME_REMOVED);
         return Ok(None);
@@ -352,20 +349,36 @@ async fn switch(
     let recap = history::recap_text(&locked.journal);
     let sent = sent_messages(&locked.journal);
     let mcp = session::Mcp::Reuse(std::sync::Arc::clone(&session.mcp));
-    let next = session::start(ctx, setup, Source::Resume(Box::new(locked)), mcp).await?;
-    let old = std::mem::replace(session, next);
-    if let Some(notice) = old.background.stop_notice() {
+    let session = session::start(ctx, setup, Source::Resume(Box::new(locked)), mcp).await?;
+    Ok(Some(Next {
+        session,
+        recap,
+        sent,
+    }))
+}
+
+fn append_notice(app: &mut App, event: &Event) {
+    if let Event::Notice { message } | Event::Warning { message } = event {
+        app.append_transcript_text(message);
+    }
+}
+
+async fn switch(session: &mut Session, next: Next, app: &mut App, terminal: &mut AdaptiveTerminal) {
+    if let Some(notice) = session.background.stop_notice() {
         app.append_transcript_text(&notice);
     }
-    let _ = old.handle.ops.send(Op::Shutdown);
-    old.background.close().await;
-    let _ = tokio::time::timeout(SHUTDOWN_WAIT, old.handle.task).await;
-    // The old session is closed: another process may open it now.
-    drop(old.lock);
+    session
+        .leave(|event| {
+            append_notice(app, event);
+            app.follow_transcript_tail();
+            let _ = terminal.redraw(app);
+        })
+        .await;
+    *session = next.session;
     app.reset_transcript_search_scope();
-    app.append_transcript_text(&recap);
+    app.append_transcript_text(&next.recap);
     app.follow_transcript_tail();
-    Ok(Some(sent))
+    app.input.resume_history(next.sent);
 }
 
 async fn ask_trust(ctx: &mut Context) -> anyhow::Result<bool> {
@@ -389,6 +402,30 @@ mod tests {
     use naparnik_core::protocol::{Event, Op};
     use naparnik_core::session::{JournalRecord, SessionMeta};
     use naparnik_tui::AppInput;
+
+    #[test]
+    fn a_switch_keeps_pending_notices_and_warnings_in_the_transcript() {
+        let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, true));
+        app.handle(AppInput::Resize(1000, 40));
+        for event in [
+            Event::Notice {
+                message: "git still running".into(),
+            },
+            Event::Warning {
+                message: "partial patch".into(),
+            },
+        ] {
+            append_notice(&mut app, &event);
+        }
+        app.reset_transcript_search_scope();
+        app.append_transcript_text("recap");
+        let lines: Vec<_> = app.transcript().map(ToString::to_string).collect();
+        assert!(
+            lines
+                .join("\n")
+                .contains("git still running\npartial patch\nrecap")
+        );
+    }
 
     #[tokio::test]
     async fn files_of_an_added_directory_are_offered_by_their_absolute_paths() {

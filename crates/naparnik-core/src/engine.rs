@@ -584,6 +584,9 @@ impl State {
             self.steer.typed = None;
             self.sync_state();
         }
+        // Shutdown can win the select against a tool that has already sent its result.
+        self.tool_events.close();
+        self.forward_tool_events();
     }
 
     fn emit(&self, event: Event) {
@@ -639,13 +642,6 @@ impl State {
         journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
         if journal.sink.is_some() {
             journal.last_state = Some(state);
-        }
-    }
-
-    /// Forwards the events tools emitted so far.
-    fn forward_tool_events(&mut self) {
-        while let Ok(event) = self.tool_events.try_recv() {
-            self.on_tool_event(event);
         }
     }
 
@@ -772,11 +768,15 @@ impl State {
                 });
             }
             Err(Stop::Interrupted) => {
+                // Dropping a call can produce a notice. Show it before the server round trip.
+                self.forward_tool_events();
                 // The turn ends as interrupted either way; calls that could not be closed stay
                 // pending and are closed before the next input.
                 if let Err(Stop::Api(e)) = self.close_pending(Note::Interrupted).await {
                     self.warn(text::close_failed(&e.to_string()));
                 }
+                // The tool may have finished during that exchange.
+                self.forward_tool_events();
                 self.emit(Event::TurnInterrupted);
             }
             Err(Stop::Api(e)) => self.emit_error(&e),
