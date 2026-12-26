@@ -7,6 +7,7 @@ use naparnik_core::display::{paragraph, sanitize};
 use naparnik_core::protocol::{AgentQuestion, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use naparnik_core::workmate::{AgentFile, Catalog};
+use naparnik_tools::git_settings::SettingsError;
 use naparnik_tools::worktree;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -143,8 +144,10 @@ fn spec(obstacle: Option<&worktree::Error>, workmate: &Catalog) -> ToolSpec {
 pub(super) fn no_copy(error: &worktree::Error) -> ToolOutput {
     let screen = text::no_copy(error);
     let shown = match error {
-        // Whole: a long directory must not cost the command after it.
-        worktree::Error::Untrusted(_) => sanitize(&screen).into_owned(),
+        // Whole: a long directory must not cost the command after it, nor a long advice the file.
+        worktree::Error::Untrusted(_)
+        | worktree::Error::Roots { .. }
+        | worktree::Error::Settings(SettingsError::Include(_)) => sanitize(&screen).into_owned(),
         _ => paragraph(&sanitize(&screen), FAILURE_CHARS),
     };
     ToolOutput::error(model_text::no_copy(error)).with_display(shown)

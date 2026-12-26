@@ -11,6 +11,7 @@ use naparnik_tools::worktree::Error;
 
 use super::*;
 
+mod current_roots;
 mod leftovers;
 
 /// A session id without a journal.
@@ -817,7 +818,7 @@ async fn a_code_agent_without_commits_is_refused_without_a_question() {
 
 async fn sweep(data: &Path) -> Vec<String> {
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
-    super::sweep(data, &sender).await;
+    super::sweep(data, &sender, &[]).await;
     warnings(events)
 }
 
@@ -846,7 +847,7 @@ async fn locked(dir: &Path) -> SessionLock {
 async fn sweep_once(dir: &Path, is_deleted: bool) -> Vec<String> {
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let lock = locked(dir).await;
-    store::sweep_locked(dir.to_owned(), is_deleted, lock, Some(&sender)).await;
+    store::sweep_locked(dir.to_owned(), is_deleted, lock, Some(&sender), &[]).await;
     warnings(events)
 }
 
@@ -905,7 +906,7 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     session.op(Op::Shutdown);
     session.engine.task.await.unwrap();
     // Without a channel for the warning, as after the deletion of the session.
-    store::sweep_locked(dir.clone(), true, locked(&dir).await, None).await;
+    store::sweep_locked(dir.clone(), true, locked(&dir).await, None, &[]).await;
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
     let warnings = sweep_once(&dir, true).await;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -994,9 +995,7 @@ async fn a_sweep_removes_a_copy_when_the_repository_now_has_a_filter() {
     let store = store::Store::new(&data, id, &root, &root, off);
     let copy = store.copy().await.unwrap();
     std::fs::write(copy.root().join("new"), "saved\n").unwrap();
-    let made = naparnik_tools::worktree::finish(&copy, &Default::default())
-        .await
-        .unwrap();
+    let made = store.finish(&copy).await.unwrap();
     assert!(!made.files.is_empty());
     let patch = store.save(&made, false, &root).unwrap().patch;
     store.release(&copy).await.unwrap();
@@ -1037,7 +1036,7 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     let mut closed = store.closed();
     assert_eq!(closed.original.as_ref(), Some(&root));
     closed.writable.push(std::env::temp_dir());
-    let kept = store::closed_of(&data.join("agents").join(SESSION));
+    let kept = store::closed_of(&data.join("agents").join(SESSION), &[]).unwrap();
     assert_eq!(kept, closed);
     let locked = || git(&root, &["worktree", "list", "--porcelain"]).contains("\nlocked naparnik-");
     assert!(locked());
@@ -1064,7 +1063,8 @@ async fn an_included_file_in_the_data_of_the_program_is_refused() {
     for file in ["../../data/none.cfg", "../../data/worktrees/none.cfg"] {
         git(&root, &["config", "include.path", file]);
         let expected = SettingsError::Include(file.to_owned());
-        let (closed, kept, never) = (store.closed(), store::closed_of(&dir), Default::default());
+        let kept = store::closed_of(&dir, &[]).unwrap();
+        let (closed, never) = (store.closed(), Default::default());
         let copied = store.copy().await.map(|_| ());
         let applied = worktree::apply(&root, &root, b"", &closed, &never).await;
         let removed = worktree::remove_stale(&root, &dir, LEFT, &kept, &never).await;

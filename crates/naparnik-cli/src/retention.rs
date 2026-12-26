@@ -106,12 +106,18 @@ pub struct Retention {
     claims: Arc<Claims>,
 }
 
+/// The program's data directory and the write roots at this start.
+pub(crate) struct Locations {
+    pub(crate) data: PathBuf,
+    pub(crate) writable: Arc<[PathBuf]>,
+}
+
 impl Retention {
     /// Starts the job on the current runtime; returns at once. `current`: the id of the session
     /// being run, never removed.
     #[expect(clippy::needless_pass_by_value)] // gates: existing offender
-    pub fn spawn(
-        data_dir: PathBuf,
+    pub(crate) fn spawn(
+        locations: Locations,
         keep_days: u32,
         base_url: String,
         backend: Arc<dyn Backend>,
@@ -124,9 +130,9 @@ impl Retention {
         let task = tokio::spawn(async move {
             let job = async {
                 // First what agents left in a crash: that needs no server.
-                agents::sweep(&data_dir, &events).await;
+                agents::sweep(&locations.data, &events, &locations.writable).await;
                 run(
-                    data_dir,
+                    locations,
                     keep_days,
                     &base_url,
                     backend,
@@ -159,8 +165,8 @@ impl Retention {
 
 /// The job: removes the sessions expired at `now` except the protected ones (checked right
 /// before each removal starts); returns the journals removed.
-pub async fn run(
-    data_dir: PathBuf,
+async fn run(
+    locations: Locations,
     keep_days: u32,
     base_url: &str,
     backend: Arc<dyn Backend>,
@@ -168,7 +174,7 @@ pub async fn run(
     now: SystemTime,
     parallel: usize,
 ) -> Vec<PathBuf> {
-    let data = data_dir.clone();
+    let data = locations.data.clone();
     let listed = tokio::task::spawn_blocking(move || expired_sessions(&data, keep_days, now)).await;
     let Ok(expired) = listed else {
         return Vec::new();
@@ -186,7 +192,8 @@ pub async fn run(
         let permits = Arc::clone(&permits);
         let claims = Arc::clone(&claims);
         let shared = Arc::clone(&shared);
-        let data_dir = data_dir.clone();
+        let data_dir = locations.data.clone();
+        let writable = Arc::clone(&locations.writable);
         jobs.spawn(async move {
             let _permit = permits.acquire_owned().await.ok()?;
             // A journal another process runs right now is left alone; the lock is held until
@@ -209,6 +216,7 @@ pub async fn run(
                 &session,
                 &conversations,
                 &shared,
+                &writable,
             )
             .await
             .ok()?;
@@ -259,10 +267,11 @@ pub async fn remove(
     session: &JournalSummary,
     conversations: &[String],
     shared: &tokio::sync::Mutex<()>,
+    writable: &[PathBuf],
 ) -> Result<usize, Kept> {
     let cleared = clear_server(backend, data_dir, session, conversations, shared).await?;
     let kept = cleared.shared;
-    remove_files(data_dir, session, cleared).await?;
+    remove_files(data_dir, session, cleared, writable).await?;
     Ok(kept)
 }
 
@@ -306,6 +315,7 @@ pub async fn remove_files(
     data_dir: &Path,
     session: &JournalSummary,
     cleared: Cleared<'_>,
+    writable: &[PathBuf],
 ) -> Result<(), Kept> {
     let failed = remove_journal_files(std::slice::from_ref(&session.path)).pop();
     if let Some((_, error)) = failed {
@@ -313,7 +323,7 @@ pub async fn remove_files(
         return Err(Kept::Files { error, deleted });
     }
     drop(cleared);
-    agents::sweep_session(data_dir, &session.session_id).await;
+    agents::sweep_session(data_dir, &session.session_id, writable).await;
     Ok(())
 }
 
@@ -343,6 +353,13 @@ mod tests {
     use naparnik_testkit::{BackendCall, ScriptedBackend};
 
     const DAY: Duration = Duration::from_secs(86_400);
+
+    fn locations(data: &Path) -> Locations {
+        Locations {
+            data: data.to_owned(),
+            writable: Arc::default(),
+        }
+    }
 
     /// A journal of a session started and last written `age` ago, with `conversation`.
     fn journal(
@@ -406,7 +423,7 @@ mod tests {
             .expect_delete(Err(api_error(404, "not_found")))
             .expect_delete(Err(api_error(500, "internal_error")));
         let mut removed = run(
-            data.to_path_buf(),
+            locations(data),
             30,
             "http://x",
             backend.shared(),
@@ -442,7 +459,7 @@ mod tests {
     /// The job as the program starts it, over `data`.
     async fn run_now(data: &std::path::Path, backend: &ScriptedBackend) -> Vec<PathBuf> {
         run(
-            data.to_path_buf(),
+            locations(data),
             30,
             "http://x",
             backend.shared(),
@@ -501,7 +518,7 @@ mod tests {
         let (_, old) = journal(tmp.path(), 400 * DAY, None);
         let backend = ScriptedBackend::new();
         let removed = run(
-            tmp.path().to_path_buf(),
+            locations(tmp.path()),
             0,
             "http://x",
             backend.shared(),
@@ -526,7 +543,7 @@ mod tests {
         let backend = ScriptedBackend::new();
         backend.expect_delete(Ok(()));
         let removed = run(
-            data.to_path_buf(),
+            locations(data),
             30,
             "http://x",
             backend.shared(),
@@ -552,7 +569,7 @@ mod tests {
         let lock = naparnik_core::session::SessionLock::acquire(&busy).unwrap();
         let backend = ScriptedBackend::new();
         let removed = run(
-            data.to_path_buf(),
+            locations(data),
             30,
             "http://x",
             backend.shared(),
@@ -633,7 +650,7 @@ mod tests {
             refused: Mutex::new(Vec::new()),
         });
         let removed = run(
-            data.to_path_buf(),
+            locations(data),
             30,
             "http://x",
             Arc::clone(&probing) as Arc<dyn Backend>,
@@ -703,7 +720,7 @@ mod tests {
             .expect_delete(Ok(()))
             .expect_delete(Err(api_error(404, "not_found")));
         let removed = run(
-            data.to_path_buf(),
+            locations(data),
             30,
             "http://x",
             backend.shared(),

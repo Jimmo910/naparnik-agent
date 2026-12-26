@@ -34,6 +34,7 @@ pub struct Context {
     piped_key: PipedKey,
     /// For a session in a copy of `--worktree`.
     _copy: Option<SessionLock>,
+    pub(crate) copy_roots: Option<crate::copy::Roots>,
     #[cfg(test)]
     pub(crate) key_reads: std::sync::atomic::AtomicUsize,
 }
@@ -64,6 +65,7 @@ impl Context {
             renewals: naparnik_mcp::Renewals::default(),
             piped_key: PipedKey::fixture(key),
             _copy: None,
+            copy_roots: None,
             key_reads: Default::default(),
         })
     }
@@ -89,7 +91,7 @@ impl Context {
         let dirs = Dirs::system(&SystemEnv)?;
         let args = args_layer(cli.base_url.clone(), cli.workmate_workspace.as_deref());
         let config = load_config(&dirs, &cwd, &args, trust_project)?;
-        let copy = if cli.has_session() && !cli.copy_is_held {
+        let copy = if cli.has_session() && cli.copy_roots.is_none() {
             crate::copy::hold(&dirs, &config.project_root)?
         } else {
             None
@@ -97,6 +99,7 @@ impl Context {
         let ctx = Self {
             config,
             _copy: copy,
+            copy_roots: cli.copy_roots.clone(),
             dirs,
             cwd,
             base_url: cli.base_url.clone(),

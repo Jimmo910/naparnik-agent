@@ -259,6 +259,11 @@ async fn reflog(git: &Git<'_>, name: &str) -> Result<Vec<u8>> {
 }
 
 impl Named {
+    /// Closes `roots`, the write roots of a session that has ended, to the last look and the removal.
+    pub fn remember(&mut self, roots: &[PathBuf]) {
+        self.closed.remember(roots);
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

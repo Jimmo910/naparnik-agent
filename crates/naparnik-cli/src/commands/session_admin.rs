@@ -103,7 +103,9 @@ async fn delete_asked(cli: &Cli, data_dir: &Path, id: &str, yes: bool) -> anyhow
         let gone = deleted_before(cleared.deleted);
         return Ok(format!("{}{gone}", text::SESSION_FILES_KEPT));
     }
-    remove_local(data_dir, &session, cleared).await
+    let settings = &ctx.config.settings.sandbox;
+    let policy = crate::session::sandbox_policy(&ctx.dirs, settings, &[], &ctx.config.project_root);
+    remove_local(data_dir, &session, cleared, &policy.write_roots).await
 }
 
 /// Whether the local files go although the server does not know the conversations `missing`:
@@ -231,11 +233,12 @@ async fn remove_local(
     data_dir: &Path,
     session: &JournalSummary,
     cleared: Cleared<'_>,
+    writable: &[PathBuf],
 ) -> anyhow::Result<String> {
     let line = deleted_line(&session.session_id, cleared.shared, &cleared.missing);
     let copies = session.path.with_extension(BACKUPS_EXT);
     let had_copies = copies.exists();
-    match retention::remove_files(data_dir, session, cleared).await {
+    match retention::remove_files(data_dir, session, cleared, writable).await {
         Ok(()) => Ok(line),
         Err(kept) => Err(refusal(kept, had_copies.then(|| copies_gone(&copies)))),
     }
@@ -315,8 +318,9 @@ pub(super) async fn delete_listed(
     base_url: &str,
     backend: &dyn Backend,
     path: PathBuf,
+    writable: &[PathBuf],
 ) -> HostReply {
-    let done = delete_row(data_dir, base_url, backend, &path).await;
+    let done = delete_row(data_dir, base_url, backend, &path, writable).await;
     listed_reply(path, done)
 }
 
@@ -325,6 +329,7 @@ async fn delete_row(
     base_url: &str,
     backend: &dyn Backend,
     path: &Path,
+    writable: &[PathBuf],
 ) -> anyhow::Result<String> {
     let session = own(data_dir, path)?;
     let _lock = SessionLock::acquire(&session.path)?;
@@ -340,7 +345,7 @@ async fn delete_row(
             session.session_id
         );
     }
-    remove_local(data_dir, &session, cleared).await
+    remove_local(data_dir, &session, cleared, writable).await
 }
 
 /// `/resume`, Ctrl+A.
@@ -411,7 +416,7 @@ mod tests {
             .expect_delete(Ok(()));
         let server = backend.shared();
 
-        let reply = delete_listed(data, "http://x", server.as_ref(), path.clone()).await;
+        let reply = delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await;
         assert!(why(reply).contains(text::SESSION_DELETE_SERVER));
         assert!(path.exists());
 
@@ -419,7 +424,7 @@ mod tests {
         assert!(gone(&reply, &path), "{reply:?}");
         assert!(is_archived(&path));
 
-        let reply = delete_listed(data, "http://x", server.as_ref(), path.clone()).await;
+        let reply = delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await;
         assert!(gone(&reply, &path), "{reply:?}");
         assert!(!path.exists());
         backend.verify();
@@ -438,7 +443,7 @@ mod tests {
         let backend = ScriptedBackend::new();
         let server = backend.shared();
 
-        let reply = delete_listed(data, "http://x", server.as_ref(), copy.clone()).await;
+        let reply = delete_listed(data, "http://x", server.as_ref(), copy.clone(), &[]).await;
         let said = why(reply);
         assert!(said.contains(text::SESSION_ID_MISMATCH), "{said}");
         assert!(said.contains(&copy.display().to_string()), "{said}");
@@ -460,7 +465,7 @@ mod tests {
         backend.expect_delete(Err(api_error(404, "not_found")));
         let server = backend.shared();
 
-        let said = why(delete_listed(data, "http://x", server.as_ref(), path.clone()).await);
+        let said = why(delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await);
         assert!(said.contains(text::SESSION_DIALOG_MISSING), "{said}");
         assert!(said.contains("c-other-key"), "{said}");
         let command = format!("{} {id}", text::SESSION_DELETE_BY_COMMAND);
@@ -482,12 +487,12 @@ mod tests {
             .expect_delete(Ok(()));
         let server = backend.shared();
 
-        let said = why(delete_listed(data, "http://x", server.as_ref(), path.clone()).await);
+        let said = why(delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await);
         assert!(said.contains(&deleted_before(1)), "{said}");
 
         // A file where the directory of the copies should be: it cannot be removed.
         fs::write(path.with_extension(BACKUPS_EXT), "x").unwrap();
-        let said = why(delete_listed(data, "http://x", server.as_ref(), path.clone()).await);
+        let said = why(delete_listed(data, "http://x", server.as_ref(), path.clone(), &[]).await);
         assert!(said.contains(text::SESSION_DELETE_FILES), "{said}");
         assert!(said.contains(&deleted_before(2)), "{said}");
         assert!(said.contains(text::SESSION_COPIES_PARTLY), "{said}");

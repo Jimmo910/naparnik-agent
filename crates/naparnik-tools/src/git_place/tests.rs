@@ -181,7 +181,7 @@ fn a_repository_that_only_the_temporary_directory_holds_is_refused() {
     let [temp, project, opened] = ["temp", "temp/project", "temp/opened"].map(|dir| place.dir(dir));
     let main = place.dir("temp/main/.git");
     let at = |common: &Path, writable: &[PathBuf], projects: &[PathBuf]| {
-        check_temp_at(&temp, common, writable, projects)
+        check_temp_at(&temp, common, writable, &[], projects)
     };
     let writable = [project.clone(), temp.clone(), opened];
     let refused = Err(SettingsError::Temporary(main.clone()));
@@ -196,6 +196,25 @@ fn a_repository_that_only_the_temporary_directory_holds_is_refused() {
     let above = [temp.clone(), place.base];
     assert_eq!(at(&main, &above, &[]), Ok(()));
     assert_eq!(at(&main, &[project], &[]), Ok(()));
+}
+
+/// A directory that was open before closes more and accepts nothing.
+#[test]
+fn an_earlier_directory_does_not_make_the_temporary_one_acceptable() {
+    let place = Place::new();
+    let [temp, opened] = ["temp", "temp/opened"].map(|dir| place.dir(dir));
+    let main = place.dir("temp/opened/.git");
+    let at = |writable: &[PathBuf], earlier: &[PathBuf]| {
+        check_temp_at(&temp, &main, writable, earlier, &[])
+    };
+    let refused = Err(SettingsError::Temporary(main.clone()));
+    let [temp_only, opened_only] = [&temp, &opened].map(std::slice::from_ref);
+    assert_eq!(at(&[temp.clone(), opened.clone()], &[]), Ok(()));
+    assert_eq!(at(temp_only, &[]), refused);
+    assert_eq!(at(temp_only, opened_only), refused);
+    assert_eq!(at(&[], temp_only), refused);
+    assert_eq!(at(&[], opened_only), Ok(()));
+    assert_eq!(at(opened_only, temp_only), Ok(()));
 }
 
 #[cfg(unix)]

@@ -32,13 +32,18 @@ enum Known {
     Away,
 }
 
-pub(super) async fn without_git(
+/// Removes the copy `id` in `parent` when no Git may be started for `project`. What Git has
+/// registered has to match the copy; `refusal` is the error when it does not.
+pub async fn without_git(
     project: &Path,
     parent: &Path,
     id: &str,
     refusal: Error,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    if !is_copy_id(id) {
+        return Err(Error::Ownership);
+    }
     let job = Job {
         projects: vec![project.to_owned()],
         parent: parent.to_owned(),

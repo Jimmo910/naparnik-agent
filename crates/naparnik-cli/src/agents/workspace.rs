@@ -85,7 +85,7 @@ impl Workspace {
             Ok((top, sandbox)) => Ok(Self {
                 tree,
                 top,
-                _sandbox_end: SandboxEnd::new(Arc::clone(&sandbox)),
+                _sandbox_end: SandboxEnd::new(Arc::clone(&sandbox), None),
                 sandbox,
             }),
             Err(error) => {
@@ -114,7 +114,7 @@ impl Workspace {
     ) -> Work {
         let (mut files, mut submodules) = (Vec::new(), Vec::new());
         let mut litter = Litter::default();
-        let made = worktree::finish(&self.tree, &Default::default()).await;
+        let made = store.finish(&self.tree).await;
         let saved = made.and_then(|patch| {
             let partial = *status != Status::Done;
             let saved = if patch.files.is_empty() {
