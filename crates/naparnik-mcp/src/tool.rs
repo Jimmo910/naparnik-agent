@@ -3,13 +3,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use naparnik_core::config::McpTransport;
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+use rmcp::service::ServiceError;
+use rmcp::transport::streamable_http_client::StreamableHttpError;
 use serde_json::Value;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::model_text;
 use crate::server::Server;
+use crate::{model_text, text};
 
 /// Longest description given to the model, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 1000;
@@ -115,71 +119,154 @@ impl McpTool {
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
-        let mut output = self.call_once(params.clone(), ctx).await;
-        if output.is_err() {
-            // The server did not take the call. The next connection is with the sign-in stored now, if it
-            // is a new one; else the error says what the user can do.
-            output = self.call_once(params, ctx).await;
+        // A restart has its own timeout. Once connected, both attempts share one deadline.
+        let mut deadline = None;
+        for _ in 0..2 {
+            let (peer, connection) = match self.server.peer().await {
+                Ok(peer) => peer,
+                Err((model, screen)) => return ToolOutput::error(model).with_display(screen),
+            };
+            let over = *deadline.get_or_insert_with(|| self.server.call_deadline());
+            // Check the deadline before polling a retry: reconnecting may have used up the time.
+            // Dropping a pending request makes rmcp send notifications/cancelled.
+            let result = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return ToolOutput::error(model_text::CALL_CANCELLED),
+                () = sleep_until(over) => return self.timed_out(connection, ctx).await,
+                result = peer.call_tool(params.clone()) => result,
+            };
+            let error = match result {
+                Ok(result) => return to_output(&result, ctx.limits.max_output_chars),
+                Err(error) => error,
+            };
+            if let Some(output) = self.call_error(&error, connection, over).await {
+                return output;
+            }
         }
-        output.unwrap_or_else(|NotSignedIn| self.down())
-    }
-
-    fn down(&self) -> ToolOutput {
         let (model, screen) = self.server.down_texts();
         ToolOutput::error(model).with_display(screen)
     }
 
-    async fn call_once(
-        &self,
-        params: CallToolRequestParams,
-        ctx: &ToolContext,
-    ) -> Result<ToolOutput, NotSignedIn> {
-        let (peer, connection) = match self.server.peer().await {
-            Ok(peer) => peer,
-            Err((model, screen)) => return Ok(ToolOutput::error(model).with_display(screen)),
-        };
-        let timeout = self.server.config.tool_timeout;
-        // Leaving the call future early (timeout, cancel) makes rmcp send
-        // `notifications/cancelled` for the request.
-        let result = tokio::select! {
+    async fn timed_out(&self, connection: usize, ctx: &ToolContext) -> ToolOutput {
+        let lost = tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => {
-                return Ok(ToolOutput::error(model_text::CALL_CANCELLED));
-            }
-            () = tokio::time::sleep(timeout) => {
-                return Ok(ToolOutput::timeout(model_text::call_timeout(
-                    self.server.name(),
-                    timeout.as_secs(),
-                )));
-            }
-            result = peer.call_tool(params) => result,
+            () = ctx.cancel.cancelled() => return ToolOutput::error(model_text::CALL_CANCELLED),
+            lost = self.server.check_after_timeout(connection) => lost,
         };
-        let error = match result {
-            Ok(result) => return Ok(to_output(&result, ctx.limits.max_output_chars)),
-            Err(error) => error,
-        };
-        if self.server.lost_sign_in(&error, connection).await {
-            return Err(NotSignedIn);
+        if let Some((model, screen)) = lost {
+            return ToolOutput::timeout(model).with_display(screen);
         }
-        let known = match self.server.why_not_renewed(&error) {
-            Some(texts) => Some(texts),
-            None => self.server.why_lost().await,
-        };
-        if let Some((model, screen)) = known {
-            return Ok(ToolOutput::error(model).with_display(screen));
+        ToolOutput::timeout(model_text::call_timeout(
+            self.server.name(),
+            self.server.config.tool_timeout.as_secs(),
+        ))
+    }
+
+    /// Only a refusal allows another attempt with a new sign-in. If discovery takes too long,
+    /// report the error the server already returned.
+    async fn call_error(
+        &self,
+        error: &ServiceError,
+        connection: usize,
+        over: Instant,
+    ) -> Option<ToolOutput> {
+        if let ServiceError::McpError(reply) = error {
+            if matches!(self.server.config.transport, McpTransport::Http { .. })
+                && interrupted_stream(reply)
+            {
+                return Some(self.lost_reply(error));
+            }
+            // The server replied before the connection changed. Its answer still stands.
+            return Some(self.failed(error));
         }
-        Ok(ToolOutput::error(format!(
+        match timeout_at(over, self.server.lost_sign_in(error, connection)).await {
+            Ok(true) => return None,
+            Err(_) => return Some(self.failed(error)),
+            Ok(false) => {}
+        }
+        if let Some((model, screen)) = self.server.why_not_renewed(error) {
+            return Some(ToolOutput::error(model).with_display(screen));
+        }
+        if let Some(output) = self.http_failure(error) {
+            return Some(output);
+        }
+        if let Some((model, screen)) = self.server.why_lost().await {
+            return Some(ToolOutput::error(model).with_display(screen));
+        }
+        // An HTTP POST can fail on its own. A stdio connection may already have been replaced.
+        Some(match error {
+            ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
+                self.lost_reply(error)
+            }
+            _ => self.failed(error),
+        })
+    }
+
+    fn lost_reply(&self, error: &ServiceError) -> ToolOutput {
+        let (model, screen) = self.server.lost_reply();
+        let why = self.server.said_within(error, MAX_ERROR_CHARS);
+        ToolOutput::error(format!("{model} ({why})")).with_display(format!("{screen} ({why})"))
+    }
+
+    /// A POST can be refused or fail before it goes out. A gateway error still leaves
+    /// open whether the server acted on the request.
+    fn http_failure(&self, error: &ServiceError) -> Option<ToolOutput> {
+        use StreamableHttpError as Http;
+
+        if error.is_authorization_required() {
+            return Some(self.failed(error));
+        }
+        match http_cause(error)? {
+            Http::Auth(_) | Http::AuthRequired(_) | Http::SessionExpired => {
+                Some(self.failed(error))
+            }
+            Http::InsufficientScope(_) => Some(self.failed(&format_args!("HTTP 403 ({error})"))),
+            Http::Client(e) if e.is_connect() => Some(self.failed(error)),
+            Http::UnexpectedServerResponse(s) if s.starts_with("HTTP 4") => {
+                Some(self.failed(error))
+            }
+            Http::HttpStatus(e) if (400..500).contains(&e.status) => Some(self.failed(error)),
+            Http::HttpStatus(e) if (500..600).contains(&e.status) => {
+                let name = self.server.name();
+                Some(
+                    ToolOutput::error(model_text::server_error(name, e.status))
+                        .with_display(text::server_error(name, e.status)),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn failed(&self, error: &impl std::fmt::Display) -> ToolOutput {
+        ToolOutput::error(format!(
             "{} {}: {}: {}",
             model_text::SERVER,
             self.server.name(),
             model_text::CALL_FAILED,
-            self.server.said_within(&error, MAX_ERROR_CHARS)
-        )))
+            self.server.said_within(error, MAX_ERROR_CHARS)
+        ))
     }
 }
 
-/// The server wants a sign-in: it did not take the call.
-struct NotSignedIn;
+/// rmcp 3.16.0 synthesizes these internal errors when an HTTP reply stream loses
+/// its session. The original POST may already have taken effect.
+fn interrupted_stream(reply: &rmcp::ErrorData) -> bool {
+    reply.code == rmcp::model::ErrorCode::INTERNAL_ERROR
+        && reply.data.is_none()
+        && matches!(
+            reply.message.as_ref(),
+            "Session expired (HTTP 404)"
+                | "streamable HTTP session was re-initialized before the response arrived"
+        )
+}
+
+fn http_cause(error: &ServiceError) -> Option<&StreamableHttpError<reqwest::Error>> {
+    let ServiceError::TransportSend(sent) = error else {
+        return None;
+    };
+    let cause: &(dyn std::error::Error + 'static) = sent.error.as_ref();
+    std::iter::successors(Some(cause), |e| e.source()).find_map(|e| e.downcast_ref())
+}
 
 #[async_trait]
 impl Tool for McpTool {
@@ -269,6 +356,147 @@ fn to_output(result: &CallToolResult, max_chars: usize) -> ToolOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn check_unsent_calls(tool: &McpTool, connection: usize) {
+        use rmcp::transport::DynamicTransportError;
+        use rmcp::transport::auth::AuthError;
+
+        // Reserve a port without listening on it.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let refused = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/mcp"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(refused.is_connect());
+        for cause in [
+            StreamableHttpError::Client(refused),
+            StreamableHttpError::Auth(AuthError::InternalError("token unavailable".into())),
+            StreamableHttpError::SessionExpired,
+        ] {
+            let why = cause.to_string();
+            let error = ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "http",
+                std::any::TypeId::of::<()>(),
+                Box::new(cause),
+            ));
+            let out = tool
+                .call_error(&error, connection, tool.server.call_deadline())
+                .await
+                .unwrap();
+            assert!(out.text.contains("call failed"), "{}", out.text);
+            assert!(out.text.contains(&why), "{}", out.text);
+            assert!(!out.text.contains("unknown"), "{}", out.text);
+        }
+    }
+
+    async fn check_interrupted_streams(tool: &McpTool, connection: usize) {
+        use rmcp::ErrorData;
+
+        for message in [
+            "Session expired (HTTP 404)",
+            "streamable HTTP session was re-initialized before the response arrived",
+        ] {
+            let error = ServiceError::McpError(ErrorData::internal_error(message, None));
+            let out = tool
+                .call_error(&error, connection, tool.server.call_deadline())
+                .await
+                .unwrap();
+            assert!(out.text.contains(message), "{}", out.text);
+            assert!(out.text.contains("unknown"), "{}", out.text);
+            assert!(out.display.unwrap().contains("неизвестно"));
+
+            for reply in [
+                ErrorData::invalid_params(message, None),
+                ErrorData::internal_error(message, Some(serde_json::json!({}))),
+                ErrorData::internal_error(format!("{message} on the server"), None),
+            ] {
+                let out = tool
+                    .call_error(
+                        &ServiceError::McpError(reply),
+                        connection,
+                        tool.server.call_deadline(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(out.text.contains("call failed"), "{}", out.text);
+                assert!(!out.text.contains("unknown"), "{}", out.text);
+            }
+        }
+    }
+
+    /// Delay handling the two errors until the connection that carried the calls is gone.
+    #[tokio::test]
+    async fn a_late_error_distinguishes_a_reply_from_a_lost_connection() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use naparnik_core::config::{McpServerConfig, McpServerName, McpSource, McpTransport};
+        use naparnik_core::sandbox::CommandSandbox;
+        use naparnik_testkit::mcp::McpHttpServer;
+
+        let site = McpHttpServer::start().await.unwrap();
+        let config = McpServerConfig {
+            name: McpServerName::try_from("demo".to_owned()).unwrap(),
+            source: McpSource::User,
+            transport: McpTransport::Http {
+                url: site.url.clone(),
+                headers: Default::default(),
+                oauth_client_id: None,
+            },
+            enabled: true,
+            startup_timeout: Duration::from_secs(10),
+            tool_timeout: Duration::from_secs(10),
+            tools_allow: None,
+            tools_deny: Vec::new(),
+        };
+        let options = crate::McpStartOptions {
+            project_root: std::env::temp_dir(),
+            project_trusted: false,
+            trust_changed: false,
+            env: Arc::new(HashMap::<String, String>::new()),
+            trusted_files: Default::default(),
+            sandbox: Arc::new(CommandSandbox::off()),
+            hidden_env: Vec::new(),
+            proxy: Arc::default(),
+            renewals: Default::default(),
+        };
+        let servers = [(config.name.clone(), config)].into_iter().collect();
+        let manager = crate::McpManager::start(&servers, options).await;
+        let server = &manager.servers[0];
+        let remote = rmcp::model::Tool::new("echo", "Echo", Arc::new(serde_json::Map::new()));
+        let tool = McpTool::new(Arc::clone(server), &remote);
+        let (_, old) = server.peer().await.unwrap();
+        check_unsent_calls(&tool, old).await;
+        check_interrupted_streams(&tool, old).await;
+        let reply = ServiceError::McpError(rmcp::ErrorData::invalid_params("missing text", None));
+        server.signed_out().await;
+        let out = tool
+            .call_error(&reply, old, server.call_deadline())
+            .await
+            .unwrap();
+        assert!(out.text.contains("missing text"), "{}", out.text);
+        assert!(!out.text.contains("unknown"), "{}", out.text);
+
+        server.reconnect().await.unwrap();
+        let (_, new) = server.peer().await.unwrap();
+        assert_ne!(new, old);
+        let closed = ServiceError::TransportClosed;
+        let out = tool
+            .call_error(&closed, old, server.call_deadline())
+            .await
+            .unwrap();
+        assert!(out.text.contains("unknown"), "{}", out.text);
+        assert!(out.text.contains(&closed.to_string()), "{}", out.text);
+        assert!(out.display.unwrap().contains("неизвестно"));
+        assert_eq!(server.peer().await.unwrap().1, new);
+        manager.shutdown().await;
+    }
 
     #[test]
     fn names_and_descriptions() {
