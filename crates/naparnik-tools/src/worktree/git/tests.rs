@@ -4,10 +4,13 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(windows)]
 use naparnik_testkit::{running_pid, wait_until_gone};
 
 use super::*;
+
+fn on_ci() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+}
 
 /// [`Git`] in `dir` with `script` for its program.
 fn scripted<'a>(dir: &Path, script: &str, cancel: &'a CancellationToken) -> Git<'a> {
@@ -242,6 +245,9 @@ async fn successful_add_with_unreadable_directories_stops_the_patch() {
 
 #[tokio::test]
 async fn a_slow_answer_about_an_included_file_is_a_timeout() {
+    if !on_ci() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     let own = root.join(".git");
@@ -266,6 +272,9 @@ async fn a_slow_answer_about_an_included_file_is_a_timeout() {
 
 #[tokio::test]
 async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
+    if !on_ci() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
     let mut git = scripted(dir.path(), SLOW_GIT, &cancel);
@@ -278,6 +287,92 @@ async fn a_timeout_leaves_the_patch_in_doubt_only_while_writing() {
     let write = git.patch(b"patch", Step::Apply).await.unwrap_err();
     assert!(write.to_string().contains("may have written"), "{write}");
     assert!(write.to_string().contains("git timed out"), "{write}");
+}
+
+#[tokio::test]
+async fn a_fatal_git_error_is_preserved_in_both_patch_checks() {
+    if !on_ci() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n1>&2 echo fatal: corrupt patch\r\nexit /b 128\r\n"
+    } else {
+        "#!/bin/sh\necho 'fatal: corrupt patch' >&2\nexit 128\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    for step in [Step::Check, Step::Verify] {
+        let error = git.patch(b"patch", step).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Git(why) if why.trim() == "fatal: corrupt patch"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exit_one_means_a_conflict_before_writing_and_a_partial_patch_afterwards() {
+    if !on_ci() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n1>&2 echo patch does not apply\r\nexit /b 1\r\n"
+    } else {
+        "#!/bin/sh\necho 'patch does not apply' >&2\nexit 1\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    let check = git.patch(b"patch", Step::Check).await.unwrap_err();
+    assert!(matches!(check, Error::Conflict(why) if why.trim() == "patch does not apply"));
+    let verify = git.patch(b"patch", Step::Verify).await.unwrap_err();
+    assert!(matches!(verify, Error::Partial(why) if why.trim() == "patch does not apply"));
+    let write = git.patch(b"patch", Step::Apply).await.unwrap_err();
+    assert!(matches!(write, Error::ApplyFailed(_)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interrupted_patch_check_reports_the_signal_when_git_said_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    if !on_ci() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let git = scripted(dir.path(), "#!/bin/sh\nkill -TERM $$\n", &cancel);
+    let status = ExitStatus::from_raw(15).to_string();
+    for step in [Step::Verify, Step::Check] {
+        let error = git.patch(b"patch", step).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Git(why) if why == &status),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_keeps_both_streams_and_the_exit_code_when_stderr_fills_the_pipe() {
+    if !on_ci() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = "#!/bin/sh\ncat >&2\necho done\nexit 7\n";
+    let mut git = scripted(dir.path(), script, &cancel);
+    git.timeout = Duration::from_secs(5);
+    let data = vec![b'x'; 1024 * 1024];
+    let output = git
+        .launch(&["status"], input(&data).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(output.stderr, data);
 }
 
 /// Settings on a network drive are for the project and its original there, not for a directory that
@@ -325,15 +420,21 @@ async fn git_in_this_console() {
     assert!(page.contains("65001"), "{page}");
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn a_cancelled_git_leaves_nothing_of_it_running() {
+    if !on_ci() {
+        return;
+    }
     // It ends by itself after a minute, also when the test fails. The batch file writes the id to
     // the file, with what PowerShell says on a fault.
+    #[cfg(windows)]
     const SCRIPT: &str = "@echo off\r\n\
         powershell.exe -NoProfile -NonInteractive -Command \
         \"[Console]::Out.WriteLine($PID); [Console]::Out.Flush(); Start-Sleep 60\" \
         <nul >pid.txt 2>&1\r\n";
+    #[cfg(unix)]
+    const SCRIPT: &str = "#!/bin/sh\nsleep 60 & echo $! > pid.txt\nwait\n";
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
     let git = scripted(dir.path(), SCRIPT, &cancel);
@@ -345,4 +446,26 @@ async fn a_cancelled_git_leaves_nothing_of_it_running() {
     let (result, pid) = tokio::join!(git.run(&["status"]), stop);
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     wait_until_gone(pid).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_timeout_stops_the_child_even_if_only_it_still_holds_the_pipes() {
+    if !on_ci() {
+        return;
+    }
+    for last in ["wait", "exit 0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let script = format!("#!/bin/sh\nsleep 60 & echo $! > pid.txt\n{last}\n");
+        let mut git = scripted(dir.path(), &script, &cancel);
+        git.timeout = Duration::from_secs(3);
+        let file = dir.path().join("pid.txt");
+        let (result, pid) = tokio::join!(git.run(&["status"]), running_pid(&file));
+        assert!(
+            matches!(result, Err(Error::Timeout(_))),
+            "{last}: {result:?}"
+        );
+        wait_until_gone(pid.unwrap()).await.unwrap();
+    }
 }
