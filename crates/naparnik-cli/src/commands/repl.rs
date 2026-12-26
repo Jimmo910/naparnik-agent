@@ -128,9 +128,6 @@ impl IdlePresses {
     }
 }
 
-/// How long a switch waits for the old engine to stop.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
-
 /// An answer to `Разрешить? [y] да  [a] всегда  [n] нет`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -402,7 +399,6 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     };
     repl.startup().await?;
     let result = repl.run().await;
-    let _ = repl.session.handle.ops.send(Op::Shutdown);
     repl.session.close().await;
     result?;
     repl.retention.finish().await;

@@ -82,6 +82,7 @@ struct Fake {
     server: Mutex<Server>,
     used_percent: f64,
     create_delay: Duration,
+    stalled_close: Option<Arc<tokio::sync::Notify>>,
     delete_fails: bool,
     /// A clone lives in every unfinished answer.
     open: Arc<()>,
@@ -100,6 +101,7 @@ impl Fake {
             }),
             used_percent: 1.0,
             create_delay: Duration::ZERO,
+            stalled_close: None,
             delete_fails: false,
             open: Arc::new(()),
         }
@@ -199,6 +201,10 @@ impl Backend for Fake {
 
     async fn send(&self, conv: &str, message: &OutgoingMessage) -> Result<EventStream, ApiError> {
         if message.no_generate {
+            if let Some(started) = &self.stalled_close {
+                started.notify_one();
+                return std::future::pending().await;
+            }
             let close = format!("{conv}-close-{}", self.server().sent.len());
             return Ok(echoes(&close, message));
         }
@@ -473,8 +479,8 @@ impl Session {
 
     /// Every agent is gone, and so are its conversation and its stream.
     async fn cleaned_up(&self, conversations: &[&str]) {
-        let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
-        settled.expect("the agents did not settle");
+        let settled = tokio::time::timeout(WAIT, self.agents.settled(|_| {})).await;
+        assert!(settled.expect("the agents did not settle").is_none());
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
         let mut deleted = self.fake.server().deleted.clone();
         deleted.sort();

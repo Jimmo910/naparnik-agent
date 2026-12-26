@@ -20,6 +20,17 @@ pub(super) fn is_gone(error: &ApiError) -> bool {
     error.status() == Some(404) && error.kind() == ErrorKind::NotFound
 }
 
+/// Key, tariff, quota and access refusals apply across conversations.
+pub(super) fn account_refusal(error: &ApiError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::Unauthorized
+            | ErrorKind::BudgetExceeded
+            | ErrorKind::NoActiveTariff
+            | ErrorKind::AccessDenied
+    )
+}
+
 /// Repeating this body cannot help with a permanent client error, including 413.
 /// Keep results for temporary failures and problems with the key or conversation.
 fn permanent_refusal(error: &ApiError) -> bool {
@@ -27,16 +38,10 @@ fn permanent_refusal(error: &ApiError) -> bool {
         return false;
     };
     !matches!(status, 401..=404 | 408 | 409 | 423 | 429)
+        && !account_refusal(error)
         && !matches!(
             error.kind(),
-            ErrorKind::Unauthorized
-                | ErrorKind::BudgetExceeded
-                | ErrorKind::NoActiveTariff
-                | ErrorKind::AccessDenied
-                | ErrorKind::NotFound
-                | ErrorKind::Conflict
-                | ErrorKind::RateLimited
-                | ErrorKind::Server
+            ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::RateLimited | ErrorKind::Server
         )
 }
 

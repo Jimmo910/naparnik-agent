@@ -576,6 +576,9 @@ impl State {
             self.steer.typed = None;
             self.sync_state();
         }
+        // Shutdown can win the select against a tool that has already sent its result.
+        self.tool_events.close();
+        self.forward_tool_events();
     }
 
     fn emit(&self, event: Event) {
@@ -772,10 +775,14 @@ impl State {
                 });
             }
             Err(Stop::Interrupted) => {
+                // Dropping a call can produce a notice. Show it before the server round trip.
+                self.forward_tool_events();
                 // The stream can fail after the server has taken the results.
                 if let Err(Stop::Api(e)) = self.close_pending(Note::Interrupted).await {
                     self.warn(text::close_failed(&e.to_string(), self.pending.is_some()));
                 }
+                // The tool may have finished during that exchange.
+                self.forward_tool_events();
                 self.emit(Event::TurnInterrupted);
             }
             Err(Stop::Api(e)) => self.emit_error(&e),
@@ -928,7 +935,7 @@ impl State {
         let mut stream = if interruptible {
             self.race_answer(send, sent).await??
         } else {
-            send.await?
+            self.while_closing(send).await?
         };
         // A closing deadline can drop this future at the next await. Commit on successful
         // headers so the next input cannot resend the results, even without an echo.
@@ -940,7 +947,7 @@ impl State {
             let item = if interruptible {
                 self.after_headers(stream.next(), sent).await?
             } else {
-                stream.next().await
+                self.while_closing(stream.next()).await
             };
             match item {
                 None => {
@@ -1321,14 +1328,7 @@ async fn send_with_retry(
 }
 
 fn can_skip_compaction(error: &ApiError) -> bool {
-    !gone::is_gone(error)
-        && !matches!(
-            error.kind(),
-            ErrorKind::Unauthorized
-                | ErrorKind::BudgetExceeded
-                | ErrorKind::NoActiveTariff
-                | ErrorKind::AccessDenied
-        )
+    !gone::is_gone(error) && !gone::account_refusal(error)
 }
 
 /// What [`State::budget_gate`] decided.

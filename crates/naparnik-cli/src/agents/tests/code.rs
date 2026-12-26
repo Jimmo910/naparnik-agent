@@ -13,6 +13,7 @@ use super::*;
 
 mod current_roots;
 mod leftovers;
+mod patches;
 
 /// A session id without a journal.
 pub(super) const SESSION: &str = "20260101T000000Z-aaaaaa";
@@ -151,7 +152,7 @@ impl Session {
 
     /// No copy is left, on disk or in the repository.
     pub(super) async fn no_copies(&self) {
-        let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
+        let settled = tokio::time::timeout(WAIT, self.agents.wait_agents()).await;
         settled.expect("the agents did not settle");
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
         assert_eq!(copies(self.tmp.path()), 0);

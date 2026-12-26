@@ -3,7 +3,7 @@
 //! written ("Running" is the installed `naparnik login` waiting for a key on a piped stdin); and
 //! the PATH entry, written to a registry key of the test's own (`-EnvironmentKey`), never to the
 //! user's PATH. Every scenario runs under Windows PowerShell and, where installed, `PowerShell` 7.
-//! The script's messages are Russian in the console code page: only ASCII parts are checked.
+//! The registry tests request UTF-8 for the Russian messages. Elsewhere only ASCII is checked.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -333,6 +333,351 @@ fn an_update_names_the_old_version_when_there_is_one() {
 }
 
 #[test]
+fn a_bad_candidate_leaves_the_working_program_in_place() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        setup.install(&v1);
+        let broken = setup.tmp.path().join("naparnik.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        // The test harness is executable but rejects --version.
+        for candidate in [broken, std::env::current_exe().unwrap()] {
+            let out = setup.script(&["-Binary".as_ref(), candidate.as_os_str()]);
+            assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+            assert_eq!(read(&setup.dest()), read(&v1));
+            assert_eq!(setup.files(), ["naparnik.exe"]);
+        }
+    }
+}
+
+#[test]
+fn a_failed_retry_preserves_the_only_copy_after_an_interruption() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        setup.install(&v1);
+        let old = setup.dir.join("naparnik.exe.old");
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &old));
+        let legacy = setup.dir.join("naparnik.exe.new");
+        std::fs::write(&legacy, "locked").unwrap();
+        let _hold = hold_for_reading(&legacy);
+        // With a private staging name the retry gets as far as validation.
+        let broken = setup.tmp.path().join("naparnik.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        let out = setup.script(&["-Binary".as_ref(), broken.as_os_str()]);
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v1));
+        assert_eq!(setup.files(), ["naparnik.exe", "naparnik.exe.new"]);
+    }
+}
+
+#[test]
+fn an_unmarked_backup_is_restored_before_checking_the_archive() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        let v1 = setup.build("v1");
+        let foreign = setup.dir.join("naparnik.exe.old");
+        std::fs::write(&foreign, "mine").unwrap();
+        let missing = setup.tmp.path().join("missing.exe");
+        let retry = || setup.script(&["-Binary".as_ref(), missing.as_os_str()]);
+        let out = retry();
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert!(show(&out).contains("naparnik.exe.old"), "{}", show(&out));
+        assert!(!setup.dest().exists());
+
+        std::fs::copy(&v1, setup.dir.join("naparnik.exe.old.2")).unwrap();
+        let out = retry();
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v1));
+        assert_eq!(read(&foreign), b"mine");
+        assert_eq!(setup.files(), ["naparnik.exe", "naparnik.exe.old"]);
+    }
+}
+
+fn run_with_hooks(setup: &Setup, binary: &Path, hooks: &str) -> Output {
+    let script = script_path();
+    let envs = [
+        ("NK_SCRIPT", script.as_os_str()),
+        ("NK_DIR", setup.dir.as_os_str()),
+        ("NK_BINARY", binary.as_os_str()),
+        ("APPDATA", setup.tmp.path().as_os_str()),
+    ];
+    let code =
+        format!("{hooks}\n& $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_BINARY");
+    shell_output(&setup.shell, &envs, &code)
+}
+
+#[test]
+fn a_staged_copy_that_cannot_be_flushed_never_replaces_the_program() {
+    // Permit reading, executing, renaming and deleting the copy, but no write handle for a flush.
+    let hooks = r"
+function Copy-Item($LiteralPath, $Destination) {
+    Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination
+    $global:hold = [IO.File]::Open($Destination, 'Open', 'Read', 'Read, Delete')
+    Write-Host 'holding-staged-file'
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        setup.install(&v1);
+        let out = run_with_hooks(&setup, &setup.build("v2"), hooks);
+        assert!(show(&out).contains("holding-staged-file"), "{}", show(&out));
+        assert!(!out.status.success(), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v1));
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
+#[test]
+fn stopping_before_the_second_rename_rolls_back_immediately() {
+    // exit unwinds finally without throwing a catchable error.
+    let hooks = r"
+function Move-Item($LiteralPath, $Destination) {
+    if ($LiteralPath -like '*.new.exe') {
+        Write-Host 'stopping-before-put'
+        exit 73
+    }
+    Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        setup.install(&v1);
+        let out = run_with_hooks(&setup, &setup.build("v2"), hooks);
+        assert!(show(&out).contains("stopping-before-put"), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v1));
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
+#[test]
+fn abrupt_exit_restores_the_exact_backup_even_without_streams_or_an_archive() {
+    // Simulate a volume without streams. End only the test shell, before Move-Item
+    // returns to the script and without unwinding any finally blocks.
+    let hooks = r"
+function Set-Content($LiteralPath, $Stream, $Value) {
+    if ($Stream) { return }
+    throw 'unexpected write'
+}
+function Move-Item($LiteralPath, $Destination) {
+    Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+    [Environment]::Exit(74)
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2, v3) = (setup.build("v1"), setup.build("v2"), setup.build("v3"));
+        setup.install(&v1);
+        let older = setup.dir.join("naparnik.exe.old");
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &older));
+        std::fs::write(setup.dest(), read(&v2)).unwrap();
+        let out = run_with_hooks(&setup, &v3, hooks);
+        assert_eq!(out.status.code(), Some(74), "{}", show(&out));
+        assert!(!setup.dest().exists());
+        assert_eq!(read(&setup.dir.join("naparnik.exe.old.2")), read(&v2));
+        let missing = setup.tmp.path().join("missing.exe");
+        let retry = setup.script(&["-Binary".as_ref(), missing.as_os_str()]);
+        assert_eq!(retry.status.code(), Some(1), "{}", show(&retry));
+        assert_eq!(read(&setup.dest()), read(&v2));
+        assert_eq!(read(&older), read(&v1));
+        setup.install(&v3);
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
+#[test]
+fn failed_rollback_keeps_both_copies_until_recovery() {
+    let hooks = r"
+function Move-Item($LiteralPath, $Destination) {
+    if ($Destination -like '*\naparnik.exe') { throw 'blocked' }
+    Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        setup.install(&v1);
+        let out = run_with_hooks(&setup, &v2, hooks);
+        assert!(!out.status.success(), "{}", show(&out));
+        assert!(!setup.dest().exists());
+        let files = setup.files();
+        let staged = files.iter().find(|s| s.ends_with(".new.exe")).unwrap();
+        assert!(show(&out).contains(staged), "{}", show(&out));
+        assert_eq!(read(&setup.dir.join(staged)), read(&v2));
+        assert_eq!(read(&setup.dir.join("naparnik.exe.old")), read(&v1));
+        let retry = setup.install(&v1);
+        assert!(
+            show(&retry).contains("naparnik.exe.old"),
+            "{}",
+            show(&retry)
+        );
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
+#[test]
+fn an_unblock_error_does_not_replace_the_version_check() {
+    let hooks = r"
+function Unblock-File {
+    [CmdletBinding()] param([string]$LiteralPath)
+    Write-Error 'no streams'
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        for _ in 0..2 {
+            let out = run_with_hooks(&setup, &v1, hooks);
+            assert!(out.status.success(), "{}", show(&out));
+            assert_eq!(read(&setup.dest()), read(&v1));
+        }
+        let bad = setup.tmp.path().join("bad.exe");
+        std::fs::write(&bad, "incomplete").unwrap();
+        let out = run_with_hooks(&setup, &bad, hooks);
+        assert!(!out.status.success(), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v1));
+    }
+}
+
+#[test]
+fn uninstall_accepts_a_damaged_copy_only_with_matching_contents() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let binary = setup.build("v1");
+        setup.install(&binary);
+        let dest = setup.dest();
+        retry_sharing_violation(&dest, || std::fs::write(&dest, "truncated"));
+        let uninstall = || {
+            setup.script(&[
+                "-Uninstall".as_ref(),
+                "-Binary".as_ref(),
+                binary.as_os_str(),
+            ])
+        };
+        let out = uninstall();
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&dest), b"truncated");
+        std::fs::write(&binary, "truncated").unwrap();
+        let out = uninstall();
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert!(setup.files().is_empty());
+
+        // Model a marked file that cannot be started. The archive is no longer there.
+        std::fs::write(&dest, "blocked").unwrap();
+        let code = r"
+$ErrorActionPreference = 'Stop'
+$hash = (Get-FileHash -LiteralPath $env:NK_DEST).Hash
+Set-Content -LiteralPath $env:NK_DEST -Stream naparnik.installer -Value $hash -Encoding ASCII -NoNewline";
+        powershell(&shell, &[("NK_DEST", dest.as_os_str())], code);
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert!(setup.files().is_empty());
+    }
+}
+
+#[test]
+fn a_lock_on_the_old_staging_name_does_not_block_installation() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        let legacy = setup.dir.join("naparnik.exe.new");
+        std::fs::write(&legacy, "mine").unwrap();
+        let _hold = hold_for_reading(&legacy);
+        setup.install(&setup.build("v1"));
+        assert_eq!(read(&legacy), b"mine");
+        assert_eq!(setup.files(), ["naparnik.exe", "naparnik.exe.new"]);
+    }
+}
+
+#[test]
+fn a_second_installer_cannot_replace_the_first_installers_copy() {
+    // Start a second process at a known point in the first install, without timing assumptions.
+    let code = r"
+$ErrorActionPreference = 'Stop'
+function Unblock-File([string]$LiteralPath) {
+    $ErrorActionPreference = 'Continue'
+    & $env:NK_SHELL -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_SECOND 2>&1 | Out-Null
+    Write-Host ('second=' + $LASTEXITCODE)
+}
+& $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_FIRST
+";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (first, second) = (setup.build("first"), setup.build("second"));
+        let script = script_path();
+        let envs = [
+            ("NK_SCRIPT", script.as_os_str()),
+            ("NK_SHELL", shell.as_os_str()),
+            ("NK_DIR", setup.dir.as_os_str()),
+            ("NK_FIRST", first.as_os_str()),
+            ("NK_SECOND", second.as_os_str()),
+            ("APPDATA", setup.tmp.path().as_os_str()),
+        ];
+        let out = powershell(&shell, &envs, code);
+        assert!(out.contains("second=1"), "{out}");
+        assert_eq!(read(&setup.dest()), read(&first));
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
+#[test]
+fn unrelated_files_survive_replacement_and_uninstall() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        let names = [
+            "naparnik.123.0123456789abcdef0123456789abcde.new.exe",
+            "naparnik.exe.new",
+            "naparnik.exe.old",
+            "naparnik.exe.old.2",
+            "naparnik.exe.saved",
+        ];
+        for name in names {
+            std::fs::write(setup.dir.join(name), name).unwrap();
+        }
+        let other = std::env::current_exe().unwrap();
+        std::fs::copy(&other, setup.dest()).unwrap();
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&other));
+        let out = setup.install(&setup.build("v1"));
+        assert!(
+            show(&out).contains("naparnik.exe.saved.2"),
+            "{}",
+            show(&out)
+        );
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert_eq!(read(&setup.dir.join("naparnik.exe.saved.2")), read(&other));
+        for name in names {
+            assert_eq!(read(&setup.dir.join(name)), name.as_bytes());
+        }
+    }
+}
+
+fn with_version(setup: &Setup, version: &str) -> PathBuf {
+    let path = setup.build(version);
+    let now = naparnik_core::VERSION;
+    let padded = format!("{version:width$} (", width = now.len());
+    let bytes = patched(read(&path), &format!("{now} ("), &padded);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn only_a_release_downgrade_warns_about_settings() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let earlier = with_version(&setup, "0.3.70");
+        let later = with_version(&setup, "0.3.71");
+        let dev = with_version(&setup, "0.3.0-dev");
+        let warns = |path: &Path| install_output(&setup, &[], path).contains("config.toml");
+        assert!(!warns(&earlier));
+        assert!(!warns(&later));
+        assert!(warns(&earlier));
+        assert!(!warns(&dev));
+    }
+}
+
+#[test]
 fn two_updates_in_a_row_while_the_first_program_runs() {
     for shell in powershells() {
         let setup = Setup::new(&shell);
@@ -392,7 +737,6 @@ fn a_brief_lock_does_not_interrupt_an_update() {
         let setup = Setup::new(&shell);
         let (v1, v2) = (setup.build("v1"), setup.build("v2"));
         setup.install(&v1);
-        let new = setup.dir.join("naparnik.exe.new");
         let size = v2.metadata().unwrap().len();
         let hold = hold_for_reading(&setup.dest());
         std::thread::scope(|scope| {
@@ -401,7 +745,13 @@ fn a_brief_lock_does_not_interrupt_an_update() {
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut staged = false;
             while !update.is_finished() && Instant::now() < deadline {
-                if new.metadata().is_ok_and(|m| m.len() == size) {
+                if let Some(new) = setup
+                    .files()
+                    .iter()
+                    .filter(|name| name.starts_with("naparnik.") && name.ends_with(".new.exe"))
+                    .map(|name| setup.dir.join(name))
+                    .find(|path| path.metadata().is_ok_and(|m| m.len() == size))
+                {
                     std::thread::sleep(Duration::from_secs(1));
                     staged = new.is_file();
                     break;
@@ -471,7 +821,13 @@ fn uninstall_removes_the_program_and_later_its_set_aside_copies() {
 /// Runs `code` in `shell`, with `envs`, and returns its output (in the console code page: only ASCII
 /// is compared). `code` has no double quotes: they would have to survive the command line.
 fn powershell(shell: &Path, envs: &[(&str, &OsStr)], code: &str) -> String {
-    let out = Command::new(shell)
+    let out = shell_output(shell, envs, code);
+    assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+}
+
+fn shell_output(shell: &Path, envs: &[(&str, &OsStr)], code: &str) -> Output {
+    Command::new(shell)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -484,21 +840,40 @@ fn powershell(shell: &Path, envs: &[(&str, &OsStr)], code: &str) -> String {
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", show(&out));
-    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+        .unwrap()
 }
 
-/// Defines the functions of `install.ps1` (nothing else of it runs), then asks for the hint about a
-/// busy file while `Get-Process` lists invented processes, some with a path that cannot be taken
-/// apart.
-const BUSY_HINT: &str = r"
+/// Define the functions without running the installer.
+const FUNCTIONS: &str = r"
 $ErrorActionPreference = 'Stop'
 $tree = [Management.Automation.Language.Parser]::ParseFile($env:NK_SCRIPT, [ref]$null, [ref]$null)
 $isFunction = { param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }
 foreach ($found in $tree.FindAll($isFunction, $true)) {
     . ([scriptblock]::Create($found.Extent.Text))
 }
+";
+
+#[test]
+fn a_version_probe_cannot_hold_up_the_installer_indefinitely() {
+    let slow = r"
+$info = [Diagnostics.ProcessStartInfo]::new($env:NK_SHELL, '-NoProfile -Command Start-Sleep 20')
+$timer = [Diagnostics.Stopwatch]::StartNew()
+if (Invoke-VersionProbe $info) { throw 'unexpected version' }
+if ($timer.Elapsed.TotalSeconds -lt 5 -or $timer.Elapsed.TotalSeconds -ge 15) { throw 'timeout' }
+'bounded'
+";
+    let script = script_path();
+    for shell in powershells() {
+        let envs = [
+            ("NK_SCRIPT", script.as_os_str()),
+            ("NK_SHELL", shell.as_os_str()),
+        ];
+        let out = powershell(&shell, &envs, &format!("{FUNCTIONS}{slow}"));
+        assert_eq!(out, "bounded");
+    }
+}
+
+const BUSY_HINT: &str = r"
 function New-Listed($Id, $Path) { [pscustomobject]@{ Id = $Id; Path = $Path; StartTime = Get-Date } }
 function Get-Process {
     New-Listed 1001 'C:\a<b|c'
@@ -518,7 +893,8 @@ Get-BusyHint
 fn a_process_with_an_odd_path_does_not_spoil_the_hint() {
     let script = script_path();
     for shell in powershells() {
-        let hint = powershell(&shell, &[("NK_SCRIPT", script.as_os_str())], BUSY_HINT);
+        let code = format!("{FUNCTIONS}{BUSY_HINT}");
+        let hint = powershell(&shell, &[("NK_SCRIPT", script.as_os_str())], &code);
         assert!(hint.contains(" 4242 ("), "{hint}");
         for other in 1001..=1005 {
             assert!(!hint.contains(&format!(" {other} (")), "{hint}");
@@ -616,6 +992,7 @@ exit 0";
 /// `install.ps1` without `-NoPath` on the test's key, run inside one session to see what it does
 /// to that session: its PATH stays and the type that announces a change is never loaded.
 const RUN_ON_KEY: &str = "
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 # For an entry written with a variable: the directory spelled as the script spells it.
 $paths = $ExecutionContext.SessionState.Path
 $env:NK_TEST_ROOT = Split-Path -Parent $paths.GetUnresolvedProviderPathFromPSPath($env:NK_DIR)
@@ -640,7 +1017,7 @@ fn assert_safe_to_run_on_a_test_key() {
     }
 }
 
-fn run_on_key(setup: &Setup, key: &TestKey, binary: &Path, uninstall: bool) {
+fn run_on_key(setup: &Setup, key: &TestKey, binary: &Path, uninstall: bool) -> String {
     let script = script_path();
     let envs = [
         ("NK_SCRIPT", script.as_os_str()),
@@ -654,6 +1031,154 @@ fn run_on_key(setup: &Setup, key: &TestKey, binary: &Path, uninstall: bool) {
     assert!(lines.contains(&"session-path-unchanged=True"), "{out}");
     assert!(lines.contains(&"announced=False"), "{out}");
     assert_eq!(setup.dest().exists(), !uninstall, "{out}");
+    out
+}
+
+#[test]
+fn unmarked_old_programs_are_cleaned_up_on_install_and_uninstall() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        std::fs::create_dir(&setup.dir).unwrap();
+        std::fs::copy(&v2, setup.dest()).unwrap();
+        let old = setup.dir.join("naparnik.exe.old");
+        std::fs::copy(&v1, &old).unwrap();
+        let bad = setup.tmp.path().join("broken.exe");
+        std::fs::write(&bad, "incomplete").unwrap();
+        let out = setup.script(&["-Binary".as_ref(), bad.as_os_str()]);
+        assert!(!out.status.success(), "{}", show(&out));
+        assert_eq!(read(&old), read(&v1));
+        run_on_key(&setup, &key, &v2, false);
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+        assert!(key.path(&setup).ends_with(r"\install dir"));
+        std::fs::copy(&v1, setup.dir.join("naparnik.exe.old.2")).unwrap();
+        run_on_key(&setup, &key, &v2, true);
+        assert!(!setup.dir.exists());
+        assert_eq!(key.path(&setup), "ExpandString|");
+    }
+}
+
+#[test]
+fn a_foreign_old_file_is_named_and_keeps_the_directory_in_path() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let binary = setup.build("v1");
+        std::fs::create_dir(&setup.dir).unwrap();
+        let other = std::env::current_exe().unwrap();
+        let old = setup.dir.join("naparnik.exe.old.3");
+        std::fs::copy(&other, &old).unwrap();
+        for uninstall in [false, true] {
+            let out = run_on_key(&setup, &key, &binary, uninstall);
+            let line = out
+                .lines()
+                .find(|s| s.contains("naparnik.exe.old.3"))
+                .unwrap();
+            for hint in ["вручную", "каталог", "PATH"] {
+                assert!(line.contains(hint), "{out}");
+            }
+            if uninstall {
+                assert!(out.contains("-Uninstall"), "{out}");
+            }
+            assert_eq!(read(&old), read(&other));
+            assert!(key.path(&setup).ends_with(r"\install dir"));
+        }
+        assert_eq!(setup.files(), ["naparnik.exe.old.3"]);
+    }
+}
+
+#[test]
+fn upgrading_a_running_unmarked_copy_allows_cleanup_and_path_removal() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        std::fs::create_dir(&setup.dir).unwrap();
+        std::fs::copy(&v1, setup.dest()).unwrap();
+        let mut running = setup.start();
+        run_on_key(&setup, &key, &v2, false);
+        running.assert_running();
+        let old = setup.dir.join("naparnik.exe.old");
+        assert_eq!(read(&old), read(&v1));
+        drop(running);
+        wait_for_rename(&old);
+        setup.install(&v2);
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+        assert!(key.path(&setup).ends_with(r"\install dir"));
+        let partial = "naparnik.123.0123456789abcdef0123456789abcdef.new.exe";
+        std::fs::write(setup.dir.join(partial), "partial").unwrap();
+        run_on_key(&setup, &key, &v2, true);
+        assert!(!setup.dir.exists());
+        assert_eq!(key.path(&setup), "ExpandString|");
+    }
+}
+
+#[test]
+fn uninstall_keeps_a_shared_directory_in_path() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let binary = setup.build("v1");
+        std::fs::create_dir(&setup.dir).unwrap();
+        let other = setup.dir.join("other.exe");
+        std::fs::write(&other, "mine").unwrap();
+        key.set(r"%SystemRoot%\invented;%NK_TEST_ROOT%\install dir");
+        let before = key.path(&setup);
+        run_on_key(&setup, &key, &binary, false);
+        run_on_key(&setup, &key, &binary, true);
+        assert_eq!(key.path(&setup), before);
+        assert_eq!(read(&other), b"mine");
+    }
+}
+
+#[test]
+fn only_an_earlier_copy_in_the_session_path_is_reported() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let binary = setup.build("v1");
+        let other = setup.build("other copy");
+        let dir = other.parent().unwrap();
+        let script = script_path();
+        let install = |first: &Path, second: &Path| {
+            let envs = [
+                ("NK_SCRIPT", script.as_os_str()),
+                ("NK_DIR", setup.dir.as_os_str()),
+                ("NK_BINARY", binary.as_os_str()),
+                ("NK_UNINSTALL", OsStr::new("")),
+                ("NK_FIRST", first.as_os_str()),
+                ("NK_SECOND", second.as_os_str()),
+            ];
+            let code = format!(
+                "$env:Path = $env:NK_FIRST + ';' + $env:NK_SECOND + ';' + $env:Path\n{RUN_ON_KEY}"
+            );
+            key.run(&code, &envs)
+        };
+        let shadowed = install(dir, &setup.dir);
+        let earlier = r"other copy\naparnik.exe";
+        assert!(shadowed.contains(earlier), "{shadowed}");
+        assert!(shadowed.contains(r"install dir\naparnik.exe"), "{shadowed}");
+        assert!(!install(&setup.dir, dir).contains(earlier));
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            [dir.to_owned(), setup.dir.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        assert!(!install_output(&setup, &[("PATH", &path)], &binary).contains(earlier));
+    }
 }
 
 /// The entry is added once, `%VARIABLES%` and the entries of others stay, and uninstalling
