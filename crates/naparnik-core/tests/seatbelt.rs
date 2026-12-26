@@ -440,6 +440,14 @@ fn equivalent_names_follow_the_same_profile_rules() {
     let f = fixture();
     let p = policy(&f, false);
     let dir = ".wor\u{212a}mate";
+    for script in ["mkdir .WORKMATE", "mkdir .wor\u{212a}mate"] {
+        let result = sh(&backend, &p, script);
+        assert!(!result.ok, "{script}: {}", result.output);
+        assert!(
+            result.output.contains("Operation not permitted"),
+            "{script}"
+        );
+    }
     fs::create_dir(f.project.join(dir)).unwrap();
     let ordinary = sh(&backend, &p, "echo ok > .wor\u{212a}mate/WORKMATE.md");
     assert!(ordinary.ok, "{}", ordinary.output);
@@ -493,11 +501,8 @@ fn write_deny_paths_stay_read_only() {
     assert!(!f.project.join(".naparnik").exists());
     assert!(!f.project.join(".gitx").exists());
     let file = naparnik_core::config::PROJECT_SETTINGS;
-    let ordinary = sh(
-        &backend,
-        &p,
-        "mkdir .workmate && echo ok > .workmate/WORKMATE.md",
-    );
+    fs::create_dir(f.project.join(".workmate")).unwrap();
+    let ordinary = sh(&backend, &p, "echo ok > .workmate/WORKMATE.md");
     assert!(ordinary.ok, "{}", ordinary.output);
     assert!(!sh(&backend, &p, &format!("echo x > {file}")).ok);
     assert!(!f.project.join(file).exists());
@@ -509,6 +514,34 @@ fn write_deny_paths_stay_read_only() {
 }
 
 #[test]
+fn missing_settings_directory_is_reserved() {
+    let Some(backend) = backend("missing_settings_directory_is_reserved") else {
+        return;
+    };
+    let f = fixture();
+    let p = policy(&f, false);
+    let settings = f.project.join("draft/settings_naparnik.toml");
+    write(&settings, "# draft");
+    let control = sh(
+        &backend,
+        &p,
+        "mkdir docs && mv draft docs/.workmate && mv docs/.workmate draft",
+    );
+    assert!(control.ok, "{}", control.output);
+    for script in [
+        "mv draft .workmate",
+        "mkdir .workmate",
+        "ln -s draft .workmate",
+    ] {
+        let r = sh(&backend, &p, script);
+        assert!(!r.ok, "{script}: {}", r.output);
+        assert!(r.output.contains("Operation not permitted"), "{}", r.output);
+        assert!(!f.project.join(".workmate").try_exists().unwrap());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "# draft");
+    }
+}
+
+#[test]
 fn project_stays_in_place_while_build_output_can_move() {
     let Some(backend) = backend("project_stays_in_place_while_build_output_can_move") else {
         return;
@@ -517,13 +550,25 @@ fn project_stays_in_place_while_build_output_can_move() {
     let project = f.home.join("project");
     let settings = project.join(naparnik_core::config::PROJECT_SETTINGS);
     write(&settings, "# kept");
-    let p = policy_at(&f, &project, &SandboxSettings::default());
-    let script = format!(
-        "cd '{0}' && mv '{1}' p && mv p '{1}'",
-        f.temp.display(),
-        project.display()
-    );
-    let r = sh(&backend, &p, &script);
+    let plain = f.home.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let config = SandboxSettings {
+        writable: vec![plain.clone()],
+        ..SandboxSettings::default()
+    };
+    let p = policy_at(&f, &project, &config);
+    let round_trip = |dir: &Path| {
+        let script = format!(
+            "cd '{0}' && mv '{1}' p && mv p '{1}'",
+            f.temp.display(),
+            dir.display()
+        );
+        sh(&backend, &p, &script)
+    };
+    let control = round_trip(&plain);
+    assert!(control.ok, "{}", control.output);
+    assert!(plain.is_dir() && !f.temp.join("p").exists());
+    let r = round_trip(&project);
     assert!(!r.ok, "{}", r.output);
     assert!(r.output.contains("Operation not permitted"), "{}", r.output);
     assert!(!f.temp.join("p").exists());
@@ -928,14 +973,11 @@ fn linked_settings_do_not_stop_commands() {
     let f = fixture();
     write(&f.project.join(".git/config"), "[core]\n");
     write(&f.project.join(".naparnik/config.toml"), "# kept");
+    fs::create_dir(f.project.join("shared")).unwrap();
+    std::os::unix::fs::symlink("shared", f.project.join(".workmate")).unwrap();
     let p = policy(&f, false);
-    for script in [
-        "mkdir shared && ln -s shared .workmate",
-        "echo ok > .workmate/WORKMATE.md",
-    ] {
-        let r = sh(&backend, &p, script);
-        assert!(r.ok, "{script}: {}", r.output);
-    }
+    let r = sh(&backend, &p, "echo ok > .workmate/WORKMATE.md");
+    assert!(r.ok, "{}", r.output);
     for script in [
         "echo x >> .naparnik/config.toml",
         "mv .naparnik moved",

@@ -89,7 +89,9 @@ fn home_paths(paths: &[&str]) -> String {
 }
 
 const SEATBELT_DIRS: &str = " The project directory, added directories and the writable directories \
-     that contain them cannot be renamed, moved or removed.";
+     that contain them cannot be renamed, moved or removed. Commands cannot create .workmate \
+     in the project root or in an added directory. Use write_file for project instructions in \
+     .workmate/WORKMATE.md. It creates the directory if needed.";
 
 /// The preamble's sandbox section (only when the sandbox is active): exactly what is hidden and
 /// what is read-only. `asks`: an unsandboxed call is put to the user (false while confirmations
@@ -211,10 +213,10 @@ const HINT_GIT_HEAD: &str = "[sandbox] The command ran isolated, and on this sys
      A refused checkout may already have changed the working tree: to run such a git command, \
      call run_command again with the same command, unsandboxed: true and a short reason.";
 
-/// The Seatbelt hint names the protected directories. If the output names `.git` or `HEAD`
-/// (`head`), explain which git commands need `unsandboxed`. `asks` as for [`denial_hint`].
-pub(crate) fn denial_hint_seatbelt(head: bool, asks: bool) -> String {
-    match (head, asks) {
+/// Explain the directory rules or which git commands need `unsandboxed`.
+/// `asks` as for [`denial_hint`].
+pub(crate) fn denial_hint_seatbelt(git: bool, asks: bool) -> String {
+    match (git, asks) {
         (false, true) => format!("{HINT_ISOLATED}{SEATBELT_DIRS} {HINT_ASKS}"),
         (false, false) => format!("{HINT_ISOLATED}{SEATBELT_DIRS} {HINT_NO_CONFIRMATIONS}"),
         (true, true) => format!("{HINT_GIT_HEAD} {HINT_GIT_ASKS}"),

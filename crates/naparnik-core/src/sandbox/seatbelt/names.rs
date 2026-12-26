@@ -3,6 +3,7 @@
 use super::{SandboxError, SandboxPolicy, param_value, regex_fragment};
 use crate::names::{HFS_IGNORED, SHORT_NAMES, protected_key};
 use crate::sandbox::PROJECT_WRITE_DENY;
+use std::path::Path;
 
 fn letters(form: &str, gap: &str) -> Result<String, SandboxError> {
     Ok(form
@@ -46,6 +47,16 @@ pub(super) fn component(form: &str) -> Result<String, SandboxError> {
     Ok(format!("{gap}{body}({ignored}|[. ])*(:[^/]*)?"))
 }
 
+pub(super) fn setting_base<'a>(mut path: &'a Path, rel: &str) -> Option<&'a Path> {
+    for name in rel.rsplit('/') {
+        if protected_key(&path.file_name()?.to_string_lossy()) != name {
+            return None;
+        }
+        path = path.parent()?;
+    }
+    Some(path)
+}
+
 /// Match just below the specified root. The subpath selects the root, the anchored pattern
 /// counts its components. No character of the root path is part of a regular expression.
 pub(super) fn settings(
@@ -59,7 +70,11 @@ pub(super) fn settings(
         let depth = "/[^/]+".repeat(root.iter().count().saturating_sub(1));
         let mut paths = Vec::new();
         for rel in PROJECT_WRITE_DENY {
-            if !policy.write_deny.contains(&root.join(rel)) {
+            let denied = policy
+                .write_deny
+                .iter()
+                .any(|path| setting_base(path, rel) == Some(root.as_path()));
+            if !denied {
                 continue;
             }
             let mut name = format!("^{depth}");
@@ -69,7 +84,8 @@ pub(super) fn settings(
                 name.push_str(&component(part)?);
                 if parts.peek().is_some() {
                     text.push_str(&format!(
-                        "(deny file-write-unlink (require-all (subpath (param \"{key}\")) (regex #\"{name}$\")))\n"
+                        "(deny file-write-create file-write-unlink (require-all \
+                         (subpath (param \"{key}\")) (regex #\"{name}$\")))\n"
                     ));
                 }
             }
@@ -89,6 +105,14 @@ pub(super) fn settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_keep_the_original_root() {
+        let path = Path::new("proj/.wor\u{212a}mate/\u{17f}ettings_naparnik.toml");
+        let base = setting_base(path, crate::config::PROJECT_SETTINGS);
+        assert_eq!(base, Some(Path::new("proj")));
+        assert_eq!(setting_base(path, ".naparnik"), None);
+    }
 
     #[test]
     fn patterns_keep_boundaries_and_use_whole_alternatives() {

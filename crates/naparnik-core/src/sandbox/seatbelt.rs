@@ -15,7 +15,8 @@
 //!   `/var`, case folded on a case-insensitive volume), also for paths that do not exist yet:
 //!   `write_deny` entries like a missing `.naparnik/` stay unwritable.
 //! - Settings stay in place. Every directory on the way to them, starting at the outermost
-//!   write root, gets a literal `file-write-unlink` denial.
+//!   write root, gets a literal `file-write-unlink` denial. The directory that holds the
+//!   settings file also gets a literal `file-write-create` denial.
 //! - Secret file names are matched by `regex` on the whole path anywhere on the system (another
 //!   project's `.env`, `~/certs/server.key`), except under the system and software trees of
 //!   [`SYSTEM_TREES`] (public certificate bundles such as `/etc/ssl/cert.pem` live there) that
@@ -78,6 +79,23 @@ const HEAD_DENIAL_MARKERS: &[&str] = &[
     "unable to update HEAD",
     "unable to write symref for HEAD",
 ];
+
+/// A refusal for the enclosing directory takes priority over errors in its git metadata.
+pub(super) fn git_denial(output: &str) -> bool {
+    (output.contains(GIT_DIR) || output.contains("HEAD")) && !output.lines().any(directory_denial)
+}
+
+fn directory_denial(line: &str) -> bool {
+    let Some(("mv" | "rm" | "rmdir" | "mkdir" | "ln" | "cp", message)) =
+        line.trim_start().split_once(':')
+    else {
+        return false;
+    };
+    super::DENIAL_MARKERS.iter().any(|m| message.contains(m))
+        && !message
+            .split(['/', ' ', '\t', '\'', '"', ':'])
+            .any(|part| matches!(part, GIT_DIR | "HEAD"))
+}
 
 /// How much of the probe's error output goes into the reason.
 const PROBE_REASON_CHARS: usize = 200;
@@ -284,6 +302,22 @@ fn write_deny_parents(policy: &SandboxPolicy) -> Vec<PathBuf> {
     out
 }
 
+/// Reserve the name of each settings file's parent, using its existing literal parameter.
+fn reserve_settings_dirs(policy: &SandboxPolicy, parents: &[PathBuf], text: &mut String) {
+    let dirs = policy
+        .write_deny
+        .iter()
+        .filter(|path| names::setting_base(path, crate::config::PROJECT_SETTINGS).is_some())
+        .filter_map(|path| path.parent());
+    for dir in dirs {
+        if let Some(i) = parents.iter().position(|p| p == dir) {
+            text.push_str(&format!(
+                "(deny file-write-create (literal (param \"{PARAM_WRITE_DENY_DIR}{i}\")))\n"
+            ));
+        }
+    }
+}
+
 /// The directories that hold a home write-deny entry or a read-deny entry (a secret) and lie
 /// inside a write root (the root itself included): renaming one of them would move the entry to
 /// a path the profile does not deny, so they are not writable themselves (their contents are).
@@ -388,6 +422,7 @@ pub fn profile_with(
         if !parents.is_empty() {
             let dirs = filters("literal", PARAM_WRITE_DENY_DIR, &parents, &mut params)?;
             text.push_str(&format!("(deny file-write-unlink{dirs})\n"));
+            reserve_settings_dirs(policy, &parents, &mut text);
         }
         names::settings(policy, &mut text, &mut params)?;
     }
@@ -736,7 +771,7 @@ mod tests {
         (subpath (param \"READ_DENY_1\")))\n";
         let mut out = String::new();
         for (index, part) in rules.split('`').enumerate() {
-            if index % 2 == 0 {
+            if index.is_multiple_of(2) {
                 out.push_str(part);
             } else {
                 out.push_str(&names::component(part).unwrap());
