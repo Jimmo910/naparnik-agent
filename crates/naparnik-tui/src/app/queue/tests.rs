@@ -220,7 +220,7 @@ fn a_draft_with_a_folded_paste_comes_back_in_full() {
     enter(&mut app, "раз");
     let pasted: Vec<String> = (1..=12).map(|n| format!("строка {n}")).collect();
     let pasted = pasted.join("\n");
-    app.handle(AppInput::Paste(pasted.clone()));
+    app.handle(AppInput::Paste(pasted.clone(), Instant::now()));
     assert_eq!(app.input.text(), "[вставка 1, 12 строк]");
     event(&mut app, Event::TurnInterrupted);
     assert_eq!(app.input.expanded_text(), format!("раз\n\n{pasted}"));

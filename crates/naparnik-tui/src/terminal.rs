@@ -162,8 +162,8 @@ pub use waiting::{await_removals, columns, with_notice};
 
 pub use adaptive::{AdaptiveTerminal, replay_transcript};
 use effects::apply;
+use events::Reader;
 pub use events::app_input;
-use events::{Reader, next_input};
 use geometry::reanchor;
 pub use geometry::viewport_rows;
 use guard::Guard;
@@ -570,14 +570,12 @@ impl Loop {
         })?;
         loop {
             let mut inputs = Vec::new();
+            let mut terminal = None;
             let woken_by = tokio::select! {
-                event = next_input(&mut input, &mut screen.signals.focused) => match event {
-                    Some(Ok(event)) => {
-                        inputs.push(event);
-                        "terminal input"
-                    }
-                    Some(Err(e)) => return Err(e),
-                    None => return Ok(Exit::Quit),
+                pass = input.next_pass() => {
+                    let Some(pass) = pass else { return Ok(Exit::Quit) };
+                    terminal = Some(pass);
+                    "terminal input"
                 },
                 event = events.recv() => match event {
                     Some(event) => {
@@ -607,6 +605,20 @@ impl Loop {
                 _ => None,
             });
             self.log.woke(woken_by, tick);
+            if let Some(mut pass) = terminal {
+                let mut handled = false;
+                while let Some(event) = pass.next_input(&mut screen.signals.focused)? {
+                    handled = true;
+                    if let Some(exit) = self.process_input(screen, ops, host, app, event)? {
+                        return Ok(exit);
+                    }
+                }
+                // Windows reports even pointer moves. They need no frame.
+                if !handled {
+                    self.log.done();
+                    continue;
+                }
+            }
             let mut exit = None;
             for input in inputs {
                 exit = exit.or(self.process_input(screen, ops, host, app, input)?);
@@ -944,7 +956,7 @@ mod tests {
         );
         assert!(matches!(
             app_input(TermEvent::Paste("x\ny".into()), now),
-            Some(AppInput::Paste(t)) if t == "x\ny"
+            Some(AppInput::Paste(t, at)) if t == "x\ny" && at == now
         ));
         assert!(matches!(
             app_input(TermEvent::Resize(40, 12), now),

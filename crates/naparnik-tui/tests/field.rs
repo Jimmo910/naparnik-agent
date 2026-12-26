@@ -170,7 +170,7 @@ fn ctrl_g_asks_for_the_editor_with_the_whole_text_but_not_during_a_turn() {
     for key in ['g', 'п'] {
         let mut ui = Ui::new();
         let paste = ["x"; 12].join("\n");
-        ui.app.handle(AppInput::Paste(paste.clone()));
+        ui.app.handle(AppInput::Paste(paste.clone(), ui.at));
         assert_eq!(ui.app.input.text(), "[вставка 1, 12 строк]");
         let fx = ui.ctrl(key);
         assert!(fx.contains(&AppEffect::Edit(paste)), "{fx:?}");

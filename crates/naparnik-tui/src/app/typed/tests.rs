@@ -32,7 +32,7 @@ fn app() -> App {
 }
 
 fn paste(app: &mut App, text: &str) {
-    app.handle(AppInput::Paste(text.into()));
+    app.handle(AppInput::Paste(text.into(), Instant::now()));
 }
 
 /// A key long after the one before.

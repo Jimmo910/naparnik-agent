@@ -897,7 +897,7 @@ fn the_viewport_is_as_tall_as_the_live_parts_need() {
     // Back to the idle three rows.
     assert_eq!(live_rows(&app, 20), 3);
     // A long message in the input field takes its rows.
-    app.handle(AppInput::Paste("один\nдва\nтри".into()));
+    app.handle(AppInput::Paste("один\nдва\nтри".into(), now()));
     assert_eq!(live_rows(&app, 20), 5);
 }
 
@@ -982,7 +982,7 @@ fn an_untrusted_project_is_marked() {
 fn a_paste_never_submits_and_enter_during_a_turn_sends_nothing() {
     let mut app = app(60);
     assert!(
-        app.handle(AppInput::Paste("строка 1\nстрока 2\n".into()))
+        app.handle(AppInput::Paste("строка 1\nстрока 2\n".into(), now()))
             .is_empty()
     );
     assert_eq!(app.input.text(), "строка 1\nстрока 2\n");
@@ -1240,6 +1240,100 @@ fn burst(app: &mut App, codes: &[KeyCode], gap: Duration) -> Vec<String> {
 
 const ENTER_QUIET: Duration = Duration::from_millis(50);
 
+#[test]
+fn enter_read_with_a_history_recall_sends_only_after_quiet() {
+    let mut app = app(80);
+    app.input.set_history(vec!["again".into()]);
+    let keys = [KeyCode::Up, KeyCode::Enter];
+    assert!(burst(&mut app, &keys, Duration::ZERO).is_empty());
+    advance(Duration::from_millis(49));
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "again");
+    advance(Duration::from_millis(1));
+    let fx = show(&tick_now(&mut app));
+    assert_eq!(
+        fx.last().unwrap(),
+        r#"op {"type":"user_input","text":"again"}"#
+    );
+    assert!(app.input.is_empty());
+}
+
+#[test]
+fn a_recalled_queue_entry_goes_back_to_the_queue_on_a_fast_enter() {
+    let mut app = app(80);
+    ev(&mut app, Event::TurnStarted);
+    app.input.set_text("again");
+    assert!(key(&mut app, KeyCode::Enter).is_empty());
+    advance(BURST_GAP);
+    assert!(burst(&mut app, &[KeyCode::Up, KeyCode::Enter], Duration::ZERO).is_empty());
+    assert_eq!(app.input.text(), "again");
+    advance(ENTER_QUIET);
+    assert!(tick_now(&mut app).is_empty());
+    assert!(app.input.is_empty());
+    assert!(key(&mut app, KeyCode::Up).is_empty());
+    assert_eq!(app.input.text(), "again");
+}
+
+#[test]
+fn recalled_commands_and_multiple_lines_stay_in_the_field() {
+    for text in ["/exit", " /exit", "!echo x", "a\nb"] {
+        let mut app = app(80);
+        app.input.set_history(vec![text.into()]);
+        let keys = [KeyCode::Up, KeyCode::Enter];
+        assert!(burst(&mut app, &keys, Duration::ZERO).is_empty());
+        advance(ENTER_QUIET);
+        assert!(tick_now(&mut app).is_empty());
+        assert_eq!(app.input.text(), format!("{text}\n"));
+    }
+}
+
+#[test]
+fn a_key_after_recall_and_enter_keeps_the_break() {
+    let mut app = app(80);
+    app.input.set_history(vec!["again".into()]);
+    let keys = [KeyCode::Up, KeyCode::Enter, KeyCode::Char('x')];
+    assert!(burst(&mut app, &keys, Duration::ZERO).is_empty());
+    advance(ENTER_QUIET);
+    assert!(tick_now(&mut app).is_empty());
+    assert_eq!(app.input.text(), "again\nx");
+}
+
+#[test]
+fn an_edit_does_not_make_a_fast_enter_send() {
+    for (key, expected) in [
+        (KeyCode::Backspace, "a\n"),
+        (KeyCode::Left, "a\nb"),
+        (KeyCode::Up, "ab\n"),
+        (KeyCode::Tab, "ab\n"),
+    ] {
+        for together in [false, true] {
+            let mut app = app(80);
+            paste_keys(&mut app, "ab");
+            if !together {
+                advance(BURST_GAP);
+            }
+            assert!(burst(&mut app, &[key, KeyCode::Enter], Duration::ZERO).is_empty());
+            advance(ENTER_QUIET);
+            assert!(tick_now(&mut app).is_empty());
+            assert_eq!(app.input.text(), expected, "{key:?}");
+        }
+    }
+}
+
+#[test]
+fn a_fast_enter_after_a_marked_paste_does_not_submit() {
+    for text in ["plain", "/exit", "!echo x", "a\nb"] {
+        let mut app = app(80);
+        let paste = crossterm::event::Event::Paste(text.into());
+        let input = naparnik_tui::terminal::app_input(paste, now()).unwrap();
+        assert!(app.handle(input).is_empty());
+        assert!(burst(&mut app, &[KeyCode::Enter], Duration::ZERO).is_empty());
+        advance(ENTER_QUIET);
+        assert!(tick_now(&mut app).is_empty());
+        assert_eq!(app.input.text(), format!("{text}\n"));
+    }
+}
+
 /// A terminal without bracketed paste sends each newline as Enter.
 fn paste_keys(app: &mut App, text: &str) {
     let keys: Vec<_> = text
@@ -1366,7 +1460,7 @@ fn a_paste_after_a_fast_enter_keeps_the_break_and_the_whole_draft() {
     let mut app = app(80);
     let keys = [KeyCode::Char('a'), KeyCode::Enter];
     assert!(burst(&mut app, &keys, Duration::ZERO).is_empty());
-    assert!(app.handle(AppInput::Paste("b\n".into())).is_empty());
+    assert!(app.handle(AppInput::Paste("b\n".into(), now())).is_empty());
     advance(ENTER_QUIET);
     assert!(tick_now(&mut app).is_empty());
     assert_eq!(app.input.text(), "a\nb\n");
@@ -1400,7 +1494,10 @@ fn explicit_line_breaks_and_bracketed_paste_never_submit_on_a_tick() {
         advance(BURST_GAP);
         assert!(tick_now(&mut app).is_empty());
     }
-    assert!(app.handle(AppInput::Paste("end\n".into())).is_empty());
+    assert!(
+        app.handle(AppInput::Paste("end\n".into(), now()))
+            .is_empty()
+    );
     advance(BURST_GAP);
     assert!(tick_now(&mut app).is_empty());
     assert_eq!(app.input.text(), "x\nx\nx\nx\nend\n");
@@ -1474,7 +1571,7 @@ fn enter_after_text_that_was_not_taken_answers_nothing() {
             settle(&mut app);
             assert!(!screen(&app, 80, 20).contains(REFUSED));
             if pasted {
-                let paste = AppInput::Paste("обнови проект\n".into());
+                let paste = AppInput::Paste("обнови проект\n".into(), now());
                 assert!(app.handle(paste).is_empty());
             } else {
                 assert!(burst(&mut app, &codes, BURST_GAP / 4).is_empty());
@@ -1505,7 +1602,7 @@ fn a_low_screen_still_takes_an_answer_after_refused_text() {
             app.handle(AppInput::Resize(80, height));
             settle(&mut app);
             if paste {
-                app.handle(AppInput::Paste("текст".into()));
+                app.handle(AppInput::Paste("текст".into(), now()));
             }
             answer(&mut app, KeyCode::Char('y'))
         };
@@ -1521,7 +1618,7 @@ fn deny_with_a_comment_sends_the_comment() {
     assert!(screen(&app, 80, 12).contains("Пояснение:"));
     type_text(&mut app, "не трогай ");
     assert!(
-        app.handle(AppInput::Paste("тесты\nсейчас".into()))
+        app.handle(AppInput::Paste("тесты\nсейчас".into(), now()))
             .is_empty()
     );
     key(&mut app, KeyCode::Backspace);
@@ -1545,7 +1642,7 @@ fn typed_ahead_text_stays_in_the_input_and_does_not_answer() {
     assert!(app.approval.is_some());
     assert_eq!(app.input.text(), "yes");
     // A paste while the dialog is open is not an answer and does not reach the input.
-    assert!(app.handle(AppInput::Paste("y\n".into())).is_empty());
+    assert!(app.handle(AppInput::Paste("y\n".into(), now())).is_empty());
     assert_eq!(app.input.text(), "yes");
     settle(&mut app);
     assert_eq!(
@@ -1976,7 +2073,7 @@ fn resume_opens_a_selectable_list() {
     // The list has the keyboard: typing does not reach the input, pastes are dropped.
     assert!(key(&mut app, KeyCode::Char('x')).is_empty());
     assert!(key(&mut app, KeyCode::Backspace).is_empty());
-    app.handle(AppInput::Paste("text".into()));
+    app.handle(AppInput::Paste("text".into(), now()));
     assert!(app.input.is_empty());
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
@@ -2098,7 +2195,7 @@ fn a_paste_does_not_answer_the_question_about_a_deletion() {
                 advance(TYPING);
                 burst(&mut app, &codes, BURST_GAP / 4)
             } else {
-                show(&app.handle(AppInput::Paste(text.into())))
+                show(&app.handle(AppInput::Paste(text.into(), now())))
             };
             advance(TYPING);
             fx.extend(show(&tick_now(&mut app)));

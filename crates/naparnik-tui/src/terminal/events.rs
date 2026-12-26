@@ -1,6 +1,9 @@
 //! Terminal events as inputs of the app.
 
+use std::future::poll_fn;
 use std::io;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 #[cfg(not(windows))]
@@ -26,7 +29,7 @@ const QUIET: Duration = Duration::from_millis(20);
 pub fn app_input(event: TermEvent, at: Instant) -> Option<AppInput> {
     match event {
         TermEvent::Key(key) => Some(AppInput::Key(normalize_control(key), at)),
-        TermEvent::Paste(text) => Some(AppInput::Paste(text)),
+        TermEvent::Paste(text) => Some(AppInput::Paste(text, at)),
         TermEvent::Resize(width, height) => Some(AppInput::Resize(width, height)),
         TermEvent::Mouse(mouse) => matches!(
             mouse.kind,
@@ -71,27 +74,116 @@ impl Reader {
             alt_codes: AltCodes::of_this_system(),
         }
     }
+
+    pub(super) async fn next_pass(&mut self) -> Option<Pass<'_>> {
+        let events = &mut self.events;
+        read_pass(&mut self.alt_codes, async || events.next().await).await
+    }
 }
 
-/// The next terminal event the app has a use for; the others (Windows reports every move of the
-/// pointer) must not cost a frame. The focus reports go to `focused`.
-pub(super) async fn next_input(
-    reader: &mut Reader,
-    focused: &mut Option<bool>,
-) -> Option<io::Result<AppInput>> {
-    loop {
-        match reader.events.next().await? {
-            Ok(event) => {
-                note_focus(focused, &event);
-                let input = match event {
-                    TermEvent::Key(key) => key_input(&mut reader.alt_codes, key, now()),
-                    other => app_input(other, now()),
-                };
-                if let Some(input) = input {
-                    return Some(Ok(input));
-                }
+pub(super) struct Pass<'a> {
+    at: Instant,
+    events: std::vec::IntoIter<io::Result<TermEvent>>,
+    codes: &'a mut AltCodes,
+}
+
+impl Pass<'_> {
+    /// Apply focus changes in order, so a later one cannot affect an earlier key.
+    pub(super) fn next_input(
+        &mut self,
+        focused: &mut Option<bool>,
+    ) -> io::Result<Option<AppInput>> {
+        for event in &mut self.events {
+            let event = event?;
+            note_focus(focused, &event);
+            let input = match event {
+                TermEvent::Key(key) => key_input(self.codes, key, self.at),
+                other => app_input(other, self.at),
+            };
+            if input.is_some() {
+                return Ok(input);
             }
-            Err(e) => return Some(Err(e)),
+        }
+        Ok(None)
+    }
+}
+
+/// Wait only for the first event. Poll the rest with this task's waker: the stream may
+/// already start waiting for the next pass when it reports Pending. No frame or other
+/// work of the app can put a gap between keys that were ready together.
+async fn read_pass(
+    codes: &mut AltCodes,
+    mut next: impl AsyncFnMut() -> Option<io::Result<TermEvent>>,
+) -> Option<Pass<'_>> {
+    let first = next().await?;
+    let at = now();
+    let mut events = vec![first];
+    poll_fn(|cx| {
+        while events.last().is_some_and(Result::is_ok) {
+            let Poll::Ready(Some(event)) = pin!(next()).poll(cx) else {
+                break;
+            };
+            events.push(event);
+        }
+        Poll::Ready(())
+    })
+    .await;
+    Some(Pass {
+        at,
+        events: events.into_iter(),
+        codes,
+    })
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use futures_util::FutureExt as _;
+
+    use super::*;
+
+    #[test]
+    fn one_pass_takes_every_ready_event_in_order_with_one_time() {
+        let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut events = std::iter::repeat_n(key(KeyCode::Char('a')), 300).chain([
+            TermEvent::FocusLost,
+            key(KeyCode::Enter),
+            TermEvent::Resize(40, 10),
+            key(KeyCode::Char('b')),
+            key(KeyCode::Enter),
+        ]);
+        let mut codes = AltCodes::of_this_system();
+        let mut pass = read_pass(&mut codes, async || match events.next() {
+            Some(event) => Some(Ok(event)),
+            None => std::future::pending().await,
+        })
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        let mut focused = None;
+        let at = pass.at;
+        let mut inputs = Vec::new();
+        while let Some(input) = pass.next_input(&mut focused).unwrap() {
+            assert_eq!(focused, (inputs.len() >= 300).then_some(false));
+            inputs.push(input);
+        }
+        assert_eq!(focused, Some(false));
+        assert_eq!(inputs.len(), 304);
+        for (i, input) in inputs.iter().enumerate() {
+            if i == 301 {
+                assert!(matches!(input, AppInput::Resize(40, 10)));
+                continue;
+            }
+            let AppInput::Key(key, time) = input else {
+                panic!("expected key at {i}");
+            };
+            assert_eq!(*time, at);
+            let code = match i {
+                300 | 303 => KeyCode::Enter,
+                302 => KeyCode::Char('b'),
+                _ => KeyCode::Char('a'),
+            };
+            assert_eq!(key.code, code);
         }
     }
 }
@@ -125,7 +217,7 @@ mod tests {
         let mut reader = Reader::new();
         let other = thread::spawn(|| crossterm::event::poll(Duration::from_millis(500)));
         thread::sleep(Duration::from_millis(100));
-        let pending = next_input(&mut reader, &mut None).now_or_never();
+        let pending = reader.next_pass().now_or_never();
         assert!(pending.is_none(), "the console had input");
         drop(reader);
         discard_waiting();

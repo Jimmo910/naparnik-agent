@@ -58,12 +58,40 @@ impl App {
     }
 
     /// Only a held Enter needs a longer wait, both on a tick and before the next key.
-    pub(super) fn burst_gap(&self) -> Duration {
+    fn burst_gap(&self) -> Duration {
         if self.input.enter_pending() {
             ENTER_QUIET
         } else {
             BURST_GAP
         }
+    }
+
+    /// Returns whether this key continues the burst. A continuing burst cancels a pending answer.
+    pub(super) fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
+        let burst = self
+            .last_key
+            .is_some_and(|prev| at.saturating_duration_since(prev) < self.burst_gap());
+        self.last_key = Some(at);
+        self.resolve_enter(burst, fx);
+        self.send_pending(at, burst, fx);
+        burst
+    }
+
+    /// Moving or editing ends the run of inserted text. A Tab or a control character
+    /// can itself be part of a paste. Only an actual recall starts a new run on Up.
+    pub(super) fn field_key(&mut self, key: KeyEvent, burst: bool) -> Option<KeyEvent> {
+        use KeyCode::{Backspace, Down, Enter, Left, Right, Tab, Up};
+
+        if matches!(key.code, Backspace | Tab | Left | Right | Up | Down) {
+            self.input.burst_over();
+        }
+        if !burst || key.code != Enter || !key.modifiers.is_empty() {
+            return Some(key);
+        }
+        if self.input.hold_enter() {
+            return None;
+        }
+        Some(KeyEvent::new(Enter, KeyModifiers::SHIFT))
     }
 
     pub(super) fn end_burst(&mut self, now: Instant, fx: &mut Vec<AppEffect>) {

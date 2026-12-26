@@ -106,17 +106,17 @@ fn pastes_here(shown: Shown, env: &dyn EnvSource) -> bool {
 /// user gave to an action, as it is.
 pub(super) fn with_paste(input: AppInput, app: &App, read: Option<ReadClipboard>) -> AppInput {
     match (&input, read) {
-        (AppInput::Key(key, _), Some(read)) if asks_to_paste(*key) && !app.has_action(*key) => {
-            pasted(read(LIMIT_MIB << 20))
+        (AppInput::Key(key, at), Some(read)) if asks_to_paste(*key) && !app.has_action(*key) => {
+            pasted(read(LIMIT_MIB << 20), *at)
         }
         _ => input,
     }
 }
 
-fn pasted(read: io::Result<String>) -> AppInput {
+fn pasted(read: io::Result<String>, at: std::time::Instant) -> AppInput {
     AppInput::PasteFailed(match read {
         Ok(text) if text.is_empty() => PasteProblem::NoText,
-        Ok(text) => return AppInput::Paste(text),
+        Ok(text) => return AppInput::Paste(text, at),
         Err(e) if e.kind() == io::ErrorKind::FileTooLarge => PasteProblem::TooLarge(LIMIT_MIB),
         Err(_) => PasteProblem::Busy,
     })
@@ -236,7 +236,8 @@ mod tests {
             press(&mut app, code, modifiers, Some(COPIED));
             assert_eq!(app.input.text(), "@docs:a\ny", "{code:?}");
             // Pasted, not typed: the mention in it names nothing.
-            let fx = press(&mut app, KeyCode::Enter, KeyModifiers::NONE, Some(COPIED));
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            let fx = app.handle(AppInput::Key(enter, Instant::now() + crate::app::BURST_GAP));
             let words = fx.iter().find_map(|fx| match fx {
                 AppEffect::SendOp(Op::Typed { words }) => Some(words.as_str()),
                 _ => None,

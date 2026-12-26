@@ -214,7 +214,7 @@ fn a_message_that_comes_back_does_not_turn_a_paste_into_typed_words() {
         for c in typed.chars() {
             s.key(KeyCode::Char(c));
         }
-        s.app.handle(AppInput::Paste(pasted.into()));
+        s.app.handle(AppInput::Paste(pasted.into(), s.now));
         s.key(KeyCode::Enter);
         assert!(s.app.input.is_empty(), "{back}");
         s.reply(offer_of(back, Vec::new()));
@@ -264,7 +264,7 @@ fn enter_after_a_paste_answers_nothing_about_the_files() {
             s.key(KeyCode::Char('о'));
             s.key_after(KeyCode::Char('о'), Duration::from_millis(1));
         } else {
-            s.app.handle(AppInput::Paste("ответ".into()));
+            s.app.handle(AppInput::Paste("ответ".into(), s.now));
         }
         // The end of a paste that came late.
         s.key(KeyCode::Char('о'));

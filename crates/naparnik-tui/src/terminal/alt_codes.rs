@@ -266,6 +266,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn releasing_shift_first_does_not_turn_a_held_enter_into_a_break() {
+        let mut codes = codes(ENGLISH_AND_RUSSIAN);
+        let mut app = TuiOptions::from_env(PermissionMode::Ask, true).app();
+        let at = Instant::now();
+        for key in [press('?', SHIFT), KeyEvent::new(KeyCode::Enter, NONE)] {
+            assert!(
+                app.handle(key_input(&mut codes, key, at).unwrap())
+                    .is_empty()
+            );
+        }
+        let lost = key_input(&mut codes, up('/'), at + MS * 20).unwrap();
+        assert!(matches!(lost, AppInput::LostKey(_)));
+        assert!(app.handle(lost).is_empty());
+        assert!(app.handle(AppInput::Tick(at + MS * 49)).is_empty());
+        assert_eq!(app.input.text(), "?");
+        let fx = app.handle(AppInput::Tick(at + MS * 50));
+        assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: "?".into() })));
+    }
+
     /// A paste typed as keys, Alt codes in it: one text, its Enter sends nothing.
     #[test]
     fn a_paste_with_alt_codes_stays_one_paste() {

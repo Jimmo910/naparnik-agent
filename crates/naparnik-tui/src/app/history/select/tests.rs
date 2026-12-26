@@ -357,7 +357,7 @@ fn the_input_field_is_copied_without_its_prompt_and_breaks() {
         Some("a long message that wraps\nand goes on")
     );
     // The field grows: the selection was of rows that are elsewhere now.
-    ui.app.handle(AppInput::Paste("\none more".into()));
+    ui.app.handle(AppInput::Paste("\none more".into(), ui.at));
     assert_eq!(ui.marked(), "");
 }
 

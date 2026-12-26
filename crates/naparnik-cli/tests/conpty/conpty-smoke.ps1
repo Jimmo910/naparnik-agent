@@ -213,8 +213,8 @@ function Send-Key($VirtualKey, $ScanCode, $Character, $Down, $State) {
     Start-Sleep -Milliseconds 30
 }
 
-# The app dates keys when it reads them. Even spaced writes can arrive as one paste, where
-# Enter inserts a newline. Wait for the whole line and caret to stay visible across the gap.
+# Even spaced writes can be read together. A fast Enter waits for quiet on a plain line
+# and adds a newline to a command. Wait for the whole line and caret to stay visible across the gap.
 function Submit-Line([string]$Line) {
     Type-Keys $Line
     $expected = [string][char]0x203A + ' ' + $Line

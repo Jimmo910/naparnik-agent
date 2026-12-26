@@ -164,7 +164,7 @@ fn a_plan_is_not_approved_by_yes_or_by_an_early_key() {
 fn a_plan_is_not_approved_by_enter_after_a_paste() {
     let mut ui = Ui::settled(plan("1. x"), 24);
     assert!(ui.press(KeyCode::Down).is_empty());
-    let paste = AppInput::Paste("ещё одно\n".into());
+    let paste = AppInput::Paste("ещё одно\n".into(), ui.at);
     assert!(ui.app.handle(paste).is_empty());
     assert!(ui.screen().contains(text::TEXT_REFUSED), "{}", ui.screen());
     for key in [KeyCode::Enter, KeyCode::Char('о'), KeyCode::Enter] {

@@ -27,7 +27,9 @@ pub(super) struct Burst {
 }
 
 impl InputState {
-    pub(super) fn track_insert(&mut self) {
+    /// Start before typing or just after Up recalled a message. In the latter case
+    /// Enter can wait for quiet without marking the recalled text as newly pasted.
+    pub(crate) fn start_burst(&mut self) {
         self.burst.get_or_insert(Burst {
             start: self.editor.cursor(),
             length: self.editor.text().len(),

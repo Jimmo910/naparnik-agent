@@ -55,6 +55,7 @@ impl App {
             return false;
         };
         self.input.bring_back(&[entry.shown().to_owned()]);
+        self.input.start_burst();
         true
     }
 

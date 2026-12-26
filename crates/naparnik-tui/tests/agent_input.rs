@@ -238,7 +238,7 @@ fn typed_pasted_and_recalled_phrases_reach_the_model() {
 
         let mut pasted = app();
         let lines = format!("{phrase}\nи ответь  кратко");
-        pasted.handle(AppInput::Paste(lines.clone()));
+        pasted.handle(AppInput::Paste(lines.clone(), at - Duration::from_secs(1)));
         let effects = press(&mut pasted, KeyCode::Enter, at);
 
         assert_eq!(parent_text(&effects), [lines]);

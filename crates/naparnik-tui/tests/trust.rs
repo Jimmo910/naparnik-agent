@@ -62,7 +62,7 @@ impl Ui {
     }
 
     fn command(&mut self, text: &str) -> Vec<AppEffect> {
-        self.app.handle(AppInput::Paste(text.to_owned()));
+        self.app.handle(AppInput::Paste(text.to_owned(), self.at));
         let mut fx = self.key(KeyCode::Enter);
         // The first Enter may only take the completion.
         if self.app.input.text().starts_with("/trust") {

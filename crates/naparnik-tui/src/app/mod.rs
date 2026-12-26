@@ -92,10 +92,10 @@ pub enum AppInput {
     /// A key and the time it was read. Only `KeyEventKind::Press` events are handled.
     Key(KeyEvent, Instant),
     /// A character that cannot be told from the release of a key came at this time and is dropped:
-    /// it types nothing, but a key right before or after it belongs to a burst.
+    /// it counts toward a burst for dialogs, but does not interrupt a held Enter in the field.
     LostKey(Instant),
-    /// A bracketed paste (never submits).
-    Paste(String),
+    /// A marked paste (never submits) and the time it was read.
+    Paste(String, Instant),
     /// A key asked for a paste, and there is nothing to paste.
     PasteFailed(PasteProblem),
     /// The left button, a drag with it or a notch of the wheel, and the time it was read.
@@ -338,9 +338,12 @@ impl App {
 
     pub fn handle(&mut self, input: AppInput) -> Vec<AppEffect> {
         let mut fx = Vec::new();
-        // The time of this input: a key's own, else the app's clock (after a tick, the tick's).
+        // Keys and pastes carry the time of their pass. A tick has its own time.
         let at = match &input {
-            AppInput::Key(_, at) | AppInput::LostKey(at) | AppInput::Tick(at) => Some(*at),
+            AppInput::Key(_, at)
+            | AppInput::LostKey(at)
+            | AppInput::Paste(_, at)
+            | AppInput::Tick(at) => Some(*at),
             _ => None,
         };
         self.loops.see(at, matches!(input, AppInput::Tick(_)));
@@ -357,9 +360,13 @@ impl App {
                 self.handle_key(key, at, burst, &mut fx);
             }
             AppInput::Key(..) => {}
+            // An unmatched release is not another press after Enter. In a dialog it
+            // still marks a possible paste and cancels an answer as before.
+            AppInput::LostKey(_) if self.input.enter_pending() && !self.dialog_open() => {}
             AppInput::LostKey(at) => _ = self.key_read(at, &mut fx),
-            AppInput::Paste(text) => {
+            AppInput::Paste(text, at) => {
                 self.resolve_enter(true, &mut fx);
+                self.last_key = Some(at);
                 self.paste_noted(&text, &mut fx);
             }
             AppInput::PasteFailed(problem) => self.paste_failed(problem, &mut fx),
@@ -406,17 +413,6 @@ impl App {
         fx
     }
 
-    /// Returns whether this key continues the burst. A continuing burst cancels a pending answer.
-    fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
-        let burst = self
-            .last_key
-            .is_some_and(|prev| at.saturating_duration_since(prev) < self.burst_gap());
-        self.last_key = Some(at);
-        self.resolve_enter(burst, fx);
-        self.send_pending(at, burst, fx);
-        burst
-    }
-
     /// Keys in focus order: a selection with the mouse, scrolling the dialogue, the approval
     /// prompt, the trust question, the `/resume` list, global keys, then the input field. `at` is when the key was
     /// read and `burst` says whether it continues the previous input.
@@ -438,15 +434,9 @@ impl App {
         if key.code != KeyCode::Esc {
             self.rewind.disarm();
         }
-        // A later key in the same burst will turn the held Enter into a line break.
-        let key = if burst && key.code == KeyCode::Enter && key.modifiers.is_empty() {
-            if self.input.hold_enter() {
-                self.quit_armed = None;
-                return;
-            }
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
-        } else {
-            key
+        let Some(key) = self.field_key(key, burst) else {
+            self.quit_armed = None;
+            return;
         };
         if key.code == KeyCode::Up && key.modifiers.is_empty() && self.edit_queued() {
             self.quit_armed = None;

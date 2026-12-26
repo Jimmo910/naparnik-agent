@@ -160,7 +160,7 @@ mod tests {
     }
 
     fn paste(app: &mut App, pasted: &str) -> Vec<AppEffect> {
-        app.handle(AppInput::Paste(pasted.into()))
+        app.handle(AppInput::Paste(pasted.into(), Instant::now()))
     }
 
     fn submit(app: &mut App, message: &str) -> Vec<AppEffect> {

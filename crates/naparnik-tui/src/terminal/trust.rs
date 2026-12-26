@@ -1,6 +1,6 @@
 //! The trust question of the first start. No session, background input reader or project process yet.
 
-use super::{Guard, Reader, TERMINAL_STATE, Terminate, install_panic_hook, mouse, next_input};
+use super::{Guard, Reader, TERMINAL_STATE, Terminate, install_panic_hook, mouse};
 use crate::app::trust::{Answer, TrustDialog};
 use crate::app::{AppInput, BURST_GAP};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
@@ -61,6 +61,24 @@ impl Asked {
         let enter = self.enter.take();
         enter.map_or(Answer::Open, |key| self.dialog.key(key))
     }
+
+    /// Ignore passes of pointer motion or focus reports without restarting the wait.
+    async fn next_answer(&mut self, events: &mut Reader) -> io::Result<Answer> {
+        let mut focused = None;
+        while let Some(mut pass) = events.next_pass().await {
+            let Some(first) = pass.next_input(&mut focused)? else {
+                continue;
+            };
+            let mut answer = self.handle(&first);
+            while answer == Answer::Open
+                && let Some(input) = pass.next_input(&mut focused)?
+            {
+                answer = self.handle(&input);
+            }
+            return Ok(answer);
+        }
+        Ok(Answer::Left)
+    }
 }
 
 /// Some(true) trusts, Some(false) declines, None leaves without recording an answer. With `mouse`
@@ -75,8 +93,6 @@ pub async fn ask_trust(question: &str, mouse: bool) -> io::Result<Option<bool>> 
     let mut asked = Asked::new(question);
     let mut events = Reader::new();
     let mut terminate = Terminate::new();
-    // Nothing is signalled here.
-    let mut focused = None;
     loop {
         terminal.draw(|frame| {
             let area = frame.area();
@@ -87,10 +103,7 @@ pub async fn ask_trust(question: &str, mouse: bool) -> io::Result<Option<bool>> 
             // A key that is there already comes before the end of the wait.
             biased;
             () = terminate.recv() => return Ok(None),
-            input = next_input(&mut events, &mut focused) => match input.transpose()? {
-                Some(input) => asked.handle(&input),
-                None => return Ok(None),
-            },
+            answer = asked.next_answer(&mut events) => answer?,
             () = tokio::time::sleep(QUIET), if asked.enter.is_some() => asked.quiet(),
         };
         match answer {

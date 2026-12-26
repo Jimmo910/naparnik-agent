@@ -412,7 +412,7 @@ impl InputState {
     }
 
     fn insert(&mut self, text: &str) {
-        self.track_insert();
+        self.start_burst();
         self.editor.insert(text);
         self.edited();
     }
@@ -476,6 +476,10 @@ impl InputState {
         if let Some(field) = recalled {
             self.editor = field;
             self.burst = None;
+            // Down can restore an unsent draft. Only Up explicitly recalls a message.
+            if up {
+                self.start_burst();
+            }
             self.preferred_col = None;
             // A recalled `/command` must not open a popup that would take the next Up/Down.
             self.dismissed = true;
