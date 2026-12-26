@@ -631,7 +631,7 @@ mod tests {
         let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
         let root = &ctx.config.project_root;
         let target = root.join("personal.txt");
-        let staged = root.join("personal.txt.new");
+        let staged = root.join("personal.txt.naparnik-new");
         std::fs::create_dir_all(&ctx.dirs.config).unwrap();
         std::os::unix::fs::symlink(&target, ctx.dirs.default_key_file()).unwrap();
         std::fs::write(&staged, "fake-partial").unwrap();

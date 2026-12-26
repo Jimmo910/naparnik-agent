@@ -170,7 +170,7 @@ pub fn key_file_paths(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
         _ => path.to_path_buf(),
     };
     target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let staged = target.with_added_extension("new");
+    let staged = target.with_added_extension("naparnik-new");
     Ok((target, staged))
 }
 
@@ -435,7 +435,7 @@ mod tests {
         for saved in [true, false] {
             let f = fixture();
             let path = f.dirs.default_key_file();
-            let staged = path.with_added_extension("new");
+            let staged = path.with_added_extension("naparnik-new");
             if saved {
                 save(&path, "fake-old");
             }
@@ -454,7 +454,7 @@ mod tests {
         let other = f.root.join("other");
         save(&path, "fake-old");
         save(&other, "unchanged");
-        let staged = path.with_added_extension("new");
+        let staged = path.with_added_extension("naparnik-new");
         std::os::unix::fs::symlink(&other, &staged).unwrap();
         write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
         assert!(std::fs::read_to_string(&other).unwrap() == "unchanged");
@@ -490,7 +490,7 @@ mod tests {
         let f = fixture();
         let path = f.dirs.default_key_file();
         write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
-        std::fs::create_dir(path.with_added_extension("new")).unwrap();
+        std::fs::create_dir(path.with_added_extension("naparnik-new")).unwrap();
         let replacement = ApiKey::parse("fake-replacement").unwrap();
         assert!(write_key_file(&path, &replacement).is_err());
         assert!(std::fs::read_to_string(&path).unwrap() == format!("{KEY}\n"));
@@ -500,7 +500,7 @@ mod tests {
     fn logout_cleans_up_an_interrupted_save_even_before_first_login() {
         let f = fixture();
         let path = f.dirs.default_key_file();
-        let staged = path.with_added_extension("new");
+        let staged = path.with_added_extension("naparnik-new");
         for saved in [false, true] {
             if saved {
                 save(&path, KEY);
@@ -517,6 +517,8 @@ mod tests {
         let f = fixture();
         let path = f.dirs.default_key_file();
         let target = f.root.join("dotfiles").join("key.txt");
+        let personal = target.with_added_extension("new");
+        save(&personal, "unchanged");
         let previous = f.root.join("previous");
         save(&target, "fake-old");
         std::fs::hard_link(&target, &previous).unwrap();
@@ -527,10 +529,12 @@ mod tests {
         assert!(path.is_symlink());
         assert!(std::fs::read_to_string(&target).unwrap() == format!("{KEY}\n"));
         assert!(std::fs::read_to_string(previous).unwrap() == "fake-old");
-        let staged = target.with_added_extension("new");
+        assert!(std::fs::read_to_string(&personal).unwrap() == "unchanged");
+        let staged = target.with_added_extension("naparnik-new");
         save(&staged, "fake-partial");
         remove_key_file(&path).unwrap();
         assert!(!staged.exists());
+        assert!(std::fs::read_to_string(personal).unwrap() == "unchanged");
     }
 
     #[cfg(unix)]
