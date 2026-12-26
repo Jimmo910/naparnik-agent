@@ -7,7 +7,8 @@ pub(crate) const REWIND_WILL_CHANGE: &str = "Файлы, которые верн
 pub(crate) const REWIND_NOT_COVERED: &str =
     "Не вернутся, прежнее содержимое не сохранено (большой файл или кончилось место для копий):";
 pub(crate) const REWIND_COMMANDS: &str = "Изменения, сделанные командами, не возвращаются.";
-pub(crate) const REWIND_CONFLICTS: &str = "В этих файлах могут быть ваши правки.";
+pub(crate) const REWIND_CONFLICTS: &str = "В этих файлах могут быть ваши правки. Файлы также могла \
+    изменить другая программа или команда, которую запустил Напарник.";
 pub(crate) const REWIND_OUTSIDE: &str = "Эти файлы находятся за пределами текущего проекта.";
 pub(crate) const REWIND_BUSY: &str = "вернуться к прежнему сообщению можно только после хода";
 pub(crate) const REWIND_LINK: &str = "путь теперь ведёт через ссылку";

@@ -473,6 +473,36 @@ async fn edit_match_rules() {
 }
 
 #[tokio::test]
+async fn oversized_replace_all_is_refused_even_in_the_preview() {
+    let (_dir, ctx) = setup();
+    let original = "A".repeat(100_000);
+    let path = write(&ctx, "many.txt", &original);
+    ok(&ReadFile, &ctx, json!({"path": "many.txt"})).await;
+    let args = json!({
+        "path": "many.txt", "old_string": "A", "new_string": "B".repeat(1024), "replace_all": true
+    });
+    assert!(EditFile.preview(&args, &ctx).is_none());
+    let reason = err(&EditFile, &ctx, args).await;
+    assert!(reason.contains("32 MiB"), "{reason}");
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn a_long_diff_line_is_cut_in_the_preview_and_display_only() {
+    let (_dir, ctx) = setup();
+    let tail = "x".repeat(1_000_000);
+    let path = write(&ctx, "long.txt", format!("A{tail}"));
+    ok(&ReadFile, &ctx, json!({"path": "long.txt"})).await;
+    let args = json!({"path": "long.txt", "old_string": "A", "new_string": "B"});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    assert!(preview.len() < 5000 && preview.contains("line cut"));
+    let out = call(&EditFile, &ctx, args).await;
+    assert_eq!(out.status, ToolOutcome::Ok);
+    assert_eq!(out.display.unwrap(), preview);
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("B{tail}"));
+}
+
+#[tokio::test]
 async fn edit_result_has_a_diff_and_display() {
     let (_dir, ctx) = setup();
     write(&ctx, "src/d.txt", "one\ntwo\nthree\n");
@@ -584,6 +614,56 @@ async fn edit_without_read_is_refused() {
 }
 
 #[tokio::test]
+async fn a_failed_read_neither_grants_a_write_nor_refreshes_a_stale_read() {
+    for read_first in [false, true] {
+        let (_dir, ctx) = setup();
+        let path = write(&ctx, "m.bsl", "first\nsecond\n");
+        if read_first {
+            ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+        }
+        let before = ctx.read_tracker.get(&path);
+        fs::write(&path, "mine\n").unwrap();
+        let failure = err(&ReadFile, &ctx, json!({"path": "m.bsl", "offset": 2})).await;
+        assert!(failure.contains("offset 2"), "{failure}");
+        let args = json!({"path": "m.bsl", "content": "replacement\n"});
+        assert_eq!(err(&WriteFile, &ctx, args).await, STALE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+        assert_eq!(ctx.read_tracker.get(&path), before);
+    }
+}
+
+#[tokio::test]
+async fn a_successful_read_of_an_empty_file_still_allows_a_write() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "empty.txt", "");
+    ok(&ReadFile, &ctx, json!({"path": "empty.txt"})).await;
+    let args = json!({"path": "empty.txt", "content": "first line"});
+    ok(&WriteFile, &ctx, args).await;
+    assert_eq!(fs::read_to_string(path).unwrap(), "first line");
+}
+
+#[tokio::test]
+async fn same_size_and_mtime_do_not_hide_a_change_from_either_writer() {
+    let (_dir, ctx) = setup();
+    let path = write(&ctx, "m.bsl", "A = 1;");
+    ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "A = 2;").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
+
+    let rewrite = json!({"path": "m.bsl", "content": "B = 1;"});
+    assert_eq!(WriteFile.preview(&rewrite, &ctx), None);
+    assert_eq!(err(&WriteFile, &ctx, rewrite).await, STALE);
+    let change = json!({"path": "m.bsl", "old_string": "A", "new_string": "B"});
+    assert_eq!(EditFile.preview(&change, &ctx), None);
+    assert_eq!(err(&EditFile, &ctx, change).await, STALE);
+    assert_eq!(fs::read_to_string(path).unwrap(), "A = 2;");
+}
+
+#[tokio::test]
 async fn edit_after_change_on_disk_is_refused() {
     let (_dir, ctx) = setup();
     let path = write(&ctx, "c.txt", "abc\n");
@@ -609,6 +689,39 @@ async fn edit_after_change_on_disk_is_refused() {
     )
     .await;
     assert_eq!(fs::read_to_string(&path).unwrap(), "x changed elsewhere\n");
+}
+
+#[tokio::test]
+async fn a_new_utf8_module_keeps_its_bom_on_the_next_edit() {
+    let (_dir, ctx) = setup();
+    let args = json!({"path": "m.bsl", "content": "\u{feff}A = 1;\n"});
+    ok(&WriteFile, &ctx, args).await;
+    let path = root(&ctx).join("m.bsl");
+    assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFA = 1;\n");
+    let edit = json!({"path": "m.bsl", "old_string": "1", "new_string": "2"});
+    ok(&EditFile, &ctx, edit).await;
+    assert_eq!(fs::read(path).unwrap(), b"\xEF\xBB\xBFA = 2;\n");
+}
+
+#[tokio::test]
+async fn write_file_treats_a_leading_bom_as_encoding_information() {
+    let (_dir, ctx) = setup();
+    for (old, expected) in [
+        (b"\xEF\xBB\xBFold".to_vec(), b"\xEF\xBB\xBFnew".to_vec()),
+        (b"old".to_vec(), b"\xEF\xBB\xBFnew".to_vec()),
+        (utf16le_bom("old"), utf16le_bom("new")),
+        (vec![0xc0], b"new".to_vec()), // Windows-1251
+    ] {
+        let path = write(&ctx, "m.bsl", old);
+        ok(&ReadFile, &ctx, json!({"path": "m.bsl"})).await;
+        let args = json!({"path": "m.bsl", "content": "\u{feff}new"});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("+new") && !preview.contains('\u{feff}'));
+        let out = call(&WriteFile, &ctx, args).await;
+        assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+        assert_eq!(out.display.unwrap(), preview);
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
 }
 
 #[tokio::test]
@@ -868,6 +981,53 @@ async fn grep_respects_gitignore_and_skips_binary() {
         ok(&Grep, &ctx, json!({"pattern": "zzz"})).await,
         "no matches found"
     );
+}
+
+#[tokio::test]
+async fn grep_reports_large_files_even_when_nothing_else_matches() {
+    let (_dir, mut ctx) = setup();
+    let body = "marker\n".to_owned() + &"x".repeat(21 * 1024 * 1024);
+    write(&ctx, "large.xml", body);
+    let named = json!({"path": "large.xml", "pattern": "marker"});
+    let error = err(&Grep, &ctx, named).await;
+    assert!(
+        error.contains("large.xml") && error.contains("20 MiB"),
+        "{error}"
+    );
+    let none = ok(&Grep, &ctx, json!({"pattern": "marker"})).await;
+    assert!(
+        none.contains("skipped 1 over 20 MiB (large.xml)") && none.contains("no matches found"),
+        "{none}"
+    );
+
+    write(&ctx, "hits.txt", "marker\n".repeat(30));
+    ctx.limits.max_output_chars = 160;
+    let counts = json!({"pattern": "marker", "output_mode": "count"});
+    let count = ok(&Grep, &ctx, counts).await;
+    assert!(count.contains("large.xml") && count.contains("total: 30 matching lines"));
+    let pages = grep_pages(&ctx, json!({"pattern": "marker"})).await;
+    assert!(pages.len() > 1);
+    for page in &pages {
+        assert!(page.chars().count() <= 160, "{page}");
+        assert!(
+            page.contains("large.xml") && page.contains("20 MiB"),
+            "{page}"
+        );
+    }
+    let hits = entries(&pages)
+        .into_iter()
+        .filter(|line| line.starts_with("hits.txt:"))
+        .count();
+    assert_eq!(hits, 30);
+}
+
+#[tokio::test]
+async fn grep_refuses_an_explicit_binary_file() {
+    let (_dir, ctx) = setup();
+    write(&ctx, "data.bin", b"marker\0binary");
+    let named = json!({"path": "data.bin", "pattern": "marker"});
+    let error = err(&Grep, &ctx, named).await;
+    assert!(error.contains("binary file"), "{error}");
 }
 
 #[tokio::test]
