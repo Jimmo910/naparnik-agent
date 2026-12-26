@@ -185,6 +185,18 @@ async fn finish_removals(
     }
 }
 
+/// End ordinary requests with the screen. The host drains pending logouts before the
+/// session can reuse the servers or shut them down.
+pub(super) async fn finish_host(
+    requests: UnboundedSender<HostRequest>,
+    replies: UnboundedReceiver<HostReply>,
+    host: JoinHandle<()>,
+) {
+    drop(replies);
+    drop(requests);
+    let _ = host.await;
+}
+
 /// Keep one screen alive while replacing sessions; leaving it restores the shell before replay.
 async fn run_terminal(
     ctx: &Context,
@@ -209,7 +221,7 @@ async fn run_terminal(
         let exit = run_screen(&mut terminal, session, &requests, &mut replies, app, log).await;
         files.abort();
         finish_removals(&mut terminal, app, &mut replies).await;
-        host.abort();
+        finish_host(requests, replies, host).await;
         match exit {
             Ok(Exit::Resume(entry)) => {
                 // A `/fork` goes on in the mode it was made in.
