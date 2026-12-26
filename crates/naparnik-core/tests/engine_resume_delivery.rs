@@ -58,7 +58,7 @@ async fn start_in_mode(
         Risk::Edit,
         &Log::default(),
     )]);
-    let mut h = Harness::start(script, tools, policy(mode), config).await;
+    let h = Harness::start(script, tools, policy(mode), config).await;
     h.input("edit");
     (h, path)
 }
