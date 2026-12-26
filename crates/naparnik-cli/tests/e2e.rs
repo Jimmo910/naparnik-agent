@@ -2615,31 +2615,35 @@ fn exec_resume_continues_the_saved_conversation() {
 }
 
 #[test]
-fn exec_resume_of_a_deleted_conversation_exits_1() {
+fn exec_resume_rechecks_the_same_conversation_after_a_refusal() {
+    for (status, kind, message) in [
+        (403, "access_denied", "диалог недоступен"),
+        (404, "not_found", "диалог удалён на сервере"),
+    ] {
+        retry_failed_resume(status, kind, message);
+    }
+}
+
+fn retry_failed_resume(status: u16, kind: &str, message: &str) {
     let sb = Sandbox::new();
     let server = MockServer::start();
     exec_once(&sb, &server, &[], false);
     let id = session_id_of(&journals(&sb)[0]);
 
-    server.expect_request(
-        Expectation::get(&p(&format!("/conversations/{CONV}"))).respond(MockResponse::api_error(
-            404,
-            "not_found",
-            json!("Conversation not found"),
-        )),
-    );
-    let r = run(
-        sb.command(Some(&server.url()), true),
-        &["exec", "--resume", &id, "ещё"],
-    );
-    assert_eq!(r.code, Some(1), "{}", r.stderr);
-    assert!(
-        r.stderr.contains("диалог удалён на сервере"),
-        "{}",
-        r.stderr
-    );
-    assert!(r.stdout.is_empty(), "{}", r.stdout);
-    server.verify();
+    for _ in 0..2 {
+        server.expect_request(
+            Expectation::get(&p(&format!("/conversations/{CONV}")))
+                .respond(MockResponse::api_error(status, kind, json!("Unavailable"))),
+        );
+        let r = run(
+            sb.command(Some(&server.url()), true),
+            &["exec", "--resume", &id, "ещё"],
+        );
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        assert!(r.stderr.contains(message), "{}", r.stderr);
+        assert!(r.stdout.is_empty(), "{}", r.stdout);
+        server.verify();
+    }
 }
 
 /// The conversation is there when the session is resumed and gone when the message is sent: the
