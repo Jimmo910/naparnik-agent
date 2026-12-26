@@ -333,6 +333,148 @@ fn an_update_names_the_old_version_when_there_is_one() {
 }
 
 #[test]
+fn a_bad_candidate_leaves_the_working_program_in_place() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        setup.install(&v1);
+        let broken = setup.tmp.path().join("naparnik.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        // The test harness is executable but rejects --version.
+        for candidate in [broken, std::env::current_exe().unwrap()] {
+            let out = setup.script(&["-Binary".as_ref(), candidate.as_os_str()]);
+            assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+            assert_eq!(read(&setup.dest()), read(&v1));
+            assert_eq!(setup.files(), ["naparnik.exe"]);
+        }
+    }
+}
+
+#[test]
+fn a_failed_retry_preserves_the_only_copy_after_an_interruption() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let v1 = setup.build("v1");
+        setup.install(&v1);
+        let old = setup.dir.join("naparnik.exe.old");
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &old));
+        let legacy = setup.dir.join("naparnik.exe.new");
+        std::fs::write(&legacy, "locked").unwrap();
+        let _hold = hold_for_reading(&legacy);
+        // With a private staging name the retry gets as far as validation.
+        let broken = setup.tmp.path().join("naparnik.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        let out = setup.script(&["-Binary".as_ref(), broken.as_os_str()]);
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&old), read(&v1));
+        assert_eq!(setup.files(), ["naparnik.exe.new", "naparnik.exe.old"]);
+    }
+}
+
+#[test]
+fn a_lock_on_the_old_staging_name_does_not_block_installation() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        let legacy = setup.dir.join("naparnik.exe.new");
+        std::fs::write(&legacy, "mine").unwrap();
+        let _hold = hold_for_reading(&legacy);
+        setup.install(&setup.build("v1"));
+        assert_eq!(read(&legacy), b"mine");
+        assert_eq!(setup.files(), ["naparnik.exe", "naparnik.exe.new"]);
+    }
+}
+
+#[test]
+fn a_second_installer_cannot_replace_the_first_installers_copy() {
+    // Start a second process at a known point in the first install, without timing assumptions.
+    let code = r"
+$ErrorActionPreference = 'Stop'
+function Unblock-File([string]$LiteralPath) {
+    $ErrorActionPreference = 'Continue'
+    & $env:NK_SHELL -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_SECOND 2>&1 | Out-Null
+    Write-Host ('second=' + $LASTEXITCODE)
+}
+& $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_FIRST
+";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (first, second) = (setup.build("first"), setup.build("second"));
+        let script = script_path();
+        let envs = [
+            ("NK_SCRIPT", script.as_os_str()),
+            ("NK_SHELL", shell.as_os_str()),
+            ("NK_DIR", setup.dir.as_os_str()),
+            ("NK_FIRST", first.as_os_str()),
+            ("NK_SECOND", second.as_os_str()),
+            ("APPDATA", setup.tmp.path().as_os_str()),
+        ];
+        let out = powershell(&shell, &envs, code);
+        assert!(out.contains("second=1"), "{out}");
+        assert_eq!(read(&setup.dest()), read(&first));
+        assert_eq!(setup.files(), ["naparnik.exe"]);
+    }
+}
+
+#[test]
+fn unrelated_files_survive_replacement_and_uninstall() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        let names = [
+            "naparnik.exe.new",
+            "naparnik.exe.old",
+            "naparnik.exe.old.2",
+            "naparnik.exe.saved",
+        ];
+        for name in names {
+            std::fs::write(setup.dir.join(name), name).unwrap();
+        }
+        let other = std::env::current_exe().unwrap();
+        std::fs::copy(&other, setup.dest()).unwrap();
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&other));
+        let out = setup.install(&setup.build("v1"));
+        assert!(
+            show(&out).contains("naparnik.exe.saved.2"),
+            "{}",
+            show(&out)
+        );
+        let out = setup.uninstall();
+        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert_eq!(read(&setup.dir.join("naparnik.exe.saved.2")), read(&other));
+        for name in names {
+            assert_eq!(read(&setup.dir.join(name)), name.as_bytes());
+        }
+    }
+}
+
+fn with_version(setup: &Setup, version: &str) -> PathBuf {
+    let path = setup.build(version);
+    let now = naparnik_core::VERSION;
+    let padded = format!("{version:width$} (", width = now.len());
+    let bytes = patched(read(&path), &format!("{now} ("), &padded);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn only_a_release_downgrade_warns_about_settings() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let earlier = with_version(&setup, "0.3.70");
+        let later = with_version(&setup, "0.3.71");
+        let dev = with_version(&setup, "0.3.0-dev");
+        let warns = |path: &Path| install_output(&setup, &[], path).contains("config.toml");
+        assert!(!warns(&earlier));
+        assert!(!warns(&later));
+        assert!(warns(&earlier));
+        assert!(!warns(&dev));
+    }
+}
+
+#[test]
 fn two_updates_in_a_row_while_the_first_program_runs() {
     for shell in powershells() {
         let setup = Setup::new(&shell);
@@ -392,7 +534,6 @@ fn a_brief_lock_does_not_interrupt_an_update() {
         let setup = Setup::new(&shell);
         let (v1, v2) = (setup.build("v1"), setup.build("v2"));
         setup.install(&v1);
-        let new = setup.dir.join("naparnik.exe.new");
         let size = v2.metadata().unwrap().len();
         let hold = hold_for_reading(&setup.dest());
         std::thread::scope(|scope| {
@@ -401,7 +542,13 @@ fn a_brief_lock_does_not_interrupt_an_update() {
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut staged = false;
             while !update.is_finished() && Instant::now() < deadline {
-                if new.metadata().is_ok_and(|m| m.len() == size) {
+                if let Some(new) = setup
+                    .files()
+                    .iter()
+                    .filter(|name| name.starts_with("naparnik.") && name.ends_with(".new.exe"))
+                    .map(|name| setup.dir.join(name))
+                    .find(|path| path.metadata().is_ok_and(|m| m.len() == size))
+                {
                     std::thread::sleep(Duration::from_secs(1));
                     staged = new.is_file();
                     break;
@@ -654,6 +801,67 @@ fn run_on_key(setup: &Setup, key: &TestKey, binary: &Path, uninstall: bool) {
     assert!(lines.contains(&"session-path-unchanged=True"), "{out}");
     assert!(lines.contains(&"announced=False"), "{out}");
     assert_eq!(setup.dest().exists(), !uninstall, "{out}");
+}
+
+#[test]
+fn uninstall_keeps_a_shared_directory_in_path() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let binary = setup.build("v1");
+        std::fs::create_dir(&setup.dir).unwrap();
+        let other = setup.dir.join("other.exe");
+        std::fs::write(&other, "mine").unwrap();
+        key.set(r"%SystemRoot%\invented;%NK_TEST_ROOT%\install dir");
+        let before = key.path(&setup);
+        run_on_key(&setup, &key, &binary, false);
+        run_on_key(&setup, &key, &binary, true);
+        assert_eq!(key.path(&setup), before);
+        assert_eq!(read(&other), b"mine");
+    }
+}
+
+#[test]
+fn only_an_earlier_copy_in_the_session_path_is_reported() {
+    assert_safe_to_run_on_a_test_key();
+    for shell in powershells() {
+        let _real = RealPath::new(&shell);
+        let setup = Setup::new(&shell);
+        let key = TestKey::new(&setup);
+        let binary = setup.build("v1");
+        let other = setup.build("other copy");
+        let dir = other.parent().unwrap();
+        let script = script_path();
+        let install = |first: &Path, second: &Path| {
+            let envs = [
+                ("NK_SCRIPT", script.as_os_str()),
+                ("NK_DIR", setup.dir.as_os_str()),
+                ("NK_BINARY", binary.as_os_str()),
+                ("NK_UNINSTALL", OsStr::new("")),
+                ("NK_FIRST", first.as_os_str()),
+                ("NK_SECOND", second.as_os_str()),
+            ];
+            let code = format!(
+                "$env:Path = $env:NK_FIRST + ';' + $env:NK_SECOND + ';' + $env:Path\n{RUN_ON_KEY}"
+            );
+            key.run(&code, &envs)
+        };
+        let shadowed = install(dir, &setup.dir);
+        let earlier = r"other copy\naparnik.exe";
+        assert!(shadowed.contains(earlier), "{shadowed}");
+        assert!(shadowed.contains(r"install dir\naparnik.exe"), "{shadowed}");
+        assert!(!install(&setup.dir, dir).contains(earlier));
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            [dir.to_owned(), setup.dir.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        assert!(!install_output(&setup, &[("PATH", &path)], &binary).contains(earlier));
+    }
 }
 
 /// The entry is added once, `%VARIABLES%` and the entries of others stay, and uninstalling
