@@ -10,6 +10,7 @@ use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutcome, ToolOutput, ToolSpec};
 use naparnik_tools::worktree::{self, Error, Litter};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::store::{Record, Store};
@@ -20,6 +21,15 @@ pub(super) const NAME: &str = "apply_agent_patch";
 pub(super) struct ApplyAgentPatch(pub(super) Arc<Store>, pub(super) Arc<Patches>);
 
 impl Record {
+    fn checked_bytes(&self) -> Result<Vec<u8>, ToolOutput> {
+        let bytes = std::fs::read(&self.patch).map_err(|e| git_failed(e.into(), &self.files))?;
+        if self.matches(&bytes) {
+            Ok(bytes)
+        } else {
+            Err(ToolOutput::error(model_text::DAMAGED).with_display(text::DAMAGED))
+        }
+    }
+
     fn matches(&self, bytes: &[u8]) -> bool {
         if bytes.is_empty() && !self.files.is_empty() {
             return false;
@@ -42,6 +52,16 @@ pub(super) struct Patches {
 }
 
 impl Patches {
+    fn start(&self) -> Result<OwnedMutexGuard<()>, ToolOutput> {
+        let Ok(active) = Arc::clone(&self.active).try_lock_owned() else {
+            return Err(ToolOutput::error(model_text::BUSY).with_display(text::BUSY));
+        };
+        if self.closing.load(Ordering::Acquire) {
+            return Err(ToolOutput::error(model_text::CLOSING).with_display(text::CLOSING));
+        }
+        Ok(active)
+    }
+
     pub(super) async fn settled(&self) {
         self.closing.store(true, Ordering::Release);
         let _idle = self.active.lock().await;
@@ -57,14 +77,33 @@ struct Delivery {
     _active: OwnedMutexGuard<()>,
 }
 
+impl Delivery {
+    fn finish(mut self, output: ToolOutput) -> (ToolOutput, Self) {
+        self.ctx.sandbox.files_changed();
+        let message = output.display.as_ref().unwrap_or(&output.text).clone();
+        self.event = Some(match output.status {
+            ToolOutcome::Ok => Event::Notice { message },
+            _ => Event::Warning { message },
+        });
+        (output, self)
+    }
+
+    fn claim(&mut self) {
+        if !self.patches.closing.load(Ordering::Acquire) {
+            self.event = None;
+        }
+    }
+}
+
 impl Drop for Delivery {
     fn drop(&mut self) {
         let Some(event) = self.event.take() else {
             return;
         };
         // At exit the terminal has stopped reading events, even if the engine is still up.
+        let events = self.ctx.events.as_ref();
         if self.patches.closing.load(Ordering::Acquire)
-            || self.ctx.events.as_ref().is_some_and(|tx| tx.is_closed())
+            || events.is_some_and(UnboundedSender::is_closed)
         {
             let mut renderer = crate::render::Renderer::new(std::io::sink(), std::io::stderr());
             let _ = renderer.event(&event);
@@ -126,7 +165,7 @@ async fn put(
     let applied = worktree::apply(root, top, patch, &closed, &cancel).await;
     if matches!(applied, Ok(()) | Err(Error::Unverified(_))) {
         // Without the mark a second attempt still ends as a conflict.
-        let _ = store.mark_applied(record);
+        let _ = Store::mark_applied(record);
     }
     applied.map_err(failed)
 }
@@ -244,12 +283,10 @@ impl Tool for ApplyAgentPatch {
     }
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        let Ok(active) = Arc::clone(&self.1.active).try_lock_owned() else {
-            return ToolOutput::error(model_text::BUSY).with_display(text::BUSY);
+        let active = match self.1.start() {
+            Ok(active) => active,
+            Err(refusal) => return refusal,
         };
-        if self.1.closing.load(Ordering::Acquire) {
-            return ToolOutput::error(model_text::CLOSING).with_display(text::CLOSING);
-        }
         let Some(record) = self.record(&args) else {
             return self.no_patch();
         };
@@ -260,16 +297,13 @@ impl Tool for ApplyAgentPatch {
         if let Some(refusal) = denied(&record, ctx) {
             return refusal;
         }
-        let bytes = match std::fs::read(&record.patch) {
+        let bytes = match record.checked_bytes() {
             Ok(bytes) => bytes,
-            Err(e) => return git_failed(e.into(), &record.files),
+            Err(refusal) => return refusal,
         };
-        if !record.matches(&bytes) {
-            return ToolOutput::error(model_text::DAMAGED).with_display(text::DAMAGED);
-        }
         let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
         let files = record.files.join(", ");
-        let mut delivery = Delivery {
+        let delivery = Delivery {
             event: None,
             ctx: ctx.clone(),
             patches: Arc::clone(&self.1),
@@ -283,7 +317,6 @@ impl Tool for ApplyAgentPatch {
                 let _hold = delivery.patches.pause.lock().await;
             }
             let result = put(&store, &record, &root, &top, &bytes).await;
-            delivery.ctx.sandbox.files_changed();
             let output = match result {
                 Ok(()) => done(
                     &record.agent,
@@ -293,18 +326,11 @@ impl Tool for ApplyAgentPatch {
                 ),
                 Err(refusal) => refusal,
             };
-            let message = output.display.as_ref().unwrap_or(&output.text).clone();
-            delivery.event = Some(match output.status {
-                ToolOutcome::Ok => Event::Notice { message },
-                _ => Event::Warning { message },
-            });
-            (output, delivery)
+            delivery.finish(output)
         });
         match task.await {
             Ok((output, mut delivered)) => {
-                if !self.1.closing.load(Ordering::Acquire) {
-                    delivered.event = None;
-                }
+                delivered.claim();
                 output
             }
             Err(e) => unknown_state(&Error::Io(e.into()), &files),

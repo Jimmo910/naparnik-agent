@@ -163,7 +163,7 @@ async fn an_inaccessible_journal_does_not_cost_the_patch() {
     let journal = journal_path(&data, id).unwrap();
     let month = journal.parent().unwrap();
     let original = fs::metadata(month).unwrap().permissions();
-    fs::set_permissions(month, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(month, fs::Permissions::from_mode(0o000)).unwrap();
     if journal.try_exists().is_ok() {
         // A privileged user can still reach the journal.
         fs::set_permissions(month, original).unwrap();

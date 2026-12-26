@@ -207,6 +207,14 @@ impl Store {
         Ok(())
     }
 
+    fn mark_without_journal(&self) -> io::Result<()> {
+        let mark = self.dir.join(NO_JOURNAL);
+        if self.journal.as_ref().is_none_or(|path| !path.is_file()) && !mark.try_exists()? {
+            fs::File::create_new(mark)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Takes the directory for the rest of the session.
     async fn open(&self) -> io::Result<()> {
         let mut lock = self.lock.lock().await;
@@ -215,12 +223,7 @@ impl Store {
             create_private_dir(&self.dir)?;
             match SessionLock::acquire(&self.dir.join(LOCK)) {
                 Ok(held) => {
-                    if self.journal.as_ref().is_none_or(|path| !path.is_file()) {
-                        let mark = self.dir.join(NO_JOURNAL);
-                        if !mark.try_exists()? {
-                            fs::File::create_new(mark)?.sync_all()?;
-                        }
-                    }
+                    self.mark_without_journal()?;
                     for (name, path) in [(PROJECT, &self.project), (ORIGINAL, &self.original)] {
                         let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
                         fs::write(self.dir.join(name), path)?;
@@ -283,7 +286,7 @@ impl Store {
         replace(&path, &serde_json::to_vec(&value)?)
     }
 
-    pub(super) fn mark_applied(&self, record: &Record) -> io::Result<()> {
+    pub(super) fn mark_applied(record: &Record) -> io::Result<()> {
         Self::write(record, true)
     }
 
