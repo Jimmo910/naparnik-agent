@@ -162,8 +162,8 @@ pub use waiting::{await_removals, columns, with_notice};
 
 pub use adaptive::{AdaptiveTerminal, replay_transcript};
 use effects::apply;
+use events::Reader;
 pub use events::app_input;
-use events::{Reader, next_input};
 use geometry::reanchor;
 pub use geometry::viewport_rows;
 use guard::Guard;
@@ -507,6 +507,28 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// One engine batch or tick may win select while the next key is already
+/// waiting. Allow just that one extra frame, within the same time limit.
+#[derive(Default)]
+struct InputWork {
+    remaining: Duration,
+}
+
+impl InputWork {
+    fn finish_frame(&mut self, app: &mut App, key: Option<Instant>, woke: Instant, end: Instant) {
+        const LIMIT: Duration = Duration::from_millis(250);
+        let work = if let Some(start) = key {
+            let work = end.saturating_duration_since(start).min(LIMIT);
+            self.remaining = LIMIT - work;
+            work
+        } else {
+            end.saturating_duration_since(woke)
+                .min(std::mem::take(&mut self.remaining))
+        };
+        app.exclude_input_work(work);
+    }
+}
+
 /// The tick source and the stall log of one run of the loop, and how it pastes by key.
 struct Loop {
     ticker: crate::ticker::Ticker,
@@ -530,6 +552,7 @@ impl Loop {
         host: &mut HostIo<'_>,
         app: &mut App,
         input: AppInput,
+        text_at: Option<Instant>,
     ) -> io::Result<Option<Exit>> {
         let input = console::with_paste(input, app, self.clipboard);
         let resized = match input {
@@ -537,7 +560,7 @@ impl Loop {
             _ => None,
         };
         // The app first: the new viewport's height depends on the re-wrapped parts.
-        let effects = app.handle(input);
+        let effects = app.handle_in_pass(input, text_at);
         self.log.part("app");
         if let Some((width, height)) = resized {
             screen.resize(width, height, live_rows(app, height))?;
@@ -568,26 +591,19 @@ impl Loop {
         draw_frame(&mut screen.terminal, app.is_busy(), |frame| {
             draw(app, frame)
         })?;
+        let mut work = InputWork::default();
         loop {
             let mut inputs = Vec::new();
+            let mut terminal = None;
             let woken_by = tokio::select! {
-                event = next_input(&mut input, &mut screen.signals.focused) => match event {
-                    Some(Ok(event)) => {
-                        inputs.push(event);
-                        "terminal input"
-                    }
-                    Some(Err(e)) => return Err(e),
-                    None => return Ok(Exit::Quit),
+                pass = input.next_pass() => {
+                    let Some(pass) = pass else { return Ok(Exit::Quit) };
+                    terminal = Some(pass);
+                    "terminal input"
                 },
                 event = events.recv() => match event {
                     Some(event) => {
                         inputs.push(AppInput::Engine(event));
-                        while inputs.len() < EVENT_BATCH {
-                            match events.try_recv() {
-                                Ok(event) => inputs.push(AppInput::Engine(event)),
-                                Err(_) => break,
-                            }
-                        }
                         "engine events"
                     }
                     None => return Ok(Exit::Quit),
@@ -602,14 +618,42 @@ impl Loop {
                 }
                 () = terminate.recv() => return Ok(Exit::Quit),
             };
+            let woke = now();
+            if matches!(inputs.first(), Some(AppInput::Engine(_))) {
+                while inputs.len() < EVENT_BATCH {
+                    match events.try_recv() {
+                        Ok(event) => inputs.push(AppInput::Engine(event)),
+                        Err(_) => break,
+                    }
+                }
+            }
             let tick = inputs.iter().find_map(|i| match i {
                 AppInput::Tick(at) => Some(*at),
                 _ => None,
             });
             self.log.woke(woken_by, tick);
+            let mut input_started = None;
+            if let Some(mut pass) = terminal {
+                let draft = !app.input.is_empty() && !app.dialog_open();
+                input_started = input.prepare_pass(&mut pass, draft).await;
+                let mut handled = false;
+                while let Some(event) = pass.next_input(&mut screen.signals.focused)? {
+                    handled = true;
+                    let exit = self.process_input(screen, ops, host, app, event, pass.text_at)?;
+                    if let Some(exit) = exit {
+                        // Even on resume or edit, never replay the tail in another context.
+                        return Ok(exit);
+                    }
+                }
+                if !handled {
+                    // A pass of pointer moves or focus reports needs no frame.
+                    self.log.done();
+                    continue;
+                }
+            }
             let mut exit = None;
             for input in inputs {
-                exit = exit.or(self.process_input(screen, ops, host, app, input)?);
+                exit = exit.or(self.process_input(screen, ops, host, app, input, None)?);
             }
             if let Some(exit) = exit {
                 return Ok(exit);
@@ -623,6 +667,7 @@ impl Loop {
             })?;
             self.log.part("frame");
             self.log.done();
+            work.finish_frame(app, input_started, woke, now());
         }
     }
 }

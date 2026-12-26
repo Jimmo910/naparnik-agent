@@ -16,7 +16,7 @@ const PASTE_LINES: usize = 10;
 const PASTE_CHARS: usize = 2000;
 /// A burst of fewer characters is typing: two keys can come as fast. The shortest mention, `@a:b`,
 /// has as many.
-const MIN_BURST_CHARS: usize = 4;
+pub(crate) const MIN_BURST_CHARS: usize = 4;
 
 impl InputState {
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing
@@ -90,20 +90,40 @@ impl InputState {
         }
     }
 
-    /// No key follows the last one at once: what was typed since the burst began is one paste.
-    pub(crate) fn burst_over(&mut self) {
-        let Some((start, length)) = self.burst.take() else {
-            return;
+    /// A Tab in text is indentation, even when a popup would take the key.
+    pub(crate) fn burst_tab(&mut self) {
+        if self.search.is_none() {
+            self.insert("\t");
+            self.preferred_col = None;
+            self.refresh_popup();
+        }
+    }
+
+    /// The same minimum for guarding Enter and for marking mentions. Only inspect the
+    /// first few characters: this check also runs after each insertion.
+    pub(crate) fn looks_pasted(&self) -> bool {
+        let Some((start, length)) = self.burst else {
+            return false;
         };
         let end = self.editor.cursor();
         let typed = self.editor.text().len().checked_sub(length);
         // Only typing: the text grew by what the cursor went forward.
-        if typed.is_some()
+        typed.is_some()
             && typed == end.checked_sub(start)
-            && let Some(burst) = self.editor.text().get(start..end)
-            && burst.chars().count() >= MIN_BURST_CHARS
+            && self
+                .editor
+                .text()
+                .get(start..end)
+                .is_some_and(|s| s.chars().nth(MIN_BURST_CHARS - 1).is_some())
+    }
+
+    /// No key follows the last one at once: what was typed since the burst began is one paste.
+    pub(crate) fn burst_over(&mut self) {
+        let pasted = self.looks_pasted();
+        if let Some((start, _)) = self.burst.take()
+            && pasted
         {
-            self.pasted(start, end);
+            self.pasted(start, self.editor.cursor());
             self.refresh_popup();
         }
     }
