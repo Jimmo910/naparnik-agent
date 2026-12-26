@@ -342,11 +342,19 @@ if ! command -v x86_64-w64-mingw32-gcc > /dev/null 2>&1; then
 fi
 mv "$T/mingw.off" "$T/bin/x86_64-w64-mingw32-gcc"
 
-# ---- a required smoke check cannot be replaced by finding the version in the binary ----
-NAPARNIK_REQUIRE_SMOKE=1 build "$cross"
+# Run the workflow's build step with the fake tools. Only the second target lacks a runner.
+awk '
+    /^      - name: Build and smoke check / { step = 1 }
+    step && /^        run: [|]$/ { body = 1; next }
+    body && !/^          / { exit }
+    body { print }
+' "$source_repo/.github/workflows/release.yml" > "$T/build-step.sh"
+(cd "$R" && VERSION="$version" COMMIT="$commit" TARGETS="$native $cross" NAPARNIK_REQUIRE_SMOKE=1 \
+    bash -eo pipefail "$T/build-step.sh") > "$T/build-step.log" 2>&1
 expect "required smoke check without a runner: exit 1" test $? -eq 1
-expect "required smoke check without a runner: failed" result_has "$cross failed smoke-failed(no-runner-on-.*)"
-expect "required smoke check without a runner: no binary left" test ! -e "$out/build/$cross"
+expect "required smoke check: the native program ran" grep -qF "smoke-ok(native)" "$T/build-step.log"
+expect "required smoke check: the other target blocks packaging" \
+    grep -qxF "RESULT $cross failed smoke-required" "$T/build-step.log"
 
 # ---- the smoke check compares the version and the commit ----
 FAKE_BAKED_COMMIT=deadbee build "$native" "$cross" x86_64-pc-windows-gnu

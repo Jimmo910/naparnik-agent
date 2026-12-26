@@ -133,6 +133,14 @@ jobs:
           read -ra targets <<< "$TARGETS"
           CARGO_TARGET_DIR="$PWD/target" NAPARNIK_RELEASE_VERSION="$VERSION" NAPARNIK_BUILD_COMMIT="$COMMIT" \
             bash scripts/release-build.sh build "${targets[@]}" | tee build/results.txt
+          if [[ "$NAPARNIK_REQUIRE_SMOKE" == 1 ]]; then
+            for target in "${targets[@]}"; do
+              if ! grep -Eq "^RESULT $target built size=[0-9]+ smoke-ok\((native|rosetta)\)$" build/results.txt; then
+                echo "RESULT $target failed smoke-required"
+                exit 1
+              fi
+            done
+          fi
       # A build that differs from the reviewed package lists fails here (scripts/notices.py).
       - name: Notices and archives (scripts/release_pack.py)
         run: |
