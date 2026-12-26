@@ -182,11 +182,11 @@ impl ReadRecord {
     }
 }
 
-/// Files read in this session, by canonical path. Shared by all tools of a session.
+/// Files read or written in this session, by canonical path.
 #[derive(Debug, Default)]
 pub struct ReadTracker {
     entries: Mutex<HashMap<PathBuf, ReadRecord>>,
-    /// During an answer, look up earlier versions here and keep new records local.
+    /// During an answer, look up known versions here and keep new reads in `entries`.
     session: Option<Arc<Self>>,
 }
 
@@ -206,16 +206,27 @@ impl ReadTracker {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Publish once, after all the calls finish. A cancelled batch cannot refresh the session.
+    /// Publish reads once, after all the calls finish. A cancelled batch drops pending reads.
     pub(crate) fn publish(&self) {
         if let Some(session) = &self.session {
             session.records().extend(self.records().drain());
         }
     }
 
-    /// Remembers (or refreshes) a file after reading or writing it.
+    /// Records a successful read.
     pub fn record(&self, path: &Path, record: ReadRecord) {
         self.records().insert(path.to_path_buf(), record);
+    }
+
+    /// The model knows its own writes immediately. An earlier read in this answer
+    /// must not replace the written version when the remaining reads are published.
+    pub fn record_write(&self, path: &Path, record: ReadRecord) {
+        if let Some(session) = &self.session {
+            self.records().remove(path);
+            session.record(path, record);
+        } else {
+            self.record(path, record);
+        }
     }
 
     /// Forgets every file (after a compaction or a resume the model must read them again).

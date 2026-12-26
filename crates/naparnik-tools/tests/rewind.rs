@@ -7,19 +7,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use naparnik_api::{
     Budget, BudgetLimits, CompactStatus, OutgoingContent, OutgoingMessage, Role, ToolStatus,
 };
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ResumeState};
 use naparnik_core::permissions::PermissionPolicy;
-use naparnik_core::protocol::{CallStatus, Event, Op};
+use naparnik_core::protocol::{CallStatus, Event, Op, Risk};
 use naparnik_core::rewind::{Backups, Choice, FileState, Mark, Offer, Point, plan, points};
 use naparnik_core::session::{
     Journal, JournalRecord, JournalWriter, SessionMeta, fork_journal, last_answer, markdown,
     read_journal, recap, remove_journal_files, summarize,
 };
-use naparnik_core::tool::ToolRegistry;
+use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use serde_json::{Value, json};
 
@@ -41,6 +42,7 @@ fn start(root: &Path, journal: &Path, script: &ScriptedBackend) -> EngineHandle 
     config.journal = Some(Box::new(JournalWriter::append(journal).unwrap()));
     let mut tools = ToolRegistry::new();
     naparnik_tools::register_file_tools(&mut tools).unwrap();
+    tools.register(Arc::new(FakeCommand)).unwrap();
     let mode = PermissionMode::FullAuto;
     let policy =
         PermissionPolicy::new(mode, &PermissionRules::default(), root, Vec::new()).unwrap();
@@ -226,46 +228,112 @@ fn edit(path: &str, old: &str, new: &str) -> (&'static str, Value) {
     ("edit_file", args)
 }
 
-/// Both calls come in one answer. Only the first can succeed.
-async fn conflicting_calls(s: &mut Session, calls: &[(&str, Value); 2]) {
-    let [first, second] = calls;
-    let args = (first.1.to_string(), second.1.to_string());
-    let batch = [
-        ("first", first.0, args.0.as_str()),
-        ("second", second.0, args.1.as_str()),
-    ];
-    s.script
-        .expect_send(
-            SseBuilder::new()
-                .user_echo("user", None)
-                .assistant_start("batch", "user")
-                .assistant_final("batch", "user", "", &batch, "tool_calls", None),
-        )
-        .expect_send(
-            SseBuilder::new()
-                .tool_message("t1", "batch", "first", first.0, "ok", None)
-                .tool_message("t2", "t1", "second", second.0, "error", None)
-                .assistant_start("end", "t2")
-                .assistant_final("end", "t2", "Done", &[], "stop", None),
+/// A point between edits where the user saves a file or interrupts the turn.
+struct FakeCommand;
+
+#[async_trait]
+impl Tool for FakeCommand {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "test_command".into(),
+            description: "Simulate a command".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
+        Risk::Execute
+    }
+
+    fn summary(&self, args: &Value, _: &ToolContext) -> String {
+        args["command"].as_str().unwrap().into()
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        if args["command"] == "wait" {
+            ctx.emit(Event::Notice {
+                message: "waiting".into(),
+            });
+            return std::future::pending().await;
+        }
+        assert_eq!(args["command"], "save");
+        let path = ctx.cwd.join("a.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("my {text}")).unwrap();
+        ToolOutput::ok("saved")
+    }
+}
+
+/// All calls come in one answer. Only the last may fail or be interrupted.
+async fn batch(s: &mut Session, calls: &[(&str, Value)], last: ToolStatus) {
+    let args: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| (format!("c{i}"), *name, args.to_string()))
+        .collect();
+    let batch: Vec<_> = args
+        .iter()
+        .map(|(id, name, args)| (id.as_str(), *name, args.as_str()))
+        .collect();
+    s.script.expect_send(
+        SseBuilder::new()
+            .user_echo("user", None)
+            .assistant_start("batch", "user")
+            .assistant_final("batch", "user", "", &batch, "tool_calls", None),
+    );
+    let mut reply = SseBuilder::new();
+    let mut parent = "batch".to_owned();
+    for (i, (id, name, _)) in batch.iter().enumerate() {
+        let status = match (i + 1 == calls.len(), last) {
+            (true, ToolStatus::Error) => "error",
+            (true, ToolStatus::Rejected) => "rejected",
+            _ => "ok",
+        };
+        let result = format!("t{i}");
+        reply = reply.tool_message(&result, &parent, id, name, status, None);
+        parent = result;
+    }
+    if last != ToolStatus::Rejected {
+        reply = reply.assistant_start("end", &parent).assistant_final(
+            "end",
+            &parent,
+            "Done",
+            &[],
+            "stop",
+            None,
         );
+    }
+    s.script.expect_send(reply);
     s.engine
         .ops
         .send(Op::UserInput {
             text: "batch".into(),
         })
         .unwrap();
-    let events = s
-        .until(|e| matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
-        .await;
-    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    if last == ToolStatus::Rejected {
+        s.until(|e| matches!(e, Event::Notice { message } if message == "waiting"))
+            .await;
+        s.engine.ops.send(Op::Interrupt).unwrap();
+        s.until(|e| matches!(e, Event::TurnInterrupted)).await;
+    } else {
+        let events = s
+            .until(|e| matches!(e, Event::TurnCompleted { .. } | Event::Error { .. }))
+            .await;
+        assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    }
     let sent = s.script.sent();
     let OutgoingContent::ToolResults(results) = &sent.last().unwrap().1.content else {
         panic!("expected tool results");
     };
-    assert_eq!(results[0].status, ToolStatus::Ok);
-    assert_eq!(results[1].status, ToolStatus::Error);
-    let text = results[1].content.as_deref().unwrap();
-    assert!(text.contains("read it again"));
+    assert_eq!(results.len(), calls.len());
+    let (result, earlier) = results.split_last().unwrap();
+    assert!(earlier.iter().all(|r| r.status == ToolStatus::Ok));
+    assert_eq!(result.status, last);
+    if last == ToolStatus::Error {
+        let text = result.content.as_deref().unwrap();
+        assert!(text.contains("read it again"));
+        assert!(text.contains("in your next answer"));
+    }
 }
 
 #[tokio::test]
@@ -273,7 +341,8 @@ async fn a_read_only_allows_a_write_in_a_later_answer() {
     let mut s = Session::new();
     s.script.expect_create("conv-1");
     std::fs::write(s.file("a.txt"), "original").unwrap();
-    conflicting_calls(&mut s, &[read("./a.txt"), write("a.txt", "lost")]).await;
+    let calls = [read("./a.txt"), write("a.txt", "lost")];
+    batch(&mut s, &calls, ToolStatus::Error).await;
     assert_eq!(s.text("a.txt"), "original");
     assert_eq!(s.offer("batch").point.changed, 0);
     s.turn("retry", &[write("a.txt", "updated")]).await;
@@ -282,18 +351,70 @@ async fn a_read_only_allows_a_write_in_a_later_answer() {
 }
 
 #[tokio::test]
-async fn a_reread_or_edit_cannot_enable_another_edit_in_the_same_answer() {
+async fn a_reread_must_reach_the_model_before_it_can_apply_both_edits() {
     let mut s = Session::new();
     s.script.expect_create("conv-1");
     s.turn("create", &[write("a.txt", "one two")]).await;
     std::fs::write(s.file("a.txt"), "my one two").unwrap();
-    conflicting_calls(&mut s, &[read("a.txt"), edit("a.txt", "one", "1")]).await;
+    let calls = [read("a.txt"), edit("a.txt", "one", "1")];
+    batch(&mut s, &calls, ToolStatus::Error).await;
     assert_eq!(s.text("a.txt"), "my one two");
     let edits = [edit("a.txt", "one", "1"), edit("a.txt", "two", "2")];
-    conflicting_calls(&mut s, &edits).await;
-    assert_eq!(s.text("a.txt"), "my 1 two");
-    s.turn("retry", &[edit("a.txt", "two", "2")]).await;
+    batch(&mut s, &edits, ToolStatus::Ok).await;
     assert_eq!(s.text("a.txt"), "my 1 2");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_file_can_be_created_and_edited_in_one_answer() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    let calls = [write("a.txt", "one"), edit("a.txt", "one", "two")];
+    batch(&mut s, &calls, ToolStatus::Ok).await;
+    assert_eq!(s.text("a.txt"), "two");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_reread_does_not_replace_the_record_of_a_later_edit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    let calls = [read("./a.txt"), edit("a.txt", "one", "two")];
+    batch(&mut s, &calls, ToolStatus::Ok).await;
+    s.turn("again", &[edit("a.txt", "two", "three")]).await;
+    assert_eq!(s.text("a.txt"), "three");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn an_edit_before_an_interrupted_command_allows_the_next_edit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one")]).await;
+    let calls = [
+        edit("a.txt", "one", "two"),
+        ("test_command", json!({"command": "wait"})),
+    ];
+    batch(&mut s, &calls, ToolStatus::Rejected).await;
+    assert_eq!(s.text("a.txt"), "two");
+    s.turn("again", &[edit("a.txt", "two", "three")]).await;
+    assert_eq!(s.text("a.txt"), "three");
+    s.script.verify();
+}
+
+#[tokio::test]
+async fn a_user_change_between_two_edits_of_one_answer_stops_the_second_edit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    s.turn("create", &[write("a.txt", "one two")]).await;
+    let calls = [
+        edit("a.txt", "one", "1"),
+        ("test_command", json!({"command": "save"})),
+        edit("a.txt", "two", "2"),
+    ];
+    batch(&mut s, &calls, ToolStatus::Error).await;
+    assert_eq!(s.text("a.txt"), "my 1 two");
     s.script.verify();
 }
 
