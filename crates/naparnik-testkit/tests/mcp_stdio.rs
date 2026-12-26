@@ -355,6 +355,8 @@ async fn a_server_behind_an_exited_launcher_survives_a_slow_call() {
     let slow = call(&manager, &f.ctx(), "mcp__t__slow", json!({"seconds": 30})).await;
     assert_eq!(slow.status, ToolOutcome::Timeout, "{}", slow.text);
     assert!(!slow.text.contains("unknown"), "{}", slow.text);
+    // The guard still owns the group. Its leader must hold the PID until cleanup.
+    assert_eq!(process_state(launcher), Some('Z'));
     assert_eq!(manager.status()[0].state, McpServerState::Running);
     let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
@@ -494,26 +496,27 @@ async fn a_server_that_fails_to_start_gives_one_warning() {
 
 /// Whether `pid` is a running process (a zombie counts as gone). Linux reads `/proc`; macOS has
 /// none and asks `ps` for the state letters (`Z`: zombie; no line: no such process).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| state != "Z" && state != "X"),
-        Err(_) => false,
-    }
+    process_state(pid).is_some_and(|state| !matches!(state, 'Z' | 'X'))
+}
+
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn alive(pid: u32) -> bool {
+fn process_state(pid: u32) -> Option<char> {
     let out = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .unwrap();
-    let state = String::from_utf8_lossy(&out.stdout);
-    let state = state.trim();
-    !state.is_empty() && !state.starts_with('Z')
+    String::from_utf8_lossy(&out.stdout)
+        .trim_start()
+        .chars()
+        .next()
 }
 
 #[cfg(windows)]
