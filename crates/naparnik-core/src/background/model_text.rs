@@ -5,6 +5,26 @@ use crate::display::paragraph;
 /// Characters of a command that name it.
 const COMMAND_CHARS: usize = 80;
 
+const KEPT_ID: &str = " characters omitted; command_output with id ";
+const KEPT_END: &str = " gives the whole output in parts, offset or search starts one there …]";
+
+/// The pointer in a shortened command result, also preserved by the batch limit.
+pub fn omitted_kept(chars: usize, id: u32) -> String {
+    format!("[… {chars}{KEPT_ID}{id}{KEPT_END}")
+}
+
+/// Only carry over complete marker lines, never arbitrary output around an ID.
+pub(crate) fn is_kept_marker(line: &str) -> bool {
+    let Some(body) = line
+        .strip_prefix("[… ")
+        .and_then(|s| s.strip_suffix(KEPT_END))
+    else {
+        return false;
+    };
+    body.split_once(KEPT_ID)
+        .is_some_and(|(count, id)| count.parse::<usize>().is_ok() && id.parse::<u32>().is_ok())
+}
+
 pub(super) const STOPPED_BY_USER: &str = "exit code: none - stopped by the user";
 
 /// `1 (npm run dev)`.

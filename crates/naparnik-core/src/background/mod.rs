@@ -17,6 +17,8 @@ mod model_text;
 mod text;
 
 pub use kept::PartAt;
+pub(crate) use model_text::is_kept_marker;
+pub use model_text::omitted_kept;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};

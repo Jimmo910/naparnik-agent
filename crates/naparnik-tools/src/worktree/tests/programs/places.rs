@@ -194,7 +194,7 @@ async fn nothing_is_written_under_another_name_of_the_git_directory() {
         );
         let applied = apply(root, patch.as_bytes(), &repo.token).await;
         let is_invalid = |why: &str| why.contains("invalid path");
-        let refused = matches!(&applied, Err(Error::Conflict(why)) if is_invalid(why));
+        let refused = matches!(&applied, Err(Error::Git(why)) if is_invalid(why));
         assert!(refused, "{key}: {applied:?}");
         assert!(!root.join(dir).join("new").exists(), "{key}");
         // A plain Git goes by the setting.
