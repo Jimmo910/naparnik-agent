@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
-use crate::git_place::check_names;
 use crate::git_place::outside::{Found, Outside};
+use crate::git_place::{Mounts, check_names};
 use crate::git_settings::{Entry, SettingsError, entries};
 use crate::worktree::Closed;
 
@@ -105,7 +105,11 @@ impl Includes {
     /// The includes in `listing`, the output of [`crate::git_settings::LIST_SETTINGS`] of a git
     /// started at the top of `repository`, for which [`crate::git_place::check`] has to come first.
     /// `None`: it includes no file; the includes of the user are no matter.
-    pub fn find(listing: &[u8], repository: Repository<'_>) -> Result<Option<Self>, SettingsError> {
+    pub fn find(
+        listing: &[u8],
+        repository: Repository<'_>,
+        mounts: Mounts,
+    ) -> Result<Option<Self>, SettingsError> {
         let listed = of_repository(listing)?;
         let listed: Vec<&Entry<'_>> = listed.iter().filter(|entry| entry.includes()).collect();
         if listed.is_empty() {
@@ -120,7 +124,7 @@ impl Includes {
         let of_worktree = real(repository.git_dir, "config.worktree");
         let closed = closed_dirs(&repository);
         let mut includes = Self {
-            outside: Outside::new(top, &closed, repository.projects)?,
+            outside: Outside::new(top, &closed, repository.projects)?.with_mounts(mounts),
             top: top.to_owned(),
             own: config.into_iter().chain(of_worktree.clone()).collect(),
             todo: Vec::new(),

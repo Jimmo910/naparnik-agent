@@ -242,8 +242,8 @@ pub async fn diff_command(
             Prepared::Plain { .. } => {}
         }
     }
-    let (checked, listed) = Checked::new(git, root, &overrides).await?;
-    let overrides = with_includes(&checked, &sandbox.policy(), overrides, &listed).await?;
+    let (checked, listed, mounts) = Checked::new(git, root, &overrides).await?;
+    let overrides = with_includes(&checked, &sandbox.policy(), overrides, &listed, mounts).await?;
     Ok(checked.with_dirs(plain_diff_command(git, root, &overrides, show)))
 }
 
@@ -439,7 +439,10 @@ pub async fn start(
 /// config and hooks git would use come from elsewhere (a `commondir` file, a `.git` file, a link, a
 /// network drive, `GIT_DIR`/`GIT_COMMON_DIR`) or the config has another name, and `/diff` does not run
 /// git there without a sandbox. `rev-parse` itself runs no filters, drivers or hooks.
-pub async fn check_common_dir(git: &Path, root: &Path) -> Result<PathBuf, String> {
+pub async fn check_common_dir(
+    git: &Path,
+    root: &Path,
+) -> Result<(PathBuf, git_place::Mounts), String> {
     let args = ["rev-parse", "--git-common-dir", "--show-toplevel"];
     let argv = config_argv(git, &[], args);
     let cmd = git_command(&argv, root, |_| false);
@@ -463,7 +466,7 @@ pub async fn check_common_dir(git: &Path, root: &Path) -> Result<PathBuf, String
     let own = root.join(".git");
     if canonical(&common) == canonical(&own) {
         // Without a sandbox commands may write everywhere: no directory is closed to them.
-        let checked = git_place::check_own(root).map(|()| printed_path(top));
+        let checked = git_place::check_own(root).map(|mounts| (printed_path(top), mounts));
         checked.map_err(|error| refusal(&error))
     } else {
         Err(format!(

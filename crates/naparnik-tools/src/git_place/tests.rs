@@ -33,7 +33,7 @@ impl Place {
     fn check(&self, git_dir: &Path, common_dir: &Path) -> Result<(), SettingsError> {
         let writable = [self.base.join("open"), self.base.join("missing")];
         let top = self.base.join("top");
-        check(&top, git_dir, common_dir, &writable, &[])
+        check(&top, git_dir, common_dir, &writable, &[]).map(drop)
     }
 
     /// [`Self::check`] for one directory with everything.
@@ -152,16 +152,16 @@ fn a_project_without_a_canonical_path_has_everything_in_its_git_directory() {
     }
     let place = Place::new();
     let (top, own) = (place.base.join("top"), place.base.join("top/.git"));
-    assert_eq!(check_own_by(&top, none), Ok(()));
+    assert_eq!(check_own_by(&top, none).map(drop), Ok(()));
     let common = own.join("commondir");
     fs::write(&common, ".\n").unwrap();
-    assert_eq!(check_own_by(&top, none), Err(elsewhere(&common)));
+    assert_eq!(check_own_by(&top, none).map(drop), Err(elsewhere(&common)));
     fs::remove_file(&common).unwrap();
     let config = own.join("config");
     fs::write(&config, "x").unwrap();
     fs::hard_link(&config, top.join("notes")).unwrap();
     let refused = Err(SettingsError::Shared(config));
-    assert_eq!(check_own_by(&top, none), refused);
+    assert_eq!(check_own_by(&top, none).map(drop), refused);
 
     let place = Place::new();
     place.dir("other/store");
@@ -321,7 +321,8 @@ mod network {
         fs::write(copy.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
 
         let writable = [place.base.join("open")];
-        let in_project = |projects: &[PathBuf]| check(&copy, &own, &common, &writable, projects);
+        let in_project =
+            |projects: &[PathBuf]| check(&copy, &own, &common, &writable, projects).map(drop);
         assert_eq!(in_project(std::slice::from_ref(&project)), Ok(()));
         // A session in a copy.
         assert_eq!(in_project(&[copy.clone(), project]), Ok(()));
@@ -329,7 +330,10 @@ mod network {
         assert_eq!(in_project(&[place.base.join("other")]), refused);
         // What git calls the top is not the project.
         let (top, project) = (shared(&copy), [copy.clone()]);
-        assert_eq!(check(&top, &own, &common, &writable, &project), refused);
+        assert_eq!(
+            check(&top, &own, &common, &writable, &project).map(drop),
+            refused
+        );
 
         // An included file, there or not, is on the drive of the project or on a local disk.
         fs::write(place.base.join("other/file"), "").unwrap();

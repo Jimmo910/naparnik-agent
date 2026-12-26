@@ -1,15 +1,15 @@
 //! Where a file may lie that the settings of a repository include. Git goes the whole way to it each
 //! time it is started. So the file, every directory and every link on the way have to be outside of
-//! everything that commands may write, and in Windows on a disk of this computer or on the network
-//! drive of the project. A `.git` is no exception. A relative path begins at the settings: it may go
-//! up from there out of the project, and from the first directory above the project on the rule holds.
+//! everything that commands may write. The file system check accepts local disks, the project's
+//! network drive and the directories leading to the project. A relative path may begin by going
+//! up from the settings out of the project.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Open, elsewhere, is_near, present};
+use super::{Mounts, Open, elsewhere, is_near, present};
 use crate::git_settings::SettingsError;
 
 /// As many as Linux follows.
@@ -28,6 +28,8 @@ pub(crate) struct Outside {
     missing: Vec<(PathBuf, OsString)>,
     /// Canonical.
     projects: Vec<PathBuf>,
+    /// The mount snapshot returned by [`super::check`].
+    mounts: Option<Mounts>,
 }
 
 /// What is at a place outside.
@@ -53,11 +55,17 @@ impl Outside {
             ids: dirs.filter_map(|dir| id(dir)).collect(),
             missing: writable.iter().filter_map(|dir| missing(dir)).collect(),
             projects: present(projects),
+            mounts: None,
             open: Open {
                 top,
                 writable: writable_now,
             },
         })
+    }
+
+    pub(crate) fn with_mounts(mut self, mounts: Mounts) -> Self {
+        self.mounts = Some(mounts);
+        self
     }
 
     /// Goes to `file`, a relative path from the directory `base`, which has to be a place that was
@@ -67,26 +75,28 @@ impl Outside {
         let mut way = Way::new(base, file)?;
         self.leave_project(&mut way)?;
         while let Some(step) = way.rest.pop() {
-            if !self.is_closed(&way.at) {
-                return None;
-            }
+            let dir = self.directory(&way.at)?;
             let Step::Into(name) = step else {
                 way.up()?;
                 continue;
             };
             let next = way.next(&name)?;
             match next.symlink_metadata() {
-                Ok(meta) if meta.is_symlink() => way.follow(&next)?,
+                Ok(meta) if meta.is_symlink() => {
+                    self.near(&dir).then_some(())?;
+                    way.follow(&next)?;
+                }
                 Ok(_) => way.at = next,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return self.stays_closed(&way, &name).then_some(Found::Nothing);
+                    return (self.near(&dir) && self.stays_closed(&way, &name))
+                        .then_some(Found::Nothing);
                 }
                 Err(_) => return None,
             }
         }
         let is_file = way.at.metadata().is_ok_and(|meta| meta.is_file());
-        let real = way.at.canonicalize().ok()?;
-        (is_file && self.is_closed(&real)).then_some(Found::File(real))
+        let real = self.closed_path(&way.at)?;
+        (is_file && self.near(&real)).then_some(Found::File(real))
     }
 
     /// Takes the first steps of `way` when they lead up from settings that lie in the work tree or in
@@ -104,14 +114,29 @@ impl Outside {
         Some(())
     }
 
-    /// Whether `path` is there, on a disk of this computer and not among what commands may write.
-    fn is_closed(&self, path: &Path) -> bool {
-        let Ok(real) = path.canonicalize() else {
-            return false;
-        };
-        is_near(&real, &self.projects)
-            && !self.open.holds(&real)
-            && id(&real).is_none_or(|it| !self.ids.contains(&it))
+    /// A path may pass through a directory leading to a project.
+    fn directory(&self, path: &Path) -> Option<PathBuf> {
+        let dir = self.closed_path(path)?;
+        let above = self
+            .projects
+            .iter()
+            .any(|project| project.starts_with(&dir));
+        (above || self.near(&dir)).then_some(dir)
+    }
+
+    /// Check the file system of the file itself or the directory holding a link or a missing name.
+    fn near(&self, real: &Path) -> bool {
+        match &self.mounts {
+            Some(mounts) => mounts.near(real, &self.projects),
+            None => is_near(real, &self.projects),
+        }
+    }
+
+    /// The canonical path if it lies outside what commands may write.
+    fn closed_path(&self, path: &Path) -> Option<PathBuf> {
+        let real = path.canonicalize().ok()?;
+        let closed = !self.open.holds(&real) && id(&real).is_none_or(|it| !self.ids.contains(&it));
+        closed.then_some(real)
     }
 
     /// Whether commands cannot make the `name` that is missing at the end of `way`.
