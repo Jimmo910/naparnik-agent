@@ -298,9 +298,10 @@ pub(crate) fn sandbox_too_many_secrets(limit: usize) -> String {
 /// (bwrap, [`crate::sandbox::SandboxError::TooManyEntries`]): what the user can do about it.
 pub(crate) fn sandbox_too_many_entries(limit: usize) -> String {
     format!(
-        "the project has too many files to find every secret file in it before a command (more \
-         than {limit} entries, the directories of [sandbox] readable included). The user can start \
-         naparnik in a smaller project directory, take a big directory out of readable, or \
+        "the project and the added directories have too many files to find every secret file in \
+         them before a command (more than {limit} entries, the directories of [sandbox] readable \
+         included). The user can start naparnik in a smaller project directory, not add a big \
+         directory with --add-dir or /add-dir, take a big directory out of readable, or \
          switch the sandbox off with `[sandbox] mode = \"off\"` in the user settings (commands \
          then run without isolation)"
     )
@@ -310,8 +311,8 @@ pub(crate) fn sandbox_too_many_entries(limit: usize) -> String {
 pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     format!(
         "the project has too many protected paths for the sandbox (more than {limit} mounts). \
-         The user can start naparnik in a smaller project directory, remove a large directory \
-         from `[sandbox] writable`, or switch the sandbox off with `[sandbox] mode = \"off\"` \
+         The user can start naparnik in a smaller project directory, not add a big directory with \
+         --add-dir or /add-dir, remove a large directory from `[sandbox] writable`, or switch the sandbox off with `[sandbox] mode = \"off\"` \
          in the user settings (commands then run without isolation)"
     )
 }

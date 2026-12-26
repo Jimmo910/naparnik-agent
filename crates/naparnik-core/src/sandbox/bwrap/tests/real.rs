@@ -114,6 +114,8 @@ fn policy(f: &Fixture, network: bool) -> SandboxPolicy {
     SandboxPolicy {
         project_root: f.project.clone(),
         extra_roots: Vec::new(),
+        restricted_roots: Vec::new(),
+        added_read_checks: Vec::new(),
         home: None,
         // Most tests are about the rules, not about the view. Not the project: the search of its
         // secrets must not rest on this.

@@ -197,6 +197,7 @@ fn drive(
         "binary": env!("CARGO_BIN_EXE_naparnik"),
         "project": project,
         "paragraph": PARAGRAPH,
+        "burstGapMs": naparnik_tui::app::BURST_GAP.as_millis(),
     });
     for (key, value) in scenario.as_object().into_iter().flatten() {
         config[key] = value.clone();

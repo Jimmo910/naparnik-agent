@@ -33,8 +33,8 @@
 //! - `--ro-bind /dev/null <file>` over each existing secret file (the policy's `read_deny` and
 //!   [`SandboxPolicy::project_secrets`], canonical: a secret reached through a project symlink is
 //!   hidden at its target); bind mounts are `nodev`, so opening it fails with "Permission denied".
-//!   Secret names are found by walking the project and `[sandbox] readable` (cached per session:
-//!   [`SecretsCache`]);
+//!   [`SecretsCache`] caches the search in the project, visible parts of added directories
+//!   and `[sandbox] readable`;
 //! - `--tmpfs <dir> --remount-ro <dir>`: an empty read-only directory over each secret directory;
 //! - `--unshare-net` unless the network is allowed (only a down loopback is left); then also the
 //!   file-system Unix sockets of services outside the sandbox are masked ([`SOCKET_MASKS`]: the
@@ -438,19 +438,19 @@ impl BwrapBackend {
     fn mounts_now(
         &self,
         policy: &SandboxPolicy,
-        scan: &ProjectScan,
         session: &Path,
         program: Option<&Path>,
-    ) -> BwrapMounts {
+    ) -> Result<BwrapMounts, SandboxError> {
+        let (view, scan) = self.scanned_view(policy, program)?;
         let mut socket_masks = self.socket_masks.clone();
         if !policy.network {
             let found = masks::sockets_in(&self.runtime_dirs, &self.socket_masks);
             socket_masks.extend(found);
-            socket_masks.extend(masks::in_write_roots(policy, scan, &self.socket_masks));
+            socket_masks.extend(masks::in_write_roots(policy, &scan, &self.socket_masks));
         }
-        let mut mounts = mounts_for_scan(policy, scan, &socket_masks, Some(session));
-        view::narrow(&mut mounts, self.view_for(policy, program));
-        mounts
+        let mut mounts = mounts_for_scan(policy, &scan, &socket_masks, Some(session));
+        view::narrow(&mut mounts, view);
+        Ok(mounts)
     }
 }
 
@@ -521,10 +521,9 @@ impl SandboxBackend for BwrapBackend {
         };
         self.preflight(policy)?;
         self.baseline.check(policy)?;
-        let scan = self.secrets.scan(policy, ScanLimits::default())?;
         let session = self.private_tmp.dir(&policy.data_dir)?;
         let started = argv.first().map(Path::new);
-        let mounts = settled(|| self.mounts_now(policy, &scan, &session, started));
+        let mounts = settled(|| self.mounts_now(policy, &session, started))?;
         guards::within_limit(&mounts, MAX_MOUNTS)?;
         let argv = loader_env::restore(&self.loader_vars, policy, argv);
         let args = bwrap_args(program, &mounts, &self.landlock.command(&mounts, &argv))?;
@@ -635,7 +634,8 @@ pub fn resolve_mounts(
     socket_masks: &[PathBuf],
 ) -> Result<BwrapMounts, SandboxError> {
     preflight(policy)?;
-    let scan = ProjectScan::walk(policy, limits)?;
+    let search = view::searched(policy, None, socket_masks);
+    let scan = ProjectScan::walk_in(policy, limits, &search)?;
     let mounts = mounts_for_scan(policy, &scan, socket_masks, None);
     guards::within_limit(&mounts, MAX_MOUNTS)?;
     Ok(mounts)

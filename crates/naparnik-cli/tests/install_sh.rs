@@ -1045,23 +1045,25 @@ fn install_ps1_no_path_reaches_no_registry_code() {
 }
 
 /// A running naparnik.exe (locked by Windows) is renamed aside before the new copy goes in,
-/// and the set-aside files are removed by a later run; a failure names the processes and says to
-/// close them.
+/// and the set-aside files are removed by a later run. A failed rename must not blame a running copy.
 #[test]
 fn install_ps1_replaces_a_running_copy_by_renaming_it() {
     let text = std::fs::read_to_string(install_ps1()).unwrap();
     let (top, _) = ps1_structure(&text);
     let joined = top.join("\n");
     let aside = joined
-        .find("Move-Item -LiteralPath $dest -Destination $old")
+        .find("Invoke-WithSharingRetry { Move-Item -LiteralPath $dest -Destination $old")
         .expect("the old copy is not renamed");
     let put = joined
-        .find("Move-Item -LiteralPath $new -Destination $dest")
+        .find("Invoke-WithSharingRetry { Move-Item -LiteralPath $new -Destination $dest")
         .expect("the new copy is not moved in");
     assert!(aside < put, "the old copy must go aside first");
     assert!(joined.contains("Remove-OldCopy"));
-    assert!(joined.contains("$(Get-BusyHint) Затем запустите install.ps1 ещё раз."));
-    assert!(text.contains("Закройте их (установщик процессы не завершает)."));
+    assert!(joined.contains("$(Get-BusyHint) Запустите install.ps1 ещё раз чуть позже."));
+    assert!(
+        text.contains("Другая программа открыла файл и не даёт его переименовать или удалить.")
+    );
+    assert!(!text.contains("Закройте их"));
     assert!(!joined.contains("Copy-Item -LiteralPath $Binary -Destination $dest"));
 }
 

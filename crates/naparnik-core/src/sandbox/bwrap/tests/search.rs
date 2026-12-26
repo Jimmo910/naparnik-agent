@@ -86,13 +86,13 @@ fn a_vanished_directory_is_not_mounted() {
         }
         mounts
     };
-    let mounts = settled(|| resolve(true));
+    let mounts = settled(|| Ok(resolve(true))).unwrap();
     assert_eq!(calls.get(), 2);
     assert!(mounts.all_there(), "{mounts:?}");
     assert!(mounts.guards.is_empty() && mounts.hidden_files.is_empty());
 
     calls.set(0);
-    let _again = settled(|| resolve(false));
+    let _again = settled(|| Ok(resolve(false))).unwrap();
     assert_eq!(calls.get(), 1);
 }
 
@@ -109,5 +109,79 @@ fn a_socket_in_an_added_directory_is_found_once() {
     };
     policy.add_root(&base.join("lib"), None);
     let scan = ProjectScan::walk(&policy, ScanLimits::default()).unwrap();
+    assert_eq!(masks::in_write_roots(&policy, &scan, &[]), [socket]);
+}
+
+#[test]
+fn an_added_directory_in_a_read_only_home_tool_is_scanned() {
+    let (_tmp, base) = tree(&["copy", "data", "home/.cache/lib"]);
+    let lib = base.join("home/.cache/lib");
+    let secret = lib.join(".env");
+    fs::write(&secret, "x").unwrap();
+    let mut policy = SandboxPolicy {
+        project_root: base.join("copy"),
+        home: Some(base.join("home")),
+        data_dir: base.join("data"),
+        write_roots: vec![base.join("copy")],
+        ..SandboxPolicy::default()
+    };
+    policy.restrict_added(&lib);
+    let backend = BwrapBackend::with_program(Some(PathBuf::from("/usr/bin/bwrap")));
+    let args = backend.wrap(&policy, &strings(&["true"])).unwrap();
+    let path = secret.to_str().unwrap();
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", path])
+    );
+}
+
+#[test]
+fn the_program_selects_the_visible_part_of_an_added_directory() {
+    let exe = std::env::current_exe().unwrap();
+    let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let added = base.join("tools");
+    let bin = added.join("bin");
+    let secret = bin.join("deep/.env");
+    fs::create_dir_all(bin.join("deep")).unwrap();
+    fs::write(&secret, "x").unwrap();
+    fs::write(bin.join("tool"), "").unwrap();
+    fs::write(added.join(".env"), "x").unwrap();
+    let (_tmp, project) = tree(&["data", "copy"]);
+    let mut policy = SandboxPolicy {
+        project_root: project.join("copy"),
+        data_dir: project.join("data"),
+        write_roots: vec![project.join("copy")],
+        ..SandboxPolicy::default()
+    };
+    policy.restrict_added(&added);
+    let backend = BwrapBackend::with_program(Some(PathBuf::from("/usr/bin/bwrap")));
+    let other = backend.wrap(&policy, &strings(&["true"])).unwrap();
+    assert!(!other.iter().any(|arg| Path::new(arg).starts_with(&added)));
+    let args = backend
+        .wrap(&policy, &[bin.join("tool").display().to_string()])
+        .unwrap();
+    let hidden = secret.to_str().unwrap();
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", hidden])
+    );
+    assert!(!args.iter().any(|arg| Path::new(arg) == added));
+}
+
+#[test]
+fn an_agent_scans_sockets_in_the_added_part_once() {
+    let (_tmp, base) = tree(&["p", "t/lib"]);
+    let socket = base.join("t/lib/s");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mut policy = SandboxPolicy {
+        project_root: base.join("p"),
+        write_roots: vec![base.join("p"), base.join("t")],
+        temp_dir: base.join("t"),
+        ..SandboxPolicy::default()
+    };
+    policy.restrict_added(&base.join("t/lib"));
+    let scan = ProjectScan::walk(&policy, ScanLimits::default()).unwrap();
+    assert_eq!(scan.sockets, std::slice::from_ref(&socket));
     assert_eq!(masks::in_write_roots(&policy, &scan, &[]), [socket]);
 }

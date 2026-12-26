@@ -17,8 +17,7 @@
 //! - Secret file names are matched by `regex` on the whole path anywhere on the system (another
 //!   project's `.env`, `~/certs/server.key`), except under the system and software trees of
 //!   [`SYSTEM_TREES`] (public certificate bundles such as `/etc/ssl/cert.pem` live there) that
-//!   are not inside a write root (a project under `/opt` or `/usr/local` keeps its `.env`
-//!   hidden).
+//!   lie outside the write roots and the directories added to the session.
 //! - When a write root contains or equals the home directory, the home write-deny entries
 //!   ([`SandboxPolicy::home_write_deny`]: shell profiles, autostart, `~/.gitconfig`, `~/bin`, ...)
 //!   are denied for writing, also when they do not exist yet. Every directory between a write
@@ -155,6 +154,7 @@ pub const SYSTEM_TREES: &[&str] = &[
 /// Parameter names (`-D NAME=...`).
 const PARAM_ROOT: &str = "PROJECT_ROOT";
 const PARAM_WRITE: &str = "WRITE_ROOT_";
+const PARAM_ADDED: &str = "ADDED_SECRET_";
 const PARAM_WRITE_DENY: &str = "WRITE_DENY_";
 const PARAM_WRITE_DENY_DIR: &str = "WRITE_DENY_DIR_";
 const PARAM_READ_DENY: &str = "READ_DENY_";
@@ -259,13 +259,13 @@ fn head_rules() -> Result<String, SandboxError> {
     ))
 }
 
-/// The directories strictly between the project root and each write-deny path under it
+/// The directories strictly between each settings root and the write-deny path under it
 /// (`.git` for `.git/hooks`): renaming or removing them would move the denied path away, so they
 /// are not writable themselves (their contents are).
 fn write_deny_parents(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for path in &policy.write_deny {
-        let Some(root) = policy.project_of(path) else {
+        let Some(root) = policy.setting_root(path) else {
             continue;
         };
         let mut cur = path.parent();
@@ -395,7 +395,7 @@ pub fn profile_with(
         text.push_str(&heads::rules(policy, head_dirs, &mut params)?);
     }
     home_rules(policy, &mut text, &mut params)?;
-    secret_name_rule(policy, &mut text)?;
+    secret_name_rule(policy, &mut text, &mut params)?;
     read_deny_rules(policy, &mut text, &mut params)?;
     Ok(Profile { text, params })
 }
@@ -442,9 +442,12 @@ fn home_rules(
     Ok(())
 }
 
-/// The secret-name rule: contents and writes of every path with a secret name denied, outside
-/// [`SYSTEM_TREES`] but inside every write root (a write root in a system tree is never exempt).
-fn secret_name_rule(policy: &SandboxPolicy, text: &mut String) -> Result<(), SandboxError> {
+/// Deny secret names outside system trees and in write roots and added directories within them.
+fn secret_name_rule(
+    policy: &SandboxPolicy,
+    text: &mut String,
+    params: &mut Vec<(String, String)>,
+) -> Result<(), SandboxError> {
     if policy.secret_names.is_empty() {
         return Ok(());
     }
@@ -462,15 +465,21 @@ fn secret_name_rule(policy: &SandboxPolicy, text: &mut String) -> Result<(), San
         "(deny file-read-data file-write* (require-all (require-not (require-any{system})) \
          (regex {regexes})))\n"
     ));
-    // A write root inside a system tree (a project under /opt or /usr/local) is not exempt: the
-    // same rule for it, by the parameter of the write root.
-    let exempt_roots: String = policy
+    let in_system = |path: &Path| SYSTEM_TREES.iter().any(|tree| path.starts_with(tree));
+    let mut exempt_roots: String = policy
         .write_roots
         .iter()
         .enumerate()
-        .filter(|(_, root)| SYSTEM_TREES.iter().any(|tree| root.starts_with(tree)))
+        .filter(|(_, root)| in_system(root))
         .map(|(i, _)| format!(" (subpath (param \"{PARAM_WRITE}{i}\"))"))
         .collect();
+    let added: Vec<_> = policy
+        .added_read_checks
+        .iter()
+        .filter(|dir| in_system(dir) && !policy.read_deny.iter().any(|p| dir.starts_with(p)))
+        .cloned()
+        .collect();
+    exempt_roots.push_str(&filters("subpath", PARAM_ADDED, &added, params)?);
     if !exempt_roots.is_empty() {
         text.push_str(&format!(
             "(deny file-read-data file-write* (require-all (require-any{exempt_roots}) \
@@ -596,7 +605,7 @@ impl SandboxBackend for SeatbeltBackend {
     fn wrap(&self, policy: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
         self.refuse_hung()?;
         // The settings of the project may be behind a link ([`SandboxPolicy::is_linked_setting`]).
-        let outside = |path: &&PathBuf| policy.project_of(path).is_none();
+        let outside = |path: &&PathBuf| policy.setting_root(path).is_none();
         for path in policy.write_deny.iter().filter(outside) {
             if let Some(link) = super::bwrap::symlink_on_the_way(path, &policy.write_roots) {
                 return Err(SandboxError::ProtectedSymlink(link));
@@ -645,6 +654,8 @@ mod tests {
         SandboxPolicy {
             project_root: PathBuf::from("/p/proj"),
             extra_roots: Vec::new(),
+            restricted_roots: Vec::new(),
+            added_read_checks: Vec::new(),
             home: None,
             readable: Vec::new(),
             tool_dirs: Vec::new(),

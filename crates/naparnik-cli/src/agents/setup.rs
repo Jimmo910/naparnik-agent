@@ -84,10 +84,9 @@ pub(super) fn sandbox_for(
             });
         }
         let mut policy = session::sandbox_policy(&dirs, &settings, &protected, copy);
-        // The agent gets no rights to the added directories; repositories in them are protected where
-        // its commands may write.
+        // Apply the project rules within the agent's own permissions.
         for dir in &session.policy().extra_roots {
-            policy.search_git_in(dir);
+            policy.restrict_added(dir);
         }
         session::close_original(&mut policy, original, &[]);
         // The session itself may work in a copy (`--worktree`).
