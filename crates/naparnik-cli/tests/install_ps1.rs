@@ -13,9 +13,33 @@ use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// `FILE_SHARE_READ`: others may read the file, not rename or delete it.
 const SHARE_READ: u32 = 1;
+const SHARING_VIOLATION: i32 = 32;
+
+/// A rename needs DELETE access. Probe it without moving the file or stopping the running copy.
+fn rename_access(path: &Path) -> std::io::Result<()> {
+    const DELETE: u32 = 0x0001_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .open(path)
+        .map(drop)
+}
+
+/// A newly launched executable can still have a handle open without FILE_SHARE_DELETE.
+fn wait_for_rename(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while let Err(error) = rename_access(path) {
+        assert!(
+            error.raw_os_error() == Some(SHARING_VIOLATION) && Instant::now() < deadline,
+            "cannot get rename access to {}: {error}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// `powershell.exe` (5.1) and, when present, `pwsh.exe` from PATH.
 fn powershells() -> Vec<PathBuf> {
@@ -50,7 +74,10 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let ended = self.0.wait();
+        if !std::thread::panicking() {
+            ended.expect("wait for the installed program to exit");
+        }
     }
 }
 
@@ -126,9 +153,18 @@ impl Setup {
 
     fn install_env(&self, envs: &[(&str, &OsStr)], binary: &Path) -> Output {
         let out = self.script_env(envs, &["-Binary".as_ref(), binary.as_os_str()]);
-        assert_eq!(out.status.code(), Some(0), "{}", show(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "installing {} with {}: {}",
+            binary.display(),
+            self.shell.display(),
+            show(&out)
+        );
         assert_eq!(read(&self.dest()), read(binary), "{}", show(&out));
         let version = Command::new(self.dest()).arg("--version").output().unwrap();
+        assert!(version.status.success(), "{}", show(&version));
+        wait_for_rename(&self.dest());
         let version = String::from_utf8(version.stdout).unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let last = stdout.lines().rfind(|line| !line.trim().is_empty());
@@ -156,6 +192,7 @@ impl Setup {
             .spawn()
             .unwrap();
         let mut running = Running(child);
+        wait_for_rename(&self.dest());
         running.assert_running();
         running
     }
@@ -321,6 +358,9 @@ fn two_updates_in_a_row_while_the_first_program_runs() {
 
         // The programs ended: the next run, even with nothing to replace, removes their files.
         drop((first, second, third));
+        for suffix in ["old", "old.2", "old.3"] {
+            wait_for_rename(&setup.dir.join(format!("naparnik.exe.{suffix}")));
+        }
         setup.install(&v4);
         assert_eq!(
             setup.files(),
@@ -342,12 +382,18 @@ fn a_failed_replacement_keeps_the_old_program_and_names_the_process() {
             .share_mode(SHARE_READ)
             .open(setup.dest())
             .unwrap();
+        assert_eq!(
+            rename_access(&setup.dest()).unwrap_err().raw_os_error(),
+            Some(SHARING_VIOLATION)
+        );
         let out = setup.script(&["-Binary".as_ref(), v2.as_os_str()]);
         assert_fails_naming(&out, &program);
         program.assert_running();
         assert_eq!(read(&setup.dest()), read(&v1));
         assert_eq!(setup.files(), ["naparnik.exe"]);
         drop(hold);
+        wait_for_rename(&setup.dest());
+        program.assert_running();
     }
 }
 
@@ -368,6 +414,7 @@ fn uninstall_removes_the_program_and_later_its_set_aside_copies() {
         assert_eq!(setup.files(), ["naparnik.exe.old"]);
 
         drop(first);
+        wait_for_rename(&setup.dir.join("naparnik.exe.old"));
         let out = setup.uninstall();
         assert_eq!(out.status.code(), Some(0), "{}", show(&out));
         assert!(setup.files().is_empty(), "{}", show(&out));

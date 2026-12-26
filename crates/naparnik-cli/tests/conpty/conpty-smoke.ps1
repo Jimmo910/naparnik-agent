@@ -213,6 +213,30 @@ function Send-Key($VirtualKey, $ScanCode, $Character, $Down, $State) {
     Start-Sleep -Milliseconds 30
 }
 
+# The app dates keys when it reads them. Even spaced writes can arrive as one paste, where
+# Enter inserts a newline. Wait for the whole line and caret to stay visible across the gap.
+function Submit-Line([string]$Line) {
+    Type-Keys $Line
+    $expected = [string][char]0x203A + ' ' + $Line
+    $quiet = [Diagnostics.Stopwatch]::new()
+    [void](Await-Screen "input before Enter: $Line" {
+        param($s)
+        if ($s.Rows[$s.CursorY] -cne $expected -or $s.CursorX -ne $expected.Length) {
+            $quiet.Reset()
+            return $false
+        }
+        $quiet.Start()
+        return $quiet.ElapsedMilliseconds -ge $settings.burstGapMs
+    })
+    $pty.Send([string][char]13)
+}
+
+function Await-Exit {
+    $after = Await-File 'after.json' ($deadline.Elapsed.TotalSeconds + 30)
+    Assert-Scenario ($after.exitCode -eq 0) "application exit code $($after.exitCode)"
+    return $after
+}
+
 # Characters the layout has no key for come as Alt codes: each is typed once, and the release of an
 # ordinary key types nothing. The field is empty before and after.
 function Confirm-AltCodes {
@@ -255,7 +279,7 @@ function Invoke-Smoke {
         # ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
         ($s.InputMode -band 6) -eq 0 -and (Row-Of $s $marker) -eq -1 -and (Row-Of $s 'Naparnik v') -ge 0
     })
-    Type-Keys ('check-reflow' + [char]13)
+    Submit-Line 'check-reflow'
     $wide = Await-Screen 'response on wide terminal' { param($s) (Row-Of $s $tail) -ge 0 }
     Confirm-Paragraph $wide 120 $true
     Assert-Scenario ((Row-Of $wide $head) -eq (Row-Of $wide $tail)) 'paragraph wrapped before shrinking'
@@ -316,9 +340,8 @@ function Invoke-Smoke {
     Type-Keys ([string][char]1 + [string][char]11)  # Ctrl+A then Ctrl+K clears the line.
     [void](Await-Screen 'cleared draft' { param($s) (Row-Of $s 'draft-keXep') -eq -1 })
     Confirm-AltCodes
-    Type-Keys ('/exit' + [char]13)
-    $after = Await-File 'after.json' ($deadline.Elapsed.TotalSeconds + 10)
-    Assert-Scenario ($after.exitCode -eq 0) "application exit code $($after.exitCode)"
+    Submit-Line '/exit'
+    $after = Await-Exit
     Assert-Scenario ($after.screen.InputMode -eq $before.InputMode) 'console input mode was not restored'
     Assert-Scenario ((Row-Of $after.screen $marker) -ge 0) 'shell buffer was not restored'
     Confirm-Paragraph $after.screen $after.screen.Width $false
@@ -362,10 +385,12 @@ function Invoke-Startup {
         Write-Output "ConPTY startup: the reason of the wait after $(Milliseconds-Between $from $notice) ms"
         Assert-Scenario ((Row-Of (Get-Snapshot ($deadline.Elapsed.TotalSeconds + 5)) $settings.notice) -eq -1) 'the notice is still on the screen'
     }
-    Start-Sleep -Milliseconds 300
+    [void](Await-Screen 'empty input before Ctrl+D' {
+        param($s)
+        $s.CursorX -eq 2 -and $s.Rows[$s.CursorY].StartsWith([string][char]0x203A + ' ')
+    })
     $pty.Send([string][char]4)
-    $after = Await-File 'after.json' ($deadline.Elapsed.TotalSeconds + 10)
-    Assert-Scenario ($after.exitCode -eq 0) "application exit code $($after.exitCode)"
+    [void](Await-Exit)
 }
 
 # The draft typed into the field and handed to the editor with Ctrl+G.
@@ -374,7 +399,7 @@ function Open-Editor {
     Type-Keys ([string][char]13)
     [void](Await-Screen 'the session' { param($s) (Row-Of $s 'Naparnik v') -ge 0 -and $s.Title.Contains($settings.title) })
     # The first command closes our process to the others of the user: an editor must not need it.
-    Type-Keys ('!echo ran-first' + [char]13)
+    Submit-Line '!echo ran-first'
     $from = $deadline.ElapsedMilliseconds
     [void](Await-Screen 'the end of a command' {
         param($s)
@@ -396,9 +421,9 @@ function Confirm-Returned($Text) {
     $titles = $pty.Titles()
     Write-Output "Titles told to the terminal: $($titles -join ' | ')"
     Assert-Scenario ($titles[-1].Contains($settings.title)) "the last title is '$($titles[-1])'"
-    Type-Keys ([string][char]1 + [string][char]11 + '/exit' + [char]13)
-    $after = Await-File 'after.json' ($deadline.Elapsed.TotalSeconds + 10)
-    Assert-Scenario ($after.exitCode -eq 0) "application exit code $($after.exitCode)"
+    Type-Keys ([string][char]1 + [string][char]11)
+    Submit-Line '/exit'
+    [void](Await-Exit)
 }
 
 # The probe reads up to the "k".
