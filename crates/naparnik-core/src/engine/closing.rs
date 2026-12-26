@@ -1,7 +1,9 @@
 //! The turn without tools ([`crate::protocol::Op::Conclude`]): an agent asked to finish answers
 //! with what it has. Also the closing of calls that get no answer.
 
-use naparnik_api::{OutgoingMessage, ToolCall, ToolContent, ToolStatus};
+use std::time::Duration;
+
+use naparnik_api::{ApiError, OutgoingMessage, TimeoutKind, ToolCall, ToolContent, ToolStatus};
 
 use super::{State, Stop, TurnStats, server_summary};
 use crate::model_text;
@@ -11,6 +13,9 @@ use crate::refusal::Note;
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
+
+/// One deadline for sending the results, any retry and the entire response stream.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl State {
     pub(super) async fn conclude(&mut self, text: String) {
@@ -109,5 +114,27 @@ impl State {
         }
         let message = OutgoingMessage::tool_results(pending.parent, results).without_generation();
         self.exchange(&conversation, message, false).await
+    }
+
+    /// The engine cannot take another interrupt while closing calls.
+    pub(super) async fn send_closing(
+        &mut self,
+        conversation: &str,
+        message: OutgoingMessage,
+    ) -> Result<(), Stop> {
+        let closing = self.send_and_read(conversation, message, false);
+        match tokio::time::timeout(CLOSE_TIMEOUT, closing).await {
+            Ok(result) => result,
+            Err(_) => {
+                // As on resume, the service may have accepted the results even though we
+                // missed the headers. A refusal of the retry can mean "already closed".
+                if let Some(pending) = &mut self.pending {
+                    pending.restored = true;
+                }
+                Err(Stop::Api(ApiError::Timeout {
+                    kind: TimeoutKind::Request,
+                }))
+            }
+        }
     }
 }

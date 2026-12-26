@@ -5,8 +5,11 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use common::{FakeTool, Harness, Log, budget, config, policy, registry, result, tool_msg};
-use naparnik_api::ToolStatus;
+use naparnik_api::{ApiError, ToolStatus};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::protocol::{ApprovalKind, CallStatus, Decision, Event, Op, Risk};
 use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
@@ -150,6 +153,111 @@ async fn interrupt_during_a_slow_tool_cancels_it_and_closes_the_calls() {
     h.input("дальше");
     h.turn().await;
     assert_eq!(h.sent()[2], h.user(Some("t2"), "дальше"));
+    h.finish().await;
+}
+
+fn slow_command() -> ScriptedBackend {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(calls_stream(
+            "u1",
+            "a1",
+            &[("c1", "run_command", r#"{"command":"slow"}"#)],
+        ))
+        .always_budget(Ok(budget()));
+    script
+}
+
+async fn interrupt_command(script: ScriptedBackend) -> Harness {
+    let log = Log::default();
+    let mut config = config();
+    // A conflict can leave the send waiting before it has a response stream.
+    config.sleep = Arc::new(|_| Box::pin(std::future::pending::<()>()));
+    let mut h = Harness::start(
+        script,
+        tools(&log),
+        policy(PermissionMode::FullAuto),
+        config,
+    )
+    .await;
+    h.input("запусти");
+    log.wait_for("start run_command slow").await;
+    h.send(Op::Interrupt);
+    // One deadline across all events, even if the service echoed a result in between.
+    let interrupted = async {
+        let mut warned = false;
+        loop {
+            match h.engine.events.recv().await.unwrap() {
+                Event::Warning { .. } => warned = true,
+                Event::TurnInterrupted => break,
+                _ => {}
+            }
+        }
+        assert!(warned, "the closing timeout was not reported");
+    };
+    tokio::time::timeout(Duration::from_secs(11), interrupted)
+        .await
+        .expect("still waiting for the closing exchange");
+    assert_eq!(h.script.open_streams(), 0);
+    assert_eq!(
+        h.sent()[1],
+        tool_msg(
+            "a1",
+            vec![result("c1", ToolStatus::Rejected, Some(INTERRUPTED))]
+        )
+        .without_generation()
+    );
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_closing_stream_cannot_hold_up_the_interrupt() {
+    let script = slow_command();
+    let echo = SseBuilder::new().tool_message(
+        "t1",
+        "a1",
+        "c1",
+        "run_command",
+        "rejected",
+        Some(INTERRUPTED),
+    );
+    script
+        .expect_send(
+            ScriptedStream::sse(echo)
+                .delay(Duration::from_secs(6))
+                .hang(),
+        )
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+    let mut h = interrupt_command(script).await;
+    h.input("дальше");
+    h.turn().await;
+    assert_eq!(h.sent()[2], h.user(Some("t1"), "дальше"));
+    h.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closing_rejected_after_a_timeout_does_not_block_new_input() {
+    let script = slow_command();
+    script
+        .expect_send_err(ApiError::Http {
+            status: 409,
+            error_type: Some("conflict".into()),
+            message: "busy".into(),
+        })
+        .expect_send_err(ApiError::Http {
+            status: 400,
+            error_type: None,
+            message: "already closed".into(),
+        })
+        .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
+    let mut h = interrupt_command(script).await;
+    h.input("дальше");
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    let sent = h.sent();
+    assert_eq!(sent[2], sent[1], "retry with the same results");
+    assert_eq!(sent[3], h.user(Some("a1"), "дальше"));
     h.finish().await;
 }
 

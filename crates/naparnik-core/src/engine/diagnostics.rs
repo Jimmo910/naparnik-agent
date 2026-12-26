@@ -157,9 +157,11 @@ impl State {
         message: OutgoingMessage,
         interruptible: bool,
     ) -> Result<(), Stop> {
-        let result = self
-            .send_and_read(conversation, message, interruptible)
-            .await;
+        let result = if interruptible {
+            self.send_and_read(conversation, message, true).await
+        } else {
+            self.send_closing(conversation, message).await
+        };
         let unsure = self.reported.unsure.take();
         if result.is_ok() {
             self.reported.stopped = None;

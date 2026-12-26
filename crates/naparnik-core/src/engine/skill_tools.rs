@@ -54,7 +54,7 @@ impl SkillTools {
     }
 
     /// Runs `calls` in the engine. An engine that has stopped answers nothing: the results are
-    /// empty (each call then shows as "not run").
+    /// empty (each call then shows as "not run"). Dropping the future cancels the calls.
     pub async fn run(&self, calls: Vec<SkillToolCall>) -> SkillToolResults {
         let (reply, answer) = oneshot::channel();
         if self.requests.send(Request { calls, reply }).is_err() {
@@ -95,11 +95,7 @@ impl State {
                     return op;
                 }
                 Next::Tool(event) => self.on_tool_event(event),
-                Next::Skill(request) => {
-                    let answer = self.skill_tools(request.calls).await;
-                    // The front end may have given up waiting: nothing to do then.
-                    let _ = request.reply.send(answer);
-                }
+                Next::Skill(request) => self.serve_skill(request).await,
             }
         }
     }
@@ -122,9 +118,25 @@ impl State {
         }
     }
 
+    /// A dropped reply ends the wait even for a tool that cannot check its token itself.
+    async fn serve_skill(&mut self, Request { calls, mut reply }: Request) {
+        let cancel = CancellationToken::new();
+        tokio::select! {
+            biased;
+            _ = reply.closed() => cancel.cancel(),
+            answer = self.skill_tools(calls, cancel.clone()) => {
+                let _ = reply.send(answer);
+            }
+        }
+    }
+
     /// Decides and runs the calls; see the module docs.
-    pub(super) async fn skill_tools(&mut self, calls: Vec<SkillToolCall>) -> SkillToolResults {
-        let mut ctx = self.tool_context(CancellationToken::new());
+    async fn skill_tools(
+        &mut self,
+        calls: Vec<SkillToolCall>,
+        cancel: CancellationToken,
+    ) -> SkillToolResults {
+        let mut ctx = self.tool_context(cancel);
         // No live output: these calls have no `ToolCallStarted` the front end could attach it to.
         ctx.events = None;
         let mut out = SkillToolResults::default();
