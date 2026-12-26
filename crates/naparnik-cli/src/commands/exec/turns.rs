@@ -86,6 +86,7 @@ impl Turns {
         if session.handle.ops.send(op).is_err() {
             bail!(text::ENGINE_GONE);
         }
+        let mut started = false;
         loop {
             tokio::select! {
                 event = session.handle.events.recv() => {
@@ -93,9 +94,11 @@ impl Turns {
                         out.error(text::ENGINE_GONE);
                         return Ok((Outcome::Failed, None));
                     };
+                    started |= matches!(event, Event::TurnStarted);
+                    let outcome = self.note(&event);
                     let checked = self.structured.as_mut().and_then(|s| s.observe(&event));
                     show(out, &event, checked.as_ref())?;
-                    if let Some(outcome) = self.note(event) {
+                    if let Some(outcome) = outcome {
                         return Ok((outcome, checked));
                     }
                 }
@@ -105,31 +108,37 @@ impl Turns {
                     }
                     self.interrupted = true;
                     let _ = session.handle.ops.send(Op::Interrupt);
+                    if !started {
+                        // A session_start hook can consume the first interrupt while the
+                        // task is queued. The engine polls ops before its first request.
+                        // Without a hook the idle engine ignores the extra interrupt.
+                        let _ = session.handle.ops.send(Op::Interrupt);
+                    }
                 }
             }
         }
     }
 
     /// What `event` says about the run; `Some`: the turn ended this way.
-    fn note(&mut self, event: Event) -> Option<Outcome> {
+    fn note(&mut self, event: &Event) -> Option<Outcome> {
         match event {
             Event::ConversationStarted { conversation_uuid } => {
-                self.conversation = Some(conversation_uuid);
+                self.conversation = Some(conversation_uuid.clone());
             }
             Event::Budget {
                 sliding_5h_percent,
                 weekly_percent,
                 ..
-            } => self.budget_used = sliding_5h_percent.max(weekly_percent),
+            } => self.budget_used = sliding_5h_percent.max(*weekly_percent),
             Event::TurnCompleted { denied_calls, .. } => {
                 return Some(Outcome::Completed {
-                    denied: *self.denied.get_or_insert(denied_calls),
+                    denied: *self.denied.get_or_insert(*denied_calls),
                 });
             }
             Event::TurnInterrupted => return Some(Outcome::Interrupted),
             Event::Error { kind, message } => {
-                self.reset_time_wanted = budget::wants_reset_time(kind, &message);
-                return Some(if kind == naparnik_api::ErrorKind::BudgetExceeded {
+                self.reset_time_wanted = budget::wants_reset_time(*kind, message);
+                return Some(if *kind == naparnik_api::ErrorKind::BudgetExceeded {
                     Outcome::Budget
                 } else {
                     Outcome::Failed
@@ -197,8 +206,8 @@ mod tests {
         for (task, repair) in [(0, 2), (1, 0)] {
             let mut turns = Turns::new(None, None, None);
             let end = Some(Outcome::Completed { denied: task });
-            assert_eq!(turns.note(done(task)), end);
-            assert_eq!(turns.note(done(repair)), end);
+            assert_eq!(turns.note(&done(task)), end);
+            assert_eq!(turns.note(&done(repair)), end);
         }
     }
 }

@@ -1,5 +1,16 @@
-//! Ctrl+C as a stream: once created, every press is delivered (none is lost between two waits)
-//! and the process is no longer killed by it.
+//! Interrupts and termination of a session.
+
+use std::time::Duration;
+
+use naparnik_core::protocol::Op;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Before process exit, let the engine drop the running tool and its process guard.
+/// A slow service must not hold up exit indefinitely while the engine closes pending calls.
+pub async fn stop_engine(ops: &UnboundedSender<Op>) {
+    let _ = ops.send(Op::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(4), ops.closed()).await;
+}
 
 /// Presses of Ctrl+C (SIGINT on Unix, CTRL_C_EVENT on Windows).
 pub struct Interrupts {

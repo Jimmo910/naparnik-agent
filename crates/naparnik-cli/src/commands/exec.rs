@@ -17,7 +17,8 @@
 //! ([`EXIT_BUDGET`]: the engine's stop at `budget.stop_percent`, checked before the turn since the
 //! budget is fetched first, unless `--ignore-budget`; or the server's 402 `budget_exceeded`); 130
 //! interrupted. After a 402/429 from the server the reset time is fetched from `/budget` and printed
-//! (best effort). The first Ctrl+C interrupts the turn, the second exits at once. 4: the answer does
+//! (best effort). The first Ctrl+C interrupts the turn, the second stops the engine and exits.
+//! On Unix SIGTERM and SIGHUP do the latter with codes 143 and 129. 4: the answer does
 //! not fit the schema of `--output-schema` ([`EXIT_SCHEMA`]).
 //!
 //! Sessions: every run writes a journal and keeps the server conversation, so it can be continued
@@ -33,11 +34,14 @@ mod structured;
 mod turns;
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::time::Duration;
 
 use anyhow::bail;
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_mcp::{McpManager, Renewals};
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::task::JoinSet;
 
 use self::structured::Structured;
 use self::turns::Turns;
@@ -50,7 +54,7 @@ use crate::journal_commands;
 use crate::render::Renderer;
 use crate::retention::Retention;
 use crate::session::{self, Session, Setup, Source};
-use crate::signals::Interrupts;
+use crate::signals::{self, Interrupts};
 use crate::text;
 
 /// How the turn ended.
@@ -81,7 +85,7 @@ impl Outcome {
 }
 
 pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8> {
-    let mut prompt = Prompt::new(opts, task);
+    let prompt = Prompt::new(opts, task);
     let args = &opts.session;
     let (ctx, source) = match &opts.resume {
         Some(id) => {
@@ -124,11 +128,35 @@ pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8>
         }
     };
     let leave = Leave::of(&ctx, &session);
-    let retention = session::start_retention(&ctx, &session);
+    let (notify, signal) = oneshot::channel();
+    // Dropping the set aborts the watcher on every return, including errors.
+    let mut watcher = JoinSet::new();
+    watcher.spawn(leave.clone().watch(Interrupts::new()?, notify));
+    tokio::select! {
+        biased;
+        Ok(code) = signal => {
+            watcher.abort_all();
+            let wait = (code != i32::from(EXIT_INTERRUPTED)).then_some(&mut interrupts);
+            leave.exit(code, wait).await
+        }
+        result = drive(&ctx, opts, &mut session, prompt, structured, &mut interrupts, &leave) => result,
+    }
+}
+
+async fn drive(
+    ctx: &Context,
+    opts: &ExecArgs,
+    session: &mut Session,
+    mut prompt: Prompt,
+    structured: Option<Structured>,
+    interrupts: &mut Interrupts,
+    leave: &Leave,
+) -> anyhow::Result<u8> {
+    let retention = session::start_retention(ctx, session);
     let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
     let started = tokio::select! {
-        started = startup(&mut session, &mut out, &mut prompt) => started?,
-        () = interrupts.next() => exit_now(&leave, &mut interrupts).await,
+        started = startup(session, &mut out, &mut prompt) => started?,
+        () = interrupts.next() => exit_now(leave, interrupts).await,
     };
     if let Err(message) = started {
         out.error(&message);
@@ -141,20 +169,13 @@ pub async fn run(cli: &Cli, opts: &ExecArgs, task: String) -> anyhow::Result<u8>
     let conversation = session.resumed_conversation.clone();
     let mut turns = Turns::new(conversation, structured, budget_stop);
     let outcome = turns
-        .run(&mut session, &mut out, &mut interrupts, &leave, prompt.text)
-        .await?;
+        .run(session, &mut out, interrupts, leave, prompt.text)
+        .await;
+    // The reader can close the pipe after the server has created the conversation.
+    // Keep the original error but still honor --no-session and --ephemeral.
     let _ = session.handle.ops.send(Op::Shutdown);
-    wind_down(
-        &ctx,
-        opts,
-        &session,
-        turns,
-        retention,
-        &leave,
-        &mut interrupts,
-    )
-    .await;
-    Ok(outcome.exit_code())
+    wind_down(ctx, opts, session, turns, retention, leave, interrupts).await;
+    outcome.map(Outcome::exit_code)
 }
 
 /// After the last turn: the reset time, the session and its conversation, the background jobs.
@@ -176,19 +197,24 @@ async fn wind_down(
         tokio::select! {
             note = budget::reset_note(&session.client) => {
                 if let Some(note) = note {
-                    eprintln!("{note}");
+                    let _ = writeln!(std::io::stderr(), "{note}");
                 }
             }
             () = interrupts.next() => exit_now(leave, interrupts).await,
         }
     }
     if session.journal_path.is_some() {
-        eprintln!("{} {}", text::SESSION_SAVED, session.session_id);
+        let _ = writeln!(
+            std::io::stderr(),
+            "{} {}",
+            text::SESSION_SAVED,
+            session.session_id
+        );
     }
 
     if let Some(conversation) = conversation {
         if !opts.deletes_conversation() {
-            eprintln!("{} {conversation}", text::EXEC_KEPT);
+            let _ = writeln!(std::io::stderr(), "{} {conversation}", text::EXEC_KEPT);
         } else {
             tokio::select! {
                 () = journal_commands::delete_unshared(ctx, session, &conversation) => {}
@@ -296,8 +322,10 @@ async fn wait_started(
     }
 }
 
-/// What [`exit_now`] releases itself: `process::exit` runs no destructors.
+/// What a forced exit releases itself: `process::exit` runs no destructors.
+#[derive(Clone)]
 struct Leave {
+    ops: UnboundedSender<Op>,
     mcp: std::sync::Arc<McpManager>,
     sandbox: std::sync::Arc<naparnik_core::sandbox::CommandSandbox>,
     renewals: Renewals,
@@ -306,27 +334,51 @@ struct Leave {
 impl Leave {
     fn of(ctx: &Context, session: &session::Session) -> Self {
         Self {
+            ops: session.handle.ops.clone(),
             mcp: std::sync::Arc::clone(&session.mcp),
             sandbox: std::sync::Arc::clone(&session.sandbox),
             renewals: ctx.renewals.clone(),
         }
     }
+
+    /// A blocked write stops the main task polling signals. Another runtime thread can
+    /// still hear them. Leave a single Ctrl+C to the normal turn and its cleanup.
+    async fn watch(self, mut interrupts: Interrupts, notify: oneshot::Sender<i32>) {
+        let code = tokio::select! {
+            code = signals::terminated() => code,
+            () = async {
+                interrupts.next().await;
+                interrupts.next().await;
+            } => i32::from(EXIT_INTERRUPTED),
+        };
+        if notify.send(code).is_ok() {
+            // The main task cancels this fallback as soon as it takes over.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.exit(code, None).await;
+        }
+    }
+
+    /// Do not write or flush here: the main task may hold either stream's lock.
+    async fn exit(&self, code: i32, wait: Option<&mut Interrupts>) -> ! {
+        signals::stop_engine(&self.ops).await;
+        self.mcp.kill_now();
+        self.sandbox.close();
+        if let Some(interrupts) = wait {
+            crate::mcp::last_renewals(&self.renewals, interrupts.next()).await;
+        }
+        std::process::exit(code);
+    }
 }
 
-/// A Ctrl+C that ends the run: leave without waiting for anything. Only the first press of the run
-/// lets a renewal of a sign-in end, until the next one.
+/// Only the first press of the run lets a renewal of a sign-in end, until the next one.
 async fn exit_now(leave: &Leave, interrupts: &mut Interrupts) -> ! {
-    // `process::exit` runs no destructors; the OS releases the session lock with the process,
-    // the MCP servers' process trees are killed here and the sandbox's session directory is
-    // removed.
-    leave.mcp.kill_now();
-    leave.sandbox.close();
-    let _ = std::io::stdout().flush();
-    eprintln!("\n{}", text::INTERRUPTED);
-    if interrupts.presses() == 1 {
-        crate::mcp::last_renewals(&leave.renewals, interrupts.next()).await;
+    let first = interrupts.presses() == 1;
+    if first {
+        let _ = writeln!(std::io::stderr(), "\n{}", text::INTERRUPTED);
     }
-    std::process::exit(i32::from(EXIT_INTERRUPTED));
+    leave
+        .exit(i32::from(EXIT_INTERRUPTED), first.then_some(interrupts))
+        .await
 }
 
 /// The prompt argument; `-`: all of the standard input.
