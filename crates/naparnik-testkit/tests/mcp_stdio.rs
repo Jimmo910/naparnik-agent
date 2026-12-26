@@ -336,6 +336,57 @@ async fn a_timeout_after_a_crash_restarts_the_server_on_the_next_call() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn concurrent_timeouts_report_the_lost_calls_and_allow_interrupting_a_probe() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let f = Fixture::new();
+    let mut config = f.server("t", &[]);
+    config.tool_timeout = Duration::from_secs(1);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    let ctx = f.ctx();
+    let interrupt = f.ctx();
+    // On Unix the sleeper keeps both pipes open, so the pings wait for replies.
+    let out = call(&manager, &ctx, "mcp__t__sleeper", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let sleeper = out.text.parse().unwrap();
+    let crash = async {
+        wait_until("both calls reached the server", || {
+            f.log("t").iter().filter(|s| *s == "call slow").count() == 2
+        })
+        .await;
+        call(&manager, &ctx, "mcp__t__crash", json!({})).await
+    };
+    let cancel = async {
+        // After the call deadline, halfway through the two-second ping.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        interrupt.cancel.cancel();
+    };
+    let (slow, interrupted, crash, ()) = tokio::join!(
+        call(&manager, &ctx, "mcp__t__slow", json!({"seconds": 30})),
+        call(&manager, &interrupt, "mcp__t__slow", json!({"seconds": 30})),
+        crash,
+        cancel,
+    );
+    for out in [slow, crash] {
+        assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+        assert!(out.text.contains("unknown"), "{}", out.text);
+        assert!(out.display.unwrap().contains("неизвестно"));
+    }
+    assert_eq!(
+        interrupted.status,
+        ToolOutcome::Error,
+        "{}",
+        interrupted.text
+    );
+    assert!(interrupted.text.contains("interrupted by the user"));
+    assert_eq!(manager.status()[0].state, McpServerState::Crashed);
+    wait_until("the sleeper is gone", || !alive(sleeper)).await;
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_server_behind_an_exited_launcher_survives_a_slow_call() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;

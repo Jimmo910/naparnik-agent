@@ -192,10 +192,10 @@ pub(crate) fn server_error(server: &str, status: u16) -> String {
 }
 
 /// The individual request lost its reply. The server may still be available for other calls.
-pub(crate) fn lost_reply(server: &str, why: &str) -> String {
+pub(crate) fn lost_reply(server: &str) -> String {
     format!(
         "{SERVER} {server} lost the connection during the call. Whether the call took effect is \
-         unknown. Check before repeating it. ({why})"
+         unknown. Check before repeating it."
     )
 }
 

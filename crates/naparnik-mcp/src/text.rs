@@ -141,10 +141,10 @@ pub(crate) fn server_error(server: &str, status: u16) -> String {
          Выполнен ли вызов, неизвестно. Перед повтором проверьте результат."
     )
 }
-pub(crate) fn lost_reply(server: &str, why: &str) -> String {
+pub(crate) fn lost_reply(server: &str) -> String {
     format!(
         "Связь с сервером MCP {server} прервалась во время вызова. Выполнен ли он, неизвестно. \
-         Перед повтором проверьте результат. ({why})"
+         Перед повтором проверьте результат."
     )
 }
 pub(crate) fn no_answer(server: &str, secs: u64) -> String {

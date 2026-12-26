@@ -43,22 +43,33 @@ impl Server {
         let peer = {
             let conn = self.conn.lock().await;
             match &*conn {
-                Conn::Live(live) if live.id == connection && self.child_exited() => live.peer(),
-                _ => return None,
+                Conn::Live(live) if live.id == connection => {
+                    if !self.child_exited() {
+                        return None;
+                    }
+                    live.peer()
+                }
+                _ => return Some(self.lost_reply()),
             }
         };
         // Release the connection lock before waiting. Even "method not found" is a reply.
         let ping = ClientRequest::PingRequest(PingRequest::default());
         let reply = tokio::time::timeout(PING_LIMIT, peer.send_request(ping)).await;
-        if matches!(reply, Ok(Ok(_) | Err(ServiceError::McpError(_)))) {
-            return None;
-        }
         let mut conn = self.conn.lock().await;
         if !matches!(&*conn, Conn::Live(live) if live.id == connection) {
+            return Some(self.lost_reply());
+        }
+        if matches!(reply, Ok(Ok(_) | Err(ServiceError::McpError(_)))) {
             return None;
         }
         self.mark_down(&mut conn);
         Some(self.call_lost())
+    }
+
+    /// Another call may already have restarted the server.
+    pub(crate) fn lost_reply(&self) -> (String, String) {
+        let name = self.name();
+        (model_text::lost_reply(name), text::lost_reply(name))
     }
 
     fn call_lost(&self) -> (String, String) {

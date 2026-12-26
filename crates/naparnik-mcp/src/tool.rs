@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use naparnik_core::config::McpTransport;
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
@@ -131,7 +132,7 @@ impl McpTool {
             let result = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return ToolOutput::error(model_text::CALL_CANCELLED),
-                () = sleep_until(over) => return self.timed_out(connection).await,
+                () = sleep_until(over) => return self.timed_out(connection, ctx).await,
                 result = peer.call_tool(params.clone()) => result,
             };
             let error = match result {
@@ -146,8 +147,13 @@ impl McpTool {
         ToolOutput::error(model).with_display(screen)
     }
 
-    async fn timed_out(&self, connection: usize) -> ToolOutput {
-        if let Some((model, screen)) = self.server.check_after_timeout(connection).await {
+    async fn timed_out(&self, connection: usize, ctx: &ToolContext) -> ToolOutput {
+        let lost = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return ToolOutput::error(model_text::CALL_CANCELLED),
+            lost = self.server.check_after_timeout(connection) => lost,
+        };
+        if let Some((model, screen)) = lost {
             return ToolOutput::timeout(model).with_display(screen);
         }
         ToolOutput::timeout(model_text::call_timeout(
@@ -164,8 +170,13 @@ impl McpTool {
         connection: usize,
         over: Instant,
     ) -> Option<ToolOutput> {
-        // The server replied before the connection changed. Its answer still stands.
-        if matches!(error, ServiceError::McpError(_)) {
+        if let ServiceError::McpError(reply) = error {
+            if matches!(self.server.config.transport, McpTransport::Http { .. })
+                && interrupted_stream(reply)
+            {
+                return Some(self.lost_reply(error));
+            }
+            // The server replied before the connection changed. Its answer still stands.
             return Some(self.failed(error));
         }
         match timeout_at(over, self.server.lost_sign_in(error, connection)).await {
@@ -185,13 +196,16 @@ impl McpTool {
         // An HTTP POST can fail on its own. A stdio connection may already have been replaced.
         Some(match error {
             ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
-                let name = self.server.name();
-                let why = self.server.said_within(error, MAX_ERROR_CHARS);
-                ToolOutput::error(model_text::lost_reply(name, &why))
-                    .with_display(text::lost_reply(name, &why))
+                self.lost_reply(error)
             }
             _ => self.failed(error),
         })
+    }
+
+    fn lost_reply(&self, error: &ServiceError) -> ToolOutput {
+        let (model, screen) = self.server.lost_reply();
+        let why = self.server.said_within(error, MAX_ERROR_CHARS);
+        ToolOutput::error(format!("{model} ({why})")).with_display(format!("{screen} ({why})"))
     }
 
     /// A POST can be refused or fail before it goes out. A gateway error still leaves
@@ -232,6 +246,18 @@ impl McpTool {
             self.server.said_within(error, MAX_ERROR_CHARS)
         ))
     }
+}
+
+/// rmcp 3.16.0 synthesizes these internal errors when an HTTP reply stream loses
+/// its session. The original POST may already have taken effect.
+fn interrupted_stream(reply: &rmcp::ErrorData) -> bool {
+    reply.code == rmcp::model::ErrorCode::INTERNAL_ERROR
+        && reply.data.is_none()
+        && matches!(
+            reply.message.as_ref(),
+            "Session expired (HTTP 404)"
+                | "streamable HTTP session was re-initialized before the response arrived"
+        )
 }
 
 fn http_cause(error: &ServiceError) -> Option<&StreamableHttpError<reqwest::Error>> {
@@ -369,6 +395,41 @@ mod tests {
         }
     }
 
+    async fn check_interrupted_streams(tool: &McpTool, connection: usize) {
+        use rmcp::ErrorData;
+
+        for message in [
+            "Session expired (HTTP 404)",
+            "streamable HTTP session was re-initialized before the response arrived",
+        ] {
+            let error = ServiceError::McpError(ErrorData::internal_error(message, None));
+            let out = tool
+                .call_error(&error, connection, tool.server.call_deadline())
+                .await
+                .unwrap();
+            assert!(out.text.contains(message), "{}", out.text);
+            assert!(out.text.contains("unknown"), "{}", out.text);
+            assert!(out.display.unwrap().contains("неизвестно"));
+
+            for reply in [
+                ErrorData::invalid_params(message, None),
+                ErrorData::internal_error(message, Some(serde_json::json!({}))),
+                ErrorData::internal_error(format!("{message} on the server"), None),
+            ] {
+                let out = tool
+                    .call_error(
+                        &ServiceError::McpError(reply),
+                        connection,
+                        tool.server.call_deadline(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(out.text.contains("call failed"), "{}", out.text);
+                assert!(!out.text.contains("unknown"), "{}", out.text);
+            }
+        }
+    }
+
     /// Delay handling the two errors until the connection that carried the calls is gone.
     #[tokio::test]
     async fn a_late_error_distinguishes_a_reply_from_a_lost_connection() {
@@ -412,6 +473,7 @@ mod tests {
         let tool = McpTool::new(Arc::clone(server), &remote);
         let (_, old) = server.peer().await.unwrap();
         check_unsent_calls(&tool, old).await;
+        check_interrupted_streams(&tool, old).await;
         let reply = ServiceError::McpError(rmcp::ErrorData::invalid_params("missing text", None));
         server.signed_out().await;
         let out = tool
