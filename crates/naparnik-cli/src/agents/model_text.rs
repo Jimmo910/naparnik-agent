@@ -339,6 +339,9 @@ pub(super) fn no_patch(known: &[String]) -> String {
 }
 
 pub(super) const ALREADY_APPLIED: &str = "this patch is already applied";
+pub(super) const CLOSING: &str = "the session is closing, the patch was not applied";
+pub(super) const BUSY: &str = "a previous patch is still running, wait for its result";
+pub(super) const DAMAGED: &str = "the saved patch is damaged or has changed, nothing was applied";
 
 pub(super) fn file_denied(file: &str, why: &str) -> String {
     format!("nothing was changed: {file}: {why}")

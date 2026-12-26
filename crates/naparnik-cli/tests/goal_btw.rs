@@ -164,7 +164,11 @@ fn a_goal_goes_on_after_an_unclear_turn_until_it_is_met() {
     }
     let sent = messages(&server);
     assert!(sent[0]["tools"].to_string().contains("\"goal_check\""));
-    assert!(content(&sent[0]).contains("тесты проходят\n\n[This is a goal: "));
+    assert!(
+        content(&sent[0]).matches("тесты проходят").count() == 1
+            && content(&sent[0])
+                .contains("/goal тесты проходят\n\n[naparnik command]\n[This is a goal: ")
+    );
     assert!(content(&sent[1]).contains("ended without goal_check"));
 }
 

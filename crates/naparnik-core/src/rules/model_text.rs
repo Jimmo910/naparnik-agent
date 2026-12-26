@@ -36,6 +36,14 @@ pub(super) fn updated(files: &[String]) -> String {
     format!("{UPDATED}\n{}", files.join("\n\n"))
 }
 
+/// The numbered output already contains the entire instruction file.
+pub(super) fn read_reference(last: usize) -> String {
+    if last == 1 {
+        return "[Apply line 1 of the output above to this directory.]".to_owned();
+    }
+    format!("[Apply lines 1-{last} of the output above to this directory.]")
+}
+
 /// Added to the result of a call. `files`: with their headers.
 pub(super) fn below(files: &str) -> String {
     format!(

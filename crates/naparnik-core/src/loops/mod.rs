@@ -141,15 +141,19 @@ impl Run {
     /// `.workmate` command or skill). With an instruction block it starts with the typed line,
     /// which names the session ([`crate::prompts`]).
     pub fn message_with(&self, text: &str) -> String {
-        if let Some(check) = &self.goal {
-            let sent = model_text::goal_message(text, self.run, check);
-            crate::prompts::request(&format!("/goal {}", self.task), &sent)
+        let (command, instruction) = if let Some(check) = &self.goal {
+            ("goal", model_text::goal_message(self.run, check))
         } else if self.self_paced {
-            let sent = model_text::self_paced_message(text, self.run);
-            crate::prompts::request(&format!("/loop {}", self.task), &sent)
+            ("loop", model_text::self_paced_message(self.run))
         } else {
-            text.to_owned()
-        }
+            return text.to_owned();
+        };
+        let sent = if text == self.task {
+            instruction
+        } else {
+            format!("{text}\n\n{instruction}")
+        };
+        crate::prompts::request(&format!("/{command} {}", self.task), &sent)
     }
 
     /// `[цикл N, повтор K]` or `[цель, ход K]`, shown before the task in the transcript.

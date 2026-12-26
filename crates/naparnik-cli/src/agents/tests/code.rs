@@ -13,6 +13,7 @@ use super::*;
 
 mod current_roots;
 mod leftovers;
+mod patches;
 
 /// A session id without a journal.
 pub(super) const SESSION: &str = "20260101T000000Z-aaaaaa";
@@ -151,7 +152,7 @@ impl Session {
 
     /// No copy is left, on disk or in the repository.
     pub(super) async fn no_copies(&self) {
-        let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
+        let settled = tokio::time::timeout(WAIT, self.agents.wait_agents()).await;
         settled.expect("the agents did not settle");
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
         assert_eq!(copies(self.tmp.path()), 0);
@@ -1046,6 +1047,17 @@ async fn a_possible_move_is_reported_with_the_patch_and_after_apply() {
     assert!(!session.root().join("src/b.rs").exists());
     assert_eq!(session.file("src/new.rs"), "work\n");
     assert!(copy.with_extension("unsaved").is_file());
+    let metadata = std::fs::read(dir.join("agent-1.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+    let path = dir.join("agent-1.patch");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(record["applied"], true);
+    assert_eq!(record["bytes"], bytes.len());
+    assert_eq!(record["sha256"], patch_hash(&path, &bytes).unwrap());
+    assert_eq!(
+        record["ignored"]["moves"],
+        json!([["src/b.rs", "build/b.js"]])
+    );
     session.op(Op::Shutdown);
     session.engine.task.await.unwrap();
     sweep_once(&dir, true).await;

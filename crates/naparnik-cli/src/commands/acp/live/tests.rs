@@ -55,5 +55,39 @@ async fn a_turn_that_begins_after_its_cancel_is_stopped_and_gets_no_consent() {
     };
     assert_eq!(sent.try_recv().unwrap(), refusal);
     assert!(live.asked.is_none());
-    live.finish().await;
+    live.finish(std::io::sink()).await;
+}
+
+#[tokio::test]
+async fn closing_between_turns_logs_only_the_undelivered_patch_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("project")).unwrap();
+    let ctx = Context::fixture(&root, "https://example.invalid", "fake-key-acp").unwrap();
+    let session = session::start(&ctx, SETUP, Source::New { journal: false }, Mcp::Start)
+        .await
+        .unwrap();
+    let (out, _written) = unbounded_channel();
+    let mut live = Live::new(Rc::new(Peer::new(out)), ctx, session);
+    live.turn = Some(Turn {
+        request: json!(1),
+        cancelled: true,
+        compacting: false,
+    });
+    live.note("already sent".into());
+    live.event(Event::TurnInterrupted);
+    live.event(Event::Warning {
+        message: "патч agent-1 применён не полностью\x1b[31m".into(),
+    });
+    let mut log = Vec::new();
+    live.finish(&mut log).await;
+    let logged = String::from_utf8(log).unwrap();
+    assert_eq!(
+        logged
+            .matches("Предупреждение: патч agent-1 применён не полностью")
+            .count(),
+        1
+    );
+    assert!(!logged.contains("already sent"));
+    assert!(!logged.contains('\x1b'));
 }

@@ -5376,7 +5376,13 @@ fn repl_self_paced_loop_uses_loop_next_and_loop_stop() {
     let sent = server.received()[created_at(&server) + 1].json();
     let content = sent["content"].as_str().unwrap();
     assert!(
-        content.ends_with("проверь сборку\n\n[This task runs in a loop, run 1. Before you end the turn, call loop_next(delay_seconds, reason) to be woken again in delay_seconds seconds (60 to 3600), or loop_stop(reason) to end the loop. If you call neither, the loop stops.]"),
+        content.matches("проверь сборку").count() == 1
+            && content.ends_with(
+                "/loop проверь сборку\n\n[naparnik command]\n\
+                 [This task runs in a loop, run 1. Before you end the turn, call \
+                 loop_next(delay_seconds, reason) to be woken again in delay_seconds seconds (60 to 3600), \
+                 or loop_stop(reason) to end the loop. If you call neither, the loop stops.]"
+            ),
         "{content}"
     );
     let tools = sent["tools"].to_string();

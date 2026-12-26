@@ -284,6 +284,22 @@ pub(super) fn untracked(count: usize, files: &[String]) -> String {
 
 pub(super) const NO_PATCH: &str = "такого патча нет";
 pub(super) const ALREADY_APPLIED: &str = "этот патч уже применён";
+pub(super) const CLOSING: &str = "сеанс завершается, патч не применён";
+pub(super) const BUSY: &str = "дождитесь результата предыдущего патча и повторите попытку";
+pub(crate) const PATCH_RUNNING: &str = "Ход прерван, но git ещё работает с патчем агента. \
+     Дождитесь результата, прежде чем менять файлы.";
+pub(super) const WAIT_FOR_PATCH: &str = "git ещё работает с патчем агента, дождитесь результата.";
+pub(super) const DAMAGED: &str =
+    "файл патча повреждён или изменился после сохранения. Напарник не менял файлы проекта.";
+
+pub(super) fn patches_left(dir: &Path) -> String {
+    format!(
+        "У сеанса нет журнала. Напарник сохранил патчи агентов в каталоге {}. \
+         Проверьте патчи и примените нужные командой git apply. \
+         Если в каталоге нет нужных файлов, его можно удалить.",
+        dir.display()
+    )
+}
 
 /// The reason of the question about a patch from another project.
 pub(super) fn made_elsewhere(project: &Path) -> String {
@@ -304,8 +320,16 @@ pub(super) fn conflict(why: &str) -> String {
     format!("конфликт, ничего не изменено:\n{why}")
 }
 
+pub(super) fn patch_warning(agent: &str, message: &str) -> String {
+    format!("Патч {agent}: {message}")
+}
+
+pub(super) fn agent_warning(agent: &str, message: &str) -> String {
+    format!("{agent}: {message}")
+}
+
 pub(super) fn partly_applied(why: &str) -> String {
-    format!("патч применён не полностью, проверьте файлы:\n{why}")
+    format!("патч применён не полностью. Проверьте файлы.\n{why}")
 }
 
 pub(super) fn unknown_state(error: &Error, files: &str) -> String {
