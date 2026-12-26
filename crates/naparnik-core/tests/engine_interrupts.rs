@@ -16,6 +16,7 @@ use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
 
 /// Refusals go to the model in English; the screen shows them in Russian.
 const INTERRUPTED: &str = "Interrupted by the user";
+const NOT_STARTED: &str = "The call was not run because the turn was interrupted";
 const INTERRUPTED_SCREEN: &str = "Прервано пользователем";
 const RETRY_WARNING: &str = "сервер не подтвердил приём результатов. Перед следующим сообщением \
                              Напарник отправит их ещё раз";
@@ -571,7 +572,7 @@ async fn interrupt_while_waiting_for_an_approval_closes_the_calls() {
             "c1",
             "edit_file",
             "rejected",
-            Some(INTERRUPTED),
+            Some(NOT_STARTED),
         ))
         .always_budget(Ok(budget()));
     let log = Log::default();
@@ -587,7 +588,7 @@ async fn interrupt_while_waiting_for_an_approval_closes_the_calls() {
         h.sent()[1],
         tool_msg(
             "a1",
-            vec![result("c1", ToolStatus::Rejected, Some(INTERRUPTED))]
+            vec![result("c1", ToolStatus::Rejected, Some(NOT_STARTED))]
         )
         .without_generation()
     );
@@ -811,7 +812,7 @@ async fn interrupt_during_a_slow_preview_stops_the_turn_at_once() {
             "c1",
             "edit_file",
             "rejected",
-            Some(INTERRUPTED),
+            Some(NOT_STARTED),
         ))
         .always_budget(Ok(budget()));
     let log = Log::default();
@@ -842,5 +843,13 @@ async fn interrupt_during_a_slow_preview_stops_the_turn_at_once() {
         "{events:?}"
     );
     drop(release);
+    assert_eq!(
+        h.sent()[1],
+        tool_msg(
+            "a1",
+            vec![result("c1", ToolStatus::Rejected, Some(NOT_STARTED))]
+        )
+        .without_generation()
+    );
     h.finish().await;
 }

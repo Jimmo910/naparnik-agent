@@ -199,6 +199,40 @@ async fn refusals_and_server_approvals_are_never_replayed_as_completed_commands(
 }
 
 #[tokio::test]
+async fn an_old_closing_before_new_input_cannot_erase_an_earlier_approval() {
+    let closed = "Вызов не выполнен: пользователь отправил новое сообщение";
+    let limit = "Ход остановлен: достигнут предел серверных инструментов \
+        подряд без подтверждения, пользователь не разрешил продолжать";
+    for (accepted, reason, unknown) in [
+        (true, closed, true),
+        (false, closed, false),
+        (true, limit, false),
+    ] {
+        let resume = saved(true, |w| {
+            w.event(&started()).unwrap();
+            if accepted {
+                w.event(&finished(CallStatus::Accepted)).unwrap();
+            }
+            w.event(&Event::ToolCallFinished {
+                call_id: "c1".into(),
+                status: CallStatus::Rejected,
+                output_preview: reason.into(),
+                missing: false,
+            })
+            .unwrap();
+        });
+        let sent = first_input(resume, Some("rejected"), false).await;
+        let OutgoingContent::ToolResults(results) = &sent[0].content else {
+            panic!("expected tool results")
+        };
+        assert_eq!(results[0].status, ToolStatus::Rejected);
+        let text = results[0].content.as_deref().unwrap();
+        assert_eq!(text.contains("unknown whether"), unknown);
+        assert_eq!(text.contains("was not run"), !unknown);
+    }
+}
+
+#[tokio::test]
 async fn a_start_without_a_finish_leaves_execution_uncertain() {
     let resume = saved(true, |w| w.event(&started()).unwrap());
     let sent = first_input(resume, Some("rejected"), false).await;

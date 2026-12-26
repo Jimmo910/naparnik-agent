@@ -165,6 +165,7 @@ impl ResumeState {
     fn restore_results(&mut self, records: &[JournalRecord]) {
         let mut latest = HashMap::new();
         let mut started = HashSet::new();
+        let mut accepted = HashSet::new();
         for record in records.iter().rev() {
             let JournalRecord::Event { event, .. } = record else {
                 continue;
@@ -187,7 +188,12 @@ impl ResumeState {
                     started.insert(call_id);
                     latest.entry(call_id).or_insert(event);
                 }
-                Event::ToolCallFinished { call_id, .. } => {
+                Event::ToolCallFinished {
+                    call_id, status, ..
+                } => {
+                    if *status == CallStatus::Accepted {
+                        accepted.insert(call_id);
+                    }
                     latest.entry(call_id).or_insert(event);
                 }
                 _ => {}
@@ -197,8 +203,12 @@ impl ResumeState {
             let Some(event) = latest.get(&call.id) else {
                 continue;
             };
-            self.context
-                .restore_result(&call.id, event, started.contains(&call.id));
+            self.context.restore_result(
+                &call.id,
+                event,
+                started.contains(&call.id),
+                accepted.contains(&call.id),
+            );
         }
     }
 }
@@ -222,7 +232,7 @@ fn resets_context(record: &JournalRecord) -> bool {
 }
 
 impl ResumeContext {
-    fn restore_result(&mut self, id: &str, event: &Event, started: bool) {
+    fn restore_result(&mut self, id: &str, event: &Event, started: bool, accepted: bool) {
         let mut unknown = || {
             self.uncertain.insert(id.to_owned());
             (ToolStatus::Rejected, model_text::UNKNOWN_CALL.to_owned())
@@ -241,7 +251,11 @@ impl ResumeContext {
                     CallStatus::Timeout => finished(ToolStatus::Timeout),
                     // The service may have acted on the approval before sending headers.
                     CallStatus::Accepted => unknown(),
-                    CallStatus::Rejected if started && output_preview == text::INTERRUPTED => {
+                    // Older journals could overwrite a sent approval before the next input.
+                    CallStatus::Rejected
+                        if (started && output_preview == text::INTERRUPTED)
+                            || (accepted && output_preview == text::CLOSED_BEFORE_INPUT) =>
+                    {
                         unknown()
                     }
                     CallStatus::Rejected => return,

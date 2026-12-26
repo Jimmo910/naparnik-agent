@@ -10,8 +10,8 @@ use std::time::Duration;
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry};
 use naparnik_api::{ApiError, OutgoingContent, OutgoingMessage, ToolContent, ToolStatus};
 use naparnik_core::config::PermissionMode;
-use naparnik_core::engine::{Engine, ResumeState};
-use naparnik_core::protocol::{Event, Op, Risk};
+use naparnik_core::engine::{Engine, MAX_PARALLEL_READS, ResumeState};
+use naparnik_core::protocol::{Decision, Event, Op, Risk};
 use naparnik_core::rewind::{Place, Request};
 use naparnik_core::session::{JournalWriter, SessionMeta, read_journal};
 use naparnik_core::tool::ToolRegistry;
@@ -196,43 +196,52 @@ async fn a_refused_closing_of_a_started_call_keeps_execution_uncertain() {
     h.finish().await;
 }
 
+fn results_of(message: &OutgoingMessage) -> &[ToolContent] {
+    let OutgoingContent::ToolResults(results) = &message.content else {
+        panic!("expected tool results")
+    };
+    results
+}
+
+async fn resumed_closing(path: &Path) -> (Vec<ToolContent>, String) {
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send_err(refused(422))
+        .expect_send(answer("a1"));
+    let h = resume(snapshot(path), script, None).await;
+    let [closing, input]: [OutgoingMessage; 2] = h.sent().try_into().unwrap();
+    h.finish().await;
+    assert!(closing.no_generate);
+    (results_of(&closing).to_vec(), question(&input).to_owned())
+}
+
 async fn stopped_commands(calls: &[(&str, &str, &str)], quit: bool) -> Vec<ToolContent> {
     let dir = tempfile::tempdir().unwrap();
     let script = with_calls(calls);
     script.expect_send_err(refused(500));
     let log = Log::default();
     let command = FakeTool::new("run_command", Risk::Execute, &log).hanging();
-    // Defer the second decision so it has no ToolCallStarted when the first is stopped.
-    let mut later = FakeTool::new("later", Risk::Edit, &log);
-    later.waits_for_earlier = true;
-    let tools = registry(vec![command, later]);
+    let tools = registry(vec![command]);
     let (mut h, path) = start_with_tools(dir.path(), script, PermissionMode::FullAuto, tools).await;
     log.wait_for("start run_command slow").await;
     if !quit {
         h.send(Op::Interrupt);
         assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+        let sent = h.sent();
+        for queued in &results_of(&sent[1])[1..] {
+            assert!(queued.content.as_deref().unwrap().contains("was not run"));
+        }
     }
     h.finish().await;
     assert_eq!(log.lines(), ["start run_command slow"]);
 
-    let script = ScriptedBackend::new();
-    script
-        .expect_get_conversation(Ok(()))
-        .expect_send_err(refused(422))
-        .expect_send(answer("a1"));
-    let h = resume(snapshot(&path), script, None).await;
-    let [closing, input]: [OutgoingMessage; 2] = h.sent().try_into().unwrap();
-    h.finish().await;
-    assert!(closing.no_generate);
-    let OutgoingContent::ToolResults(results) = closing.content else {
-        panic!("expected a closing")
-    };
+    let (results, note) = resumed_closing(&path).await;
     assert_eq!(results.len(), calls.len());
     assert_eq!(results[0].tool_call_id, "c1");
     assert_eq!(results[0].status, ToolStatus::Rejected);
     let text = results[0].content.as_deref().unwrap();
     assert!(text.contains("unknown whether") && !text.contains("was not run"));
-    let note = question(&input);
     assert!(note.contains("unknown whether") && note.contains("run_command \"slow\" (c1)"));
     assert!(!note.contains("(c2)"));
     results
@@ -249,11 +258,138 @@ async fn a_command_stopped_before_a_failed_closing_has_an_unknown_outcome_on_res
 
 #[tokio::test]
 async fn only_the_unstarted_call_is_reported_as_not_run_after_an_interrupt() {
-    let results = stopped_commands(&[SLOW, ("c2", "later", "{}")], false).await;
+    let queued = ("c2", "run_command", r#"{"command":"queued"}"#);
+    let results = stopped_commands(&[SLOW, queued], false).await;
     assert_eq!(results[1].tool_call_id, "c2");
     assert_eq!(results[1].status, ToolStatus::Rejected);
     let text = results[1].content.as_deref().unwrap();
     assert!(text.contains("was not run") && !text.contains("unknown whether"));
+}
+
+#[tokio::test]
+async fn a_server_approval_queued_behind_a_command_was_never_sent() {
+    let results = stopped_commands(&[SLOW, ("c2", "RenameChat", "{}")], false).await;
+    assert_eq!(results[1].status, ToolStatus::Rejected);
+    let text = results[1].content.as_deref().unwrap();
+    assert!(text.contains("was not run") && !text.contains("unknown whether"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupting_an_approval_send_after_the_first_attempt_keeps_it_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = with_calls(&[("c1", "RenameChat", "{}")]);
+    script
+        .expect_send_err(refused(409))
+        .expect_send_err(refused(500));
+    let (mut h, path) = start(dir.path(), script).await;
+    // Stop while waiting for the retry, before the send returns a stream.
+    h.until(|e| matches!(e, Event::ToolCallFinished { .. }))
+        .await;
+    assert_eq!(results_of(&h.sent()[1])[0].status, ToolStatus::Accepted);
+    h.send(Op::Interrupt);
+    assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+    h.finish().await;
+    let (results, _) = resumed_closing(&path).await;
+    let text = results[0].content.as_deref().unwrap();
+    assert!(text.contains("unknown whether") && !text.contains("was not run"));
+}
+
+#[tokio::test]
+async fn leaving_the_permission_question_does_not_start_the_command() {
+    let escape = Op::Approval {
+        request_id: 1,
+        decision: Decision::Deny { comment: None },
+    };
+    for stop in [escape, Op::Interrupt, Op::Shutdown] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = with_calls(&[SLOW]);
+        script.expect_send_err(refused(500));
+        let log = Log::default();
+        let tools = registry(vec![FakeTool::new("run_command", Risk::Execute, &log)]);
+        let (mut h, path) = start_with_tools(dir.path(), script, PermissionMode::Ask, tools).await;
+        let events = h
+            .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+        assert_eq!(Harness::request_id(&events), 1);
+        // Esc in the full-screen dialog denies the call. Ctrl+C interrupts the turn.
+        if !matches!(stop, Op::Shutdown) {
+            let denied = matches!(stop, Op::Approval { .. });
+            h.send(stop);
+            h.turn().await;
+            let sent = h.sent();
+            let result = &results_of(&sent[1])[0];
+            assert_eq!(result.status, ToolStatus::Rejected);
+            let text = result.content.as_deref().unwrap();
+            let expected = if denied {
+                "user refused"
+            } else {
+                "was not run"
+            };
+            assert!(text.contains(expected), "{text}");
+        }
+        h.finish().await;
+        assert!(log.lines().is_empty());
+        let (results, note) = resumed_closing(&path).await;
+        assert_eq!(results[0].status, ToolStatus::Rejected);
+        let text = results[0].content.as_deref().unwrap();
+        assert!(text.contains("was not run") && !text.contains("unknown whether"));
+        assert!(!note.contains("(c1)"));
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_parallel_batch_leaves_queued_reads_unstarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids: Vec<_> = (0..=MAX_PARALLEL_READS)
+        .map(|i| format!("read-{i}"))
+        .collect();
+    let calls: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), "read_file", "{}"))
+        .collect();
+    let script = with_calls(&calls);
+    script.expect_send_err(refused(500));
+    let log = Log::default();
+    let read = FakeTool::new("read_file", Risk::ReadOnly, &log).hanging();
+    let tools = registry(vec![read]);
+    let (mut h, path) = start_with_tools(dir.path(), script, PermissionMode::Ask, tools).await;
+    log.wait_for("start read_file ").await;
+    h.send(Op::Interrupt);
+    h.turn().await;
+    h.finish().await;
+    assert_eq!(log.lines().len(), MAX_PARALLEL_READS);
+    let (results, _) = resumed_closing(&path).await;
+    for result in &results[..MAX_PARALLEL_READS] {
+        let text = result.content.as_deref().unwrap();
+        assert!(text.contains("unknown whether") && !text.contains("was not run"));
+    }
+    let queued = &results[MAX_PARALLEL_READS];
+    assert!(queued.content.as_deref().unwrap().contains("was not run"));
+}
+
+#[tokio::test]
+async fn a_failed_closing_after_a_failed_server_approval_keeps_the_outcome_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = with_calls(&[("c1", "RenameChat", "{}")]);
+    script
+        .expect_send_err(refused(500))
+        .expect_send_err(refused(500));
+    let (mut h, path) = start(dir.path(), script).await;
+    h.turn().await;
+    h.input("again");
+    h.turn().await;
+    let sent = h.sent();
+    assert_eq!(results_of(&sent[1])[0].status, ToolStatus::Accepted);
+    assert!(sent[2].no_generate);
+    let retry = &results_of(&sent[2])[0];
+    assert_eq!(retry.status, ToolStatus::Rejected);
+    let text = retry.content.as_deref().unwrap();
+    assert!(text.contains("unknown whether") && !text.contains("was not run"));
+    h.finish().await;
+    let (results, note) = resumed_closing(&path).await;
+    assert_eq!(results[0].status, ToolStatus::Rejected);
+    assert_eq!(&results[0], retry);
+    assert!(note.contains("unknown whether") && note.contains("(c1)"));
 }
 
 #[tokio::test]

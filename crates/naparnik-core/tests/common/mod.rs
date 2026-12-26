@@ -225,7 +225,6 @@ pub struct FakeTool {
     pub output: String,
     pub delay: Duration,
     pub hang: bool,
-    pub waits_for_earlier: bool,
     pub log: Log,
     /// What [`Tool::preview`] returns.
     pub preview: Option<String>,
@@ -242,7 +241,6 @@ impl FakeTool {
             output: format!("{name} done"),
             delay: Duration::ZERO,
             hang: false,
-            waits_for_earlier: false,
             log: log.clone(),
             preview: None,
             preview_gate: None,
@@ -280,10 +278,6 @@ impl Tool for FakeTool {
 
     fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
         self.risk
-    }
-
-    fn waits_for_earlier(&self, _: &Value, _: &ToolContext) -> bool {
-        self.waits_for_earlier
     }
 
     fn summary(&self, args: &Value, _: &ToolContext) -> String {

@@ -401,8 +401,8 @@ pub(crate) const UNSANDBOXED_NON_INTERACTIVE: &str = "Run without a user interfa
 pub(crate) const RESUMED_NOTE: &str =
     "The session was resumed: read files again before you edit them.";
 
-pub(crate) const UNKNOWN_CALL: &str = "It is unknown whether this call ran before the session \
-     stopped. Check the current state before repeating it.";
+pub(crate) const UNKNOWN_CALL: &str =
+    "It is unknown whether this call ran. Check the current state before repeating it.";
 
 pub(crate) fn finished_call(preview: &str) -> String {
     format!(
@@ -456,6 +456,7 @@ pub(crate) fn plan_note(explanation: Option<&str>, items: &[crate::protocol::Pla
 
 // ---- Results of refused and closed calls (`refusal.rs`, `engine.rs`).
 pub(crate) const INTERRUPTED: &str = "Interrupted by the user";
+pub(crate) const NOT_STARTED: &str = "The call was not run because the turn was interrupted";
 pub(crate) const PLAN_LEFT: &str =
     "The user did not approve the plan and stopped the turn. The mode is still plan";
 pub(crate) const NON_INTERACTIVE: &str =
