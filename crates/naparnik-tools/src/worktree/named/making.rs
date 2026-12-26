@@ -113,12 +113,28 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
     let dir = tempfile::tempdir()?;
     git.index = Some(dir.path().join("index"));
     git.run(&["read-tree", "HEAD"]).await?;
-    let args = [
-        // A user's chmod is work even if the repository normally ignores it.
-        #[cfg(unix)]
-        "-c",
-        #[cfg(unix)]
-        "core.filemode=true",
+    matches_index(&git).await
+}
+
+#[cfg(unix)]
+fn tracks_modes(root: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Git creates the worktree registration file with a regular file mode.
+    let registration = root.join(".git").symlink_metadata()?;
+    Ok(registration.permissions().mode() & 0o100 == 0)
+}
+
+async fn matches_index(git: &Git<'_>) -> Result<bool> {
+    #[cfg(unix)]
+    let compare_modes = tracks_modes(&git.root)?;
+    #[cfg(not(unix))]
+    let compare_modes = false;
+    let mut args = vec!["-c", "status.showStash=false"];
+    if compare_modes {
+        args.extend(["-c", "core.filemode=true"]);
+    }
+    args.extend([
         "status",
         "--porcelain=v2",
         "-z",
@@ -126,16 +142,16 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
         "--untracked-files=all",
         "--ignored",
         "--ignore-submodules=dirty",
-    ];
+    ]);
     let found = git.walk(&args).await?;
     for entry in fields(&found) {
         if entry.starts_with(b"1 .D ") {
             continue;
         }
-        let Some(path) = modified_file(entry) else {
+        let Some(path) = modified_file(entry, compare_modes) else {
             return Ok(false);
         };
-        if !matches_checkout(&git, utf8(path)?).await? {
+        if !matches_checkout(git, utf8(path)?).await? {
             return Ok(false);
         }
     }
@@ -144,12 +160,12 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
 
 /// Ordinary porcelain v2 record after XY: sub, mH, mI, mW, hH, hI, path.
 /// Only a content change can be the prefix of an interrupted checkout.
-fn modified_file(entry: &[u8]) -> Option<&[u8]> {
+fn modified_file(entry: &[u8], compare_modes: bool) -> Option<&[u8]> {
     let fields = entry.strip_prefix(b"1 .M ")?;
     let mut parts = fields.splitn(7, |&b| b == b' ');
     let index_mode = parts.nth(2)?;
     let worktree_mode = parts.next()?;
-    if cfg!(unix) && index_mode != worktree_mode {
+    if compare_modes && index_mode != worktree_mode {
         return None;
     }
     parts.nth(2)

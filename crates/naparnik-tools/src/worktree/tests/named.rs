@@ -599,6 +599,37 @@ async fn a_checkout_interrupted_mid_file_frees_the_name() {
     }
 }
 
+#[tokio::test]
+async fn a_checkout_can_restart_with_stash_counts_enabled() {
+    let repo = Repo::new();
+    git(&repo.root, &["config", "status.showStash", "true"]);
+    fs::write(repo.root.join("other"), "saved\n").unwrap();
+    git(&repo.root, &["stash", "push", "-q"]);
+    let stash = repo.commit("refs/stash");
+    let (root, mark) = repo.half_made();
+    let copy = repo.named(&repo.root).await;
+    assert!(!copy.exists() && !mark.exists());
+    assert!(root.join("src dir/code").is_file());
+    assert_eq!(repo.commit("refs/stash"), stash);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkout_can_restart_with_uniform_file_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    git(&repo.root, &["config", "core.filemode", "true"]);
+    let (root, mark) = repo.half_made();
+    for name in [".git", "other"] {
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let copy = repo.named(&repo.root).await;
+    assert!(!copy.exists() && !mark.exists());
+    assert_eq!(fs::read(root.join("other")).unwrap(), b"original\n");
+    assert!(root.join("src dir/code").is_file());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn changing_only_the_execute_bit_keeps_the_unfinished_copy() {

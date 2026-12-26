@@ -66,9 +66,9 @@ fn refused(error: &Error) -> anyhow::Error {
     anyhow!(text::no_copy(error))
 }
 
-fn creation_error(error: &Error, root: &Path) -> anyhow::Error {
+fn creation_error(error: &Error, root: &Path, name: &str) -> anyhow::Error {
     if matches!(error, Error::Cancelled) && root.is_dir() {
-        return anyhow!(text::interrupted(root));
+        return anyhow!(text::interrupted(root, name));
     }
     refused(error)
 }
@@ -196,7 +196,7 @@ impl SessionCopy {
         if let Some(commit) = tree
             .make_with_report(signals::pressed(None))
             .await
-            .map_err(|e| creation_error(&e, tree.root()))?
+            .map_err(|e| creation_error(&e, tree.root(), &name))?
         {
             eprintln!("{}", text::reused(tree.branch(), &commit));
         }

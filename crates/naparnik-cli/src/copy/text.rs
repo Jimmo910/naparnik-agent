@@ -277,10 +277,10 @@ pub(super) fn making(root: &Path, branch: &str) -> String {
     format!("Создаю рабочую копию {} на ветке {branch}", shown(root))
 }
 
-pub(super) fn interrupted(root: &Path) -> String {
+pub(super) fn interrupted(root: &Path, name: &str) -> String {
     format!(
         "Создание рабочей копии прервано. Напарник оставил каталог {} и отметку о начале копирования. \
-         При следующем запуске с тем же именем Напарник снова проверит файлы.",
+         При запуске с тем же именем Напарник снова проверит файлы.\nnaparnik --worktree {name}",
         shown(root)
     )
 }
