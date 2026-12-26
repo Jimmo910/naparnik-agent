@@ -19,6 +19,7 @@ impl State {
         self.conversation = None;
         self.leaf = None;
         self.pending = None;
+        self.steer.refused.clear();
         self.preamble_due = true;
         self.refresh_note = None;
         self.last_usage = None;

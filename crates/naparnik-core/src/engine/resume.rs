@@ -1,6 +1,6 @@
 //! Where a resumed session goes on ([`ResumeState`]) and how the engine takes it over.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +8,9 @@ use naparnik_api::{ApiError, ErrorKind, ToolCall, ToolContent, ToolStatus};
 
 use super::{CompactHold, Pending, State, title};
 use crate::protocol::{CallStatus, Event, Op, PlanItem};
-use crate::session::{Journal, JournalRecord, PendingCall, SessionState, StoppedAt};
+use crate::session::{
+    Journal, JournalRecord, PendingCall, SessionState, StoppedAt, UnconfirmedCall,
+};
 use crate::{model_text, text};
 
 /// Where a resumed session continues (from the last state line of its journal).
@@ -41,10 +43,22 @@ pub struct ResumeState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResumeContext {
     done: HashMap<String, ToolContent>,
+    uncertain: HashSet<String>,
+    arguments: HashMap<String, String>,
+    refused: Vec<UnconfirmedCall>,
     last_plan: Option<(Option<String>, Vec<PlanItem>)>,
     /// Context size before the last compaction and the measurements to replay after it.
     compact_from: Option<u64>,
     after_compact: Vec<(u64, u64)>,
+}
+
+impl From<&ToolCall> for PendingCall {
+    fn from(call: &ToolCall) -> Self {
+        Self {
+            id: call.id.clone(),
+            name: call.name.clone(),
+        }
+    }
 }
 
 impl ResumeState {
@@ -64,6 +78,7 @@ impl ResumeState {
             conversation_uuid: Some(self.conversation_uuid.clone()),
             leaf_uuid: self.leaf_uuid.clone(),
             pending_calls: self.pending_calls.clone(),
+            unconfirmed_calls: self.context.refused.clone(),
             preamble_due: self.preamble_due,
             mode: current.policy.mode(),
             title: title.clone(),
@@ -78,7 +93,10 @@ impl ResumeState {
             conversation_uuid: state.conversation_uuid.clone()?,
             leaf_uuid: state.leaf_uuid.clone(),
             pending_calls: state.pending_calls.clone(),
-            context: ResumeContext::default(),
+            context: ResumeContext {
+                refused: state.unconfirmed_calls.clone(),
+                ..ResumeContext::default()
+            },
             preamble_due: state.preamble_due,
             last_usage: None,
             title: state.title.clone(),
@@ -150,10 +168,17 @@ impl ResumeState {
                 continue;
             };
             match event {
-                Event::AssistantMessage { uuid, .. } => {
+                Event::AssistantMessage {
+                    uuid, tool_calls, ..
+                } => {
                     if Some(uuid) != self.leaf_uuid.as_ref() {
                         return;
                     }
+                    // Preserve the path or command if the closing itself is refused.
+                    self.context.arguments = tool_calls
+                        .iter()
+                        .map(|call| (call.id.clone(), call.arguments.clone()))
+                        .collect();
                     break;
                 }
                 Event::ToolCallStarted { call_id, .. }
@@ -164,10 +189,13 @@ impl ResumeState {
             }
         }
         for call in &self.pending_calls {
-            if let Some(result) = latest
-                .get(&call.id)
-                .and_then(|e| restored_result(&call.id, e))
-            {
+            let Some(event) = latest.get(&call.id) else {
+                continue;
+            };
+            if matches!(event, Event::ToolCallStarted { .. }) {
+                self.context.uncertain.insert(call.id.clone());
+            }
+            if let Some(result) = restored_result(&call.id, event) {
                 self.context.done.insert(call.id.clone(), result);
             }
         }
@@ -268,7 +296,7 @@ impl State {
     }
 
     pub(super) fn apply_resume(&mut self, warning: Option<ApiError>) -> Option<Event> {
-        let resume = self.config.resume.take()?;
+        let mut resume = self.config.resume.take()?;
         self.pending = match &resume.leaf_uuid {
             Some(leaf) if !resume.pending_calls.is_empty() => Some(Pending {
                 parent: leaf.clone(),
@@ -276,18 +304,20 @@ impl State {
                     .pending_calls
                     .into_iter()
                     .map(|c| ToolCall {
+                        arguments: resume.context.arguments.remove(&c.id).unwrap_or_default(),
                         id: c.id,
                         name: c.name,
-                        arguments: String::new(),
                     })
                     .collect(),
                 done: resume.context.done,
+                uncertain: resume.context.uncertain,
                 restored: true,
             }),
             _ => None,
         };
         self.conversation = Some(resume.conversation_uuid);
         self.leaf = resume.leaf_uuid;
+        self.steer.refused = resume.context.refused;
         self.reported.stopped = resume.stopped;
         self.last_usage = resume.last_usage;
         self.compact_hold = resume.context.compact_from.map(|base| CompactHold {

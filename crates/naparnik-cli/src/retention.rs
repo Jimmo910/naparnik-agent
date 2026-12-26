@@ -407,6 +407,7 @@ mod tests {
             .state(&SessionState {
                 conversation_uuid: conversation.map(str::to_owned),
                 leaf_uuid: None,
+                unconfirmed_calls: Vec::new(),
                 pending_calls: Vec::new(),
                 preamble_due: false,
                 mode: PermissionMode::Ask,
@@ -797,6 +798,7 @@ mod tests {
             .state(&SessionState {
                 conversation_uuid: Some("c-second".into()),
                 leaf_uuid: None,
+                unconfirmed_calls: Vec::new(),
                 pending_calls: Vec::new(),
                 preamble_due: false,
                 mode: PermissionMode::Ask,

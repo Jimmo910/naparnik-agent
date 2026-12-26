@@ -383,6 +383,8 @@ struct Pending {
     /// Results computed for some of `calls` in an earlier turn whose send failed (the edits and
     /// commands did run): they are sent when the calls are closed, not replaced by `rejected`.
     done: HashMap<String, ToolContent>,
+    /// Started in a previous run, without a recorded outcome.
+    uncertain: HashSet<String>,
     /// After resume or a closing deadline before headers, the server may already have
     /// the results. This affects the warning on validation failure, never the retry policy.
     restored: bool,
@@ -611,14 +613,9 @@ impl State {
             conversation_uuid: self.conversation.clone(),
             leaf_uuid: self.leaf.clone(),
             pending_calls: self.pending.as_ref().map_or_else(Vec::new, |p| {
-                p.calls
-                    .iter()
-                    .map(|c| PendingCall {
-                        id: c.id.clone(),
-                        name: c.name.clone(),
-                    })
-                    .collect()
+                p.calls.iter().map(PendingCall::from).collect()
             }),
+            unconfirmed_calls: self.steer.refused.clone(),
             preamble_due: self.preamble_due,
             mode: self.policy.mode(),
             title: self.title.clone(),
@@ -957,7 +954,7 @@ impl State {
                 }
                 Some(Ok(event)) => {
                     self.commit_message(sent);
-                    sent.note(&event);
+                    sent.note(&event, &mut self.steer.refused);
                     self.on_stream_event(self.tools.with_real_names(event));
                 }
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
@@ -1027,6 +1024,7 @@ impl State {
             parent: m.uuid.clone(),
             calls: m.tool_calls.clone(),
             done: HashMap::new(),
+            uncertain: HashSet::new(),
             restored: false,
         });
         if let Some(usage) = &m.usage {

@@ -51,6 +51,7 @@ fn saved(pending: bool, write: impl FnOnce(&mut JournalWriter)) -> ResumeState {
     w.state(&SessionState {
         conversation_uuid: Some("conv-1".into()),
         leaf_uuid: Some("a1".into()),
+        unconfirmed_calls: Vec::new(),
         pending_calls,
         preamble_due: false,
         mode: PermissionMode::Ask,
