@@ -16,6 +16,7 @@ use crate::workmate::{self, Level};
 pub(crate) struct Below {
     /// For the result of the call; `None`: nothing new.
     pub(crate) text: Option<String>,
+    pub(crate) references_output: bool,
     pub(crate) files: Vec<PathBuf>,
     pub(crate) warnings: Vec<String>,
 }
@@ -68,12 +69,14 @@ impl Rules {
             .iter()
             .map(|file| Delivered::take(file, &mut left))
             .collect();
-        let budget = reference_read(&mut found.files, &delivered, budget, &paths, read);
+        let reference = reference_read(&mut found.files, &delivered, budget, &paths, read);
+        let budget = reference.unwrap_or(budget);
         sent.below.extend(delivered);
         let text = model_text::below(&render_instructions(&found.files, budget));
         let files = found.files.iter().map(|file| file.path.clone()).collect();
         Below {
             text: Some(text),
+            references_output: reference.is_some(),
             files,
             warnings,
         }
@@ -108,17 +111,17 @@ fn reference_read(
     budget: usize,
     paths: &[PathBuf],
     read: Option<&str>,
-) -> usize {
+) -> Option<usize> {
     let ([path], Some(output)) = (paths, read) else {
-        return budget;
+        return None;
     };
     for (file, visible) in files.iter_mut().zip(delivered) {
         if !visible.cut && same_file(&file.path, path) && complete_read(output, &file.text) {
             file.text = model_text::read_reference(output.lines().count());
-            return budget - visible.chars + file.text.chars().count();
+            return Some(budget - visible.chars + file.text.chars().count());
         }
     }
-    budget
+    None
 }
 
 fn same_file(file: &Path, read: &Path) -> bool {

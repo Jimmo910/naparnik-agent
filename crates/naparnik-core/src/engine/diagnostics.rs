@@ -158,7 +158,16 @@ impl State {
         mut message: OutgoingMessage,
         closing: Option<Note>,
     ) -> Result<(), Stop> {
-        if !super::results::limit_batch(&mut message) {
+        if !super::results::limit_batch(&mut message, self.pending.as_ref()) {
+            // No delivery at all. Offer nested rules again on the next touch.
+            if let Some(rules) = &self.config.rules
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| !p.rules_from.is_empty())
+            {
+                rules.forget();
+            }
             // Like a permanent refusal, keep the note for the next question.
             self.commit_results();
             self.sync_state();

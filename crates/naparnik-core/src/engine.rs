@@ -377,13 +377,16 @@ impl Engine {
 }
 
 /// Unanswered tool calls of the assistant message `parent` (the leaf).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Pending {
     parent: String,
     calls: Vec<ToolCall>,
     /// Results computed for some of `calls` in an earlier turn whose send failed (the edits and
     /// commands did run): they are sent when the calls are closed, not replaced by `rejected`.
     done: HashMap<String, ToolContent>,
+    /// Start of the rules in each result that carries them. Zero for a reference
+    /// to the numbered output itself. Keep these offsets across failed sends.
+    rules_from: HashMap<String, usize>,
     /// Execution may have started, but the outcome is unknown.
     uncertain: HashSet<String>,
     /// After resume or a closing deadline before headers, the server may already have
@@ -1030,9 +1033,7 @@ impl State {
         self.pending = (!m.tool_calls.is_empty()).then(|| Pending {
             parent: m.uuid.clone(),
             calls: m.tool_calls.clone(),
-            done: HashMap::new(),
-            uncertain: HashSet::new(),
-            restored: false,
+            ..Pending::default()
         });
         if let Some(usage) = &m.usage {
             let (used, max) = (

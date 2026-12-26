@@ -203,7 +203,96 @@ fn results_of(message: &OutgoingMessage) -> &[ToolContent] {
     results
 }
 
-const BATCH_BYTES: usize = 256 * 1024;
+const BATCH_BYTES: usize = 512 * 1024;
+
+#[tokio::test]
+async fn eight_full_cyrillic_reads_and_a_short_error_fit_unchanged() {
+    let ids: Vec<_> = (0..8).map(|i| format!("read-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), "read_file", r#"{"path":"module"}"#))
+        .collect();
+    calls.push(("missing", "read_file", r#"{"path":"absent"}"#));
+    let script = with_calls(&calls);
+    script.expect_send_err(refused(500));
+    let files = common::Files::default();
+    let module = "Я".repeat(30_000);
+    files
+        .lock()
+        .unwrap()
+        .insert("module".into(), module.clone());
+    let tools = common::mem_tools(&files);
+    let mut h = Harness::start(script, tools, policy(PermissionMode::FullAuto), config()).await;
+    h.input("read");
+    h.turn().await;
+    let sent = h.sent();
+    let results = results_of(&sent[1]);
+    assert_eq!(results.len(), 9);
+    for (result, id) in results.iter().zip(&ids) {
+        assert_eq!(result, &common::result(id, ToolStatus::Ok, Some(&module)));
+    }
+    assert_eq!(
+        results[8],
+        common::result("missing", ToolStatus::Error, Some("no such file"))
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_batch_cut_keeps_the_command_output_id_and_discourages_repetition() {
+    let ids: Vec<_> = (0..10).map(|i| format!("read-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), "read_file", "{}"))
+        .collect();
+    calls.push(("cmd", "run_command", "{}"));
+    calls.push(("bad", "read_file", "!"));
+    let script = with_calls(&calls);
+    script
+        .expect_send_err(refused(500))
+        .expect_send_err(refused(500));
+    let log = Log::default();
+    let mut read = FakeTool::new("read_file", Risk::ReadOnly, &log);
+    read.output = "Я".repeat(29_999);
+    let mut command = FakeTool::new("run_command", Risk::Execute, &log);
+    let marker = "[… 123 characters omitted; command_output with id 7 gives the whole output in \
+                  parts, offset or search starts one there …]";
+    let part = "界".repeat(14_900);
+    command.output = format!("exit code: 0\n{part}\n{marker}\n{part}");
+    let tools = registry(vec![read, command]);
+    let mut h = Harness::start(script, tools, policy(PermissionMode::FullAuto), config()).await;
+    h.input("read");
+    h.turn().await;
+    h.input("continue");
+    h.turn().await;
+    let sent = h.sent();
+    assert!(sent[2].no_generate);
+    let error = "The call arguments are not JSON: expected value at line 1 column 1";
+    for message in &sent[1..=2] {
+        assert!(serde_json::to_vec(message).unwrap().len() <= BATCH_BYTES);
+        let results = results_of(message);
+        assert_eq!(
+            results[11],
+            common::result("bad", ToolStatus::Error, Some(error))
+        );
+        let command = results[10].content.as_deref().unwrap();
+        assert_eq!(command.matches(marker).count(), 1);
+        assert!(command.contains("truncated") && command.contains("Do not rerun"));
+    }
+    assert_eq!(
+        log.lines()
+            .iter()
+            .filter(|s| s.starts_with("start run_command"))
+            .count(),
+        1
+    );
+    let results = results_of(&sent[1]);
+    let read = results[0].content.as_deref().unwrap();
+    let missing = 29_999 - read.matches('Я').count();
+    assert!(read.contains(&format!("{missing} characters omitted")));
+    assert!(read.contains("not shown"));
+    h.finish().await;
+}
 
 #[tokio::test]
 async fn a_batch_that_cannot_even_hold_the_ids_is_reported_and_does_not_block_input() {
@@ -228,7 +317,7 @@ async fn a_batch_that_cannot_even_hold_the_ids_is_reported_and_does_not_block_in
 #[tokio::test]
 async fn large_reads_fit_in_one_message_even_after_restoring_the_previews() {
     let dir = tempfile::tempdir().unwrap();
-    let ids: Vec<_> = (0..36).map(|i| format!("read-{i}")).collect();
+    let ids: Vec<_> = (0..72).map(|i| format!("read-{i}")).collect();
     let calls: Vec<_> = ids
         .iter()
         .map(|id| (id.as_str(), "read_file", "{}"))
@@ -288,6 +377,8 @@ async fn an_exact_fit_is_shortened_only_when_the_retry_adds_no_generate() {
         ("big", "read_file", r#"{"path":"big"}"#),
         ("small", "read_file", r#"{"path":"small"}"#),
         ("other", "read_file", r#"{"path":"other"}"#),
+        ("more", "read_file", r#"{"path":"other"}"#),
+        ("last", "read_file", r#"{"path":"other"}"#),
     ];
     let script = with_calls(&calls);
     script
@@ -296,9 +387,11 @@ async fn an_exact_fit_is_shortened_only_when_the_retry_adds_no_generate() {
             SseBuilder::new()
                 .tool_message("t1", "a1", "big", "read_file", "ok", None)
                 .tool_message("t2", "t1", "small", "read_file", "ok", None)
-                .tool_message("t3", "t2", "other", "read_file", "ok", None),
+                .tool_message("t3", "t2", "other", "read_file", "ok", None)
+                .tool_message("t4", "t3", "more", "read_file", "ok", None)
+                .tool_message("t5", "t4", "last", "read_file", "ok", None),
         )
-        .expect_send(answer("t3"))
+        .expect_send(answer("t5"))
         .always_budget(Ok(budget()));
     // Each control character takes six bytes on the wire.
     let big = "\u{1}".repeat(23_000);
@@ -309,6 +402,8 @@ async fn an_exact_fit_is_shortened_only_when_the_retry_adds_no_generate() {
             common::result("big", ToolStatus::Ok, Some(&big)),
             common::result("small", ToolStatus::Ok, Some("")),
             common::result("other", ToolStatus::Ok, Some(&other)),
+            common::result("more", ToolStatus::Ok, Some(&other)),
+            common::result("last", ToolStatus::Ok, Some(&other)),
         ],
     );
     let small = "x".repeat(BATCH_BYTES - serde_json::to_vec(&body).unwrap().len());
