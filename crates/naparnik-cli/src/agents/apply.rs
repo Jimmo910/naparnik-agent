@@ -2,20 +2,76 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use naparnik_core::permissions::PolicyDecision;
-use naparnik_core::protocol::Risk;
-use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolSpec};
+use naparnik_core::protocol::{Event, Risk};
+use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutcome, ToolOutput, ToolSpec};
 use naparnik_tools::worktree::{self, Error, Litter};
 use serde_json::{Value, json};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::store::{Record, Store};
 use super::{model_text, text};
 
 pub(super) const NAME: &str = "apply_agent_patch";
 
-pub(super) struct ApplyAgentPatch(pub(super) Arc<Store>);
+pub(super) struct ApplyAgentPatch(pub(super) Arc<Store>, pub(super) Arc<Patches>);
+
+impl Record {
+    fn matches(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() && !self.files.is_empty() {
+            return false;
+        }
+        self.integrity.as_ref().is_none_or(|(len, hash)| {
+            *len == bytes.len() as u64
+                && super::patch_hash(&self.patch, bytes).is_ok_and(|actual| actual == *hash)
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Patches {
+    active: Arc<Mutex<()>>,
+    closing: AtomicBool,
+    #[cfg(test)]
+    pub(super) started: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) pause: Arc<Mutex<()>>,
+}
+
+impl Patches {
+    pub(super) async fn settled(&self) {
+        self.closing.store(true, Ordering::Release);
+        let _idle = self.active.lock().await;
+    }
+}
+
+/// The task returns this guard. Even if the caller goes away between task completion and
+/// polling its join handle, dropping the unclaimed result delivers it before releasing the lock.
+struct Delivery {
+    event: Option<Event>,
+    ctx: ToolContext,
+    patches: Arc<Patches>,
+    _active: OwnedMutexGuard<()>,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        let Some(event) = self.event.take() else {
+            return;
+        };
+        // At exit the terminal has stopped reading events, even if the engine is still up.
+        if self.patches.closing.load(Ordering::Acquire)
+            || self.ctx.events.as_ref().is_some_and(|tx| tx.is_closed())
+        {
+            let mut renderer = crate::render::Renderer::new(std::io::sink(), std::io::stderr());
+            let _ = renderer.event(&event);
+        }
+        self.ctx.emit(event);
+    }
+}
 
 impl ApplyAgentPatch {
     fn record(&self, args: &Value) -> Option<Record> {
@@ -188,6 +244,12 @@ impl Tool for ApplyAgentPatch {
     }
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let Ok(active) = Arc::clone(&self.1.active).try_lock_owned() else {
+            return ToolOutput::error(model_text::BUSY).with_display(text::BUSY);
+        };
+        if self.1.closing.load(Ordering::Acquire) {
+            return ToolOutput::error(model_text::CLOSING).with_display(text::CLOSING);
+        }
         let Some(record) = self.record(&args) else {
             return self.no_patch();
         };
@@ -200,19 +262,51 @@ impl Tool for ApplyAgentPatch {
         }
         let bytes = match std::fs::read(&record.patch) {
             Ok(bytes) => bytes,
-            Err(e) => return ToolOutput::error(model_text::not_applied(&e.to_string())),
+            Err(e) => return git_failed(e.into(), &record.files),
         };
+        if !record.matches(&bytes) {
+            return ToolOutput::error(model_text::DAMAGED).with_display(text::DAMAGED);
+        }
         let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
-        let agent = record.agent.clone();
         let files = record.files.join(", ");
-        let (submodules, litter) = (record.submodules.clone(), record.litter.clone());
+        let mut delivery = Delivery {
+            event: None,
+            ctx: ctx.clone(),
+            patches: Arc::clone(&self.1),
+            _active: active,
+        };
         // A task of its own: an interrupt must not stop git halfway through the files.
-        let applied =
-            tokio::spawn(async move { put(&store, &record, &root, &top, &bytes).await }).await;
-        ctx.sandbox.files_changed();
-        match applied {
-            Ok(Ok(())) => done(&agent, &files, &submodules, &litter),
-            Ok(Err(refusal)) => refusal,
+        let task = tokio::spawn(async move {
+            #[cfg(test)]
+            {
+                delivery.patches.started.notify_one();
+                let _hold = delivery.patches.pause.lock().await;
+            }
+            let result = put(&store, &record, &root, &top, &bytes).await;
+            delivery.ctx.sandbox.files_changed();
+            let output = match result {
+                Ok(()) => done(
+                    &record.agent,
+                    &record.files.join(", "),
+                    &record.submodules,
+                    &record.litter,
+                ),
+                Err(refusal) => refusal,
+            };
+            let message = output.display.as_ref().unwrap_or(&output.text).clone();
+            delivery.event = Some(match output.status {
+                ToolOutcome::Ok => Event::Notice { message },
+                _ => Event::Warning { message },
+            });
+            (output, delivery)
+        });
+        match task.await {
+            Ok((output, mut delivered)) => {
+                if !self.1.closing.load(Ordering::Acquire) {
+                    delivered.event = None;
+                }
+                output
+            }
             Err(e) => unknown_state(&Error::Io(e.into()), &files),
         }
     }

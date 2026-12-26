@@ -22,16 +22,18 @@ mod tool;
 mod work;
 mod workspace;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use naparnik_core::session::journal_path;
 use naparnik_core::tool::{RegistryError, ToolRegistry};
 use tokio::sync::Semaphore;
 
 use host::AgentHost;
 pub(crate) use job::roles;
 pub(crate) use setup::setup;
-pub(crate) use store::{dir_of, sweep, sweep_session, unapplied_from};
+pub(crate) use store::{dir_of, sweep, sweep_session};
 
 /// Agents running at once in a session; the others wait for a free place.
 const MAX_AGENTS: u32 = 3;
@@ -51,24 +53,69 @@ fn list(names: &[String]) -> String {
     line
 }
 
+/// Use the same SHA-256 as rewind, without keeping a backup. Check that the file still
+/// contains the bytes we wrote or are about to pass to git.
+fn patch_hash(path: &Path, bytes: &[u8]) -> std::io::Result<String> {
+    use naparnik_core::rewind::{Backups, FileState};
+
+    let state = Backups::with_limits(path, bytes.len() as u64, 0).state(path);
+    if let FileState::File { sha256, .. } = state
+        && std::fs::read(path)? == bytes
+    {
+        return Ok(sha256);
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
+/// The patches made in the project at `top` that are not applied yet: each session that can go on
+/// (its journal is there) with its agents.
+pub(crate) fn unapplied_from(data_dir: &Path, top: &Path) -> Vec<(String, Vec<String>)> {
+    let Ok(top) = top.canonicalize() else {
+        return Vec::new();
+    };
+    let mut sessions = store::names(&data_dir.join(store::DIR));
+    sessions.retain(|id| journal_path(data_dir, id).is_some_and(|journal| journal.exists()));
+    sessions.sort();
+    let agents = |id: &String| -> Vec<String> {
+        let records = store::unapplied(&dir_of(data_dir, id)).into_iter();
+        let made_here = records.filter(|record| record.top == top);
+        made_here.map(|record| record.agent).collect()
+    };
+    let found = sessions.into_iter().map(|id| (agents(&id), id));
+    found
+        .filter(|(agents, _)| !agents.is_empty())
+        .map(|(agents, id)| (id, agents))
+        .collect()
+}
+
 /// The agents of one session: the places they run in. A place is taken until its agent has
 /// stopped and its conversation is deleted.
-pub(crate) struct Agents(Arc<Semaphore>);
+pub(crate) struct Agents(Arc<Semaphore>, Arc<apply::Patches>);
 
 impl Agents {
     fn new() -> Self {
-        Self(Arc::new(Semaphore::new(MAX_AGENTS as usize)))
+        Self(
+            Arc::new(Semaphore::new(MAX_AGENTS as usize)),
+            Arc::default(),
+        )
     }
 
     /// Adds `run_agent` and `apply_agent_patch` to the tools of an interactive session.
     fn register(&self, registry: &mut ToolRegistry, host: AgentHost) -> Result<(), RegistryError> {
-        registry.register(Arc::new(apply::ApplyAgentPatch(Arc::clone(&host.store))))?;
+        registry.register(Arc::new(apply::ApplyAgentPatch(
+            Arc::clone(&host.store),
+            Arc::clone(&self.1),
+        )))?;
         registry.register(Arc::new(tool::RunAgent::new(host, Arc::clone(&self.0))))
     }
 
-    /// Waits until every agent has cleaned up, at most [`SETTLE_TIMEOUT`]. Call it after the
-    /// engine was told to stop: that is what stops the agents.
+    /// Called after telling the engine to stop. Only agent cleanup has a timeout: git must
+    /// finish writing the project's files and report the result before runtime shutdown.
     pub(crate) async fn settled(&self) {
+        tokio::join!(self.1.settled(), self.wait_agents());
+    }
+
+    async fn wait_agents(&self) {
         let _ = tokio::time::timeout(SETTLE_TIMEOUT, self.0.acquire_many(MAX_AGENTS)).await;
     }
 }

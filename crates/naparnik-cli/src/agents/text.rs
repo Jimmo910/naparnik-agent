@@ -254,6 +254,17 @@ pub(super) fn untracked(count: usize, files: &[String]) -> String {
 
 pub(super) const NO_PATCH: &str = "такого патча нет";
 pub(super) const ALREADY_APPLIED: &str = "этот патч уже применён";
+pub(super) const CLOSING: &str = "сеанс завершается, патч не применён";
+pub(super) const BUSY: &str = "дождитесь результата предыдущего патча и повторите попытку";
+pub(super) const DAMAGED: &str =
+    "файл патча повреждён или изменился после сохранения. Напарник не менял файлы проекта.";
+
+pub(super) fn patches_left(dir: &Path) -> String {
+    format!(
+        "У сеанса нет журнала. Напарник сохранил патчи агентов в каталоге {}",
+        dir.display()
+    )
+}
 
 /// The reason of the question about a patch from another project.
 pub(super) fn made_elsewhere(project: &Path) -> String {
