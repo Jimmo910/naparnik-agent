@@ -1,6 +1,6 @@
 //! The events of the engine as `session/update` notifications.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use naparnik_core::display::{self, sanitize};
@@ -220,10 +220,26 @@ impl Call {
             json!({"type": "diff", "path": path, "oldText": old, "newText": hunk.new})
         };
         let mut content: Vec<Value> = hunks.iter().map(diff).collect();
-        // The diff stays exact, so what the terminal would make visible is pointed out.
-        if hunks.iter().any(Hunk::hides) {
+        if let Some(omitted) = rest.lines().find_map(display::diff::notice_count) {
+            content.push(block(&display::diff::warning(omitted)));
+        }
+        // An editor gets unescaped excerpts. Check both the excerpts and the cut notices.
+        if hunks.iter().any(Hunk::hides) || rest.contains(naparnik_tools::fs::HIDDEN_IN_CUT) {
             content.push(block(screen::HIDDEN_CHARS));
         }
+        let spaces: BTreeSet<_> = hunks
+            .iter()
+            .flat_map(|h| h.old.chars().chain(h.new.chars()))
+            .filter(|&c| display::diff::special_space(c))
+            .collect();
+        if !spaces.is_empty() {
+            content.push(block(&screen::special_spaces(spaces)));
+        }
+        let rest = rest
+            .lines()
+            .filter(|line| display::diff::notice_count(line).is_none())
+            .collect::<Vec<_>>()
+            .join("\n");
         if !rest.is_empty() {
             content.push(block(&fenced(&rest)));
         }
@@ -294,38 +310,68 @@ impl Hunk {
     fn hides(&self) -> bool {
         display::hides(&self.old) || display::hides(&self.new)
     }
+
+    /// Take a line of file text, leaving notices outside both sides.
+    fn push(&mut self, line: &str, left: &mut (usize, usize)) -> Option<(bool, bool)> {
+        let (old, new) = sides(line).filter(|_| *left != (0, 0))?;
+        let text = line.get(1..).unwrap_or_default();
+        if old {
+            self.old.push_str(text);
+            self.old.push('\n');
+            left.0 = left.0.saturating_sub(1);
+        }
+        if new {
+            self.new.push_str(text);
+            self.new.push('\n');
+            left.1 = left.1.saturating_sub(1);
+        }
+        Some((old, new))
+    }
+
+    /// Undo the separator added by the diff for an unterminated line.
+    fn no_newline(&mut self, (old, new): (bool, bool)) {
+        if old {
+            self.old.pop();
+        }
+        if new {
+            self.new.pop();
+        }
+    }
 }
 
-/// The pieces of a unified diff and the lines after it (that it was cut, results of checks).
+/// The pieces of a unified diff and its annotations (BOM, cuts, results of checks).
 fn split_diff(diff: &str) -> (Vec<Hunk>, String) {
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut rest = String::new();
     // Lines of the current piece still to come.
-    let (mut old_left, mut new_left) = (0_usize, 0_usize);
-    for line in diff.lines() {
-        if let Some(counts) = hunk_lines(line).filter(|_| old_left + new_left == 0) {
-            (old_left, new_left) = counts;
+    let mut left = (0, 0);
+    let mut previous = (false, false);
+    // Tool diffs are joined with LF, without a final separator. A trailing CR is data.
+    let crlf = diff.ends_with("\r\n");
+    for raw in diff.split_terminator('\n') {
+        let line = if crlf {
+            raw.strip_suffix('\r').unwrap_or(raw)
+        } else {
+            raw
+        };
+        if let Some(counts) = hunk_lines(line).filter(|_| left == (0, 0)) {
+            left = counts;
+            previous = (false, false);
             hunks.push(Hunk::default());
             continue;
         }
         let Some(hunk) = hunks.last_mut() else {
+            if line.starts_with('[') {
+                rest.push_str(line);
+                rest.push('\n');
+            }
             continue;
         };
-        let (old, new) = sides(line)
-            .filter(|_| old_left + new_left > 0)
-            .unwrap_or_default();
-        let text = line.get(1..).unwrap_or_default();
-        if old {
-            hunk.old.push_str(text);
-            hunk.old.push('\n');
-            old_left = old_left.saturating_sub(1);
-        }
-        if new {
-            hunk.new.push_str(text);
-            hunk.new.push('\n');
-            new_left = new_left.saturating_sub(1);
-        }
-        if !old && !new && !line.starts_with('\\') {
+        if let Some(pair) = hunk.push(line, &mut left) {
+            previous = pair;
+        } else if line == "\\ No newline at end of file" {
+            hunk.no_newline(std::mem::take(&mut previous));
+        } else if !line.starts_with('\\') {
             rest.push_str(line);
             rest.push('\n');
         }
@@ -369,10 +415,18 @@ mod tests {
         };
         assert_eq!(
             hunks,
-            [hunk("a\n-- x\nc\n", "a\n++ y\nc\n"), hunk("d\n", "d\ne\n")]
+            [hunk("a\n-- x\nc\n", "a\n++ y\nc\n"), hunk("d", "d\ne\n")]
         );
         assert_eq!(rest, "- check failed\n… 3 more diff lines\n");
         assert_eq!(split_diff("(no changes)"), (Vec::new(), String::new()));
+    }
+
+    #[test]
+    fn a_bom_annotation_survives_alongside_a_text_change() {
+        let diff = "[+ UTF-8 BOM]\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new";
+        let (hunks, rest) = split_diff(diff);
+        assert_eq!(rest, "[+ UTF-8 BOM]\n");
+        assert_eq!(hunks[0].new, "new\n");
     }
 
     #[test]
@@ -394,6 +448,194 @@ mod tests {
         assert!(call(EDIT).content(" \n").is_empty());
     }
 
+    #[tokio::test]
+    async fn a_line_cut_twice_counts_once_alongside_other_changes() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::WriteFile;
+        use naparnik_tui::app::approval_diff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root);
+        let content = format!("{}\n{}", "x".repeat(5000), "short\n".repeat(299));
+        let args = json!({"path":"f","content":content});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        // Of the tool's 197 additions one is partial. Another 103 are outside the diff.
+        let call = Call {
+            kind: EDIT,
+            path: Some("f".into()),
+            ..Call::default()
+        };
+        assert!(
+            call.content(&preview)
+                .contains(&block("Строк со скрытыми правками: 104"))
+        );
+        // Three additions fit above the warning. Only two are complete.
+        let shown = approval_diff(&preview, 40, 4);
+        assert_eq!(shown.len(), 4);
+        assert_eq!(shown[3], "Строк со скрытыми правками: 298");
+    }
+
+    #[tokio::test]
+    async fn resized_edits_share_the_same_tail_and_count_each_line_only_once() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{ReadFile, WriteFile};
+        use naparnik_tui::app::approval_diff;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let call = Call {
+            kind: EDIT,
+            path: Some(root.join("f")),
+            ..Call::default()
+        };
+        let before = "a".repeat(1000);
+        let tail = "the next value depends on this setting. ".repeat(100);
+        let old = format!("{before}old{tail}\n");
+        std::fs::write(root.join("f"), &old).unwrap();
+        ReadFile.run(json!({"path":"f"}), &ctx).await;
+        let warning = "Строк со скрытыми правками: 1";
+        for word in ["x", "newer"] {
+            let mut next = old.replace("old", word);
+            for late in [false, true] {
+                if late {
+                    next.replace_range(4000..4001, "!");
+                }
+                let args = json!({"path":"f", "content":next});
+                let preview = WriteFile.preview(&args, &ctx).unwrap();
+                let blocks = call.content(&preview);
+                assert_eq!(blocks.contains(&block(warning)), late, "{blocks:?}");
+                if !late {
+                    let old = blocks[0]["oldText"].as_str().unwrap();
+                    let new = blocks[0]["newText"].as_str().unwrap();
+                    assert_eq!(old.replace("old", word), new);
+                }
+                for width in [80, 40] {
+                    let lines = approval_diff(&preview, width, 6);
+                    if !late {
+                        let old = lines.iter().find_map(|s| s.strip_prefix("-…")).unwrap();
+                        let new = lines.iter().find_map(|s| s.strip_prefix("+…")).unwrap();
+                        assert_eq!(old.replace("old", word), new);
+                    }
+                    let shown = lines.join("");
+                    assert!(shown.contains("old") && shown.contains(word), "{shown}");
+                    assert_eq!(shown.contains("Строк со скрытыми"), late, "{shown}");
+                    if late {
+                        assert!(shown.contains(warning), "{shown}");
+                        assert_eq!(approval_diff(&preview, width, 1).join(""), warning);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_editor_and_terminal_account_for_the_same_long_edit() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{EditFile, ReadFile, WriteFile};
+        use naparnik_tui::app::approval_diff;
+        use naparnik_tui::terminal::viewport_rows;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let call = Call {
+            kind: EDIT,
+            path: Some(root.join("f")),
+            ..Call::default()
+        };
+        let pad = "a".repeat(3999);
+        let tail = "z".repeat(998);
+        let file = format!("one\ntwo\nthree\n{pad}old{tail}\nfive\nsix\nseven\n");
+        std::fs::write(root.join("f"), &file).unwrap();
+        ReadFile.run(json!({"path":"f"}), &ctx).await;
+        let args = json!({"path":"f", "old_string":"old", "new_string":"new"});
+        let diff = EditFile.preview(&args, &ctx).unwrap();
+        for height in [50, 30] {
+            // Input, separator, status, question, four choices and keys.
+            let room = usize::from(viewport_rows(height)) - 9;
+            let shown = approval_diff(&diff, 60, room);
+            assert!(shown.len() <= room);
+            let text = shown.join("\n");
+            assert!(text.contains("aoldz") && text.contains("anewz"), "{text}");
+            assert!(!text.contains("Строк со скрытыми"), "{text}");
+        }
+        let preview = |content: &str| {
+            let args = json!({"path":"f", "content":content});
+            WriteFile.preview(&args, &ctx).unwrap()
+        };
+        let changed = file.replace("old", "new");
+        let inserted = preview(&changed.replace(&pad, &format!("extra\n{pad}")));
+        let blocks = call.content(&inserted);
+        assert!(blocks[0]["oldText"].as_str().unwrap().contains("aoldz"));
+        assert!(blocks[0]["newText"].as_str().unwrap().contains("anewz"));
+        let start = file.find(&pad).unwrap();
+        let mut both = file;
+        for at in [start + 10, start + 3000] {
+            both.replace_range(at..at + 1, "b");
+        }
+        let twice = preview(&both);
+        let warning = block("Строк со скрытыми правками: 1");
+        assert!(call.content(&twice).contains(&warning));
+        assert!(!call.content(&diff).contains(&warning));
+        assert!(
+            approval_diff(&twice, 60, 6).contains(&String::from("Строк со скрытыми правками: 1"))
+        );
+    }
+
+    #[test]
+    fn a_lone_cr_at_the_end_of_the_last_line_survives_in_the_editor() {
+        let diff =
+            "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\r\n\\ No newline at end of file";
+        let (hunks, _) = split_diff(diff);
+        assert_eq!(hunks[0].old, "a");
+        assert_eq!(hunks[0].new, "a\r");
+    }
+
+    #[tokio::test]
+    async fn long_write_previews_show_the_edit_and_warn_even_about_omitted_characters() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{ReadFile, WriteFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let call = Call {
+            kind: EDIT,
+            path: Some(root.join("f")),
+            ..Call::default()
+        };
+        let prefix = "a".repeat(3999);
+        let tail = "z".repeat(998);
+        let original = format!("{prefix}old{tail}");
+        std::fs::write(root.join("f"), &original).unwrap();
+        ReadFile.run(json!({"path": "f"}), &ctx).await;
+        let preview = |content: String| {
+            let args = json!({"path": "f", "content": content});
+            call.content(&WriteFile.preview(&args, &ctx).unwrap())
+        };
+        let blocks = preview(format!("{prefix}new{tail}"));
+        let old = blocks[0]["oldText"].as_str().unwrap().trim_end();
+        let new = blocks[0]["newText"].as_str().unwrap().trim_end();
+        assert!(old.contains("aoldz") && new.contains("anewz"));
+        assert!(original.contains(old) && format!("{prefix}new{tail}").contains(new));
+        let warning = block(screen::HIDDEN_CHARS);
+        assert!(!blocks.contains(&warning));
+        // At the end of a long line the newline itself can be the only change.
+        let newline = preview(format!("{original}\n"));
+        let before = newline[0]["oldText"].as_str().unwrap();
+        let after = newline[0]["newText"].as_str().unwrap();
+        assert!(before.ends_with('z'));
+        assert_eq!(after, format!("{before}\n"));
+        for changed in [
+            format!("{prefix}\u{200b}{tail}"),
+            format!("b{prefix}\u{200b}{tail}"),
+        ] {
+            assert!(preview(changed).contains(&warning));
+        }
+    }
+
     #[test]
     fn hidden_characters_of_a_diff_are_pointed_out() {
         let call = Call {
@@ -411,6 +653,9 @@ mod tests {
             assert_eq!(content[1], block(screen::HIDDEN_CHARS));
         }
         assert_eq!(call.content("@@ -0,0 +1 @@\n+\tb\r\n").len(), 1);
+        let spaces = call.content("@@ -1 +1 @@\n-a b\n+a\u{202f}b\u{a0}");
+        assert_eq!(spaces[0]["newText"], "a\u{202f}b\u{a0}\n");
+        assert!(spaces[1].to_string().contains("U+00A0, U+202F"));
     }
 
     #[test]

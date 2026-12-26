@@ -1,6 +1,7 @@
 //! `edit_file` and `write_file`: read-before-write, encoding-preserving, atomic replacement.
 
 mod create;
+mod diff;
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -15,15 +16,16 @@ use serde_json::{Value, json};
 use similar::TextDiff;
 
 use super::encoding::{Decoded, Unmappable, decode, encode, restore_line_endings, to_lf};
-use super::{
-    MAX_DIFF_LINES, args, blocking, missing_for_edit, split_lines, summary_of, write_access,
-};
+use super::{args, blocking, missing_for_edit, split_lines, summary_of, write_access};
 use crate::model_text;
+use diff::{new_file_diff, unified_diff, write_diff};
 
 /// Most lines of the closest fragment shown when `old_string` is not found.
 const MAX_FRAGMENT_LINES: usize = 20;
 /// Work budget (characters compared) for the closest-fragment search.
 const FRAGMENT_BUDGET: usize = 20_000_000;
+/// Limit on the replacement result in UTF-8, allowing for expansion from Windows-1251.
+const MAX_EDIT_MIB: usize = 32;
 
 /// The tracker entry for `canonical`, if the file is unchanged since it was read.
 fn fresh_record(
@@ -143,7 +145,6 @@ fn write_and_track(
     planned: Option<&fs::Metadata>,
     old: Option<&Decoded>,
 ) -> Result<(), String> {
-    let (encoding, bom, line_ending) = form;
     let bytes = encode_for(new_text, form, old)?;
     let saved =
         atomic_write(canonical, &bytes, planned).map_err(|e| model_text::write_failed(path, &e))?;
@@ -153,38 +154,9 @@ fn write_and_track(
     // The sandbox's cached secrets scan no longer describes the project.
     ctx.sandbox.files_changed();
     let meta = fs::metadata(canonical).map_err(|e| model_text::io_failed(path, &e))?;
-    ctx.read_tracker.record(
-        canonical,
-        ReadRecord {
-            mtime: meta.modified().ok(),
-            len: meta.len(),
-            encoding,
-            bom,
-            line_ending,
-        },
-    );
+    ctx.read_tracker
+        .record(canonical, ReadRecord::new(&meta, &bytes, form));
     Ok(())
-}
-
-/// A unified diff of two `\n` texts, capped at [`MAX_DIFF_LINES`].
-fn unified_diff(name: &str, old: &str, new: &str) -> String {
-    let diff = TextDiff::from_lines(old, new);
-    let full = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{name}"), &format!("b/{name}"))
-        .to_string();
-    if full.is_empty() {
-        return model_text::NO_CHANGES.to_owned();
-    }
-    let lines: Vec<&str> = full.lines().collect();
-    if lines.len() <= MAX_DIFF_LINES {
-        return full.trim_end_matches('\n').to_owned();
-    }
-    let mut out = lines[..MAX_DIFF_LINES].join("\n");
-    out.push('\n');
-    out.push_str(&model_text::diff_cut(lines.len() - MAX_DIFF_LINES));
-    out
 }
 
 /// Similarity of two lines, leading and trailing whitespace ignored, in `0.0..=1.0`.
@@ -311,6 +283,13 @@ struct EditPlan {
 }
 
 impl Existing {
+    /// Apply the requested form to the plan and tell the preview whether the BOM is new.
+    fn add_bom(&mut self, requested: bool) -> bool {
+        let add = requested && self.record.encoding == TextEncoding::Utf8 && !self.record.bom;
+        self.record.bom |= add;
+        add
+    }
+
     fn write(&self, ctx: &ToolContext, path: &str, content: &str) -> Result<(), String> {
         write_and_track(
             ctx,
@@ -342,6 +321,12 @@ fn plan_edit(ctx: &ToolContext, args: &EditArgs, explain: bool) -> Result<EditPl
     plan_replacement(args, explain, *file).map_err(ToolOutput::error)
 }
 
+/// Size in bytes before encoding, computed before allocating the replacement or its preview.
+fn replacement_size(len: usize, args: &EditArgs, count: usize) -> Option<usize> {
+    let kept = len.checked_sub(count.checked_mul(args.old.len())?)?;
+    kept.checked_add(count.checked_mul(args.new.len())?)
+}
+
 /// [`plan_edit`] of a file that is there.
 fn plan_replacement(args: &EditArgs, explain: bool, file: Existing) -> Result<EditPlan, String> {
     let path = args.path.as_str();
@@ -371,11 +356,11 @@ fn plan_replacement(args: &EditArgs, explain: bool, file: Existing) -> Result<Ed
     if count > 1 && !args.replace_all {
         return Err(model_text::many_matches(count));
     }
-    let new_text = if args.replace_all {
-        old_text.replace(args.old.as_str(), &args.new)
-    } else {
-        old_text.replacen(args.old.as_str(), &args.new, 1)
-    };
+    let size = replacement_size(old_text.len(), args, count);
+    if size.is_none_or(|n| n > MAX_EDIT_MIB * 1024 * 1024) {
+        return Err(model_text::edit_too_large(MAX_EDIT_MIB));
+    }
+    let new_text = old_text.replace(args.old.as_str(), &args.new);
     Ok(EditPlan {
         file,
         new_text,
@@ -502,6 +487,9 @@ fn plan_write(ctx: &ToolContext, path: &str) -> Result<WritePlan, String> {
             let canonical = fs::canonicalize(&abs).map_err(|e| model_text::io_failed(path, &e))?;
             let record = fresh_record(ctx, &canonical, &meta)?;
             let bytes = fs::read(&canonical).map_err(|e| model_text::io_failed(path, &e))?;
+            if ReadRecord::digest(&bytes) != record.sha256 {
+                return Err(model_text::STALE.to_owned());
+            }
             let old = decode_for_change(&bytes, path)?;
             Ok(WritePlan::Existing(Box::new(Existing {
                 canonical,
@@ -519,6 +507,14 @@ fn write_file(ctx: &ToolContext, path: &str, content: &str) -> Result<(String, S
     apply_write(ctx, path, content, plan_write(ctx, path)?)
 }
 
+/// A leading U+FEFF specifies the UTF-8 BOM. Other encodings keep their original form.
+fn write_content(content: &str) -> (&str, bool) {
+    match content.strip_prefix('\u{feff}') {
+        Some(text) => (text, true),
+        None => (content, false),
+    }
+}
+
 fn apply_write(
     ctx: &ToolContext,
     path: &str,
@@ -526,12 +522,14 @@ fn apply_write(
     plan: WritePlan,
 ) -> Result<(String, String), String> {
     let name = super::display_path(Path::new(path), ctx);
+    let (content, bom) = write_content(content);
     match plan {
-        WritePlan::Existing(file) => {
+        WritePlan::Existing(mut file) => {
+            let added = file.add_bom(bom);
             file.write(ctx, path, content)?;
             Ok((
                 model_text::rewritten(path),
-                unified_diff(&name, &file.old.text, content),
+                write_diff(&name, &file.old.text, content, added),
             ))
         }
         WritePlan::New => {
@@ -542,11 +540,14 @@ fn apply_write(
                 path,
                 &canonical,
                 content,
-                (TextEncoding::Utf8, false, LineEnding::Lf),
+                (TextEncoding::Utf8, bom, LineEnding::Lf),
                 None,
                 None,
             )?;
-            Ok((model_text::created(path), unified_diff(&name, "", content)))
+            Ok((
+                model_text::created(path),
+                new_file_diff(&name, content, bom),
+            ))
         }
     }
 }
@@ -554,17 +555,19 @@ fn apply_write(
 /// The diff `write_file` would write, if it would succeed (a new file: no directory is made).
 fn preview_write(ctx: &ToolContext, path: &str, content: &str) -> Option<String> {
     let name = super::display_path(Path::new(path), ctx);
-    let old = match plan_write(ctx, path).ok()? {
-        WritePlan::Existing(file) => {
+    let (content, bom) = write_content(content);
+    let (old, added) = match plan_write(ctx, path).ok()? {
+        WritePlan::Existing(mut file) => {
+            let added = file.add_bom(bom);
             encode_for(content, file.form(), Some(&file.old)).ok()?;
-            file.old.text
+            (file.old.text, added)
         }
         WritePlan::New => {
             ctx.resolve(Path::new(path)).file_name()?;
-            String::new()
+            return Some(new_file_diff(&name, content, bom));
         }
     };
-    Some(unified_diff(&name, &old, content))
+    Some(write_diff(&name, &old, content, added))
 }
 
 #[cfg(test)]
@@ -656,10 +659,39 @@ mod tests {
     }
 
     #[test]
+    fn preserving_lone_cr_does_not_confuse_it_with_literal_bytes() {
+        let diff = unified_diff("f", "x\0r\r\n", "y\0n\r");
+        assert!(diff.contains("\n-x\0r\r\n"), "{diff:?}");
+        assert!(diff.contains("\n+y\0n\r\n\\ No newline"), "{diff:?}");
+    }
+
+    #[test]
+    fn the_diff_limit_counts_replaced_lines_once_even_across_the_cut() {
+        let old = "old\n".repeat(300);
+        let new = "new\n".repeat(300);
+        let diff = unified_diff("f", &old, &new);
+        assert!(
+            diff.contains("[changed lines not fully shown: 300]"),
+            "{diff}"
+        );
+        let same = "unchanged\n".repeat(6);
+        let old = format!("{}{same}old\n", "gone\n".repeat(200));
+        let new = format!("{same}new\n");
+        let diff = unified_diff("f", &old, &new);
+        assert!(
+            diff.contains("[changed lines not fully shown: 4]"),
+            "{diff}"
+        );
+    }
+
+    #[test]
     fn diff_is_capped() {
+        use crate::fs::MAX_DIFF_LINES;
+
         let old: String = (0..500).map(|i| format!("{i}\n")).collect();
         let diff = unified_diff("f", &old, "");
-        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 1);
+        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 2);
+        assert!(diff.contains("[changed lines not fully shown: 303]"));
         assert!(
             diff.ends_with(&model_text::diff_cut(503 - MAX_DIFF_LINES)),
             "{}",

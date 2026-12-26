@@ -70,16 +70,27 @@ pub(super) fn file_rule(rule: Option<&str>, risk: Option<Risk>) -> String {
 /// Lines of an approval preview (the diff of an edit) printed before the question.
 pub(super) const APPROVAL_PREVIEW_LINES: usize = 40;
 
+#[derive(Clone, Copy)]
+pub(in crate::commands) enum Preview<'a> {
+    File(&'a str),
+    Other(&'a str),
+}
+
 /// What is printed for an approval request: the preview of the change, if any (escaped, at most
 /// [`APPROVAL_PREVIEW_LINES`] lines), then the question line ([`approval_question`]).
 pub(super) fn approval_text(
     kind: ApprovalKind,
     summary: &str,
     reason: Option<&str>,
-    preview: Option<&str>,
+    preview: Option<Preview<'_>>,
 ) -> String {
     let mut out = String::new();
-    if let Some(preview) = preview {
+    if let Some(Preview::File(diff)) = preview {
+        for line in naparnik_tui::app::approval_diff(diff, u16::MAX, APPROVAL_PREVIEW_LINES) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    } else if let Some(Preview::Other(preview)) = preview {
         let lines: Vec<&str> = preview.lines().collect();
         for line in lines.iter().take(APPROVAL_PREVIEW_LINES) {
             out.push_str(&sanitize(line));
@@ -115,7 +126,7 @@ pub(in crate::commands) fn request_text(
     kind: ApprovalKind,
     summary: &str,
     reason: Option<&str>,
-    preview: Option<&str>,
+    preview: Option<Preview<'_>>,
     danger: Option<Danger>,
 ) -> String {
     let mut out = approval_text(kind, summary, reason, preview);
@@ -215,8 +226,14 @@ impl Repl {
         };
         let danger = call_danger(*kind, *risk, summary);
         let mut question = self.renderer.agent_call(call_id.as_ref(), *kind, summary);
-        let (reason, preview) = (reason.as_deref(), preview.as_deref());
-        question += &request_text(*kind, summary, reason, preview, danger);
+        let preview = preview.as_deref().map(|s| {
+            if self.renderer.file_edit(call_id.as_deref()) {
+                Preview::File(s)
+            } else {
+                Preview::Other(s)
+            }
+        });
+        question += &request_text(*kind, summary, reason.as_deref(), preview, danger);
         let rule = always.as_deref();
         if agent.and_then(AgentQuestion::consent).is_none() {
             question += &file_rule(rule, *risk);

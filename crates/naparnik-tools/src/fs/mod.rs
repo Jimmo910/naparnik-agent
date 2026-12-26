@@ -23,6 +23,7 @@ use crate::{model_text, text};
 
 pub use edit::{EditFile, WriteFile};
 pub use kind::is_picture_file;
+pub use naparnik_core::display::diff::HIDDEN_IN_CUT;
 pub use read::{ListDir, ReadFile};
 pub use search::{Glob, Grep};
 

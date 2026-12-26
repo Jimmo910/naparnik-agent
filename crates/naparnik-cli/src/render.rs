@@ -28,8 +28,8 @@ pub struct Renderer<O: Write, E: Write> {
     line_open: bool,
     /// Text deltas of the assistant message being streamed.
     streamed: String,
-    /// `> name summary` of each call, for results that do not follow their own line.
-    calls: HashMap<String, String>,
+    /// The label and whether the tool produces a single-file edit preview.
+    calls: HashMap<String, (String, bool)>,
     /// The call whose `>` line was printed last (its result goes right under it).
     last_started: Option<String>,
     usage: Option<(u64, u64, u64, u64)>,
@@ -153,7 +153,9 @@ impl<O: Write, E: Write> Renderer<O, E> {
                     format!("> {name} {summary}")
                 };
                 self.note(&label)?;
-                self.calls.insert(call_id.clone(), label);
+                let file_edit =
+                    *kind == ToolKind::Client && naparnik_core::display::diff::file_edit(name);
+                self.calls.insert(call_id.clone(), (label, file_edit));
                 self.last_started = Some(call_id.clone());
             }
             Event::ToolOutputDelta { call_id, text } => self.agent_progress(call_id, text)?,
@@ -186,7 +188,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
             } => {
                 let label = self.calls.get(call_id).map_or_else(
                     || server_tools::display_name(name).to_owned(),
-                    |l| l.trim_start_matches("> ").to_owned(),
+                    |(label, _)| label.trim_start_matches("> ").to_owned(),
                 );
                 let result = match status {
                     CallStatus::Ok if summary.is_empty() => text::TOOL_OK.to_owned(),
@@ -287,7 +289,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
     fn call_finished(&mut self, call_id: &str, result: &str) -> io::Result<()> {
         let line = match (&self.last_started, self.calls.get(call_id)) {
             (Some(last), _) if last == call_id => format!("  {result}"),
-            (_, Some(label)) => format!("  {}: {result}", label.trim_start_matches("> ")),
+            (_, Some((label, _))) => format!("  {}: {result}", label.trim_start_matches("> ")),
             (_, None) => format!("  {result}"),
         };
         // Whatever follows is no longer right under a `>` line.
@@ -295,11 +297,16 @@ impl<O: Write, E: Write> Renderer<O, E> {
         self.note(&line)
     }
 
+    pub fn file_edit(&self, call: Option<&str>) -> bool {
+        call.and_then(|id| self.calls.get(id))
+            .is_some_and(|(_, edit)| *edit)
+    }
+
     /// The `>` line of the command or file `summary` an agent asks about under its call
     /// `call_id`: no event has shown it. Empty for every other question.
     pub fn agent_call(&self, call: Option<&String>, kind: ApprovalKind, summary: &str) -> String {
         let label = call.and_then(|id| self.calls.get(id));
-        match label.and_then(|label| label.strip_prefix("> run_agent ")) {
+        match label.and_then(|(label, _)| label.strip_prefix("> run_agent ")) {
             Some(started) if started != summary && kind == ApprovalKind::Tool => {
                 format!("> {}\n", sanitize(summary))
             }
@@ -311,7 +318,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
     /// The live output of other calls is for the TUI; their result comes with `ToolCallFinished`.
     fn agent_progress(&mut self, call_id: &str, line: &str) -> io::Result<()> {
         let label = self.calls.get(call_id);
-        let Some(agent) = label.and_then(|l| l.strip_prefix("> run_agent ")) else {
+        let Some(agent) = label.and_then(|(l, _)| l.strip_prefix("> run_agent ")) else {
             return Ok(());
         };
         let line = format!("  {agent}: {}", line.trim_end());
@@ -549,6 +556,9 @@ mod tests {
         for (id, name, summary) in [
             ("c1", "run_agent", "code: Тесты"),
             ("c2", "run_command", "ls"),
+            ("c3", "apply_agent_patch", "edit_file f"),
+            ("c4", "write_file", "f"),
+            ("c5", "edit_file", "g"),
         ] {
             let started = Event::ToolCallStarted {
                 call_id: id.into(),
@@ -568,6 +578,10 @@ mod tests {
         assert_eq!(shown("c1", ApprovalKind::ServerTool, "x"), "");
         assert_eq!(shown("c2", ApprovalKind::Tool, "ls"), "");
         assert_eq!(renderer.agent_call(None, ApprovalKind::Tool, "x"), "");
+        assert!(!renderer.file_edit(Some("c3")));
+        assert!(renderer.file_edit(Some("c4")));
+        assert!(renderer.file_edit(Some("c5")));
+        assert!(!renderer.file_edit(None));
     }
 
     /// A server call is named in Russian with its argument summary, its result line

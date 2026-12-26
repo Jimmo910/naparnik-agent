@@ -20,8 +20,8 @@ pub(crate) const LIST_DIR_DESC: &str = "Lists a directory.";
 pub(crate) const GLOB_DESC: &str =
     "Finds files by glob pattern, ignoring case, honouring .gitignore.";
 
-pub(crate) const GREP_DESC: &str = "Searches files with a Rust regex, honouring .gitignore; \
-     500 lines a call. Broad search: output_mode=files first.";
+pub(crate) const GREP_DESC: &str = "Rust regex, honours .gitignore. 20 MiB per file, 500 lines per \
+     call. Start broad searches with output_mode=files.";
 
 pub(crate) const EDIT_FILE_DESC: &str = "Replaces exact text in a file read with read_file; \
      old_string must be unique unless replace_all.";
@@ -45,6 +45,22 @@ pub(crate) const OLD_EQUALS_NEW: &str = "old_string and new_string are equal: no
 pub(crate) const NOT_IN_1251: &str =
     "the text has characters that the file's encoding (Windows-1251) does not have";
 pub(crate) const NO_CHANGES: &str = "(no changes)";
+pub(crate) const NEW_EMPTY: &str = "[new empty file]";
+pub(crate) const ADD_BOM: &str = "[+ UTF-8 BOM]";
+
+pub(crate) fn diff_line_cut(count: usize, total: usize, first: bool, hidden: bool) -> String {
+    let side = if first { "first" } else { "last" };
+    let marker = format!("… [line cut, {side} {count} of {total} characters omitted]");
+    if hidden {
+        format!("{} {marker}", naparnik_core::display::diff::HIDDEN_IN_CUT)
+    } else {
+        marker
+    }
+}
+
+pub(crate) fn edit_too_large(limit: usize) -> String {
+    format!("the replacement would exceed the edit_file limit of {limit} MiB of UTF-8 text")
+}
 
 pub(crate) fn missing_arg(name: &str) -> String {
     format!("the required parameter {name} is missing")
@@ -110,8 +126,8 @@ pub(crate) fn not_regular(path: &str) -> String {
 
 pub(crate) fn too_large(path: &str, size: u64, max: u64) -> String {
     format!(
-        "{path}: the file is too large ({size} bytes, the read_file limit is {max} bytes); reading \
-         in parts (offset) is not available for such a file: find the place with grep or read a \
+        "{path}: the file is too large ({size} bytes, the read_file limit is {max} bytes). \
+         The limit also applies with offset. Use grep for files up to 20 MiB or read a \
          fragment with a command (head, tail, sed -n)"
     )
 }
@@ -259,6 +275,25 @@ pub(crate) fn more_items(n: usize) -> String {
 pub(crate) const GREP_MATCHES: &str = "matches";
 pub(crate) const GREP_FILES: &str = "files";
 pub(crate) const BAD_OUTPUT_MODE: &str = "output_mode must be content, files or count";
+
+pub(crate) fn grep_too_large(path: &str) -> String {
+    format!("{path} is too large to search. The grep limit is 20 MiB per file.")
+}
+
+pub(crate) fn grep_skipped(large: usize, unreadable: usize, names: &[String]) -> String {
+    let reason = match (large, unreadable) {
+        (0, 0) => return String::new(),
+        (_, 0) => format!("{large} over 20 MiB"),
+        (0, _) => format!("{unreadable} unreadable"),
+        _ => format!("{large} over 20 MiB, {unreadable} unreadable"),
+    };
+    let more = if large + unreadable > names.len() {
+        ", …"
+    } else {
+        ""
+    };
+    format!("skipped {reason} ({}{more})", names.join(", "))
+}
 
 pub(crate) fn grep_more(n: usize, unit: &str, next: usize) -> String {
     format!("… {n} more {unit}; to read on, pass offset={next}")

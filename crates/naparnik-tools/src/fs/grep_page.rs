@@ -4,13 +4,14 @@
 //! cut the middle out of it.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use naparnik_core::tool::{ToolContext, ToolOutput};
 use regex::Regex;
 
-use super::encoding::decode;
-use super::{MAX_GREP_LINES, cut_line, split_lines};
+use super::encoding::{BINARY_PROBE, decode};
+use super::{MAX_GREP_LINES, chars, cut_line, first_chars, split_lines};
 use crate::model_text;
 
 /// Files larger than this are not searched.
@@ -107,7 +108,18 @@ impl Page {
 
     /// The text: the lines, `total_line` if there is one and, when entries are left after the
     /// page, the line that says where to go on. `total` counts all entries.
-    fn finish(mut self, view: View, total: usize, total_line: Option<&str>) -> String {
+    fn finish(
+        mut self,
+        view: View,
+        total: usize,
+        total_line: Option<&str>,
+        skipped: &str,
+    ) -> String {
+        let notice = if skipped.is_empty() {
+            0
+        } else {
+            chars(skipped) + 1
+        };
         if self.full && view.offset + self.shown == total {
             // Only context did not fit: the last match goes to the next page, with its context.
             while self.pop() == Some(false) {}
@@ -117,11 +129,18 @@ impl Page {
             let more =
                 (next < total).then(|| model_text::grep_more(total - next, view.mode.unit(), next));
             let total_line = total_line.map(str::to_owned);
-            let end: Vec<String> = total_line.into_iter().chain(more).collect();
+            let mut end: Vec<String> = total_line.into_iter().chain(more).collect();
             let end_chars: usize = end.iter().map(|l| l.chars().count() + 1).sum();
             // The newline counted after the last line is not printed.
-            let fits = self.chars + end_chars <= self.max_chars.saturating_add(1);
+            let budget = self.max_chars.saturating_add(1);
+            let used = self.chars + end_chars;
+            let fits = used + notice <= budget;
             if fits || self.pop().is_none() {
+                // Keep the only entry and the next offset even with a very small budget.
+                let room = budget.saturating_sub(used + 1);
+                if room > 0 && !skipped.is_empty() {
+                    end.insert(0, first_chars(skipped, room).to_owned());
+                }
                 return self.join(end);
             }
         }
@@ -142,14 +161,78 @@ impl Page {
     }
 }
 
-/// The text of a file to search; `None` for one that is too large, unreadable or binary.
-fn file_text(file: &Path) -> Option<String> {
-    if !fs::metadata(file).is_ok_and(|m| m.len() <= MAX_GREP_FILE_BYTES) {
-        return None;
+enum Skip {
+    TooLarge,
+    Unreadable(std::io::Error),
+    Binary,
+}
+
+impl Skip {
+    fn error(&self, name: &str) -> ToolOutput {
+        ToolOutput::error(match self {
+            Self::TooLarge => model_text::grep_too_large(name),
+            Self::Unreadable(e) => model_text::io_failed(name, e),
+            Self::Binary => model_text::binary(name),
+        })
     }
-    let bytes = fs::read(file).ok()?;
-    // Binary files are skipped (decode refuses them).
-    decode(&bytes).ok().map(|decoded| decoded.text)
+}
+
+/// Directory searches ignore binary files and report the other omissions with a few examples.
+#[derive(Default)]
+struct Skipped {
+    large: usize,
+    unreadable: usize,
+    names: Vec<String>,
+}
+
+impl Skipped {
+    fn add(&mut self, name: &str, reason: &Skip) {
+        match reason {
+            Skip::TooLarge => self.large += 1,
+            Skip::Unreadable(_) => self.unreadable += 1,
+            Skip::Binary => return,
+        }
+        if self.names.len() < 3 {
+            self.names.push(cut_line(name, 100));
+        }
+    }
+}
+
+fn file_text(file: &Path) -> Result<String, Skip> {
+    let file = fs::File::open(file).map_err(Skip::Unreadable)?;
+    let large = file.metadata().map_err(Skip::Unreadable)?.len() > MAX_GREP_FILE_BYTES;
+    let limit = if large {
+        BINARY_PROBE as u64
+    } else {
+        MAX_GREP_FILE_BYTES + 1
+    };
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(Skip::Unreadable)?;
+    if large || bytes.len() as u64 > MAX_GREP_FILE_BYTES {
+        // The file may have grown since metadata(). Only probe its beginning in either case.
+        decode(&bytes[..bytes.len().min(BINARY_PROBE)]).map_err(|_| Skip::Binary)?;
+        return Err(Skip::TooLarge);
+    }
+    decode(&bytes)
+        .map(|decoded| decoded.text)
+        .map_err(|_| Skip::Binary)
+}
+
+/// Only the first hit matters when listing file names. Counts and content need every hit.
+fn matching_lines<'a>(
+    mode: Mode,
+    regex: &Regex,
+    lines: impl Iterator<Item = &'a str>,
+) -> Vec<usize> {
+    let limit = if mode == Mode::Files { 1 } else { usize::MAX };
+    lines
+        .enumerate()
+        .filter(|(_, line)| regex.is_match(line))
+        .map(|(i, _)| i)
+        .take(limit)
+        .collect()
 }
 
 /// Lines `window` of the file, a matching one marked with `:`.
@@ -231,33 +314,94 @@ pub(super) fn report(
     regex: &Regex,
     files: &[(PathBuf, String)],
     view: View,
+    named: bool,
 ) -> ToolOutput {
     let mut page = Page::new(ctx.limits.max_output_chars);
+    let mut skipped = Skipped::default();
     // What `offset` counts, and the matching lines, of all files.
     let (mut total, mut matches) = (0usize, 0usize);
     for (file, name) in files {
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error(model_text::CANCELLED);
         }
-        let Some(text) = file_text(file) else {
-            continue;
+        let text = match file_text(file) {
+            Ok(text) => text,
+            Err(reason) if named => return reason.error(name),
+            Err(reason) => {
+                skipped.add(name, &reason);
+                continue;
+            }
         };
-        let lines = split_lines(&text);
-        let matched: Vec<usize> = (0..lines.len())
-            .filter(|&i| regex.is_match(lines[i]))
-            .collect();
+        let (lines, matched) = matches_in_file(view.mode, regex, &text);
         if !matched.is_empty() {
             matches += matched.len();
             total += push_file(&mut page, view, name, &lines, &matched, total);
         }
     }
-    if total == 0 {
-        return ToolOutput::ok(model_text::NO_MATCHES);
-    }
-    if view.offset >= total {
+    let note = model_text::grep_skipped(skipped.large, skipped.unreadable, &skipped.names);
+    if total > 0 && view.offset >= total {
         let past = model_text::grep_past_end(view.offset, total, view.mode.unit());
-        return ToolOutput::error(past);
+        return ToolOutput::error(page.finish(view, total, Some(&past), &note));
     }
-    let total_line = (view.mode == Mode::Count).then(|| model_text::grep_total(matches, total));
-    ToolOutput::ok(page.finish(view, total, total_line.as_deref()))
+    let total_line = if total == 0 {
+        Some(model_text::NO_MATCHES.to_owned())
+    } else {
+        (view.mode == Mode::Count).then(|| model_text::grep_total(matches, total))
+    };
+    ToolOutput::ok(page.finish(view, total, total_line.as_deref(), &note))
+}
+
+/// Only content pages need random access to the lines around a match.
+fn matches_in_file<'a>(mode: Mode, regex: &Regex, text: &'a str) -> (Vec<&'a str>, Vec<usize>) {
+    if mode != Mode::Content {
+        let matched = matching_lines(mode, regex, text.split_terminator('\n'));
+        return (Vec::new(), matched);
+    }
+    let lines = split_lines(text);
+    let matched = matching_lines(mode, regex, lines.iter().copied());
+    (lines, matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_lost_after_the_walk_is_reported_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let ctx = ToolContext::new(root.clone(), root);
+        let files = [(dir.path().join("gone"), "gone".to_owned())];
+        let regex = Regex::new("hit").unwrap();
+        let view = View {
+            mode: Mode::Content,
+            offset: 0,
+            context: 0,
+        };
+        let result = report(&ctx, &regex, &files, view, false);
+        assert!(
+            result.text.contains("1 unreadable (gone)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn only_files_mode_stops_after_the_first_matching_line() {
+        let regex = Regex::new("hit").unwrap();
+        for mode in [Mode::Files, Mode::Content, Mode::Count] {
+            let mut visited = 0;
+            let lines = ["miss", "hit", "hit", "miss"]
+                .into_iter()
+                .inspect(|_| visited += 1);
+            let found = matching_lines(mode, &regex, lines);
+            if mode == Mode::Files {
+                assert_eq!(visited, 2);
+                assert_eq!(found, [1]);
+            } else {
+                assert_eq!(visited, 4);
+                assert_eq!(found, [1, 2]);
+            }
+        }
+    }
 }

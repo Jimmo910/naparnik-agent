@@ -1674,18 +1674,51 @@ fn the_dialog_shows_the_preview_of_an_edit() {
     let row = shown.lines().position(|l| l == "+new").unwrap();
     assert_eq!(buf[(0, u16::try_from(row).unwrap())].fg, Color::Green);
 
+    // The first difference in an excerpt can still be beyond the right edge.
+    let common = "界".repeat(100);
+    let tail = "x".repeat(100);
+    let long = format!("@@ -1 +1 @@\n-{common}old{tail}\n+{common}new{tail}");
+    app.approval.as_mut().unwrap().preview = Some(long);
+    let narrow = screen(&app, 60, 20);
+    assert!(
+        narrow.contains("界oldx") && narrow.contains("界newx"),
+        "{narrow}"
+    );
+
+    // Later changes on the same line, including a control character, must be counted.
+    let a = "a".repeat(140);
+    let b = "b".repeat(49);
+    let wide = format!("@@ -1 +1 @@\n-first{a}x{b}z\n+other{a}\u{200b}{b}!");
+    app.approval.as_mut().unwrap().preview = Some(wide);
+    let small = screen(&app, 60, 15);
+    assert!(small.contains("Строк со скрытыми правками: 1"), "{small}");
+    assert!(small.contains("невидимые"), "{small}");
+
+    // A short dialog favours both sides of the actual edit over headers and context.
+    let context = " one\n two\n three";
+    let long = format!("--- a/f\n+++ b/f\n@@ -1,7 +1,7 @@\n{context}\n-old\n+new\n{context}");
+    app.approval.as_mut().unwrap().preview = Some(long);
+    let short = screen(&app, 60, 15);
+    assert!(short.contains("-old\n+new"), "{short}");
+
     // A long preview: at most 40 lines, and on a short viewport only what fits.
     for i in 0..60 {
         diff.push_str(&format!("+line {i}\n"));
     }
     app.approval.as_mut().unwrap().preview = Some(diff);
     let tall = screen(&app, 60, 80);
-    assert!(tall.contains("+line 34\n… ещё 25 строк"), "{tall}");
-    assert!(!tall.contains("+line 35"), "{tall}");
+    assert!(
+        tall.contains("+line 37\nСтрок со скрытыми правками: 22"),
+        "{tall}"
+    );
+    assert!(!tall.contains("+line 38"), "{tall}");
     let short = screen(&app, 60, 16);
     assert!(short.contains("4. Нет, с пояснением (Tab)"), "{short}");
     assert!(short.contains("› Сообщение"), "{short}");
-    assert!(short.contains("строк\n  1. Да (y)"), "{short}");
+    assert!(
+        short.contains("Строк со скрытыми правками: 56\n  1. Да (y)"),
+        "{short}"
+    );
     assert_eq!(short.lines().count(), 16);
     // The answer is unchanged by the preview.
     settle(&mut app);
@@ -1699,6 +1732,83 @@ fn app_with_turn() -> App {
     let mut app = app(80);
     ev(&mut app, Event::TurnStarted);
     app
+}
+
+#[test]
+fn an_edit_never_loses_the_warning_in_a_tiny_or_narrow_window() {
+    use naparnik_tui::app::approval_diff;
+
+    let diff = "@@ -1 +1 @@\n-aXbYc\n+a1b2c";
+    for room in [0, 1] {
+        let shown = approval_diff(diff, 60, room);
+        assert_eq!(shown, ["Строк со скрытыми правками: 1"]);
+    }
+    let long = format!(
+        "@@ -1 +1 @@\n-old{}X\n+new{}Y",
+        "a".repeat(80),
+        "a".repeat(80)
+    );
+    let shown = approval_diff(&long, 16, 4);
+    assert!(shown.iter().all(|line| line.width() <= 16));
+    let text = shown.join("");
+    assert!(text.contains("old") && text.contains("new"), "{text}");
+    assert!(text.contains("Строк со скрытыми правками: 1"), "{text}");
+
+    // An escaped control character can look exactly like the literal text it replaces.
+    let escaped = approval_diff("@@ -1 +1 @@\n-a\\x0d\n+a\r", 60, 6).join("\n");
+    assert!(
+        escaped.contains("Строк со скрытыми правками: 1"),
+        "{escaped}"
+    );
+    assert!(escaped.contains("невидимые"), "{escaped}");
+
+    let spaces = approval_diff("@@ -1 +1 @@\n-a \n+a\t", 60, 6).join("\n");
+    assert!(spaces.contains("-a␣\n+a⇥"), "{spaces}");
+
+    let pad = "c".repeat(50);
+    let swapped = format!("@@ -1,2 +1,2 @@\n-aaa{pad}X\n-bbb{pad}Y\n+bbb{pad}X\n+aaa{pad}Y");
+    let shown = approval_diff(&swapped, 30, 6).join("\n");
+    assert!(shown.contains("Строк со скрытыми правками: 2"), "{shown}");
+    for end in ["X", "Y"] {
+        assert_eq!(shown.matches(end).count(), 2, "{shown}");
+    }
+    for space in ['\u{a0}', '\u{202f}', '\u{2007}', '\u{3000}'] {
+        let diff = format!("@@ -1 +1 @@\n-a b\n+a{space}b");
+        let shown = approval_diff(&diff, 60, 4).join("\n");
+        assert!(
+            shown.contains(&format!("+a\\x{:02x}b", u32::from(space))),
+            "{shown}"
+        );
+        assert!(!shown.contains("Строк со скрытыми"), "{shown}");
+    }
+}
+
+#[test]
+fn only_a_changed_final_newline_needs_a_warning_when_its_marker_does_not_fit() {
+    use naparnik_tui::app::approval_diff;
+
+    let marker = "\\ No newline at end of file";
+    let same = format!("@@ -1 +1 @@\n-old\n{marker}\n+new\n{marker}");
+    assert_eq!(approval_diff(&same, 60, 2), ["-old", "+new"]);
+    let changed = format!("@@ -1 +1 @@\n-old\n{marker}\n+old");
+    let short = approval_diff(&changed, 60, 2).join("\n");
+    assert!(short.contains("Строк со скрытыми правками: 1"), "{short}");
+    let whole = approval_diff(&changed, 60, 3);
+    assert_eq!(whole, ["-old", marker, "+old"]);
+}
+
+#[test]
+fn a_terminal_shows_the_edit_even_when_an_extra_line_is_inserted_first() {
+    use naparnik_tui::app::approval_diff;
+
+    let pad = "a".repeat(140);
+    let diff = format!("@@ -1 +1,2 @@\n-{pad}old\n+extra\n+{pad}new");
+    let shown = approval_diff(&diff, 36, 3).join("\n");
+    assert!(shown.contains("aold") && shown.contains("anew"), "{shown}");
+    assert!(
+        shown.contains("+extra") && !shown.contains("Строк со скрытыми"),
+        "{shown}"
+    );
 }
 
 #[test]
