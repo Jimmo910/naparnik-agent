@@ -41,8 +41,24 @@ pub(super) async fn untouched(program: &Program, root: &Path) -> bool {
 }
 
 async fn safe_to_remove(program: &Program, root: &Path, cleanup: Cleanup) -> bool {
-    let empty = fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
-    empty || check_files(program, root, cleanup).await.unwrap_or(false)
+    match no_checkout_files(root, cleanup) {
+        Ok(true) => true,
+        Ok(false) => check_files(program, root, cleanup).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Git may reject a path before writing any file. In that case read-tree would reject it
+/// too, but a complete listing can show that only the registration file is there.
+fn no_checkout_files(root: &Path, cleanup: Cleanup) -> std::io::Result<bool> {
+    let mut entries = fs::read_dir(root)?;
+    let Some(first) = entries.next().transpose()? else {
+        return Ok(true);
+    };
+    Ok(matches!(cleanup, Cleanup::Interrupted)
+        && first.file_name() == ".git"
+        && first.file_type()?.is_file()
+        && entries.next().is_none())
 }
 
 /// Git writes the index after the files: they are compared by an index made for that.
