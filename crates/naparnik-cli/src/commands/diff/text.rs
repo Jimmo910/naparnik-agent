@@ -11,6 +11,9 @@ pub const REPL_DIFF_NO_GIT: &str = "git не найден в PATH";
 pub const REPL_DIFF_RUN_FAILED: &str = "не удалось запустить git";
 /// "git diff не завершил работу за 20 с".
 pub const REPL_DIFF_TIMEOUT: &str = "git diff не завершил работу за";
+pub const SETTINGS_TIMEOUT: &str = "Напарник не успел прочитать настройки git за";
+pub const REPOSITORY_TIMEOUT: &str = "Напарник не успел проверить каталог репозитория за";
+pub const UNTRACKED_TIMEOUT: &str = "Напарник не успел получить список неотслеживаемых файлов за";
 pub const REPL_DIFF_FAILED: &str = "git завершился с кодом";
 /// Followed by the directory git named.
 pub const REPL_DIFF_FOREIGN_COMMON_DIR: &str = "/diff не запускает git без песочницы: настройки и \

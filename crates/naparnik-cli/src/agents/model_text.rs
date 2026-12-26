@@ -8,7 +8,7 @@ use naparnik_tools::worktree::{Error, Litter};
 use super::list;
 use super::runner::Ran;
 use super::store::{Project, Record};
-use crate::copy::text::manual_path;
+use crate::copy::text::command_word;
 
 pub(super) const RUN_AGENT_DESC: &str = "Starts a separate agent on a task of its own and returns \
      its answer. Use it only when the user asked for agents or for delegating work; never because \
@@ -166,6 +166,15 @@ pub(super) fn no_copy(error: &Error) -> String {
         Error::Untrusted(_) | Error::Roots { .. } => {
             format!("role code cannot work here. {OTHER_ROLES}. {error}")
         }
+        Error::IncludeTimeout(limit) => format!(
+            "role code could not create a copy. Checking included Git settings took longer than \
+             {} seconds. Try again later. {OTHER_ROLES}",
+            limit.as_secs()
+        ),
+        Error::CheckTimeout(limit) => format!(
+            "role code could not check the repository within {} seconds. Try again later. {OTHER_ROLES}",
+            limit.as_secs()
+        ),
         Error::Timeout(limit) => format!(
             "role code could not create a copy: Git did not finish within {} seconds. It may work \
              later; if it fails again, tell the user. {OTHER_ROLES}",
@@ -225,14 +234,15 @@ pub(super) fn patch_failed(why: &str, copy: &Path, project: &Project) -> String 
 
 /// How the user removes a kept copy. Git refuses a copy whose project has been moved.
 fn removal_steps(copy: &str, project: &Project) -> String {
-    if manual_path(copy, cfg!(windows)) {
+    if let Some(word) = command_word(copy) {
+        removal_command(&word, project)
+    } else {
         let steps = removal_command("<directory>", project);
-        return format!(
+        format!(
             "The directory for the command: {copy}. The user puts it in place of <directory> \
              unchanged, quoted by the rules of their shell (cmd or PowerShell). {steps}"
-        );
+        )
     }
-    removal_command(&format!("\"{copy}\""), project)
 }
 
 fn removal_command(arg: &str, project: &Project) -> String {

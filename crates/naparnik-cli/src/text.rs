@@ -433,6 +433,7 @@ pub const REPL_DIFF_NOT_GIT: &str =
     "Каталог проекта не в репозитории git: /diff показывать нечего.";
 /// Seconds, after a number.
 pub const SECONDS_SHORT: &str = "с";
+pub const INCLUDE_TIMEOUT: &str = "Напарник не успел проверить подключённые файлы настроек git за";
 pub const BAD_RULES: &str = "ошибка в правилах разрешений";
 pub const BAD_CHECKS: &str = "ошибка в настройках [[checks]]";
 

@@ -22,7 +22,6 @@ use super::{Show, diff_command, diff_text, output_within, resolve_git, text};
 #[cfg(unix)]
 use {
     super::{Project, Refused, changes, stat},
-    crate::text as common,
     naparnik_tools::git_include::TIME_LIMIT,
 };
 
@@ -443,6 +442,7 @@ async fn too_many_includes_are_refused() {
 
 /// The questions about the included files have a time limit of their own. A git that does not answer
 /// one is a refusal with that limit, for the patch and for the summary, and no change is shown.
+/// Unix only because the stand-in needs sh to forward git's arguments intact and exec sleep.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_slow_answer_about_an_included_file_shows_no_changes() {
@@ -464,11 +464,18 @@ async fn a_slow_answer_about_an_included_file_shows_no_changes() {
         limit: Duration::from_secs(60),
     };
     assert_eq!(TIME_LIMIT, Duration::from_secs(3));
-    let message = format!("{} 3 {}", text::REPL_DIFF_TIMEOUT, common::SECONDS_SHORT);
-    let expected = Refused::Error(message);
+    let expected =
+        Refused::Error("Напарник не успел проверить подключённые файлы настроек git за 3 с".into());
     let (mut for_patch, mut for_summary) = (Some(slow.clone()), Some(slow));
     // Both at once: the test takes one limit, not two.
+    let start = std::time::Instant::now();
     let (patch, summary) = tokio::join!(changes(&mut for_patch, &of), stat(&mut for_summary, &of));
+    let elapsed = start.elapsed();
+    // Allow for the preliminary git calls, but not a full per-command timeout.
+    assert!(
+        (TIME_LIMIT..super::CHECK_TIMEOUT).contains(&elapsed),
+        "{elapsed:?}"
+    );
     assert_eq!(patch, Err(expected.clone()));
     assert_eq!(summary, Err(expected));
 }

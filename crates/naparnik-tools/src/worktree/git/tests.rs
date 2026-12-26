@@ -40,6 +40,88 @@ const SLOW_GIT: &str = if cfg!(windows) {
 };
 
 #[tokio::test]
+async fn a_directory_that_disappeared_during_add_does_not_block_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n\
+         if not exist calls 1>&2 echo warning: could not open directory 'gone/': No such file or directory\r\n\
+         echo add>>calls\r\n"
+    } else {
+        "#!/bin/sh\n\
+         if [ ! -f calls ]; then\n\
+             echo \"warning: could not open directory 'gone/': No such file or directory\" >&2\n\
+         fi\n\
+         echo add >>calls\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    git.stage().await.unwrap();
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+}
+
+#[tokio::test]
+async fn only_the_second_directory_warning_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n\
+         if exist twice exit /b 1\r\n\
+         if exist once echo add>twice\r\n\
+         if exist once 1>&2 echo warning: could not open directory 'locked/': Permission denied\r\n\
+         if not exist once 1>&2 echo warning: could not open directory 'gone/': Permission denied\r\n\
+         echo add>once\r\n"
+    } else {
+        "#!/bin/sh\n\
+         [ -f twice ] && exit 1\n\
+         if [ -f once ]; then echo add >twice; name=locked; else name=gone; fi\n\
+         echo \"warning: could not open directory '$name/': Permission denied\" >&2\n\
+         echo add >once\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    let Error::Staging(details) = git.stage().await.unwrap_err() else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.unreadable.shown, ["locked"]);
+}
+
+#[tokio::test]
+async fn successful_add_with_unreadable_directories_stops_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let mut script = String::from(if cfg!(windows) {
+        "@echo off\r\n"
+    } else {
+        "#!/bin/sh\n"
+    });
+    for i in 0..12 {
+        let line = format!("warning: could not open directory 'dir{i}/': Permission denied");
+        if cfg!(windows) {
+            script.push_str(&format!("1>&2 echo {line}\r\n"));
+        } else {
+            script.push_str(&format!("echo \"{line}\" >&2\n"));
+        }
+    }
+    let git = scripted(dir.path(), &script, &cancel);
+    let result = crate::worktree::submodules::stage_the_rest(&git)
+        .await
+        .map(|_| ());
+    let error = result.unwrap_err();
+    let Error::Staging(details) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(details.unreadable.shown.len(), 10);
+    assert_eq!(details.unreadable.more, 2);
+    let model = error.to_string();
+    assert!(
+        model.contains("\"dir9\"") && model.contains("and 2 more"),
+        "{model}"
+    );
+    assert!(!model.contains("dir10"), "{model}");
+    assert!(model.contains("restore access"), "{model}");
+}
+
+#[tokio::test]
 async fn a_slow_answer_about_an_included_file_is_a_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
@@ -58,7 +140,7 @@ async fn a_slow_answer_about_an_included_file_is_a_timeout() {
     let mounts = git_place::Mounts::read();
     let answer = git.includes(listed, &dirs, mounts).await.map(|_| ());
     assert!(
-        matches!(answer, Err(Error::Timeout(limit)) if limit == TIME_LIMIT),
+        matches!(answer, Err(Error::IncludeTimeout(limit)) if limit == TIME_LIMIT),
         "{answer:?}"
     );
 }

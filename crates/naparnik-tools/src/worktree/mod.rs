@@ -8,6 +8,7 @@ mod cleanup;
 mod git;
 mod litter;
 pub mod named;
+mod staging;
 mod submodules;
 #[cfg(test)]
 mod tests;
@@ -17,10 +18,10 @@ use crate::git_settings::SettingsError;
 pub use cleanup::{remove_orphan, without_git};
 use git::{Git, Program, Step};
 pub use litter::Litter;
+pub use staging::{Directories, Staging};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-pub use submodules::Nested;
 use tokio_util::sync::CancellationToken;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -73,6 +74,12 @@ pub enum Error {
     Cancelled,
     #[error("git timed out after {0:?}")]
     Timeout(Duration),
+    #[error("checking included Git settings timed out after {0:?}")]
+    IncludeTimeout(Duration),
+    #[error("checking the repository timed out after {0:?}")]
+    CheckTimeout(Duration),
+    #[error("removing the copy timed out after {0:?}")]
+    RemovalTimeout(Duration),
     #[error("git apply may have written some files: {0}")]
     ApplyFailed(#[source] Box<Error>),
     /// Git could not be kept from starting the programs its settings name.
@@ -106,10 +113,9 @@ pub enum Error {
     /// The patch would put that file or link where the project has the submodule.
     #[error("a directory above the submodule {0} was replaced by a file or a link")]
     CutOff(String),
-    /// Git takes directories in the copy for repositories of their own, but they have no commit to
-    /// name.
+    /// Git could not stage the whole copy.
     #[error("{0}")]
-    Nested(Nested),
+    Staging(Box<Staging>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -118,7 +124,15 @@ impl Error {
     /// Says nothing about the repository (a slow network folder, a busy file): [`create`] may
     /// still work.
     pub fn is_inconclusive(&self) -> bool {
-        matches!(self, Self::Timeout(_) | Self::Cancelled | Self::Io(_))
+        matches!(
+            self,
+            Self::Timeout(_)
+                | Self::IncludeTimeout(_)
+                | Self::CheckTimeout(_)
+                | Self::RemovalTimeout(_)
+                | Self::Cancelled
+                | Self::Io(_)
+        )
     }
 }
 
@@ -299,7 +313,7 @@ pub async fn check(project_root: &Path, parent_dir: &Path, closed: &Closed) -> R
     let source = Source::open(project_root, parent_dir, closed, &cancel);
     let source = tokio::time::timeout(CHECK_TIMEOUT, source).await;
     source
-        .map_err(|_| Error::Timeout(CHECK_TIMEOUT))?
+        .map_err(|_| Error::CheckTimeout(CHECK_TIMEOUT))?
         .map(|_| ())
 }
 
