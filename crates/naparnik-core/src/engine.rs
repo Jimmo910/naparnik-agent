@@ -932,7 +932,9 @@ impl State {
         );
         let mut stream = if interruptible {
             let send = self.started.clone().sending(&sent.message, send);
-            self.race_answer(send, sent).await??
+            self.race_answer(send, sent)
+                .await?
+                .inspect_err(|e| self.check_approval_refusal(sent, e))?
         } else {
             self.while_closing(send).await?
         };
@@ -1067,7 +1069,8 @@ impl State {
             self.refuse_calls(calls, stats);
             return Ok(self.results(calls));
         }
-        let ctx = self.tool_context(cancel.clone());
+        let mut ctx = self.tool_context(cancel.clone());
+        ctx.read_tracker = self.config.read_tracker.for_answer();
         let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
             match self.tools.get(&call.name) {
@@ -1092,20 +1095,17 @@ impl State {
         }))
         .buffer_unordered(MAX_PARALLEL_READS);
         let mut batch = std::pin::pin!(batch);
-        loop {
-            match self.race(batch.next()).await {
-                Ok(Some((call_id, output))) => self.finish_run(&call_id, output, stats),
-                Ok(None) => break,
-                Err(stop) => {
-                    cancel.cancel();
-                    return Err(stop);
-                }
-            }
+        while let Some((call_id, output)) = self
+            .race(batch.next())
+            .await
+            .inspect_err(|_| cancel.cancel())?
+        {
+            self.finish_run(&call_id, output, stats);
         }
-        if let Err(stop) = self.run_in_order(in_order, &ctx, stats).await {
-            cancel.cancel();
-            return Err(stop);
-        }
+        self.run_in_order(in_order, &ctx, stats)
+            .await
+            .inspect_err(|_| cancel.cancel())?;
+        ctx.read_tracker.publish();
         Ok(self.results(calls))
     }
 

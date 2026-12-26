@@ -282,9 +282,9 @@ impl State {
         let saved = async move { backend.get_conversation(&conversation).await };
         // The stream is gone. Interrupting the lookup leaves unconfirmed results
         // for the same bounded closing as any other interrupted turn.
-        let saved = self.race_answer(saved, sent).await?;
-        let Some(events) = saved.ok().and_then(|saved| sent.missed_events(&saved)) else {
-            self.remember_stop(sent);
+        let saved = self.race_answer(saved, sent).await?.unwrap_or_default();
+        let Some(events) = sent.missed_events(&saved) else {
+            self.without_answer(sent, &saved);
             return Err(error.into());
         };
         self.commit_message(sent);
@@ -307,7 +307,7 @@ impl State {
             return Ok(());
         }
         if !answered {
-            self.remember_stop(sent);
+            self.without_answer(sent, &saved);
             return Err(error.into());
         }
         let (message, result) = if self.pending.is_some() {
@@ -319,6 +319,20 @@ impl State {
             message: message.to_owned(),
         });
         result
+    }
+
+    /// The user echo can reach the leaf through the stream or the lookup.
+    fn without_answer(&mut self, sent: &Sent, saved: &[ConversationMessage]) {
+        if sent.message.role == Role::User
+            && self.leaf != sent.message.parent_uuid
+            && let Some(id) = &self.leaf
+            && saved.iter().any(|m| &m.uuid == id && sent.is_saved_as(m))
+        {
+            self.emit(Event::Notice {
+                message: text::QUESTION_SAVED.to_owned(),
+            });
+        }
+        self.remember_stop(sent);
     }
 
     /// The part of `text` behind what was `shown`, as a delta: a front end that shows an answer by
