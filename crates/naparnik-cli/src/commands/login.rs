@@ -4,13 +4,14 @@ use std::io::{IsTerminal as _, Read as _};
 
 use anyhow::Context as _;
 use naparnik_api::ApiKey;
-use naparnik_core::config::{Dirs, EnvSource, remove_key_file, write_key_file};
+use naparnik_core::config::{Dirs, EnvSource, remove_key_files, write_key_file};
 
 use crate::context::Context;
 use crate::errors::{EXIT_ERROR, EXIT_OK};
-use crate::text;
+use crate::text as common;
 
 mod check;
+mod text;
 
 use check::Check;
 
@@ -24,7 +25,7 @@ pub async fn login(ctx: &Context) -> anyhow::Result<u8> {
 
 /// Reads a key and saves it; `false`: the server refused it.
 pub(super) async fn enter(ctx: &Context) -> anyhow::Result<bool> {
-    let raw = read_key_input().context(text::LOGIN_READ_FAILED)?;
+    let raw = read_key_input().context(common::LOGIN_READ_FAILED)?;
     save(ctx, &ApiKey::parse(&raw)?).await
 }
 
@@ -37,21 +38,21 @@ pub(super) async fn save(ctx: &Context, key: &ApiKey) -> anyhow::Result<bool> {
     }
     let path = ctx.dirs.default_key_file();
     write_key_file(&path, key)
-        .with_context(|| format!("{} {}", text::LOGIN_SAVE_FAILED, path.display()))?;
-    println!("{} {}", text::LOGIN_SAVED, path.display());
+        .with_context(|| format!("{} {}", common::LOGIN_SAVE_FAILED, path.display()))?;
+    println!("{} {}", common::LOGIN_SAVED, path.display());
     check.report();
     if ctx
         .env()
         .var("NAPARNIK_API_KEY")
         .is_some_and(|v| !v.trim().is_empty())
     {
-        eprintln!("{}: {}", text::WARNING, text::LOGIN_ENV_OVERRIDES);
+        eprintln!("{}: {}", common::WARNING, common::LOGIN_ENV_OVERRIDES);
     }
     if let Some(file) = &ctx.config.settings.api_key_file {
         eprintln!(
             "{}: {} {}",
-            text::WARNING,
-            text::LOGIN_SETTING_OVERRIDES,
+            common::WARNING,
+            common::LOGIN_SETTING_OVERRIDES,
             file.display()
         );
     }
@@ -113,23 +114,29 @@ fn prompt_key() -> std::io::Result<String> {
             config
         }
     };
-    rpassword::prompt_password_with_config(text::LOGIN_PROMPT, config.build())
+    rpassword::prompt_password_with_config(common::LOGIN_PROMPT, config.build())
 }
 
 pub fn logout(dirs: &Dirs, env: &dyn EnvSource) -> anyhow::Result<u8> {
     let path = dirs.default_key_file();
-    let removed = remove_key_file(&path)
+    let result = remove_key_files(&path)
         .with_context(|| format!("{} {}", text::LOGOUT_FAILED, path.display()))?;
-    if removed {
-        println!("{} {}", text::LOGOUT_DONE, path.display());
-    } else {
-        println!("{} {}", text::LOGOUT_NONE, path.display());
+    match (result.removed, result.link_target) {
+        (true, Some(target)) => {
+            let remaining = target.is_file().then_some(target.as_path());
+            println!("{}", text::logout_link(&path, remaining));
+        }
+        (true, None) => println!("{} {}", text::LOGOUT_DONE, path.display()),
+        (false, _) => println!("{} {}", text::LOGOUT_NONE, path.display()),
+    }
+    if result.staged.context(text::LOGOUT_STAGING_FAILED)? {
+        println!("{}", text::LOGOUT_STAGING_DONE);
     }
     if env
         .var("NAPARNIK_API_KEY")
         .is_some_and(|v| !v.trim().is_empty())
     {
-        eprintln!("{}: {}", text::WARNING, text::LOGOUT_ENV_STILL_SET);
+        eprintln!("{}: {}", common::WARNING, text::LOGOUT_ENV_STILL_SET);
     }
     Ok(EXIT_OK)
 }

@@ -1,6 +1,8 @@
 //! What the front ends do with the journal of the running session: `/export`, `/copy` and
 //! `/fork`; and the deletion of `exec`, which spares a conversation another session uses.
 
+mod text;
+
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -9,18 +11,18 @@ use naparnik_core::display::{as_written, sanitize};
 use naparnik_core::permissions::{PathGuard, PathVerdict};
 use naparnik_core::sandbox;
 use naparnik_core::session::{
-    Journal, conversation_in_use, fork_journal, last_answer, last_code_block, markdown,
+    Journal, conversation_in_use, fork_journal_with_report, last_answer, last_code_block, markdown,
     read_journal,
 };
 use naparnik_core::slash::CopyWhat;
 
 use crate::context::Context;
 use crate::session::{self, DELETE_TIMEOUT, Session};
-use crate::text;
+use crate::text as common;
 
 /// The journal of the session, read off the async threads. `Err`: the message to show.
 async fn read(journal: Option<&Path>) -> Result<Journal, String> {
-    let path = journal.ok_or(text::NO_JOURNAL)?.to_path_buf();
+    let path = journal.ok_or(common::NO_JOURNAL)?.to_path_buf();
     blocking(move || read_journal(&path).map_err(|e| e.to_string())).await
 }
 
@@ -63,16 +65,16 @@ pub(crate) async fn export(
     let path = what.target(&journal.meta.session_id);
     let shown = sanitize(&path.display().to_string()).into_owned();
     if guard.check(&path, what.cwd, true) == PathVerdict::Secret {
-        return Err(format!("{} {shown}", text::EXPORT_SECRET));
+        return Err(format!("{} {shown}", common::EXPORT_SECRET));
     }
     let written = as_written(&markdown(&journal));
-    let warning = text::text_warning(&written, text::KEPT_SAVED);
+    let warning = common::text_warning(&written, common::KEPT_SAVED);
     blocking(move || {
         write_new(&path, &written.text).map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => format!("{} {shown}", text::EXPORT_EXISTS),
-            _ => format!("{} {shown}: {e}", text::EXPORT_FAILED),
+            io::ErrorKind::AlreadyExists => format!("{} {shown}", common::EXPORT_EXISTS),
+            _ => format!("{} {shown}: {e}", common::EXPORT_FAILED),
         })?;
-        let line = format!("{} {shown}", text::EXPORTED);
+        let line = format!("{} {shown}", common::EXPORTED);
         Ok(with_warning(&line, warning.as_deref()))
     })
     .await
@@ -96,11 +98,11 @@ pub(crate) async fn copy_text(
 ) -> Result<(String, Option<String>), String> {
     let journal = read(journal).await?;
     let found = match what {
-        CopyWhat::Answer => last_answer(&journal).ok_or(text::COPY_NO_ANSWER),
-        CopyWhat::Code => last_code_block(&journal).ok_or(text::COPY_NO_CODE),
+        CopyWhat::Answer => last_answer(&journal).ok_or(common::COPY_NO_ANSWER),
+        CopyWhat::Code => last_code_block(&journal).ok_or(common::COPY_NO_CODE),
     }?;
     let written = as_written(&found.replace("\r\n", "\n"));
-    let warning = text::text_warning(&written, text::KEPT_COPIED);
+    let warning = common::text_warning(&written, common::KEPT_COPIED);
     Ok((written.text, warning))
 }
 
@@ -124,8 +126,9 @@ pub(crate) async fn fork(data_dir: &Path, journal: Option<&Path>) -> Result<Fork
     }
     let data_dir = data_dir.to_path_buf();
     let from = source.path;
-    let path = blocking(move || {
-        fork_journal(&data_dir, &from).map_err(|e| format!("{}: {e}", text::FORK_FAILED))
+    let (path, failures) = blocking(move || {
+        fork_journal_with_report(&data_dir, &from)
+            .map_err(|e| format!("{}: {e}", text::FORK_FAILED))
     })
     .await?;
     let session_id = path
@@ -133,6 +136,11 @@ pub(crate) async fn fork(data_dir: &Path, journal: Option<&Path>) -> Result<Fork
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let note = text::forked(&session_id, &source.meta.session_id);
+    let note = match failures {
+        Some(0) => note,
+        Some(n) => format!("{note}\n{} ({n}).", text::FORK_MISSING),
+        None => format!("{note}\n{}", text::FORK_BACKUPS_UNAVAILABLE),
+    };
     Ok(Forked {
         session_id,
         path,
@@ -146,12 +154,16 @@ pub(crate) async fn delete_unshared(ctx: &Context, session: &Session, conversati
     let data_dir = ctx.dirs.data.clone();
     let base_url = ctx.config.settings.base_url.clone();
     let (id, uuid) = (session.session_id.clone(), conversation.to_owned());
-    let shared = blocking(move || Ok(conversation_in_use(&data_dir, &uuid, &id, &base_url))).await;
-    // A check that did not finish keeps the conversation.
-    if shared.unwrap_or(true) {
-        eprintln!("{} {conversation}", text::EXEC_KEPT_SHARED);
-    } else {
-        session::delete_conversation(&session.client, conversation, DELETE_TIMEOUT).await;
+    let shared = blocking(move || {
+        conversation_in_use(&data_dir, &uuid, &id, &base_url).map_err(|e| e.to_string())
+    })
+    .await;
+    match shared {
+        Ok(false) => {
+            session::delete_conversation(&session.client, conversation, DELETE_TIMEOUT).await;
+        }
+        Ok(true) => eprintln!("{} {conversation}", text::EXEC_KEPT_SHARED),
+        Err(_) => eprintln!("{} {conversation}", text::EXEC_KEPT_UNCHECKED),
     }
 }
 
@@ -188,6 +200,53 @@ mod tests {
         (said, std::fs::read_to_string(dir.join("out.md")).unwrap())
     }
 
+    fn fork_source(dir: &Path) -> PathBuf {
+        use naparnik_core::config::PermissionMode;
+        use naparnik_core::session::SessionState;
+
+        let path = journal(dir, "Ответ");
+        JournalWriter::append(&path)
+            .unwrap()
+            .state(&SessionState {
+                conversation_uuid: Some("shared".into()),
+                leaf_uuid: Some("a".into()),
+                pending_calls: Vec::new(),
+                preamble_due: false,
+                mode: PermissionMode::Ask,
+                title: None,
+                extra_dirs: Vec::new(),
+            })
+            .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn fork_warns_when_the_backup_directory_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fork_source(dir.path());
+        let backups = path.with_extension(naparnik_core::rewind::BACKUPS_EXT);
+        std::fs::write(&backups, "occupied").unwrap();
+        let branch = fork(dir.path(), Some(&path)).await.unwrap();
+        assert!(branch.note.ends_with(text::FORK_BACKUPS_UNAVAILABLE));
+        assert_eq!(std::fs::read(backups).unwrap(), b"occupied");
+        assert!(branch.path.is_file());
+    }
+
+    #[tokio::test]
+    async fn fork_reports_the_missing_rewind_copy_and_still_opens_the_branch() {
+        use naparnik_core::rewind::BACKUPS_EXT;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fork_source(dir.path());
+        let backups = path.with_extension(BACKUPS_EXT);
+        std::fs::create_dir_all(backups.join("broken")).unwrap();
+        std::fs::write(backups.join("good"), "saved").unwrap();
+        let branch = fork(dir.path(), Some(&path)).await.unwrap();
+        assert!(branch.note.contains("для /rewind (1)"), "{}", branch.note);
+        let good = branch.path.with_extension(BACKUPS_EXT).join("good");
+        assert_eq!(std::fs::read(good).unwrap(), b"saved");
+    }
+
     #[tokio::test]
     async fn code_is_copied_and_saved_as_written_with_a_warning() {
         let dir = tempfile::tempdir().unwrap();
@@ -210,7 +269,7 @@ mod tests {
 
         let (said, file) = exported(dir.path(), &path).await;
         assert!(file.contains(&format!("```bsl\n{code}\n```")), "{file:?}");
-        assert!(said.starts_with(text::EXPORTED), "{said}");
+        assert!(said.starts_with(common::EXPORTED), "{said}");
         assert!(
             said.ends_with(&format!("\n{}", warning("сохранены"))),
             "{said}"

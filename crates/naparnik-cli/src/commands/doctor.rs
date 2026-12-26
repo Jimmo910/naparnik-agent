@@ -31,7 +31,7 @@ pub async fn run(ctx: &Context) -> anyhow::Result<u8> {
     }
     print_project(ctx);
 
-    let mut ok = true;
+    let mut ok = check_retention(ctx);
     if let Some(found) = local_key(ctx) {
         let client = ctx.client_with(found)?;
         match client.budget().await {
@@ -67,10 +67,25 @@ pub fn run_offline(ctx: &Context) -> u8 {
     print_settings(ctx, true);
     println!("{}", text::DOCTOR_OFFLINE_SANDBOX);
     print_project(ctx);
-    let ok = local_key(ctx).is_some();
+    let mut ok = check_retention(ctx);
+    ok &= local_key(ctx).is_some();
     println!("{}", text::DOCTOR_OFFLINE_SERVER);
     println!("{}", text::DOCTOR_OFFLINE_MCP);
     verdict(ok, text::DOCTOR_LOCAL_GOOD)
+}
+
+fn check_retention(ctx: &Context) -> bool {
+    if ctx.config.settings.sessions.keep_days != 0
+        && let Err(error) = naparnik_core::session::check_journals(&ctx.dirs.data)
+    {
+        println!(
+            "{} {}",
+            text::DOCTOR_RETENTION,
+            crate::retention::check_detail(&error)
+        );
+        return false;
+    }
+    true
 }
 
 fn print_settings(ctx: &Context, offline: bool) {

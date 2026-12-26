@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use naparnik_core::session::{LockError, SessionLock};
 use tokio_util::sync::CancellationToken;
 
 use super::git::{Git, Program, program};
@@ -65,6 +66,16 @@ pub struct Named {
     /// Files a new copy gets, and uncommitted changes it does not get; 0 for one that exists.
     pub tracked: usize,
     pub uncommitted: usize,
+}
+
+/// The result after the worktree directory has gone.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Removal {
+    Complete,
+    /// Git could not delete the branch, for example because it is in use.
+    BranchLeft,
+    /// No other branch or original HEAD protects this commit.
+    LastBranch(String),
 }
 
 /// What a session leaves in its copy.
@@ -206,6 +217,17 @@ pub(super) async fn open_copy<'a>(
     Ok(git)
 }
 
+/// A temporary index has no file times, so checking the copy can read the whole checkout.
+pub(super) async fn open_unfinished<'a>(
+    program: &Program,
+    root: &Path,
+    cancel: &'a CancellationToken,
+) -> Result<Git<'a>> {
+    let mut git = open_copy(program, root, cancel).await?;
+    git.timeout = TIMEOUT;
+    Ok(git)
+}
+
 /// Whether Git does not show the changes of a file, by its line of `ls-files -v --stage`: a small
 /// letter is assume-unchanged, `S` skip-worktree. Without the file (a sparse checkout) nothing can
 /// be lost.
@@ -252,18 +274,37 @@ fn lock_reason(own_dir: &Path) -> Result<Option<String>> {
     }
 }
 
-/// The commits in the reflog of `name`, one per line. Without the reflog nobody knows what was
-/// left behind: an error.
-async fn reflog(git: &Git<'_>, name: &str) -> Result<Vec<u8>> {
-    match git.run(&["reflog", "exists", name]).await {
-        Err(Error::Git(_)) => return Err(Error::NoReflog),
-        other => other?,
-    };
-    let args = ["reflog", "show", "--no-show-signature", "--format=%H", name];
-    git.run(&args).await
+/// Whether the original still records a starting point after an amend or rebase.
+async fn logged_in_original(original: &Git<'_>, base: &str) -> Result<bool> {
+    match original.reflog("HEAD").await {
+        Ok(log) => Ok(utf8(&log)?.lines().any(|commit| commit == base)),
+        Err(Error::NoReflog) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 impl Named {
+    /// Both a session ending and an abandoned checkout can drop a branch. Never let
+    /// two removals rely on each other's branch, even when their copy names differ.
+    async fn lock_removal(&self) -> Result<SessionLock> {
+        let parent = self.root.parent().ok_or(Error::Ownership)?;
+        let path = parent.join(".remove");
+        let acquire = async {
+            loop {
+                match SessionLock::acquire(&path) {
+                    Ok(lock) => return Ok(lock),
+                    Err(LockError::Io { source, .. }) => return Err(Error::Io(source)),
+                    Err(LockError::Held { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), acquire)
+            .await
+            .map_err(|_| Error::RemovalBusy)?
+    }
+
     /// Closes `roots`, the write roots of a session that has ended, to the last look and the removal.
     pub fn remember(&mut self, roots: &[PathBuf]) {
         self.closed.remember(roots);
@@ -345,21 +386,36 @@ impl Named {
         Ok((left, tip))
     }
 
+    /// Branches are covered by rev-list. A detached starting commit can also be held by
+    /// the original or another worktree. Never count this copy's own HEAD as a second one.
+    async fn base_checked_out_elsewhere(&self, git: &Git<'_>) -> Result<bool> {
+        let here = self.root.canonicalize()?;
+        let head = format!("HEAD {}", self.head);
+        let _one_at_a_time = REGISTRATIONS.lock().await;
+        let list = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+        Ok(utf8(&list)?.split("\0\0").any(|record| {
+            let mut lines = record.split('\0');
+            let Some(path) = lines.next().and_then(|line| line.strip_prefix("worktree ")) else {
+                return false;
+            };
+            lines.any(|line| line == head)
+                && Path::new(path).canonicalize().is_ok_and(|dir| dir != here)
+        }))
+    }
+
     /// The commits of the copy that no other branch has, also those that only a reflog of the
     /// copy still knows (a detached `HEAD` left behind, `reset --hard`).
     async fn commits(&self, git: &Git<'_>, tip: Option<&str>) -> Result<usize> {
-        let mut logged = reflog(git, "HEAD").await?;
+        let mut logged = git.reflog("HEAD").await?;
         if tip.is_some() {
-            logged.extend(reflog(git, &reference(&self.branch)).await?);
+            logged.extend(git.reflog(&reference(&self.branch)).await?);
         }
         let own = format!("--exclude={}", self.branch);
         // The reflogs may be too long for the command line.
         let mut args = vec!["rev-list", "--count", "--stdin", "HEAD"];
         args.extend(tip);
         args.push("--not");
-        // Only for the copy of this run it is known to be older than the work; and it may be on no
-        // branch.
-        if !self.exists && !self.has_branch {
+        if !self.exists && !self.has_branch && self.base_held(git, tip).await? {
             args.push(&self.head);
         }
         args.extend([own.as_str(), "--branches", "--remotes"]);
@@ -370,20 +426,45 @@ impl Named {
             .map_err(|_| Error::Git("invalid rev-list".into()))
     }
 
+    async fn base_held(&self, git: &Git<'_>, tip: Option<&str>) -> Result<bool> {
+        if self.base_checked_out_elsewhere(git).await? {
+            return Ok(true);
+        }
+        // A log is enough to release the directory only if we can leave the
+        // starting commit on its branch. A reset in the copy can break that link.
+        if tip != Some(self.head.as_str()) {
+            return Ok(false);
+        }
+        let cancel = CancellationToken::new();
+        logged_in_original(&self.source(&cancel).await?, &self.head).await
+    }
+
     /// Removes the copy and its branch: only after [`Self::left`] found nothing. It looks again,
     /// since work may have appeared. No file is deleted here: `git worktree remove` without
     /// `--force` does it and refuses a copy with changes. `false`: the branch is still there.
     pub async fn remove(&self) -> Result<bool> {
+        Ok(self.remove_with_report().await? == Removal::Complete)
+    }
+
+    /// Like [`Self::remove`], with the reason for keeping the branch.
+    pub async fn remove_with_report(&self) -> Result<Removal> {
+        let _removing = self.lock_removal().await?;
         let (left, tip) = self.look().await?;
         if !left.is_nothing() {
             return Err(Error::Changed);
         }
         let cancel = CancellationToken::new();
         let git = self.source(&cancel).await?;
+        // A reflog can expire. Check the live refs under the same lock as on restart.
+        let keep = match &tip {
+            Some(commit) => !self.can_drop_branch(&git, commit).await?,
+            None => false,
+        };
         self.take_away(&git, &[]).await?;
         Ok(match tip {
-            Some(tip) => self.delete_branch(&git, &tip).await.is_ok(),
-            None => true,
+            Some(commit) if keep => Removal::LastBranch(commit),
+            Some(tip) if self.delete_branch(&git, &tip).await.is_err() => Removal::BranchLeft,
+            _ => Removal::Complete,
         })
     }
 }

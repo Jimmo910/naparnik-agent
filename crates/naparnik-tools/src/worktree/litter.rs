@@ -1,7 +1,7 @@
 //! By-products of running tools (caches, installed packages, build output) in the copy of an agent.
 //! A project without ignore rules would get them with the patch. So [`super::finish`] leaves out
 //! those that are not in the base, unless a rule of Git for them says otherwise, and counts them.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::git::{Git, names};
@@ -34,17 +34,37 @@ impl Litter {
     }
 }
 
+/// Only for ignored destinations. Check the markers once per directory, even
+/// when an environment has thousands of files. Unignored files still go through
+/// the usual patch rules in [`take_out`].
+pub(super) fn ignored_by_product<'a>(root: &Path) -> impl FnMut(&'a str) -> bool {
+    let mut dirs = HashMap::new();
+    move |path: &'a str| {
+        Found::new(path, |dir| {
+            *dirs.entry(dir).or_insert_with(|| {
+                DIRECTORIES.contains(&name(dir))
+                    || marker(root, dir, TAG)
+                    || marker(root, dir, "pyvenv.cfg")
+            })
+        })
+        .is_some()
+    }
+}
+
 fn name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
+fn marker(root: &Path, dir: &str, file: &str) -> bool {
+    root.join(dir)
+        .join(file)
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file())
+}
+
 fn is_directory_of_litter(root: &Path, dir: &str) -> bool {
     let name = name(dir);
-    let is_build = || {
-        let tag = root.join(dir).join(TAG).symlink_metadata();
-        name == BUILD && tag.is_ok_and(|meta| meta.is_file())
-    };
-    DIRECTORIES.contains(&name) || is_build()
+    DIRECTORIES.contains(&name) || (name == BUILD && marker(root, dir, TAG))
 }
 
 /// A new file that is a by-product.
@@ -55,9 +75,9 @@ struct Found<'a> {
 }
 
 impl<'a> Found<'a> {
-    fn new(root: &Path, path: &'a str) -> Option<Self> {
+    fn new(path: &'a str, mut by_product: impl FnMut(&'a str) -> bool) -> Option<Self> {
         let mut above = path.match_indices('/').map(|(at, _)| path.split_at(at).0);
-        let dir = above.find(|dir| is_directory_of_litter(root, dir));
+        let dir = above.find(|dir| by_product(dir));
         let is_file = || path.ends_with(".pyc") || name(path) == ".DS_Store";
         let place = dir.or_else(|| is_file().then_some(path))?;
         Some(Self { path, place })
@@ -98,7 +118,8 @@ pub(super) async fn take_out(git: &Git<'_>, base: &str) -> Result<Litter> {
     let new = git.run(&args).await?;
     let new = fields(&new).map(utf8).collect::<Result<Vec<_>>>()?;
     let new = new.into_iter();
-    let found = new.filter_map(|path| Found::new(&git.root, path));
+    let found =
+        new.filter_map(|path| Found::new(path, |dir| is_directory_of_litter(&git.root, dir)));
     let mut found: Vec<Found<'_>> = found.collect();
     if found.is_empty() {
         return Ok(Litter::default());

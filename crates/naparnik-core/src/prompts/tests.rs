@@ -98,11 +98,17 @@ fn a_loop_and_a_goal_are_shown_as_typed() {
         goal: None,
     };
     assert_eq!(shown(&run.message()), "/loop следи за сборкой");
+    assert_eq!(own_words(&run.message()), run.task);
     let wrapped = run.message_with(&request("/план", "текст"));
     assert_eq!(shown(&wrapped), "/loop следи за сборкой");
+    assert!(own_words(&wrapped).starts_with("текст\n"));
     run.goal = Some(loops::LastCheck::None);
     assert_eq!(shown(&run.message()), "/goal следи за сборкой");
-    assert!(own_words(&run.message()).starts_with("следи за сборкой\n"));
+    assert_eq!(own_words(&run.message()), run.task);
+    assert_eq!(
+        reply_language_line(&ReplyLanguage::Detect, &run.message()),
+        model_text::reply_in(model_text::LANGUAGE_RUSSIAN)
+    );
     run.goal = None;
     run.self_paced = false;
     assert_eq!(run.message(), "следи за сборкой");

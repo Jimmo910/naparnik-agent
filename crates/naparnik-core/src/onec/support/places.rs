@@ -233,8 +233,10 @@ pub(super) fn is_embedded(dir: &Path, format: DumpFormat) -> bool {
     kinds.iter().any(|kind| is_named(collection, kind))
 }
 
-/// The dump at `root` as seen from `project`: the same for a copy of the project.
+/// The resolved dump root relative to the resolved project, shared by all names of the dump.
 pub(super) fn relative(root: &Path, project: &Path) -> PathBuf {
+    let resolved = root.canonicalize();
+    let root = resolved.as_deref().unwrap_or(root);
     if let Ok(inside) = root.strip_prefix(project) {
         return inside.to_owned();
     }

@@ -82,6 +82,9 @@ struct Fake {
     server: Mutex<Server>,
     used_percent: f64,
     create_delay: Duration,
+    stalled_close: Option<Arc<tokio::sync::Notify>>,
+    /// End this send (counting from 1) without an event or a stream error.
+    empty_reply: Option<usize>,
     delete_fails: bool,
     /// A clone lives in every unfinished answer.
     open: Arc<()>,
@@ -100,6 +103,8 @@ impl Fake {
             }),
             used_percent: 1.0,
             create_delay: Duration::ZERO,
+            stalled_close: None,
+            empty_reply: None,
             delete_fails: false,
             open: Arc::new(()),
         }
@@ -153,6 +158,38 @@ fn answer(uuid: &str, text: String, calls: Vec<(String, String, String)>) -> Str
     })
 }
 
+/// A user message has one echo. Each client result has its own, including on closing.
+fn echoes(uuid: &str, message: &OutgoingMessage) -> EventStream {
+    let mut parent = message.parent_uuid.clone();
+    let mut events = Vec::new();
+    match &message.content {
+        OutgoingContent::Text(_) => events.push(Ok(StreamEvent::Echo {
+            uuid: format!("{uuid}-echo"),
+            parent_uuid: parent,
+            role: EchoRole::User,
+            tool_call_id: None,
+            status: None,
+        })),
+        OutgoingContent::ToolResults(results) => {
+            for result in results {
+                if result.status == ToolStatus::Accepted {
+                    continue;
+                }
+                let id = format!("{uuid}-echo-{}", events.len());
+                events.push(Ok(StreamEvent::Echo {
+                    uuid: id.clone(),
+                    parent_uuid: parent,
+                    role: EchoRole::Tool,
+                    tool_call_id: Some(result.tool_call_id.clone()),
+                    status: Some(json!(result.status).as_str().unwrap().to_owned()),
+                }));
+                parent = Some(id);
+            }
+        }
+    }
+    futures_util::stream::iter(events).boxed()
+}
+
 #[async_trait]
 impl Backend for Fake {
     async fn create_conversation(&self, _: &ConversationParams) -> Result<String, ApiError> {
@@ -167,7 +204,12 @@ impl Backend for Fake {
 
     async fn send(&self, conv: &str, message: &OutgoingMessage) -> Result<EventStream, ApiError> {
         if message.no_generate {
-            return Ok(futures_util::stream::empty().boxed());
+            if let Some(started) = &self.stalled_close {
+                started.notify_one();
+                return std::future::pending().await;
+            }
+            let close = format!("{conv}-close-{}", self.server().sent.len());
+            return Ok(echoes(&close, message));
         }
         let mut server = self.server();
         if let OutgoingContent::Text(text) = &message.content
@@ -179,14 +221,11 @@ impl Backend for Fake {
         }
         let key = server.keys[conv].clone();
         server.sent.push((key.clone(), message.clone()));
+        if self.empty_reply == Some(server.sent.len()) {
+            return Ok(futures_util::stream::empty().boxed());
+        }
         let uuid = format!("{conv}-m{}", server.sent.len());
-        let echo = StreamEvent::Echo {
-            uuid: format!("{uuid}-echo"),
-            parent_uuid: None,
-            role: EchoRole::User,
-            tool_call_id: None,
-            status: None,
-        };
+        let echo = echoes(&uuid, message);
         let open = Arc::clone(&self.open);
         let reply = server.replies.get_mut(&key).unwrap().pop_front();
         let last = async move {
@@ -202,9 +241,7 @@ impl Backend for Fake {
             drop(open);
             Ok(event)
         };
-        Ok(futures_util::stream::iter([Ok(echo)])
-            .chain(futures_util::stream::once(last))
-            .boxed())
+        Ok(echo.chain(futures_util::stream::once(last)).boxed())
     }
 
     async fn budget(&self) -> Result<Budget, ApiError> {
@@ -448,8 +485,8 @@ impl Session {
 
     /// Every agent is gone, and so are its conversation and its stream.
     async fn cleaned_up(&self, conversations: &[&str]) {
-        let settled = tokio::time::timeout(WAIT, self.agents.settled()).await;
-        settled.expect("the agents did not settle");
+        let settled = tokio::time::timeout(WAIT, self.agents.settled(|_| {})).await;
+        assert!(settled.expect("the agents did not settle").is_none());
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
         let mut deleted = self.fake.server().deleted.clone();
         deleted.sort();
@@ -505,6 +542,34 @@ fn result(session: &Session) -> ToolContent {
 
 fn text_of(result: &ToolContent) -> &str {
     result.content.as_deref().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn an_empty_successful_stream_does_not_repeat_the_call_or_its_result() {
+    let replies = vec![read("r1", "src/a.rs"), say("Готово.")];
+    let mut fake = Fake::new(vec![(PARENT, replies)]);
+    fake.empty_reply = Some(2);
+    let mut session = Session::start(fake, &Options::default());
+    let events = session.turn().await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::TurnCompleted {
+            executed_calls: 1,
+            ..
+        })
+    ));
+    assert_eq!(session.fake.sent(PARENT).len(), 2);
+    assert_eq!(result(&session).status, ToolStatus::Ok);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("read_file") && message.contains("r1"))));
+    session.op(Op::UserInput {
+        text: "дальше".into(),
+    });
+    session.turn().await;
+    let sent = session.fake.sent(PARENT);
+    assert_eq!(sent.len(), 3);
+    assert!(matches!(&sent[2].content, OutgoingContent::Text(text)
+        if text.contains("read_file") && text.contains("r1") && text.ends_with("дальше")));
 }
 
 #[tokio::test]

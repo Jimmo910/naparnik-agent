@@ -27,6 +27,11 @@ const EDITABLE: &str = "00000000-0000-4000-8000-000000000003";
 fn dump() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
+    dump_at(&root);
+    (tmp, root)
+}
+
+fn dump_at(root: &Path) {
     fs::create_dir_all(root.join("Ext")).unwrap();
     for (name, class, id) in [
         ("Configuration", "Configuration", CONFIGURATION),
@@ -43,7 +48,6 @@ fn dump() -> (tempfile::TempDir, PathBuf) {
     }
     let rules = [(1, CONFIGURATION), (0, LOCKED), (1, EDITABLE)];
     fs::write(root.join(SUPPORT_FILE), support(&[&rules])).unwrap();
-    (tmp, root)
 }
 
 const SUPPORT_FILE: &str = "Ext/ParentConfigurations.bin";
@@ -141,7 +145,8 @@ struct Setup {
     mode: PermissionMode,
     confirmations: Confirmations,
     rules: PermissionRules,
-    support: SupportMode,
+    support: Arc<SupportLock>,
+    added: Option<PathBuf>,
     non_interactive: bool,
 }
 
@@ -151,7 +156,8 @@ impl Setup {
             mode,
             confirmations: Confirmations::Normal,
             rules: PermissionRules::default(),
-            support: SupportMode::Ask,
+            support: Arc::new(SupportLock::new(SupportMode::Ask)),
+            added: None,
             non_interactive: false,
         }
     }
@@ -272,13 +278,16 @@ async fn turn(
         .always_budget(Ok(Budget {
             limits: BudgetLimits::default(),
         }));
-    let policy = PermissionPolicy::new(setup.mode, &setup.rules, root, Vec::new())
+    let mut policy = PermissionPolicy::new(setup.mode, &setup.rules, root, Vec::new())
         .unwrap()
         .with_confirmations(setup.confirmations);
+    if let Some(dir) = &setup.added {
+        policy.add_root(dir, None, &[]).unwrap();
+    }
     let mut config = EngineConfig::new(root.to_path_buf(), root.to_path_buf());
     config.session_id = "s1".to_owned();
     config.non_interactive = setup.non_interactive;
-    config.support = Arc::new(SupportLock::new(setup.support));
+    config.support = Arc::clone(&setup.support);
     let mut engine = Engine::spawn(script.shared(), tools, policy, config);
     let send = |op| engine.ops.send(op).unwrap();
     send(Op::UserInput {
@@ -390,7 +399,7 @@ async fn a_refusal_names_the_reason() {
         ..auto()
     };
     let by_setting = Setup {
-        support: SupportMode::Deny,
+        support: Arc::new(SupportLock::new(SupportMode::Deny)),
         ..auto()
     };
     let by_rule = Setup {
@@ -543,6 +552,109 @@ async fn a_support_file_of_the_other_format_unlocks_nothing() {
 
 const LOCK: &str = "on vendor support and locked: Catalogs/Товары.";
 
+fn assert_one_catalog(outcome: &Outcome, name: &str) {
+    let (questions, results) = outcome;
+    let [(reason, false)] = questions.as_slice() else {
+        unreachable!("{questions:?}")
+    };
+    assert!(reason.contains(&format!("на замке: {name}.")), "{reason}");
+    assert_eq!(reason.matches("Catalogs/Товары").count(), 1, "{reason}");
+    assert_eq!(results.len(), 2);
+    for (status, text) in results {
+        assert_eq!(*status, ToolStatus::Ok, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn one_question_for_a_dump_and_its_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().canonicalize().unwrap();
+    dump_at(&project.join("src"));
+    naparnik_testkit::link_dir(&tmp.path().join("src"), &tmp.path().join("cf")).unwrap();
+    let setup = Setup::new(PermissionMode::AutoEdit);
+    let paths = [
+        "cf/Catalogs/Товары/Ext/ObjectModule.bsl",
+        "src/Catalogs/Товары/Ext/ManagerModule.bsl",
+    ];
+    let outcome = write(&project, &setup, &paths, &Decision::Allow).await;
+    assert_one_catalog(&outcome, "src/Catalogs/Товары");
+    assert!(project.join("src").join(LOCKED_FILE).exists());
+}
+
+#[tokio::test]
+async fn one_question_for_a_dump_in_an_added_directory() {
+    let project = tempfile::tempdir().unwrap();
+    let (_tmp, root) = dump();
+    let dir = naparnik_core::permissions::shown_root(&root);
+    let setup = Setup {
+        added: Some(root),
+        ..Setup::new(PermissionMode::AutoEdit)
+    };
+    let module = format!("{dir}/{LOCKED_FILE}");
+    let manager = format!("{dir}/Catalogs/Товары/Ext/ManagerModule.bsl");
+    let paths = [module.as_str(), manager.as_str()];
+    let outcome = write(project.path(), &setup, &paths, &Decision::Allow).await;
+    assert_one_catalog(&outcome, &format!("{dir}/Catalogs/Товары"));
+}
+
+#[cfg(unix)]
+fn link_modules(root: &Path) -> PathBuf {
+    let modules = root.join("Catalogs/Товары/Ext");
+    let shared = root.join("shared");
+    fs::rename(&modules, &shared).unwrap();
+    std::os::unix::fs::symlink("../../shared", modules).unwrap();
+    shared
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_checks_the_catalog_of_a_linked_module_directory() {
+    let (_tmp, root) = dump();
+    let shared = link_modules(&root);
+
+    let (questions, results) = write(&root, &exec(), &[LOCKED_FILE], &Decision::Allow).await;
+    assert!(questions.is_empty());
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[0].1.contains(LOCK), "{results:?}");
+    assert!(!shared.join("ObjectModule.bsl").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn each_link_to_the_modules_identifies_the_catalog() {
+    let (_tmp, root) = dump();
+    let shared = link_modules(&root);
+    std::os::unix::fs::symlink("Catalogs/Товары", root.join("goods")).unwrap();
+    std::os::unix::fs::symlink(root.join("Catalogs/Товары/Ext"), root.join("modules")).unwrap();
+    let paths = ["goods/Ext/ObjectModule.bsl", "modules/ObjectModule.bsl"];
+    let (_, results) = write(&root, &exec(), &paths, &Decision::Allow).await;
+    assert_eq!(results.len(), paths.len());
+    for (status, reason) in results {
+        assert_eq!(status, ToolStatus::Rejected, "{reason}");
+        assert!(reason.contains(LOCK), "{reason}");
+    }
+    assert!(!shared.join("ObjectModule.bsl").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approval_for_linked_modules_also_applies_in_the_agent_copy() {
+    let (_tmp, root) = dump();
+    let (_other, copy) = dump();
+    let (project_files, copy_files) = (link_modules(&root), link_modules(&copy));
+    let paths = [LOCKED_FILE, "Catalogs/Товары/Ext/ManagerModule.bsl"];
+    let setup = Setup::new(PermissionMode::AutoEdit);
+    let outcome = write(&root, &setup, &paths, &Decision::Allow).await;
+    assert_one_catalog(&outcome, "Catalogs/Товары");
+    let (questions, results) = write(&copy, &setup, &paths, &Decision::Allow).await;
+    assert!(questions.is_empty(), "{questions:?}");
+    assert!(results.iter().all(|(status, _)| *status == ToolStatus::Ok));
+    for dir in [project_files, copy_files] {
+        assert!(dir.join("ObjectModule.bsl").exists());
+        assert!(dir.join("ManagerModule.bsl").exists());
+    }
+}
+
 /// All calls of a message are decided before any of them runs, when there is no patch yet.
 #[tokio::test]
 async fn a_patch_is_checked_when_it_is_applied() {
@@ -654,6 +766,30 @@ async fn the_support_state_is_read_again_right_before_an_edit() {
     assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn the_long_directory_name_is_used_for_a_linked_module() {
+    let (tmp, root) = dump();
+    let project = tmp.path();
+    let collection = project.join("CommonModules");
+    let module = collection.join("Stock");
+    let shared = project.join("shared");
+    fs::create_dir_all(&module).unwrap();
+    fs::create_dir(&shared).unwrap();
+    naparnik_testkit::link_dir(&shared, &module.join("Ext")).unwrap();
+    let short = project.join("COMMON~1");
+    // Use the volume's short name where available and a junction with that name elsewhere.
+    if !short.exists() {
+        naparnik_testkit::link_dir(&collection, &short).unwrap();
+    }
+    assert_eq!(short.canonicalize().unwrap(), root.join("CommonModules"));
+    let path = format!("{}./COMMON~1/Stock/Ext/Module.bsl.", project.display());
+    let (_, results) = write(project, &exec(), &[&path], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[0].1.contains("CommonModules/Stock."), "{results:?}");
+    assert!(!shared.join("Module.bsl").exists());
+}
+
 /// Windows takes `..` out of the path before it follows the link.
 #[cfg(windows)]
 #[tokio::test]
@@ -738,7 +874,7 @@ async fn no_support_file_is_no_question() {
 async fn the_check_can_be_switched_off() {
     let (_tmp, root) = dump();
     let setup = Setup {
-        support: SupportMode::Off,
+        support: Arc::new(SupportLock::new(SupportMode::Off)),
         non_interactive: true,
         ..Setup::new(PermissionMode::AutoEdit)
     };
@@ -766,6 +902,32 @@ async fn metadata_object_shows_the_support() {
             let output = tool.run(json!({"name": name}), &ctx).await;
             assert!(output.text.contains(state), "{}", output.text);
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metadata_object_uses_the_support_file_of_its_dump() {
+    for ((_tmp, root), file) in [
+        (dump(), SUPPORT_FILE),
+        (edt_project(), "src/Configuration/Configuration.distr"),
+    ] {
+        let roots = naparnik_core::onec::detect(&root);
+        let tool = MetadataObject::new(roots.detection.roots().to_vec());
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let query = || tool.run(json!({"name": "Справочник.Товары"}), &ctx);
+        let text = query().await.text;
+        assert!(text.contains("Vendor support: locked"), "{text}");
+
+        let other = tempfile::tempdir().unwrap();
+        let path = root.join(file);
+        let target = other.path().join(path.file_name().unwrap());
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let text = query().await.text;
+        assert!(text.contains("Vendor support: unknown"), "{text}");
+        assert!(!text.contains("Vendor support: locked"), "{text}");
     }
 }
 

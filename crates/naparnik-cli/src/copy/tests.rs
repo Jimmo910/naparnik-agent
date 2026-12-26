@@ -72,6 +72,25 @@ impl SessionCopy {
 }
 
 #[tokio::test]
+async fn a_reset_in_the_original_leaves_the_last_branch_and_names_its_commit() {
+    let place = Place::new();
+    git(&place.project, &["commit", "-qm", "keep", "--allow-empty"]);
+    let commit = git(&place.project, &["rev-parse", "HEAD"]);
+    let mut copy = place.open("fix").await.unwrap();
+    git(&place.project, &["reset", "--hard", "HEAD~1"]);
+    let line = copy.close().await;
+    assert!(!copy.tree.root().exists());
+    assert_eq!(git(&place.project, &["rev-parse", "naparnik/fix"]), commit);
+    for part in [
+        commit.trim(),
+        "git branch -D naparnik/fix",
+        "сохранил ветку",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
+#[tokio::test]
 async fn the_end_of_a_copy_counts_directories_added_during_the_dialogue() {
     use naparnik_core::sandbox::CommandSandbox;
     use std::sync::Arc;
@@ -221,6 +240,38 @@ async fn an_incomplete_check_names_the_branch_and_warns_about_edits() {
 }
 
 #[tokio::test]
+async fn a_busy_removal_lock_names_the_other_cleanup_and_how_to_return() {
+    let place = Place::new();
+    let mut copy = place.open("fix").await.unwrap();
+    let parent = copy.tree.root().parent().unwrap();
+    let held = SessionLock::acquire(&parent.join(".remove")).unwrap();
+    let line = copy.close().await;
+    assert!(line.contains("не удалена"), "{line}");
+    assert!(line.contains("удаляет другую копию"), "{line}");
+    assert!(line.contains("naparnik --worktree fix"), "{line}");
+    assert!(!line.contains("сессия уже открыта"), "{line}");
+    assert!(copy.tree.root().join("a.txt").is_file());
+    assert!(!git(&place.project, &["branch", "--list", "naparnik/fix"]).is_empty());
+    drop(held);
+    assert!(copy.close().await.contains("удалены"));
+}
+
+#[tokio::test]
+async fn a_clean_copy_waits_for_another_removal() {
+    let place = Place::new();
+    let mut copy = place.open("fix").await.unwrap();
+    let parent = copy.tree.root().parent().unwrap();
+    let held = SessionLock::acquire(&parent.join(".remove")).unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        drop(held);
+    };
+    let (line, ()) = tokio::join!(copy.close(), release);
+    assert!(line.contains("удалены"), "{line}");
+    assert!(!copy.tree.root().exists());
+}
+
+#[tokio::test]
 async fn a_copy_in_use_is_refused_and_then_goes_on() {
     let place = Place::new();
     let mut copy = place.open("a.b").await.unwrap();
@@ -361,6 +412,14 @@ async fn a_file_in_the_data_of_the_program_is_not_included() {
     include(&place.tmp.path().join("shared.cfg"));
     let mut copy = place.open("fix").await.unwrap();
     assert!(copy.close().await.contains("удалены"));
+}
+
+#[test]
+fn an_unfinished_copy_names_the_directory_and_warns_about_submodules() {
+    let message = text::no_worktree(&Error::Unfinished("copies/fix".into()));
+    for part in ["copies/fix", "подмодули", "сохраните свою работу"] {
+        assert!(message.contains(part), "{message}");
+    }
 }
 
 #[test]

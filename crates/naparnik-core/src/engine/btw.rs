@@ -71,7 +71,7 @@ impl State {
         }
         let content = self.compose(Some(model_text::BTW_NOTE), question) + &attached.text;
         let message = OutgoingMessage::user(Some(leaf), content, Vec::new());
-        self.side_exchange(conversation, message).await?;
+        self.side_exchange(conversation, &message).await?;
         self.show(Event::Notice {
             message: text::NOT_KEPT.to_owned(),
         });
@@ -84,7 +84,7 @@ impl State {
     async fn side_exchange(
         &mut self,
         conversation: String,
-        message: OutgoingMessage,
+        message: &OutgoingMessage,
     ) -> Result<(), Stop> {
         let send = send_with_retry(
             Arc::clone(&self.backend),

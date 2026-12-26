@@ -127,7 +127,7 @@ type ObjectKey = (PathBuf, ObjectId);
 enum ObjectId {
     Uuid(u128),
     /// By its place in the dump: a support file, or an object whose uuid is not known.
-    Named(String),
+    Named(PathBuf),
 }
 
 /// What [`SupportLock::check`] found.
@@ -158,6 +158,12 @@ struct Memory {
 /// The size and the time of a support file.
 type Stamp = (u64, Option<SystemTime>);
 
+#[derive(Clone, Copy)]
+enum Lookup {
+    Edit,
+    Metadata,
+}
+
 /// The dump a file is in.
 struct Dump<'a> {
     /// The directory with `Catalogs` and the others.
@@ -183,8 +189,7 @@ impl SupportLock {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The locked objects `files` of `project` (resolved paths) belong to, without those the user
-    /// agreed to. Reads files.
+    /// The locked objects along the paths in `files`, without those the user agreed to. Reads files.
     pub(crate) fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
         let mut out = Checked::default();
         if self.mode == SupportMode::Off {
@@ -212,7 +217,7 @@ impl SupportLock {
         project: &Path,
         warnings: &mut Vec<String>,
     ) -> Option<LockedObject> {
-        let dumps = self.dumps_of(file);
+        let dumps = self.dumps_of(file, Lookup::Edit);
         warnings.extend(self.warn_once(&dumps, project));
         let mut found = states(file, &dumps);
         found.retain(|(_, state, dump, support)| {
@@ -224,7 +229,7 @@ impl SupportLock {
         let place = relative(dump.root, project);
         Some(LockedObject {
             key: (place.clone(), owner.id()),
-            name: full_name(&place, &owner.name),
+            name: full_name(&place, &display_path(&owner.place)),
             state,
         })
     }
@@ -270,7 +275,7 @@ impl SupportLock {
     /// The support of the object described by or owning `file`; `None`: its configuration is not on
     /// support, or it is no object of a dump. Reads files.
     pub fn object(&self, file: &Path) -> Option<ObjectSupport> {
-        let dumps = self.dumps_of(file);
+        let dumps = self.dumps_of(file, Lookup::Metadata);
         let states = states(file, &dumps).into_iter().map(|(_, state, ..)| state);
         states.min_by_key(|state| (!state.guarded(), *state))
     }
@@ -285,7 +290,8 @@ impl SupportLock {
         dumps
             .iter()
             .map(|root| {
-                let support = self.support(&project.join(root.source_dir()), root.format);
+                let path = support_file(&project.join(root.source_dir()), root.format);
+                let support = self.support(&path, &path);
                 let mut line = describe(&support);
                 if self.mode == SupportMode::Off && *support != Support::Absent {
                     line.push_str(text::SUPPORT_NOT_CHECKED);
@@ -302,11 +308,15 @@ impl SupportLock {
     /// where the nearest is. A directory counts twice if it has the support files of both formats.
     /// One of them may be left from another time or put there by an edit, and nobody knows which:
     /// all of them have a say.
-    fn dumps_of<'a>(&self, file: &'a Path) -> Vec<(Dump<'a>, Arc<Support>)> {
+    fn dumps_of<'a>(&self, file: &'a Path, lookup: Lookup) -> Vec<(Dump<'a>, Arc<Support>)> {
         let mut found: Vec<(Dump<'a>, Arc<Support>)> = Vec::new();
         for root in file.ancestors().skip(1) {
             let here = dumps_at(root).map(|dump| {
-                let support = self.support(dump.root, dump.format);
+                let path = support_file(dump.root, dump.format);
+                let support = match lookup {
+                    Lookup::Edit => self.support(&path, &path),
+                    Lookup::Metadata => self.support_for_metadata(dump.root, &path),
+                };
                 (dump, support)
             });
             let here: Vec<_> = here.collect();
@@ -324,26 +334,40 @@ impl SupportLock {
         found
     }
 
-    /// The support of the dump at `root`, read again only when the size or the time of its file
-    /// changed.
-    fn support(&self, root: &Path, format: DumpFormat) -> Arc<Support> {
-        let path = support_file(root, format);
-        let stamp = match fs::metadata(&path) {
+    /// Metadata queries use a support file within its own dump, also for a cached answer.
+    fn support_for_metadata(&self, root: &Path, path: &Path) -> Arc<Support> {
+        let source = match fs::canonicalize(path) {
+            Ok(source) => source,
+            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(path) => {
+                return Arc::new(Support::Absent);
+            }
+            Err(_) => return Arc::new(Support::Unknown),
+        };
+        if fs::canonicalize(root).is_ok_and(|dir| source.starts_with(dir)) {
+            self.support(path, &source)
+        } else {
+            Arc::new(Support::Unknown)
+        }
+    }
+
+    /// The name in the dump selects the format. Read `source` again if its size or time changed.
+    fn support(&self, path: &Path, source: &Path) -> Arc<Support> {
+        let stamp = match fs::metadata(source) {
             Ok(meta) if meta.is_file() => (meta.len(), meta.modified().ok()),
-            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(&path) => {
+            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(path) => {
                 return Arc::new(Support::Absent);
             }
             _ => return Arc::new(Support::Unknown),
         };
         let mut memory = self.memory();
-        if let Some((known, support)) = memory.files.get(&path)
+        if let Some((known, support)) = memory.files.get(path)
             && *known == stamp
         {
             return Arc::clone(support);
         }
-        let support = Arc::new(read(&path));
+        let support = Arc::new(read(source, path.ends_with(edt::DISTR)));
         let entry = (stamp, Arc::clone(&support));
-        memory.files.insert(path, entry);
+        memory.files.insert(path.to_owned(), entry);
         support
     }
 }
@@ -363,13 +387,13 @@ fn shown_support_file(dump: &Dump<'_>, project: &Path) -> String {
     full_name(&relative(dump.root, project), &display_path(inside))
 }
 
-fn read(path: &Path) -> Support {
+fn read(path: &Path, distribution: bool) -> Support {
     let text = head(path, parse::MAX_BYTES + 1)
         .filter(|bytes| bytes.len() as u64 <= parse::MAX_BYTES)
         .and_then(|bytes| String::from_utf8(bytes).ok());
     match text {
         None => Support::Unknown,
-        Some(text) if path.ends_with(edt::DISTR) => distr::parse(&text),
+        Some(text) if distribution => distr::parse(&text),
         Some(text) => parse::parse(&text),
     }
 }
@@ -439,7 +463,7 @@ fn support_input(file: &Path, project: &Path) -> Option<LockedObject> {
     let place = relative(dir.parent()?, project);
     Some(LockedObject {
         name: full_name(&place, &name),
-        key: (place, ObjectId::Named(name)),
+        key: (place, ObjectId::Named(name.into())),
         state: ObjectSupport::SupportFile,
     })
 }

@@ -6,7 +6,7 @@ use naparnik_core::display::sanitize;
 use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES, MAX_PATH_BYTES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
-use naparnik_tools::worktree::named::Left;
+use naparnik_tools::worktree::named::{Left, Removal};
 use naparnik_tools::worktree::{Directories, Error, Staging};
 
 /// Ignored files named at most.
@@ -22,6 +22,10 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Untrusted(directory) => crate::text::git_untrusted(directory),
         Error::Staging(problem) => staging(problem),
+        Error::Stranded(files) => format!(
+            "патч удалил бы файлы. Возможно, агент перенёс их туда, откуда они не попадут в патч ({})",
+            sanitize(files)
+        ),
         Error::Unreadable(dirs) => unreadable(dirs),
         Error::WalkFailed { dirs, cause } => {
             format!("{}. {}", unreadable(dirs), sanitize(cause))
@@ -38,12 +42,13 @@ pub(crate) fn no_worktree(error: &Error) -> String {
             format!("ветка {branch} уже есть, а копии с таким именем нет; выберите другое имя")
         }
         Error::Unfinished(dir) => format!(
-            "копия {} осталась недоделанной после прерванного запуска, и программа её не трогает: в ней \
-             ваши файлы или вы запустили программу из неё. Сохраните файлы и удалите копию \
-             (git worktree remove --force) или выберите другое имя",
+            "после прерванного запуска Напарник оставил недоделанную копию {}. В ней могут быть \
+             ваши файлы или подмодули. Копия остаётся и при запуске из неё. Выберите другое имя \
+             или сохраните свою работу и удалите копию командой git worktree remove --force",
             shown(dir)
         ),
         Error::Changed => "в ней только что появились изменения".to_owned(),
+        Error::RemovalBusy => "Напарник ещё удаляет другую копию этого проекта".to_owned(),
         Error::NoReflog => {
             "у неё нет журнала ссылок (reflog), и не узнать, не остались ли в ней свои коммиты"
                 .to_owned()
@@ -272,6 +277,10 @@ pub(super) fn making(root: &Path, branch: &str) -> String {
     format!("Создаю рабочую копию {} на ветке {branch}", shown(root))
 }
 
+pub(super) fn reused(branch: &str, commit: &str) -> String {
+    format!("Рабочая копия на сохранённой ветке {branch}, коммит {commit}")
+}
+
 pub(super) fn again(root: &Path) -> String {
     format!("Продолжаю в рабочей копии {}", shown(root))
 }
@@ -291,11 +300,18 @@ pub(super) fn copy_on(branch: Option<&str>) -> String {
     }
 }
 
-pub(super) fn removed(branch: &str, with_branch: bool) -> String {
-    if with_branch {
-        format!("Рабочая копия и ветка {branch} удалены: изменений в них не было")
-    } else {
-        format!("Рабочая копия удалена: изменений в ней не было. Ветка {branch} осталась")
+pub(super) fn removed(branch: &str, removal: &Removal) -> String {
+    match removal {
+        Removal::Complete => {
+            format!("Рабочая копия и ветка {branch} удалены: изменений в них не было")
+        }
+        Removal::BranchLeft => {
+            format!("Рабочая копия удалена: изменений в ней не было. Ветка {branch} осталась")
+        }
+        Removal::LastBranch(commit) => format!(
+            "Напарник удалил рабочую копию и сохранил ветку {branch}. Только она содержит коммит \
+             {commit}. Если коммит больше не нужен, удалите ветку в каталоге проекта командой git branch -D {branch}"
+        ),
     }
 }
 
@@ -489,4 +505,8 @@ pub(super) fn not_removed(root: &Path, branch: &str, error: &Error) -> String {
         shown(root),
         sanitize(no_worktree(error).trim())
     )
+}
+
+pub(super) fn return_later(name: &str) -> String {
+    format!(". Чтобы вернуться в копию, запустите naparnik --worktree {name}.")
 }

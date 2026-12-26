@@ -110,10 +110,6 @@ pub const LOGIN_ENV_OVERRIDES: &str =
 pub const LOGIN_SETTING_OVERRIDES: &str =
     "В настройках указан api_key_file - используется он, а не сохранённый ключ:";
 pub const LOGIN_CHECK_HINT: &str = "Проверить ключ: naparnik doctor";
-pub const LOGOUT_DONE: &str = "Ключ удалён:";
-pub const LOGOUT_NONE: &str = "Сохранённого ключа нет:";
-pub const LOGOUT_FAILED: &str = "не удалось удалить файл ключа";
-pub const LOGOUT_ENV_STILL_SET: &str = "Переменная NAPARNIK_API_KEY всё ещё задана";
 
 // The start without the key in the environment (`keypipe.rs`).
 /// macOS: the restart without `NAPARNIK_API_KEY` failed; the key stays in the variable.
@@ -141,6 +137,7 @@ pub const DOCTOR_EXISTS: &str = "есть";
 pub const DOCTOR_ABSENT: &str = "нет";
 pub const DOCTOR_SERVER: &str = "Сервер";
 pub const DOCTOR_MODE: &str = "Режим";
+pub const DOCTOR_RETENTION: &str = "Очистка сессий может пропустить старые диалоги.";
 pub const DOCTOR_KEY: &str = "Ключ";
 pub const DOCTOR_KEY_FOUND: &str = "найден";
 pub const DOCTOR_KEY_NOT_FOUND: &str = "не найден";
@@ -515,7 +512,7 @@ fn personal_rule_notice_is_a_single_short_line() {
     assert!(note.chars().count() < 80);
 }
 
-/// `/export`, `/copy`, `/fork`.
+/// `/export`, `/copy`.
 pub const NO_JOURNAL: &str = "журнал сессии не ведётся";
 pub const EXPORTED: &str = "Разговор сохранён:";
 pub const EXPORT_EXISTS: &str = "файл уже есть, он не перезаписывается:";
@@ -526,9 +523,6 @@ pub const COPY_NO_CODE: &str = "копировать нечего: в ответ
 pub const COPY_DONE: &str = "Скопировано.";
 pub const COPY_TERMINAL: &str = "Передано в буфер обмена терминала (OSC 52).";
 pub const COPY_FAILED: &str = "Не скопировано";
-pub const FORK_NOTHING: &str = "ветвить нечего: в этой сессии ещё нет диалога с сервером";
-pub const FORK_FAILED: &str = "не удалось создать ветку сессии";
-pub const EXEC_KEPT_SHARED: &str = "Диалог общий с другой сессией и оставлен на сервере:";
 
 /// What became of the invisible characters ([`text_warning`]).
 pub const KEPT_COPIED: &str = "скопированы";
@@ -568,11 +562,6 @@ fn codes(found: &[char]) -> String {
         ""
     };
     format!("{}{more}", shown.join(", "))
-}
-
-/// After `/fork`.
-pub fn forked(new: &str, old: &str) -> String {
-    format!("Новая ветка разговора: сессия {new}. Прежняя остаётся: naparnik resume {old}.")
 }
 
 /// After the lines of `/diff` that the line dialogue does not print.

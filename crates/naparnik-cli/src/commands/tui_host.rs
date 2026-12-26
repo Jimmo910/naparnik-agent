@@ -9,6 +9,7 @@ use std::time::Duration;
 use naparnik_api::Client;
 use naparnik_core::config::SystemEnv;
 use naparnik_core::permissions::PathGuard;
+use naparnik_core::protocol::Op;
 use naparnik_core::server_offers::PromptText;
 use naparnik_core::session::list_sessions;
 use naparnik_core::slash::CopyWhat;
@@ -52,6 +53,7 @@ pub(super) fn tools_text(tools: &[String], server_auto_accept: &[String]) -> Str
 /// What the requests of one session need.
 pub(super) struct Host {
     client: Arc<Client>,
+    ops: UnboundedSender<Op>,
     /// The server a session deleted from `/resume` must be of.
     base_url: String,
     tools: Vec<String>,
@@ -62,7 +64,7 @@ pub(super) struct Host {
     offers_changes: watch::Receiver<()>,
     /// The lists of `/mcp` under way; they end with the host.
     mcp_lists: JoinSet<()>,
-    /// The prompt an MCP server is asked for; the next one ends it, and so does the host.
+    /// One message in preparation, either an MCP prompt or a skill with tool calls.
     prompts: JoinSet<()>,
     /// The commands of the session's files and servers.
     commands: Arc<Catalog>,
@@ -123,6 +125,7 @@ impl Host {
         let config = &ctx.config;
         Self {
             client: Arc::clone(&session.client),
+            ops: session.handle.ops.clone(),
             base_url: config.settings.base_url.clone(),
             tools: session.tools.clone(),
             mcp: Arc::clone(&session.mcp),
@@ -176,9 +179,10 @@ impl Host {
             if let HostRequest::SkillTools { id, expansion } = request {
                 // The engine serves it between turns: on a task of its own, so the other
                 // requests are not held up meanwhile.
+                self.stop_prompt();
                 let skill_tools = self.skill_tools.clone();
                 let replies = replies.clone();
-                tokio::spawn(async move {
+                self.prompts.spawn(async move {
                     let (results, warnings) =
                         crate::workmate::tool_results(&skill_tools, &expansion).await;
                     let _ = replies.send(HostReply::SkillResults {
@@ -254,7 +258,7 @@ impl Host {
         });
     }
 
-    /// Drops the request to the server, which is told so. The tasks that have ended are forgotten.
+    /// Drops the request to the server or the receiver of the engine's skill results.
     fn stop_prompt(&mut self) {
         self.prompts.abort_all();
         while self.prompts.try_join_next().is_some() {}
@@ -281,7 +285,11 @@ impl Host {
     async fn answer(&mut self, request: HostRequest) -> HostReply {
         match request {
             HostRequest::Budget => match self.client.budget().await {
-                Ok(b) => HostReply::Text(budget::render(&b)),
+                Ok(b) => {
+                    let text = budget::render(&b);
+                    let _ = self.ops.send(Op::BudgetRead(b));
+                    HostReply::Text(text)
+                }
                 Err(e) => HostReply::Error(describe_api_error(&e)),
             },
             HostRequest::Tools => {
@@ -487,6 +495,32 @@ mod tests {
         };
         let new = Source::New { journal: false };
         session::start(ctx, setup, new, Mcp::Start).await
+    }
+
+    #[tokio::test]
+    async fn the_budget_reply_already_sent_the_same_reading_to_the_engine() {
+        use naparnik_testkit::{Expectation, MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start();
+        let ctx = Context::fixture(tmp.path(), &server.url(), "fake-key").unwrap();
+        let session = session_of(&ctx).await.unwrap();
+        let mut host = Host::new(&ctx, &session);
+        let (ops, mut received) = unbounded_channel();
+        host.ops = ops;
+        let limit = serde_json::json!({"used_percent": 98.0, "resets_at": null});
+        let body = serde_json::json!({"limits": {"sliding_5h": limit, "weekly": null}});
+        server.expect_request(
+            Expectation::get("/public/v1/budget").respond(MockResponse::json(200, &body)),
+        );
+        let reply = host.answer(HostRequest::Budget).await;
+        assert!(matches!(reply, HostReply::Text(text) if text.contains("98 %")));
+        let Op::BudgetRead(reading) = received.try_recv().unwrap() else {
+            panic!("expected budget");
+        };
+        assert_eq!(reading.limits.sliding_5h.unwrap().used_percent, 98.0);
+        server.verify();
+        session.mcp.shutdown().await;
     }
 
     /// The directory of an included file is opened as by `/add-dir`: the copy of the deleted session

@@ -5,6 +5,19 @@ use std::process::Output;
 
 use tokio::process::Command;
 
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn git_runs_outside_the_terminals_foreground_group() {
+    // Compare the child's group and pid without sending a signal to the test runner.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", r#"echo $$; ps -o pgid= -p $$"#]);
+    let output = git_output(cmd).await.unwrap();
+    assert!(output.status.success());
+    let ids = String::from_utf8(output.stdout).unwrap();
+    let mut ids = ids.split_whitespace();
+    assert_eq!(ids.next().unwrap(), ids.next().unwrap());
+}
+
 /// The output of `cmd` when it has ended; dropped before that, it is stopped.
 ///
 /// On Windows it has a console of its own: what Git starts cannot change the one of the program.
@@ -12,6 +25,9 @@ use tokio::process::Command;
 /// runs in a job: a drop stops all of it, and the end is the end of all of it, not of the first
 /// process alone.
 pub async fn git_output(mut cmd: Command) -> io::Result<Output> {
+    // Ctrl+C interrupts the turn, leaving an in-flight patch and its checks to finish.
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.kill_on_drop(true);
     finished(cmd).await
 }

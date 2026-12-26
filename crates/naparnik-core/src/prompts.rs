@@ -169,16 +169,27 @@ pub fn shown(message: &str) -> &str {
 }
 
 /// The words the reply language is told by: the message of an instruction, of a repair and of a
-/// server's prompt have none of the user's, and the schema of a task is not theirs either. The other commands send the
-/// user's words inside their text.
+/// server's prompt have none of the user's, and the schema of a task is not theirs either.
+/// A plain goal or loop has the task in the typed line. A loop running a command has a second
+/// marked request, whose expansion still supplies the language.
 pub(crate) fn own_words(message: &str) -> &str {
     let task = without_schema(message);
     match task.split_once(model_text::COMMAND_MARK) {
         Some((typed, _)) if typed == text::REPAIR_LINE || name_of(typed).is_some() => "",
         Some((typed, _)) if is_server_prompt(typed) => "",
-        Some((typed, sent)) if typed.starts_with('/') => own_words(sent),
+        Some((typed, sent)) if typed.starts_with('/') => {
+            run_task(typed, sent).unwrap_or_else(|| own_words(sent))
+        }
         _ => task,
     }
+}
+
+fn run_task<'a>(typed: &'a str, sent: &str) -> Option<&'a str> {
+    typed.strip_prefix("/goal ").or_else(|| {
+        typed
+            .strip_prefix("/loop ")
+            .filter(|_| !sent.starts_with('/'))
+    })
 }
 
 /// A turn that must not change files.

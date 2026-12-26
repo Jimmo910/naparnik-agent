@@ -29,15 +29,14 @@ use crate::fs::{args, blocking, display_path, read_access, slash_path, summary_o
 // Everything this module returns goes to the model: `mt` is the English `model_text`.
 use crate::model_text as mt;
 use kinds::Kind;
-use metadata::{Category, Depth, Node};
+use metadata::{Category, Depth, Node, ObjectScan};
 use object_file::object_file;
 use outline::{Method, MethodKind};
 use render::render_object;
 
 /// Most object lines `metadata_list` returns.
 pub const MAX_LIST_LINES: usize = 200;
-/// How much of an object file `metadata_list` reads for the synonym (the rest only when the
-/// properties end later).
+/// Initial read for `metadata_list`. Only an incomplete header needs a second read.
 const HEADER_BYTES: u64 = 16 * 1024;
 /// Characters kept free for the note when the outline is cut.
 const NOTE_RESERVE: usize = 400;
@@ -258,10 +257,10 @@ fn valid_name(name: &str) -> bool {
 /// The objects of `root` (in file order), with the parse error of its descriptor.
 fn list_root(root: &OnecRoot, ctx: &ToolContext) -> Result<Vec<metadata::Listed>, String> {
     if is_external(root) {
-        return Ok(vec![metadata::Listed {
-            kind: external_kind(root),
-            name: root.name.clone(),
-        }]);
+        return Ok(vec![metadata::Listed::separate(
+            external_kind(root),
+            &root.name,
+        )]);
     }
     let abs = root_abs(ctx, &root.descriptor);
     let content = read_root_file(ctx, &abs)?;
@@ -274,15 +273,14 @@ fn list_root(root: &OnecRoot, ctx: &ToolContext) -> Result<Vec<metadata::Listed>
 fn object_header(ctx: &ToolContext, abs: &Path, format: DumpFormat) -> Option<Node> {
     check_readable(ctx, abs).ok()?;
     count_file_read();
-    let shown = display_path(abs, ctx);
-    let (head, complete) = read_head(abs, &shown, HEADER_BYTES).ok()?;
-    match metadata::parse_object(&head, format, Depth::Header) {
-        Ok(node) if !node.name.is_empty() || complete => Some(node),
-        _ if complete => None,
-        _ => {
-            let full = read_root_file(ctx, abs).ok()?;
-            metadata::parse_object(&full, format, Depth::Header).ok()
-        }
+    let (head, complete) = read_head(abs, &display_path(abs, ctx), HEADER_BYTES).ok()?;
+    match metadata::scan_object(&head, format, Depth::Header) {
+        ObjectScan::Complete(node) => Some(node),
+        ObjectScan::Incomplete { .. } if complete => None,
+        ObjectScan::Incomplete { partial, .. } => match read_root_file(ctx, abs) {
+            Ok(full) => metadata::parse_object(&full, format, Depth::Header).ok(),
+            Err(_) => partial,
+        },
     }
 }
 
@@ -399,8 +397,10 @@ fn metadata_list(
                 rest += 1;
                 continue;
             }
-            let header = object_file(root, item.kind, &item.name, ctx, false)
-                .and_then(|abs| object_header(ctx, &abs, root.format));
+            let header = item.inline.map(|node| *node).or_else(|| {
+                let abs = object_file(root, item.kind, &item.name, ctx, false)?;
+                object_header(ctx, &abs, root.format)
+            });
             let synonym = header.as_ref().and_then(|h| h.synonym.clone());
             if !name_hit {
                 let synonym_hit = synonym.as_deref().is_some_and(|s| {
@@ -547,6 +547,9 @@ pub fn read_object(
     name: &str,
     ctx: &ToolContext,
 ) -> Result<Option<FoundObject>, String> {
+    if root.format == DumpFormat::Edt && kind == kinds::LANGUAGE {
+        return object_file::read_language(root, name, ctx);
+    }
     let Some(abs) = object_file(root, kind, name, ctx, true) else {
         return Ok(None);
     };
@@ -699,7 +702,7 @@ mod tests {
 
     /// A Configurator dump of `count` catalogs `Объект0000…`; every hundredth has the synonym
     /// `Особый <n>`, the rest `Синоним <n>`.
-    fn generated(dir: &Path, count: usize) -> OnecRoot {
+    fn generated(dir: &Path, count: usize, after_synonym: &str) -> OnecRoot {
         let head = "<MetaDataObject xmlns:v8=\"http://v8.1c.ru/8.1/data/core\">";
         let mut config = format!(
             "{head}<Configuration><Properties><Name>Большая</Name></Properties><ChildObjects>"
@@ -718,7 +721,7 @@ mod tests {
                 format!(
                     "{head}<Catalog><Properties><Name>{name}</Name><Synonym><v8:item>\
                      <v8:lang>ru</v8:lang><v8:content>{synonym} {i}</v8:content></v8:item>\
-                     </Synonym></Properties></Catalog></MetaDataObject>"
+                     </Synonym>{after_synonym}</Properties></Catalog></MetaDataObject>"
                 ),
             )
             .unwrap();
@@ -749,10 +752,44 @@ mod tests {
     }
 
     #[test]
+    fn large_properties_after_the_header_do_not_require_a_second_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        let attributes = "<Attribute/>\n".repeat(1500);
+        let tail = format!("<Comment/><StandardAttributes>{attributes}</StandardAttributes>");
+        let count = 3;
+        let roots = [generated(&dir, count, &tail)];
+        let ctx = ToolContext::new(dir.clone(), dir);
+
+        let (out, reads) = list_counting(&roots, Some("особый"), &ctx);
+        assert!(out.contains("Справочник.Объект0000 \"Особый 0\""), "{out}");
+        assert_eq!(reads, 1 + count);
+    }
+
+    #[test]
+    fn a_refused_reread_keeps_the_synonym_and_belonging_from_the_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        let comment = "x\n".repeat(9000);
+        let tail =
+            format!("<ObjectBelonging>Adopted</ObjectBelonging><Comment>{comment}</Comment>");
+        let roots = [generated(&dir, 1, &tail)];
+        let mut ctx = ToolContext::new(dir.clone(), dir);
+        ctx.limits.max_read_bytes = HEADER_BYTES;
+
+        let (out, reads) = list_counting(&roots, Some("особый"), &ctx);
+        assert_eq!(reads, 3);
+        assert!(
+            out.contains("Справочник.Объект0000 \"Особый 0\" [adopted into the extension]"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn a_long_list_reads_only_the_object_files_it_needs() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = fs::canonicalize(tmp.path()).unwrap();
-        let roots = [generated(&dir, 2000)];
+        let roots = [generated(&dir, 2000, "")];
         let ctx = ToolContext::new(dir.clone(), dir);
         let shown = |out: &str| out.lines().filter(|l| l.starts_with("Справочник.")).count();
 

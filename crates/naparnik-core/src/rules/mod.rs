@@ -4,8 +4,8 @@
 //!
 //! What the model has is kept here for one engine ([`Rules::for_agent`]: every agent has its own).
 //! The first message of a context carries all files in the preamble ([`crate::preamble`]); a later
-//! one only the files that changed, marked as updated. All rules in force together stay within
-//! [`INSTRUCTIONS_MAX_CHARS`], in the order of [`Rules::loaded`]: a file past it is cut.
+//! one only the files that changed, marked as updated. Each refresh applies [`INSTRUCTIONS_MAX_CHARS`]
+//! in the order of [`Rules::loaded`]. A smaller share does not shorten a still valid copy.
 
 mod below;
 mod memory;
@@ -49,15 +49,48 @@ pub struct Place {
     pub protected: Vec<PathBuf>,
 }
 
+/// Only the prefix that fit. Keep even a file with no room yet so it can be read again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Delivered {
+    path: PathBuf,
+    kind: InstructionKind,
+    prefix: String,
+    chars: usize,
+    cut: bool,
+}
+
+impl Delivered {
+    /// The model still has a valid prefix at least as long as the one that would fit now.
+    fn covers(&self, file: &InstructionFile, share: usize) -> bool {
+        self.chars >= share
+            && self.kind == file.kind
+            && file.text.starts_with(&self.prefix)
+            && self.cut == (self.prefix.len() < file.text.len())
+    }
+
+    fn take(file: &InstructionFile, left: &mut usize) -> Self {
+        let prefix: String = file.text.chars().take(*left).collect();
+        let chars = prefix.chars().count();
+        *left -= chars;
+        Self {
+            path: file.path.clone(),
+            kind: file.kind,
+            cut: prefix.len() < file.text.len(),
+            prefix,
+            chars,
+        }
+    }
+}
+
 /// What the model has.
 #[derive(Debug, Default)]
 struct Sent {
     /// The files of the preamble and the user's own file.
-    base: Vec<InstructionFile>,
+    base: Vec<Delivered>,
     /// The files of subdirectories, in the order they were added.
-    below: Vec<InstructionFile>,
+    below: Vec<Delivered>,
     /// `base` and `below` once the server takes the message being sent.
-    next: Option<(Vec<InstructionFile>, Vec<InstructionFile>)>,
+    next: Option<(Vec<Delivered>, Vec<Delivered>)>,
     /// The model got a message ([`Rules::taken`]).
     given: bool,
     /// Rules it had were replaced later, or may have been since an earlier run of the session: an
@@ -102,10 +135,11 @@ pub struct Rules {
     sent: Mutex<Sent>,
 }
 
-/// The real paths of `files`: a file reached twice is used once.
-fn real_paths(files: &[InstructionFile]) -> HashSet<PathBuf> {
-    let real = |file: &InstructionFile| fs::canonicalize(&file.path).ok();
-    files.iter().filter_map(real).collect()
+/// A file reached twice is used once.
+fn real_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> HashSet<PathBuf> {
+    paths
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect()
 }
 
 /// How many characters of each file fit into the common limit, in file order.
@@ -164,7 +198,7 @@ impl Rules {
         });
         if let Some(memory) = &place.memory {
             let guard = SourceGuard::new(&place.project_root, &place.protected).with_own(memory);
-            let mut seen = real_paths(&found.files);
+            let mut seen = real_paths(found.files.iter().map(|file| &file.path));
             let kind = InstructionKind::Memory;
             push_file(&mut found, &mut seen, &guard, memory.clone(), kind);
         }
@@ -182,7 +216,7 @@ impl Rules {
     }
 
     /// The added files of subdirectories, read again.
-    fn again(&self, below: &[InstructionFile]) -> InstructionFiles {
+    fn again(&self, below: &[Delivered]) -> InstructionFiles {
         let guard = self.tree_guard();
         let (mut found, mut seen) = (InstructionFiles::default(), HashSet::new());
         for file in below {
@@ -212,30 +246,39 @@ impl Rules {
         warnings.extend(below.warnings);
         let warnings = sent.news(warnings);
 
-        let now: Vec<InstructionFile> = base.files.iter().chain(&below.files).cloned().collect();
+        let files = base.files.iter().chain(&below.files);
+        let mut left = INSTRUCTIONS_MAX_CHARS;
+        let mut now: Vec<_> = files
+            .clone()
+            .map(|file| Delivered::take(file, &mut left))
+            .collect();
         let from = if whole { base.files.len() } else { 0 };
-        let old: Vec<&InstructionFile> = if whole {
-            sent.below.iter().collect()
-        } else {
-            sent.base.iter().chain(&sent.below).collect()
-        };
+        let old = sent.base.iter().filter(|_| !whole).chain(&sent.below);
         let mut texts = Vec::new();
         let mut changed = Vec::new();
-        for (file, share) in now.iter().zip(shares(&now)).skip(from) {
-            let same =
-                |known: &&InstructionFile| known.path == file.path && known.text == file.text;
-            if !old.iter().any(same) {
-                texts.push(model_text::changed(&file.path, Some(&file.text), share));
+        for (file, visible) in files.zip(&mut now).skip(from) {
+            let previous = old.clone().find(|known| known.path == file.path);
+            if let Some(known) = previous.filter(|known| known.covers(file, visible.chars)) {
+                if known.chars > visible.chars {
+                    visible.clone_from(known);
+                }
+            } else if visible.chars > 0 || previous.is_some() {
+                texts.push(model_text::changed(
+                    &file.path,
+                    Some(&file.text),
+                    visible.chars,
+                ));
                 changed.push(file.path.clone());
             }
         }
-        for file in old {
+        for file in old.filter(|file| file.chars > 0) {
             if !now.iter().any(|left| left.path == file.path) {
                 texts.push(model_text::changed(&file.path, None, 0));
                 changed.push(file.path.clone());
             }
         }
-        sent.next = Some((base.files.clone(), below.files));
+        let below = now.split_off(base.files.len());
+        sent.next = Some((now, below));
         Fresh {
             files: base.files,
             update: (!texts.is_empty()).then(|| model_text::updated(&texts)),

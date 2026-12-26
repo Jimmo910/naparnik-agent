@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::super::{DumpFormat, display_path};
+use super::super::DumpFormat;
 use super::parse::{Rule, Support};
 use super::parts::{Child, Parts, child, described, locked_parts};
 use super::places::{
@@ -28,14 +28,17 @@ pub(super) struct Owner {
     /// `None`: it is not known.
     uuid: Option<u128>,
     /// Its place in the dump without the extension.
-    pub(super) name: String,
+    pub(super) place: PathBuf,
 }
 
 impl Owner {
     pub(super) fn id(&self) -> ObjectId {
         match self.uuid {
             Some(uuid) => ObjectId::Uuid(uuid),
-            None => ObjectId::Named(key(&self.name)),
+            None => ObjectId::Named(match self.place.to_str() {
+                Some(name) => key(name).into(),
+                None => self.place.clone(),
+            }),
         }
     }
 }
@@ -188,8 +191,8 @@ fn by_place(file: &Path, dirs: &[PathBuf], dump: &Dump<'_>) -> Vec<Owner> {
             Child::Missing if owners.is_empty() && own != file => None,
             Child::Missing => break,
         };
-        let name = display_path(dir.strip_prefix(dump.root).unwrap_or(dir));
-        owners.push(Owner { uuid, name });
+        let place = dir.strip_prefix(dump.root).unwrap_or(dir).to_owned();
+        owners.push(Owner { uuid, place });
         if embedded {
             // Its directory has no more objects.
             break;
@@ -251,7 +254,7 @@ fn elsewhere(file: &Path, dump: &Dump<'_>) -> Vec<Owner> {
             let place = path.strip_prefix(dump.root).unwrap_or(&path);
             owners.push(Owner {
                 uuid: found.uuid,
-                name: display_path(&place.with_extension("")),
+                place: place.with_extension(""),
             });
         }
     }
@@ -265,6 +268,6 @@ fn is_external(class: &str) -> bool {
 fn configuration(dump: &Dump<'_>) -> Owner {
     Owner {
         uuid: dump.configuration,
-        name: "Configuration".to_owned(),
+        place: PathBuf::from("Configuration"),
     }
 }

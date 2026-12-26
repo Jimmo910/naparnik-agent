@@ -186,9 +186,13 @@ impl SessionCopy {
                 warn(&text::many_files(tree.tracked));
             }
         }
-        tree.make(signals::pressed(None))
+        if let Some(commit) = tree
+            .make_with_report(signals::pressed(None))
             .await
-            .map_err(|e| refused(&e))?;
+            .map_err(|e| refused(&e))?
+        {
+            eprintln!("{}", text::reused(tree.branch(), &commit));
+        }
         Ok(Self {
             name,
             tree,
@@ -232,11 +236,15 @@ impl SessionCopy {
                 let kept = text::kept_for_patches(root, branch);
                 kept + &pending + &text::how_to_remove(&self.original, root, branch, Some(false))
             }
-            Ok(_) => match self.tree.remove().await {
-                Ok(with_branch) => text::removed(branch, with_branch),
-                Err(e) => self.not_removed(&e, &pending),
-            },
+            Ok(_) => self.remove().await,
             Err(e) => self.not_removed(&e, &pending),
+        }
+    }
+
+    async fn remove(&self) -> String {
+        match self.tree.remove_with_report().await {
+            Ok(removal) => text::removed(self.tree.branch(), &removal),
+            Err(e) => self.not_removed(&e, ""),
         }
     }
 
@@ -245,6 +253,7 @@ impl SessionCopy {
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let why = text::not_removed(root, branch, error);
         let advice = match error {
+            Error::RemovalBusy => return why + &text::return_later(&self.name),
             Error::Settings(_) => text::NOT_LOOKED.to_owned(),
             Error::Unreadable(_) | Error::WalkFailed { .. } => text::after_access(&self.name),
             _ => return why,

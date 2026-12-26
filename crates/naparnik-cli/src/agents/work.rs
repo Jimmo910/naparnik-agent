@@ -1,11 +1,13 @@
 //! The report about the commands of an agent and the work of a code agent, for the model and for
 //! the screen.
 
-use naparnik_tools::worktree::Change;
+use std::path::Path;
+
+use naparnik_tools::worktree::{Change, Ignored};
 
 use super::runner::Ran;
 use super::workspace::{Saved, Work};
-use super::{model_text, text};
+use super::{list, model_text, text};
 
 /// Commands named in the report: the last ones.
 const COMMANDS: usize = 30;
@@ -33,6 +35,34 @@ pub(super) fn for_model(ran: &[Ran]) -> Vec<String> {
 
 pub(super) fn for_screen(ran: &[Ran]) -> Vec<String> {
     lines(ran, text::more_commands, text::command)
+}
+
+/// The same paths in the same order when the patch is made and when it is applied.
+pub(super) fn ignored(
+    report: &Ignored,
+    moves: fn(&str) -> String,
+    unchecked: fn(&str) -> String,
+    copies: fn(&str) -> String,
+    kept: fn(&Path) -> String,
+) -> String {
+    let mut lines = vec![String::new()];
+    if !report.moves.is_empty() {
+        let pairs = report
+            .moves
+            .iter()
+            .map(|(from, to)| format!("{from} -> {to}"));
+        lines.push(moves(&list(&pairs.collect::<Vec<_>>())));
+    }
+    if !report.unchecked.is_empty() {
+        lines.push(unchecked(&list(&report.unchecked)));
+    }
+    if let Some(root) = &report.kept {
+        lines.push(kept(root));
+    }
+    if !report.copies.is_empty() {
+        lines.push(copies(&list(&report.copies)));
+    }
+    lines.join("\n")
 }
 
 impl Work {

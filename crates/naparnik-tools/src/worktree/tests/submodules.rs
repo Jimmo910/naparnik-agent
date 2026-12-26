@@ -97,6 +97,46 @@ impl Project {
 }
 
 #[tokio::test]
+async fn a_submodule_initialized_after_the_first_look_keeps_the_unfinished_copy() {
+    use super::named::find;
+    use std::future::pending;
+
+    let project = Project::new();
+    let repo = &project.repo;
+    let look = || find(&repo.root, &repo.root, &repo.parent, "fix");
+    let copy = look().await.unwrap();
+    copy.make(pending()).await.unwrap();
+    let root = copy.root();
+    let mark = repo.parent.join(".fix.making");
+    fs::write(&mark, commit_of(root)).unwrap();
+    let again = look().await.unwrap();
+
+    let url = project.library.to_str().unwrap();
+    git(root, &["config", "submodule.sub dir.url", url]);
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    let dir = root.join("sub dir");
+    fs::write(dir.join("f"), "edited").unwrap();
+    fs::write(dir.join("notes"), "new").unwrap();
+    assert!(matches!(
+        again.make(pending()).await,
+        Err(Error::Unfinished(path)) if path == root
+    ));
+    assert!(matches!(look().await, Err(Error::Unfinished(path)) if path == root));
+    assert_eq!(fs::read(dir.join("f")).unwrap(), b"edited");
+    assert_eq!(fs::read(dir.join("notes")).unwrap(), b"new");
+    assert!(mark.is_file());
+}
+
+#[tokio::test]
 async fn another_commit_of_a_submodule_is_named() {
     let project = Project::new();
     for committed in [false, true] {
