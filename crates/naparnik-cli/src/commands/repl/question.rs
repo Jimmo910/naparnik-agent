@@ -40,16 +40,15 @@ pub(super) fn approval_question(kind: ApprovalKind, summary: &str, reason: Optio
     sanitize(&line).into_owned()
 }
 
-/// "Always" is an answer to the question: a client tool's one names a rule it saves or is about
-/// agents, a server tool is allowed until the session ends. Elsewhere it is asked again.
+/// "Always" saves a client tool's rule, consent for agents or a server tool's name for the session.
 pub(in crate::commands) fn offers_always(
     kind: ApprovalKind,
-    rule: Option<&str>,
+    always: Option<&str>,
     agent: Option<AgentQuestion>,
 ) -> bool {
     match kind {
-        ApprovalKind::Tool => rule.is_some() || agent.and_then(AgentQuestion::consent).is_some(),
-        ApprovalKind::ServerTool => true,
+        ApprovalKind::Tool => always.is_some() || agent.and_then(AgentQuestion::consent).is_some(),
+        ApprovalKind::ServerTool => agent.is_none() && always.is_some(),
         ApprovalKind::ContinueTurn
         | ApprovalKind::ServerToolLimit
         | ApprovalKind::Unsandboxed
@@ -250,12 +249,11 @@ impl Repl {
         let mut question = self.renderer.agent_call(call_id.as_ref(), *kind, summary);
         let preview = request_preview(event, &self.renderer);
         question += &request_text(*kind, summary, reason.as_deref(), preview, danger);
-        let rule = always.as_deref();
-        if agent.and_then(AgentQuestion::consent).is_none() {
-            question += &file_rule(rule, *risk);
+        if *kind == ApprovalKind::Tool && agent.and_then(AgentQuestion::consent).is_none() {
+            question += &file_rule(always.as_deref(), *risk);
         }
         question += &agent_answers(*agent);
-        let always = offers_always(*kind, rule, *agent);
+        let always = offers_always(*kind, always.as_deref(), *agent);
         self.signals.asked(*request_id, super::now());
         let answer = self.approval(&question, *kind, always, *agent).await?;
         self.signals.answered(super::now());
@@ -495,7 +493,10 @@ mod tests {
             (ApprovalKind::Tool, None, call, true),
             (ApprovalKind::Tool, None, None, false),
             (ApprovalKind::Tool, None, other, false),
-            (ApprovalKind::ServerTool, None, None, true),
+            (ApprovalKind::ServerTool, Some("srv"), None, true),
+            (ApprovalKind::ServerTool, Some("srv"), other, false),
+            (ApprovalKind::ServerTool, None, None, false),
+            (ApprovalKind::ServerTool, None, other, false),
             (ApprovalKind::ContinueTurn, None, None, false),
             (ApprovalKind::ServerToolLimit, None, None, false),
             (ApprovalKind::Unsandboxed, None, None, false),

@@ -34,7 +34,7 @@ impl State {
             self.reject(&call.id, refusal, stats);
             return Ok(());
         }
-        if route == ServerDecision::Accept {
+        if self.server.accept_after_hooks(route) {
             self.accept(&call.id, stats);
             return Ok(());
         }
@@ -57,13 +57,11 @@ impl State {
             stats.stopped = true;
             return Err(Stop::Declined(Note::ServerLimit));
         }
-        let decision = self
-            .ask(
-                Some(call.id.clone()),
-                ToolQuestion::new(ApprovalKind::ServerTool, summary),
-            )
-            .await?;
-        if decision == Decision::AllowAlways {
+        let can_remember = self.server.can_remember();
+        let mut question = ToolQuestion::new(ApprovalKind::ServerTool, summary);
+        question.always = can_remember.then(|| call.name.clone());
+        let decision = self.ask(Some(call.id.clone()), question).await?;
+        if can_remember && decision == Decision::AllowAlways {
             self.server.remember(call.name.clone());
         }
         if decision.allows() {

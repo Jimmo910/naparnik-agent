@@ -343,6 +343,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_server_tool_the_session_can_remember_offers_always() {
+        let once = approval_of(ApprovalKind::ServerTool, None, None);
+        assert_eq!(kinds(&once), [ONCE, REJECT]);
+        let other = Some(AgentQuestion::Other);
+        let forwarded = approval_of(ApprovalKind::ServerTool, Some("srv"), other);
+        assert_eq!(kinds(&forwarded), [ONCE, REJECT, REJECT]);
+        let server = approval_of(ApprovalKind::ServerTool, Some("srv"), None);
+        assert_eq!(kinds(&server), [ONCE, ALWAYS, REJECT]);
+        assert_eq!(server.choices[1].name, text::ALWAYS_SERVER_TOOL);
+        assert_eq!(decided(&server, Some(&select(1))), Decision::AllowAlways);
+    }
+
+    #[test]
     fn anything_but_a_choice_is_a_refusal() {
         let asked = approval_of(ApprovalKind::Tool, None, None);
         assert_eq!(decided(&asked, Some(&select(0))), Decision::Allow);

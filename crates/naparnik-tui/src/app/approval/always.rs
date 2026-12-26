@@ -1,19 +1,25 @@
-//! The choice "всегда" of a client tool's question: the rule it names comes from the engine.
+//! The engine names the rule or server tool that "всегда" remembers.
 
 use naparnik_core::protocol::{ApprovalKind, Risk};
+use naparnik_core::server_tools;
 use ratatui::text::Line;
 
 use super::{ApprovalPrompt, Choice};
 use crate::app::lines::{wrap_all, wrap_words};
+use crate::text;
 
 impl ApprovalPrompt {
-    /// The same dialog of a client tool's question with the rule "всегда" saves; `None`: not
-    /// offered.
+    /// What "всегда" saves for a tool. A server tool is remembered only for this session.
     #[must_use]
-    pub fn always_for(mut self, rule: Option<String>) -> Self {
-        if self.kind == ApprovalKind::Tool {
-            self.always = rule;
-        }
+    pub fn always_for(mut self, always: Option<String>) -> Self {
+        self.always = match self.kind {
+            ApprovalKind::Tool => always,
+            ApprovalKind::ServerTool if self.agent.is_none() => always.map(|name| {
+                let name = server_tools::display_name(&name);
+                format!("{name} {}", text::APPROVAL_THIS_SESSION)
+            }),
+            _ => None,
+        };
         self
     }
 
