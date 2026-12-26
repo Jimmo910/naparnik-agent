@@ -344,6 +344,7 @@ fn a_bad_candidate_leaves_the_working_program_in_place() {
         for candidate in [broken, std::env::current_exe().unwrap()] {
             let out = setup.script(&["-Binary".as_ref(), candidate.as_os_str()]);
             assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+            assert!(show(&out).contains("Windows"), "{}", show(&out));
             assert_eq!(read(&setup.dest()), read(&v1));
             assert_eq!(setup.files(), ["naparnik.exe"]);
         }
@@ -368,6 +369,60 @@ fn a_failed_retry_preserves_the_only_copy_after_an_interruption() {
         assert_eq!(out.status.code(), Some(1), "{}", show(&out));
         assert_eq!(read(&setup.dest()), read(&v1));
         assert_eq!(setup.files(), ["naparnik.exe", "naparnik.exe.new"]);
+    }
+}
+
+#[test]
+fn without_a_record_the_most_recent_marked_copy_wins() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        setup.install(&v1);
+        let older = setup.dir.join("naparnik.exe.old");
+        let newer = setup.dir.join("naparnik.exe.old.2");
+        // Keep the first backup outside the directory until the second install finishes.
+        let parked = setup.tmp.path().join("parked");
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &parked));
+        setup.install(&v2);
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &newer));
+        std::fs::rename(parked, &older).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let missing = setup.tmp.path().join("missing.exe");
+        let out = setup.script(&["-Binary".as_ref(), missing.as_os_str()]);
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v2));
+        assert_eq!(read(&older), read(&v1));
+    }
+}
+
+#[test]
+fn recovery_retries_a_busy_backup() {
+    let hooks = r"
+$name = 'naparnik.1.00000000000000000000000000000000.new.exe.restore'
+$record = Join-Path $env:NK_DIR $name
+$backup = Join-Path $env:NK_DIR 'naparnik.exe.saved'
+$digest = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $backup).Hash
+[IO.File]::WriteAllText($record, 'naparnik.exe.saved ' + $digest)
+function Get-FileHash($LiteralPath) {
+    if (-not $global:tried) {
+        $global:tried = $true
+        throw [IO.IOException]::new('busy', 0x80070020)
+    }
+    Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        std::fs::write(setup.dir.join("naparnik.exe.saved"), "original").unwrap();
+        let missing = setup.tmp.path().join("missing.exe");
+        let out = run_with_hooks(&setup, &missing, hooks);
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), b"original");
     }
 }
 
@@ -1134,7 +1189,8 @@ fn uninstall_keeps_a_shared_directory_in_path() {
         key.set(r"%SystemRoot%\invented;%NK_TEST_ROOT%\install dir");
         let before = key.path(&setup);
         run_on_key(&setup, &key, &binary, false);
-        run_on_key(&setup, &key, &binary, true);
+        let out = run_on_key(&setup, &key, &binary, true);
+        assert!(out.contains("other.exe"), "{out}");
         assert_eq!(key.path(&setup), before);
         assert_eq!(read(&other), b"mine");
     }

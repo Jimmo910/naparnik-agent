@@ -113,12 +113,16 @@ fn reference_read(
         return budget;
     };
     for (file, visible) in files.iter_mut().zip(delivered) {
-        if !visible.cut && file.path == *path && complete_read(output, &file.text) {
+        if !visible.cut && same_file(&file.path, path) && complete_read(output, &file.text) {
             file.text = model_text::read_reference(output.lines().count());
             return budget - visible.chars + file.text.chars().count();
         }
     }
     budget
+}
+
+fn same_file(file: &Path, read: &Path) -> bool {
+    file == read || matches!((file.canonicalize(), read.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Match every line and its number. Offsets, continuation notices and cut lines fail the match.

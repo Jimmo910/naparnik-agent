@@ -500,6 +500,42 @@ fn login_saves_the_key_and_logout_removes_it() {
 }
 
 #[test]
+fn logout_reports_staging_cleanup_separately() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    let staged = sb.key_file().with_added_extension("naparnik-new");
+    std::fs::write(&staged, "fake-partial").unwrap();
+    let r = run(sb.command(None, false), &["logout"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("Удалён временный файл"), "{}", r.stdout);
+    assert!(!staged.exists());
+
+    std::fs::create_dir(staged).unwrap();
+    std::fs::write(sb.key_file(), FAKE_KEY).unwrap();
+    let r = run(sb.command(None, false), &["logout"]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stdout.contains("Ключ удалён"), "{}", r.stdout);
+    assert!(r.stderr.contains("временный файл"), "{}", r.stderr);
+    assert!(!sb.key_file().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn logout_names_the_target_of_a_removed_link() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    let target = sb.config_dir().join("linked-key");
+    std::fs::write(&target, FAKE_KEY).unwrap();
+    std::os::unix::fs::symlink("linked-key", sb.key_file()).unwrap();
+    let r = run(sb.command(None, false), &["logout"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!r.stdout.contains(FAKE_KEY));
+    assert!(r.stdout.contains("Удалена ссылка"), "{}", r.stdout);
+    assert!(r.stdout.contains("linked-key"), "{}", r.stdout);
+    assert!(target.exists() && !sb.key_file().is_symlink());
+}
+
+#[test]
 fn logout_ignores_broken_user_and_project_settings() {
     let sb = Sandbox::new();
     let project = sb.tmp.path().join("project");

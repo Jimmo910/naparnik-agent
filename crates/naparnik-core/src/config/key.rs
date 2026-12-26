@@ -176,12 +176,23 @@ pub fn key_file_paths(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
 
 fn resolve_key_link(path: &Path) -> io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            Ok(dir.join(std::fs::read_link(path)?))
-        }
-        result => result,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
     }
+    // Follow each relative link from its own directory. Bound the walk even if a
+    // link changes while we are resolving the missing target.
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        let next = match std::fs::read_link(&target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target),
+            result => result?,
+        };
+        target = target
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .join(next);
+    }
+    Err(io::ErrorKind::InvalidInput.into())
 }
 
 /// Publish only a complete, synced key. Unlink any leftover from an interrupted save,
@@ -211,10 +222,28 @@ pub fn write_key_file(path: &Path, key: &ApiKey) -> io::Result<()> {
 
 /// Removes the saved key file (`naparnik logout`). `Ok(false)` if there was none.
 pub fn remove_key_file(path: &Path) -> io::Result<bool> {
+    let result = remove_key_files(path)?;
+    result.staged?;
+    Ok(result.removed)
+}
+
+/// The key and its temporary file can be removed independently.
+#[derive(Debug)]
+pub struct KeyRemoval {
+    pub removed: bool,
+    pub link_target: Option<PathBuf>,
+    pub staged: io::Result<bool>,
+}
+
+/// Report cleanup separately even if the link could not be resolved.
+pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
+    let link_target = std::fs::read_link(path).ok();
     let staged = key_file_paths(path).and_then(|(_, staging)| remove_if_present(&staging));
-    let removed = remove_if_present(path)?;
-    staged?;
-    Ok(removed)
+    Ok(KeyRemoval {
+        removed: remove_if_present(path)?,
+        link_target,
+        staged,
+    })
 }
 
 fn remove_if_present(path: &Path) -> io::Result<bool> {
@@ -471,6 +500,21 @@ mod tests {
         let target = f.dirs.config.parent().unwrap().join("key.txt");
         write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
         assert!(path.is_symlink());
+        assert!(std::fs::read_to_string(target).unwrap() == format!("{KEY}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_preserves_both_links_to_a_missing_key() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        std::fs::create_dir_all(&f.dirs.config).unwrap();
+        let middle = f.dirs.config.join("middle");
+        std::os::unix::fs::symlink("middle", &path).unwrap();
+        std::os::unix::fs::symlink("../key.txt", &middle).unwrap();
+        write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+        assert!(path.is_symlink() && middle.is_symlink());
+        let target = f.dirs.config.parent().unwrap().join("key.txt");
         assert!(std::fs::read_to_string(target).unwrap() == format!("{KEY}\n"));
     }
 

@@ -258,6 +258,24 @@ fn a_wide_tree_is_read_within_the_limits() {
 }
 
 #[test]
+fn only_a_known_non_metadata_root_opens_the_subdirectory() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, xml) in [("empty", ""), ("broken", "<"), ("other", "<settings/>")] {
+        fs::create_dir(tmp.path().join(name)).unwrap();
+        fs::write(tmp.path().join(format!("{name}.xml")), xml).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        fs::create_dir(tmp.path().join("missing")).unwrap();
+        std::os::unix::fs::symlink("absent", tmp.path().join("missing.xml")).unwrap();
+    }
+    let listing = probe(&mut RealFs::new(tmp.path()), &ProbeLimits::default());
+    assert_eq!(listing.files.len(), 3);
+    assert_eq!(listing.dirs.len(), 2);
+    assert_eq!(listing.dirs[1].path, Path::new("other"));
+}
+
+#[test]
 fn the_probe_stops_at_the_file_budget() {
     let tmp = tempfile::tempdir().unwrap();
     for i in 0..40 {

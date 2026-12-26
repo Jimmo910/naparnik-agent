@@ -6,14 +6,14 @@ use crate::display::sanitize;
 
 pub(crate) const KIND_MEMORY: &str = "личный файл проекта";
 
-const LOADED: &str = "Правила, которые получает модель:";
-const NOT_LOADED: &str = "Не загружено:";
+const LOADED: &str = "Файлы правил:";
+const NOT_LOADED: &str = "Файлы, которые сейчас не читаются или не помещаются в лимит:";
 const NONE: &str = "нет";
 const BELOW: &str =
     "Правила подкаталогов добавляются, когда модель открывает файл в таком каталоге.";
 const BELOW_UNTRUSTED: &str = "Правила подкаталогов не добавляются: проект не доверенный (/trust).";
 const HOW: &str = "Дописать своё правило для этого проекта: /memory <текст>. Файл:";
-const CUT: &str = "вошло не целиком: общий предел правил";
+const CUT: &str = "сейчас не помещается целиком в общий лимит правил";
 const CHARS: &str = "симв.";
 
 pub(super) const NO_MEMORY: &str = "Личный файл правил недоступен: каталог проекта не найден.";
@@ -110,10 +110,7 @@ pub(super) fn not_written(path: &Path, why: &str) -> String {
 
 /// Changed rule files go to the model with this message.
 pub(crate) fn updated(paths: &[impl AsRef<Path>]) -> String {
-    format!(
-        "Правила изменились, модель получит новый текст: {}",
-        list(paths)
-    )
+    format!("Правила изменились: {}", list(paths))
 }
 
 pub(crate) fn added_below(paths: &[impl AsRef<Path>]) -> String {

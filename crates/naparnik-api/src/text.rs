@@ -16,6 +16,10 @@ pub(crate) const TIMEOUT_REQUEST: &str = "запрос";
 pub(crate) const TIMEOUT_STREAM_IDLE: &str = "поток ответа молчит слишком долго";
 
 pub(crate) const SSE_INVALID_UTF8: &str = "строка потока не в UTF-8";
+
+pub(crate) fn sse_too_large(limit: usize) -> String {
+    format!("событие в потоке ответа больше {limit} МиБ, чтение потока прекращено")
+}
 pub(crate) const SSE_BAD_JSON: &str = "пакет потока не разобран как JSON";
 
 pub(crate) const BUILD_BAD_URL: &str = "неверный адрес сервера";
