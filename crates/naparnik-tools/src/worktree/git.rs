@@ -299,6 +299,14 @@ impl<'a> Git<'a> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let result = self.patch_command(bytes, step).await;
+        match step {
+            Step::Apply => result.map_err(|cause| Error::ApplyFailed(Box::new(cause))),
+            _ => result,
+        }
+    }
+
+    async fn patch_command(&self, bytes: &[u8], step: Step) -> Result<()> {
         let options: &[&str] = match step {
             Step::Check => &["--check"],
             Step::Apply => &[],
@@ -306,15 +314,21 @@ impl<'a> Git<'a> {
         };
         let mut args = vec!["apply", "--binary", "--whitespace=nowarn"];
         args.extend(options);
-        self.fed(&args, bytes)
-            .await
-            .map(|_| ())
-            .map_err(|err| match (err, step) {
-                (cause, Step::Apply) => Error::ApplyFailed(Box::new(cause)),
-                (Error::Git(message), Step::Check) => Error::Conflict(message),
-                (Error::Git(message), Step::Verify) => Error::Partial(message),
-                (other, _) => other,
-            })
+        let output = self.launch(&args, input(bytes)?).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let cause = if output.stderr.is_empty() {
+            Error::Git(output.status.to_string())
+        } else {
+            self.failure(&output.stderr)
+        };
+        // Only exit code 1 from a check says that the patch does not fit.
+        Err(match (output.status.code(), step, cause) {
+            (Some(1), Step::Check, Error::Git(message)) => Error::Conflict(message),
+            (Some(1), Step::Verify, Error::Git(message)) => Error::Partial(message),
+            (_, _, other) => other,
+        })
     }
 
     /// A directory can disappear as Git walks the tree. Retry once with the same index
