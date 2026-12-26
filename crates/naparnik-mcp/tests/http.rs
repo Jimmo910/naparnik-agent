@@ -135,6 +135,24 @@ async fn unreachable_http_server_is_one_warning() {
     ));
 }
 
+#[tokio::test]
+async fn invalid_http_headers_give_no_retry_hint() {
+    let site = McpHttpServer::start().await.unwrap();
+    for (name, value, reason) in [
+        ("X-Test", "${MISSING}", "MISSING"),
+        ("Bad Name", "test", "недопустимый заголовок HTTP"),
+        ("X-Test", "bad\nvalue", "недопустимый заголовок HTTP"),
+    ] {
+        let manager = start(http_server("h", &site.url, &[(name, value)]), &[]).await;
+        let McpServerState::Failed(why) = &manager.status()[0].state else {
+            panic!("expected a header error for {name}");
+        };
+        assert!(why.contains(reason), "{why}");
+        assert!(!why.contains("Подключиться снова"), "{why}");
+        assert!(!manager.warnings()[0].contains("Подключиться снова"));
+    }
+}
+
 /// Close incoming connections until the upstream server is ready, then forward them.
 async fn forward(listener: &tokio::net::TcpListener, upstream: Option<&McpHttpServer>) {
     loop {
@@ -157,6 +175,7 @@ async fn a_session_retries_a_failed_http_start_without_a_sign_in() {
         manager = start(http_server("h", &url, &[]), &[]) => manager,
         () = forward(&listener, None) => unreachable!(),
     };
+    assert!(manager.warnings()[0].ends_with("Подключиться снова: /mcp"));
     assert!(matches!(
         manager.status()[0].state,
         McpServerState::Failed(_)

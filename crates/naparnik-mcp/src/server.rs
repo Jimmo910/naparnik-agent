@@ -8,11 +8,10 @@ mod texts;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use naparnik_core::backend::workspace_ring_provider;
 use naparnik_core::config::{
     EnvSource, EnvTemplate, FilePins, McpServerConfig, McpTransport, SecretValue,
 };
@@ -32,6 +31,7 @@ use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
 use crate::{model_text, text};
+pub(crate) use remote::install_tls_provider;
 use stream::Streams;
 use texts::restart_limit_text;
 
@@ -203,6 +203,8 @@ pub(crate) struct Server {
     /// Connections so far, for [`Live::id`].
     connections: AtomicUsize,
     sign_in_tried: StdMutex<remote::SignInAttempt>,
+    /// Disabled before starting a command where the user cannot enter `/mcp`.
+    retry_hint: AtomicBool,
     /// How the refreshes of its token end.
     renewal: Renewal,
     state: StdMutex<McpServerState>,
@@ -234,6 +236,7 @@ impl Server {
             restarts: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
             sign_in_tried: StdMutex::default(),
+            retry_hint: AtomicBool::new(true),
             renewal,
             state: StdMutex::new(McpServerState::Stopped),
             offered: watch::Sender::default(),
@@ -637,12 +640,6 @@ impl Server {
             streams,
         }
     }
-}
-
-/// reqwest 0.13 (inside rmcp) is built without a crypto provider; use ring, as the rest of the
-/// program does. Installing twice is harmless (the first one stays).
-pub(crate) fn install_tls_provider() {
-    let _ = workspace_ring_provider().install_default();
 }
 
 #[cfg(test)]

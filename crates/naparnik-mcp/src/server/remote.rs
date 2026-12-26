@@ -7,6 +7,7 @@ use std::sync::{Arc, PoisonError};
 
 use http::header::AUTHORIZATION;
 use http::{HeaderName, HeaderValue};
+use naparnik_core::backend::workspace_ring_provider;
 use naparnik_core::config::{EnvTemplate, McpTransport};
 use rmcp::model::Tool;
 use rmcp::service::{ClientInitializeError, ServiceError, ServiceExt as _};
@@ -19,11 +20,26 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::stream::Streams;
-use super::{Conn, Live, McpServerState, Server, install_tls_provider};
+use super::{Conn, Live, McpServerState, Server};
 use crate::launch::Problem;
 use crate::lists::List;
 use crate::oauth::{self, Address, Records, SignedInClient};
 use crate::text;
+
+/// Use ring for the reqwest client in rmcp. Installing twice keeps the first provider.
+pub(crate) fn install_tls_provider() {
+    let _ = workspace_ring_provider().install_default();
+}
+
+impl crate::McpManager {
+    /// Like [`Self::start_servers`] for commands where the user cannot enter `/mcp`.
+    pub async fn start_for_command(&mut self) {
+        for server in &self.servers {
+            server.retry_hint.store(false, Ordering::Relaxed);
+        }
+        self.start_servers().await;
+    }
+}
 
 /// The record seen when connecting, even if the server's metadata did not let us use it.
 #[derive(Default)]
@@ -141,7 +157,7 @@ impl Server {
         headers: &BTreeMap<String, EnvTemplate>,
         closed: CancellationToken,
     ) -> Result<Live, Problem> {
-        let headers = self.expand_headers(headers)?;
+        let headers = self.expand_headers(headers).map_err(Problem::settings)?;
         install_tls_provider();
         let streams = Streams::default();
         let mut config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
@@ -202,7 +218,7 @@ impl Server {
         let refusal = Refusal::later(error)?;
         Some(match self.sign_in_helps(&refusal).await {
             Ok(()) => text::list_wants_sign_in(self.name()),
-            Err(why) => why,
+            Err(why) => why.screen,
         })
     }
 
@@ -232,15 +248,17 @@ impl Server {
         Some(self.not_renewed_texts(problem))
     }
 
-    /// The next call or `/mcp` retries the HTTP connection. At first start there are no tools to call,
-    /// so the failure message names `/mcp`.
+    /// The next call or `/mcp` retries the HTTP connection. Suggest `/mcp` for a temporary failure.
     pub(super) fn connect_later(&self, conn: &mut Conn, problem: &Problem) -> String {
         if problem.not_renewed || matches!(conn, Conn::Idle) {
             *conn = Conn::Due {
                 signed_in: problem.not_renewed || self.stored_mark().is_some(),
             };
         }
-        let why = text::connect_again(&self.clean(&problem.screen));
+        let mut why = self.clean(&problem.screen);
+        if self.retry_hint.load(Ordering::Relaxed) && !problem.needs_settings {
+            why = text::connect_again(&why);
+        }
         self.set_state(McpServerState::Failed(why.clone()));
         why
     }
@@ -252,21 +270,27 @@ impl Server {
         };
         match self.sign_in_helps(&refusal).await {
             Ok(()) => Problem::sign_in(self.name()),
-            Err(why) => format!("{why} ({error})").into(),
+            Err(mut why) => {
+                let detail = format!(" ({error})");
+                why.screen.push_str(&detail);
+                why.model.push_str(&detail);
+                why
+            }
         }
     }
 
     /// Whether the user can do something about `refusal` by signing in; if not, why.
-    async fn sign_in_helps(&self, refusal: &Refusal) -> Result<(), String> {
+    async fn sign_in_helps(&self, refusal: &Refusal) -> Result<(), Problem> {
         if self.has_own_key() {
-            return Err(text::KEY_REFUSED.to_owned());
+            return Err(Problem::settings(text::KEY_REFUSED.to_owned()));
         }
         let McpTransport::Http { url, .. } = &self.config.transport else {
-            return Err(text::NOT_LET_IN.to_owned());
+            return Err(Problem::settings(text::NOT_LET_IN.to_owned()));
         };
-        let address = Address::of(url).map_err(|why| format!("{}, {why}", text::NOT_LET_IN))?;
+        let address = Address::of(url)
+            .map_err(|why| Problem::settings(format!("{}, {why}", text::NOT_LET_IN)))?;
         let Some(records) = self.records() else {
-            return Err(text::NOT_LET_IN.to_owned());
+            return Err(Problem::settings(text::NOT_LET_IN.to_owned()));
         };
         let challenge = refusal.challenge.as_deref();
         if records.mark(&address).is_some() {
@@ -275,8 +299,8 @@ impl Server {
         let proxy = &self.context.proxy;
         match oauth::is_offered(&address, challenge, &self.secrets, proxy).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err(text::NOT_LET_IN_NO_OAUTH.to_owned()),
-            Err(why) => Err(format!("{}: {why}", text::NOT_LET_IN_UNKNOWN)),
+            Ok(false) => Err(Problem::settings(text::NOT_LET_IN_NO_OAUTH.to_owned())),
+            Err(why) => Err(format!("{}: {why}", text::NOT_LET_IN_UNKNOWN).into()),
         }
     }
 

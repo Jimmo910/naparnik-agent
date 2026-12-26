@@ -670,8 +670,11 @@ async fn a_session_retries_a_failed_start_with_the_stored_sign_in() {
     config.startup_timeout = Duration::from_secs(3);
     for answers in [Answers::Broken(503, "busy".to_owned()), Answers::Stalled] {
         site.script(|script| script.answers = answers);
+        let before = stored(tmp.path());
+        assert_eq!(before.len(), 1);
         let session = start(config.clone(), tmp.path()).await;
         assert!(matches!(state(&session), McpServerState::Failed(_)));
+        assert_eq!(stored(tmp.path()), before);
         assert!(session.tools().is_empty());
         assert!(state(&session).describe().ends_with("/mcp"));
 
@@ -1238,6 +1241,7 @@ async fn a_401_needs_a_sign_in_only_if_there_is_one() {
     let with_password = site.url.replace("http://", "http://user:fake-password@");
     let why = failed(started(&with_password).await);
     assert!(why.contains("имя и пароль"), "{why}");
+    assert!(!why.contains("Подключиться снова"), "{why}");
 
     for challenge in [Challenge::Missing, Challenge::Plain] {
         site.script(|script| {
@@ -1246,12 +1250,14 @@ async fn a_401_needs_a_sign_in_only_if_there_is_one() {
         });
         let why = failed(started(&site.url).await);
         assert!(why.contains("headers"), "{challenge:?}: {why}");
+        assert!(!why.contains("Подключиться снова"), "{why}");
     }
     // A failure on the way to the metadata is not taken for their absence.
     site.script(|script| script.metadata = Metadata::Failing);
     let why = failed(started(&site.url).await);
     assert!(why.contains("не удалось") && why.contains("503"), "{why}");
     assert!(!why.contains("headers"), "{why}");
+    assert!(why.ends_with("Подключиться снова: /mcp"), "{why}");
     // Another error that quotes the words.
     let quoted = Answers::Broken(400, "the proxy says HTTP 401".to_owned());
     site.script(|script| {
@@ -1686,6 +1692,7 @@ async fn who_cannot_be_signed_in_to_is_said() {
     let keyed = start(keyed, tmp.path()).await;
     let shown = state(&keyed).describe();
     assert!(shown.contains("отклонил ключ"), "{shown}");
+    assert!(!shown.contains("Подключиться снова"), "{shown}");
     assert!(error_of(sign_in(&keyed).await).contains("Authorization"));
     let unknown = keyed.sign_in("nobody", |_| (), std::future::pending());
     assert!(error_of(unknown.await).contains("нет сервера"));
