@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde_json::Value;
 
+use crate::key::ApiKey;
 use crate::text;
 
 /// Which wait ran out.
@@ -181,33 +182,65 @@ impl ApiError {
     /// Builds an [`ApiError::Http`] from a status and an error body
     /// `{"error": string | object | list, "error_type": "..."}`; a non-JSON body is kept as text.
     pub fn from_http_body(status: u16, body: &[u8]) -> Self {
-        match serde_json::from_slice::<Value>(body) {
-            Ok(Value::Object(map))
-                if map.contains_key("error") || map.contains_key("error_type") =>
-            {
-                Self::Http {
-                    status,
-                    error_type: map
-                        .get("error_type")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    message: render_error_value(map.get("error").unwrap_or(&Value::Null)),
-                }
-            }
-            _ => {
-                let raw = String::from_utf8_lossy(body);
-                let raw = raw.trim();
-                Self::Http {
-                    status,
-                    error_type: None,
-                    message: if raw.is_empty() {
-                        text::NO_DETAILS.to_owned()
-                    } else {
-                        truncate_chars(raw, 300)
-                    },
-                }
-            }
+        Self::http_body(status, body, None)
+    }
+
+    pub(crate) fn http_body(status: u16, body: &[u8], key: Option<&ApiKey>) -> Self {
+        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body)
+            && (map.contains_key("error") || map.contains_key("error_type"))
+        {
+            let error = Self::Http {
+                status,
+                error_type: map
+                    .get("error_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                message: render_error_value(map.get("error").unwrap_or(&Value::Null)),
+            };
+            return match key {
+                Some(key) => error.redact(key),
+                None => error,
+            };
         }
+        let mut raw = String::from_utf8_lossy(body);
+        if let Some(key) = key
+            && raw.contains(key.expose_secret())
+        {
+            raw = raw.replace(key.expose_secret(), "***").into();
+        }
+        let raw = raw.trim();
+        Self::Http {
+            status,
+            error_type: None,
+            message: if raw.is_empty() {
+                text::NO_DETAILS.to_owned()
+            } else {
+                truncate_chars(raw, 300)
+            },
+        }
+    }
+
+    pub(crate) fn redact(mut self, key: &ApiKey) -> Self {
+        let hide = |s: &mut String| *s = s.replace(key.expose_secret(), "***");
+        match &mut self {
+            Self::Http {
+                error_type,
+                message,
+                ..
+            }
+            | Self::Stream {
+                error_type,
+                message,
+            } => {
+                if let Some(code) = error_type {
+                    hide(code);
+                }
+                hide(message);
+            }
+            Self::Decode { message } | Self::Network { message } => hide(message),
+            Self::Timeout { .. } => {}
+        }
+        self
     }
 
     /// Builds an [`ApiError::Stream`] from the fields of an in-stream error packet.
