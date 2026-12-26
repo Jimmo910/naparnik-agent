@@ -388,6 +388,7 @@ mod tests {
         };
         LoadedConfig {
             settings: Settings::default(),
+            env_mode: None,
             project_root: PathBuf::from("/p"),
             project_trusted: false,
             project_declined: false,

@@ -536,6 +536,8 @@ pub struct LoadOptions<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub settings: Settings,
+    /// An explicit mode for this run overrides the mode in a resumed journal.
+    pub env_mode: Option<PermissionMode>,
     pub project_root: PathBuf,
     /// The project file may widen permissions (listed in `trusted_projects` with its current
     /// content, or `--trust-project`).
@@ -645,6 +647,7 @@ pub fn load_with_trust(
 
     Ok(LoadedConfig {
         settings,
+        env_mode: env_layer.mode,
         project_root,
         project_trusted,
         project_declined: answer == Some(false),

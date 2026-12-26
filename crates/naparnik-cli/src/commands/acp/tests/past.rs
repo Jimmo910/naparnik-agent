@@ -61,6 +61,10 @@ fn talk() -> Vec<Event> {
 impl Place {
     /// Saves a session of the directory `cwd` whose last message is `a2`; returns its id.
     fn save(&self, cwd: &Path, base: &str, events: &[Event]) -> String {
+        self.save_mode(cwd, base, events, PermissionMode::FullAuto)
+    }
+
+    fn save_mode(&self, cwd: &Path, base: &str, events: &[Event], mode: PermissionMode) -> String {
         let meta = SessionMeta::new(cwd.to_path_buf(), cwd.to_path_buf(), base.to_owned());
         let mut journal = JournalWriter::create(&self.data(), &meta).unwrap();
         for event in events {
@@ -72,7 +76,7 @@ impl Place {
             unconfirmed_calls: Vec::new(),
             pending_calls: Vec::new(),
             preamble_due: false,
-            mode: PermissionMode::FullAuto,
+            mode,
             title: None,
             extra_dirs: Vec::new(),
         };
@@ -91,6 +95,39 @@ impl Client {
         let params = json!({"cwd": cwd, "mcpServers": [], "sessionId": session});
         self.request(id, "session/load", &params);
     }
+}
+
+#[tokio::test]
+async fn loading_a_plan_keeps_it_and_shows_how_to_leave_it_before_the_first_prompt() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let id = place.save_mode(
+        &place.project(),
+        &server.url(),
+        &talk(),
+        PermissionMode::Plan,
+    );
+    let load = place.load(&server.url());
+    let skipping: Load = Arc::new(move |cwd| {
+        let mut ctx = load(cwd)?;
+        ctx.config.settings.skip_all_confirmations = true;
+        Ok(ctx)
+    });
+    super::stopped::expect_check(&server);
+    connect(&place, skipping, async |mut client| {
+        client.initialize().await;
+        client.load(2, &id);
+        let reply = client.reply().await;
+        assert_eq!(reply["result"]["modes"]["currentModeId"], "plan", "{reply}");
+        let shown = client.shown();
+        let hint = "Сессия продолжается в режиме plan. Для выхода выберите режим ask в редакторе.";
+        assert_eq!(shown.matches(hint).count(), 1, "{shown}");
+        while server.received().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    server.verify();
 }
 
 #[tokio::test]

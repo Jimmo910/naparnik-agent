@@ -107,6 +107,9 @@ pub(super) async fn run(mut opening: Opening) {
     for update in &history {
         live.update(update);
     }
+    if live.session.resumed_plan {
+        live.update(&view::message(&format!("\n\n> {}", text::RESUMED_PLAN)));
+    }
     let mut result = json!({"modes": live.modes()});
     if opening.past.is_none() {
         result["sessionId"] = json!(live.id);

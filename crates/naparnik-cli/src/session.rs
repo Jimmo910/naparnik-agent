@@ -52,8 +52,7 @@ pub const DELETE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy)]
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender
 pub struct Setup {
-    /// `--mode`. `None`: the mode saved in a resumed session unless it is wider than the
-    /// settings' mode, otherwise the settings' mode (see [`effective_mode`]).
+    /// `--mode` or the mode carried over by a fork (see [`session_mode`]).
     pub mode: Option<PermissionMode>,
     pub max_rounds: Option<u32>,
     /// `exec`: every `Ask` is refused.
@@ -90,6 +89,8 @@ pub struct Session {
     pub journal_failed: Arc<AtomicBool>,
     /// The permission mode the session started with.
     pub mode: PermissionMode,
+    /// The journal was in plan mode and the session is continuing in it.
+    pub resumed_plan: bool,
     /// The confirmations switch of the session's policy (in effect while the mode is
     /// `full-auto`).
     pub confirmations: Confirmations,
@@ -130,6 +131,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// Add the hint only after the mode for this run is known.
+    pub fn terminal_recap(&self, mut recap: String) -> String {
+        if self.resumed_plan {
+            recap.push_str(text::RESUMED_PLAN);
+            recap.push('\n');
+        }
+        recap
+    }
+
     /// The names of all client tools offered to the model now.
     pub fn tool_names(&self) -> Vec<String> {
         self.context.tool_names(&self.tools)
@@ -214,9 +224,8 @@ pub fn onec_status(report: &DetectionReport) -> Vec<String> {
         .collect()
 }
 
-/// The mode of a session: `--mode`; else the one saved in the resumed session, but never wider
-/// than `configured` (the settings' mode after the trust check and `NAPARNIK_MODE`); else
-/// `configured`. The second value is the warning to print when the saved mode was narrowed.
+/// Without an override, keep the saved mode up to the limit set by the configuration.
+/// The second value is the warning to print when the saved mode was narrowed.
 pub fn effective_mode(
     explicit: Option<PermissionMode>,
     saved: Option<PermissionMode>,
@@ -239,9 +248,7 @@ pub fn effective_mode(
 
 /// The confirmations switch: off by `--yolo`, `[permissions] skip_all_confirmations` of the user
 /// file or `NAPARNIK_YOLO` (never by the project file, see `naparnik_core::config`). The switch
-/// has effect only while the mode is `full-auto`, so when it is on and no `--mode` is given the
-/// session starts in `full-auto` (`--yolo` with another `--mode` is refused by
-/// [`crate::cli::Cli::check`]; the setting with another `--mode` waits for `/mode full-auto`).
+/// has effect only while the mode is `full-auto`, including after a later `/mode full-auto`.
 pub fn confirmations(yolo: bool, skip_all_setting: bool) -> Confirmations {
     if yolo || skip_all_setting {
         Confirmations::SkipAll
@@ -444,23 +451,31 @@ fn add_workmate(
     Ok((catalog, Arc::new(rules)))
 }
 
-/// The mode the session starts in and its confirmations switch; their warnings join the others.
+/// A saved plan survives the skip setting. An explicit mode or the command-line
+/// `--yolo` still overrides the journal. A new session has no journal mode to override.
+fn mode_override(ctx: &Context, setup: Setup, opened: &Opened) -> Option<PermissionMode> {
+    let plan = opened.saved_mode == Some(PermissionMode::Plan);
+    let skip = ctx.config.settings.skip_all_confirmations && !plan;
+    let explicit = setup.mode.or(opened.saved_mode.and(ctx.config.env_mode));
+    explicit.or((setup.yolo || skip).then_some(PermissionMode::FullAuto))
+}
+
+/// The starting mode, its confirmations switch and whether to show the saved plan hint.
 fn session_mode(
     ctx: &Context,
     setup: Setup,
     opened: &mut Opened,
-) -> (PermissionMode, Confirmations) {
+) -> (PermissionMode, Confirmations, bool) {
     let settings = &ctx.config.settings;
     let confirmations = confirmations(setup.yolo, settings.skip_all_confirmations);
-    let explicit = setup
-        .mode
-        .or((confirmations == Confirmations::SkipAll).then_some(PermissionMode::FullAuto));
+    let explicit = mode_override(ctx, setup, opened);
     let (mode, narrowed) = effective_mode(explicit, opened.saved_mode, settings.mode);
     opened.warnings.extend(narrowed);
     if confirmations == Confirmations::SkipAll && mode == PermissionMode::FullAuto {
         opened.warnings.insert(0, text::YOLO_WARNING.to_owned());
     }
-    (mode, confirmations)
+    let resumed_plan = mode == PermissionMode::Plan && opened.saved_mode == Some(mode);
+    (mode, confirmations, resumed_plan)
 }
 
 /// Builds and spawns the engine (on the current tokio runtime) for `source`. Waits for the MCP
@@ -479,7 +494,7 @@ pub async fn start(
     let background = background_of(&source);
     let mut opened = open_journal(ctx, source);
     opened.warnings.extend(key_warnings);
-    let (mode, confirmations) = session_mode(ctx, setup, &mut opened);
+    let (mode, confirmations, resumed_plan) = session_mode(ctx, setup, &mut opened);
 
     let mut registry = builtin_tools(ctx, setup.non_interactive, &background)?;
     // 1C roots: the 1C tools (only then: a project without 1C does not pay for their
@@ -559,6 +574,7 @@ pub async fn start(
         journal_path: opened.path,
         journal_failed: opened.failed,
         mode,
+        resumed_plan,
         confirmations,
         resumed_conversation,
         lock: opened.lock,

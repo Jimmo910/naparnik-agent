@@ -24,6 +24,37 @@ fn setup(non_interactive: bool) -> Setup {
     }
 }
 
+#[test]
+fn only_a_saved_plan_takes_priority_over_the_skip_setting() -> anyhow::Result<()> {
+    use naparnik_core::config::PermissionMode::{Ask, AutoEdit, FullAuto, Plan};
+    use naparnik_core::permissions::Confirmations::SkipAll;
+
+    let dir = tempfile::tempdir()?;
+    let mut ctx = Context::fixture(dir.path(), "https://example.invalid", KEY)?;
+    ctx.config.settings.skip_all_confirmations = true;
+    let mut run = setup(false);
+    run.mode = None;
+    for (saved_mode, yolo, expected) in [
+        (Some(Plan), false, Plan),
+        (Some(Plan), true, FullAuto),
+        (Some(Ask), false, FullAuto),
+        (Some(AutoEdit), false, FullAuto),
+        (Some(FullAuto), false, FullAuto),
+        (None, false, FullAuto),
+    ] {
+        run.yolo = yolo;
+        let mut opened = super::Opened {
+            saved_mode,
+            ..Default::default()
+        };
+        let result = super::session_mode(&ctx, run, &mut opened);
+        assert_eq!(result.0, expected);
+        assert_eq!(result.1, SkipAll);
+        assert_eq!(opened.warnings.is_empty(), expected == Plan);
+    }
+    Ok(())
+}
+
 async fn ready(session: &mut Session) -> anyhow::Result<()> {
     tokio::time::timeout(WAIT, async {
         while let Some(event) = session.handle.events.recv().await {
