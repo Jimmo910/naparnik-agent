@@ -24,13 +24,14 @@ use naparnik_api::{
 
 use super::{State, Stop};
 use crate::protocol::Event;
+use crate::session::UnconfirmedCall;
 
 /// A message in flight and what has arrived of the answer to it.
 pub(super) struct Sent {
     pub(super) message: OutgoingMessage,
     committed: bool,
-    /// A committed batch is never repeated. Only these calls have individual confirmation.
-    echoed: Vec<String>,
+    /// Start of this batch in the branch's list of unconfirmed results.
+    batch_start: Option<usize>,
     /// The last message that arrived whole in this stream: an echo, a result, an answer.
     arrived: Option<String>,
     /// The last message ended with an explicit stop or a request for tools.
@@ -46,7 +47,7 @@ impl Sent {
         Self {
             message,
             committed: false,
-            echoed: Vec::new(),
+            batch_start: None,
             arrived: None,
             finished: false,
             shown: String::new(),
@@ -84,22 +85,22 @@ impl Sent {
         }
     }
 
-    fn note_echo(&mut self, event: &StreamEvent) {
+    fn note_echo(&self, event: &StreamEvent, missing: &mut Vec<UnconfirmedCall>) {
         if let StreamEvent::Echo {
             tool_call_id: Some(id),
             status,
             ..
         } = event
             && status.as_deref() != Some("ignored")
-            && let OutgoingContent::ToolResults(results) = &self.message.content
-            && results.iter().any(|r| r.tool_call_id == *id)
+            && let Some(start) = self.batch_start
+            && let Some(index) = missing.iter().skip(start).position(|call| call.id == *id)
         {
-            self.echoed.push(id.clone());
+            missing.remove(start + index);
         }
     }
 
-    pub(super) fn note(&mut self, event: &StreamEvent) {
-        self.note_echo(event);
+    pub(super) fn note(&mut self, event: &StreamEvent, missing: &mut Vec<UnconfirmedCall>) {
+        self.note_echo(event, missing);
         // Diagnostics describe the preceding packet. Any other event starts new work.
         if matches!(event, StreamEvent::Diagnostics(_)) {
             return;
@@ -214,10 +215,8 @@ impl Sent {
 
 impl State {
     pub(super) fn finish_delivery(&mut self, sent: &Sent) {
-        if sent.committed
-            && sent.message.role == Role::Tool
-            && let Some(parent) = &sent.message.parent_uuid
-            && let Some(warning) = self.note_unconfirmed(parent, &sent.echoed)
+        if let Some(start) = sent.batch_start
+            && let Some(warning) = self.unconfirmed_warning(start)
         {
             self.warn(warning);
         }
@@ -228,8 +227,9 @@ impl State {
         if std::mem::replace(&mut sent.committed, true) {
             return;
         }
-        self.reported.closed(self.pending.take());
-        if sent.message.role == Role::User {
+        if sent.message.role == Role::Tool {
+            sent.batch_start = Some(self.commit_results());
+        } else {
             self.preamble_due = false;
             self.refresh_note = None;
             self.prefix_taken();
@@ -291,7 +291,7 @@ impl State {
         let taken = !events.is_empty();
         let mut answered = false;
         for event in events {
-            sent.note_echo(&event);
+            sent.note_echo(&event, &mut self.steer.refused);
             match self.tools.with_real_names(event) {
                 StreamEvent::AssistantMessage(answer) => {
                     answered = true;

@@ -88,6 +88,7 @@ impl Session {
         });
         config.rules = Some(Arc::new(live));
         config.resume = extra.map(|extra_dirs| ResumeState {
+            context: Default::default(),
             conversation_uuid: "conv-1".into(),
             leaf_uuid: Some("a0".into()),
             pending_calls: Vec::new(),

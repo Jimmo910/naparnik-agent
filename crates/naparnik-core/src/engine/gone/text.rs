@@ -1,6 +1,6 @@
 //! What the user reads when the conversation is gone or the results are refused.
 
-use naparnik_api::ToolCall;
+use crate::session::UnconfirmedCall;
 
 pub(super) fn waiting(suggest_new: bool) -> String {
     let mut warning = "Сообщение не отправлено. Перед следующим сообщением Напарник снова \
@@ -15,14 +15,14 @@ pub(super) fn waiting(suggest_new: bool) -> String {
     warning
 }
 
-pub(super) fn unconfirmed(calls: &[&ToolCall]) -> String {
+pub(super) fn unconfirmed(calls: &[UnconfirmedCall]) -> String {
     let list = calls
         .iter()
         .map(|call| format!("{} ({})", call.name, call.id))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Сервис не подтвердил результаты вызовов {list}. Напарник сообщит модели, что они выполнились."
+        "Сервис не подтвердил результаты вызовов {list}. Перед повтором проверьте, что уже изменилось."
     )
 }
 

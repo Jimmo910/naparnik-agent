@@ -66,7 +66,13 @@ impl State {
             let before = self.keep_before(&run.changes).await;
             let mut ctx = ctx.for_call(&run.call_id);
             ctx.unsandboxed = run.unsandboxed;
-            let output = self.race(run.tool.run(run.args, &ctx)).await?;
+            let started = self.started.clone();
+            let output = self
+                .race(async {
+                    started.record(&run.call_id);
+                    run.tool.run(run.args, &ctx).await
+                })
+                .await?;
             if let Some(edit) = &run.edit {
                 self.config.support.written(&edit.targets);
                 // A competing write can itself cause an atomic edit to fail. A patch,

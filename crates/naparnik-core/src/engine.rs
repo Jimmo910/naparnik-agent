@@ -356,6 +356,7 @@ impl Engine {
             title: None,
             title_by_user: false,
             partial: HashMap::new(),
+            started: closing::Started::default(),
             reported: diagnostics::Reported::default(),
             closing: false,
             steer,
@@ -383,6 +384,8 @@ struct Pending {
     /// Results computed for some of `calls` in an earlier turn whose send failed (the edits and
     /// commands did run): they are sent when the calls are closed, not replaced by `rejected`.
     done: HashMap<String, ToolContent>,
+    /// Execution may have started, but the outcome is unknown.
+    uncertain: HashSet<String>,
     /// After resume or a closing deadline before headers, the server may already have
     /// the results. This affects the warning on validation failure, never the retry policy.
     restored: bool,
@@ -502,6 +505,7 @@ struct State {
     title_by_user: bool,
     /// Results of the calls being handled, by call id (kept on interrupt).
     partial: HashMap<String, ToolContent>,
+    started: closing::Started,
     reported: diagnostics::Reported,
     /// The turn has no tools ([`Op::Conclude`]).
     closing: bool,
@@ -611,14 +615,9 @@ impl State {
             conversation_uuid: self.conversation.clone(),
             leaf_uuid: self.leaf.clone(),
             pending_calls: self.pending.as_ref().map_or_else(Vec::new, |p| {
-                p.calls
-                    .iter()
-                    .map(|c| PendingCall {
-                        id: c.id.clone(),
-                        name: c.name.clone(),
-                    })
-                    .collect()
+                p.calls.iter().map(PendingCall::from).collect()
             }),
+            unconfirmed_calls: self.steer.refused.clone(),
             preamble_due: self.preamble_due,
             mode: self.policy.mode(),
             title: self.title.clone(),
@@ -850,7 +849,6 @@ impl State {
                 };
                 if !go_on {
                     stats.stopped = !self.config.non_interactive;
-                    self.partial.clear();
                     self.close_pending(Note::RoundLimit).await?;
                     return Ok(());
                 }
@@ -933,6 +931,7 @@ impl State {
             &sent.message,
         );
         let mut stream = if interruptible {
+            let send = self.started.clone().sending(&sent.message, send);
             self.race_answer(send, sent).await??
         } else {
             self.while_closing(send).await?
@@ -957,7 +956,7 @@ impl State {
                 }
                 Some(Ok(event)) => {
                     self.commit_message(sent);
-                    sent.note(&event);
+                    sent.note(&event, &mut self.steer.refused);
                     self.on_stream_event(self.tools.with_real_names(event));
                 }
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
@@ -1022,11 +1021,15 @@ impl State {
 
     /// `perhaps_cut`: as in [`Event::AssistantMessage`].
     fn on_answer(&mut self, m: AssistantMessage, perhaps_cut: bool) {
+        // An interrupt can arrive before handle_calls, even with reused call ids.
+        self.started.clear();
+        self.partial.clear();
         self.leaf = Some(m.uuid.clone());
         self.pending = (!m.tool_calls.is_empty()).then(|| Pending {
             parent: m.uuid.clone(),
             calls: m.tool_calls.clone(),
             done: HashMap::new(),
+            uncertain: HashSet::new(),
             restored: false,
         });
         if let Some(usage) = &m.usage {
@@ -1059,7 +1062,6 @@ impl State {
         cancel: &CancellationToken,
         stats: &mut TurnStats,
     ) -> Result<Vec<ToolContent>, Stop> {
-        self.partial.clear();
         self.host.reset();
         if self.closing {
             self.refuse_calls(calls, stats);
@@ -1077,10 +1079,13 @@ impl State {
             }
         }
 
+        let started = self.started.clone();
         let batch = futures_util::stream::iter(parallel.into_iter().map(|run| {
+            let started = &started;
             let mut ctx = ctx.for_call(&run.call_id);
             ctx.unsandboxed = run.unsandboxed;
             async move {
+                started.record(&run.call_id);
                 let output = run.tool.run(run.args, &ctx).await;
                 (run.call_id, output)
             }

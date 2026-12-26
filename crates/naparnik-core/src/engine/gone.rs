@@ -3,7 +3,7 @@
 //! conversation, once. Results of tool calls cannot go there, the calls they answer are not in it:
 //! the turn ends, and the next message starts the new conversation.
 
-mod model_text;
+pub(super) mod model_text;
 mod text;
 
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use naparnik_api::{ApiError, ErrorKind, ToolStatus};
 use super::{State, Stop};
 use crate::protocol::{Event, Op};
 use crate::refusal::Note;
+use crate::session::UnconfirmedCall;
 use crate::text::restored_calls_dropped;
 
 /// The answer to a request of a conversation says that there is no such conversation.
@@ -102,7 +103,7 @@ impl State {
     /// The service will mark unanswered calls ignored. Tell the model which ones had
     /// results, even if the question itself has to be sent again later.
     fn drop_refused_calls(&mut self, error: &ApiError) {
-        let Some(pending) = self.pending.take() else {
+        let Some(pending) = &self.pending else {
             return;
         };
         let mut warning = if pending.restored {
@@ -110,9 +111,8 @@ impl State {
         } else {
             text::refused(&error.to_string())
         };
-        let parent = pending.parent.clone();
-        self.reported.closed(Some(pending));
-        if let Some(missing) = self.note_unconfirmed(&parent, &[]) {
+        let from = self.commit_results();
+        if let Some(missing) = self.unconfirmed_warning(from) {
             warning.push(' ');
             warning.push_str(&missing);
         }
@@ -120,34 +120,38 @@ impl State {
         self.warn(warning);
     }
 
-    /// The model will get the note with the next question on this branch. Carry it
-    /// along if the recovered answer asks for more tools before that question.
-    pub(super) fn note_unconfirmed(&mut self, parent: &str, echoed: &[String]) -> Option<String> {
-        let leaf = self.leaf.as_ref()?;
-        let missing: Vec<_> = self
-            .reported
-            .calls
-            .iter()
-            .filter(|call| {
-                !echoed.contains(&call.id)
-                    && self.partial.get(&call.id).is_some_and(|r| {
-                        matches!(
-                            r.status,
-                            ToolStatus::Ok | ToolStatus::Error | ToolStatus::Timeout
-                        )
-                    })
-            })
-            .collect();
-        let previous = self.steer.refused.take().filter(|(at, _)| at == parent);
-        let mut note = previous.map(|(_, text)| text).unwrap_or_default();
-        if !missing.is_empty() {
-            if !note.is_empty() {
-                note.push('\n');
+    /// Replace pending calls with the note in the same journal state. Even a closing
+    /// committed at HTTP headers can be interrupted before the first echo. Earlier
+    /// batches stay outside this batch's range, even if a call id is reused.
+    pub(super) fn commit_results(&mut self) -> usize {
+        let from = self.steer.refused.len();
+        let Some(pending) = self.pending.take() else {
+            return from;
+        };
+        for call in &pending.calls {
+            let uncertain = pending.uncertain.contains(&call.id);
+            let ran = self.partial.get(&call.id).is_some_and(|r| {
+                matches!(
+                    r.status,
+                    ToolStatus::Ok | ToolStatus::Error | ToolStatus::Timeout
+                )
+            });
+            if ran || uncertain {
+                self.steer.refused.push(UnconfirmedCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    detail: model_text::detail(call),
+                    uncertain,
+                });
             }
-            note.push_str(&model_text::ran(&missing));
         }
-        self.steer.refused = (!note.is_empty()).then(|| (leaf.clone(), note));
-        (!missing.is_empty()).then(|| text::unconfirmed(&missing))
+        self.reported.closed(Some(pending));
+        from
+    }
+
+    pub(super) fn unconfirmed_warning(&self, from: usize) -> Option<String> {
+        let missing = self.steer.refused.get(from..)?;
+        (!missing.is_empty()).then(|| text::unconfirmed(missing))
     }
 
     async fn open_conversation(&mut self) -> Result<String, Stop> {

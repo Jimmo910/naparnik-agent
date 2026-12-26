@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use common::{FakeTool, Harness, Log, budget, config, policy, registry};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::protocol::{Decision, Event, Op, Risk};
-use naparnik_core::session::{JournalSink, PendingCall, SessionState};
+use naparnik_core::session::{JournalSink, PendingCall, SessionState, UnconfirmedCall};
 use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +93,7 @@ fn state(
     SessionState {
         conversation_uuid: conversation.map(str::to_owned),
         leaf_uuid: leaf.map(str::to_owned),
+        unconfirmed_calls: Vec::new(),
         pending_calls: pending
             .iter()
             .map(|(id, name)| PendingCall {
@@ -341,7 +342,15 @@ async fn state_while_the_model_thinks(answer: ScriptedStream, mut expected: Sess
     wait_for_state(&sink, &expected).await;
     h.send(Op::Interrupt);
     assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
-    expected.pending_calls.clear();
+    if !expected.pending_calls.is_empty() {
+        expected.pending_calls.clear();
+        expected.unconfirmed_calls.push(UnconfirmedCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            detail: Some("a.txt".into()),
+            uncertain: false,
+        });
+    }
     wait_for_state(&sink, &expected).await;
     assert_eq!(h.sent().len(), 2, "no closing after the interrupt");
     h.finish().await;
