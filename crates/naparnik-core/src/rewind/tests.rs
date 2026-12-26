@@ -60,6 +60,108 @@ fn secrets_and_what_is_over_the_limits_are_not_copied() {
 }
 
 #[test]
+fn an_interrupted_creation_does_not_hide_a_later_manual_creation() {
+    let path = PathBuf::from("a.txt");
+    let mut records = Vec::from(message("create"));
+    records.push(mark(Mark::Before {
+        path: path.clone(),
+        state: FileState::Absent,
+    }));
+    // No After for the first attempt. Someone else created the file before the retry.
+    records.push(mark(Mark::Before {
+        path: path.clone(),
+        state: state("mine"),
+    }));
+    records.push(mark(Mark::After {
+        path: path.clone(),
+        state: state("edited"),
+    }));
+    let files = plan(&records, 0, |_| state("edited"));
+    assert!(files.changes.is_empty());
+    assert_eq!(files.conflicts[0].path, path);
+}
+
+#[test]
+fn a_write_before_the_message_cannot_claim_a_file_after_a_refusal() {
+    let path = PathBuf::from("a.txt");
+    let mut records = Vec::from(message("create"));
+    records.push(mark(Mark::Before {
+        path: path.clone(),
+        state: FileState::Absent,
+    }));
+    records.push(mark(Mark::After {
+        path: path.clone(),
+        state: state("first"),
+    }));
+    records.extend(message("retry"));
+    records.push(mark(Mark::Before {
+        path: path.clone(),
+        state: FileState::Absent,
+    }));
+    // No write in this turn. The user recreated a file matching the old version.
+    let files = plan(&records, 1, |_| state("first"));
+    assert!(files.changes.is_empty());
+    assert_eq!(files.conflicts[0].path, path);
+}
+
+#[test]
+fn two_unknown_states_are_not_evidence_of_an_unchanged_file() {
+    let path = PathBuf::from("big");
+    let mut records = Vec::from(message("create"));
+    records.push(mark(Mark::Before {
+        path: path.clone(),
+        state: FileState::Absent,
+    }));
+    records.push(mark(Mark::After {
+        path: path.clone(),
+        state: FileState::NotCovered,
+    }));
+    let files = plan(&records, 0, |_| FileState::NotCovered);
+    assert!(files.changes.is_empty());
+    assert_eq!(files.conflicts[0].path, path);
+}
+
+#[test]
+fn a_directory_cannot_be_verified_even_if_the_user_agreed_to_restore() {
+    let kept = Kept::new();
+    let backups = kept.backups(100, 100);
+    let path = kept.root.join("a");
+    std::fs::create_dir(&path).unwrap();
+    for now in [backups.state(&path), state("old")] {
+        let change = FileChange {
+            path: path.clone(),
+            now,
+            then: FileState::Absent,
+        };
+        let why = backups.restore(&change, &kept.guard).unwrap_err();
+        assert_eq!(why.to_string(), "не удалось проверить содержимое файла");
+        assert!(path.is_dir());
+    }
+}
+
+#[test]
+fn a_large_replacement_is_recognized_even_after_the_question() {
+    let kept = Kept::new();
+    let backups = kept.backups(4, 100);
+    let path = kept.file("big", "12345");
+    let change = FileChange {
+        now: backups.state(&path),
+        path,
+        then: FileState::Absent,
+    };
+    kept.file("big", "ABCDE");
+    let result = backups.restore(&change, &kept.guard);
+    assert!(matches!(result, Err(NotRestored::Changed)), "{result:?}");
+    assert_eq!(std::fs::read(&change.path).unwrap(), b"ABCDE");
+    assert_ne!(backups.state(&change.path), change.now);
+    assert_eq!(
+        backups.keep(&change.path, &kept.guard),
+        FileState::NotCovered
+    );
+    assert!(!backups.dir().exists());
+}
+
+#[test]
 fn a_damaged_copy_is_not_put_back() {
     let kept = Kept::new();
     let backups = kept.backups(100, 100);
@@ -155,6 +257,56 @@ fn probe_without_a_recorded_mode() {
     super::backups::write(&link, b"old", None).unwrap();
     assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
     assert_eq!(mode(&link), 0o600);
+}
+
+#[test]
+fn a_file_outside_the_active_project_needs_its_own_answer() {
+    let a = Kept::new();
+    let b = Kept::new();
+    let path = a.file("notes.txt", "written");
+    let point = points(&message("write")).remove(0);
+    let mut files = FilePlan::default();
+    files.changes.push(FileChange {
+        path: path.clone(),
+        now: state("1"),
+        then: FileState::Absent,
+    });
+    let offer = Offer::new(point, files, &b.root);
+    let full = path.display().to_string();
+    assert!(offer.notes().join("\n").contains(&full));
+    assert!(offer.asks(Choice::Files));
+    assert!(!offer.asks(Choice::Conversation));
+    assert!(offer.outside_lines(false).join("\n").contains(&full));
+    let Op::Rewind(no) = offer.request(Choice::Files, true, false) else {
+        panic!("expected rewind");
+    };
+    assert!(no.files.is_empty());
+    let Op::Rewind(yes) = offer.request(Choice::Files, false, true) else {
+        panic!("expected rewind");
+    };
+    assert_eq!(yes.files[0].path, path);
+}
+
+#[test]
+fn both_questions_name_every_file_the_answer_would_affect() {
+    let a = Kept::new();
+    let b = Kept::new();
+    let mut plan = FilePlan::default();
+    for i in 0..8 {
+        plan.conflicts.push(FileChange {
+            path: a.root.join(format!("file-{i}.txt")),
+            now: state("mine"),
+            then: FileState::Absent,
+        });
+    }
+    let offer = Offer::new(points(&message("write")).remove(0), plan, &b.root);
+    assert!(offer.outside_lines(false).is_empty());
+    for lines in [offer.conflict_lines(), offer.outside_lines(true)] {
+        for change in &offer.plan.conflicts {
+            let full = format!("  {}", change.path.display());
+            assert!(lines.contains(&full), "{lines:?}");
+        }
+    }
 }
 
 /// A file deleted by a patch, one that was not covered, and an edit that was interrupted.

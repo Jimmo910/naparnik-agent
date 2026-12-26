@@ -23,6 +23,7 @@ use naparnik_api::{ConversationMessage, Diagnostics, OutgoingMessage, ToolCall};
 
 use super::recover::Sent;
 use super::{BUDGET_TIMEOUT, Pending, State, Stop};
+use crate::refusal::Note;
 use crate::session::StoppedAt;
 
 /// A report names a message by the first characters of its uuid, so many of them.
@@ -155,11 +156,12 @@ impl State {
         &mut self,
         conversation: &str,
         message: OutgoingMessage,
-        interruptible: bool,
+        closing: Option<Note>,
     ) -> Result<(), Stop> {
-        let result = self
-            .send_and_read(conversation, message, interruptible)
-            .await;
+        let result = match closing {
+            Some(note) => self.send_closing(conversation, message, note).await,
+            None => self.send_and_read(conversation, message, true).await,
+        };
         let unsure = self.reported.unsure.take();
         if result.is_ok() {
             self.reported.stopped = None;
@@ -167,7 +169,7 @@ impl State {
         match unsure {
             // Not when calls are closed: they stand under an answer, never under a message that
             // could have one.
-            Some(moved) if result.is_ok() && interruptible => {
+            Some(moved) if result.is_ok() && closing.is_none() => {
                 self.look_behind(conversation, &moved).await
             }
             Some(_) => {

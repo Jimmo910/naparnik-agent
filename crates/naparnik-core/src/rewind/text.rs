@@ -7,12 +7,13 @@ pub(crate) const REWIND_WILL_CHANGE: &str = "Файлы, которые верн
 pub(crate) const REWIND_NOT_COVERED: &str =
     "Не вернутся, прежнее содержимое не сохранено (большой файл или кончилось место для копий):";
 pub(crate) const REWIND_COMMANDS: &str = "Изменения, сделанные командами, не возвращаются.";
-pub(crate) const REWIND_CONFLICTS: &str = "Эти файлы изменила не программа, её правки в них уже \
-     не последние:";
+pub(crate) const REWIND_CONFLICTS: &str = "В этих файлах могут быть ваши правки.";
+pub(crate) const REWIND_OUTSIDE: &str = "Эти файлы находятся за пределами текущего проекта.";
 pub(crate) const REWIND_BUSY: &str = "вернуться к прежнему сообщению можно только после хода";
 pub(crate) const REWIND_LINK: &str = "путь теперь ведёт через ссылку";
 pub(crate) const REWIND_SECRET: &str = "файл с секретами";
 pub(crate) const REWIND_CHANGED: &str = "файл снова изменился";
+pub(crate) const REWIND_UNVERIFIED: &str = "не удалось проверить содержимое файла";
 pub(crate) const REWIND_NO_COPY: &str = "нет сохранённой копии";
 
 pub(crate) fn rewind_more(count: usize) -> String {

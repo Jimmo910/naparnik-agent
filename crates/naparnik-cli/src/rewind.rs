@@ -24,13 +24,18 @@ pub async fn list(journal: Option<&Path>) -> Result<Vec<Point>, String> {
 }
 
 /// What going back to `message` means now.
-pub async fn offer(journal: Option<&Path>, message: usize) -> Result<Offer, String> {
+pub async fn offer(
+    journal: Option<&Path>,
+    message: usize,
+    project_root: &Path,
+) -> Result<Offer, String> {
+    let root = project_root.to_owned();
     let read = move |journal: Journal, path: &Path| {
         let mut points = points(&journal.records).into_iter();
         let point = points.find(|point| point.message == message)?;
         let backups = Backups::beside(path);
         let plan = plan(&journal.records, message, |file| backups.state(file));
-        Some(Offer::new(point, plan, &journal.meta.project_root))
+        Some(Offer::new(point, plan, &root))
     };
     let offer = with_journal(journal, read).await?;
     offer.ok_or_else(|| text::REWIND_GONE.to_owned())

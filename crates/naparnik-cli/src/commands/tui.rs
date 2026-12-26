@@ -49,6 +49,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     if !super::onboarding::permit_session(&ctx).await? {
         return Ok(EXIT_OK);
     }
+    let warnings_before_trust = ctx.config.warnings.len();
     if !ask_trust(&mut ctx).await? {
         return Ok(EXIT_OK);
     }
@@ -94,10 +95,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         &mode_label(mode, session.confirmations),
         &crate::copy::place(&ctx),
     );
-    super::look::apply(&ctx, &mut app);
-    if let Some(line) = crate::proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url) {
-        app.append_transcript_text(&line);
-    }
+    startup_notices(&ctx, &mut app, warnings_before_trust);
     if let Some(recap) = recap {
         app.append_transcript_text(&recap);
     }
@@ -126,6 +124,20 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     retention.finish().await;
     app.prepare_transcript();
     finish_with_replay(result, || replay_transcript(&app))
+}
+
+fn startup_notices(ctx: &Context, app: &mut App, warnings_before_trust: usize) {
+    super::look::apply(ctx, app);
+    // A refusal keeps the original configuration and appends a warning if saving failed.
+    // Accepting reloads the configuration and replaces its warning list.
+    if !ctx.config.project_trusted {
+        for warning in ctx.config.warnings.iter().skip(warnings_before_trust) {
+            app.append_transcript_text(&format!("{}: {warning}", text::WARNING));
+        }
+    }
+    if let Some(line) = crate::proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url) {
+        app.append_transcript_text(&line);
+    }
 }
 
 /// The app of a session: on the adaptive screen, its errors with what to do about them.
@@ -316,6 +328,18 @@ fn sent_messages(journal: &Journal) -> Vec<String> {
         .collect()
 }
 
+/// Dropping the wait on interrupt leaves the worker to release the lock when it finishes.
+async fn open_for_switch(path: &Path) -> anyhow::Result<(history::Locked, String, Vec<String>)> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let locked = history::open(&path)?;
+        let recap = history::recap_text(&locked.journal);
+        let sent = sent_messages(&locked.journal);
+        Ok((locked, recap, sent))
+    })
+    .await?
+}
+
 /// Switches to `entry` without leaving the screen. Reports recoverable issues in the transcript.
 async fn switch(
     ctx: &Context,
@@ -329,8 +353,8 @@ async fn switch(
         app.append_transcript_text(text::REPL_RESUME_REMOVED);
         return Ok(None);
     }
-    let locked = match history::open(&entry.path) {
-        Ok(locked) => locked,
+    let (locked, recap, sent) = match open_for_switch(&entry.path).await {
+        Ok(opened) => opened,
         // Open in another process: stay in the current session.
         Err(e) if e.downcast_ref::<LockError>().is_some() => {
             app.append_transcript_text(&format!("{}: {e}", text::ERROR));
@@ -349,8 +373,6 @@ async fn switch(
         app.append_transcript_text(&format!("{}: {e}", text::ERROR));
         return Ok(None);
     }
-    let recap = history::recap_text(&locked.journal);
-    let sent = sent_messages(&locked.journal);
     let mcp = session::Mcp::Reuse(std::sync::Arc::clone(&session.mcp));
     let next = session::start(ctx, setup, Source::Resume(Box::new(locked)), mcp).await?;
     let old = std::mem::replace(session, next);
@@ -390,6 +412,51 @@ mod tests {
     use naparnik_core::session::{JournalRecord, SessionMeta};
     use naparnik_tui::AppInput;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_blocked_journal_read_can_be_interrupted() {
+        use naparnik_core::session::SessionLock;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("slow.jsonl");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (reading, interrupt) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let fifo = path.clone();
+        let writer = std::thread::spawn(move || {
+            let _writer = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+            // The reader is inside fs::read. Bound the wait even if it blocks the runtime.
+            let _ = reading.send(());
+            wait.recv_timeout(Duration::from_secs(5))
+        });
+        let interrupted = tokio::select! {
+            biased;
+            _ = open_for_switch(&path) => false,
+            result = interrupt => result.is_ok(),
+        };
+        let held = SessionLock::acquire(&path);
+        let _ = release.send(());
+        assert!(interrupted);
+        writer.join().unwrap().unwrap();
+        assert!(matches!(held, Err(LockError::Held { .. })));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while SessionLock::acquire(&path).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_keeps_its_lock_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("busy.jsonl");
+        let _held = naparnik_core::session::SessionLock::acquire(&path).unwrap();
+        let error = open_for_switch(&path).await.unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(LockError::Held { .. })));
+    }
+
     #[tokio::test]
     async fn files_of_an_added_directory_are_offered_by_their_absolute_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -418,6 +485,25 @@ mod tests {
             "{second:?}"
         );
         task.abort();
+    }
+
+    #[test]
+    fn unsaved_refusal_is_visible_on_the_session_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        std::fs::create_dir_all(ctx.dirs.config.parent().unwrap()).unwrap();
+        std::fs::write(&ctx.dirs.config, "not a directory").unwrap();
+        let before = ctx.config.warnings.len();
+        crate::commands::trust::answer(&mut ctx, false).unwrap();
+        let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, false));
+        app.handle(AppInput::Resize(1000, 40));
+        startup_notices(&ctx, &mut app, before);
+        app.prepare_transcript();
+        let warning = &ctx.config.warnings[before];
+        assert!(
+            app.transcript()
+                .any(|line| line.to_string().contains(warning))
+        );
     }
 
     #[test]

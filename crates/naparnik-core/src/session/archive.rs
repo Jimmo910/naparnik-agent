@@ -7,7 +7,9 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+use super::reader::{JournalSummary, list_journal_files, summarize};
 
 /// Extension of the archive marks (`<id>.archived`).
 pub const ARCHIVE_EXT: &str = "archived";
@@ -37,9 +39,67 @@ pub fn restored_path(journal: &Path) -> PathBuf {
 
 /// The archive keeps the session of `journal` from `sessions.keep_days`: it is there, or it was
 /// brought back at `since` or later.
-pub(super) fn keeps(journal: &Path, since: SystemTime) -> bool {
-    let restored = fs::metadata(restored_path(journal)).and_then(|mark| mark.modified());
-    is_archived(journal) || restored.is_ok_and(|at| at >= since)
+fn keeps(journal: &Path, since: SystemTime) -> bool {
+    if archive_path(journal).try_exists().unwrap_or(true) {
+        return true;
+    }
+    match fs::metadata(restored_path(journal)) {
+        Ok(mark) => mark.modified().map_or(true, |at| at >= since),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+fn cutoff(keep_days: u32, now: SystemTime) -> Option<SystemTime> {
+    if keep_days == 0 {
+        return None;
+    }
+    now.checked_sub(Duration::from_secs(u64::from(keep_days) * 86_400))
+}
+
+/// Recheck after taking the session lock. A missing or unreadable journal stays out of cleanup.
+pub fn still_expired(journal: &Path, keep_days: u32, now: SystemTime) -> bool {
+    let Some(since) = cutoff(keep_days, now) else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(journal) else {
+        return false;
+    };
+    meta.is_file() && meta.modified().is_ok_and(|at| at < since) && !keeps(journal, since)
+}
+
+/// All readable journals under `<data_dir>/sessions/<YYYY>/<MM>/` ([`summarize`]: bounded reads),
+/// the most recently active first (ties: the newer session id first). Unreadable journals and the
+/// archived sessions are left out.
+pub fn list_sessions(data_dir: &Path) -> Vec<JournalSummary> {
+    summaries(data_dir, false)
+}
+
+/// The archived sessions only, in the order of [`list_sessions`].
+pub fn list_archived_sessions(data_dir: &Path) -> Vec<JournalSummary> {
+    summaries(data_dir, true)
+}
+
+fn summaries(data_dir: &Path, archived: bool) -> Vec<JournalSummary> {
+    list_journal_files(data_dir)
+        .into_iter()
+        .filter(|f| is_archived(&f.path) == archived)
+        .filter_map(|f| summarize(&f.path).ok())
+        .collect()
+}
+
+/// Sessions whose journal was last written more than `keep_days` days before `now`, without the
+/// archived ones and those brought back from the archive since then; `keep_days == 0` keeps
+/// everything.
+pub fn expired_sessions(data_dir: &Path, keep_days: u32, now: SystemTime) -> Vec<JournalSummary> {
+    let Some(cutoff) = cutoff(keep_days, now) else {
+        return Vec::new();
+    };
+    // Selected by modification time first: only the expired journals are opened.
+    list_journal_files(data_dir)
+        .into_iter()
+        .filter(|f| f.modified < cutoff && !keeps(&f.path, cutoff))
+        .filter_map(|f| summarize(&f.path).ok())
+        .collect()
 }
 
 /// Removes the marks of a journal that is gone.

@@ -96,19 +96,25 @@ fn display(path: &Path) -> String {
 }
 
 pub(super) fn answer(ctx: &mut Context, trusted: bool) -> anyhow::Result<()> {
-    save_trust(
+    let saved = save_trust(
         &ctx.dirs.user_config_file(),
         &ctx.config.project_root,
         &ctx.config.project_pin,
         trusted,
-    )?;
+    );
     if trusted {
+        saved?;
         let shown = ctx.config.project_pin.clone();
         ctx.reload()?;
         anyhow::ensure!(
             ctx.config.project_pin == shown && ctx.config.project_trusted,
             text::TRUST_RACE
         );
+    } else if let Err(error) = saved {
+        // Keep the restricted configuration already loaded for the question.
+        ctx.config
+            .warnings
+            .push(format!("{} {error}", text::TRUST_NOT_SAVED));
     }
     Ok(())
 }
@@ -257,6 +263,25 @@ fn trust_item(raw: &str) -> String {
 mod tests {
     use super::*;
     use naparnik_core::config::{ConfigFile, ProjectPin, Settings};
+
+    #[test]
+    fn only_a_refusal_can_continue_when_the_answer_cannot_be_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        std::fs::create_dir_all(ctx.dirs.config.parent().unwrap()).unwrap();
+        std::fs::write(&ctx.dirs.config, "not a directory").unwrap();
+        let warnings = ctx.config.warnings.len();
+        answer(&mut ctx, false).unwrap();
+        assert_eq!(ctx.config.warnings.len(), warnings + 1);
+        let warning = &ctx.config.warnings[warnings];
+        assert!(warning.contains("Не удалось сохранить ответ"));
+        assert!(warning.contains("Напарник продолжит работу без доверия к проекту."));
+        assert!(warning.contains("При следующем запуске вопрос появится снова."));
+        assert!(warning.contains("config.toml"));
+        assert!(!ctx.config.project_trusted);
+        assert!(answer(&mut ctx, true).is_err());
+        assert!(!ctx.config.project_trusted);
+    }
 
     #[test]
     fn trust_requires_a_fresh_preview_and_keeps_the_running_session() {

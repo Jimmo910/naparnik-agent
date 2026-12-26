@@ -2,7 +2,7 @@
 # (HKCU\Environment) is changed, and with -NoPath not even that. Run from the unpacked archive in PowerShell:
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1              copy .\naparnik.exe (next to this
 #       script) to %LOCALAPPDATA%\Programs\naparnik and add that directory to the user PATH
-#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall   remove the copy and the PATH entry
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall   keep shared directories in PATH
 #   -InstallDir DIR   install into DIR instead of %LOCALAPPDATA%\Programs\naparnik
 #   -NoPath           copy the file only: no registry value is read or written, nothing is announced
 #                     (WM_SETTINGCHANGE), the session PATH stays; prints the full path of naparnik.exe and
@@ -16,8 +16,11 @@
 # Running it again is safe: an identical copy and an existing PATH entry are left as they are.
 # A running copy can be renamed. A sharing violation during replacement or removal (for example,
 # while a scanner reads the file) is retried for up to five seconds. The old copy goes first to
-# naparnik.exe.old, or, while that one still runs, to naparnik.exe.old.2, .old.3 and so on. Every run
-# removes those that are free. No process is ever stopped: a replacement or removal that fails names
+# naparnik.exe.old, or, while that name is taken, to naparnik.exe.old.2, .old.3 and so on. Successful
+# runs remove free copies identified by the installer mark or --version. Before a rename, a .restore
+# file records the backup name and hash for recovery even without the archive or NTFS streams.
+# A file that does not report a naparnik version goes to naparnik.exe.saved instead.
+# Only a stalled --version probe is stopped. A replacement or removal that fails names
 # the processes running from the install directory.
 # The last line after an install is what the installed program prints for --version.
 # The new PATH is announced to running programs (WM_SETTINGCHANGE "Environment"), so new terminals see
@@ -26,7 +29,7 @@
 # Everything it prints is Russian (scripts/install.sh too); errors are one red line on stderr
 # (Fail), exit code 1. This file is UTF-8 with a BOM: Windows PowerShell 5.1 reads a script without
 # one in the ANSI code page, and the Cyrillic text would turn into mojibake.
-# Run by crates/naparnik-cli/tests/install_ps1.rs on Windows, always with -NoPath: keep it simple.
+# Run by crates/naparnik-cli/tests/install_ps1.rs with -NoPath or a separate registry key.
 param(
     [switch]$Uninstall,
     [switch]$NoPath,
@@ -116,6 +119,14 @@ function Add-ToUserPath([string]$Dir, [string]$Key = $EnvironmentKey) {
 
 # Removes $Dir from the user PATH (if there) and from this session's PATH.
 function Remove-FromUserPath([string]$Dir, [string]$Key = $EnvironmentKey) {
+    if (Test-Path -LiteralPath $Dir) {
+        foreach ($item in Get-ChildItem -LiteralPath $Dir -Force) {
+            if (-not (Test-OldCopy $item)) {
+                Write-Host "В каталоге $Dir остались другие файлы. Запись в PATH сохранена."
+                return
+            }
+        }
+    }
     $userPath = Get-UserPath $Key
     if (@($userPath -split ';' | Where-Object { $_ -ne '' -and (Test-PathEntry $_ $Dir) }).Count -gt 0) {
         Set-UserPath (Get-PathWithout $userPath $Dir) $Key
@@ -124,39 +135,200 @@ function Remove-FromUserPath([string]$Dir, [string]$Key = $EnvironmentKey) {
     if (Test-UserKey $Key) { $env:Path = (Get-PathWithout $env:Path $Dir) -join ';' }
 }
 
-# --- Files only from here on, apart from the two guarded calls above.
+function Show-PathWarning {
+    $first = Get-Command naparnik -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($first -and $first.Path -ine $dest) {
+        Write-Host "По PATH в процессе установщика команда naparnik запускает $($first.Path). Установленная программа находится в $dest."
+    }
+}
+
+# --- Files only from here on, apart from the guarded PATH calls.
 
 # An absolute directory (a relative -InstallDir is taken from the current location).
 $dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir).TrimEnd('\')
 $dest = Join-Path $dir 'naparnik.exe'
 
-# Removes a set-aside copy; one that still runs stays for a later run.
+# The mark travels with the file on NTFS. Recovery must also work without streams.
+function Set-InstallerMark([string]$Path, [string]$Hash) {
+    try {
+        Set-Content -LiteralPath $Path -Stream 'naparnik.installer' -Value $Hash -Encoding ASCII -NoNewline -ErrorAction SilentlyContinue
+    } catch {
+        # The file system may not support alternate streams.
+    }
+}
+
+function Test-InstallerMark([string]$Path) {
+    try {
+        $mark = Get-Content -LiteralPath $Path -Stream 'naparnik.installer' -Raw
+        return $mark -and $mark -ceq (Get-FileHash -LiteralPath $Path).Hash
+    } catch {
+        return $false
+    }
+}
+
+$oldPattern = '^naparnik\.exe\.old(?:\.(?:[2-9]|[1-9][0-9]+))?$'
+$stagePattern = '^naparnik\.[0-9]+\.[0-9a-f]{32}\.new\.exe'
+$recordPattern = $stagePattern + '\.restore$'
+$foreignCopies = @{}
+
+function Test-RegularFile($Item) {
+    return $Item -and -not $Item.PSIsContainer -and -not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+# Only the private PID/GUID names can be ours even after an incomplete write.
+function Test-OldCopy($Item) {
+    if (-not $Item -or $Item.PSIsContainer) { return $false }
+    if ($Item.Name -match ($stagePattern + '(?:\.restore)?$')) { return (Test-RegularFile $Item) }
+    if ($Item.Name -notmatch $oldPattern -or $foreignCopies.ContainsKey($Item.FullName)) { return $false }
+    if ((Test-RegularFile $Item) -and
+        ((Test-InstallerMark $Item.FullName) -or (Get-ProgramVersion $Item.FullName))) { return $true }
+    # A failed probe must not be run again during cleanup or the PATH check.
+    $foreignCopies[$Item.FullName] = $true
+    Write-Host "Установщик оставил неопознанный файл $($Item.FullName). Из-за него при удалении программы сохраняются каталог и запись в PATH. Если файл вам не нужен, его можно удалить вручную."
+    if ($Uninstall -and -not $NoPath) { Write-Host "После этого повторите удаление с -Uninstall." }
+    return $false
+}
+
 function Remove-OldCopy([string]$Path) {
-    try { Remove-Item -LiteralPath $Path -Force } catch { Write-Host "Файл $Path ещё занят; он будет удалён при следующем запуске установщика." }
+    try { Remove-Item -LiteralPath $Path -Force } catch {
+        if (Test-OldCopy (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+            Write-Host "Файл $Path ещё занят. При следующем запуске установщик снова попробует его удалить."
+        } else {
+            Write-Host "Не удалось удалить $Path. Когда программа завершится, удалите файл вручную."
+        }
+    }
 }
 
-# The copies set aside by earlier replacements: exactly naparnik.exe.old, .old.2, .old.3 and so on.
-function Remove-OldCopies {
+function Remove-OldCopies([string]$Skip) {
     if (-not (Test-Path -LiteralPath $dir)) { return }
-    Get-ChildItem -LiteralPath $dir -File -Force |
-        Where-Object { $_.Name -match '^naparnik\.exe\.old(\.([2-9]|[1-9][0-9]+))?$' } |
-        ForEach-Object { Remove-OldCopy $_.FullName }
+    foreach ($item in Get-ChildItem -LiteralPath $dir -File -Force) {
+        if ($item.FullName -ieq $Skip) { continue }
+        if (Test-OldCopy $item) { Remove-OldCopy $item.FullName }
+    }
 }
 
-# The first of those names that is free.
-function Get-FreeOldName {
-    $name = "$dest.old"
-    for ($i = 2; Test-Path -LiteralPath $name; $i++) { $name = "$dest.old.$i" }
+function Get-FreeName([string]$Base) {
+    $name = $Base
+    for ($i = 2; Test-Path -LiteralPath $name; $i++) { $name = "$Base.$i" }
     return $name
+}
+
+# Write and close the record before touching the installed name. Neither an archive's timestamp
+# nor the first free .old suffix tells us which file was just set aside.
+function Save-RestoreRecord([string]$Record, [string]$Backup, [string]$Hash) {
+    if ($Hash -notmatch '^[0-9a-f]{64}$') { throw "Не удалось вычислить контрольную сумму $dest." }
+    # The destination is still in place. Retire any previous record now, even on
+    # volumes where two successive updates could get the same timestamp.
+    foreach ($item in Get-ChildItem -LiteralPath $dir -File -Force) {
+        if ($item.Name -match $recordPattern -and (Test-RegularFile $item)) {
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
+    }
+    $leaf = [IO.Path]::GetFileName($Backup)
+    $bytes = [Text.Encoding]::ASCII.GetBytes("$leaf $Hash")
+    $stream = [IO.File]::Open($Record, 'CreateNew', 'Write', 'None')
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-RecoveryCopy {
+    $files = Get-ChildItem -LiteralPath $dir -File -Force |
+        Where-Object { Test-RegularFile $_ } | Sort-Object LastWriteTimeUtc -Descending
+    foreach ($record in $files) {
+        if ($record.Name -notmatch $recordPattern -or $record.Length -gt 128) { continue }
+        $entry = [IO.File]::ReadAllText($record.FullName)
+        if ($entry -notmatch '^(naparnik\.exe\.(?:old|saved)(?:\.(?:[2-9]|[1-9][0-9]+))?) ([0-9a-f]{64})$') { continue }
+        $path = Join-Path $dir $Matches[1]
+        $digest = $Matches[2]
+        if ((Test-RegularFile (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)) -and
+            (Get-FileHash -LiteralPath $path).Hash -ceq $digest) { return $path }
+    }
+    # Released installers left no record or mark. Check their backups before looking for the archive.
+    foreach ($item in $files) {
+        if ($item.Name -match $oldPattern -and (Test-OldCopy $item)) {
+            return $item.FullName
+        }
+    }
+}
+
+function Restore-Program {
+    if ((Test-Path -LiteralPath $dest) -or -not (Test-Path -LiteralPath $dir)) { return }
+    $backup = Get-RecoveryCopy
+    if (-not $backup) { return }
+    try {
+        Invoke-WithSharingRetry { Move-Item -LiteralPath $backup -Destination $dest }
+    } catch {
+        Fail "не удалось вернуть $backup на место $dest. $(Get-FileError $_.Exception) Повторите установку позже."
+    }
+    Write-Host "После прерванной установки восстановлен $dest из $backup."
+}
+
+# Start the exact file without ShellExecute, including .old and .old.N irrespective of file
+# associations. Bound stdout and drain stderr concurrently. Only our own probe can time out.
+function Invoke-VersionProbe([Diagnostics.ProcessStartInfo]$Info) {
+    $Info.UseShellExecute = $false
+    $Info.CreateNoWindow = $true
+    $Info.RedirectStandardInput = $true
+    $Info.RedirectStandardOutput = $true
+    $Info.RedirectStandardError = $true
+    $probe = [Diagnostics.Process]::Start($Info)
+    try {
+        $probe.StandardInput.Close()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $buffer = [char[]]::new(4096)
+        $read = $probe.StandardOutput.ReadBlockAsync($buffer, 0, $buffer.Length)
+        $null = $probe.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (-not $probe.WaitForExit(5000)) {
+            $probe.Kill()
+            return
+        }
+        # A child may have inherited the output pipe.
+        $remaining = [int][Math]::Max(0L, 5000L - $timer.ElapsedMilliseconds)
+        if ($probe.ExitCode -ne 0 -or -not $read.Wait($remaining) -or $read.Result -eq $buffer.Length) { return }
+        return [string]::new($buffer, 0, $read.Result)
+    } finally {
+        $probe.Dispose()
+    }
 }
 
 # The version a program names (`naparnik <version> (...)`); nothing when it does not run or is another one.
 function Get-ProgramVersion([string]$Path) {
     try {
-        if ("$(& $Path --version 2>$null)" -match '^naparnik (\S+)') { return $Matches[1] }
+        $output = Invoke-VersionProbe ([Diagnostics.ProcessStartInfo]::new($Path, '--version'))
+        if ($output -cmatch '\Anaparnik (\S+)[^\r\n]*(?:\r?\n)?\z') {
+            return [pscustomobject]@{ Number = $Matches[1]; Line = $output.TrimEnd([char[]]"`r`n") }
+        }
     } catch {
         return
     }
+}
+
+function Show-DowngradeWarning([string]$Before, [string]$After) {
+    if ($Before -notmatch '^0\.3\.[0-9]+$' -or $After -notmatch '^0\.3\.[0-9]+$') { return }
+    if ([decimal]$After.Substring(4) -lt [decimal]$Before.Substring(4)) {
+        Write-Host "Вы установили более старую версию. Она может не распознать новые настройки в config.toml."
+    }
+}
+
+# Serialize the rename and rollback steps for one install directory, including deferred cleanup.
+function Enter-InstallLock {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($dir.ToUpperInvariant())
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $id = [BitConverter]::ToString($sha.ComputeHash($bytes)) } finally { $sha.Dispose() }
+    $lock = [Threading.Mutex]::new($false, "Global\naparnik-install-$id")
+    try {
+        if (-not $lock.WaitOne(0)) {
+            $lock.Dispose()
+            Fail "В каталоге $dir уже идёт установка или удаление. Повторите попытку позже."
+        }
+    } catch [Threading.AbandonedMutexException] {
+        # The previous process exited. This thread now owns the mutex.
+    }
+    return $lock
 }
 
 # Whether the program of $Process lies in $Dir itself. Never throws: some processes of the system
@@ -225,74 +397,140 @@ function Get-SavedKeyNote {
     }
 }
 
-if ($Uninstall) {
-    Remove-OldCopies
-    if (Test-Path -LiteralPath $dest) {
-        try {
-            Invoke-WithSharingRetry { Remove-Item -LiteralPath $dest -Force }
-        } catch {
-            Fail "не удалось удалить $dest. $(Get-FileError $_.Exception) $(Get-BusyHint) Если naparnik запущен, закройте его и повторите удаление (-Uninstall)."
-        }
-        Write-Host "Удалено: $dest"
-    } else {
-        Write-Host "naparnik не установлен: файла $dest нет."
-    }
-    if (-not $NoPath) { Remove-FromUserPath $dir }
-    if ((-not $NoPath) -and (Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
-        Remove-Item -LiteralPath $dir -Force
-    }
-    Write-Host 'Сохранённый ключ API, настройки и журналы сессий остались на месте (ключ удаляет команда naparnik logout, её выполняют до удаления программы).'
-    exit 0
-}
-
-if (-not (Test-Path -LiteralPath $Binary)) {
-    Fail "не найден $Binary (запустите install.ps1 из распакованного архива или укажите -Binary ФАЙЛ)."
-}
-
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Remove-OldCopies
-$was = $null
-if ((Test-Path -LiteralPath $dest) -and
-    ((Get-FileHash -LiteralPath $dest).Hash -eq (Get-FileHash -LiteralPath $Binary).Hash)) {
-    Write-Host "Уже установлено: $dest"
-} else {
-    # The new file first under another name, then the old one aside: Windows lets a running
-    # program's file be renamed, not overwritten or removed.
-    $new = "$dest.new"
-    if (Test-Path -LiteralPath $dest) { $was = Get-ProgramVersion $dest }
-    Copy-Item -LiteralPath $Binary -Destination $new -Force
-    $old = Get-FreeOldName
+function Test-InstalledProgram {
+    if ((Test-InstallerMark $dest) -or (Get-ProgramVersion $dest)) { return $true }
     try {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        if (Test-Path -LiteralPath $dest) {
-            Invoke-WithSharingRetry { Move-Item -LiteralPath $dest -Destination $old } $timer
-        }
-        Invoke-WithSharingRetry { Move-Item -LiteralPath $new -Destination $dest -Force } $timer
+        if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) { return $false }
+        $hash = (Get-FileHash -LiteralPath $dest).Hash
+        return $hash -and $hash -ceq (Get-FileHash -LiteralPath $Binary).Hash
     } catch {
-        $reason = Get-FileError $_.Exception
-        # Put things back as they were: the old copy in place, no .new left.
-        if (-not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $old)) {
-            try {
-                Invoke-WithSharingRetry { Move-Item -LiteralPath $old -Destination $dest -Force }
-            } catch {
-                $reason += " Прежняя версия осталась в $old."
+        return $false
+    }
+}
+
+function Remove-Program {
+    if (-not (Test-Path -LiteralPath $dest)) {
+        Write-Host "naparnik не установлен: файла $dest нет."
+        return
+    }
+    if (-not (Test-InstalledProgram)) {
+        Fail "не удалось подтвердить, что $dest — это naparnik. Файл остался на месте. Если это ваша копия naparnik, удалите файл вручную и повторите удаление с -Uninstall."
+    }
+    try {
+        Invoke-WithSharingRetry { Remove-Item -LiteralPath $dest -Force }
+    } catch {
+        Fail "не удалось удалить $dest. $(Get-FileError $_.Exception) $(Get-BusyHint) Если naparnik запущен, закройте его и повторите удаление (-Uninstall)."
+    }
+    Write-Host "Удалено: $dest"
+}
+
+function New-StagedCopy([string]$Path) {
+    try {
+        Copy-Item -LiteralPath $Binary -Destination $Path
+        $stream = [IO.File]::Open($Path, 'Open', 'Write', 'Read')
+        try { $stream.Flush($true) } finally { $stream.Dispose() }
+        # Remove the Zone.Identifier of a downloaded archive from our copy only.
+        Unblock-File -LiteralPath $Path -ErrorAction SilentlyContinue
+        $version = Get-ProgramVersion $Path
+        if (-not $version) { throw "Программа не сообщила версию naparnik при запуске с --version." }
+        Set-InstallerMark $Path (Get-FileHash -LiteralPath $Path).Hash
+        return $version
+    } catch {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        Fail "не удалось подготовить $Binary к установке. $($_.Exception.Message)"
+    }
+}
+
+$lock = Enter-InstallLock
+try {
+    if (Test-Path -LiteralPath $dest -PathType Container) { Fail "На месте $dest находится каталог." }
+    if ($Uninstall) {
+        Remove-Program
+        Remove-OldCopies
+        if (-not $NoPath) { Remove-FromUserPath $dir }
+        if ((-not $NoPath) -and (Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
+            Remove-Item -LiteralPath $dir -Force
+        }
+        Write-Host 'Сохранённый ключ API, настройки и журналы сессий остались на месте (ключ удаляет команда naparnik logout, её выполняют до удаления программы).'
+        exit 0
+    }
+
+    Restore-Program
+    if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
+        Fail "не найден $Binary (запустите install.ps1 из распакованного архива или укажите -Binary ФАЙЛ)."
+    }
+
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $was = $null
+    $old = $null
+    $exists = Test-Path -LiteralPath $dest
+    if ($exists) { $installedHash = (Get-FileHash -LiteralPath $dest).Hash }
+    if ($exists -and ($installedHash -eq (Get-FileHash -LiteralPath $Binary).Hash)) {
+        Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue
+        $version = Get-ProgramVersion $dest
+        if (-not $version) { Fail "файл $dest не сообщил версию naparnik при запуске с --version." }
+        Write-Host "Уже установлено: $dest"
+    } else {
+        if ($exists) {
+            $was = (Get-ProgramVersion $dest).Number
+            if ($was) { $old = Get-FreeName "$dest.old" }
+            else { $old = Get-FreeName "$dest.saved" }
+        }
+        $new = Join-Path $dir "naparnik.$PID.$([guid]::NewGuid().ToString('N')).new.exe"
+        $version = New-StagedCopy $new
+        $record = "$new.restore"
+        $done = $false
+        $reason = $null
+        try {
+            if ($exists) {
+                if ($was) { Set-InstallerMark $dest $installedHash }
+                Save-RestoreRecord $record $old $installedHash
+            }
+            # Windows allows renaming a running copy. Both moves share one retry budget.
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            if ($exists) {
+                Invoke-WithSharingRetry { Move-Item -LiteralPath $dest -Destination $old } $timer
+            }
+            Invoke-WithSharingRetry { Move-Item -LiteralPath $new -Destination $dest } $timer
+            $done = $true
+        } catch {
+            $reason = Get-FileError $_.Exception
+        } finally {
+            # The pipeline can stop between either rename and the next assignment.
+            if (-not $done -and $exists -and -not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $old)) {
+                try {
+                    Invoke-WithSharingRetry { Move-Item -LiteralPath $old -Destination $dest }
+                } catch {
+                    $reason += " Прежний файл остался в $old. Новая копия находится в $new."
+                }
+            }
+            if (-not $exists -or (Test-Path -LiteralPath $dest)) {
+                Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue
+                if (-not $done) { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
             }
         }
-        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
-        Fail "не удалось заменить $dest. $reason $(Get-BusyHint) Запустите install.ps1 ещё раз чуть позже."
+        if (-not $done) {
+            Fail "не удалось заменить $dest. $reason $(Get-BusyHint) Запустите install.ps1 ещё раз чуть позже."
+        }
+        Write-Host "Установлено: $dest"
+        if ($old -and -not $was) { Write-Host "Не удалось определить версию naparnik. Прежний файл сохранён в $old." }
     }
-    Write-Host "Установлено: $dest"
-    if (Test-Path -LiteralPath $old) { Remove-OldCopy $old }
-}
-# Files from a downloaded archive carry the Zone.Identifier stream; remove it from our copy only.
-Unblock-File -LiteralPath $dest
-if ($was) {
-    $now = Get-ProgramVersion $dest
-    if ($was -eq $now) { Write-Host "Версия $now уже была установлена, файл заменён." }
-    else { Write-Host "Обновлено: $was -> $now" }
+    # Only now is there a working replacement for any interrupted update's recovery copy.
+    if ($was) { Remove-OldCopy $old }
+    Remove-OldCopies $old
+    if (-not $NoPath) { Add-ToUserPath $dir }
+    if (-not $NoPath) { Show-PathWarning }
+} finally {
+    $lock.ReleaseMutex()
+    $lock.Dispose()
 }
 
-if (-not $NoPath) { Add-ToUserPath $dir }
+if ($was) {
+    $now = $version.Number
+    if ($was -eq $now) { Write-Host "Версия $now уже была установлена, файл заменён." }
+    else { Write-Host "Обновлено: $was -> $now" }
+    Show-DowngradeWarning $was $now
+}
 if ($NoPath) {
     Write-Host "PATH и реестр не менялись (-NoPath). Чтобы запускать программу по имени, добавьте каталог в PATH сами, например для этого окна:"
     Write-Host "    `$env:Path += ';$dir'"
@@ -319,4 +557,4 @@ if ($keyNote) {
     Write-Host 'Дальше: naparnik login (ввести ключ), naparnik doctor (проверка), затем naparnik в каталоге проекта.'
 }
 # The installed version, last.
-Write-Host (& $dest --version)
+Write-Host $version.Line
