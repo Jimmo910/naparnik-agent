@@ -120,6 +120,46 @@ async fn warn_once_per_limit_and_status_after_each_turn() {
 }
 
 #[tokio::test]
+async fn the_budget_shown_by_the_command_gates_the_very_next_turn() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(SseBuilder::answer("u1", "a1", "раз"))
+        .expect_budget(Ok(limits(90.0, 10.0)));
+    let mut h = start(script, config()).await;
+    h.input("1");
+    h.turn().await;
+    h.send(Op::BudgetRead(limits(98.0, 11.0)));
+    h.input("2");
+    assert!(matches!(
+        h.next().await,
+        Event::Status {
+            sliding_5h_percent: Some(98.0),
+            weekly_percent: Some(11.0),
+            ..
+        }
+    ));
+    let events = h
+        .until(|e| matches!(e, Event::ApprovalRequested { .. } | Event::Error { .. }))
+        .await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::ApprovalRequested {
+            kind: ApprovalKind::ContinueTurn,
+            reason: Some(why),
+            ..
+        }) if why.contains(RESET_LOCAL)
+    ));
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&events),
+        decision: Decision::Deny { comment: None },
+    });
+    assert_eq!(h.turn().await, [Event::TurnInterrupted]);
+    assert_eq!(h.sent().len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn at_the_stop_threshold_the_next_turn_asks_and_deny_sends_nothing() {
     let script = ScriptedBackend::new();
     script

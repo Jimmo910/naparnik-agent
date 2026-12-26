@@ -1,5 +1,5 @@
-//! Auto-compaction: between turns at `compact.auto_threshold`, inside a turn at 0.92 after the
-//! round's results are sent; the leaf stays, the preamble (with the plan) is sent again, and files
+//! Auto-compaction: between turns at `compact.auto_threshold`, inside a turn at 0.92 before
+//! each round of calls; the leaf stays, the preamble (with the plan) is sent again, and files
 //! must be read again before editing.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry, result, tool_msg};
-use naparnik_api::{ApiError, CompactStatus, ToolStatus};
+use naparnik_api::{ApiError, CompactStatus, ErrorKind, ToolStatus};
 use naparnik_core::config::{CompactSettings, PermissionMode, Ratio};
 use naparnik_core::engine::{EngineConfig, PreambleSource};
 use naparnik_core::protocol::{Event, Op, PlanItem, PlanStatus, Risk};
@@ -158,6 +158,46 @@ async fn between_turns_the_threshold_compacts_before_the_next_input() {
 }
 
 #[tokio::test]
+async fn a_refused_compaction_between_turns_stops_before_sending_the_question() {
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(answer(None, "u1", "a1", &[], 800))
+        .expect_compact(Err(ApiError::Http {
+            status: 403,
+            error_type: Some("access_denied".into()),
+            message: "refused".into(),
+        }))
+        .expect_send(answer(Some("a1"), "u2", "a2", &[], 10))
+        .always_budget(Ok(budget()));
+    let mut h = Harness::start(
+        script,
+        ToolRegistry::new(),
+        policy(PermissionMode::Ask),
+        compact_config(true),
+    )
+    .await;
+    h.input("раз");
+    h.turn().await;
+    h.input("два");
+    assert!(matches!(
+        h.turn().await.last(),
+        Some(Event::Error {
+            kind: ErrorKind::AccessDenied,
+            ..
+        })
+    ));
+    assert_eq!(kinds(&h.script.calls()), ["send", "compact"]);
+    h.input("три");
+    assert!(matches!(
+        h.turn().await.last(),
+        Some(Event::TurnCompleted { .. })
+    ));
+    assert_eq!(h.sent()[1], h.user(Some("a1"), "три"));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn below_the_threshold_nothing_is_compacted() {
     let h = two_turns(799, true, false).await;
     assert_eq!(kinds(&h.script.calls()), ["send", "send"]);
@@ -174,7 +214,7 @@ async fn auto_false_disables_compaction() {
 }
 
 #[tokio::test]
-async fn inside_a_turn_092_compacts_after_the_results_are_sent() {
+async fn inside_a_turn_092_compacts_before_the_next_round() {
     let script = ScriptedBackend::new();
     let log = Log::default();
     script
@@ -249,6 +289,54 @@ async fn inside_a_turn_092_compacts_after_the_results_are_sent() {
     h.turn().await;
     assert_eq!(h.sent()[3], h.user(Some("a3"), &format!("{ENV}\n\nдальше")));
     h.finish().await;
+}
+
+#[tokio::test]
+async fn an_explicit_compaction_refusal_stops_before_the_next_tool() {
+    for (status, code, expected) in [
+        (401, "invalid_token", ErrorKind::Unauthorized),
+        (402, "budget_exceeded", ErrorKind::BudgetExceeded),
+        (402, "no_active_tariff", ErrorKind::NoActiveTariff),
+        (403, "access_denied", ErrorKind::AccessDenied),
+    ] {
+        let script = ScriptedBackend::new();
+        script
+            .expect_create("conv-1")
+            .expect_send(answer(
+                None,
+                "u1",
+                "a1",
+                &[("c1", "read_file", r#"{"path":"a"}"#)],
+                100,
+            ))
+            .expect_send(after(
+                "a1",
+                &[("t1", "c1", "read_file")],
+                "a2",
+                &[("c2", "read_file", r#"{"path":"b"}"#)],
+                950,
+            ))
+            .expect_compact(Err(ApiError::Http {
+                status,
+                error_type: Some(code.into()),
+                message: "refused".into(),
+            }));
+        let log = Log::default();
+        let tools = registry(vec![FakeTool::new("read_file", Risk::ReadOnly, &log)]);
+        let mut h = Harness::start(
+            script,
+            tools,
+            policy(PermissionMode::Ask),
+            compact_config(true),
+        )
+        .await;
+        h.input("читай");
+        let events = h.turn().await;
+        assert!(matches!(events.last(), Some(Event::Error { kind, .. }) if *kind == expected));
+        assert_eq!(log.lines(), ["start read_file a", "end read_file a"]);
+        assert_eq!(kinds(&h.script.calls()), ["send", "send", "compact"]);
+        h.finish().await;
+    }
 }
 
 /// `update_plan`, `read_file` and `edit_file` sharing the session's read tracker the way the
@@ -454,7 +542,7 @@ fn warnings(events: &[Event]) -> Vec<&Event> {
 }
 
 /// A turn of `rounds` tool rounds whose usage stays at 0.95 of the context, then a second
-/// turn at the same usage: one compaction (`answer`) after the first round, no more.
+/// turn at the same usage: one compaction before the first round, no more.
 async fn compaction_that_does_not_shrink(
     answer_to_compact: Result<CompactStatus, ApiError>,
     warning: &str,
@@ -471,10 +559,8 @@ async fn compaction_that_does_not_shrink(
         &[(c1.as_str(), "read_file", args1.as_str())],
         950,
     ));
+    script.expect_compact(answer_to_compact);
     for i in 1..=ROUNDS {
-        if i == 2 {
-            script.expect_compact(answer_to_compact.clone());
-        }
         let (id, _) = call(i);
         let (next, next_args) = call(i + 1);
         let calls: Vec<(&str, &str, &str)> = if i < ROUNDS {
@@ -515,6 +601,7 @@ async fn compaction_that_does_not_shrink(
     assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
 
     let calls = h.script.calls();
+    assert_eq!(kinds(&calls)[..3], ["send", "compact", "send"]);
     let compacts = kinds(&calls).iter().filter(|k| **k == "compact").count();
     assert_eq!(compacts, 1, "{:?}", kinds(&calls));
     let warnings = warnings(&events);

@@ -190,9 +190,39 @@ fn calls(script: &ScriptedBackend, n: usize, tool: &str, args: &serde_json::Valu
         )
         .expect_send(
             SseBuilder::new()
+                .tool_message(&results, &first, &id, tool, "ok", None)
                 .assistant_start(&second, &results)
                 .assistant_final(&second, &results, "Готово.", &[], "stop", None),
         );
+}
+
+#[tokio::test]
+async fn reading_nested_rules_in_full_and_in_part() {
+    for partial in [false, true] {
+        let script = ScriptedBackend::new();
+        script.expect_create("conv-1");
+        let mut args = json!({"path": "sub/AGENTS.md"});
+        if partial {
+            args["limit"] = json!(1);
+        }
+        calls(&script, 1, "read_file", &args);
+        let mut session = Session::start(script, None, false);
+        let rules = "SUB-RULES\nsecond rule";
+        write(&session.base.join("proj/sub/AGENTS.md"), rules);
+        session.turn("прочитай правила").await;
+        let (status, content) = session.result(1);
+        assert_eq!(status, ToolStatus::Ok);
+        assert!(content.starts_with("1\tSUB-RULES\n"), "{content}");
+        if partial {
+            assert!(!content.contains("2\tsecond rule"), "{content}");
+            assert!(content.contains(rules), "{content}");
+        } else {
+            assert_eq!(content.matches("SUB-RULES").count(), 1, "{content}");
+            assert!(content.contains("2\tsecond rule"), "{content}");
+            assert!(content.contains("Apply lines 1-2 of the output above to this directory."));
+        }
+        session.stop().await;
+    }
 }
 
 #[tokio::test]

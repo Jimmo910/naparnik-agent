@@ -90,6 +90,32 @@ async fn a_command_is_carried_out_or_expanded_for_the_model() {
 }
 
 #[tokio::test]
+async fn the_budget_shown_in_the_editor_gates_the_next_prompt() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let limit = json!({"used_percent": 98.0, "resets_at": null});
+    let budget = json!({"limits": {"sliding_5h": limit, "weekly": null}});
+    server.expect_request(
+        Expectation::get("/public/v1/budget").respond(MockResponse::json(200, &budget)),
+    );
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.commands().await;
+        let shown = client.answer_to(&session, "/budget").await;
+        assert!(shown.contains("98 %"), "{shown}");
+        client.prompt(8, &session);
+        let request = client.reply().await;
+        assert_eq!(request["method"], "session/request_permission", "{request}");
+        let title = request["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(title.contains("98 %"), "{request}");
+        client.choose(&request, "reject_once");
+        assert_eq!(client.reply().await["id"], 8);
+    })
+    .await;
+    server.verify();
+}
+
+#[tokio::test]
 async fn a_command_of_an_untrusted_project_is_plain_text() {
     let place = Place::with_commands();
     let server = MockServer::start();

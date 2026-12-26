@@ -31,9 +31,6 @@ use crate::mcp::StartingServers;
 use crate::retention::Retention;
 use crate::session::{self, Mcp, Session, Setup, Source};
 
-/// How long the end of a session waits for its engine to stop.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
-
 /// The session of the terminal dialogue with nothing on the command line.
 const SETUP: Setup = Setup {
     mode: None,
@@ -117,7 +114,7 @@ pub(super) async fn run(mut opening: Opening) {
     live.peer.respond(&opening.request, &result);
     live.tell_commands();
     live.serve(&mut opening.commands).await;
-    live.finish().await;
+    live.finish(std::io::stderr()).await;
     let _ = opening.end.send(());
 }
 
@@ -150,18 +147,10 @@ fn start_aside(
 pub(super) async fn abandon(starting: Starting, servers: StartingServers, wait: Duration) {
     let ended = tokio::time::timeout(wait, starting).await;
     if let Ok(Ok(Some(Ok((_ctx, mut session, _))))) = ended {
-        stop(&mut session).await;
+        session.close().await;
     } else {
         servers.give_up().await;
     }
-}
-
-/// Stops the engine and what the session left running.
-async fn stop(session: &mut Session) {
-    // An engine that is gone needs no telling.
-    let _ = session.handle.ops.send(Op::Shutdown);
-    session.close().await;
-    let _ = tokio::time::timeout(SHUTDOWN_WAIT, &mut session.handle.task).await;
 }
 
 async fn start(
@@ -497,9 +486,12 @@ impl Live {
 
     /// Stops the turn, then what the session left running. A question without an answer is
     /// never a "yes": the engine stops at it.
-    async fn finish(mut self) {
+    async fn finish(mut self, mut log: impl std::io::Write) {
         self.end("cancelled");
-        stop(&mut self.session).await;
+        for note in self.notes {
+            let _ = writeln!(log, "{}", sanitize(&note));
+        }
+        self.session.close().await;
         self.retention.finish().await;
     }
 }

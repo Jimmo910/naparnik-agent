@@ -145,6 +145,11 @@ fn several_roots_in_one_project_breadth_first() {
     .unwrap();
 
     let roots = roots_of(&detect(root));
+    // Unrelated XML above the dumps must not stop the walk.
+    fs::write(root.join("Configuration.xml"), "<settings/>").unwrap();
+    assert_eq!(roots_of(&detect(root)), roots);
+    fs::write(root.join("src.xml"), "<x/>").unwrap();
+    assert_eq!(roots_of(&detect(root)), roots);
     let got: Vec<(RootKind, DumpFormat, String)> = roots
         .iter()
         .map(|r| (r.kind, r.format, display_path(&r.path)))
@@ -257,7 +262,11 @@ fn the_probe_stops_at_the_file_budget() {
     let tmp = tempfile::tempdir().unwrap();
     for i in 0..40 {
         fs::create_dir_all(tmp.path().join(format!("Обработка{i}"))).unwrap();
-        fs::write(tmp.path().join(format!("Обработка{i}.xml")), "<x/>").unwrap();
+        fs::write(
+            tmp.path().join(format!("Обработка{i}.xml")),
+            "<MetaDataObject><Catalog/></MetaDataObject>",
+        )
+        .unwrap();
     }
     let mut real = RealFs::new(tmp.path());
     let limits = ProbeLimits::default();

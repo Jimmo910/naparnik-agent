@@ -3,13 +3,14 @@
 //! conversation, once. Results of tool calls cannot go there, the calls they answer are not in it:
 //! the turn ends, and the next message starts the new conversation.
 
+mod model_text;
 mod text;
 
 use std::sync::Arc;
 
-use naparnik_api::{ApiError, ErrorKind};
+use naparnik_api::{ApiError, ErrorKind, ToolStatus};
 
-use super::{State, Stop, already_closed};
+use super::{State, Stop};
 use crate::protocol::{Event, Op};
 use crate::refusal::Note;
 use crate::text::restored_calls_dropped;
@@ -17,6 +18,31 @@ use crate::text::restored_calls_dropped;
 /// The answer to a request of a conversation says that there is no such conversation.
 pub(super) fn is_gone(error: &ApiError) -> bool {
     error.status() == Some(404) && error.kind() == ErrorKind::NotFound
+}
+
+/// Key, tariff, quota and access refusals apply across conversations.
+pub(super) fn account_refusal(error: &ApiError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::Unauthorized
+            | ErrorKind::BudgetExceeded
+            | ErrorKind::NoActiveTariff
+            | ErrorKind::AccessDenied
+    )
+}
+
+/// Repeating this body cannot help with a permanent client error, including 413.
+/// Keep results for temporary failures and problems with the key or conversation.
+fn permanent_refusal(error: &ApiError) -> bool {
+    let Some(status @ 400..=499) = error.status() else {
+        return false;
+    };
+    !matches!(status, 401..=404 | 408 | 409 | 423 | 429)
+        && !account_refusal(error)
+        && !matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::RateLimited | ErrorKind::Server
+        )
 }
 
 impl State {
@@ -57,12 +83,12 @@ impl State {
         };
         if self.pending.is_some() {
             match self.close_pending(Note::NewInput).await {
-                Err(Stop::Api(e))
-                    if self.pending.as_ref().is_some_and(|p| p.restored) && already_closed(&e) =>
-                {
-                    self.reported.closed(self.pending.take());
-                    self.partial.clear();
-                    self.warn(restored_calls_dropped(&e.to_string()));
+                Err(Stop::Api(e)) if permanent_refusal(&e) => self.drop_refused_calls(&e),
+                Err(Stop::Api(e)) if self.pending.is_some() && !is_gone(&e) => {
+                    let suggest_new =
+                        !matches!(e.status(), Some(401..=403)) && !account_refusal(&e);
+                    self.warn(text::waiting(suggest_new));
+                    return Err(Stop::Api(e));
                 }
                 other => other?,
             }
@@ -71,6 +97,57 @@ impl State {
             self.auto_compact(&conversation).await?;
         }
         Ok(conversation)
+    }
+
+    /// The service will mark unanswered calls ignored. Tell the model which ones had
+    /// results, even if the question itself has to be sent again later.
+    fn drop_refused_calls(&mut self, error: &ApiError) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let mut warning = if pending.restored {
+            restored_calls_dropped(&error.to_string())
+        } else {
+            text::refused(&error.to_string())
+        };
+        let parent = pending.parent.clone();
+        self.reported.closed(Some(pending));
+        if let Some(missing) = self.note_unconfirmed(&parent, &[]) {
+            warning.push(' ');
+            warning.push_str(&missing);
+        }
+        self.partial.clear();
+        self.warn(warning);
+    }
+
+    /// The model will get the note with the next question on this branch. Carry it
+    /// along if the recovered answer asks for more tools before that question.
+    pub(super) fn note_unconfirmed(&mut self, parent: &str, echoed: &[String]) -> Option<String> {
+        let leaf = self.leaf.as_ref()?;
+        let missing: Vec<_> = self
+            .reported
+            .calls
+            .iter()
+            .filter(|call| {
+                !echoed.contains(&call.id)
+                    && self.partial.get(&call.id).is_some_and(|r| {
+                        matches!(
+                            r.status,
+                            ToolStatus::Ok | ToolStatus::Error | ToolStatus::Timeout
+                        )
+                    })
+            })
+            .collect();
+        let previous = self.steer.refused.take().filter(|(at, _)| at == parent);
+        let mut note = previous.map(|(_, text)| text).unwrap_or_default();
+        if !missing.is_empty() {
+            if !note.is_empty() {
+                note.push('\n');
+            }
+            note.push_str(&model_text::ran(&missing));
+        }
+        self.steer.refused = (!note.is_empty()).then(|| (leaf.clone(), note));
+        (!missing.is_empty()).then(|| text::unconfirmed(&missing))
     }
 
     async fn open_conversation(&mut self) -> Result<String, Stop> {

@@ -403,6 +403,29 @@ fn a_yes_for_one_dump_is_not_for_another() {
 }
 
 #[test]
+fn one_key_per_object_in_a_linked_dump() {
+    let (tmp, root) = place();
+    let rules = file(&[vendor(1, &[(0, CATALOG)])]);
+    dump(&root.join("src"), Some(&rules));
+    naparnik_testkit::link_dir(&tmp.path().join("src"), &tmp.path().join("cf")).unwrap();
+    let lock = SupportLock::default();
+    for (path, name) in [
+        ("Catalogs/Товары.xml", "src/Catalogs/Товары"),
+        (
+            "Ext/ParentConfigurations.bin",
+            "src/Ext/ParentConfigurations.bin",
+        ),
+    ] {
+        let files = ["cf", "src"].map(|dir| root.join(dir).join(path));
+        let checked = lock.check(&root, &files);
+        assert_eq!(checked.locked.len(), 1, "{checked:?}");
+        assert_eq!(checked.locked[0].name, name);
+        lock.agree(&checked.locked);
+        assert!(lock.check(&root, &files).locked.is_empty());
+    }
+}
+
+#[test]
 fn the_place_of_a_dump_is_seen_from_the_project() {
     let (_tmp, root) = place();
     let (project, dump) = (root.join("project"), root.join("project/src/cf"));
@@ -528,6 +551,22 @@ fn assert_asked(root: &Path, path: &str, name: &str, state: ObjectSupport) {
         (name, state),
         "{path}"
     );
+}
+
+#[test]
+fn approvals_use_the_full_catalog_path() {
+    let (_tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let lock = SupportLock::default();
+    let suffix = "я".repeat(79);
+    let files = ["А", "Б"]
+        .map(|prefix| root.join(format!("Catalogs/{prefix}{suffix}/Ext/ObjectModule.bsl")));
+    let first = lock.check(&root, &files[..1]);
+    assert_eq!(first.locked.len(), 1);
+    lock.agree(&first.locked);
+    assert!(lock.check(&root, &files[..1]).locked.is_empty());
+    assert_eq!(lock.check(&root, &files[1..]).locked.len(), 1);
+    assert_eq!(SupportLock::default().check(&root, &files).locked.len(), 2);
 }
 
 #[test]

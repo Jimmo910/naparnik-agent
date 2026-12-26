@@ -3,11 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Rules, model_text, real_paths};
+use super::{Delivered, Rules, model_text, real_paths};
 use crate::permissions::{components_under, resolve_path};
 use crate::preamble::{
-    AGENTS_FILE, INSTRUCTIONS_MAX_CHARS, InstructionFiles, InstructionKind, dirs_from_root,
-    push_file, render_instructions,
+    AGENTS_FILE, INSTRUCTIONS_MAX_CHARS, InstructionFile, InstructionFiles, InstructionKind,
+    dirs_from_root, push_file, render_instructions,
 };
 use crate::workmate::{self, Level};
 
@@ -29,14 +29,15 @@ impl Rules {
     }
 
     /// The rules for the files of the call, which has succeeded, that the model does not have yet.
-    pub(crate) fn for_call(&self, call_id: &str) -> Below {
+    pub(crate) fn for_call(&self, call_id: &str, read: Option<&str>) -> Below {
         let mut sent = self.sent();
         let Some(paths) = sent.touched.remove(call_id) else {
             return Below::default();
         };
         let guard = self.tree_guard();
-        let mut seen = real_paths(&sent.base);
-        seen.extend(real_paths(&sent.below));
+        let known = sent.base.iter().chain(&sent.below);
+        let mut seen = real_paths(known.clone().map(|file| &file.path));
+        let used: usize = known.map(|file| file.chars).sum();
         let mut found = InstructionFiles::default();
         for dir in paths.iter().flat_map(|path| self.dirs_of(path)) {
             let agents = dir.join(AGENTS_FILE);
@@ -60,12 +61,17 @@ impl Rules {
                 ..Below::default()
             };
         }
-        let known = sent.base.iter().chain(&sent.below);
-        let used: usize = known.map(|file| file.text.chars().count()).sum();
-        let left = INSTRUCTIONS_MAX_CHARS.saturating_sub(used);
-        let text = model_text::below(&render_instructions(&found.files, left));
+        let budget = INSTRUCTIONS_MAX_CHARS.saturating_sub(used);
+        let mut left = budget;
+        let delivered: Vec<_> = found
+            .files
+            .iter()
+            .map(|file| Delivered::take(file, &mut left))
+            .collect();
+        let budget = reference_read(&mut found.files, &delivered, budget, &paths, read);
+        sent.below.extend(delivered);
+        let text = model_text::below(&render_instructions(&found.files, budget));
         let files = found.files.iter().map(|file| file.path.clone()).collect();
-        sent.below.extend(found.files);
         Below {
             text: Some(text),
             files,
@@ -92,4 +98,42 @@ impl Rules {
             .map(|parts| self.tree.join(parts.iter().collect::<PathBuf>()))
             .collect()
     }
+}
+
+/// A complete numbered read can stand in for the same file under its instruction header.
+/// Charge the original text against the budget even when the reference is shorter.
+fn reference_read(
+    files: &mut [InstructionFile],
+    delivered: &[Delivered],
+    budget: usize,
+    paths: &[PathBuf],
+    read: Option<&str>,
+) -> usize {
+    let ([path], Some(output)) = (paths, read) else {
+        return budget;
+    };
+    for (file, visible) in files.iter_mut().zip(delivered) {
+        if !visible.cut && file.path == *path && complete_read(output, &file.text) {
+            file.text = model_text::read_reference(output.lines().count());
+            return budget - visible.chars + file.text.chars().count();
+        }
+    }
+    budget
+}
+
+/// Match every line and its number. Offsets, continuation notices and cut lines fail the match.
+fn complete_read(output: &str, text: &str) -> bool {
+    let mut shown = String::new();
+    for (index, entry) in output.lines().enumerate() {
+        let Some((number, body)) = entry.split_once('\t') else {
+            return false;
+        };
+        if number.parse::<usize>() != Ok(index + 1) {
+            return false;
+        }
+        shown.push_str(body);
+        shown.push('\n');
+    }
+    // The instruction reader trims trailing whitespace, and read_file normalizes CRLF.
+    shown.trim_end().lines().eq(text.lines())
 }

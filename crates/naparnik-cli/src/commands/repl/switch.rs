@@ -2,10 +2,8 @@
 
 use std::sync::Arc;
 
-use naparnik_core::protocol::Op;
-
 use super::background::Watch;
-use super::{Repl, SHUTDOWN_WAIT, loops, typed};
+use super::{Repl, loops, typed};
 use crate::history;
 use crate::session::{self, Source};
 
@@ -16,13 +14,15 @@ impl Repl {
         let mcp = session::Mcp::Reuse(Arc::clone(&self.session.mcp));
         let session =
             session::start(&self.ctx, self.setup, Source::Resume(Box::new(locked)), mcp).await?;
-        let old = std::mem::replace(&mut self.session, session);
-        if let Some(notice) = old.background.stop_notice() {
+        if let Some(notice) = self.session.background.stop_notice() {
             println!("{notice}");
         }
-        let _ = old.handle.ops.send(Op::Shutdown);
-        old.background.close().await;
-        let _ = tokio::time::timeout(SHUTDOWN_WAIT, old.handle.task).await;
+        self.session
+            .leave(|event| {
+                let _ = self.renderer.event(event);
+            })
+            .await;
+        let old = std::mem::replace(&mut self.session, session);
         // The old session is closed: another process may open it now.
         drop(old.lock);
         self.mode = self.session.mode;

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Git, Named, Program, TIMEOUT, open_copy, reference, tip};
-use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration};
+use super::{Git, Named, Program, TIMEOUT, open_unfinished, reference, tip};
+use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration, utf8};
 
 /// Git that was cancelled dies in the background.
 const GIT_ENDS: Duration = Duration::from_millis(300);
@@ -29,16 +29,83 @@ pub(super) fn begun(mark: &Path) -> Result<Option<String>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Cleanup {
+    Restart,
+    Interrupted,
+}
+
 /// Whether the half-made copy at `root` holds nothing but files of its commit.
 pub(super) async fn untouched(program: &Program, root: &Path) -> bool {
-    let empty = fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
-    empty || only_committed(program, root).await.unwrap_or(false)
+    safe_to_remove(program, root, Cleanup::Restart).await
+}
+
+async fn safe_to_remove(program: &Program, root: &Path, cleanup: Cleanup) -> bool {
+    match no_checkout_files(root, cleanup) {
+        Ok(true) => true,
+        Ok(false) => check_files(program, root).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Git may reject a path before writing any file. In that case read-tree would reject it
+/// too, but a complete listing can show that only the registration file is there.
+fn no_checkout_files(root: &Path, cleanup: Cleanup) -> std::io::Result<bool> {
+    let mut entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let Some(first) = entries.next().transpose()? else {
+        return Ok(true);
+    };
+    Ok(matches!(cleanup, Cleanup::Interrupted)
+        && first.file_name() == ".git"
+        && first.file_type()?.is_file()
+        && entries.next().is_none())
 }
 
 /// Git writes the index after the files: they are compared by an index made for that.
-async fn only_committed(program: &Program, root: &Path) -> Result<bool> {
+async fn check_files(program: &Program, root: &Path) -> Result<bool> {
     let cancel = CancellationToken::new();
-    let mut git = open_copy(program, root, &cancel).await?;
+    let mut git = open_unfinished(program, root, &cancel).await?;
+    // Status below cannot see work inside an initialized submodule.
+    let own_dir = git.line(&["rev-parse", "--absolute-git-dir"]).await?;
+    if Path::new(&own_dir).join("modules").try_exists()? {
+        return Ok(false);
+    }
+    // A user may have staged a version no longer in the working file, or reset a commit.
+    let staged = [
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--diff-filter=d",
+        "--name-only",
+        "HEAD",
+    ];
+    if !git.run(&staged).await?.is_empty() {
+        return Ok(false);
+    }
+    // Both callers checked the registered branch. Older Git first logs HEAD at the
+    // end of reset, so a new checkout can have files before it has any HEAD log.
+    let log = match git.reflog("HEAD").await {
+        Err(Error::NoReflog) => Vec::new(),
+        other => other?,
+    };
+    let count = [
+        "rev-list",
+        "--count",
+        "--stdin",
+        "--not",
+        "HEAD",
+        "--branches",
+        "--remotes",
+    ];
+    if git.fed(&count, &log).await? != b"0\n" {
+        return Ok(false);
+    }
     let dir = tempfile::tempdir()?;
     git.index = Some(dir.path().join("index"));
     git.run(&["read-tree", "HEAD"]).await?;
@@ -52,21 +119,59 @@ async fn only_committed(program: &Program, root: &Path) -> Result<bool> {
         "--ignore-submodules=dirty",
     ];
     let found = git.walk(&args).await?;
-    // Files that were not written yet are all that may differ.
-    Ok(fields(&found).all(|entry| entry.starts_with(b" D ")))
+    for entry in fields(&found) {
+        if entry.starts_with(b" D ") {
+            continue;
+        }
+        let Some(path) = entry.strip_prefix(b" M ") else {
+            return Ok(false);
+        };
+        if !matches_checkout(&git, utf8(path)?).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A checkout can stop at any byte. Even a complete file can appear modified when
+/// the blob predates the repository's line ending rules.
+async fn matches_checkout(git: &Git<'_>, path: &str) -> Result<bool> {
+    let file = git.root.join(path);
+    let meta = file.symlink_metadata()?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    if meta.len() == 0 {
+        return Ok(true);
+    }
+    let object = format!("HEAD:{path}");
+    let expected = git.run(&["cat-file", "--filters", &object]).await?;
+    if meta.len() > expected.len() as u64 {
+        return Ok(false);
+    }
+    let written = tokio::task::spawn_blocking(move || fs::read(file))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(expected.starts_with(&written))
 }
 
 impl Named {
     /// Makes the copy unless it is there. `stop` (Ctrl+C) interrupts it; like a failure it leaves
     /// nothing, or the mark for the next start.
     pub async fn make(&self, stop: impl Future<Output = ()>) -> Result<()> {
+        self.make_with_report(stop).await.map(|_| ())
+    }
+
+    /// Like [`Self::make`], returning the commit checked out if a saved branch was reused.
+    pub async fn make_with_report(&self, stop: impl Future<Output = ()>) -> Result<Option<String>> {
         if self.exists {
-            return Ok(make_project(&self.root, &self.relative)?);
+            make_project(&self.root, &self.relative)?;
+            return Ok(None);
         }
-        self.clear().await?;
+        let reuse = self.clear(Cleanup::Restart).await?;
         let cancel = CancellationToken::new();
-        let mut made = {
-            let mut making = pin!(self.create(&cancel));
+        let made = {
+            let mut making = pin!(self.create(&cancel, reuse));
             tokio::select! {
                 biased;
                 () = stop => {
@@ -78,29 +183,46 @@ impl Named {
                 made = &mut making => made,
             }
         };
-        if made.is_ok() {
-            made = fs::remove_file(&self.mark).map_err(Error::from);
-        }
+        let made = match made {
+            Ok(commit) => self.remove_mark().await.map(|()| commit),
+            Err(error) => Err(error),
+        };
         if made.is_err() {
-            let _ = self.clear().await;
+            let _ = self.clear(Cleanup::Interrupted).await;
         }
         made
     }
 
+    async fn write_mark(&self, base: &str) -> Result<()> {
+        let (mark, base) = (self.mark.clone(), base.to_owned());
+        tokio::task::spawn_blocking(move || fs::write(mark, base))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
+    async fn remove_mark(&self) -> Result<()> {
+        let mark = self.mark.clone();
+        tokio::task::spawn_blocking(move || fs::remove_file(mark))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
     /// Only the checkout can be cancelled: of the short steps before it one has to know whether
     /// they were done.
-    async fn create(&self, cancel: &CancellationToken) -> Result<()> {
+    async fn create(&self, cancel: &CancellationToken, reuse: bool) -> Result<Option<String>> {
         let to_the_end = CancellationToken::new();
         let git = self.source(&to_the_end).await?;
         let head = self.head.as_str();
-        fs::write(&self.mark, if self.has_branch { "" } else { head })?;
-        if !self.has_branch {
+        self.write_mark(if reuse { "" } else { head }).await?;
+        if !reuse {
             let name = reference(&self.branch);
             // The empty old value: only if there is no such branch.
             let made = git.run(&["update-ref", &name, head, ""]).await;
             if matches!(made, Err(Error::Git(_))) {
                 // Somebody else has just made it, and it is not to be deleted.
-                fs::remove_file(&self.mark)?;
+                self.remove_mark().await?;
             }
             made?;
         }
@@ -108,7 +230,14 @@ impl Named {
         let mut copy = Git::open_new(&git.program, &self.root, cancel).await?;
         copy.timeout = TIMEOUT;
         copy.run(&["reset", "--hard", "--quiet"]).await?;
-        Ok(make_project(&self.root, &self.relative)?)
+        make_project(&self.root, &self.relative)?;
+        if reuse {
+            return copy
+                .line(&["rev-parse", "--verify", "HEAD"])
+                .await
+                .map(Some);
+        }
+        Ok(None)
     }
 
     /// `--force`: also in place of a registration whose directory is gone.
@@ -119,28 +248,48 @@ impl Named {
         git.run(&args).await.map(|_| ())
     }
 
-    /// Takes away what a start that did not come to its end has made; the mark goes last.
-    async fn clear(&self) -> Result<()> {
+    /// Returns whether to create the worktree on a branch that must survive cleanup.
+    async fn clear(&self, cleanup: Cleanup) -> Result<bool> {
         let Some(base) = begun(&self.mark)? else {
-            return Ok(());
+            return Ok(self.has_branch);
         };
+        let _removing = self.lock_removal().await?;
         let cancel = CancellationToken::new();
         let git = self.source(&cancel).await?;
         let parent = self.root.parent().ok_or(Error::Ownership)?;
         let name = self.root.file_name().and_then(|name| name.to_str());
         let name = name.ok_or(Error::Ownership)?;
         let registered = registration(&git, &parent.canonicalize()?, name).await?;
-        if registered.is_some() {
+        if let Some((_, about)) = registered {
+            let branch = format!("branch {}", reference(&self.branch));
+            if !about.contains(&branch) || !safe_to_remove(&git.program, &self.root, cleanup).await
+            {
+                return Err(Error::Unfinished(self.root.clone()));
+            }
             // The second `--force` is for a copy that Git was still registering.
             self.take_away(&git, &["--force", "--force"]).await?;
         }
-        if base.is_empty() {
-            // The mark stays: it says that the branch without a copy is ours.
-            return Ok(());
-        }
-        if tip(&git, &self.branch).await?.as_ref() == Some(&base) {
+        if let Some(commit) = tip(&git, &self.branch).await? {
+            if commit != base || !self.can_drop_branch(&git, &base).await? {
+                // An empty mark identifies our branch even if the next checkout is interrupted.
+                self.write_mark("").await?;
+                return Ok(true);
+            }
             self.delete_branch(&git, &base).await?;
         }
-        Ok(fs::remove_file(&self.mark)?)
+        self.remove_mark().await?;
+        Ok(false)
+    }
+
+    /// Check the tip and the branch log against live refs, even if the directory has disappeared.
+    pub(super) async fn can_drop_branch(&self, original: &Git<'_>, tip: &str) -> Result<bool> {
+        let log = match original.reflog(&reference(&self.branch)).await {
+            Err(Error::NoReflog) => Vec::new(),
+            result => result?,
+        };
+        let own = format!("--exclude={}", self.branch);
+        let mut args = vec!["rev-list", "--count", "--stdin", tip, "--not", "HEAD"];
+        args.extend([own.as_str(), "--branches", "--remotes"]);
+        Ok(original.fed(&args, &log).await? == b"0\n")
     }
 }

@@ -76,6 +76,43 @@ async fn start(script: ScriptedBackend, log: &Log, mode: PermissionMode) -> Harn
     Harness::start(script, tools, policy(mode), config()).await
 }
 
+#[tokio::test]
+async fn a_cut_before_a_queued_message_checks_for_saved_results() {
+    let script = ScriptedBackend::new();
+    let content = serde_json::json!({"tool_call_id": "c1", "status": "ok", "content": "done"});
+    script
+        .expect_create("conv-1")
+        .expect_send(calls(&EDIT))
+        .expect_send(ScriptedStream::sse(echo("ok")).cut_after(0))
+        .expect_saved(vec![naparnik_api::ConversationMessage {
+            uuid: "t1".into(),
+            parent_uuid: Some("a1".into()),
+            role: "tool".into(),
+            content,
+            create_time: None,
+        }])
+        .expect_send(answer("u2", "t1", "a2"))
+        .always_budget(Ok(budget()));
+    let log = Log::default();
+    let mut h = start(script, &log, PermissionMode::FullAuto).await;
+    h.engine.queue.push(message("дальше"));
+    h.input("поправь");
+    let events = h.turn().await;
+    assert!(matches!(events.last(), Some(Event::Error { .. })));
+    assert_eq!(h.engine.queue.take_all(), [message("дальше")]);
+    h.input("дальше");
+    assert!(matches!(
+        h.turn().await.last(),
+        Some(Event::TurnCompleted { .. })
+    ));
+    let sent = h.sent();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].no_generate);
+    assert_eq!(sent[2], h.user(Some("t1"), "дальше"));
+    assert_eq!(log.lines().len(), 2);
+    h.finish().await;
+}
+
 /// The `steer` fixture: the results go without an answer, the message under them as the user's
 /// own, and the event stands where the model got it.
 #[tokio::test]

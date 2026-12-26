@@ -2,20 +2,182 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use naparnik_core::permissions::PolicyDecision;
-use naparnik_core::protocol::Risk;
-use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolSpec};
-use naparnik_tools::worktree::{self, Error, Litter};
+use naparnik_core::protocol::{Event, Risk};
+use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutcome, ToolOutput, ToolSpec};
+use naparnik_tools::worktree::{self, Error};
 use serde_json::{Value, json};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::store::{Record, Store};
 use super::{model_text, text};
 
 pub(super) const NAME: &str = "apply_agent_patch";
 
-pub(super) struct ApplyAgentPatch(pub(super) Arc<Store>);
+pub(super) struct ApplyAgentPatch(pub(super) Arc<Store>, pub(super) Arc<Patches>);
+
+impl Record {
+    fn checked_bytes(&self) -> Result<Vec<u8>, ToolOutput> {
+        let bytes = std::fs::read(&self.patch).map_err(|e| git_failed(e.into(), &self.files))?;
+        if self.matches(&bytes) {
+            Ok(bytes)
+        } else {
+            Err(ToolOutput::error(model_text::DAMAGED).with_display(text::DAMAGED))
+        }
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() && !self.files.is_empty() {
+            return false;
+        }
+        self.integrity.as_ref().is_none_or(|(len, hash)| {
+            *len == bytes.len() as u64
+                && super::patch_hash(&self.patch, bytes).is_ok_and(|actual| actual == *hash)
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Patches {
+    // When the engine has stopped, the front end takes the undelivered result here.
+    active: Arc<Mutex<Option<Event>>>,
+    closing: AtomicBool,
+    #[cfg(test)]
+    pub(super) started: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) pause: Arc<Mutex<()>>,
+    #[cfg(test)]
+    partial: AtomicBool,
+}
+
+impl Patches {
+    #[cfg(test)]
+    pub(super) fn simulate_partial(&self) {
+        self.partial.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_delivery(&self) {
+        assert!(self.active.lock().await.is_none());
+    }
+
+    #[cfg(test)]
+    async fn controlled(
+        &self,
+        apply: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Error> {
+        self.started.notify_one();
+        drop(self.pause.lock().await);
+        if self.partial.load(Ordering::Acquire) {
+            return Err(Error::Partial("src/a.rs".into()));
+        }
+        apply.await
+    }
+
+    fn start(&self) -> Result<OwnedMutexGuard<Option<Event>>, ToolOutput> {
+        let Ok(active) = Arc::clone(&self.active).try_lock_owned() else {
+            return Err(ToolOutput::error(model_text::BUSY).with_display(text::BUSY));
+        };
+        if self.closing.load(Ordering::Acquire) {
+            return Err(ToolOutput::error(model_text::CLOSING).with_display(text::CLOSING));
+        }
+        Ok(active)
+    }
+
+    pub(super) async fn settled(&self, waiting: impl FnOnce(&Event)) -> Option<Event> {
+        self.closing.store(true, Ordering::Release);
+        let mut idle = std::pin::pin!(self.active.lock());
+        tokio::select! {
+            biased;
+            mut result = &mut idle => result.take(),
+            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                waiting(&Event::Notice { message: text::WAIT_FOR_PATCH.into() });
+                idle.await.take()
+            }
+        }
+    }
+}
+
+/// If the turn is interrupted, tell the user before the engine returns to the prompt.
+struct Pending<'a> {
+    task: tokio::task::JoinHandle<(ToolOutput, Delivery)>,
+    ctx: &'a ToolContext,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.task.is_finished() {
+            self.ctx.emit(Event::Notice {
+                message: text::PATCH_RUNNING.into(),
+            });
+        }
+    }
+}
+
+/// The task returns this guard. Even if the caller goes away between task completion and
+/// polling its join handle, dropping the unclaimed result delivers it before releasing the lock.
+struct Delivery {
+    event: Option<Event>,
+    always_warn: bool,
+    ctx: ToolContext,
+    patches: Arc<Patches>,
+    active: OwnedMutexGuard<Option<Event>>,
+}
+
+impl Delivery {
+    /// A partial write needs its own warning even when the tool returns normally.
+    /// The screen may close before it reads ToolCallFinished. Show the file list
+    /// under the call and keep the full reason in the warning.
+    fn failed(mut self, agent: &str, error: Error, files: &[String]) -> (ToolOutput, Self) {
+        self.always_warn = matches!(error, Error::Partial(_));
+        let (mut output, delivery) = self.finish(agent, git_failed(error, files));
+        if delivery.always_warn {
+            output.display = Some(text::files(files));
+        }
+        (output, delivery)
+    }
+
+    fn finish(mut self, agent: &str, output: ToolOutput) -> (ToolOutput, Self) {
+        self.ctx.sandbox.files_changed();
+        let message = output.display.as_ref().unwrap_or(&output.text);
+        self.event = Some(match output.status {
+            ToolOutcome::Ok => Event::Notice {
+                message: message.clone(),
+            },
+            _ if self.always_warn => Event::Warning {
+                message: text::agent_warning(agent, message),
+            },
+            _ => Event::Warning {
+                message: text::patch_warning(agent, message),
+            },
+        });
+        (output, self)
+    }
+
+    fn claim(&mut self) {
+        if !self.always_warn && !self.patches.closing.load(Ordering::Acquire) {
+            self.event = None;
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        let Some(event) = self.event.take() else {
+            return;
+        };
+        // Only the front end knows whether the alternate screen is still up.
+        *self.active = match &self.ctx.events {
+            Some(tx) if !self.patches.closing.load(Ordering::Acquire) => {
+                tx.send(event).err().map(|error| error.0)
+            }
+            _ => Some(event),
+        };
+    }
+}
 
 impl ApplyAgentPatch {
     fn record(&self, args: &Value) -> Option<Record> {
@@ -50,29 +212,23 @@ fn made_elsewhere<'a>(record: &'a Record, ctx: &ToolContext) -> Option<&'a Path>
 }
 
 /// Puts the patch of `record` into the project at `root`, whose files under `top` were checked. The
-/// error is the answer of the call.
+/// verification error stays distinct until the result is delivered.
 async fn put(
     store: &Store,
     record: &Record,
     root: &Path,
     top: &Path,
     patch: &[u8],
-) -> Result<(), ToolOutput> {
+) -> Result<(), Error> {
     // Never cancelled.
     let (closed, cancel) = (store.closed(), Default::default());
-    let failed = |error: Error| match error {
-        Error::OtherTop(found) => ToolOutput::error(model_text::other_top(top, &found))
-            .with_display(text::other_top(top, &found)),
-        other => git_failed(other, &record.files),
-    };
-    let checked = worktree::check_apply(root, top, patch, &closed, &cancel).await;
-    checked.map_err(failed)?;
+    worktree::check_apply(root, top, patch, &closed, &cancel).await?;
     let applied = worktree::apply(root, top, patch, &closed, &cancel).await;
     if matches!(applied, Ok(()) | Err(Error::Unverified(_))) {
         // Without the mark a second attempt still ends as a conflict.
-        let _ = store.mark_applied(record);
+        let _ = Store::mark_applied(record);
     }
-    applied.map_err(failed)
+    applied
 }
 
 fn unknown_state(why: &Error, files: &str) -> ToolOutput {
@@ -95,11 +251,12 @@ fn git_failed(error: Error, files: &[String]) -> ToolOutput {
     }
 }
 
-/// The whole patch is in the project; `submodules` are those whose changes it does not have, and
-/// `litter` the by-products it does not have.
-fn done(agent: &str, files: &str, submodules: &[String], litter: &Litter) -> ToolOutput {
-    let mut model = model_text::applied(agent, files);
-    let mut screen = text::applied(agent, files);
+/// The whole patch is in the project. Repeat the warnings about paths it left out.
+fn done(record: &Record) -> ToolOutput {
+    let files = record.files.join(", ");
+    let (submodules, litter) = (&record.submodules, &record.litter);
+    let mut model = model_text::applied(&record.agent, &files) + &model_text::ignored(record);
+    let mut screen = text::applied(&record.agent, &files) + &text::ignored(record);
     if !submodules.is_empty() {
         model = format!("{model}\n{}", model_text::submodules(submodules));
         screen = format!("{screen}\n{}", text::submodules(submodules));
@@ -188,6 +345,10 @@ impl Tool for ApplyAgentPatch {
     }
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let active = match self.1.start() {
+            Ok(active) => active,
+            Err(refusal) => return refusal,
+        };
         let Some(record) = self.record(&args) else {
             return self.no_patch();
         };
@@ -198,21 +359,41 @@ impl Tool for ApplyAgentPatch {
         if let Some(refusal) = denied(&record, ctx) {
             return refusal;
         }
-        let bytes = match std::fs::read(&record.patch) {
+        let bytes = match record.checked_bytes() {
             Ok(bytes) => bytes,
-            Err(e) => return ToolOutput::error(model_text::not_applied(&e.to_string())),
+            Err(refusal) => return refusal,
         };
         let (store, root, top) = (Arc::clone(&self.0), ctx.project_root.clone(), target(ctx));
-        let agent = record.agent.clone();
         let files = record.files.join(", ");
-        let (submodules, litter) = (record.submodules.clone(), record.litter.clone());
+        let delivery = Delivery {
+            event: None,
+            always_warn: false,
+            ctx: ctx.clone(),
+            patches: Arc::clone(&self.1),
+            active,
+        };
         // A task of its own: an interrupt must not stop git halfway through the files.
-        let applied =
-            tokio::spawn(async move { put(&store, &record, &root, &top, &bytes).await }).await;
-        ctx.sandbox.files_changed();
-        match applied {
-            Ok(Ok(())) => done(&agent, &files, &submodules, &litter),
-            Ok(Err(refusal)) => refusal,
+        let task = tokio::spawn(async move {
+            let apply = put(&store, &record, &root, &top, &bytes);
+            #[cfg(test)]
+            let apply = delivery.patches.controlled(apply);
+            let result = apply.await;
+            let output = match result {
+                Ok(()) => done(&record),
+                Err(Error::OtherTop(found)) => {
+                    ToolOutput::error(model_text::other_top(&top, &found))
+                        .with_display(text::other_top(&top, &found))
+                }
+                Err(error) => return delivery.failed(&record.agent, error, &record.files),
+            };
+            delivery.finish(&record.agent, output)
+        });
+        let mut pending = Pending { task, ctx };
+        match (&mut pending.task).await {
+            Ok((output, mut delivered)) => {
+                delivered.claim();
+                output
+            }
             Err(e) => unknown_state(&Error::Io(e.into()), &files),
         }
     }
@@ -223,6 +404,40 @@ mod tests {
     use naparnik_tools::git_settings::SettingsError;
 
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_and_late_requests_are_refused_before_any_write() {
+        let patches = Patches::default();
+        let active = patches.start().unwrap();
+        let busy = patches.start().unwrap_err();
+        assert_eq!(busy.display.as_deref(), Some(text::BUSY));
+        drop(active);
+        assert!(patches.settled(|_| {}).await.is_none());
+        let closing = patches.start().unwrap_err();
+        assert_eq!(closing.display.as_deref(), Some(text::CLOSING));
+    }
+
+    #[tokio::test]
+    async fn a_partial_result_survives_a_closed_engine_as_a_warning() {
+        let patches = Arc::new(Patches::default());
+        let mut ctx = ToolContext::new(PathBuf::new(), PathBuf::new());
+        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        ctx.events = Some(send);
+        drop(recv);
+        let delivery = Delivery {
+            event: None,
+            always_warn: false,
+            ctx,
+            patches: Arc::clone(&patches),
+            active: patches.start().unwrap(),
+        };
+        drop(delivery.failed("agent-7", Error::Partial("file.rs".into()), &[]));
+        let event = patches.settled(|_| {}).await;
+        assert!(matches!(event, Some(Event::Warning { message })
+            if message.contains("agent-7") && message.contains("применён не полностью")
+                && message.contains("file.rs")));
+        assert!(patches.settled(|_| {}).await.is_none());
+    }
 
     #[test]
     fn a_timeout_leaves_the_project_in_doubt_only_during_the_write() {

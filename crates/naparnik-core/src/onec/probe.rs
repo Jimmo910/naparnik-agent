@@ -3,8 +3,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
+use super::xml::{XmlNode, scan};
 use super::{CONFIGURATION_XML, EDT_CONFIGURATION_MDO, EDT_MANIFEST, EDT_PROJECT_FILE};
 
 /// The project root is level 0; directories down to this level are listed.
@@ -171,40 +173,24 @@ pub fn probe(fs: &mut dyn ProbeFs, limits: &ProbeLimits) -> Listing {
             .filter(|e| e.is_dir)
             .map(|e| e.name.as_str())
             .collect();
-        let mut wanted: Vec<PathBuf> = Vec::new();
         let mut is_root = false;
-        let mut object_dirs: HashSet<String> = HashSet::new();
+        let mut object_dirs = HashSet::new();
+        let mut head = |path: &Path| read(fs, path, limits, &mut files_left, &mut listing);
         for entry in entries.iter().filter(|e| !e.is_dir) {
             let name = entry.name.as_str();
             if name == CONFIGURATION_XML {
-                is_root = true;
-                wanted.push(dir.join(name));
+                is_root |= prune_xml(head(&dir.join(name)).as_deref());
             } else if name == EDT_PROJECT_FILE {
-                wanted.push(dir.join(name));
-            } else if let Some(stem) = xml_stem(name).filter(|s| subdirs.contains(s)) {
-                object_dirs.insert(stem.to_owned());
-                wanted.push(dir.join(name));
-            }
-        }
-        drop(subdirs);
-        for path in wanted {
-            let is_project = path.file_name().is_some_and(|n| n == EDT_PROJECT_FILE);
-            let Some(head) = read(fs, &path, limits, &mut files_left, &mut listing) else {
-                continue;
-            };
-            // Only a configuration or extension project is a root; an EDT project of another
-            // nature (external processors) is descended into like any directory.
-            if is_project && super::edt_root_nature(&head).is_some() {
-                is_root = true;
-                for parts in [&EDT_CONFIGURATION_MDO[..], &EDT_MANIFEST[..]] {
-                    let extra = parts.iter().fold(dir.clone(), |p, part| p.join(part));
-                    read(fs, &extra, limits, &mut files_left, &mut listing);
-                }
+                is_root |= probe_edt(&dir, &mut head);
+            } else if let Some(stem) = xml_stem(name).filter(|s| subdirs.contains(s))
+                && prune_xml(head(&dir.join(name)).as_deref())
+            {
+                object_dirs.insert(stem);
             }
         }
         if !is_root && depth < limits.max_depth {
             for entry in entries.iter().filter(|e| e.is_dir) {
-                if skipped(&entry.name) || object_dirs.contains(&entry.name) {
+                if skipped(&entry.name) || object_dirs.contains(entry.name.as_str()) {
                     continue;
                 }
                 queue.push_back((dir.join(&entry.name), depth + 1));
@@ -213,6 +199,35 @@ pub fn probe(fs: &mut dyn ProbeFs, limits: &ProbeLimits) -> Listing {
         listing.dirs.push(ListedDir { path: dir, entries });
     }
     listing
+}
+
+/// Descend into EDT projects of other natures (external processors).
+fn probe_edt(dir: &Path, head: &mut impl FnMut(&Path) -> Option<Vec<u8>>) -> bool {
+    let project = head(&dir.join(EDT_PROJECT_FILE));
+    if project
+        .as_deref()
+        .and_then(super::edt_root_nature)
+        .is_none()
+    {
+        return false;
+    }
+    for parts in [&EDT_CONFIGURATION_MDO[..], &EDT_MANIFEST[..]] {
+        let extra = parts.iter().fold(dir.to_path_buf(), |p, part| p.join(part));
+        head(&extra);
+    }
+    true
+}
+
+/// Prune for any metadata class. If the file was unreadable or the file budget ran out,
+/// keep the name-based cutoff so a large dump cannot exhaust the directory budget.
+fn prune_xml(head: Option<&[u8]>) -> bool {
+    let Some(head) = head else { return true };
+    let mut metadata = false;
+    let _ = scan(&String::from_utf8_lossy(head), |node| {
+        metadata = matches!(node, XmlNode::Start { path: [root], .. } if root == "MetaDataObject");
+        ControlFlow::Break(())
+    });
+    metadata
 }
 
 /// Reads the head of `path` into the listing if the file budget allows; returns a copy.

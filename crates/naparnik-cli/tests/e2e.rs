@@ -678,6 +678,33 @@ fn assert_empty_login(sb: &Sandbox, mut cmd: Command) {
 }
 
 #[test]
+fn doctor_reports_a_bad_journal_without_printing_its_contents() {
+    let sb = Sandbox::new();
+    let id = "20261001T100000Z-aaaaaa";
+    let path = old_journal(&sb, "https://example.org", id, 1, None);
+    let header = r#"{"type":"session_meta","version":"private journal text"}"#;
+    std::fs::write(&path, header).unwrap();
+    let server = MockServer::start();
+    expect_budget(&server);
+    for args in [&["doctor"][..], &["doctor", "--offline"][..]] {
+        let result = run(sb.command(Some(&server.url()), true), args);
+        assert_eq!(result.code, Some(1), "{}", result.stdout);
+        let mut warnings = result
+            .stdout
+            .lines()
+            .filter(|line| line.contains("Очистка сессий"));
+        let line = warnings
+            .next()
+            .unwrap_or_else(|| panic!("{}", result.stdout));
+        assert!(line.contains(id) && line.contains("заголовка"), "{line}");
+        assert!(warnings.next().is_none());
+        assert!(!result.stdout.contains("private journal text"));
+    }
+    server.verify();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), header);
+}
+
+#[test]
 fn doctor_reports_key_source_and_reachability() {
     let sb = Sandbox::new();
     let server = MockServer::start();
@@ -2723,6 +2750,79 @@ fn old_journal(
     path
 }
 
+#[cfg(unix)]
+fn with_unreadable_month(test: impl FnOnce(&Sandbox, &MockServer)) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new();
+    let month = sb.tmp.path().join("data/sessions/2000/01");
+    fs::create_dir_all(&month).unwrap();
+    let permissions = fs::metadata(&month).unwrap().permissions();
+    fs::set_permissions(&month, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&month).is_err() {
+        test(&sb, &MockServer::start());
+    }
+    fs::set_permissions(&month, permissions).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn retention_keeps_the_expired_journal_when_a_month_is_unreadable() {
+    with_unreadable_month(|sb, server| {
+        let id = "20261001T100000Z-aaaaaa";
+        let path = old_journal(sb, &server.url(), id, 40, Some("old-conversation"));
+        exec_once(sb, server, &[], false);
+        assert!(path.exists());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_delete_keeps_all_files_when_a_month_is_unreadable() {
+    with_unreadable_month(|sb, server| {
+        let id = "20261001T100000Z-aaaaaa";
+        let url = server.url();
+        let path = old_journal(sb, &url, id, 1, Some(CONV));
+        let copies = path.with_extension("files");
+        let patches = sb.tmp.path().join("data/agents").join(id);
+        for dir in [&copies, &patches] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("one"), "saved").unwrap();
+        }
+        let r = sessions_cmd(sb, &url, &["delete", id, "--yes"]);
+        assert_eq!(r.code, Some(1), "{}", r.stdout);
+        assert!(r.stderr.contains("ничего не удалено"), "{}", r.stderr);
+        let month = sb.tmp.path().join("data/sessions/2000/01");
+        let cause = std::fs::read_dir(&month).unwrap_err().to_string();
+        for detail in [month.display().to_string(), cause] {
+            assert!(r.stderr.contains(&detail), "{}", r.stderr);
+        }
+        assert!(server.received().is_empty());
+        assert!(path.exists());
+        for dir in [copies, patches] {
+            assert_eq!(std::fs::read(dir.join("one")).unwrap(), b"saved");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_explains_why_it_kept_an_unchecked_conversation() {
+    for option in ["--ephemeral", "--no-session"] {
+        with_unreadable_month(|sb, server| {
+            let r = exec_once(sb, server, &[option], false);
+            assert!(
+                r.stderr.contains("Не удалось проверить другие сессии"),
+                "{}",
+                r.stderr
+            );
+            assert!(r.stderr.contains(CONV), "{}", r.stderr);
+            assert!(!r.stderr.contains("общий с другой"), "{}", r.stderr);
+        });
+    }
+}
+
 #[test]
 fn old_sessions_are_removed_in_the_background_without_delaying_the_run() {
     const GONE: &str = "aaaaaaaa-0000-0000-0000-000000000001";
@@ -2979,6 +3079,24 @@ fn an_archived_session_is_hidden_kept_by_the_retention_and_brought_back() {
 fn budget_at(used_5h: f64) -> Value {
     json!({"limits": {"sliding_5h": {"used_percent": used_5h, "resets_at": "2026-12-17T20:43:00.252105+00:00"},
                       "weekly": {"used_percent": 3.0, "resets_at": null}}})
+}
+
+#[test]
+fn repl_checks_the_budget_it_just_showed_before_sending_a_message() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::get(&p("/budget")).respond(MockResponse::json(200, &budget_at(98.0))),
+    );
+    let r = run_with_stdin(
+        sb.command(Some(&server.url()), true),
+        &["--no-tui"],
+        "n\n/budget\nПривет\nn\n\n/quit\n",
+    );
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("98 %"), "{}", r.stdout);
+    assert!(r.stderr.contains("лимит почти исчерпан"), "{}", r.stderr);
+    server.verify();
 }
 
 #[test]
@@ -5276,7 +5394,13 @@ fn repl_self_paced_loop_uses_loop_next_and_loop_stop() {
     let sent = server.received()[created_at(&server) + 1].json();
     let content = sent["content"].as_str().unwrap();
     assert!(
-        content.ends_with("проверь сборку\n\n[This task runs in a loop, run 1. Before you end the turn, call loop_next(delay_seconds, reason) to be woken again in delay_seconds seconds (60 to 3600), or loop_stop(reason) to end the loop. If you call neither, the loop stops.]"),
+        content.matches("проверь сборку").count() == 1
+            && content.ends_with(
+                "/loop проверь сборку\n\n[naparnik command]\n\
+                 [This task runs in a loop, run 1. Before you end the turn, call \
+                 loop_next(delay_seconds, reason) to be woken again in delay_seconds seconds (60 to 3600), \
+                 or loop_stop(reason) to end the loop. If you call neither, the loop stops.]"
+            ),
         "{content}"
     );
     let tools = sent["tools"].to_string();
