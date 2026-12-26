@@ -41,7 +41,7 @@ pub(super) async fn with_includes(
         return Ok(overrides);
     };
     let answered = tokio::time::timeout(TIME_LIMIT, answer(git, &mut includes)).await;
-    answered.map_err(|_| timed_out(TIME_LIMIT))??;
+    answered.map_err(|_| timed_out(crate::text::INCLUDE_TIMEOUT, TIME_LIMIT))??;
     let overrides = options_for(&[listed, includes.settings()].concat())?;
     let list = git.settings(&overrides).await?;
     let known = includes.check(listing(&list)?);

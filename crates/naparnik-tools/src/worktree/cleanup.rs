@@ -95,7 +95,7 @@ async fn run(job: Job, refusal: Error, cancel: &CancellationToken) -> Result<()>
         biased;
         () = cancel.cancelled() => Err(Error::Cancelled),
         result = tokio::time::timeout(LIMIT, work) =>
-            result.map_err(|_| Error::Timeout(LIMIT))?,
+            result.map_err(|_| Error::RemovalTimeout(LIMIT))?,
     }
 }
 

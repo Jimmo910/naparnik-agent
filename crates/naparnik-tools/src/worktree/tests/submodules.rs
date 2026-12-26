@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! A change of a submodule is left out of the patch and named; everything else arrives.
 use super::{Error, Path, PathBuf, Repo, Worktree, apply, finish, fs, git, remove};
-use crate::worktree::submodules::naming_nested;
+use crate::worktree::staging::refusal;
 
 const LIST: &str = ".gitmodules";
 
@@ -128,7 +128,7 @@ async fn a_nested_repository_without_a_commit_is_named() {
         let refused = finish(&wt, &repo.token).await.map(|_| ());
         let is_named = matches!(
             &refused,
-            Err(Error::Nested(it)) if it.shown == ["новый dir/inner"] && it.more == 0
+            Err(Error::Staging(it)) if it.nested.shown == ["новый dir/inner"] && it.nested.more == 0
         );
         assert!(is_named, "{refused:?}");
         assert_eq!(fs::read(dir.join("work")).unwrap(), b"agent\n");
@@ -156,15 +156,17 @@ async fn all_nested_repositories_without_a_commit_are_named_at_once() {
             fs::write(dir.join("work"), "agent\n").unwrap();
         }
         let error = finish(&wt, &repo.token).await.map(|_| ()).unwrap_err();
-        let Error::Nested(nested) = &error else {
+        let Error::Staging(problem) = &error else {
             panic!("{error:?}");
         };
+        let nested = &problem.nested;
         let shown = count.min(10);
         assert_eq!(nested.shown, names[..shown]);
         assert_eq!(nested.more, count - shown);
         // The text for the model has them too.
         let said = error.to_string();
-        assert!(said.contains(&names[..shown].join(", ")), "{said}");
+        let quoted = format!("\"{}\"", names[..shown].join("\", \""));
+        assert!(said.contains(&quoted), "{said}");
         assert_eq!(said.contains("and 2 more"), count == 12, "{said}");
         remove(&wt, &repo.token).await.unwrap();
     }
@@ -174,7 +176,7 @@ async fn all_nested_repositories_without_a_commit_are_named_at_once() {
 /// causes ahead, and the others counted.
 #[test]
 fn a_long_error_of_git_add_is_cut_short() {
-    let said = |lines: &[String]| match naming_nested(Error::Git(lines.join("\n"))) {
+    let said = |lines: &[String]| match refusal(&lines.join("\n"), b"") {
         Error::Git(message) => message,
         other => panic!("{other:?}"),
     };
@@ -185,6 +187,149 @@ fn a_long_error_of_git_add_is_cut_short() {
     assert_eq!(said(&lines), format!("{first_errors}\n... more lines: 5"));
     // A short one stays as it is.
     assert_eq!(said(&lines[..10]), lines[..10].join("\n"));
+}
+
+#[test]
+fn only_errors_accompany_directory_names() {
+    let other = |text: &str| {
+        let Error::Staging(details) = refusal(text, b"inner/\0") else {
+            panic!("expected a staging error");
+        };
+        assert_eq!(details.nested.shown, ["inner"]);
+        details.other
+    };
+    let mut text = "warning: in the working copy of 'work', LF will be replaced by CRLF \
+                    the next time Git touches it\n"
+        .repeat(12);
+    text.push_str("error: 'inner/' does not have a commit checked out\n");
+    text.push_str("hint: Use git submodule add\n");
+    assert!(other(&text).is_empty());
+    let error = "error: open(\"work\"): Permission denied";
+    text.push_str(error);
+    assert_eq!(other(&text), error);
+    text.push_str(&"\nfatal: cannot index file".repeat(10));
+    assert!(other(&text).ends_with("\n... more lines: 1"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_git_cannot_read_keeps_the_work_in_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let dir = wt.root().join("new work");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("one"), "agent\n").unwrap();
+    let allow = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o100);
+    let denied = fs::read_dir(&dir).is_err();
+    let result = finish(&wt, &repo.token).await.map(|_| ());
+    allow(0o700);
+    if denied {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("\"new work\""), "{error}");
+    }
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(patch.files[0].path, "new work/one");
+    remove(&wt, &repo.token).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ignored_unreadable_directory_does_not_block_the_patch() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    // The project's .gitignore contains *.skip.
+    let cache = wt.root().join("cache.skip");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("entry"), "cached\n").unwrap();
+    fs::write(wt.root().join("work"), "agent\n").unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = finish(&wt, &repo.token).await;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let patch = result.unwrap();
+    assert_eq!(patch.files.len(), 1);
+    assert_eq!(patch.files[0].path, "work");
+    remove(&wt, &repo.token).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn names_come_from_git_even_when_the_diagnostic_loses_characters() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let names = ["a, b", "line\nbreak", "odd\x01name", "quote\"here"];
+    for name in names {
+        let dir = wt.root().join(name);
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+    }
+    let error = finish(&wt, &repo.token).await.map(|_| ()).unwrap_err();
+    let Error::Staging(problem) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(problem.nested.shown, names);
+    for name in names {
+        assert!(error.to_string().contains(&format!("{name:?}")), "{error}");
+    }
+    remove(&wt, &repo.token).await.unwrap();
+}
+
+#[test]
+fn other_errors_survive_even_after_many_nested_repositories() {
+    let mut errors = String::new();
+    let mut paths = String::new();
+    for i in 0..12 {
+        errors.push_str(&format!(
+            "error: 'dir{i}/' does not have a commit checked out\n"
+        ));
+        paths.push_str(&format!("dir{i}/\0"));
+    }
+    errors.push_str("error: open(\"work\"): Permission denied\nfatal: cannot index work\n");
+    let error = refusal(&errors, paths.as_bytes());
+    let message = error.to_string();
+    for part in [
+        "\"dir0\"",
+        "and 2 more",
+        "Permission denied",
+        "cannot index work",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("dir11"), "{message}");
+}
+
+#[test]
+fn a_line_in_a_name_cannot_add_another_repository_to_the_report() {
+    let path = "first\nerror: 'other/' does not have a commit checked out\nlast";
+    let message = format!("error: '{path}/' does not have a commit checked out\n");
+    let paths = format!("{path}/\0");
+    let Error::Staging(details) = refusal(&message, paths.as_bytes()) else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.nested.shown, [path]);
+    assert_eq!(details.nested.more, 0);
+    assert!(details.other.is_empty());
+}
+
+#[test]
+fn a_multiline_warning_and_an_error_keep_both_paths() {
+    let message = "warning: could not open directory 'one\ntwo/': Permission denied\n\
+                   error: 'inner/' does not have a commit checked out\n";
+    let Error::Staging(details) = refusal(message, b"inner/\0") else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.unreadable.shown, ["one\ntwo"]);
+    assert_eq!(details.nested.shown, ["inner"]);
+}
+
+#[test]
+fn an_ambiguous_diagnostic_does_not_identify_a_repository() {
+    let message = "error: 'amb?/' does not have a commit checked out\n";
+    let error = refusal(message, b"amb?/\0amb\x01/\0");
+    assert!(!error.to_string().contains("\"amb?\""));
+    assert!(!error.to_string().contains("\"amb\\u{1}\""));
 }
 
 /// With this setting Git shows no change of the submodule at all.

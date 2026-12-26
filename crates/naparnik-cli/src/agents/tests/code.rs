@@ -302,6 +302,28 @@ async fn an_agent_that_changed_nothing_has_no_patch() {
 }
 
 #[tokio::test]
+async fn a_failed_agent_and_its_unsaved_patch_share_the_first_line() {
+    let work = calls(vec![command("g1", "git init -q inner")]);
+    let fake = one_coder(vec![work, Reply::Fail], vec![say("Итог.")]);
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    let events = session.turn().await;
+    let failed = result(&session);
+    assert_eq!(failed.status, ToolStatus::Error);
+    let model = text_of(&failed);
+    assert!(model.contains("could NOT be saved"), "{model}");
+    assert!(model.contains("\"inner\""), "{model}");
+    let screen = events.iter().find_map(|event| match event {
+        Event::ToolCallFinished { output_preview, .. } if output_preview.contains("сбой") => {
+            Some(first_line(output_preview))
+        }
+        _ => None,
+    });
+    let line = screen.unwrap();
+    assert!(line.contains("патч не сохранён"), "{line}");
+    assert!(line.contains("\"inner\""), "{line}");
+}
+
+#[tokio::test]
 async fn a_failed_or_interrupted_agent_leaves_a_partial_patch_and_no_copy() {
     let work = || calls(vec![write("w1", "src/new.rs", "half\n")]);
     let fake = one_coder(vec![work(), Reply::Fail], vec![say("Итог.")]);
@@ -751,8 +773,32 @@ fn removal_commands(path: &str) -> (String, String) {
             format!("{command} <directory>"),
         )
     } else {
-        let quoted = format!("{command} \"{path}\"");
+        let quoted = if cfg!(windows) {
+            format!("{command} \"{path}\"")
+        } else {
+            format!("{command} '{}'", path.replace('\'', r"'\''"))
+        };
         (quoted.clone(), quoted)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_commands_quote_the_directory_like_safe_directory() {
+    let path = "work/it's $mine\x60";
+    let copy = Path::new(path);
+    let project = store::Project::Unknown;
+    let argument = "'work/it'\\''s $mine\x60'";
+    assert!(crate::text::git_untrusted(copy).ends_with(argument));
+    let registration = Error::Registration(std::io::Error::other("busy"));
+    let unlock = text::copy_left(copy, &registration, &project);
+    assert!(unlock.contains(&format!("git worktree unlock {argument}")));
+    for message in [
+        text::unsaved(copy, &project),
+        model_text::patch_failed("busy", copy, &project),
+    ] {
+        let remove = format!("git worktree remove --force --force {argument}");
+        assert!(message.contains(&remove), "{message}");
     }
 }
 
@@ -773,6 +819,16 @@ fn a_copy_timeout_has_separate_screen_and_model_texts() {
         screen.ends_with("git не завершил работу за 120 с"),
         "{screen}"
     );
+}
+
+#[test]
+fn slow_includes_are_not_a_request_for_a_commit() {
+    let result = tool::no_copy(&Error::IncludeTimeout(Duration::from_secs(3)));
+    assert!(result.text.contains("included"), "{result:?}");
+    assert!(result.text.contains("3 seconds"), "{result:?}");
+    assert!(!result.text.contains("git init"));
+    let screen = result.display.unwrap();
+    assert!(screen.contains("подключённые файлы настроек git за 3 с"));
 }
 
 #[cfg(windows)]
@@ -804,6 +860,11 @@ fn windows_agent_advice_keeps_the_directory_out_of_commands() {
     assert!(model.contains("git worktree remove --force --force <directory>"));
     let note = format!("The directory for the command: {path}. ");
     assert!(model.contains(&note), "{model}");
+    let root = Path::new(r"C:\");
+    let screen = text::unsaved(root, &project);
+    assert!(screen.ends_with("--force <каталог>"), "{screen}");
+    let model = model_text::patch_failed("busy", root, &project);
+    assert!(model.contains("--force <directory>"), "{model}");
 }
 
 /// Asking the user about an agent that cannot start would only waste the answer.
