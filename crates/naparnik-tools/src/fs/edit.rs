@@ -155,7 +155,7 @@ fn write_and_track(
     ctx.sandbox.files_changed();
     let meta = fs::metadata(canonical).map_err(|e| model_text::io_failed(path, &e))?;
     ctx.read_tracker
-        .record(canonical, ReadRecord::new(&meta, &bytes, form));
+        .record_write(canonical, ReadRecord::new(&meta, &bytes, form));
     Ok(())
 }
 

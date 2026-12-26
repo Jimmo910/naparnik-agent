@@ -105,8 +105,10 @@ pub(crate) const RULE_UNBALANCED: &str =
 pub(crate) const RULE_EMPTY_PATTERN: &str = "пустой образец в скобках правила";
 // Engine (`engine.rs`, `refusal.rs`): how refused and closed calls look on the screen (the model
 // gets the English texts of `model_text.rs`) and notices for the user.
+// Keep INTERRUPTED, NOT_STARTED and CLOSED_BEFORE_INPUT distinct and stable for journal replay.
 pub(crate) const INTERRUPTED: &str = "Прервано пользователем";
 pub(crate) const NOT_STARTED: &str = "Ход прерван до запуска инструмента";
+pub(crate) const APPROVAL_REFUSED: &str = "Сервис отклонил разрешение на вызов инструмента";
 pub(crate) const NON_INTERACTIVE: &str = "запуск без интерфейса: действие не разрешено режимом";
 pub(crate) const USER_DENIED: &str = "Пользователь отказал в выполнении этого вызова";
 pub(crate) const CLOSED_BEFORE_INPUT: &str =
