@@ -155,6 +155,40 @@ async fn delete_conversation() {
 }
 
 #[tokio::test]
+async fn delete_requires_a_success_status() {
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::delete(&path(&format!("/conversations/{C}")))
+            .respond(MockResponse::empty(300)),
+    );
+    let (client, _) = client(&server);
+    let err = client.delete_conversation(C).await.unwrap_err();
+    assert_eq!(err.status(), Some(300));
+    server.verify();
+}
+
+#[tokio::test]
+async fn delete_reports_the_redirect_without_following_it() {
+    let server = MockServer::start();
+    let other = "00000000-0000-4000-8000-000000000a02";
+    let target = path(&format!("/conversations/{other}"));
+    server
+        .expect_request(
+            Expectation::delete(&path(&format!("/conversations/{C}")))
+                .respond(MockResponse::empty(302).header("Location", &target)),
+        )
+        .expect_request(Expectation::delete(&target).respond(MockResponse::empty(200)));
+    let (client, _) = client(&server);
+    let result = client.delete_conversation(C).await;
+    let requests = server.received();
+    let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["DELETE"]);
+    assert_eq!(result.unwrap_err().status(), Some(302));
+    client.delete_conversation(other).await.unwrap();
+    server.verify();
+}
+
+#[tokio::test]
 async fn titles() {
     let server = MockServer::start();
     server
@@ -367,13 +401,58 @@ async fn send_tool_results() {
 }
 
 #[tokio::test]
+async fn tool_results_are_sent_once_on_server_error_or_disconnect() {
+    let server = MockServer::start();
+    let post = || Expectation::post(&path(&format!("/conversations/{C}/messages")));
+    server
+        .expect_request(post().respond(MockResponse::text(503, "busy").abort_after_body()))
+        .expect_request(post().respond(MockResponse::disconnect()));
+    let (client, sleeps) = client(&server);
+    let message = OutgoingMessage::tool_results(
+        "a1",
+        vec![ToolContent {
+            tool_call_id: "chatcmpl-tool-0000000000000a01".into(),
+            status: ToolStatus::Ok,
+            content: Some("done".into()),
+        }],
+    );
+    let err = client.send_message(C, &message).await.err().unwrap();
+    assert_eq!(err.status(), Some(503));
+    assert_eq!(server.received().len(), 1);
+    let err = client.send_message(C, &message).await.err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::Network);
+    assert!(sleeps.lock().unwrap().is_empty());
+    server.verify();
+}
+
+#[tokio::test]
 async fn error_packet_inside_the_stream_ends_it() {
+    let err = stream_error("llm", "LLM недоступна").await;
+    assert_eq!(err.kind(), ErrorKind::Server);
+    assert_eq!(
+        err,
+        ApiError::Stream {
+            error_type: Some("llm".into()),
+            message: "LLM недоступна".into()
+        }
+    );
+    let err = stream_error(FAKE_KEY, &format!("detail {FAKE_KEY}")).await;
+    assert_eq!(
+        err,
+        ApiError::Stream {
+            error_type: Some("***".into()),
+            message: "detail ***".into()
+        }
+    );
+}
+
+async fn stream_error(error_type: &str, message: &str) -> ApiError {
     let server = MockServer::start();
     let body = SseBuilder::new()
         .user_echo("u1", None)
         .assistant_start("a1", "u1")
         .text("a1", "Нач")
-        .error("llm", "LLM недоступна")
+        .error(error_type, message)
         .text("a1", "this must not be delivered")
         .build();
     server.expect_request(
@@ -390,15 +469,33 @@ async fn error_packet_inside_the_stream_ends_it() {
     .await;
     assert_eq!(items.len(), 4, "{items:?}");
     assert!(items[..3].iter().all(Result::is_ok));
-    let err = items[3].as_ref().unwrap_err();
-    assert_eq!(
-        err,
-        &ApiError::Stream {
-            error_type: Some("llm".into()),
-            message: "LLM недоступна".into()
-        }
+    server.verify();
+    items.into_iter().next_back().unwrap().unwrap_err()
+}
+
+#[tokio::test]
+async fn empty_tool_calls_string_keeps_the_final_message() {
+    let server = MockServer::start();
+    let body = SseBuilder::new()
+        .assistant_start("a1", "u1")
+        .packet(&json!({
+            "uuid": "a1", "role": "assistant", "finished": true,
+            "content": {"content": "ok"}, "content_delta": {"tool_calls": ""},
+            "details": {"finish_reason": "stop"}
+        }))
+        .build();
+    server.expect_request(
+        Expectation::post(&path(&format!("/conversations/{C}/messages")))
+            .respond(MockResponse::sse(body)),
     );
-    assert_eq!(err.kind(), ErrorKind::Server);
+    let (client, _) = client(&server);
+    let message = OutgoingMessage::user(None, "q", vec![]);
+    let events = collect(client.send_message(C, &message).await.unwrap()).await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(StreamEvent::AssistantStarted { .. }), Ok(StreamEvent::AssistantMessage(m))]
+            if m.text == "ok" && m.tool_calls.is_empty()
+    ));
     server.verify();
 }
 
@@ -408,6 +505,7 @@ async fn a_bad_packet_does_not_end_the_stream() {
     let body = SseBuilder::new()
         .user_echo("u1", None)
         .raw("data: {not json}\n\n")
+        .packet(&json!({"finished": FAKE_KEY}))
         .assistant_start("a1", "u1")
         .assistant_final("a1", "u1", "ok", &[], "stop", Some("ok"))
         .build();
@@ -427,6 +525,9 @@ async fn a_bad_packet_does_not_end_the_stream() {
         matches!(items[1], Err(ApiError::Decode { .. })),
         "{items:?}"
     );
+    let err = items[2].as_ref().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Decode);
+    assert!(!err.to_string().contains(FAKE_KEY));
     assert!(
         matches!(items.last(), Some(Ok(StreamEvent::AssistantMessage(_)))),
         "{items:?}"
@@ -590,6 +691,20 @@ async fn http_error_before_the_stream_comes_from_the_call() {
 }
 
 #[tokio::test]
+async fn message_redirect_is_an_http_error_before_the_stream() {
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&path(&format!("/conversations/{C}/messages")))
+            .respond(MockResponse::empty(300)),
+    );
+    let (client, _) = client(&server);
+    let message = OutgoingMessage::user(None, "q", vec![]);
+    let err = client.send_message(C, &message).await.err().unwrap();
+    assert_eq!(err.status(), Some(300));
+    server.verify();
+}
+
+#[tokio::test]
 async fn unauthorized_is_not_retried() {
     let server = MockServer::start();
     server.expect_request(
@@ -621,15 +736,57 @@ async fn a_key_repeated_by_the_server_is_hidden() {
     server.expect_request(
         Expectation::get(&path("/budget")).respond(MockResponse::api_error(
             401,
-            "invalid_token",
+            FAKE_KEY,
             json!(format!("Invalid token: {FAKE_KEY}")),
         )),
     );
     let (client, _) = client(&server);
     let err = client.budget().await.unwrap_err();
+    assert_eq!(err.error_type(), Some("***"));
     let shown = err.to_string();
     assert!(!shown.contains(FAKE_KEY), "{shown}");
     assert!(shown.contains("Invalid token: ***"), "{shown}");
+    server.verify();
+}
+
+#[tokio::test]
+async fn plain_text_http_error_has_a_redacted_summary() {
+    let server = MockServer::start();
+    let prefix = "x".repeat(295);
+    server.expect_request(
+        Expectation::post(&path("/conversations"))
+            .respond(MockResponse::text(502, &format!("{prefix}{FAKE_KEY} tail"))),
+    );
+    let (client, sleeps) = client(&server);
+    let err = client
+        .create_conversation(&ConversationParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ApiError::Http {
+            status: 502,
+            error_type: None,
+            message: format!("{prefix}*** t…"),
+        }
+    );
+    assert!(sleeps.lock().unwrap().is_empty());
+    server.verify();
+}
+
+#[tokio::test]
+async fn budget_decode_error_uses_redacted_text() {
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::get(&path("/budget")).respond(MockResponse::json(
+            200,
+            &json!({"limits": {"weekly": {"used_percent": FAKE_KEY}}}),
+        )),
+    );
+    let (client, _) = client(&server);
+    let err = client.budget().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Decode);
+    assert!(!err.to_string().contains(FAKE_KEY));
     server.verify();
 }
 
@@ -1173,9 +1330,13 @@ async fn post_is_not_repeated_after_5xx_timeout_or_a_broken_connection() {
 async fn post_is_repeated_on_429() {
     let server = MockServer::start();
     server
-        .expect_request(Expectation::post(&path("/conversations")).respond(
-            MockResponse::api_error(429, "rate_limit_exceeded", json!("slow down")),
-        ))
+        .expect_request(
+            Expectation::post(&path("/conversations")).respond(
+                MockResponse::api_error(429, "rate_limit_exceeded", json!("slow down"))
+                    .header("Retry-After", "20")
+                    .abort_after_body(),
+            ),
+        )
         .expect_request(
             Expectation::post(&path("/conversations"))
                 .respond(MockResponse::json(200, &json!({"uuid": C}))),
@@ -1189,7 +1350,29 @@ async fn post_is_repeated_on_429() {
             .uuid,
         C
     );
-    assert_eq!(sleeps.lock().unwrap().len(), 1);
+    assert_eq!(*sleeps.lock().unwrap(), [Duration::from_secs(20)]);
+    assert_eq!(server.received().len(), 2);
+    server.verify();
+}
+
+#[tokio::test]
+async fn broken_post_body_preserves_error_status_and_requires_a_complete_success() {
+    let server = MockServer::start();
+    for status in [402, 503, 200] {
+        server.expect_request(
+            Expectation::post(&path("/conversations"))
+                .respond(MockResponse::json(status, &json!({"uuid": C})).abort_after_body()),
+        );
+    }
+    let (client, sleeps) = client(&server);
+    let params = ConversationParams::default();
+    for status in [402, 503] {
+        let err = client.create_conversation(&params).await.unwrap_err();
+        assert_eq!(err.status(), Some(status));
+    }
+    let err = client.create_conversation(&params).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Network);
+    assert!(sleeps.lock().unwrap().is_empty());
     server.verify();
 }
 
