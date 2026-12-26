@@ -891,9 +891,7 @@ impl SandboxBackend for NamedSeatbelt {
     }
 }
 
-/// Under Seatbelt a denial that names `HEAD` or `.git` gets the hint which git commands
-/// work in the sandbox and which (those that move `HEAD`) need `unsandboxed: true`; any other
-/// denial the plain hint.
+/// Git errors under Seatbelt get the list of commands that need `unsandboxed: true`.
 #[test]
 fn denial_hint_for_git_under_seatbelt() {
     let sandbox = new_sandbox(
@@ -905,6 +903,11 @@ fn denial_hint_for_git_under_seatbelt() {
         "error: unable to write symref for HEAD: Operation not permitted\nfatal: unable to update \
          HEAD",
         "error: could not write config file .git/config: Operation not permitted",
+        "rm: .git/hooks/pre-commit: Operation not permitted",
+        "mv: rename .git to backup: Operation not permitted",
+        "rmdir: 'repo/.git': Operation not permitted",
+        "rm: \"repo/HEAD\": Permission denied",
+        "mv: renamed output\nfatal: unable to update HEAD: Permission denied",
     ] {
         let hint = sandbox.denial_hint(refused, true).unwrap();
         for name in [
@@ -920,6 +923,7 @@ fn denial_hint_for_git_under_seatbelt() {
         }
         let quiet = sandbox.denial_hint(refused, false).unwrap();
         assert!(quiet.contains("Confirmations are off"), "{quiet}");
+        assert!(quiet.contains("git checkout"), "{quiet}");
     }
     assert_eq!(
         sandbox.denial_hint("cat: .env: Operation not permitted", true),
@@ -934,9 +938,21 @@ fn seatbelt_hint_explains_directory_moves() {
         SandboxPolicy::default(),
         Arc::new(NamedSeatbelt),
     );
-    let refused = "mv: rename project to tmp/p: Operation not permitted";
     for asks in [true, false] {
-        let hint = sandbox.denial_hint(refused, asks).unwrap();
+        let hint = model_text::denial_hint_seatbelt(false, asks);
+        for refused in [
+            "mv: rename project to tmp/p: Operation not permitted",
+            "mv: rename docs.gitlab to tmp/p: Operation not permitted",
+            "rmdir: HEAD-office: Operation not permitted",
+            "mkdir: site.github.io/.workmate: Operation not permitted",
+            "ln: docs.gitlab/.workmate: Operation not permitted",
+            "cp: HEAD-office/.workmate: Permission denied",
+            "rm: project/.git/HEAD: Operation not permitted\nrm: project: Operation not permitted",
+            "HEAD is main\nmv: rename project to tmp/p: Operation not permitted",
+        ] {
+            let actual = sandbox.denial_hint(refused, asks).unwrap();
+            assert_eq!(actual, hint, "{refused}");
+        }
         assert!(
             hint.contains("The project directory, added directories"),
             "{hint}"
@@ -946,6 +962,10 @@ fn seatbelt_hint_explains_directory_moves() {
             "{hint}"
         );
         assert!(hint.contains("unsandboxed: true"), "{hint}");
+        assert!(hint.contains("cannot create .workmate"), "{hint}");
+        assert!(hint.contains("write_file"), "{hint}");
+        assert!(hint.contains(".workmate/WORKMATE.md"), "{hint}");
+        assert!(!hint.contains("git checkout"), "{hint}");
         assert_eq!(hint.contains("Confirmations are off"), !asks);
     }
 }
@@ -1255,6 +1275,35 @@ fn guards_setting_parent(profile: &seatbelt::Profile, dir: &Path) -> bool {
                     && line.contains(&format!("(literal (param \"{key}\"))"))
             })
     })
+}
+
+#[cfg(unix)]
+#[test]
+fn seatbelt_reserves_the_settings_directory_names() {
+    let s = sample();
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    let added = s.base.join("lib");
+    let restricted = policy.temp_dir.join("work");
+    fs::create_dir_all(&added).unwrap();
+    fs::create_dir_all(&restricted).unwrap();
+    policy.add_root(&added, None);
+    policy.restrict_added(&restricted);
+    let profile = seatbelt::profile(&policy).unwrap();
+    let reserved: Vec<_> = profile
+        .params
+        .iter()
+        .filter(|(key, _)| {
+            profile.text.lines().any(|line| {
+                line.starts_with("(deny file-write-create ")
+                    && line.contains(&format!("(literal (param \"{key}\"))"))
+            })
+        })
+        .map(|(_, path)| PathBuf::from(path))
+        .collect();
+    assert_eq!(
+        reserved,
+        [&s.project, &added, &restricted].map(|root| root.join(".workmate"))
+    );
 }
 
 #[cfg(unix)]

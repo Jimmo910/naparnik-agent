@@ -769,8 +769,8 @@ impl CommandSandbox {
     /// sandbox denial ([`DENIAL_MARKERS`] and the backend's own). `asks`: an unsandboxed call is
     /// put to the user (false while confirmations are off). Under bwrap, which makes an existing
     /// .git read-only as a whole, output that names `.git` gets the hint that git commands which
-    /// write the repository need `unsandboxed: true`; under Seatbelt output that names `.git` or
-    /// `HEAD` gets the hint which git commands work and which (those that move `HEAD`) need it.
+    /// write the repository need `unsandboxed: true`. Seatbelt explains the directory rules or,
+    /// for git errors, which commands need to run without the sandbox.
     pub fn denial_hint(&self, output: &str, asks: bool) -> Option<String> {
         let denied = DENIAL_MARKERS
             .iter()
@@ -782,8 +782,7 @@ impl CommandSandbox {
             if self.writes_only() {
                 windows::denial_hint(output, asks)
             } else if name == seatbelt::NAME {
-                let head = output.contains(".git") || output.contains("HEAD");
-                model_text::denial_hint_seatbelt(head, asks)
+                model_text::denial_hint_seatbelt(seatbelt::git_denial(output), asks)
             } else {
                 model_text::denial_hint(git, asks)
             }
