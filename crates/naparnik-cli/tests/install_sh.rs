@@ -1059,7 +1059,7 @@ fn install_ps1_replaces_a_running_copy_by_renaming_it() {
         .expect("the new copy is not moved in");
     assert!(aside < put, "the old copy must go aside first");
     assert!(joined.contains("Remove-OldCopy"));
-    assert!(joined.contains("$(Get-BusyHint) Затем запустите install.ps1 ещё раз."));
+    assert!(joined.contains("$(Get-BusyHint) Запустите install.ps1 ещё раз чуть позже."));
     assert!(
         text.contains("Другая программа открыла файл и не даёт его переименовать или удалить.")
     );

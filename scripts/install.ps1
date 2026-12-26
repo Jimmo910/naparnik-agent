@@ -279,7 +279,7 @@ if ((Test-Path -LiteralPath $dest) -and
             }
         }
         Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
-        Fail "не удалось заменить $dest. $reason $(Get-BusyHint) Затем запустите install.ps1 ещё раз."
+        Fail "не удалось заменить $dest. $reason $(Get-BusyHint) Запустите install.ps1 ещё раз чуть позже."
     }
     Write-Host "Установлено: $dest"
     if (Test-Path -LiteralPath $old) { Remove-OldCopy $old }
