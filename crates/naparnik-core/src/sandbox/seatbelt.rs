@@ -52,6 +52,7 @@
 //!   time is another matter: every command is refused ([`starts`]).
 
 mod heads;
+mod names;
 mod starts;
 
 use std::path::{Path, PathBuf};
@@ -190,7 +191,7 @@ fn regex_fragment(form: &str) -> Result<String, SandboxError> {
                 out.push(c.to_ascii_uppercase());
                 out.push(']');
             }
-            '0'..='9' | '_' | '-' => out.push(c),
+            '0'..='9' | '_' | '-' | '~' => out.push(c),
             '.' => out.push_str("\\."),
             _ => {
                 return Err(SandboxError::Other(format!(
@@ -207,9 +208,9 @@ fn regex_fragment(form: &str) -> Result<String, SandboxError> {
 /// directory on the way (a directory with a secret name is denied whole).
 fn secret_regex(form: SecretName) -> Result<String, SandboxError> {
     let body = match form {
-        SecretName::Exact(t) => regex_fragment(t)?,
-        SecretName::Prefix(t) => format!("{}[^/]*", regex_fragment(t)?),
-        SecretName::Suffix(t) => format!("[^/]*{}", regex_fragment(t)?),
+        SecretName::Exact(t) => names::component(t)?,
+        SecretName::Prefix(t) => format!("{}[^/]*", names::component(t)?),
+        SecretName::Suffix(t) => format!("[^/]*{}", names::component(t)?),
     };
     Ok(format!("#\"/{body}(/|$)\""))
 }
@@ -220,12 +221,12 @@ fn secret_regex(form: SecretName) -> Result<String, SandboxError> {
 /// everything under it, and the directories on the way to a deeper entry (`info`: moved away and
 /// back it would bring a new `attributes` along). Letter case is ignored (APFS folds it).
 fn git_regexes() -> Result<Vec<String>, SandboxError> {
-    let git = regex_fragment(GIT_DIR)?;
+    let git = names::component(GIT_DIR)?;
     let mut out = vec![format!("#\"/{git}$\"")];
     for entry in GIT_WRITE_DENY {
         let parts = entry
             .split('/')
-            .map(regex_fragment)
+            .map(names::component)
             .collect::<Result<Vec<_>, _>>()?;
         for depth in 1..parts.len() {
             out.push(format!("#\"/{git}/{}$\"", parts[..depth].join("/")));
@@ -239,8 +240,9 @@ fn git_regexes() -> Result<Vec<String>, SandboxError> {
 /// may be written anywhere but `.git/logs/HEAD`, and the directories of [`GIT_KEEP_DIRS`] and
 /// those below [`GIT_KEEP_TREES`] in any `.git` cannot be renamed or removed.
 fn head_rules() -> Result<String, SandboxError> {
-    let git = regex_fragment(GIT_DIR)?;
-    let head = regex_fragment(HEAD)?;
+    let git = names::component(GIT_DIR)?;
+    let head = names::component(HEAD)?;
+    let log_git = regex_fragment(GIT_DIR)?;
     let log = HEAD_LOG
         .split('/')
         .map(regex_fragment)
@@ -248,14 +250,14 @@ fn head_rules() -> Result<String, SandboxError> {
         .join("/");
     let mut keep = Vec::new();
     for dir in GIT_KEEP_DIRS {
-        keep.push(format!("#\"/{git}/{}$\"", regex_fragment(dir)?));
+        keep.push(format!("#\"/{git}/{}$\"", names::component(dir)?));
     }
     for dir in GIT_KEEP_TREES {
-        keep.push(format!("#\"/{git}/{}/\"", regex_fragment(dir)?));
+        keep.push(format!("#\"/{git}/{}/\"", names::component(dir)?));
     }
     Ok(format!(
         "(deny file-write* (require-all (regex #\"/{head}$\") \
-         (require-not (regex #\"/{git}/{log}$\"))))\n\
+         (require-not (regex #\"/{log_git}/{log}$\"))))\n\
          (deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex {})))\n",
         keep.join(" ")
     ))
@@ -387,6 +389,7 @@ pub fn profile_with(
             let dirs = filters("literal", PARAM_WRITE_DENY_DIR, &parents, &mut params)?;
             text.push_str(&format!("(deny file-write-unlink{dirs})\n"));
         }
+        names::settings(policy, &mut text, &mut params)?;
     }
     if !policy.git_roots.is_empty() {
         let regexes = git_regexes()?.join(" ");
@@ -705,36 +708,42 @@ mod tests {
         (allow file-write* (subpath (param \"WRITE_ROOT_0\")) (subpath (param \"WRITE_ROOT_1\")))\n";
 
     #[cfg(unix)]
-    const DENIES: &str = "(deny file-write* (subpath (param \"WRITE_DENY_0\")))\n\
+    fn denies() -> String {
+        let rules = "(deny file-write* (subpath (param \"WRITE_DENY_0\")))\n\
         (deny file-write-unlink (literal (param \"WRITE_DENY_DIR_0\")))\n\
-        (deny file-write* (regex #\"/\\.[gG][iI][tT]$\" \
-        #\"/\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG]\\.[wW][oO][rR][kK][tT][rR][eE][eE](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[cC][oO][mM][mM][oO][nN][dD][iI][rR](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[hH][oO][oO][kK][sS](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[mM][oO][dD][uU][lL][eE][sS](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[iI][nN][fF][oO]$\" \
-        #\"/\\.[gG][iI][tT]/[iI][nN][fF][oO]/[aA][tT][tT][rR][iI][bB][uU][tT][eE][sS](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[rR][eE][bB][aA][sS][eE]-[mM][eE][rR][gG][eE](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[rR][eE][bB][aA][sS][eE]-[aA][pP][pP][lL][yY](/|$)\" \
-        #\"/\\.[gG][iI][tT]/[sS][eE][qQ][uU][eE][nN][cC][eE][rR](/|$)\"))\n\
-        (deny file-write* (require-all (regex #\"/[hH][eE][aA][dD]$\") \
+        (deny file-write* (require-all (subpath (param \"SETTINGS_ROOT_0\")) \
+        (regex #\"^/[^/]+/[^/]+/`.naparnik`(/|$)\")))\n\
+        (deny file-write* (regex #\"/`.git`$\" \
+        #\"/`.git`/`config`(/|$)\" #\"/`.git`/`config.worktree`(/|$)\" \
+        #\"/`.git`/`commondir`(/|$)\" #\"/`.git`/`hooks`(/|$)\" \
+        #\"/`.git`/`modules`(/|$)\" #\"/`.git`/`worktrees`(/|$)\" \
+        #\"/`.git`/`info`$\" #\"/`.git`/`info`/`attributes`(/|$)\" \
+        #\"/`.git`/`rebase-merge`(/|$)\" #\"/`.git`/`rebase-apply`(/|$)\" \
+        #\"/`.git`/`sequencer`(/|$)\"))\n\
+        (deny file-write* (require-all (regex #\"/`head`$\") \
         (require-not (regex #\"/\\.[gG][iI][tT]/[lL][oO][gG][sS]/[hH][eE][aA][dD]$\"))))\n\
         (deny file-write-unlink (require-all (vnode-type DIRECTORY) \
-        (regex #\"/\\.[gG][iI][tT]/[oO][bB][jJ][eE][cC][tT][sS]$\" \
-        #\"/\\.[gG][iI][tT]/[rR][eE][fF][sS]$\" #\"/\\.[gG][iI][tT]/[lL][oO][gG][sS]$\" \
-        #\"/\\.[gG][iI][tT]/[rR][eE][fF][sS]/\" #\"/\\.[gG][iI][tT]/[lL][oO][gG][sS]/\")))\n\
+        (regex #\"/`.git`/`objects`$\" #\"/`.git`/`refs`$\" #\"/`.git`/`logs`$\" \
+        #\"/`.git`/`refs`/\" #\"/`.git`/`logs`/\")))\n\
         (deny file-read-data file-write* (require-all (require-not (require-any \
         (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") \
         (subpath \"/Library\") (subpath \"/Applications\") (subpath \"/opt\") \
         (subpath \"/private/etc\"))) \
-        (regex #\"/\\.[eE][nN][vV](/|$)\" #\"/\\.[eE][nN][vV]\\.[^/]*(/|$)\" \
-        #\"/[^/]*\\.[pP][eE][mM](/|$)\" #\"/[^/]*\\.[kK][eE][yY](/|$)\" \
-        #\"/[iI][dD]_[rR][sS][aA][^/]*(/|$)\" \
-        #\"/[iI][dD]_[eE][dD]25519[^/]*(/|$)\")))\n\
+        (regex #\"/`.env`(/|$)\" #\"/`.env.`[^/]*(/|$)\" \
+        #\"/[^/]*`.pem`(/|$)\" #\"/[^/]*`.key`(/|$)\" \
+        #\"/`id_rsa`[^/]*(/|$)\" #\"/`id_ed25519`[^/]*(/|$)\")))\n\
         (deny file-read-data file-write* (subpath (param \"READ_DENY_0\")) \
         (subpath (param \"READ_DENY_1\")))\n";
+        let mut out = String::new();
+        for (index, part) in rules.split('`').enumerate() {
+            if index % 2 == 0 {
+                out.push_str(part);
+            } else {
+                out.push_str(&names::component(part).unwrap());
+            }
+        }
+        out
+    }
 
     #[cfg(unix)]
     fn params() -> Vec<(String, String)> {
@@ -744,6 +753,7 @@ mod tests {
             ("WRITE_ROOT_1", "/private/tmp/t"),
             ("WRITE_DENY_0", "/p/proj/.naparnik"),
             ("WRITE_DENY_DIR_0", "/p/proj"),
+            ("SETTINGS_ROOT_0", "/p/proj"),
             ("READ_DENY_0", "/h/.ssh"),
             ("READ_DENY_1", "/h/.netrc"),
         ]
@@ -755,7 +765,7 @@ mod tests {
     #[test]
     fn the_profile_of_a_sample_policy_is_exact() {
         let profile = profile(&sample()).unwrap();
-        assert_eq!(profile.text, format!("{BASE}{DENIES}"));
+        assert_eq!(profile.text, format!("{BASE}{}", denies()));
         assert_eq!(profile.params, params());
     }
 
@@ -842,10 +852,13 @@ mod tests {
             PathBuf::from("/usr/local/cache"),
         ];
         let made = profile(&policy).unwrap();
-        let rule = "(deny file-read-data file-write* (require-all (require-any \
+        let rule = format!(
+            "(deny file-read-data file-write* (require-all (require-any \
             (subpath (param \"WRITE_ROOT_0\")) (subpath (param \"WRITE_ROOT_2\"))) \
-            (regex #\"/\\.[eE][nN][vV](/|$)\"";
-        assert!(made.text.contains(rule), "{}", made.text);
+            (regex {}",
+            secret_regex(SecretName::Exact(".env")).unwrap()
+        );
+        assert!(made.text.contains(&rule), "{}", made.text);
         assert_eq!(made.params[1], ("WRITE_ROOT_0".into(), "/opt/proj".into()));
         assert_eq!(
             made.params[3],
@@ -873,7 +886,7 @@ mod tests {
             \"com.apple.SystemConfiguration.configd\" \"com.apple.dnssd.service\" \
             \"com.apple.networkd\" \"com.apple.ocspd\" \"com.apple.trustd\" \
             \"com.apple.trustd.agent\" \"com.apple.TrustEvaluationAgent\"))\n";
-        assert_eq!(profile.text, format!("{BASE}{network}{DENIES}"));
+        assert_eq!(profile.text, format!("{BASE}{network}{}", denies()));
         assert_eq!(profile.params, params());
     }
 
@@ -885,7 +898,7 @@ mod tests {
         let mut expected = vec![
             SANDBOX_EXEC.to_owned(),
             "-p".to_owned(),
-            format!("{BASE}{DENIES}"),
+            format!("{BASE}{}", denies()),
         ];
         for (k, v) in params() {
             expected.push("-D".to_owned());

@@ -1,33 +1,30 @@
 //! The metadata guard is shared by direct edits, code agents and patch application.
-use super::os_name;
 use crate::config::{PROJECT_DIR, PROJECT_SETTINGS};
+use crate::names::protected_key;
 use std::path::Path;
 
-fn settings<'a>(parts: impl Iterator<Item = &'a str>, windows: bool) -> bool {
+fn metadata<'a>(parts: impl Iterator<Item = &'a str>, include_git: bool) -> bool {
     let Some((dir, file)) = PROJECT_SETTINGS.split_once('/') else {
         return true;
     };
     let mut in_dir = false;
     for part in parts {
-        let name = os_name(part, windows);
-        if name.eq_ignore_ascii_case(PROJECT_DIR) || (in_dir && name.eq_ignore_ascii_case(file)) {
+        let name = protected_key(part);
+        if name == PROJECT_DIR || (in_dir && name == file) || (include_git && name == ".git") {
             return true;
         }
-        in_dir = name.eq_ignore_ascii_case(dir);
+        in_dir = name == dir;
     }
     // Replacing the directory itself could redirect the settings path.
     in_dir
 }
 
 pub(super) fn settings_path(path: &Path) -> bool {
-    settings(path.iter().map(|s| s.to_str().unwrap_or("")), cfg!(windows))
+    metadata(path.iter().map(|s| s.to_str().unwrap_or("")), false)
 }
 
-pub(super) fn is_meta_path(rest: &[String], windows: bool) -> bool {
-    settings(rest.iter().map(String::as_str), windows)
-        || rest
-            .iter()
-            .any(|s| os_name(s, windows).eq_ignore_ascii_case(".git"))
+pub(super) fn is_meta_path(rest: &[String]) -> bool {
+    metadata(rest.iter().map(String::as_str), true)
 }
 
 pub(super) fn prompt<'a>(

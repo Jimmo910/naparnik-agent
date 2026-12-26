@@ -563,11 +563,12 @@ fn read_dir_state(dir: &Path, seen: &mut usize) -> Option<DirState> {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if name.eq_ignore_ascii_case(crate::sandbox::git::GIT_DIR) {
+        let key = crate::names::protected_key(&name);
+        if key == crate::sandbox::git::GIT_DIR {
             state.locations.push(dir.join(entry.file_name()));
         } else if kind.is_dir() {
             state.subdirs.push(dir.join(entry.file_name()));
-        } else if name.eq_ignore_ascii_case(crate::sandbox::git::HEAD) {
+        } else if key == crate::sandbox::git::HEAD {
             has_head = true;
         }
     }

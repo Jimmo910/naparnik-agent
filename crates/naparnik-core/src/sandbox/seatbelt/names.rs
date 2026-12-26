@@ -1,0 +1,104 @@
+//! SBPL patterns for the fixed protected components. Paths supplied by the user are parameters.
+
+use super::{SandboxError, SandboxPolicy, param_value, regex_fragment};
+use crate::names::{HFS_IGNORED, SHORT_NAMES, protected_key};
+use crate::sandbox::PROJECT_WRITE_DENY;
+
+fn letters(form: &str, gap: &str) -> Result<String, SandboxError> {
+    Ok(form
+        .chars()
+        .map(|c| regex_fragment(&c.to_string()))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(gap))
+}
+
+/// Spell out whole UTF-8 sequences as alternatives, including the ligature in `config`.
+fn spelling(form: &str, gap: &str) -> Result<String, SandboxError> {
+    let mut out = letters(form, gap)?;
+    for alternate in ["\u{fb01}", "\u{212a}", "\u{17f}", "\u{131}"] {
+        let key = protected_key(alternate);
+        if form.contains(key.as_ref()) {
+            let plain = letters(&key, gap)?;
+            out = out.replace(&plain, &format!("({plain}|{alternate})"));
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn component(form: &str) -> Result<String, SandboxError> {
+    let ignored = HFS_IGNORED
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join("|");
+    let gap = format!("({ignored})*");
+    let mut body = spelling(form, &gap)?;
+    for &(short, long) in SHORT_NAMES {
+        if form == long || (long == ".env" && form == ".env.") {
+            let mut alias = spelling(short, &gap)?;
+            if form == ".env." {
+                alias.push_str(&gap);
+                alias.push_str("\\.");
+            }
+            body = format!("({body}|{alias})");
+        }
+    }
+    Ok(format!("{gap}{body}({ignored}|[. ])*(:[^/]*)?"))
+}
+
+/// Match just below the specified root. The subpath selects the root, the anchored pattern
+/// counts its components. No character of the root path is part of a regular expression.
+pub(super) fn settings(
+    policy: &SandboxPolicy,
+    text: &mut String,
+    params: &mut Vec<(String, String)>,
+) -> Result<(), SandboxError> {
+    let roots = policy.project_roots().chain(&policy.restricted_roots);
+    for (i, root) in roots.enumerate() {
+        let key = format!("SETTINGS_ROOT_{i}");
+        let depth = "/[^/]+".repeat(root.iter().count().saturating_sub(1));
+        let mut paths = Vec::new();
+        for rel in PROJECT_WRITE_DENY {
+            if !policy.write_deny.contains(&root.join(rel)) {
+                continue;
+            }
+            let mut name = format!("^{depth}");
+            let mut parts = rel.split('/').peekable();
+            while let Some(part) = parts.next() {
+                name.push('/');
+                name.push_str(&component(part)?);
+                if parts.peek().is_some() {
+                    text.push_str(&format!(
+                        "(deny file-write-unlink (require-all (subpath (param \"{key}\")) (regex #\"{name}$\")))\n"
+                    ));
+                }
+            }
+            paths.push(format!("#\"{name}(/|$)\""));
+        }
+        if !paths.is_empty() {
+            let paths = paths.join(" ");
+            text.push_str(&format!(
+                "(deny file-write* (require-all (subpath (param \"{key}\")) (regex {paths})))\n"
+            ));
+            params.push((key, param_value(root)?));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_keep_boundaries_and_use_whole_alternatives() {
+        let key = component(".key").unwrap();
+        assert!(key.contains("([kK]|\u{212a})"));
+        assert!(key.contains("\u{200c}|\u{200d}"));
+        assert!(key.ends_with("|[. ])*(:[^/]*)?"));
+        assert!(component("config").unwrap().contains("|\u{fb01})"));
+        assert!(component("hooks").unwrap().contains("([sS]|\u{17f})"));
+        assert!(component(".git").unwrap().contains('~'));
+        assert!(component("bad/name").is_err());
+    }
+}

@@ -77,7 +77,7 @@ impl PathGuard {
             let Some(rest) = components_under(resolved, root) else {
                 continue;
             };
-            if write && is_meta_path(&rest, cfg!(windows)) {
+            if write && is_meta_path(&rest) {
                 return PathVerdict::ProjectMeta;
             }
             inside = true;
@@ -130,7 +130,7 @@ impl PathGuard {
         // The second name of the whole macOS volume: protected paths are not spelled that way.
         let system = cfg!(target_os = "macos") && real.starts_with("/System");
         system
-            || is_meta_path(&names, cfg!(windows))
+            || is_meta_path(&names)
             || self.check(real, real, false) == PathVerdict::Secret
             || self.protected.iter().chain(closed).any(|place| {
                 let (place, real) = (folded(place), folded(real));

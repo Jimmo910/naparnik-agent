@@ -110,6 +110,22 @@ fn a_new_repository_that_runs_programs_is_blocked() {
     assert_eq!(command(&watch, &policy, || {}), []);
 }
 
+#[test]
+fn the_watch_keeps_the_original_names_of_repository_entries() {
+    let (_tmp, root, policy) = project();
+    let watch = RepoWatch::default();
+    let git = root.join(".g\u{200d}it");
+    let head = root.join("src/HE\u{200c}AD");
+    let events = command(&watch, &policy, || {
+        fs::write(&git, "gitdir: missing\n").unwrap();
+        fs::write(&head, "").unwrap();
+        fs::write(root.join("src/config"), EVIL).unwrap();
+    });
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(root.join(".g\u{200d}it.naparnik-blocked").exists());
+    assert!(root.join("src/HE\u{200c}AD.naparnik-blocked").exists());
+}
+
 /// A `.git` file is read as git reads it (exact `gitdir: `, trailing spaces kept):
 /// a bare repository with a program hidden inside a `.git` directory (the walk does not enter
 /// those) and named by a new `.git` file with a trailing space is found; a new `.git` file that

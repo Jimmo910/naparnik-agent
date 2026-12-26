@@ -6,6 +6,20 @@ use std::fs;
 use super::*;
 use crate::permissions::PathVerdict::{self, Inside, Outside, ProjectMeta, Secret};
 
+#[test]
+fn direct_access_and_walks_compare_protected_components() {
+    let place = place();
+    let root = place.project();
+    let guard = PathGuard::new(&root, &[root.join("keys/secret")]);
+    let walk = guard.walk_check();
+    for path in ["\u{212a}eys/\u{17f}ecret", "keys/SE\u{200c}CRET. /x"] {
+        let path = Path::new(path);
+        assert!(walk(path));
+        assert!(guard.is_protected(path, &root));
+    }
+    assert!(!walk(Path::new("keys/secrets")));
+}
+
 /// Windows opens the same file for them.
 #[test]
 fn a_name_is_taken_as_the_os_takes_it() {

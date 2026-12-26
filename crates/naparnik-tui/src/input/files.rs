@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use ignore::WalkBuilder;
+use naparnik_core::names::protected_key;
 use naparnik_core::permissions::{PathGuard, is_secret_name};
 
 use super::complete::lower;
@@ -60,8 +61,7 @@ fn scan(root: &Path, guard: &PathGuard, cap: usize) -> FileIndex {
         .filter_entry(move |e| {
             let name = e.file_name().to_string_lossy();
             e.depth() == 0
-                || !(name.eq_ignore_ascii_case(".git")
-                    || name.eq_ignore_ascii_case(".naparnik")
+                || !(matches!(protected_key(&name).as_ref(), ".git" | ".naparnik")
                     || e.path().strip_prefix(&base).is_ok_and(&protected))
         })
         .sort_by_file_name(|a, b| a.cmp(b));
@@ -128,6 +128,9 @@ mod tests {
             "notes.md",
             ".git/config",
             ".naparnik/session.json",
+            "nested/.naparni\u{212a}/session.json",
+            "nested/.g\u{200d}it/config",
+            "keys/id_r\u{17f}a",
             "README.md",
         ]);
         fs::write(dir.path().join(".gitignore"), "target/\n*.log\n").unwrap();

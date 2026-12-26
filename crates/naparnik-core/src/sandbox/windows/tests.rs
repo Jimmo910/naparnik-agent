@@ -49,6 +49,21 @@ impl Fixture {
 }
 
 #[test]
+fn plan_keeps_the_spelling_of_git_on_disk() {
+    let f = Fixture::new();
+    let name = "sub/.g\u{200d}it";
+    f.make(&[name], &[]);
+    let git = f.project().join(name);
+    fs::write(git.join("config"), "").unwrap();
+    let plan = f.plan(&f.project(), &[]).unwrap();
+    assert!(
+        plan.protected
+            .contains(&(git.join("config"), Closed::Whole))
+    );
+    assert!(plan.protected.contains(&(git, Closed::Name)));
+}
+
+#[test]
 fn a_root_has_one_sid_of_ours() {
     let (a, b) = (
         root_sid(Path::new("C:\\Work\\A")),
