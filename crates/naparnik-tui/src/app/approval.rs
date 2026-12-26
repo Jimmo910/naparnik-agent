@@ -57,7 +57,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::danger;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::{AgentQuestion, ApprovalKind, Decision, Risk};
-use naparnik_core::server_tools;
 use naparnik_core::user_question::UserQuestion;
 use ratatui::text::{Line, Span};
 
@@ -236,7 +235,7 @@ fn local_only_comment(comment: &str) -> bool {
 
 impl ApprovalPrompt {
     /// The dialog for a request; `tool` is the name of the call it is about (from its
-    /// `ToolCallStarted`), when known. "Всегда" for a client tool: [`Self::always_for`].
+    /// `ToolCallStarted`), when known. "Всегда" for a tool: [`Self::always_for`].
     pub fn new(
         request_id: u64,
         kind: ApprovalKind,
@@ -246,10 +245,6 @@ impl ApprovalPrompt {
         preview: Option<String>,
         tool: Option<&str>,
     ) -> Self {
-        let always = (kind == ApprovalKind::ServerTool).then(|| {
-            let name = tool.map_or(summary.as_str(), server_tools::display_name);
-            format!("{name} {}", text::APPROVAL_THIS_SESSION)
-        });
         let danger = (kind == ApprovalKind::Tool && risk == Some(Risk::Execute))
             .then(|| danger::classify(&summary))
             .flatten()
@@ -262,7 +257,7 @@ impl ApprovalPrompt {
             preview,
             // A running agent forwards the edit under its own call.
             file_edit: risk == Some(Risk::Edit) && tool != Some("apply_agent_patch"),
-            always,
+            always: None,
             danger,
             risk,
             agent: None,
@@ -729,7 +724,29 @@ mod tests {
             None,
             Some("search"),
         );
+        let mut once = server.clone().always_for(None);
+        assert!(!once.choices().contains(&Choice::Always));
+        assert!(!shown(&once).contains("всегда"));
+        assert_eq!(once.handle_key(key(KeyCode::Char('a'))), Outcome::Open);
+        let forwarded = server.clone().about_agent(Some(AgentQuestion::Other));
+        let mut once = forwarded.clone().always_for(None);
+        assert!(!once.choices().contains(&Choice::Always));
+        assert_eq!(once.handle_key(key(KeyCode::Char('a'))), Outcome::Open);
+        let mut forwarded = forwarded.always_for(Some("search".into()));
+        assert!(forwarded.choices().contains(&Choice::Always));
+        assert!(forwarded.choices().contains(&Choice::FinishAgent));
+        assert!(shown(&forwarded).contains("search до конца работы этого агента (a)"));
+        let narrow = forwarded.lines(40, Theme::default(), 20);
+        let labels: String = narrow.iter().map(ToString::to_string).collect();
+        let labels = labels.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(labels.contains("search до конца работы этого агента (a)"));
+        assert_eq!(
+            forwarded.handle_key(key(KeyCode::Char('a'))),
+            Outcome::Decided(Decision::AllowAlways)
+        );
+        let server = server.always_for(Some("search".into()));
         assert_eq!(server.always.as_deref(), Some("search в этой сессии"));
+        assert!(server.choices().contains(&Choice::Always));
         let cont = prompt(ApprovalKind::ContinueTurn);
         assert_eq!(cont.always, None);
         assert_eq!(
@@ -852,8 +869,9 @@ mod tests {
             None,
             None,
             None,
-            Some("mcp__web__fetch"),
-        );
+            None,
+        )
+        .always_for(Some("mcp__web__fetch".into()));
         assert_eq!(
             p.always.as_deref(),
             Some("Загрузка веб-страницы в этой сессии")

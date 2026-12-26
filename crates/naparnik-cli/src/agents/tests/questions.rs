@@ -109,6 +109,59 @@ async fn the_consent_leaves_out_what_is_dangerous() {
     }
 }
 
+#[tokio::test]
+async fn a_server_tool_approval_lasts_only_for_the_agent_that_asked() {
+    const TOOL: &str = "mcp__web__fetch";
+    let fetch = |id| calls(vec![call(id, TOOL, &json!({"url": "https://example.org"}))]);
+    for limit in [1, 0] {
+        let parent = vec![
+            calls(vec![runner("c1", "task-1")]),
+            calls(vec![runner("c2", "task-2")]),
+            say("Итог."),
+        ];
+        let fake = Fake::new(vec![
+            (PARENT, parent),
+            ("task-1", vec![fetch("s1"), fetch("s2"), say("Раз.")]),
+            ("task-2", vec![fetch("s3"), say("Два.")]),
+        ]);
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::start_configured(project(), fake, &asking(), |config| {
+            config.server_tools.max_auto_accept_in_row = limit;
+            let saved = Arc::clone(&saved);
+            config.persist_rule = Some(Arc::new(move |rule| {
+                saved.lock().unwrap().push(rule.to_owned());
+                Ok(String::new())
+            }));
+        });
+        assert_eq!(session.asked(Decision::Allow).await.agent, START);
+        let answer = if limit > 0 {
+            Decision::AllowAlways
+        } else {
+            Decision::Allow
+        };
+        let first = session.asked(answer).await;
+        assert_eq!((first.kind, first.agent), (ApprovalKind::ServerTool, OTHER));
+        assert_eq!(first.always.as_deref(), (limit > 0).then_some(TOOL));
+        if limit == 0 {
+            let second = session.asked(Decision::Allow).await;
+            assert_eq!(second.kind, ApprovalKind::ServerTool);
+            assert_eq!(second.always, None);
+        }
+        assert_eq!(session.asked(Decision::Allow).await.agent, START);
+        let next = session.asked(no()).await;
+        assert_eq!((next.kind, next.agent), (ApprovalKind::ServerTool, OTHER));
+        assert_eq!(next.always, first.always);
+        assert_eq!(questions(&session.turn().await), 0);
+        assert_eq!(statuses(&session, 0), [ToolStatus::Accepted]);
+        assert_eq!(statuses(&session, 1), [ToolStatus::Accepted]);
+        assert_eq!(
+            session.fake.results("task-2", 0)[0].status,
+            ToolStatus::Rejected
+        );
+        assert!(saved.lock().unwrap().is_empty());
+    }
+}
+
 /// Three agents: "always" at the first start, or at the first command while the others may wait
 /// with theirs. Only what is dangerous is asked about after it.
 #[tokio::test]

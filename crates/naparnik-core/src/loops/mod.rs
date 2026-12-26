@@ -366,6 +366,11 @@ impl Scheduler {
         let Some(l) = self.loops.iter_mut().find(|l| l.number == number) else {
             return (None, stopped);
         };
+        let max_runs = self.limits.max_runs;
+        if l.runs >= max_runs {
+            stopped.extend(self.remove(number, StopReason::MaxRuns(max_runs)));
+            return (None, stopped);
+        }
         l.runs += 1;
         // Start to start: the next run is due one interval after this one starts.
         l.next = l.interval.map(|interval| now + interval);

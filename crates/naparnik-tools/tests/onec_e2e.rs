@@ -101,21 +101,21 @@ async fn metadata_object_outline_and_edit_keep_bom_and_crlf() {
             &json!({"name": "Справочник.Номенклатура"}),
         ))
         .expect_send(call(
-            SseBuilder::new(),
+            SseBuilder::new().tool_message("t1", "a1", "c1", "metadata_object", "ok", None),
             ("a2", "t1"),
             "c2",
             "bsl_outline",
             &json!({"path": MODULE}),
         ))
         .expect_send(call(
-            SseBuilder::new(),
+            SseBuilder::new().tool_message("t2", "a2", "c2", "bsl_outline", "ok", None),
             ("a3", "t2"),
             "c3",
             "read_file",
             &json!({"path": MODULE}),
         ))
         .expect_send(call(
-            SseBuilder::new(),
+            SseBuilder::new().tool_message("t3", "a3", "c3", "read_file", "ok", None),
             ("a4", "t3"),
             "c4",
             "edit_file",
@@ -123,6 +123,7 @@ async fn metadata_object_outline_and_edit_keep_bom_and_crlf() {
         ))
         .expect_send(
             SseBuilder::new()
+                .tool_message("t4", "a4", "c4", "edit_file", "ok", None)
                 .assistant_start("a5", "t4")
                 .assistant_final("a5", "t4", "Готово.", &[], "stop", None),
         )

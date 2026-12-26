@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::{Catalog, ExpandError, Skill, agent_skills, files, model_text, parse_params};
+use super::{Catalog, ExpandError, Skill, agent_skills, files, model_text, skills};
 use crate::protocol::Risk;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolSpec};
 
@@ -82,9 +82,7 @@ impl SkillTool {
         }
         let params = match args.get("params") {
             Some(Value::String(s)) => {
-                parse_params(&format!("{s} --"))
-                    .map_err(|piece| model_text::skill_bad_params(&piece))?
-                    .0
+                skills::pairs(s).map_err(|piece| model_text::skill_bad_params(&piece))?
             }
             Some(Value::Object(map)) => map
                 .iter()

@@ -177,6 +177,27 @@ fn loop_commands_are_parsed() {
 }
 
 #[test]
+fn zero_runs_stops_a_loop_and_a_goal_before_their_first_turn() {
+    let limits = LoopLimits {
+        max_runs: 0,
+        ..LoopLimits::default()
+    };
+    let mut s = Scheduler::new(limits, LoopPace::new());
+    let now = Instant::now();
+    let number = s.create(Some(MIN), "a", now).unwrap();
+    let stopped = |number| Stopped {
+        number,
+        reason: StopReason::MaxRuns(0),
+    };
+    assert_eq!(s.take_due(now, None), (None, vec![stopped(number)]));
+    assert!(s.is_empty());
+    goal(&mut s, "b", now);
+    assert_eq!(s.take_due(now, None), (None, vec![stopped(0)]));
+    assert!(s.is_empty());
+    assert!(!s.is_running());
+}
+
+#[test]
 fn limits_max_loops_max_runs_and_max_age() {
     let limits = LoopLimits {
         max_loops: 2,

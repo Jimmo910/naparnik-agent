@@ -109,6 +109,7 @@ uuid, хотя в остальных полях потока uuid полные *
    `finished: false` - даёт `uuid` и `parent_uuid`.
 3. **Дельты**: `role: null`, `parent_uuid: null`, `finished: false`, тот же `uuid`, заполнен
    `content_delta`: `{"content", "reasoning_content", "tool_calls"}` (любое поле может быть `null` или `""`).
+   Клиент считает `tool_calls: ""` отсутствием вызовов, а непустую строку в этом поле — ошибкой формата.
    `tool_calls` в дельте: `[{"index":0,"id":"…"|null,"type":…,"function":{"name":"…"|null,"arguments":"кусок"}}]` -
    `id` и `name` приходят в первом куске вызова, `arguments` копится строкой по `index`.
 4. **Финальный пакет** сообщения: `role: "assistant"`, `finished: true`, заполнен `content`:

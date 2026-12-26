@@ -116,6 +116,8 @@ impl State {
             warning.push(' ');
             warning.push_str(&missing);
         }
+        // The model may never have received the file contents in these results.
+        self.config.read_tracker.clear();
         self.partial.clear();
         self.warn(warning);
     }

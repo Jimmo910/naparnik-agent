@@ -51,7 +51,7 @@ pub struct PacketContent {
     pub content: Option<String>,
     #[serde(default)]
     pub reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tool_calls_or_none")]
     pub tool_calls: Option<Vec<ToolCallChunk>>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
@@ -218,6 +218,16 @@ where
             .map(Some)
             .map_err(D::Error::custom),
         _ => Ok(None),
+    }
+}
+
+fn tool_calls_or_none<'de, D>(deserializer: D) -> Result<Option<Vec<ToolCallChunk>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(s) if s.is_empty() => Ok(None),
+        value => serde_json::from_value(value).map_err(D::Error::custom),
     }
 }
 
