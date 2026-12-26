@@ -22,6 +22,7 @@ mod hooks;
 mod journal_commands;
 mod keypipe;
 mod mcp;
+mod patch_text;
 mod pipe;
 mod proxy;
 mod render;

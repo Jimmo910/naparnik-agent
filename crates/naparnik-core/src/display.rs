@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 mod as_written;
+pub mod diff;
 
 pub use as_written::{AsWritten, as_written};
 

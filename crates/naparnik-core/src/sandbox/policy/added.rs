@@ -1,8 +1,11 @@
 //! Project rules for directories added to the session and their use by a code agent.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use super::{PROJECT_WRITE_DENY, SandboxPolicy, canonical, home_write_deny, push_unique};
+use crate::permissions::is_secret_name;
 use crate::sandbox::{bwrap::PRIVATE_DIRS, git::GIT_DIR};
 
 fn protect_settings(deny: &mut Vec<PathBuf>, dir: &Path) {
@@ -18,6 +21,41 @@ pub(in crate::sandbox) fn overlap<'a>(dir: &'a Path, root: &'a Path) -> Option<&
     } else {
         root.starts_with(dir).then_some(root)
     }
+}
+
+fn lists_directory(name: &OsStr, entries: impl Iterator<Item = io::Result<fs::DirEntry>>) -> bool {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name() == name {
+            return entry.file_type().is_ok_and(|kind| kind.is_dir());
+        }
+    }
+    false
+}
+
+/// Check each directory on the way from the outer root to the nested project.
+fn covers(outer: &Path, root: &Path) -> bool {
+    if root == outer || !root.starts_with(outer) {
+        return false;
+    }
+    let mut dir = root;
+    while dir != outer {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return false;
+        };
+        if is_secret_name(&name.to_string_lossy())
+            || !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            || !parent
+                .read_dir()
+                .is_ok_and(|entries| lists_directory(name, entries))
+        {
+            return false;
+        }
+        dir = parent;
+    }
+    true
 }
 
 impl SandboxPolicy {
@@ -63,9 +101,12 @@ impl SandboxPolicy {
         }
     }
 
-    /// Search for secrets and sockets in the project roots and the outermost restricted
-    /// directories that the project scan does not cover.
+    /// Walk a nested project only if no other project walk reaches it.
+    /// Keep the outermost restricted directories outside the projects as well.
     pub(in crate::sandbox) fn scan_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        let projects = self
+            .project_roots()
+            .filter(move |root| !self.project_roots().any(|outer| covers(outer, root)));
         let outermost = self.restricted_roots.iter().filter(move |root| {
             !self.project_roots().any(|other| root.starts_with(other))
                 && !self
@@ -73,7 +114,7 @@ impl SandboxPolicy {
                     .iter()
                     .any(|other| other != *root && root.starts_with(other))
         });
-        self.project_roots().chain(outermost)
+        projects.chain(outermost)
     }
 
     pub(in crate::sandbox) fn scans(&self, path: &Path) -> bool {
@@ -97,5 +138,30 @@ impl SandboxPolicy {
             .filter(|root| path.starts_with(root))
             .min_by_key(|root| root.components().count())
             .or(project)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::{fs, io};
+
+    use super::lists_directory;
+
+    #[test]
+    fn directory_listing_matches_an_exact_directory_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = OsStr::new("Project");
+        fs::create_dir(tmp.path().join(name)).unwrap();
+        fs::write(tmp.path().join("file"), b"x").unwrap();
+        let entries = || tmp.path().read_dir().unwrap();
+        let error = || Err(io::Error::other("listing"));
+
+        assert!(lists_directory(name, entries().chain([error()])));
+        assert!(!lists_directory(OsStr::new("project"), entries()));
+        assert!(!lists_directory(OsStr::new("file"), entries()));
+        assert!(!lists_directory(name, std::iter::empty()));
+        let interrupted = std::iter::once(error()).chain(entries());
+        assert!(!lists_directory(name, interrupted));
     }
 }

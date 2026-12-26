@@ -7,7 +7,7 @@ use naparnik_core::tool::{LineEnding, TextEncoding};
 use similar::{ChangeTag, TextDiff};
 
 /// How much of the start of a file is checked for NUL bytes.
-const BINARY_PROBE: usize = 8 * 1024;
+pub(super) const BINARY_PROBE: usize = 8 * 1024;
 
 const BOM_UTF8: &[u8] = &[0xEF, 0xBB, 0xBF];
 const BOM_UTF16LE: &[u8] = &[0xFF, 0xFE];

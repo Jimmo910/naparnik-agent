@@ -415,6 +415,25 @@ async fn a_file_in_the_data_of_the_program_is_not_included() {
 }
 
 #[test]
+fn cancellation_names_the_kept_directory_and_explains_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "20260101T123456Z-abc234";
+    let root = tmp.path().join(name);
+    fs::create_dir(&root).unwrap();
+    let message = creation_error(&Error::Cancelled, &root, name).to_string();
+    assert!(
+        message.contains(root.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(message.contains("с тем же именем"), "{message}");
+    assert!(
+        message.ends_with(&format!("\nnaparnik --worktree {name}")),
+        "{message}"
+    );
+    assert!(message.contains("проверит"), "{message}");
+}
+
+#[test]
 fn an_unfinished_copy_names_the_directory_and_warns_about_submodules() {
     let message = text::no_worktree(&Error::Unfinished("copies/fix".into()));
     for part in ["copies/fix", "подмодули", "сохраните свою работу"] {

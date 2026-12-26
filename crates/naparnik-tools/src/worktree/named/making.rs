@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::Duration;
 
+use naparnik_core::session::SessionLock;
 use tokio_util::sync::CancellationToken;
 
 use super::{Git, Named, Program, TIMEOUT, open_unfinished, reference, tip};
@@ -13,6 +14,9 @@ use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, regist
 
 /// Git that was cancelled dies in the background.
 const GIT_ENDS: Duration = Duration::from_millis(300);
+
+/// One budget for all checks before removing an interrupted checkout.
+const CLEANUP_CHECK: Duration = Duration::from_secs(30);
 
 /// The mark of the copy `name` at `root`; no copy has a name with a dot in front.
 pub(super) fn mark(root: &Path, name: &str) -> PathBuf {
@@ -32,7 +36,7 @@ pub(super) fn begun(mark: &Path) -> Result<Option<String>> {
 #[derive(Clone, Copy)]
 enum Cleanup {
     Restart,
-    Interrupted,
+    Interrupted(Duration),
 }
 
 /// Whether the half-made copy at `root` holds nothing but files of its commit.
@@ -59,7 +63,7 @@ fn no_checkout_files(root: &Path, cleanup: Cleanup) -> std::io::Result<bool> {
     let Some(first) = entries.next().transpose()? else {
         return Ok(true);
     };
-    Ok(matches!(cleanup, Cleanup::Interrupted)
+    Ok(matches!(cleanup, Cleanup::Interrupted(_))
         && first.file_name() == ".git"
         && first.file_type()?.is_file()
         && entries.next().is_none())
@@ -109,28 +113,62 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
     let dir = tempfile::tempdir()?;
     git.index = Some(dir.path().join("index"));
     git.run(&["read-tree", "HEAD"]).await?;
-    let args = [
+    matches_index(&git).await
+}
+
+#[cfg(unix)]
+fn tracks_modes(root: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Git creates the worktree registration file with a regular file mode.
+    let registration = root.join(".git").symlink_metadata()?;
+    Ok(registration.permissions().mode() & 0o100 == 0)
+}
+
+async fn matches_index(git: &Git<'_>) -> Result<bool> {
+    #[cfg(unix)]
+    let compare_modes = tracks_modes(&git.root)?;
+    #[cfg(not(unix))]
+    let compare_modes = false;
+    let mut args = vec!["-c", "status.showStash=false"];
+    if compare_modes {
+        args.extend(["-c", "core.filemode=true"]);
+    }
+    args.extend([
         "status",
-        "--porcelain",
+        "--porcelain=v2",
         "-z",
         "--no-renames",
         "--untracked-files=all",
         "--ignored",
         "--ignore-submodules=dirty",
-    ];
+    ]);
     let found = git.walk(&args).await?;
     for entry in fields(&found) {
-        if entry.starts_with(b" D ") {
+        if entry.starts_with(b"1 .D ") {
             continue;
         }
-        let Some(path) = entry.strip_prefix(b" M ") else {
+        let Some(path) = modified_file(entry, compare_modes) else {
             return Ok(false);
         };
-        if !matches_checkout(&git, utf8(path)?).await? {
+        if !matches_checkout(git, utf8(path)?).await? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Ordinary porcelain v2 record after XY: sub, mH, mI, mW, hH, hI, path.
+/// Only a content change can be the prefix of an interrupted checkout.
+fn modified_file(entry: &[u8], compare_modes: bool) -> Option<&[u8]> {
+    let fields = entry.strip_prefix(b"1 .M ")?;
+    let mut parts = fields.splitn(7, |&b| b == b' ');
+    let index_mode = parts.nth(2)?;
+    let worktree_mode = parts.next()?;
+    if compare_modes && index_mode != worktree_mode {
+        return None;
+    }
+    parts.nth(2)
 }
 
 /// A checkout can stop at any byte. Even a complete file can appear modified when
@@ -164,6 +202,14 @@ impl Named {
 
     /// Like [`Self::make`], returning the commit checked out if a saved branch was reused.
     pub async fn make_with_report(&self, stop: impl Future<Output = ()>) -> Result<Option<String>> {
+        self.make_with_limit(stop, CLEANUP_CHECK).await
+    }
+
+    pub(in crate::worktree) async fn make_with_limit(
+        &self,
+        stop: impl Future<Output = ()>,
+        limit: Duration,
+    ) -> Result<Option<String>> {
         if self.exists {
             make_project(&self.root, &self.relative)?;
             return Ok(None);
@@ -188,7 +234,7 @@ impl Named {
             Err(error) => Err(error),
         };
         if made.is_err() {
-            let _ = self.clear(Cleanup::Interrupted).await;
+            let _ = self.clear(Cleanup::Interrupted(limit)).await;
         }
         made
     }
@@ -248,24 +294,43 @@ impl Named {
         git.run(&args).await.map(|_| ())
     }
 
-    /// Returns whether to create the worktree on a branch that must survive cleanup.
-    async fn clear(&self, cleanup: Cleanup) -> Result<bool> {
-        let Some(base) = begun(&self.mark)? else {
-            return Ok(self.has_branch);
-        };
-        let _removing = self.lock_removal().await?;
-        let cancel = CancellationToken::new();
-        let git = self.source(&cancel).await?;
+    /// Keep the lock across the check and the removal, even for an absent directory.
+    async fn check_removal<'a>(
+        &self,
+        cleanup: Cleanup,
+        cancel: &'a CancellationToken,
+    ) -> Result<(SessionLock, Git<'a>, bool)> {
+        let removing = self.lock_removal().await?;
+        let git = self.source(cancel).await?;
         let parent = self.root.parent().ok_or(Error::Ownership)?;
         let name = self.root.file_name().and_then(|name| name.to_str());
         let name = name.ok_or(Error::Ownership)?;
         let registered = registration(&git, &parent.canonicalize()?, name).await?;
-        if let Some((_, about)) = registered {
+        if let Some((_, about)) = &registered {
             let branch = format!("branch {}", reference(&self.branch));
             if !about.contains(&branch) || !safe_to_remove(&git.program, &self.root, cleanup).await
             {
                 return Err(Error::Unfinished(self.root.clone()));
             }
+        }
+        Ok((removing, git, registered.is_some()))
+    }
+
+    /// Returns whether to create the worktree on a branch that must survive cleanup.
+    async fn clear(&self, cleanup: Cleanup) -> Result<bool> {
+        let Some(base) = begun(&self.mark)? else {
+            return Ok(self.has_branch);
+        };
+        let cancel = CancellationToken::new();
+        let check = self.check_removal(cleanup, &cancel);
+        // Never interrupt removal itself. On timeout the next start sees the original mark.
+        let (_removing, git, registered) = match cleanup {
+            Cleanup::Restart => check.await,
+            Cleanup::Interrupted(limit) => tokio::time::timeout(limit, check)
+                .await
+                .map_err(|_| Error::CheckTimeout(limit))?,
+        }?;
+        if registered {
             // The second `--force` is for a copy that Git was still registering.
             self.take_away(&git, &["--force", "--force"]).await?;
         }

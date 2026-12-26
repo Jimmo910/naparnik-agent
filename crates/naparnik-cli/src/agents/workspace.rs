@@ -1,6 +1,7 @@
 //! Where a code agent works: a copy of the project with a command sandbox of its own, and what
 //! is left of it at the end: a patch and, for possible or unchecked moves, the copy.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,6 +77,25 @@ async fn clear(store: &Store, tree: &Worktree) -> Result<(), String> {
     released.map_err(|error| text::not_released(root, &error, &store.project()))?;
     let removed = store.remove(tree).await;
     removed.map_err(|error| text::copy_left(root, &error, &store.project()))
+}
+
+/// Keep the order of the other agents and of the paths in each patch.
+fn overlaps(
+    own: &str,
+    patches: impl Iterator<Item = (String, Vec<String>)>,
+    mut included: impl FnMut(&str) -> bool,
+) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    for (agent, mut files) in patches {
+        if agent == own {
+            continue;
+        }
+        files.retain(|file| included(file));
+        if !files.is_empty() {
+            found.push((agent, files));
+        }
+    }
+    found
 }
 
 impl Workspace {
@@ -155,22 +175,19 @@ impl Workspace {
                 message: text::stopped_with_litter(title, &litter),
             });
         }
-        let mut overlaps = Vec::new();
-        if let Saved::Patch(own) = &patch {
+        let overlaps = if let Saved::Patch(own) = &patch {
             // Nobody reads the result of a call that was interrupted.
             if *status == Status::Stopped {
                 ctx.emit(Event::Notice {
                     message: text::partial_patch(title, own),
                 });
             }
-            for other in store.unapplied() {
-                let mut both = other.files;
-                both.retain(|file| own.files.contains(file));
-                if other.agent != own.agent && !both.is_empty() {
-                    overlaps.push((other.agent, both));
-                }
-            }
-        }
+            let names: HashSet<_> = own.files.iter().map(String::as_str).collect();
+            let patches = store.unapplied().into_iter().map(|r| (r.agent, r.files));
+            overlaps(&own.agent, patches, |file| names.contains(file))
+        } else {
+            Vec::new()
+        };
         Work {
             files,
             submodules,
@@ -179,5 +196,26 @@ impl Workspace {
             overlaps,
             untracked: (self.tree.untracked_count, self.tree.untracked_names.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_other_patches_are_compared_in_their_file_order() {
+        let patches = [
+            ("agent-1".into(), vec!["own".into(), "a".into(), "b".into()]),
+            ("agent-2".into(), vec!["b".into(), "c".into(), "a".into()]),
+            ("agent-3".into(), vec!["d".into()]),
+        ];
+        let mut compared = Vec::new();
+        let found = overlaps("agent-1", patches.into_iter(), |file| {
+            compared.push(file.to_owned());
+            matches!(file, "own" | "a" | "b")
+        });
+        assert_eq!(compared, ["b", "c", "a", "d"]);
+        assert_eq!(found, [("agent-2".into(), vec!["b".into(), "a".into()])]);
     }
 }
