@@ -129,6 +129,7 @@ fn policy(f: &Fixture, network: bool) -> SandboxPolicy {
             .map(|rel| f.project.join(rel))
             .collect(),
         git_roots: vec![f.project.clone()],
+        linked_git: Vec::new(),
         led_out: Vec::new(),
         home_write_deny: Vec::new(),
         symlink_free: Vec::new(),

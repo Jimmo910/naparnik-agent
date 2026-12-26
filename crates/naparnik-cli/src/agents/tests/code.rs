@@ -17,6 +17,15 @@ mod leftovers;
 pub(super) const SESSION: &str = "20260101T000000Z-aaaaaa";
 
 pub(super) fn real_sandbox(config: &Path, tmp: &Path) -> Box<host::SandboxFor> {
+    sandbox_beside(config, tmp, Arc::new(CommandSandbox::off()))
+}
+
+/// [`real_sandbox`] for the agents of a session with the sandbox `session`.
+fn sandbox_beside(
+    config: &Path,
+    tmp: &Path,
+    session: Arc<CommandSandbox>,
+) -> Box<host::SandboxFor> {
     let dirs = Dirs {
         config: config.to_owned(),
         data: tmp.join("data"),
@@ -25,7 +34,7 @@ pub(super) fn real_sandbox(config: &Path, tmp: &Path) -> Box<host::SandboxFor> {
         mode: SandboxMode::Auto,
         ..SandboxSettings::default()
     };
-    setup::sandbox_for(dirs, settings, Vec::new())
+    setup::sandbox_for(dirs, settings, Vec::new(), session)
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
@@ -529,6 +538,69 @@ fn the_agent_protects_the_common_git_directory_of_the_project() {
     let mounts = bwrap::resolve_mounts(&policy, ScanLimits::default(), &[]).unwrap();
     assert!(mounts.read_only.contains(&project));
     assert!(mounts.read_only.contains(&main.join(".git")));
+}
+
+/// Runs the test `name` of this program again with `TMPDIR` set to a directory of its own; `false`
+/// in that second run.
+fn ran_with_own_tmpdir(name: &str) -> bool {
+    const CHILD: &str = "NAPARNIK_TEST_TEMP";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", name]).env(CHILD, "1");
+    let out = child.env("TMPDIR", temp.path()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    true
+}
+
+/// A directory added to the session, inside the system temp directory: its repositories are searched
+/// for, and the agent gets no rights to it. On Linux commands write to the system temp directory
+/// only when `TMPDIR` names one, so the test starts itself with it. Windows needs no search.
+#[test]
+fn the_agent_searches_the_added_directories_for_repositories() {
+    use naparnik_core::sandbox::{SandboxPolicy, ScanLimits, bwrap};
+    const NAME: &str =
+        "agents::tests::code::the_agent_searches_the_added_directories_for_repositories";
+
+    if cfg!(target_os = "linux") && ran_with_own_tmpdir(NAME) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (copy, original) = (base.join("copy"), base.join("proj"));
+    let lib = base.join("lib");
+    for dir in [&copy, &original, &lib.join(".git")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let session = Arc::new(CommandSandbox::off());
+    let start = sandbox_beside(&base.join("config"), &base, Arc::clone(&session));
+    let before = start(&copy, &original).policy();
+    assert_eq!(before.git_roots, std::slice::from_ref(&copy));
+
+    session.add_root(&lib, None).unwrap();
+    let after = start(&copy, &original).policy();
+    let git = lib.join(".git");
+    let expected = if cfg!(windows) {
+        vec![copy]
+    } else {
+        vec![copy, lib]
+    };
+    assert_eq!(after.git_roots, expected);
+    if cfg!(target_os = "linux") {
+        let read_only = |policy: &SandboxPolicy| {
+            bwrap::resolve_mounts(policy, ScanLimits::default(), &[])
+                .unwrap()
+                .read_only
+        };
+        assert!(!read_only(&before).contains(&git), "control");
+        assert!(read_only(&after).contains(&git));
+    }
+    assert_eq!(after.write_roots, before.write_roots);
+    assert_eq!(after.readable, before.readable);
+    assert!(after.extra_roots.is_empty());
 }
 
 /// The command sandbox of the copy: the copy is writable, the original project is not and cannot

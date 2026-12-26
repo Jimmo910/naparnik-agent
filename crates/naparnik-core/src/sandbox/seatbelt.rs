@@ -655,6 +655,7 @@ mod tests {
             temp_dir: PathBuf::from("/private/tmp/t"),
             write_deny: vec![PathBuf::from("/p/proj/.naparnik")],
             git_roots: vec![PathBuf::from("/p/proj")],
+            linked_git: Vec::new(),
             led_out: Vec::new(),
             home_write_deny: Vec::new(),
             symlink_free: Vec::new(),

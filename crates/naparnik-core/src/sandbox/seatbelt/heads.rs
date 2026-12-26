@@ -11,8 +11,7 @@
 //! - it and every directory above it up to its write root cannot be renamed or removed (a
 //!   `literal` rule on a directory: its contents stay writable).
 //!
-//! Not covered: the system temp directory is not walked (as for bwrap's `.git` search); a
-//! fixture there could still be given a config.
+//! The walk covers [`SandboxPolicy::git_roots`].
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
