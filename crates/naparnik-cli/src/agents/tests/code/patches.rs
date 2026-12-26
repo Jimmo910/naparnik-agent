@@ -42,7 +42,7 @@ fn apply_turn() -> Reply {
 }
 
 async fn applying(
-    stalled_close: Option<StalledClose>,
+    stalled_close: Option<Arc<tokio::sync::Notify>>,
 ) -> (Session, tokio::sync::OwnedMutexGuard<()>) {
     let tmp = repository();
     saved(tmp.path());
@@ -114,15 +114,9 @@ async fn a_partial_patch_is_a_warning_even_if_the_tool_returned_before_exit() {
 
 #[tokio::test]
 async fn a_slow_server_cannot_hold_the_patch_warning_past_exit() {
-    check_slow_close(StalledClose::Request).await;
-    check_slow_close(StalledClose::Stream).await;
-}
-
-async fn check_slow_close(stall: fn(Arc<tokio::sync::Notify>) -> StalledClose) {
     let started = Arc::new(tokio::sync::Notify::new());
-    let (mut session, hold) = applying(Some(stall(Arc::clone(&started)))).await;
+    let (mut session, hold) = applying(Some(Arc::clone(&started))).await;
     session.agents.1.simulate_partial();
-    tokio::time::pause();
     session.op(Op::Interrupt);
     tokio::time::timeout(WAIT, started.notified())
         .await
@@ -149,7 +143,24 @@ async fn check_slow_close(stall: fn(Arc<tokio::sync::Notify>) -> StalledClose) {
     assert!(!printed.contains(text::PATCH_RUNNING), "{printed}");
     assert!(!session.engine.task.is_finished());
     session.engine.task.await.unwrap();
-    tokio::time::resume();
+}
+
+#[derive(Default)]
+struct ExitLog {
+    bytes: std::cell::RefCell<Vec<u8>>,
+    flushed: tokio::sync::Notify,
+}
+
+impl std::io::Write for &ExitLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushed.notify_one();
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -157,9 +168,7 @@ async fn quitting_during_apply_prints_the_result_after_replay_without_a_stale_no
     use std::io::Write as _;
 
     let (mut session, hold) = applying(None).await;
-    let log = session.tmp.path().join("exit.log");
-    let err = fs::File::create(&log).unwrap();
-    tokio::time::pause();
+    let err = ExitLog::default();
     let background = Default::default();
     let close = crate::session::shutdown::finish_on_exit(
         &mut session.engine,
@@ -167,21 +176,18 @@ async fn quitting_during_apply_prints_the_result_after_replay_without_a_stale_no
         &background,
         &err,
         || {
-            assert!(
-                fs::read_to_string(&log)
-                    .unwrap()
-                    .contains(text::WAIT_FOR_PATCH)
-            );
+            assert!(String::from_utf8_lossy(&err.bytes.borrow()).contains(text::WAIT_FOR_PATCH));
             writeln!(&err, "last transcript line").unwrap();
         },
     );
     let release = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        tokio::time::resume();
+        tokio::time::timeout(WAIT, err.flushed.notified())
+            .await
+            .unwrap();
         drop(hold);
     };
     tokio::join!(close, release);
-    let printed = fs::read_to_string(log).unwrap();
+    let printed = String::from_utf8(err.bytes.into_inner()).unwrap();
     assert!(!printed.contains(text::PATCH_RUNNING), "{printed}");
     let (_, tail) = printed.split_once("last transcript line\n").unwrap();
     assert!(tail.contains("патч agent-1 применён"), "{printed}");

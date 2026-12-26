@@ -228,6 +228,35 @@ async fn interrupt_command(script: ScriptedBackend, warning: &str) -> Harness {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_tool_warning_reaches_the_screen_while_the_closing_stream_is_stalled() {
+    let script = slow_command();
+    script.expect_send(ScriptedStream::sse(SseBuilder::new()).hang());
+    let log = Log::default();
+    let mut h = Harness::start(
+        script,
+        tools(&log),
+        policy(PermissionMode::FullAuto),
+        config(),
+    )
+    .await;
+    h.input("запусти");
+    log.wait_for("start run_command slow").await;
+    h.send(Op::Interrupt);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.sent()[1].no_generate);
+    let warning = Event::Warning {
+        message: "agent-1: патч применён не полностью".into(),
+    };
+    h.engine.tool_events.send(warning.clone()).unwrap();
+    let received = h.until(|e| e == &warning);
+    tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap();
+    assert_eq!(h.script.open_streams(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stalled_closing_stream_cannot_hold_up_the_interrupt() {
     let script = slow_command();
     let echo = SseBuilder::new().tool_message(

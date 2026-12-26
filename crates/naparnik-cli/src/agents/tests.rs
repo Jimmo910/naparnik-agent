@@ -78,16 +78,11 @@ struct Server {
     sent: Vec<(String, OutgoingMessage)>,
 }
 
-enum StalledClose {
-    Request(Arc<tokio::sync::Notify>),
-    Stream(Arc<tokio::sync::Notify>),
-}
-
 struct Fake {
     server: Mutex<Server>,
     used_percent: f64,
     create_delay: Duration,
-    stalled_close: Option<StalledClose>,
+    stalled_close: Option<Arc<tokio::sync::Notify>>,
     delete_fails: bool,
     /// A clone lives in every unfinished answer.
     open: Arc<()>,
@@ -174,21 +169,11 @@ impl Backend for Fake {
 
     async fn send(&self, conv: &str, message: &OutgoingMessage) -> Result<EventStream, ApiError> {
         if message.no_generate {
-            match &self.stalled_close {
-                Some(StalledClose::Request(started)) => {
-                    started.notify_one();
-                    return std::future::pending().await;
-                }
-                Some(StalledClose::Stream(started)) => {
-                    let started = Arc::clone(started);
-                    return Ok(futures_util::stream::once(async move {
-                        started.notify_one();
-                        std::future::pending().await
-                    })
-                    .boxed());
-                }
-                None => return Ok(futures_util::stream::empty().boxed()),
+            if let Some(started) = &self.stalled_close {
+                started.notify_one();
+                return std::future::pending().await;
             }
+            return Ok(futures_util::stream::empty().boxed());
         }
         let mut server = self.server();
         if let OutgoingContent::Text(text) = &message.content
