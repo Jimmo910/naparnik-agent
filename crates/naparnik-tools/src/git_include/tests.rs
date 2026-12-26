@@ -52,7 +52,7 @@ impl Place {
             projects: &[],
             is_copied,
         };
-        Includes::find(listing, repository)
+        Includes::find(listing, repository, Mounts::read())
     }
 
     /// The question about the settings in `file`, a path from `.git`.

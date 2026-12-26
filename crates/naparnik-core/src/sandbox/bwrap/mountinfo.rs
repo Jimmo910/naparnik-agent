@@ -83,7 +83,7 @@ pub fn mount_points_under(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
 
 /// A mountinfo field with its octal escapes (`\040` space, `\011` tab, `\012` newline, `\134`
 /// backslash) decoded.
-fn unescape(field: &str) -> String {
+pub fn unescape(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

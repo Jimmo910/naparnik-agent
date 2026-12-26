@@ -1,15 +1,15 @@
 {
   "format": 1,
   "inputs": {
-    "Cargo.lock": "ef676aa8b22ca584d972b5baada19fd050c06e956fc9d28314afd99eb85a40b3",
-    "Cargo.toml": "814f8716bb6141e33dcf022d8555060a3e273f5bbc22bdb0a9b4ae76f093f0de",
+    "Cargo.lock": "efb5099f46da9f016aa20a41c0176ac99c58efcad83918f24d5e7a668fa5ab76",
+    "Cargo.toml": "739c91eddcf80e56ba54e301b62c2467ba1ceffd2af53854e7b7e146c7ed360e",
     "crates/naparnik-api/Cargo.toml": "90cb987c9d8446e4749efde6c16c0b4699428968218f023a6249cf67452cac9b",
     "crates/naparnik-cli/Cargo.toml": "9989d3528633cb5e22fa58b220c0c513ad25a1b45e44748ccc0a375e288853f0",
     "crates/naparnik-cli/build.rs": "78ed9baefbb8c4ae03aede71696363da7039ee2059cb6abba22225b2d08276a9",
     "crates/naparnik-core/Cargo.toml": "c51ab0ae98bb60c020101925236fac75e7a44dff0b6e52ad1bd18debcac0b36a",
     "crates/naparnik-mcp/Cargo.toml": "0de2ad94d94bc7b475b4068e42b4b6d48ecc7aa64726ec486f4abedd7742e0d2",
     "crates/naparnik-testkit/Cargo.toml": "7cb0f57ee0a5381394a14e64fa8de2dbb796e814039ac6c248f0233a3e4fd447",
-    "crates/naparnik-tools/Cargo.toml": "499eedd4284f8a059b244a9571b1aec0a0de05f3ad76fb4a481c03eecc3c2808",
+    "crates/naparnik-tools/Cargo.toml": "916d2ebd0f2836bd15166b866b776923ae7151f3cd86503a5558f43949156dc2",
     "crates/naparnik-tui/Cargo.toml": "a33dd07b82197653f81cafaa342dad5f2e4f89493b04a6685bd2b2586b7a2f64",
     "crates/naparnik-winsandbox/Cargo.toml": "916a3d68e3039a50f390acc4cfab1f1dd3d4b9586a128ae3da01696a9255ce09",
     "notices/catalog.json": "e302cf8ccfc4816d9122eda2e59438913d47f10e18b630f7d1d9a40e094d197f",
@@ -25,10 +25,10 @@
     "scripts/release-build.sh": "88305c89091f18ef2a80e5e99bd967ce503e6f8bf91ba26e675ae8ae8dbe726a"
   },
   "outputs": {
-    "aarch64-apple-darwin": "254fee596cc18934b2fe484190a815425c32ead72b8b3af80db92cf1fd95aee6",
-    "aarch64-unknown-linux-musl": "8c7e940baf422d5ffad3045b48ac8e14a8f708a5f5e7ea96f0f8138c5534fce1",
-    "x86_64-apple-darwin": "1ec51f436e7b21135c3d96685b0cf94b0d445a6ae8babc6adafacfcfd1198198",
-    "x86_64-pc-windows-gnu": "796bd40397cbde433125b4371a274f8ead2d4ec168289a0c1f7fa78f58427568",
-    "x86_64-unknown-linux-musl": "1f9ef0dc47652497cb7acd6c6fd728e23e76890f595c9d8aca58ab54278b9c25"
+    "aarch64-apple-darwin": "277fca110ea4bb76cb599d2a138bfee98047a3ecc57d5bc6b728c5df3e1104bc",
+    "aarch64-unknown-linux-musl": "846bd7f0f1cb4244a0190f58f6c3db7a83e357ed41ea7d5816e182004b6de809",
+    "x86_64-apple-darwin": "5ba002d4c4e9f72bbf368945c1409ce9a2fa6893faa19f5ab649e9ea8b0b6e6f",
+    "x86_64-pc-windows-gnu": "bf864bf3a722157a67ab4dd3153f406ea9fe4315737551bc258d4dfeb0175116",
+    "x86_64-unknown-linux-musl": "f0bf407725ed92b0ec83af91db7f1d46d596c7a9d4ffe623a070a406e6409cae"
   }
 }
