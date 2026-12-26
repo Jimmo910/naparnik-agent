@@ -201,7 +201,7 @@ warn_if_downgrade() {
 warn_if_shadowed() {
     found="$(command -v naparnik || true)"
     if [ -f "$found" ] && [ "$found" != "$dest" ] && ! cmp -s -- "$found" "$dest"; then
-        printf 'предупреждение: в PATH команда naparnik запускает %s. Чтобы запустить установленную копию, укажите полный путь %s\n' "$found" "$dest" >&2
+        printf 'предупреждение: в PATH команда naparnik запускает %s. Укажите полный путь %s или поставьте каталог %s в начало PATH.\n' "$found" "$dest" "$bindir" >&2
     fi
 }
 

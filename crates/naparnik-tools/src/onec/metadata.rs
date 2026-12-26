@@ -230,6 +230,7 @@ fn ends_header(format: DumpFormat, rel: &[String]) -> bool {
             "producedTypes"
                 | "name"
                 | "synonym"
+                | "comment"
                 | "objectBelonging"
                 | "extendedConfigurationObject"
         ),
@@ -496,6 +497,14 @@ mod tests {
             t(&["v8:StandardPeriod"], None, None, None),
             "StandardPeriod"
         );
+    }
+
+    #[test]
+    fn an_edt_comment_can_precede_the_adoption_mark() {
+        let xml = "<Catalog><name>Stock</name><comment>Sample</comment>\
+                   <objectBelonging>Adopted</objectBelonging></Catalog>";
+        let node = parse_object(xml, DumpFormat::Edt, Depth::Header).unwrap();
+        assert_eq!(node.belonging.as_deref(), Some("Adopted"));
     }
 
     #[test]

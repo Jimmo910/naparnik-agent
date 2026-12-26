@@ -110,10 +110,6 @@ pub const LOGIN_ENV_OVERRIDES: &str =
 pub const LOGIN_SETTING_OVERRIDES: &str =
     "В настройках указан api_key_file - используется он, а не сохранённый ключ:";
 pub const LOGIN_CHECK_HINT: &str = "Проверить ключ: naparnik doctor";
-pub const LOGOUT_DONE: &str = "Ключ удалён:";
-pub const LOGOUT_NONE: &str = "Сохранённого ключа нет:";
-pub const LOGOUT_FAILED: &str = "не удалось удалить файл ключа";
-pub const LOGOUT_ENV_STILL_SET: &str = "Переменная NAPARNIK_API_KEY всё ещё задана";
 
 // The start without the key in the environment (`keypipe.rs`).
 /// macOS: the restart without `NAPARNIK_API_KEY` failed; the key stays in the variable.

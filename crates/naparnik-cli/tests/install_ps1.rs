@@ -344,6 +344,7 @@ fn a_bad_candidate_leaves_the_working_program_in_place() {
         for candidate in [broken, std::env::current_exe().unwrap()] {
             let out = setup.script(&["-Binary".as_ref(), candidate.as_os_str()]);
             assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+            assert!(show(&out).contains("Windows"), "{}", show(&out));
             assert_eq!(read(&setup.dest()), read(&v1));
             assert_eq!(setup.files(), ["naparnik.exe"]);
         }
@@ -368,6 +369,89 @@ fn a_failed_retry_preserves_the_only_copy_after_an_interruption() {
         assert_eq!(out.status.code(), Some(1), "{}", show(&out));
         assert_eq!(read(&setup.dest()), read(&v1));
         assert_eq!(setup.files(), ["naparnik.exe", "naparnik.exe.new"]);
+    }
+}
+
+#[test]
+fn without_a_record_the_most_recent_marked_copy_wins() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let (v1, v2) = (setup.build("v1"), setup.build("v2"));
+        setup.install(&v1);
+        let older = setup.dir.join("naparnik.exe.old");
+        let newer = setup.dir.join("naparnik.exe.old.2");
+        // Keep the first backup outside the directory until the second install finishes.
+        let parked = setup.tmp.path().join("parked");
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &parked));
+        setup.install(&v2);
+        retry_sharing_violation(&setup.dest(), || std::fs::rename(setup.dest(), &newer));
+        std::fs::rename(parked, &older).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let missing = setup.tmp.path().join("missing.exe");
+        let out = setup.script(&["-Binary".as_ref(), missing.as_os_str()]);
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&v2));
+        assert_eq!(read(&older), read(&v1));
+    }
+}
+
+#[test]
+fn recovery_retries_a_busy_backup() {
+    // Signal the actual retry, independent of shell startup. Leave file access and hashing intact.
+    let hooks = r"
+function Start-Sleep([int]$Milliseconds) {
+    [IO.File]::WriteAllText((Join-Path $env:NK_DIR 'retry'), 'waiting')
+    Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+}";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        std::fs::create_dir(&setup.dir).unwrap();
+        let original = setup.build("original");
+        // A .saved file can only be restored through the recorded digest.
+        let backup = setup.dir.join("naparnik.exe.saved");
+        std::fs::copy(&original, &backup).unwrap();
+        let hash = powershell(
+            &shell,
+            &[("NK_BACKUP", backup.as_os_str())],
+            "(Get-FileHash -LiteralPath $env:NK_BACKUP).Hash",
+        );
+        let record = setup
+            .dir
+            .join("naparnik.1.00000000000000000000000000000000.new.exe.restore");
+        std::fs::write(record, format!("naparnik.exe.saved {hash}")).unwrap();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&backup)
+            .unwrap();
+        let retry = setup.dir.join("retry");
+        let missing = setup.tmp.path().join("missing.exe");
+        let out = std::thread::scope(|scope| {
+            let run = scope.spawn(|| run_with_hooks(&setup, &missing, hooks));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !retry.exists() && !run.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let retried = retry.exists();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(hold);
+            let out = run.join().unwrap();
+            assert!(
+                retried,
+                "no retry under {}: {}",
+                shell.display(),
+                show(&out)
+            );
+            out
+        });
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert!(!backup.exists(), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&original));
     }
 }
 
@@ -1134,7 +1218,8 @@ fn uninstall_keeps_a_shared_directory_in_path() {
         key.set(r"%SystemRoot%\invented;%NK_TEST_ROOT%\install dir");
         let before = key.path(&setup);
         run_on_key(&setup, &key, &binary, false);
-        run_on_key(&setup, &key, &binary, true);
+        let out = run_on_key(&setup, &key, &binary, true);
+        assert!(out.contains("other.exe"), "{out}");
         assert_eq!(key.path(&setup), before);
         assert_eq!(read(&other), b"mine");
     }
