@@ -51,7 +51,7 @@ async fn only_committed(program: &Program, root: &Path) -> Result<bool> {
         "--ignored",
         "--ignore-submodules=dirty",
     ];
-    let found = git.run(&args).await?;
+    let found = git.walk(&args).await?;
     // Files that were not written yet are all that may differ.
     Ok(fields(&found).all(|entry| entry.starts_with(b" D ")))
 }

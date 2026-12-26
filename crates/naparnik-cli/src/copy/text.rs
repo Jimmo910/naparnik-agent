@@ -22,6 +22,7 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::NotRepository => "проект не в репозитории git (нужны git init и коммит)".to_owned(),
         Error::Untrusted(directory) => crate::text::git_untrusted(directory),
         Error::Staging(problem) => staging(problem),
+        Error::Unreadable(dirs) => unreadable(dirs),
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
             "в репозитории git нет ни одного коммита (нужен хотя бы один)".to_owned()
@@ -83,20 +84,23 @@ pub(crate) fn no_worktree(error: &Error) -> String {
     }
 }
 
+fn unreadable(dirs: &Directories) -> String {
+    let named = match (dirs.shown.len(), dirs.more) {
+        (0, n) => format!("каталоги (всего {n}, имена неизвестны)"),
+        (1, 0) => format!("каталог {}", dirs.quoted()),
+        (_, 0) => format!("каталоги {}", dirs.quoted()),
+        (_, n) => format!("каталоги {} и ещё {n}", dirs.quoted()),
+    };
+    format!(
+        "git не смог открыть {named} и мог пропустить новые файлы. \
+         Восстановите доступ, прежде чем сохранять файлы и удалять копию"
+    )
+}
+
 fn staging(problem: &Staging) -> String {
     let mut reasons = Vec::new();
-    let dirs = &problem.unreadable;
-    if !dirs.is_empty() {
-        let named = match (dirs.shown.len(), dirs.more) {
-            (0, n) => format!("каталоги (всего {n}, имена неизвестны)"),
-            (1, 0) => format!("каталог {}", dirs.quoted()),
-            (_, 0) => format!("каталоги {}", dirs.quoted()),
-            (_, n) => format!("каталоги {} и ещё {n}", dirs.quoted()),
-        };
-        reasons.push(format!(
-            "git не смог открыть {named} и мог пропустить новые файлы. \
-             Восстановите доступ, прежде чем сохранять файлы и удалять копию"
-        ));
+    if !problem.unreadable.is_empty() {
+        reasons.push(unreadable(&problem.unreadable));
     }
     if !problem.nested.is_empty() {
         reasons.push(nested_repositories(&problem.nested));
@@ -371,13 +375,15 @@ pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String
     format!("{line}. Продолжить: naparnik --worktree {name}. ")
 }
 
-/// On Windows only ordinary names go into the suggested command.
+/// Never put a path into a command if displaying it would change it or split the line.
 pub(crate) fn manual_path(path: &str, windows: bool) -> bool {
-    windows
-        && (path.ends_with('\\')
-            || !path
-                .chars()
-                .all(|c| c.is_alphanumeric() || " ._-:/\\()".contains(c)))
+    if !windows {
+        return path.contains(['\n', '\t']) || naparnik_core::display::hides(path);
+    }
+    path.ends_with('\\')
+        || !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-:/\\()".contains(c))
 }
 
 /// One argument for the suggested commands, or None for manual substitution.
@@ -387,7 +393,7 @@ pub(crate) fn command_word(path: &str) -> Option<String> {
     } else if cfg!(windows) {
         Some(format!("\"{path}\""))
     } else {
-        Some(format!("'{}'", sanitize(path).replace('\'', r"'\''")))
+        Some(format!("'{}'", path.replace('\'', r"'\''")))
     }
 }
 
@@ -406,6 +412,14 @@ pub(crate) fn directory_argument(path: &str) -> Argument {
         Argument {
             word,
             note: String::new(),
+        }
+    } else if cfg!(unix) {
+        Argument {
+            word: "<каталог>".to_owned(),
+            note: format!(
+                "В пути {path:?} есть специальные символы. Вместо <каталог> подставьте исходный путь \
+                 в кавычках по правилам вашей оболочки. "
+            ),
         }
     } else {
         Argument {
@@ -426,6 +440,10 @@ pub(crate) fn quoted(path: &Path) -> Argument {
 /// Before [`how_to_remove`] when the copy was kept without looking into it.
 pub(super) const NOT_LOOKED: &str =
     "Напарник не проверил, есть ли в ней ваши изменения и коммиты: посмотрите сами.";
+
+pub(super) fn after_access(name: &str) -> String {
+    format!("Проверьте изменения. Чтобы продолжить работу, выполните naparnik --worktree {name}.")
+}
 
 /// Added to [`kept`].
 pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {

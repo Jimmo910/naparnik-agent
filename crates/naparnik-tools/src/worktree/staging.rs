@@ -1,4 +1,4 @@
-//! Diagnostics from staging the agent's copy in a temporary index.
+//! Diagnostics from staging an agent's copy and walking a named copy.
 mod model_text;
 
 use super::git::{Git, failure};
@@ -128,13 +128,26 @@ fn nested<'a, 'p>(
     None
 }
 
+fn diagnostic(line: &str) -> bool {
+    ["warning: ", "error: ", "fatal: ", "hint: "]
+        .iter()
+        .any(|s| line.starts_with(*s))
+}
+
+/// A name can contain the delimiter followed by a line break. A tracked file's
+/// "path: Permission denied" cannot end such a name.
+fn another_ending(rest: &str) -> bool {
+    rest.lines()
+        .take_while(|line| !diagnostic(line))
+        .any(|line| line.contains("/': "))
+}
+
 /// An unreadable directory has no entry in ls-files. Count a lossy or truncated name without
 /// presenting it as a path.
 fn directory(warning: &str) -> (Option<&str>, &str) {
     let mut end = 0;
     for line in warning.split_inclusive('\n') {
-        let prefixes = ["warning: ", "error: ", "fatal: "];
-        if end > 0 && prefixes.iter().any(|s| line.starts_with(*s)) {
+        if end > 0 && diagnostic(line) {
             break;
         }
         end += line.len();
@@ -143,14 +156,28 @@ fn directory(warning: &str) -> (Option<&str>, &str) {
         }
         if let Some((path, _)) = warning[..end].rsplit_once("': ") {
             let name = path.trim_end_matches('/');
-            let known = !name.is_empty() && !name.contains(['?', '\u{fffd}']);
-            return (known.then_some(name), &warning[end..]);
+            let rest = &warning[end..];
+            let known =
+                !name.is_empty() && !name.contains(['?', '\u{fffd}']) && !another_ending(rest);
+            return (known.then_some(name), rest);
         }
     }
     (None, warning.split_once('\n').map_or("", |(_, rest)| rest))
 }
 
-pub(super) fn refusal(mut message: &str, paths: &[u8]) -> Error {
+pub(super) fn refusal(message: &str, paths: &[u8]) -> Error {
+    let problem = diagnostics(message, paths);
+    if problem.nested.is_empty() && problem.unreadable.is_empty() {
+        return Error::Git(problem.other);
+    }
+    Error::Staging(Box::new(problem))
+}
+
+pub(super) fn unreadable(stderr: &[u8]) -> Directories {
+    diagnostics(&String::from_utf8_lossy(stderr), b"").unreadable
+}
+
+fn diagnostics(mut message: &str, paths: &[u8]) -> Staging {
     let names = candidates(paths);
     let mut problem = Staging::default();
     let mut other = Vec::new();
@@ -170,12 +197,11 @@ pub(super) fn refusal(mut message: &str, paths: &[u8]) -> Error {
             message = rest;
         }
     }
-    if problem.nested.is_empty() && problem.unreadable.is_empty() {
-        return Error::Git(shortened(other.join("\n")));
+    if !problem.nested.is_empty() || !problem.unreadable.is_empty() {
+        other.retain(|line| is_cause(line));
     }
-    other.retain(|line| is_cause(line));
     problem.other = shortened(other.join("\n"));
-    Error::Staging(Box::new(problem))
+    problem
 }
 
 fn is_cause(line: &str) -> bool {
