@@ -499,6 +499,43 @@ fn login_saves_the_key_and_logout_removes_it() {
     assert!(r.stdout.contains("Сохранённого ключа нет"), "{}", r.stdout);
 }
 
+#[test]
+fn logout_ignores_broken_user_and_project_settings() {
+    let sb = Sandbox::new();
+    let project = sb.tmp.path().join("project");
+    let project_file = naparnik_core::config::project_config_file(&project);
+    let user_file = sb.config_dir().join("config.toml");
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    std::fs::create_dir_all(project_file.parent().unwrap()).unwrap();
+    for file in [user_file, project_file] {
+        std::fs::write(&file, "[broken").unwrap();
+        std::fs::write(sb.key_file(), FAKE_KEY).unwrap();
+        let r = run(sb.command(None, true), &["logout"]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        assert!(!sb.key_file().exists());
+        assert!(r.stderr.contains("NAPARNIK_API_KEY"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[broken");
+        std::fs::write(file, "").unwrap();
+    }
+}
+
+#[test]
+fn login_keeps_the_previous_key_when_a_401_body_breaks_off() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    let previous = "fake-previous\n";
+    std::fs::write(sb.key_file(), previous).unwrap();
+    let server = MockServer::start();
+    let refusal = MockResponse::json(401, &json!({"error": "refused"})).abort_after_body();
+    server.expect_request(Expectation::get(&p("/budget")).respond(refusal));
+    let r = run_with_stdin(sb.command(Some(&server.url()), false), &["login"], FAKE_KEY);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("Ключ не сохранён"));
+    assert!(std::fs::read_to_string(sb.key_file()).unwrap() == previous);
+    server.verify();
+    assert_eq!(server.received().len(), 1);
+}
+
 /// A key the server refuses is not saved. After a server error it is saved and said to be
 /// unchecked, and the server was asked once.
 #[test]
@@ -2578,31 +2615,35 @@ fn exec_resume_continues_the_saved_conversation() {
 }
 
 #[test]
-fn exec_resume_of_a_deleted_conversation_exits_1() {
+fn exec_resume_rechecks_the_same_conversation_after_a_refusal() {
+    for (status, kind, message) in [
+        (403, "access_denied", "диалог недоступен"),
+        (404, "not_found", "диалог удалён на сервере"),
+    ] {
+        retry_failed_resume(status, kind, message);
+    }
+}
+
+fn retry_failed_resume(status: u16, kind: &str, message: &str) {
     let sb = Sandbox::new();
     let server = MockServer::start();
     exec_once(&sb, &server, &[], false);
     let id = session_id_of(&journals(&sb)[0]);
 
-    server.expect_request(
-        Expectation::get(&p(&format!("/conversations/{CONV}"))).respond(MockResponse::api_error(
-            404,
-            "not_found",
-            json!("Conversation not found"),
-        )),
-    );
-    let r = run(
-        sb.command(Some(&server.url()), true),
-        &["exec", "--resume", &id, "ещё"],
-    );
-    assert_eq!(r.code, Some(1), "{}", r.stderr);
-    assert!(
-        r.stderr.contains("диалог удалён на сервере"),
-        "{}",
-        r.stderr
-    );
-    assert!(r.stdout.is_empty(), "{}", r.stdout);
-    server.verify();
+    for _ in 0..2 {
+        server.expect_request(
+            Expectation::get(&p(&format!("/conversations/{CONV}")))
+                .respond(MockResponse::api_error(status, kind, json!("Unavailable"))),
+        );
+        let r = run(
+            sb.command(Some(&server.url()), true),
+            &["exec", "--resume", &id, "ещё"],
+        );
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        assert!(r.stderr.contains(message), "{}", r.stderr);
+        assert!(r.stdout.is_empty(), "{}", r.stdout);
+        server.verify();
+    }
 }
 
 /// The conversation is there when the session is resumed and gone when the message is sent: the

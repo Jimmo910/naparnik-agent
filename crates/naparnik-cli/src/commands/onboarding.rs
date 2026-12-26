@@ -5,9 +5,10 @@ use std::process::{Command, Stdio};
 
 use naparnik_api::ApiKey;
 use naparnik_core::config::{EnvSource as _, KeyLookupError, SystemEnv, find_key};
+use naparnik_core::display::sanitize;
 
 use super::login;
-use crate::errors::EXIT_INTERRUPTED;
+use crate::errors::{self, EXIT_INTERRUPTED};
 use crate::signals::Interrupts;
 use crate::{context::Context, text};
 
@@ -63,18 +64,21 @@ enum Choice {
 async fn run_setup(
     mut read: impl FnMut() -> io::Result<Option<String>>,
     mut emit: impl FnMut(&str),
-    mut login: impl AsyncFnMut(Option<ApiKey>) -> bool,
+    mut login: impl AsyncFnMut(Option<ApiKey>) -> anyhow::Result<bool>,
 ) -> io::Result<bool> {
     emit(text::ONBOARDING_GREETING);
     loop {
         match choose(&mut read, &mut emit)? {
             Choice::Leave => return Ok(false),
             Choice::Again => {}
-            Choice::Login(key) => {
-                if login(key).await {
-                    return Ok(true);
+            Choice::Login(key) => match login(key).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(err) => {
+                    let message = errors::render(&err);
+                    emit(&format!("{}: {}", text::ERROR, sanitize(&message)));
                 }
-            }
+            },
         }
     }
 }
@@ -115,18 +119,14 @@ fn read_line() -> io::Result<Option<String>> {
 }
 
 /// Saves the pasted key, else one asked for under the page of keys.
-async fn try_login(ctx: &Context, pasted: Option<ApiKey>) -> bool {
-    let saved = match pasted {
+async fn try_login(ctx: &Context, pasted: Option<ApiKey>) -> anyhow::Result<bool> {
+    match pasted {
         Some(key) => login::save(ctx, &key).await,
         None => {
             show_key_page();
             login::enter(ctx).await
         }
-    };
-    saved.unwrap_or_else(|err| {
-        eprintln!("{}: {err}", text::ERROR);
-        false
-    })
+    }
 }
 
 fn show_key_page() {
@@ -194,12 +194,45 @@ mod tests {
             |_| {},
             async |_| {
                 attempts += 1;
-                attempts == 2
+                Ok(attempts == 2)
             },
         )
         .await?;
         assert!(completed);
         assert_eq!(attempts, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_save_shows_the_system_error_and_prompts_again() -> anyhow::Result<()> {
+        use naparnik_testkit::{Expectation, MockResponse, MockServer};
+
+        const KEY: &str = "fake-key-onboarding-012345";
+        let server = MockServer::start();
+        server.expect_request(
+            Expectation::get("/public/v1/budget").respond(MockResponse::text(503, "unavailable")),
+        );
+        let tmp = tempfile::tempdir()?;
+        let ctx = super::Context::fixture(tmp.path(), &server.url(), "")?;
+        let path = ctx.dirs.default_key_file();
+        let (_, staged) = naparnik_core::config::key_file_paths(&path)?;
+        std::fs::create_dir_all(&staged)?;
+        let cause = std::fs::remove_file(&staged).unwrap_err().to_string();
+
+        let mut input = [KEY, "1", "/exit"].into_iter();
+        let mut shown = String::new();
+        let completed = run_setup(
+            || Ok(input.next().map(str::to_owned)),
+            |message| shown.push_str(message),
+            async |key| super::try_login(&ctx, key).await,
+        )
+        .await?;
+        server.verify();
+        assert!(!completed);
+        assert!(!shown.contains(KEY));
+        assert!(shown.contains(crate::text::LOGIN_SAVE_FAILED));
+        assert!(shown.contains(&cause));
+        assert!(shown.ends_with(crate::text::ONBOARDING_COMMAND));
         Ok(())
     }
 
@@ -213,7 +246,7 @@ mod tests {
                 |_| {},
                 async |_| {
                     attempted = true;
-                    false
+                    Ok(false)
                 },
             )
             .await?;
@@ -232,7 +265,7 @@ mod tests {
             |message| shown.push_str(message),
             async |key: Option<ApiKey>| {
                 keys.push(key.map(|key| key.expose_secret().to_owned()));
-                true
+                Ok(true)
             },
         )
         .await?;

@@ -64,7 +64,7 @@ pub(super) struct Host {
     offers_changes: watch::Receiver<()>,
     /// The lists of `/mcp` under way; they end with the host.
     mcp_lists: JoinSet<()>,
-    /// The prompt an MCP server is asked for; the next one ends it, and so does the host.
+    /// One message in preparation, either an MCP prompt or a skill with tool calls.
     prompts: JoinSet<()>,
     /// The commands of the session's files and servers.
     commands: Arc<Catalog>,
@@ -179,9 +179,10 @@ impl Host {
             if let HostRequest::SkillTools { id, expansion } = request {
                 // The engine serves it between turns: on a task of its own, so the other
                 // requests are not held up meanwhile.
+                self.stop_prompt();
                 let skill_tools = self.skill_tools.clone();
                 let replies = replies.clone();
-                tokio::spawn(async move {
+                self.prompts.spawn(async move {
                     let (results, warnings) =
                         crate::workmate::tool_results(&skill_tools, &expansion).await;
                     let _ = replies.send(HostReply::SkillResults {
@@ -257,7 +258,7 @@ impl Host {
         });
     }
 
-    /// Drops the request to the server, which is told so. The tasks that have ended are forgotten.
+    /// Drops the request to the server or the receiver of the engine's skill results.
     fn stop_prompt(&mut self) {
         self.prompts.abort_all();
         while self.prompts.try_join_next().is_some() {}

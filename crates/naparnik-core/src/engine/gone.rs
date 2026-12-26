@@ -114,6 +114,7 @@ impl State {
         let created = self
             .race(async move { backend.create_conversation(&params).await })
             .await??;
+        self.config.resume = None;
         self.conversation = Some(created.clone());
         self.leaf = None;
         self.pending = None;

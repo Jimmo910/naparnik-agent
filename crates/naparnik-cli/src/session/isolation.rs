@@ -3,12 +3,29 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use naparnik_core::config::{Dirs, PermissionMode, SandboxSettings};
+use naparnik_core::config::{Dirs, PermissionMode, SandboxSettings, key_file_paths};
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::sandbox::{self, CommandSandbox, PolicyInputs, SandboxPolicy};
 
-use super::{permission_policy, protected_files};
+use super::permission_policy;
 use crate::context::Context;
+
+/// Protect user settings, the key and its staging file, and any custom key file.
+pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
+    let key = ctx.dirs.default_key_file();
+    let mut protected = vec![ctx.dirs.config.clone()];
+    if let Ok((target, staging)) = key_file_paths(&key) {
+        if target != key {
+            protected.push(target);
+        }
+        protected.push(staging);
+    }
+    protected.push(key);
+    if let Some(file) = &ctx.config.settings.api_key_file {
+        protected.push(file.clone());
+    }
+    protected
+}
 
 /// The command sandbox for this project and settings (`[sandbox]`): the policy and the backend
 /// of this OS, probed once. Used by a session and by `naparnik doctor`.

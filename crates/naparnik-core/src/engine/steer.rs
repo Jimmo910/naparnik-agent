@@ -64,11 +64,11 @@ impl State {
             self.steer.taken = self.steer.queue.take_messages();
         }
         if self.steer.taken.is_empty() {
-            return self.exchange(conversation, message, true).await;
+            return self.exchange(conversation, message, None).await;
         }
         let input = queue::text_of(&self.steer.taken);
         let typed = queue::typed_in(&self.steer.taken);
-        self.exchange(conversation, message.without_generation(), true)
+        self.exchange(conversation, message.without_generation(), None)
             .await?;
         let added = self.behind_message(&input, &typed).await?;
         self.send_hooked(conversation, &input, Some(model_text::STEER_NOTE), &added)
@@ -103,7 +103,7 @@ impl State {
         let tools = self.race(registry.current_tools()).await?;
         let parent = self.leaf.clone();
         let message = OutgoingMessage::user(parent.clone(), content, tools);
-        let result = self.exchange(conversation, message, true).await;
+        let result = self.exchange(conversation, message, None).await;
         let unanswered = match &result {
             Err(Stop::Api(_)) => true,
             // The user stopped it before the server had stored it.
