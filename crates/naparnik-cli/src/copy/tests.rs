@@ -371,7 +371,17 @@ fn the_screen_names_every_cause_of_a_failed_add() {
 fn a_network_refusal_names_the_settings_path_and_the_project_disk() {
     let file = SettingsError::Network(PathBuf::from("store/config"));
     let message = text::no_worktree(&Error::Settings(file));
-    for part in ["сетевом диске", "оригинала", "Путь: store/config"] {
+    for part in [
+        "Перенесите",
+        "локальный диск",
+        "диск проекта",
+        "Путь: store/config",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let include = SettingsError::Include("store/shared".to_owned());
+    let message = text::no_worktree(&Error::Settings(include));
+    for part in ["сетевом диске", "проект", "store/shared"] {
         assert!(message.contains(part), "{message}");
     }
 }

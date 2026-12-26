@@ -80,7 +80,7 @@ impl Mounts {
 /// write `top` and `writable`. `projects`: the project of the user and, when that is a copy, its
 /// original. `top` may be a copy on another disk, and it is what git says, so it does not count as
 /// one. What is refused:
-/// - a directory or file on a network drive, unless one of `projects` is there;
+/// - a git directory or settings file on a network drive, unless one of `projects` is there;
 /// - a directory that commands may write, except a `.git` (of `top` only its own);
 /// - a common directory that is not the one of a linked worktree (`<common>/worktrees/<name>`);
 /// - a link in place of a file with settings, and one that commands may replace on the way there;
@@ -93,6 +93,17 @@ pub fn check(
     writable: &[PathBuf],
     projects: &[PathBuf],
 ) -> Result<Mounts, SettingsError> {
+    check_with_mounts(top, git_dir, common_dir, writable, projects, Mounts::read())
+}
+
+fn check_with_mounts(
+    top: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    writable: &[PathBuf],
+    projects: &[PathBuf],
+    mounts: Mounts,
+) -> Result<Mounts, SettingsError> {
     let real = |path: &Path| path.canonicalize().map_err(|_| elsewhere(path));
     let (top, git_dir, common_dir) = (real(top)?, real(git_dir)?, real(common_dir)?);
     let open = Open {
@@ -100,7 +111,6 @@ pub fn check(
         writable: present(writable),
     };
     let projects = present(projects);
-    let mounts = Mounts::read();
     for dir in [&common_dir, &git_dir] {
         mounts.check(dir, &projects)?;
         if !open.keeps(dir) {
@@ -211,14 +221,17 @@ fn check_files(
     if let Some(link) = settings.iter().find(|file| file.is_symlink()) {
         return Err(SettingsError::Linked(link.clone()));
     }
-    let pointer = Some(top.join(GIT)).filter(|file| file.is_file());
-    for file in settings.into_iter().chain(pointer) {
+    for file in settings {
         let count = names(&file);
         // A file on Unix may itself be a mount point.
         if cfg!(unix) && count.is_ok() {
             mounts.check(&file, projects)?;
         }
         one_name(file, count)?;
+    }
+    let pointer = top.join(GIT);
+    if pointer.is_file() {
+        check_names(pointer)?;
     }
     Ok(())
 }

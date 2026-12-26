@@ -12,17 +12,19 @@ const LIMIT: usize = 1024 * 1024;
 pub(super) struct Table {
     remote: HashMap<u64, bool>,
     points: HashMap<PathBuf, u64>,
+    #[cfg(all(test, target_os = "linux"))]
+    devices: HashMap<u64, u64>,
 }
 
 impl Table {
     /// A partial table cannot tell which mount covers a path.
     pub(super) fn read(input: impl Read) -> Self {
-        let mut text = String::new();
-        let read = input.take(LIMIT as u64 + 1).read_to_string(&mut text);
-        if read.is_err() || text.len() > LIMIT {
+        let mut bytes = Vec::new();
+        let read = input.take(LIMIT as u64 + 1).read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() > LIMIT {
             return Self::default();
         }
-        Self::parse(&text).unwrap_or_default()
+        Self::parse(&String::from_utf8_lossy(&bytes)).unwrap_or_default()
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -41,42 +43,49 @@ impl Table {
         Some(table)
     }
 
-    /// Without either mount IDs or a table, compare the device numbers of existing files.
     #[cfg(target_os = "linux")]
     pub(super) fn allows(&self, path: &Path, projects: &[PathBuf]) -> bool {
         use std::os::unix::fs::MetadataExt as _;
 
-        if self.remote.is_empty() && mount_id(path).is_none() {
-            let device = |path: &Path| path.metadata().ok().map(|meta| meta.dev());
-            return device(path)
-                .is_some_and(|here| projects.iter().any(|project| device(project) == Some(here)));
+        #[cfg(test)]
+        if !self.devices.is_empty() {
+            let id = |path: &Path| self.at(path);
+            let device = |path: &Path| self.devices.get(&id(path)?).copied();
+            return self.near(path, projects, id, device);
         }
-        self.near(path, projects, mount_id)
+        self.near(path, projects, mount_id, |path| {
+            path.metadata().ok().map(|meta| meta.dev())
+        })
     }
 
-    /// Prefer the kernel's mount ID. On older kernels use the deepest mount point on the
-    /// canonical path, the last entry at that point as in bwrap. For an ID missing from
-    /// the table, require a match with the project itself.
+    /// The deepest mount point on the canonical path, the last entry there as in bwrap.
+    fn at(&self, path: &Path) -> Option<u64> {
+        path.ancestors().find_map(|p| self.points.get(p).copied())
+    }
+
+    /// Prefer the kernel's mount ID. Several mounts of one file system can share a device number.
     pub(super) fn near(
         &self,
         path: &Path,
         projects: &[PathBuf],
         id: impl Fn(&Path) -> Option<u64>,
+        device: impl Fn(&Path) -> Option<u64>,
     ) -> bool {
-        let mount = |path: &Path| {
-            id(path).or_else(|| path.ancestors().find_map(|p| self.points.get(p).copied()))
-        };
-        let Some(here) = mount(path) else {
-            return false;
-        };
-        self.remote.get(&here) == Some(&false)
-            || projects.iter().any(|project| mount(project) == Some(here))
+        let mount = |path: &Path| id(path).or_else(|| self.at(path));
+        if let Some(here) = mount(path)
+            && (self.remote.get(&here) == Some(&false)
+                || projects.iter().any(|project| mount(project) == Some(here)))
+        {
+            return true;
+        }
+        device(path)
+            .is_some_and(|here| projects.iter().any(|project| device(project) == Some(here)))
     }
 }
 
 /// File servers, distributed file systems and FUSE clients. For FUSE, the block driver
 /// (including ntfs-3g) and the local encryption layers work on local data. Require a
-/// project on the same mount for FUSE drivers without a known local subtype.
+/// project on the same file system for FUSE drivers without a known local subtype.
 fn remote(kind: &str) -> bool {
     match kind {
         "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" => true,

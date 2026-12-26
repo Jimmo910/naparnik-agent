@@ -1,8 +1,8 @@
 //! Where a file may lie that the settings of a repository include. Git goes the whole way to it each
 //! time it is started. So the file, every directory and every link on the way have to be outside of
-//! everything that commands may write, and on a disk of this computer or on the network
-//! drive of the project. A `.git` is no exception. A relative path begins at the settings: it may go
-//! up from there out of the project, and from the first directory above the project on the rule holds.
+//! everything that commands may write. The file system check accepts local disks, the project's
+//! network drive and the directories leading to the project. A relative path may begin by going
+//! up from the settings out of the project.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -28,7 +28,7 @@ pub(crate) struct Outside {
     missing: Vec<(PathBuf, OsString)>,
     /// Canonical.
     projects: Vec<PathBuf>,
-    /// The same mounts as for the repository settings. Absent for a git program lookup.
+    /// The mount snapshot returned by [`super::check`].
     mounts: Option<Mounts>,
 }
 
@@ -112,13 +112,18 @@ impl Outside {
         Some(())
     }
 
-    /// Whether `path` is there, on a disk of this computer and not among what commands may write.
+    /// Whether `path` is on an accepted file system and outside what commands may write.
     fn is_closed(&self, path: &Path) -> bool {
         let Ok(real) = path.canonicalize() else {
             return false;
         };
         let near = match &self.mounts {
-            Some(mounts) => mounts.near(&real, &self.projects),
+            Some(mounts) => {
+                self.projects
+                    .iter()
+                    .any(|project| project.starts_with(&real))
+                    || mounts.near(&real, &self.projects)
+            }
             None => is_near(&real, &self.projects),
         };
         near && !self.open.holds(&real) && id(&real).is_none_or(|it| !self.ids.contains(&it))
