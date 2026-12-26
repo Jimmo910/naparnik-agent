@@ -80,19 +80,22 @@ impl SandboxPolicy {
         self.scan_roots().any(|dir| path.starts_with(dir))
     }
 
-    /// For settings in a restricted directory, guard the way from the outermost write root.
+    /// Seatbelt keeps this outermost write root and the directories down to the settings
+    /// in place for both sessions and agents.
     /// Other denials (in particular the original project) keep their own symlink checks.
     pub(in crate::sandbox) fn setting_root(&self, path: &Path) -> Option<&PathBuf> {
-        let setting = self.restricted_roots.iter().any(|root| {
+        let project = self.project_roots().find(|root| path.starts_with(root));
+        let restricted = self.restricted_roots.iter().any(|root| {
             path.strip_prefix(root)
                 .is_ok_and(|rel| PROJECT_WRITE_DENY.iter().any(|name| rel == Path::new(name)))
         });
-        if !setting {
-            return self.project_of(path);
+        if project.is_none() && !restricted {
+            return None;
         }
         self.write_roots
             .iter()
             .filter(|root| path.starts_with(root))
             .min_by_key(|root| root.components().count())
+            .or(project)
     }
 }

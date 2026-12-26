@@ -88,6 +88,9 @@ fn home_paths(paths: &[&str]) -> String {
         .join(", ")
 }
 
+const SEATBELT_DIRS: &str = " The project directory, added directories and the writable directories \
+     that contain them cannot be renamed, moved or removed.";
+
 /// The preamble's sandbox section (only when the sandbox is active): exactly what is hidden and
 /// what is read-only. `asks`: an unsandboxed call is put to the user (false while confirmations
 /// are off: it runs at once unless an ask rule matches it).
@@ -98,11 +101,14 @@ pub(crate) fn preamble_sandbox(sandbox: PreambleSandbox, asks: bool) -> String {
     if let Reads::NoCommandRuns(why) = sandbox.reads {
         return format!("Command sandbox: every command that would run in it is refused: {why}.");
     }
-    let scope = if cfg!(target_os = "macos") {
-        "anywhere except the system and software directories (/System, /usr, /bin, /sbin, \
-         /Library, /Applications, /opt, /etc)"
+    let (scope, dirs) = if cfg!(target_os = "macos") {
+        (
+            "anywhere except the system and software directories (/System, /usr, /bin, /sbin, \
+             /Library, /Applications, /opt, /etc)",
+            SEATBELT_DIRS,
+        )
     } else {
-        "inside the project"
+        ("inside the project", "")
     };
     let home = if sandbox.home_protected {
         format!(
@@ -149,7 +155,7 @@ pub(crate) fn preamble_sandbox(sandbox: PreambleSandbox, asks: bool) -> String {
          letter case) {scope}; in the home directory {}; the settings, data and key files of \
          naparnik. They may write only inside the project directory, the temp directory and the \
          directories the user made writable, except project settings, .naparnik/ and git metadata: {git}{home}; \
-         {network}.{seen} If a command really needs more (downloading dependencies, writing outside \
+         {network}.{seen}{dirs} If a command really needs more (downloading dependencies, writing outside \
          the project), call run_command with unsandboxed: true and a short reason: {who}. Do not \
          work around the restrictions in other ways.",
         secret_forms(SECRET_NAMES),
@@ -205,16 +211,15 @@ const HINT_GIT_HEAD: &str = "[sandbox] The command ran isolated, and on this sys
      A refused checkout may already have changed the working tree: to run such a git command, \
      call run_command again with the same command, unsandboxed: true and a short reason.";
 
-/// The hint put after the output of a failed sandboxed command under Seatbelt that names `.git`
-/// or `HEAD` ([`crate::sandbox::CommandSandbox::denial_hint`]): which git commands need
-/// `unsandboxed` there. `asks` as for [`denial_hint`].
-pub(crate) fn denial_hint_head(asks: bool) -> String {
-    let who = if asks {
-        HINT_GIT_ASKS
-    } else {
-        HINT_GIT_NO_CONFIRMATIONS
-    };
-    format!("{HINT_GIT_HEAD} {who}")
+/// The Seatbelt hint names the protected directories. If the output names `.git` or `HEAD`
+/// (`head`), explain which git commands need `unsandboxed`. `asks` as for [`denial_hint`].
+pub(crate) fn denial_hint_seatbelt(head: bool, asks: bool) -> String {
+    match (head, asks) {
+        (false, true) => format!("{HINT_ISOLATED}{SEATBELT_DIRS} {HINT_ASKS}"),
+        (false, false) => format!("{HINT_ISOLATED}{SEATBELT_DIRS} {HINT_NO_CONFIRMATIONS}"),
+        (true, true) => format!("{HINT_GIT_HEAD} {HINT_GIT_ASKS}"),
+        (true, false) => format!("{HINT_GIT_HEAD} {HINT_GIT_NO_CONFIRMATIONS}"),
+    }
 }
 
 const HINT_GIT_ABOVE: &str = "[sandbox] A git repository lies above the directory of this \

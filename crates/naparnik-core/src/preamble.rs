@@ -1070,34 +1070,18 @@ mod tests {
         );
     }
 
-    /// The sandbox section only when the sandbox is active, the checks block only with
-    /// `[[checks]]`; both between the rules (and the 1C section) and the instructions; without
-    /// them the preamble is exactly the one before.
-    #[test]
-    fn preamble_snapshot_with_and_without_sandbox_and_checks() {
-        let plain = build_preamble(&facts(), &[]);
-        let around = "latest message.\n\nProject instructions";
-        assert!(plain.contains(around), "{plain}");
-        assert!(!plain.contains("sandbox"), "{plain}");
-        assert!(!plain.contains("check after the edit"), "{plain}");
-        let with = |sandbox: Option<PreambleSandbox>, checks: bool| {
-            let mut f = facts();
-            f.sandbox = sandbox;
-            f.checks = checks;
-            build_preamble(&f, &[])
-        };
-        let off_net = PreambleSandbox {
-            network: false,
-            home_protected: false,
-            writes_only: false,
-            reads: crate::sandbox::Reads::Everything,
-        };
-        let sandbox_off_net = model_text::preamble_sandbox(off_net, true);
+    fn assert_sandbox_snapshot_without_network(sandbox_off_net: &str) {
         let scope = if cfg!(target_os = "macos") {
             "anywhere except the system and software directories (/System, /usr, /bin, /sbin, \
              /Library, /Applications, /opt, /etc)"
         } else {
             "inside the project"
+        };
+        let dirs = if cfg!(target_os = "macos") {
+            " The project directory, added directories and the writable directories that contain \
+             them cannot be renamed, moved or removed."
+        } else {
+            ""
         };
         let git = if cfg!(target_os = "macos") {
             "in every .git the files config, config.worktree, commondir and info/attributes and \
@@ -1133,12 +1117,38 @@ mod tests {
                  They may write only \
                  inside the project directory, the temp directory and the directories the user \
                  made writable, except project settings, .naparnik/ and git metadata: {git}; the network is \
-                 denied. If a command really needs more (downloading dependencies, writing \
+                 denied.{dirs} If a command really needs more (downloading dependencies, writing \
                  outside the project), call run_command with unsandboxed: true and a short \
                  reason: the user decides whether to run it without isolation. Do not work \
                  around the restrictions in other ways."
             )
         );
+    }
+
+    /// The sandbox section only when the sandbox is active, the checks block only with
+    /// `[[checks]]`; both between the rules (and the 1C section) and the instructions; without
+    /// them the preamble is exactly the one before.
+    #[test]
+    fn preamble_snapshot_with_and_without_sandbox_and_checks() {
+        let plain = build_preamble(&facts(), &[]);
+        let around = "latest message.\n\nProject instructions";
+        assert!(plain.contains(around), "{plain}");
+        assert!(!plain.contains("sandbox"), "{plain}");
+        assert!(!plain.contains("check after the edit"), "{plain}");
+        let with = |sandbox: Option<PreambleSandbox>, checks: bool| {
+            let mut f = facts();
+            f.sandbox = sandbox;
+            f.checks = checks;
+            build_preamble(&f, &[])
+        };
+        let off_net = PreambleSandbox {
+            network: false,
+            home_protected: false,
+            writes_only: false,
+            reads: crate::sandbox::Reads::Everything,
+        };
+        let sandbox_off_net = model_text::preamble_sandbox(off_net, true);
+        assert_sandbox_snapshot_without_network(&sandbox_off_net);
         assert_eq!(
             with(Some(off_net), false),
             plain.replace(

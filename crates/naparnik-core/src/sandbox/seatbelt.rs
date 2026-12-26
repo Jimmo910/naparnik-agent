@@ -14,6 +14,8 @@
 //! - `subpath`/`literal` match the resolved path (symlinks followed, `/private/var` for
 //!   `/var`, case folded on a case-insensitive volume), also for paths that do not exist yet:
 //!   `write_deny` entries like a missing `.naparnik/` stay unwritable.
+//! - Settings stay in place. Every directory on the way to them, starting at the outermost
+//!   write root, gets a literal `file-write-unlink` denial.
 //! - Secret file names are matched by `regex` on the whole path anywhere on the system (another
 //!   project's `.env`, `~/certs/server.key`), except under the system and software trees of
 //!   [`SYSTEM_TREES`] (public certificate bundles such as `/etc/ssl/cert.pem` live there) that
@@ -259,24 +261,22 @@ fn head_rules() -> Result<String, SandboxError> {
     ))
 }
 
-/// The directories strictly between each settings root and the write-deny path under it
-/// (`.git` for `.git/hooks`): renaming or removing them would move the denied path away, so they
-/// are not writable themselves (their contents are).
+/// Keep the outermost write root and every directory down to the parent of each settings path.
+/// The literal unlink rule covers renames and removals, leaving the contents writable.
 fn write_deny_parents(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for path in &policy.write_deny {
         let Some(root) = policy.setting_root(path) else {
             continue;
         };
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if dir == root || !dir.starts_with(root) {
-                break;
-            }
+        for dir in path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+        {
             if !out.iter().any(|p| p == dir) {
                 out.push(dir.to_path_buf());
             }
-            cur = dir.parent();
         }
     }
     out
@@ -706,6 +706,7 @@ mod tests {
 
     #[cfg(unix)]
     const DENIES: &str = "(deny file-write* (subpath (param \"WRITE_DENY_0\")))\n\
+        (deny file-write-unlink (literal (param \"WRITE_DENY_DIR_0\")))\n\
         (deny file-write* (regex #\"/\\.[gG][iI][tT]$\" \
         #\"/\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](/|$)\" \
         #\"/\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG]\\.[wW][oO][rR][kK][tT][rR][eE][eE](/|$)\" \
@@ -742,6 +743,7 @@ mod tests {
             ("WRITE_ROOT_0", "/p/proj"),
             ("WRITE_ROOT_1", "/private/tmp/t"),
             ("WRITE_DENY_0", "/p/proj/.naparnik"),
+            ("WRITE_DENY_DIR_0", "/p/proj"),
             ("READ_DENY_0", "/h/.ssh"),
             ("READ_DENY_1", "/h/.netrc"),
         ]
@@ -956,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn write_deny_parents_are_the_directories_between_root_and_entry() {
+    fn write_deny_parents_include_the_root_once() {
         let mut policy = sample();
         policy.write_deny = vec![
             PathBuf::from("/p/proj/a/b/c"),
@@ -966,7 +968,11 @@ mod tests {
         ];
         assert_eq!(
             write_deny_parents(&policy),
-            [PathBuf::from("/p/proj/a/b"), PathBuf::from("/p/proj/a")]
+            [
+                PathBuf::from("/p/proj/a/b"),
+                PathBuf::from("/p/proj/a"),
+                PathBuf::from("/p/proj"),
+            ]
         );
     }
 

@@ -923,8 +923,31 @@ fn denial_hint_for_git_under_seatbelt() {
     }
     assert_eq!(
         sandbox.denial_hint("cat: .env: Operation not permitted", true),
-        Some(model_text::denial_hint(false, true))
+        Some(model_text::denial_hint_seatbelt(false, true))
     );
+}
+
+#[test]
+fn seatbelt_hint_explains_directory_moves() {
+    let sandbox = new_sandbox(
+        SandboxMode::Auto,
+        SandboxPolicy::default(),
+        Arc::new(NamedSeatbelt),
+    );
+    let refused = "mv: rename project to tmp/p: Operation not permitted";
+    for asks in [true, false] {
+        let hint = sandbox.denial_hint(refused, asks).unwrap();
+        assert!(
+            hint.contains("The project directory, added directories"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("cannot be renamed, moved or removed"),
+            "{hint}"
+        );
+        assert!(hint.contains("unsandboxed: true"), "{hint}");
+        assert_eq!(hint.contains("Confirmations are off"), !asks);
+    }
 }
 
 #[test]
@@ -1222,6 +1245,68 @@ fn added_system_directory_has_its_own_secret_rule() {
     assert_eq!(seatbelt::profile(&policy), seatbelt::profile(&control));
 }
 
+#[cfg(unix)]
+fn guards_setting_parent(profile: &seatbelt::Profile, dir: &Path) -> bool {
+    profile.params.iter().any(|(key, value)| {
+        key.starts_with("WRITE_DENY_DIR_")
+            && Path::new(value) == dir
+            && profile.text.lines().any(|line| {
+                line.starts_with("(deny file-write-unlink")
+                    && line.contains(&format!("(literal (param \"{key}\"))"))
+            })
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn session_keeps_the_way_to_added_settings_from_the_outermost_write_root() {
+    let s = sample();
+    let temp = s.base.join("tmp");
+    let parent = temp.join("a");
+    let lib = parent.join("b/lib");
+    let other = s.base.join("other");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    let plain = seatbelt::profile(&policy).unwrap();
+    assert!(guards_setting_parent(&plain, &s.project));
+    assert!(!guards_setting_parent(&plain, &temp));
+    policy.add_root(&lib, None);
+    policy.add_root(&other, None);
+    let original = temp.join("copies/original");
+    policy.write_deny.push(original.clone());
+    assert!(policy.setting_root(&original).is_none());
+    let profile = seatbelt::profile(&policy).unwrap();
+    let guarded = |dir: &Path| guards_setting_parent(&profile, dir);
+    assert!(guarded(&lib));
+    assert!(guarded(&parent.join("b")));
+    assert!(guarded(&parent));
+    assert!(guarded(&temp));
+    assert!(!guarded(&temp.join("copies")));
+    assert!(!guarded(&lib.join("build")));
+    assert!(guarded(&other.join(".workmate")));
+    assert!(guarded(&other));
+    assert!(!guarded(&s.base));
+}
+
+#[cfg(unix)]
+#[test]
+fn session_keeps_the_project_name_inside_a_configured_write_root() {
+    let mut s = sample();
+    let work = s.base.join("work");
+    s.project = work.join("project");
+    fs::create_dir_all(&s.project).unwrap();
+    let settings = SandboxSettings {
+        writable: vec![work.clone()],
+        ..SandboxSettings::default()
+    };
+    let policy = policy_of(&s, &settings);
+    let profile = seatbelt::profile(&policy).unwrap();
+    assert!(guards_setting_parent(&profile, &s.project));
+    assert!(guards_setting_parent(&profile, &work));
+    assert!(!guards_setting_parent(&profile, &policy.temp_dir));
+}
+
 /// An added directory under the temp directory gets the project rules once, without granting access.
 #[cfg(unix)]
 #[test]
@@ -1267,21 +1352,12 @@ fn repositories_are_searched_for_where_commands_may_write() {
     }
     assert!(mounts.guards.contains(&lib));
 
-    // Keep both names even when the nearer directory is a write root too.
+    // Keep all three names even when the nearer directory is a write root too.
     policy.write_roots.push(parent.clone());
     let profile = seatbelt::profile(&policy).unwrap();
-    let guarded = |dir: &Path| {
-        profile.params.iter().any(|(key, value)| {
-            key.starts_with("WRITE_DENY_DIR_")
-                && Path::new(value) == dir
-                && profile.text.lines().any(|line| {
-                    line.starts_with("(deny file-write-unlink")
-                        && line.contains(&format!("(literal (param \"{key}\"))"))
-                })
-        })
-    };
+    let guarded = |dir: &Path| guards_setting_parent(&profile, dir);
     assert!(guarded(&lib) && guarded(&parent));
-    assert!(!guarded(&temp));
+    assert!(guarded(&temp));
 
     // Of a directory that holds the temp directory only that part joins the git roots.
     let mut policy = plain;
