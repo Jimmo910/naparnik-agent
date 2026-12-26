@@ -2602,6 +2602,74 @@ fn old_journal(
     path
 }
 
+#[cfg(unix)]
+fn with_unreadable_month(test: impl FnOnce(&Sandbox, &MockServer)) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new();
+    let month = sb.tmp.path().join("data/sessions/2000/01");
+    fs::create_dir_all(&month).unwrap();
+    let permissions = fs::metadata(&month).unwrap().permissions();
+    fs::set_permissions(&month, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&month).is_err() {
+        test(&sb, &MockServer::start());
+    }
+    fs::set_permissions(&month, permissions).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn retention_keeps_the_expired_journal_when_a_month_is_unreadable() {
+    with_unreadable_month(|sb, server| {
+        let id = "20261001T100000Z-aaaaaa";
+        let path = old_journal(sb, &server.url(), id, 40, Some("old-conversation"));
+        exec_once(sb, server, &[], false);
+        assert!(path.exists());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_delete_keeps_all_files_when_a_month_is_unreadable() {
+    with_unreadable_month(|sb, server| {
+        let id = "20261001T100000Z-aaaaaa";
+        let url = server.url();
+        let path = old_journal(sb, &url, id, 1, Some(CONV));
+        let copies = path.with_extension("files");
+        let patches = sb.tmp.path().join("data/agents").join(id);
+        for dir in [&copies, &patches] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("one"), "saved").unwrap();
+        }
+        let r = sessions_cmd(sb, &url, &["delete", id, "--yes"]);
+        assert_eq!(r.code, Some(1), "{}", r.stdout);
+        assert!(r.stderr.contains("ничего не удалено"), "{}", r.stderr);
+        assert!(server.received().is_empty());
+        assert!(path.exists());
+        for dir in [copies, patches] {
+            assert_eq!(std::fs::read(dir.join("one")).unwrap(), b"saved");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_explains_why_it_kept_an_unchecked_conversation() {
+    for option in ["--ephemeral", "--no-session"] {
+        with_unreadable_month(|sb, server| {
+            let r = exec_once(sb, server, &[option], false);
+            assert!(
+                r.stderr.contains("Не удалось проверить другие сессии"),
+                "{}",
+                r.stderr
+            );
+            assert!(r.stderr.contains(CONV), "{}", r.stderr);
+            assert!(!r.stderr.contains("общий с другой"), "{}", r.stderr);
+        });
+    }
+}
+
 #[test]
 fn old_sessions_are_removed_in_the_background_without_delaying_the_run() {
     const GONE: &str = "aaaaaaaa-0000-0000-0000-000000000001";

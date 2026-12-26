@@ -335,13 +335,20 @@ async fn unused_elsewhere(
 ) -> Result<Vec<String>, Kept> {
     let data_dir = data_dir.to_path_buf();
     let (id, base_url) = (session.session_id.clone(), session.base_url.clone());
-    let mut conversations = conversations.to_vec();
+    let conversations = conversations.to_vec();
     tokio::task::spawn_blocking(move || {
-        conversations.retain(|c| !conversation_in_use(&data_dir, c, &id, &base_url));
-        conversations
+        let mut own = Vec::new();
+        for conversation in conversations {
+            let shared = conversation_in_use(&data_dir, &conversation, &id, &base_url)
+                .map_err(|_| Kept::Unchecked)?;
+            if !shared {
+                own.push(conversation);
+            }
+        }
+        Ok(own)
     })
     .await
-    .map_err(|_| Kept::Unchecked)
+    .map_err(|_| Kept::Unchecked)?
 }
 
 #[cfg(test)]

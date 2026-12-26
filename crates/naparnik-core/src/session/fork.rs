@@ -43,8 +43,9 @@ pub fn fork_journal_with_report(
 /// Gives the new session the kept contents of files ([`crate::rewind::Backups`]). They never
 /// change, so a link is enough where the file system has them.
 fn share_backups(source: &Path, fork: &Path) -> io::Result<usize> {
-    let kept = match fs::read_dir(source.with_extension(BACKUPS_EXT)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+    let backups = source.with_extension(BACKUPS_EXT);
+    let kept = match fs::read_dir(&backups) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !backups.try_exists()? => return Ok(0),
         result => result?,
     };
     let dir = fork.with_extension(BACKUPS_EXT);
@@ -66,49 +67,61 @@ fn share_one(file: &fs::DirEntry, dir: &Path) -> io::Result<()> {
     match fs::hard_link(file.path(), &copy) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        Err(_) => {
-            // Never replace an existing copy or expose a partial one.
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            io::copy(&mut fs::File::open(file.path())?, &mut temp)?;
-            temp.persist_noclobber(copy).map(drop).map_err(|e| e.error)
-        }
+        Err(_) => copy_new(&mut fs::File::open(file.path())?, &copy),
     }
 }
 
+/// The new fork owns this directory. Even where hard links are unavailable, create the
+/// destination exclusively and clean up only a file we just created.
+fn copy_new(source: &mut impl io::Read, path: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut target = options.open(path)?;
+    if let Err(error) = io::copy(source, &mut target) {
+        drop(target);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// A journal other than that of the session `except`, recorded against the server `base_url`,
-/// uses the server conversation, so it must not be deleted. A journal that mentions it and cannot
-/// be read counts.
+/// uses the server conversation. On error keep both the conversation and its journal.
 pub fn conversation_in_use(
     data_dir: &Path,
     conversation: &str,
     except: &str,
     base_url: &str,
-) -> bool {
-    let Ok(files) = checked_journal_files(data_dir) else {
-        return true;
-    };
-    files
-        .iter()
-        .filter(|file| file.session_id != except)
-        .any(|file| uses(&file.path, conversation, base_url))
+) -> io::Result<bool> {
+    let mut shared = false;
+    for file in checked_journal_files(data_dir)? {
+        if file.session_id != except {
+            // Even a known fork must not mask a failed check of another journal.
+            shared |= uses(&file.path, conversation, base_url)?;
+        }
+    }
+    Ok(shared)
 }
 
-fn uses(path: &Path, conversation: &str, base_url: &str) -> bool {
+fn uses(path: &Path, conversation: &str, base_url: &str) -> io::Result<bool> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+        // Another retention worker may have removed this journal since the listing.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
     // The cheap test first: most journals never mention it.
     if !String::from_utf8_lossy(&bytes).contains(conversation) {
-        return false;
+        return Ok(false);
     }
-    match read_journal(path) {
-        Ok(journal) => {
-            same_base_url(&journal.meta.base_url, base_url)
-                && journal.conversations().iter().any(|c| c == conversation)
-        }
-        Err(_) => true,
-    }
+    let journal = read_journal(path).map_err(io::Error::other)?;
+    Ok(same_base_url(&journal.meta.base_url, base_url)
+        && journal.conversations().iter().any(|c| c == conversation))
 }
 
 #[cfg(test)]
@@ -188,6 +201,45 @@ mod tests {
         assert_eq!(failures, 2);
     }
 
+    #[test]
+    fn copy_fallback_cleans_up_its_own_partial_file_and_never_replaces_a_copy() {
+        use std::io::Read as _;
+
+        struct Failure;
+        impl io::Read for Failure {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failed"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy");
+        let mut broken = b"part".as_slice().chain(Failure);
+        assert!(copy_new(&mut broken, &path).is_err());
+        assert!(!path.exists());
+        copy_new(&mut b"saved".as_slice(), &path).unwrap();
+        assert!(copy_new(&mut b"other".as_slice(), &path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_journal_is_a_failed_check_even_with_a_known_fork() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tempfile::tempdir().unwrap();
+        let (first, _) = journal(data.path(), &[], "shared", "one");
+        journal(data.path(), &[], "shared", "two");
+        let (_, other) = journal(data.path(), &[], "other", "three");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read(&other).is_err();
+        let result = conversation_in_use(data.path(), "shared", &first, "http://x");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        if denied {
+            assert!(result.is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_unreadable_month_may_hide_a_shared_conversation() {
@@ -210,7 +262,7 @@ mod tests {
         let listed = super::super::list_journal_files(data);
         fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
         if denied {
-            assert!(in_use);
+            assert!(in_use.is_err());
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].session_id, first);
         }
@@ -224,11 +276,11 @@ mod tests {
         let (second, _) = journal(data, &[], "c-shared", "про c-mentioned");
         // A trailing `/` of the base URL names the same server.
         let in_use = |conversation: &str, except: &str| {
-            conversation_in_use(data, conversation, except, "http://x/")
+            conversation_in_use(data, conversation, except, "http://x/").unwrap()
         };
         // The same id on another server is another conversation.
         let elsewhere = "http://other";
-        assert!(!conversation_in_use(data, "c-shared", &first, elsewhere));
+        assert!(!conversation_in_use(data, "c-shared", &first, elsewhere).unwrap());
         assert!(in_use("c-shared", &first));
         assert!(in_use("c-shared", &second));
         // Left behind by `/new`: still the first journal's.
@@ -240,7 +292,7 @@ mod tests {
         let broken = journal_path(data, "20260101T000000Z-aaaaaa").unwrap();
         fs::create_dir_all(broken.parent().unwrap()).unwrap();
         fs::write(&broken, "не журнал: c-lost\n").unwrap();
-        assert!(in_use("c-lost", &first));
+        assert!(conversation_in_use(data, "c-lost", &first, "http://x").is_err());
         assert!(!in_use("c-other", &first));
     }
 }
