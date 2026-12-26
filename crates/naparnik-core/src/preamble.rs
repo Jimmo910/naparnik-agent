@@ -1079,7 +1079,8 @@ mod tests {
         };
         let dirs = if cfg!(target_os = "macos") {
             " The project directory, added directories and the writable directories that contain \
-             them cannot be renamed, moved or removed."
+             them cannot be renamed, moved or removed. Commands cannot create .workmate in the \
+             project root or in an added directory."
         } else {
             ""
         };
