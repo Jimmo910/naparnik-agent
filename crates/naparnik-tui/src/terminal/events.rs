@@ -1,11 +1,17 @@
 //! Terminal events as inputs of the app.
 
+use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 #[cfg(not(windows))]
 pub(super) use crossterm::event::EventStream as Events;
-use crossterm::event::{Event as TermEvent, KeyEvent, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 #[cfg(not(windows))]
 use futures_util::StreamExt as _;
 
@@ -19,6 +25,9 @@ use crate::input::normalize_control;
 
 /// An input without events for this long is empty ([`discard_waiting`]).
 const QUIET: Duration = Duration::from_millis(20);
+
+/// Count raw records, including ignored events, so a flood still yields to the engine and drawing.
+const PASS_LIMIT: usize = 1024;
 
 /// What a terminal event means for the app (`None`: nothing); a key carries `at`, the time it was
 /// read (the app tells typed keys from a burst and from keys in flight by it). A raw control
@@ -71,30 +80,134 @@ impl Reader {
             alt_codes: AltCodes::of_this_system(),
         }
     }
-}
 
-/// The next terminal event the app has a use for; the others (Windows reports every move of the
-/// pointer) must not cost a frame. The focus reports go to `focused`.
-pub(super) async fn next_input(
-    reader: &mut Reader,
-    focused: &mut Option<bool>,
-) -> Option<io::Result<AppInput>> {
-    loop {
-        match reader.events.next().await? {
-            Ok(event) => {
-                note_focus(focused, &event);
-                let input = match event {
-                    TermEvent::Key(key) => key_input(&mut reader.alt_codes, key, now()),
-                    other => app_input(other, now()),
-                };
-                if let Some(input) = input {
-                    return Some(Ok(input));
-                }
+    pub(super) async fn next_pass(&mut self) -> Option<Pass> {
+        let events = &mut self.events;
+        read_pass(&mut self.alt_codes, now, async || events.next().await).await
+    }
+
+    /// Pointer motion and focus reports must not restart the trust dialog's quiet timer.
+    pub(super) async fn next_dialog_pass(&mut self) -> Option<Pass> {
+        loop {
+            let pass = self.next_pass().await?;
+            if !pass.inputs.is_empty() || pass.error.is_some() {
+                return Some(pass);
             }
-            Err(e) => return Some(Err(e)),
+            tokio::task::yield_now().await;
         }
     }
 }
+
+/// All keys have one time. Knowing there is text also protects a leading newline.
+pub(super) struct Pass {
+    pub(super) at: Instant,
+    pub(super) text_at: Option<Instant>,
+    inputs: VecDeque<(Option<bool>, AppInput)>,
+    focus: Option<bool>,
+    error: Option<io::Error>,
+}
+
+impl Pass {
+    fn push(&mut self, codes: &mut AltCodes, event: io::Result<TermEvent>) {
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        note_focus(&mut self.focus, &event);
+        let input = match event {
+            TermEvent::Key(key) => key_input(codes, key, self.at),
+            other => app_input(other, self.at),
+        };
+        if let Some(input) = input {
+            if self.text_at.is_none() && self.carries_text(&input) {
+                self.text_at = Some(self.at);
+            }
+            self.inputs.push_back((self.focus.take(), input));
+        }
+    }
+
+    fn carries_text(&self, input: &AppInput) -> bool {
+        let AppInput::Key(key, _) = input else {
+            return matches!(input, AppInput::Paste(_));
+        };
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            // A printable character, including AltGr, or a console paste shortcut.
+            KeyCode::Char(_) if ctrl == alt => true,
+            KeyCode::Char('v' | 'V' | 'j' | 'J') => ctrl,
+            KeyCode::Insert => key.modifiers == KeyModifiers::SHIFT,
+            // Two separators can be a paste made entirely of whitespace.
+            KeyCode::Tab | KeyCode::Enter => self.inputs.iter().any(|(_, previous)| {
+                matches!(previous, AppInput::Key(k, _) if k.kind == KeyEventKind::Press
+                    && matches!(k.code, KeyCode::Tab | KeyCode::Enter))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Apply focus changes in order and report a read error only after earlier inputs.
+    pub(super) fn next_input(
+        &mut self,
+        focused: &mut Option<bool>,
+    ) -> io::Result<Option<AppInput>> {
+        if let Some((focus, input)) = self.inputs.pop_front() {
+            *focused = focus.or(*focused);
+            return Ok(Some(input));
+        }
+        *focused = self.focus.take().or(*focused);
+        self.error.take().map_or(Ok(None), Err)
+    }
+}
+
+/// Only the first event can suspend the task. Poll the rest with this task's waker:
+/// the stream may already start waiting for the next pass when it returns Pending.
+pub(super) async fn read_pass(
+    codes: &mut AltCodes,
+    clock: impl Fn() -> Instant,
+    mut next: impl AsyncFnMut() -> Option<io::Result<TermEvent>>,
+) -> Option<Pass> {
+    // Stamp the successful poll itself. Getting the first ready record can also take time.
+    let (at, first) = {
+        let mut event = pin!(next());
+        poll_fn(|cx| {
+            let at = clock();
+            event.as_mut().poll(cx).map(|record| (at, record))
+        })
+        .await
+    };
+    let mut pass = Pass {
+        at,
+        text_at: None,
+        inputs: VecDeque::new(),
+        focus: None,
+        error: None,
+    };
+    pass.push(codes, first?);
+    poll_fn(|cx| {
+        for _ in 1..PASS_LIMIT {
+            if pass.error.is_some() {
+                break;
+            }
+            let Poll::Ready(Some(event)) = pin!(next()).poll(cx) else {
+                break;
+            };
+            pass.push(codes, event);
+        }
+        Poll::Ready(())
+    })
+    .await;
+    Some(pass)
+}
+
+#[cfg(test)]
+mod pass_tests;
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -125,7 +238,7 @@ mod tests {
         let mut reader = Reader::new();
         let other = thread::spawn(|| crossterm::event::poll(Duration::from_millis(500)));
         thread::sleep(Duration::from_millis(100));
-        let pending = next_input(&mut reader, &mut None).now_or_never();
+        let pending = reader.next_pass().now_or_never();
         assert!(pending.is_none(), "the console had input");
         drop(reader);
         discard_waiting();

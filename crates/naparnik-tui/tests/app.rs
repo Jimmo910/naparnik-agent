@@ -1282,16 +1282,32 @@ fn a_later_key_continues_the_draft_even_without_a_tick() {
     assert_eq!(app.input.text(), "a\nb");
 }
 
-/// Without a paste marker a pause before Enter ends the burst, even after many characters.
+/// The newline can arrive in a later pass, even after a tick has marked the paste.
 #[test]
-fn a_pause_before_enter_restores_normal_submission() {
-    for ms in [20, 49, 50, 200] {
-        for line in ["plain", "one\ntwo\nthree", "/exit", "!echo x"] {
+fn enter_in_the_next_pass_depends_on_the_run_and_the_gap() {
+    for ms in [0, 7, 8, 20, 49, 50, 200] {
+        for line in [
+            "абв",
+            "абвг",
+            "plain",
+            "one\ntwo\nthree",
+            "/exit",
+            "!echo x",
+        ] {
             let mut app = app(80);
             paste_keys(&mut app, line);
             advance(Duration::from_millis(ms));
+            assert!(tick_now(&mut app).is_empty());
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             let fx = app.handle(AppInput::Key(enter, now()));
+            let limit = if line == "абв" { 8 } else { 50 };
+            if ms < limit {
+                assert!(fx.is_empty(), "{line:?}, {ms} ms: {fx:?}");
+                advance(Duration::from_secs(1));
+                assert!(tick_now(&mut app).is_empty());
+                assert_eq!(app.input.text(), format!("{line}\n"));
+                continue;
+            }
             let expected = match line {
                 "/exit" => AppEffect::Quit,
                 "!echo x" => AppEffect::SendOp(Op::UserCommand {
@@ -1302,6 +1318,37 @@ fn a_pause_before_enter_restores_normal_submission() {
             assert!(fx.contains(&expected), "{line:?}, {ms} ms: {fx:?}");
         }
     }
+}
+
+#[test]
+fn a_fast_run_can_span_passes_but_slow_typing_does_not_count() {
+    for (gap, fast) in [
+        (BURST_GAP - Duration::from_millis(1), true),
+        (BURST_GAP, false),
+    ] {
+        let mut app = app(80);
+        let keys = ['a', 'b', 'c', 'd'].map(KeyCode::Char);
+        assert!(burst(&mut app, &keys, gap).is_empty());
+        let fx = burst(&mut app, &[KeyCode::Enter], Duration::from_millis(49));
+        if fast {
+            assert!(fx.is_empty());
+            assert_eq!(app.input.text(), "abcd\n");
+        } else {
+            assert_eq!(
+                fx.last().unwrap(),
+                r#"op {"type":"user_input","text":"abcd"}"#
+            );
+        }
+    }
+}
+
+#[test]
+fn a_second_newline_after_a_fast_line_keeps_the_blank_line() {
+    let mut app = app(80);
+    paste_keys(&mut app, "first\n");
+    advance(Duration::from_millis(49));
+    paste_keys(&mut app, "\n");
+    assert_eq!(app.input.text(), "first\n\n");
 }
 
 #[test]

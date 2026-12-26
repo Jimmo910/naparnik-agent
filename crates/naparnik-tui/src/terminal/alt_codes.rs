@@ -266,6 +266,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unmatched_release_neither_ends_nor_extends_the_field_burst() {
+        for (lost_ms, enter_ms) in [(20, 49), (499, 500)] {
+            let mut codes = codes(ENGLISH_AND_RUSSIAN);
+            let mut app = TuiOptions::from_env(PermissionMode::Ask, true).app();
+            let at = Instant::now();
+            for c in "abc?".chars() {
+                app.handle(key_input(&mut codes, down(c), at).unwrap());
+            }
+            let lost = key_input(&mut codes, up('/'), at + MS * lost_ms).unwrap();
+            assert!(matches!(lost, AppInput::LostKey(_)));
+            assert!(app.handle(lost).is_empty());
+            let enter = KeyEvent::new(KeyCode::Enter, NONE);
+            let fx = app.handle(AppInput::Key(enter, at + MS * enter_ms));
+            if enter_ms == 49 {
+                assert!(fx.is_empty());
+                assert_eq!(app.input.text(), "abc?\n");
+            } else {
+                assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
+                    text: "abc?".into()
+                })));
+            }
+        }
+    }
+
     /// A paste typed as keys, Alt codes in it: one text, its Enter sends nothing.
     #[test]
     fn a_paste_with_alt_codes_stays_one_paste() {

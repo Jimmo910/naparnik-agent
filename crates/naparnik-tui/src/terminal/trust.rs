@@ -1,6 +1,6 @@
 //! The trust question of the first start. No session, background input reader or project process yet.
 
-use super::{Guard, Reader, TERMINAL_STATE, Terminate, install_panic_hook, mouse, next_input};
+use super::{Guard, Reader, TERMINAL_STATE, Terminate, install_panic_hook, mouse};
 use crate::app::trust::{Answer, TrustDialog};
 use crate::app::{AppInput, BURST_GAP};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
@@ -35,6 +35,7 @@ impl Asked {
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
                 return self.key(*key, *at);
             }
+            AppInput::LostKey(at) => self.refuse(*at),
             AppInput::Mouse(event, _) => match event.kind {
                 MouseEventKind::ScrollUp => _ = self.dialog.wheel(false),
                 MouseEventKind::ScrollDown => _ = self.dialog.wheel(true),
@@ -43,6 +44,11 @@ impl Asked {
             _ => (),
         }
         Answer::Open
+    }
+
+    fn refuse(&mut self, at: Instant) {
+        self.last_key = Some(at);
+        self.enter = None;
     }
 
     fn key(&mut self, key: KeyEvent, at: Instant) -> Answer {
@@ -61,6 +67,20 @@ impl Asked {
         let enter = self.enter.take();
         enter.map_or(Answer::Open, |key| self.dialog.key(key))
     }
+
+    /// The quiet timer can only answer after all the keys in the pass.
+    fn pass(&mut self, mut pass: super::events::Pass) -> io::Result<Answer> {
+        while let Some(input) = pass.next_input(&mut None)? {
+            if matches!(input, AppInput::Paste(_)) {
+                self.refuse(pass.at);
+            }
+            let answer = self.handle(&input);
+            if answer != Answer::Open {
+                return Ok(answer);
+            }
+        }
+        Ok(Answer::Open)
+    }
 }
 
 /// Some(true) trusts, Some(false) declines, None leaves without recording an answer. With `mouse`
@@ -75,23 +95,29 @@ pub async fn ask_trust(question: &str, mouse: bool) -> io::Result<Option<bool>> 
     let mut asked = Asked::new(question);
     let mut events = Reader::new();
     let mut terminate = Terminate::new();
-    // Nothing is signalled here.
-    let mut focused = None;
+    let mut work_started = super::now();
     loop {
         terminal.draw(|frame| {
             let area = frame.area();
             let rows = asked.dialog.rows(area.width, area.height);
             frame.render_widget(Paragraph::new(rows), area);
         })?;
+        if let Some(last) = &mut asked.last_key {
+            *last += super::now().saturating_duration_since(work_started);
+        }
         let answer = tokio::select! {
             // A key that is there already comes before the end of the wait.
             biased;
             () = terminate.recv() => return Ok(None),
-            input = next_input(&mut events, &mut focused) => match input.transpose()? {
-                Some(input) => asked.handle(&input),
-                None => return Ok(None),
+            pass = events.next_dialog_pass() => {
+                let Some(pass) = pass else { return Ok(None) };
+                work_started = pass.at;
+                asked.pass(pass)?
             },
-            () = tokio::time::sleep(QUIET), if asked.enter.is_some() => asked.quiet(),
+            () = tokio::time::sleep(QUIET), if asked.enter.is_some() => {
+                work_started = super::now();
+                asked.quiet()
+            },
         };
         match answer {
             Answer::Open => (),
@@ -121,6 +147,46 @@ mod tests {
         given.push(asked.quiet());
         given.retain(|answer| *answer != Answer::Open);
         given
+    }
+
+    #[test]
+    fn a_paste_cancels_enter_and_exit_drops_the_rest_of_the_pass() {
+        use crate::terminal::alt_codes::AltCodes;
+        use crate::terminal::events::read_pass;
+        use crossterm::event::Event;
+        use futures_util::FutureExt as _;
+
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        for (first, second, expected) in [
+            (KeyCode::Enter, Event::Paste("y".into()), Answer::Open),
+            (KeyCode::Esc, key(KeyCode::Enter), Answer::Left),
+        ] {
+            let mut asked = Asked::new("Доверять?");
+            asked.dialog.rows(40, 10);
+            let mut codes = AltCodes::of_this_system();
+            let mut events = [key(first), second].into_iter();
+            let pass = read_pass(&mut codes, Instant::now, async || events.next().map(Ok))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.pass(pass).unwrap(), expected);
+            assert_eq!(asked.quiet(), Answer::Open);
+        }
+    }
+
+    #[test]
+    fn a_lost_key_before_or_after_enter_cannot_answer() {
+        let at = Instant::now();
+        let enter = AppInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), at);
+        let lost = AppInput::LostKey(at);
+        for inputs in [[&enter, &lost], [&lost, &enter]] {
+            let mut asked = Asked::new("Доверять?");
+            asked.dialog.rows(40, 10);
+            for input in inputs {
+                assert_eq!(asked.handle(input), Answer::Open);
+            }
+            assert_eq!(asked.quiet(), Answer::Open);
+        }
     }
 
     #[test]

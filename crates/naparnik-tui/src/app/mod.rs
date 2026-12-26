@@ -91,7 +91,7 @@ pub enum AppInput {
     /// A key and the time it was read. Only `KeyEventKind::Press` events are handled.
     Key(KeyEvent, Instant),
     /// A character that cannot be told from the release of a key came at this time and is dropped:
-    /// it types nothing, but a key right before or after it belongs to a burst.
+    /// it types nothing, but counts as a key for the protection of dialogs.
     LostKey(Instant),
     /// A bracketed paste (never submits).
     Paste(String),
@@ -236,8 +236,10 @@ pub struct App {
     /// A first Ctrl+C on an empty idle field (with the clock then); a second one within
     /// [`DOUBLE_PRESS`] quits.
     quit_armed: Option<Option<Instant>>,
-    /// When the last key was read (for bursts).
+    /// When the last key was read, adjusted for time spent processing and drawing.
     last_key: Option<Instant>,
+    /// Keep the longer Enter window even if a tick already folded the paste.
+    fast_text: bool,
     /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
     typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
@@ -300,6 +302,7 @@ impl App {
             last_tick: None,
             quit_armed: None,
             last_key: None,
+            fast_text: false,
             typed: None,
             held: None,
             loops: loops::Loops::default(),
@@ -336,6 +339,15 @@ impl App {
     }
 
     pub fn handle(&mut self, input: AppInput) -> Vec<AppEffect> {
+        self.handle_in_pass(input, None)
+    }
+
+    /// The pass carries text at `text_at`, possibly *after* this input.
+    pub(crate) fn handle_in_pass(
+        &mut self,
+        input: AppInput,
+        text_at: Option<Instant>,
+    ) -> Vec<AppEffect> {
         let mut fx = Vec::new();
         // The time of this input: a key's own, else the app's clock (after a tick, the tick's).
         let at = match &input {
@@ -352,12 +364,11 @@ impl App {
                 self.queue_event(&event, &mut fx);
             }
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
-                let burst = self.key_read(at, &mut fx);
-                self.handle_key(key, at, burst, &mut fx);
+                self.press(key, at, text_at.is_some(), &mut fx);
             }
-            AppInput::Key(..) => {}
-            AppInput::LostKey(at) => _ = self.key_read(at, &mut fx),
-            AppInput::Paste(text) => self.paste_noted(&text, &mut fx),
+            AppInput::LostKey(at) if self.dialog_open() => _ = self.key_read(at, &mut fx),
+            AppInput::Key(..) | AppInput::LostKey(_) => {}
+            AppInput::Paste(text) => self.marked_paste(&text, text_at, &mut fx),
             AppInput::PasteFailed(problem) => self.paste_failed(problem, &mut fx),
             AppInput::Mouse(event, at) => self.mouse_event(event, at, &mut fx),
             AppInput::Host(reply) => {
@@ -402,21 +413,9 @@ impl App {
         fx
     }
 
-    /// A key was read at `at`; `true`: less than [`BURST_GAP`] after the previous one. An answer
-    /// held back before it is dropped then, else sent.
-    fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
-        let burst = self
-            .last_key
-            .is_some_and(|prev| at.saturating_duration_since(prev) < BURST_GAP);
-        self.last_key = Some(at);
-        self.input.burst_key(burst);
-        self.send_pending(at, burst, fx);
-        burst
-    }
-
     /// Keys in focus order: a selection with the mouse, scrolling the dialogue, the approval
     /// prompt, the trust question, the `/resume` list, global keys, then the input field. `at` is when the key was
-    /// read; `burst`: less than [`BURST_GAP`] after the previous key.
+    /// read and `burst` also covers a newline or Tab read with text.
     fn handle_key(&mut self, key: KeyEvent, at: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
         let Some(key) = self.remap(key) else {
             return;

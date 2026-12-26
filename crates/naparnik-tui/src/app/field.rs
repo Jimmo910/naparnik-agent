@@ -1,7 +1,7 @@
 //! What the input field's keys and lines do in the app beyond sending a message: Ctrl+C, the
 //! external editor and the user's own `!` commands.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::Op;
@@ -10,7 +10,83 @@ use ratatui::text::Line;
 use super::{App, AppEffect, BURST_GAP, DOUBLE_PRESS};
 use crate::text;
 
+const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
+
 impl App {
+    /// Move only the burst and pending-answer clocks forward by the loop's own work.
+    /// The next ready input then has no extra gap, even if a tick runs before it.
+    pub(crate) fn exclude_input_work(&mut self, work: Duration) {
+        if let Some(at) = &mut self.last_key {
+            *at += work;
+        }
+        if let Some((_, at)) = &mut self.held {
+            *at += work;
+        }
+        if let Some((_, at)) = self.approval.as_mut().and_then(|a| a.pending.as_mut()) {
+            *at += work;
+        }
+    }
+
+    pub(super) fn marked_paste(
+        &mut self,
+        text: &str,
+        at: Option<Instant>,
+        fx: &mut Vec<AppEffect>,
+    ) {
+        if let Some(at) = at {
+            self.last_key = Some(at);
+            self.fast_text = false;
+            self.send_pending(at, true, fx);
+        }
+        self.paste_noted(text, fx);
+    }
+
+    /// A second key in the burst cancels a pending answer.
+    pub(super) fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
+        let burst = self
+            .last_key
+            .is_some_and(|prev| at.saturating_duration_since(prev) < BURST_GAP);
+        self.last_key = Some(at);
+        self.input.burst_key(burst);
+        self.send_pending(at, burst, fx);
+        burst
+    }
+
+    pub(super) fn press(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        with_text: bool,
+        fx: &mut Vec<AppEffect>,
+    ) {
+        let protect = self.protect_key(key, at, with_text);
+        let burst = self.key_read(at, fx) || protect;
+        if burst && key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.dialog_open() {
+            self.quit_armed = None;
+            self.rewind.disarm();
+            self.input.burst_tab();
+        } else {
+            self.handle_key(key, at, burst, fx);
+        }
+        self.fast_text = self.input.looks_pasted();
+    }
+
+    /// Look ahead within the pass. Only Enter has a longer window across passes,
+    /// so ordinary typing and the marking of pasted mentions keep their usual gap.
+    fn protect_key(&self, key: KeyEvent, at: Instant, with_text: bool) -> bool {
+        match key.code {
+            KeyCode::Tab => with_text,
+            KeyCode::Enter => {
+                with_text
+                    || (self.fast_text
+                        && self.last_key.is_some_and(|prev| {
+                            at.saturating_duration_since(prev) < PASTE_ENTER_GAP
+                        }))
+            }
+            _ => false,
+        }
+    }
+
     /// Ctrl+C: interrupts a turn (a second press within [`DOUBLE_PRESS`] while the turn still
     /// runs quits); gives up a command whose message is being prepared; when idle clears the field;
     /// on an empty idle field the second press within [`DOUBLE_PRESS`] quits. A first press that can

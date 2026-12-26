@@ -113,6 +113,18 @@ fn a_new_key_at_the_exact_gap_delivers_before_handling_the_key() {
 }
 
 #[test]
+fn work_between_two_parts_of_a_paste_cannot_release_an_answer() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
+    tui.exclude_input_work(LATE);
+    assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+    send(&mut tui, at + LATE, KeyCode::Enter);
+    assert!(tui.handle(AppInput::Tick(at + LATE * 2)).is_empty());
+    assert!(draw_screen(&tui).contains("parent-question"));
+}
+
+#[test]
 fn a_clipped_frame_cannot_release_a_queued_answer() {
     let mut tui = app();
     parent(&mut tui);
