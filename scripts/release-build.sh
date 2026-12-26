@@ -9,7 +9,8 @@
 # -dirty; the smoke check expects both there), CARGO_BUILD_JOBS. OUT_DIR/T is
 # removed before T is built, so a failed build leaves no binary of an earlier run there.
 # A binary this host cannot run must contain its version line `<version> (<commit>, T)` (one string
-# literal of the binary, from build.rs); under wine `--version` must print it.
+# literal of the binary, from build.rs); under wine `--version` must print it. With NAPARNIK_REQUIRE_SMOKE=1
+# a missing runner fails the build instead (both macOS programs must run on the build host).
 # Prints `RUSTC <rustc -V>` once and one `RESULT <target> <built|skipped|failed> …` line per target:
 #   RESULT T built size=N smoke-ok(R)|smoke-version-ok(wine)|smoke-not-run(…) commit-in-binary
 #                                                        the binary is in OUT_DIR/T
@@ -93,6 +94,17 @@ runner_for() {
     fi
 }
 
+smoke_without_runner() {
+    local binary="$1" expected="$2" reason="no-runner-on-$host_os-$host_arch"
+    if [[ "${NAPARNIK_REQUIRE_SMOKE:-}" == 1 ]]; then
+        echo "smoke-failed($reason)"
+    elif LC_ALL=C grep -aqF "$expected" "$binary"; then
+        echo "smoke-not-run($reason) commit-in-binary"
+    else
+        echo "smoke-failed(commit-not-in-binary)"
+    fi
+}
+
 mock=""
 build_mock() {
     [[ -n "$mock" ]] && return 0
@@ -154,14 +166,8 @@ for target in "$@"; do
     commit="${NAPARNIK_BUILD_COMMIT:-}"
     if [[ -n "$commit" ]]; then expected_tail="($commit, $target)"; else expected_tail="($target)"; fi
     version="${NAPARNIK_RELEASE_VERSION:-}"
-    smoke="smoke-not-run(no-runner-on-$host_os-$host_arch)"
     if [[ -z "$runner" ]]; then
-        # Not runnable here: the version line with this version and commit must be in the binary.
-        if LC_ALL=C grep -aqF "${version:+$version }$expected_tail" "$out_dir/$target/$exe"; then
-            smoke="$smoke commit-in-binary"
-        else
-            smoke="smoke-failed(commit-not-in-binary)"
-        fi
+        smoke="$(smoke_without_runner "$out_dir/$target/$exe" "${version:+$version }$expected_tail")"
     elif [[ "$runner" == "wine" ]]; then
         wine_out="$(wine "$out_dir/$target/$exe" --version 2> /dev/null | tr -d '\r')"
         echo "wine: $wine_out" >&2
@@ -170,7 +176,7 @@ for target in "$@"; do
         else
             smoke="smoke-failed(wine)"
         fi
-    elif [[ -n "$runner" ]]; then
+    else
         if build_mock && bash scripts/release-smoke.sh "$out_dir/$target/$exe" "$target" "$mock" \
             "$CARGO_TARGET_DIR/smoke-$target"; then
             smoke="smoke-ok($runner)"
