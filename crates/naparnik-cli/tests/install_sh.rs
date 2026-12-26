@@ -505,32 +505,45 @@ fn a_failed_final_rename_restores_the_previous_file() {
         std::fs::create_dir_all(&bindir).unwrap();
         let dest = bindir.join("naparnik");
         std::fs::write(&dest, "original").unwrap();
-        // Fail the final move, optionally occupying the destination before rollback.
+        // BusyBox can use its own mv before searching PATH. Source the installer with a
+        // function that fails only the final move, optionally blocking rollback.
+        let wrapper = home.join("wrapper.sh");
         write_executable(
-            &home.join("mv"),
+            &wrapper,
             r#"#!/bin/sh
-for arg do
-    case "$arg" in
-        */.naparnik.*)
-            if [ -f "$HOME/block" ]; then mkdir "$HOME/.local/bin/naparnik"; fi
-            exit 1
-            ;;
-    esac
-done
-PATH=/usr/bin:/bin exec mv "$@"
+mv() {
+    for arg in "$@"; do
+        case "$arg" in
+            */.naparnik.*)
+                if [ -f "$HOME/block" ]; then mkdir "$HOME/.local/bin/naparnik"; fi
+                return 1
+                ;;
+        esac
+    done
+    command mv "$@"
+}
+installer=$1
+shift
+. "$installer"
 "#,
         )
         .unwrap();
 
-        let args = ["--binary", src.to_str().unwrap()];
-        let r = install(shell, &home, Some(&home), &args);
+        let installer = script();
+        let args = [
+            installer.to_str().unwrap(),
+            "--binary",
+            src.to_str().unwrap(),
+        ];
+        let run = || run_script(shell, &wrapper, &home, &home, None, &args);
+        let r = run();
         assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original");
         assert_eq!(std::fs::read_dir(&bindir).unwrap().count(), 1, "{shell:?}");
         assert!(!r.stdout.contains("Прежний файл сохранён"), "{}", r.stdout);
 
         std::fs::write(home.join("block"), "").unwrap();
-        let r = install(shell, &home, Some(&home), &args);
+        let r = run();
         assert_eq!(r.code, Some(1), "{shell:?}: {}{}", r.stdout, r.stderr);
         let saved = bindir.join("naparnik.saved");
         assert!(r.stderr.contains(saved.to_str().unwrap()), "{}", r.stderr);
