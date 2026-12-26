@@ -33,8 +33,8 @@ pub(super) struct View {
     /// The arguments of the calls that have not started yet.
     arguments: HashMap<String, String>,
     calls: HashMap<String, Call>,
-    /// Text of the current message was streamed.
-    streamed: bool,
+    /// Text already sent to the client for the current message.
+    streamed: String,
 }
 
 pub(super) fn message(text: &str) -> Value {
@@ -66,7 +66,7 @@ impl View {
             cwd,
             arguments: HashMap::new(),
             calls: HashMap::new(),
-            streamed: false,
+            streamed: String::new(),
         }
     }
 
@@ -78,11 +78,11 @@ impl View {
     pub(super) fn update(&mut self, event: &Event) -> Option<Value> {
         match event {
             Event::TextDelta { text } => {
-                self.streamed = true;
+                self.streamed.push_str(text);
                 Some(message(text))
             }
             // Late reasoning: a client would start a new block in the middle of the text.
-            Event::ReasoningDelta { .. } if self.streamed => None,
+            Event::ReasoningDelta { .. } if !self.streamed.is_empty() => None,
             Event::ReasoningDelta { text } => {
                 let content = json!({"type": "text", "text": text});
                 Some(json!({"sessionUpdate": "agent_thought_chunk", "content": content}))
@@ -115,7 +115,7 @@ impl View {
             } => self.finished(call_id, *status, output),
             // The message was cut: the next one has not been streamed yet.
             Event::Error { .. } | Event::TurnInterrupted => {
-                self.streamed = false;
+                self.streamed.clear();
                 None
             }
             Event::Question {
@@ -135,14 +135,23 @@ impl View {
         }
     }
 
-    /// The end of a message: its calls start next. Its text, if it did not come as deltas.
+    /// The final message can add to the deltas or replace them.
     fn assistant_message(&mut self, text: &str, calls: &[ToolCallInfo]) -> Option<Value> {
         for call in calls {
+            // The new call may be rejected before it starts, even if its id was used before.
+            self.calls.remove(&call.id);
             let arguments = call.arguments.clone();
             self.arguments.insert(call.id.clone(), arguments);
         }
         let streamed = std::mem::take(&mut self.streamed);
-        (!streamed && !text.is_empty()).then(|| message(text))
+        if text.is_empty() || text == streamed {
+            return None;
+        }
+        if let Some(rest) = text.strip_prefix(&streamed) {
+            return Some(message(rest));
+        }
+        let note = crate::text::FINAL_TEXT_DIFFERS;
+        Some(message(&format!("\n\n> {note}\n\n{text}")))
     }
 
     fn started(&mut self, call_id: &str, name: &str, summary: &str, kind: ToolKind) -> Value {
@@ -189,12 +198,23 @@ impl View {
             "failed"
         };
         let mut update = call_status(call_id, status);
-        let content = call.content(output);
+        // A result can end inside the last promised line. Only the engine's preview
+        // adds this marker at the character limit, never the permission question.
+        let content = if call.kind == EDIT && cut_preview(output) {
+            Call::incomplete(&split_diff(output).0, output)
+        } else {
+            call.content(output)
+        };
         if !content.is_empty() {
             update["content"] = Value::Array(content);
         }
         Some(update)
     }
+}
+
+fn cut_preview(text: &str) -> bool {
+    text.strip_suffix('…')
+        .is_some_and(|body| body.chars().count() == naparnik_core::engine::PREVIEW_CHARS)
 }
 
 impl Call {
@@ -209,14 +229,16 @@ impl Call {
         if text.trim().is_empty() {
             return Vec::new();
         }
-        let (hunks, rest) = split_diff(text);
-        let path = self.path.as_ref().filter(|_| self.kind == EDIT);
-        let Some(path) = path.filter(|_| !hunks.is_empty()) else {
-            if path.is_some() {
-                return vec![block(&fenced(&text.trim_end().replace("\r\n", "\n")))];
-            }
+        let Some(path) = self.path.as_ref().filter(|_| self.kind == EDIT) else {
             return vec![block(&fenced(text.trim_end()))];
         };
+        let (hunks, rest, incomplete) = split_diff(text);
+        if incomplete {
+            return Self::incomplete(&hunks, text);
+        }
+        if hunks.is_empty() {
+            return vec![block(&fenced(&text.trim_end().replace("\r\n", "\n")))];
+        }
         let path = path.to_string_lossy();
         let diff = |hunk: &Hunk| {
             let old = (!hunk.old.is_empty()).then_some(hunk.old.as_str());
@@ -227,9 +249,14 @@ impl Call {
         Self::with_notes(hunks.iter().map(diff).collect(), &hunks, &notes)
     }
 
+    fn incomplete(hunks: &[Hunk], text: &str) -> Vec<Value> {
+        let note = block(crate::text::INCOMPLETE_DIFF);
+        Self::with_notes(vec![note], hunks, &text.replace("\r\n", "\n"))
+    }
+
     /// An agent's question has no editor path. Keep the signed lines in the code block.
     pub(super) fn agent_edit(text: &str) -> Vec<Value> {
-        let (hunks, _) = split_diff(text);
+        let (hunks, ..) = split_diff(text);
         Self::with_notes(Vec::new(), &hunks, text)
     }
 
@@ -359,8 +386,8 @@ impl Hunk {
     }
 }
 
-/// The pieces of a unified diff and its annotations (BOM, cuts, results of checks).
-fn split_diff(diff: &str) -> (Vec<Hunk>, String) {
+/// The pieces of a unified diff, its annotations and whether the last piece is incomplete.
+fn split_diff(diff: &str) -> (Vec<Hunk>, String, bool) {
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut rest = String::new();
     // Lines of the current piece still to come.
@@ -396,7 +423,7 @@ fn split_diff(diff: &str) -> (Vec<Hunk>, String) {
             rest.push('\n');
         }
     }
-    (hunks, rest)
+    (hunks, rest, left != (0, 0))
 }
 
 /// Whether a line of a piece belongs to the old and to the new text.
@@ -425,10 +452,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_final_message_completes_or_corrects_the_stream() {
+        let mut view = View::new(".".into());
+        let answer = |text: &str| Event::AssistantMessage {
+            uuid: "a1".into(),
+            text: text.into(),
+            tool_calls: Vec::new(),
+            perhaps_cut: false,
+        };
+        let delta = |text: &str| Event::TextDelta { text: text.into() };
+        view.update(&delta("He"));
+        view.update(&delta("l"));
+        assert_eq!(view.update(&answer("Hello")), Some(message("lo")));
+        view.update(&delta("draft"));
+        let note = crate::text::FINAL_TEXT_DIFFERS;
+        let corrected = message(&format!("\n\n> {note}\n\ncorrected"));
+        assert_eq!(view.update(&answer("corrected")), Some(corrected));
+        for final_text in ["same", ""] {
+            view.update(&delta("same"));
+            assert_eq!(view.update(&answer(final_text)), None);
+        }
+        assert_eq!(view.update(&answer("whole")), Some(message("whole")));
+    }
+
+    #[test]
+    fn an_incomplete_hunk_is_shown_only_as_text() {
+        let call = Call {
+            kind: EDIT,
+            path: Some("f".into()),
+            ..Call::default()
+        };
+        let diff = "@@ -1 +1 @@\n-a\n+b\n@@ -5 +5,2 @@\n-c\n+d…";
+        assert_eq!(
+            call.content(diff),
+            [
+                block("Сравнение показано не полностью."),
+                block(&fenced(diff))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preview_cut_in_the_last_line_is_not_file_text() {
+        let mut view = View::new(".".into());
+        view.calls.insert(
+            "c1".into(),
+            Call {
+                kind: EDIT,
+                path: Some("f".into()),
+                ..Call::default()
+            },
+        );
+        let head = "@@ -0,0 +1 @@\n+";
+        let line = "я".repeat(naparnik_core::engine::PREVIEW_CHARS - head.len());
+        let cut = format!("{head}{line}…");
+        let update = view.finished("c1", CallStatus::Ok, &cut).unwrap();
+        assert_eq!(
+            update["content"][0],
+            block("Сравнение показано не полностью.")
+        );
+        assert_eq!(update["content"][1], block(&fenced(&cut)));
+        let whole = view
+            .finished("c1", CallStatus::Ok, &format!("{head}x…"))
+            .unwrap();
+        assert_eq!(whole["content"][0]["newText"], "x…\n");
+    }
+
+    #[test]
     fn a_diff_becomes_its_two_sides_and_what_follows_it() {
         let diff = "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n--- x\n+++ y\n c\n@@ -9 +9,2 @@\n-d\n\
                     \\ No newline at end of file\n+d\n+e\n- check failed\n… 3 more diff lines";
-        let (hunks, rest) = split_diff(diff);
+        let (hunks, rest, incomplete) = split_diff(diff);
+        assert!(!incomplete);
         let hunk = |old: &str, new: &str| Hunk {
             old: old.into(),
             new: new.into(),
@@ -438,13 +533,16 @@ mod tests {
             [hunk("a\n-- x\nc\n", "a\n++ y\nc\n"), hunk("d", "d\ne\n")]
         );
         assert_eq!(rest, "- check failed\n… 3 more diff lines\n");
-        assert_eq!(split_diff("(no changes)"), (Vec::new(), String::new()));
+        assert_eq!(
+            split_diff("(no changes)"),
+            (Vec::new(), String::new(), false)
+        );
     }
 
     #[test]
     fn a_bom_annotation_survives_alongside_a_text_change() {
         let diff = "[+ UTF-8 BOM]\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new";
-        let (hunks, rest) = split_diff(diff);
+        let (hunks, rest, _) = split_diff(diff);
         assert_eq!(rest, "[+ UTF-8 BOM]\n");
         assert_eq!(hunks[0].new, "new\n");
     }
@@ -626,7 +724,7 @@ mod tests {
     fn a_lone_cr_at_the_end_of_the_last_line_survives_in_the_editor() {
         let diff =
             "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\r\n\\ No newline at end of file";
-        let (hunks, _) = split_diff(diff);
+        let (hunks, ..) = split_diff(diff);
         assert_eq!(hunks[0].old, "a");
         assert_eq!(hunks[0].new, "a\r");
     }
