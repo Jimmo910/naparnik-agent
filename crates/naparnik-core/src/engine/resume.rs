@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use naparnik_api::{ApiError, ToolCall};
+use naparnik_api::{ApiError, ErrorKind, ToolCall};
 
 use super::{Pending, State, title};
-use crate::model_text;
+use crate::config::PermissionMode;
 use crate::protocol::{Event, Op};
 use crate::session::{Journal, JournalRecord, PendingCall, SessionState, StoppedAt};
+use crate::{model_text, text};
 
 /// Where a resumed session continues (from the last state line of its journal).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,18 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
+    pub(super) fn saved_state(&self, mode: PermissionMode) -> SessionState {
+        SessionState {
+            conversation_uuid: Some(self.conversation_uuid.clone()),
+            leaf_uuid: self.leaf_uuid.clone(),
+            pending_calls: self.pending_calls.clone(),
+            preamble_due: self.preamble_due,
+            mode,
+            title: self.title.clone(),
+            extra_dirs: self.extra_dirs.clone(),
+        }
+    }
+
     /// From a journal state line; `None` if the session had no conversation yet. The mode of
     /// the state is applied by the front end (it builds the policy).
     pub fn from_state(state: &SessionState) -> Option<Self> {
@@ -120,18 +133,32 @@ fn last_stop(records: &[JournalRecord]) -> Option<&StoppedAt> {
     last.flatten()
 }
 
+pub(super) fn failure(conversation_uuid: String, error: &ApiError) -> Event {
+    let kind = error.kind();
+    let message = if kind == ErrorKind::NotFound {
+        text::CONVERSATION_DELETED.to_owned()
+    } else {
+        text::conversation_unavailable(&error.to_string())
+    };
+    Event::ResumeFailed {
+        conversation_uuid,
+        kind,
+        message,
+    }
+}
+
 impl State {
     /// Asks the server whether the conversation of a resume still exists. An interrupt or a
     /// shutdown gives the check up (`Ok`: the conversation is kept; the next send will tell).
     pub(super) async fn check_resume(&mut self, conversation: &str) -> Result<(), ApiError> {
         let backend = Arc::clone(&self.backend);
-        let conversation = conversation.to_owned();
-        self.race(async move { backend.get_conversation(&conversation).await.map(drop) })
+        self.race(async move { backend.get_conversation(conversation).await.map(drop) })
             .await
             .unwrap_or(Ok(()))
     }
 
-    pub(super) fn apply_resume(&mut self, resume: ResumeState) {
+    pub(super) fn apply_resume(&mut self, warning: Option<ApiError>) -> Option<Event> {
+        let resume = self.config.resume.take()?;
         self.pending = match &resume.leaf_uuid {
             Some(leaf) if !resume.pending_calls.is_empty() => Some(Pending {
                 parent: leaf.clone(),
@@ -160,5 +187,8 @@ impl State {
         self.refresh_note = Some(model_text::RESUMED_NOTE);
         self.rules_resumed();
         self.config.read_tracker.clear();
+        warning.map(|error| Event::Warning {
+            message: text::resume_unchecked(&error.to_string()),
+        })
     }
 }
