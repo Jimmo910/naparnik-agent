@@ -259,9 +259,8 @@ fn head_rules() -> Result<String, SandboxError> {
     ))
 }
 
-/// The directories strictly between each settings root and the write-deny path under it
-/// (`.git` for `.git/hooks`): renaming or removing them would move the denied path away, so they
-/// are not writable themselves (their contents are).
+/// Keep the names strictly between each settings path and its outermost write root.
+/// The literal unlink rule covers renames and removals, leaving the contents writable.
 fn write_deny_parents(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for path in &policy.write_deny {

@@ -542,13 +542,6 @@ impl SandboxPolicy {
         std::iter::once(&self.project_root).chain(&self.extra_roots)
     }
 
-    /// The nearest of the project root and the added directories that contains `path`.
-    pub(super) fn project_of(&self, path: &Path) -> Option<&PathBuf> {
-        self.project_roots()
-            .filter(|root| path.starts_with(root))
-            .max_by_key(|root| root.components().count())
-    }
-
     /// The project lies inside [`SandboxPolicy::data_dir`] (the copy a code agent works in): a
     /// backend hides that directory around the project.
     pub fn project_in_data_dir(&self) -> bool {
