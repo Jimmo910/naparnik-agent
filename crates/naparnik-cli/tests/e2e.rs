@@ -499,6 +499,43 @@ fn login_saves_the_key_and_logout_removes_it() {
     assert!(r.stdout.contains("Сохранённого ключа нет"), "{}", r.stdout);
 }
 
+#[test]
+fn logout_ignores_broken_user_and_project_settings() {
+    let sb = Sandbox::new();
+    let project = sb.tmp.path().join("project");
+    let project_file = naparnik_core::config::project_config_file(&project);
+    let user_file = sb.config_dir().join("config.toml");
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    std::fs::create_dir_all(project_file.parent().unwrap()).unwrap();
+    for file in [user_file, project_file] {
+        std::fs::write(&file, "[broken").unwrap();
+        std::fs::write(sb.key_file(), FAKE_KEY).unwrap();
+        let r = run(sb.command(None, true), &["logout"]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        assert!(!sb.key_file().exists());
+        assert!(r.stderr.contains("NAPARNIK_API_KEY"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[broken");
+        std::fs::write(file, "").unwrap();
+    }
+}
+
+#[test]
+fn login_keeps_the_previous_key_when_a_401_body_breaks_off() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    let previous = "fake-previous\n";
+    std::fs::write(sb.key_file(), previous).unwrap();
+    let server = MockServer::start();
+    let refusal = MockResponse::json(401, &json!({"error": "refused"})).abort_after_body();
+    server.expect_request(Expectation::get(&p("/budget")).respond(refusal));
+    let r = run_with_stdin(sb.command(Some(&server.url()), false), &["login"], FAKE_KEY);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("Ключ не сохранён"));
+    assert!(std::fs::read_to_string(sb.key_file()).unwrap() == previous);
+    server.verify();
+    assert_eq!(server.received().len(), 1);
+}
+
 /// A key the server refuses is not saved. After a server error it is saved and said to be
 /// unchecked, and the server was asked once.
 #[test]

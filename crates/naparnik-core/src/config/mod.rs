@@ -50,7 +50,9 @@ pub use checks::{
 };
 pub use editor::{ConfigFiles, ConfigRow, config_rows, config_set};
 pub use hooks::{Hook, HookEvent, MAX_HOOK_TIMEOUT_SEC, OnError};
-pub use key::{FoundKey, KeyLookupError, KeySource, find_key, remove_key_file, write_key_file};
+pub use key::{
+    FoundKey, KeyLookupError, KeySource, find_key, key_file_paths, remove_key_file, write_key_file,
+};
 pub use limits::{BudgetLayer, BudgetSettings, CompactLayer, LoopLayer, LoopSettings};
 pub use mcp::{
     DEFAULT_MCP_STARTUP_TIMEOUT_SEC, DEFAULT_MCP_TOOL_TIMEOUT_SEC, EnvTemplate, ExpandError,
