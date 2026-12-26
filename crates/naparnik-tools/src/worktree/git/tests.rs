@@ -40,6 +40,52 @@ const SLOW_GIT: &str = if cfg!(windows) {
 };
 
 #[tokio::test]
+async fn a_directory_that_disappeared_during_add_does_not_block_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n\
+         if not exist calls 1>&2 echo warning: could not open directory 'gone/': No such file or directory\r\n\
+         echo add>>calls\r\n"
+    } else {
+        "#!/bin/sh\n\
+         if [ ! -f calls ]; then\n\
+             echo \"warning: could not open directory 'gone/': No such file or directory\" >&2\n\
+         fi\n\
+         echo add >>calls\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    git.stage().await.unwrap();
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+}
+
+#[tokio::test]
+async fn only_the_second_directory_warning_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@echo off\r\n\
+         if exist twice exit /b 1\r\n\
+         if exist once echo add>twice\r\n\
+         if exist once 1>&2 echo warning: could not open directory 'locked/': Permission denied\r\n\
+         if not exist once 1>&2 echo warning: could not open directory 'gone/': Permission denied\r\n\
+         echo add>once\r\n"
+    } else {
+        "#!/bin/sh\n\
+         [ -f twice ] && exit 1\n\
+         if [ -f once ]; then echo add >twice; name=locked; else name=gone; fi\n\
+         echo \"warning: could not open directory '$name/': Permission denied\" >&2\n\
+         echo add >once\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    let Error::Staging(details) = git.stage().await.unwrap_err() else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.unreadable.shown, ["locked"]);
+}
+
+#[tokio::test]
 async fn successful_add_with_unreadable_directories_stops_the_patch() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
@@ -72,6 +118,7 @@ async fn successful_add_with_unreadable_directories_stops_the_patch() {
         "{model}"
     );
     assert!(!model.contains("dir10"), "{model}");
+    assert!(model.contains("restore access"), "{model}");
 }
 
 #[tokio::test]

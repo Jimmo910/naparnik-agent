@@ -189,6 +189,28 @@ fn a_long_error_of_git_add_is_cut_short() {
     assert_eq!(said(&lines[..10]), lines[..10].join("\n"));
 }
 
+#[test]
+fn only_errors_accompany_directory_names() {
+    let other = |text: &str| {
+        let Error::Staging(details) = refusal(text, b"inner/\0") else {
+            panic!("expected a staging error");
+        };
+        assert_eq!(details.nested.shown, ["inner"]);
+        details.other
+    };
+    let mut text = "warning: in the working copy of 'work', LF will be replaced by CRLF \
+                    the next time Git touches it\n"
+        .repeat(12);
+    text.push_str("error: 'inner/' does not have a commit checked out\n");
+    text.push_str("hint: Use git submodule add\n");
+    assert!(other(&text).is_empty());
+    let error = "error: open(\"work\"): Permission denied";
+    text.push_str(error);
+    assert_eq!(other(&text), error);
+    text.push_str(&"\nfatal: cannot index file".repeat(10));
+    assert!(other(&text).ends_with("\n... more lines: 1"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_directory_git_cannot_read_keeps_the_work_in_the_copy() {
@@ -209,6 +231,26 @@ async fn a_directory_git_cannot_read_keeps_the_work_in_the_copy() {
     }
     let patch = finish(&wt, &repo.token).await.unwrap();
     assert_eq!(patch.files[0].path, "new work/one");
+    remove(&wt, &repo.token).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ignored_unreadable_directory_does_not_block_the_patch() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    // The project's .gitignore contains *.skip.
+    let cache = wt.root().join("cache.skip");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("entry"), "cached\n").unwrap();
+    fs::write(wt.root().join("work"), "agent\n").unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = finish(&wt, &repo.token).await;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let patch = result.unwrap();
+    assert_eq!(patch.files.len(), 1);
+    assert_eq!(patch.files[0].path, "work");
     remove(&wt, &repo.token).await.unwrap();
 }
 

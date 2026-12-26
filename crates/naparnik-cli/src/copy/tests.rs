@@ -358,6 +358,7 @@ fn the_screen_names_every_cause_of_a_failed_add() {
         "\"a, b\"",
         "не смог открыть",
         "\"locked\" и ещё 2",
+        "Восстановите доступ",
         "cannot index work",
         "fatal: failed",
     ] {

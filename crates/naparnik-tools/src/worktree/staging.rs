@@ -46,14 +46,20 @@ impl Directories {
     }
 }
 
-/// Only a failed add needs a second command. The files it could stage are already in the
-/// temporary index, so the other directories are candidates for its refusals.
+pub(super) fn skipped_directory(stderr: &[u8]) -> bool {
+    stderr
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.starts_with(UNREADABLE.as_bytes()))
+}
+
+/// Only a failed add needs ls-files. The files it could stage are already in the temporary
+/// index, so the other directories are candidates for its refusals.
 pub(super) async fn check(git: &Git<'_>, output: &Output) -> Result<()> {
-    let message = String::from_utf8_lossy(&output.stderr);
-    let unreadable = message.lines().any(|line| line.starts_with(UNREADABLE));
+    let unreadable = skipped_directory(&output.stderr);
     if output.status.success() && !unreadable {
         return Ok(());
     }
+    let message = String::from_utf8_lossy(&output.stderr);
     let mut paths = Vec::new();
     if !output.status.success() && message.contains(NO_COMMIT) {
         let args = ["ls-files", "--others", "--exclude-standard", "-z"];
@@ -164,11 +170,16 @@ pub(super) fn refusal(mut message: &str, paths: &[u8]) -> Error {
             message = rest;
         }
     }
-    problem.other = shortened(other.join("\n"));
     if problem.nested.is_empty() && problem.unreadable.is_empty() {
-        return Error::Git(problem.other);
+        return Error::Git(shortened(other.join("\n")));
     }
+    other.retain(|line| is_cause(line));
+    problem.other = shortened(other.join("\n"));
     Error::Staging(Box::new(problem))
+}
+
+fn is_cause(line: &str) -> bool {
+    line.starts_with("error: ") || line.starts_with("fatal: ")
 }
 
 /// `git add` has a line or two for each file that it cannot add. Of a long `message` these are the
@@ -178,8 +189,8 @@ fn shortened(message: String) -> String {
     if count <= NAMED {
         return message;
     }
-    let is_cause = |line: &&str| line.starts_with("error: ") || line.starts_with("fatal: ");
-    let (mut lines, others): (Vec<&str>, Vec<&str>) = message.lines().partition(is_cause);
+    let (mut lines, others): (Vec<&str>, Vec<&str>) =
+        message.lines().partition(|line| is_cause(line));
     lines.extend(others);
     lines.truncate(NAMED);
     format!("{}\n... more lines: {}", lines.join("\n"), count - NAMED)

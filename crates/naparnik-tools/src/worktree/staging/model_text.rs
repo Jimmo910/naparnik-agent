@@ -19,7 +19,8 @@ impl fmt::Display for Staging {
         let mut reasons = Vec::new();
         if !self.unreadable.is_empty() {
             reasons.push(format!(
-                "Git could not open these directories and may have missed new files: {}",
+                "Git could not open these directories and may have missed new files: {}. \
+                 Tell the user to restore access before saving files and removing the copy",
                 self.unreadable
             ));
         }

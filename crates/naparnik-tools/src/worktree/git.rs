@@ -298,10 +298,14 @@ impl<'a> Git<'a> {
             })
     }
 
-    /// Even on success Git may have skipped directories of new files.
+    /// A directory can disappear as Git walks the tree. Retry once in the same temporary
+    /// index and judge only the last attempt.
     pub async fn stage(&self) -> Result<()> {
         let args = ["add", "-A", "--ignore-errors", "--", "."];
-        let output = self.launch(&args, Stdio::null()).await?;
+        let mut output = self.launch(&args, Stdio::null()).await?;
+        if output.status.success() && super::staging::skipped_directory(&output.stderr) {
+            output = self.launch(&args, Stdio::null()).await?;
+        }
         super::staging::check(self, &output).await
     }
 

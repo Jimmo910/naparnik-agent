@@ -94,7 +94,8 @@ fn staging(problem: &Staging) -> String {
             (_, n) => format!("каталоги {} и ещё {n}", dirs.quoted()),
         };
         reasons.push(format!(
-            "git не смог открыть {named} и мог пропустить новые файлы"
+            "git не смог открыть {named} и мог пропустить новые файлы. \
+             Восстановите доступ, прежде чем сохранять файлы и удалять копию"
         ));
     }
     if !problem.nested.is_empty() {
