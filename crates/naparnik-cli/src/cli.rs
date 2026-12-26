@@ -159,11 +159,14 @@ impl Cli {
     }
 
     /// What clap cannot say: the session options mean the same before the subcommand as after it
-    /// ([`Self::merge_session_args`]), `--output-schema` only after `exec`, `--yolo` only with
-    /// `full-auto` (or no `--mode`). To be called before the options are read.
+    /// ([`Self::merge_session_args`]), `--continue` only without a subcommand, `--output-schema`
+    /// only after `exec`, `--yolo` only with `full-auto` (or no `--mode`). Call before using the options.
     pub fn check(&mut self) -> Result<(), clap::Error> {
         let conflict = match self.merge_session_args() {
             _ if self.misplaced_output_schema.is_some() => text::OUTPUT_SCHEMA_ONLY_EXEC.to_owned(),
+            _ if self.continue_session && self.command.is_some() => {
+                text::CONTINUE_ONLY_DIALOGUE.to_owned()
+            }
             Err(conflict) => conflict,
             Ok(()) if self.widens_mode() => text::YOLO_MODE_CONFLICT.to_owned(),
             Ok(()) => return Ok(()),
@@ -640,6 +643,30 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["naparnik", "--continue", "--no-tui"]).unwrap();
         assert!(cli.continue_session && cli.command.is_none());
+    }
+
+    #[test]
+    fn continue_starts_a_dialogue_without_a_subcommand() {
+        for args in [
+            &["naparnik", "--continue", "exec", "q"][..],
+            &["naparnik", "--continue", "resume", "id1"],
+            &["naparnik", "--continue", "budget"],
+        ] {
+            let mut cli = Cli::read(args).unwrap();
+            let error = cli.check().unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            let shown = error.to_string();
+            assert!(shown.contains("naparnik --continue"), "{shown}");
+            assert!(shown.contains("exec --resume ИД"), "{shown}");
+        }
+        for args in [
+            &["naparnik", "--continue"][..],
+            &["naparnik", "--worktree", "fix", "--continue"],
+        ] {
+            let mut cli = Cli::read(args).unwrap();
+            cli.check().unwrap();
+            assert!(cli.continue_session && cli.command.is_none());
+        }
     }
 
     #[test]

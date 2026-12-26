@@ -2,6 +2,7 @@
 
 use naparnik_api::{ApiError, ErrorKind};
 use naparnik_core::config::SystemEnv;
+use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
 
 use crate::{proxy, text};
@@ -30,14 +31,14 @@ pub fn render(err: &anyhow::Error) -> String {
             parts.push(describe_api_error(api));
             break;
         }
-        parts.push(cause.to_string());
+        parts.push(sanitize(&cause.to_string()).into_owned());
     }
     parts.join(": ")
 }
 
 /// An API error with what to do about it.
 pub fn describe_api_error(e: &ApiError) -> String {
-    describe_error(e.kind(), &e.to_string())
+    sanitize(&describe_error(e.kind(), &e.to_string())).into_owned()
 }
 
 /// An error of `kind` with the text `e` and what to do about it (also for the engine's
@@ -119,6 +120,12 @@ mod tests {
     fn plain_errors_keep_their_chain() {
         let err = anyhow::anyhow!("inner").context("outer");
         assert_eq!(render(&err), "outer: inner");
+    }
+
+    #[test]
+    fn context_and_details_use_the_same_display_format() {
+        let err = anyhow::anyhow!("first\rsecond\nthird").context("outer\x1b");
+        assert_eq!(render(&err), "outer\\x1b: first\\x0dsecond\nthird");
     }
 
     #[test]
