@@ -341,6 +341,15 @@ async fn a_failed_approval_send_closes_the_server_call_in_the_editor() {
 
 #[tokio::test]
 async fn cancelling_after_server_progress_closes_the_call_before_the_prompt_reply() {
+    stop_after_server_progress(false).await;
+}
+
+#[tokio::test]
+async fn closing_after_server_progress_reports_an_unknown_result_once() {
+    stop_after_server_progress(true).await;
+}
+
+async fn stop_after_server_progress(close: bool) {
     let place = Place::new();
     let server = MockServer::start();
     let release = Arc::new(Notify::new());
@@ -359,12 +368,20 @@ async fn cancelling_after_server_progress_closes_the_call_before_the_prompt_repl
             assert_eq!(message["method"], "session/update", "{message}");
             client.updates.push(message["params"]["update"].clone());
         }
-        client.cancel(&session);
+        if close {
+            client.request(4, "session/close", &json!({"sessionId": session}));
+        } else {
+            client.cancel(&session);
+        }
         let reply = client.reply().await;
         release.notify_one();
         assert_eq!(reply["id"], 3);
         assert_eq!(reply["result"]["stopReason"], "cancelled");
         assert_unfinished_call(&client, "s1");
+        if close {
+            assert_eq!(client.reply().await["id"], 4);
+            assert_eq!(client.updates("tool_call_update").len(), 1);
+        }
     })
     .await;
     server.verify();
@@ -444,11 +461,51 @@ async fn a_connection_closed_at_a_question_is_a_refusal() {
         client.prompt(3, &session);
         let request = client.reply().await;
         assert_eq!(request["method"], "session/request_permission");
+        drop(client.input);
+        let update = client.messages.recv().await.unwrap();
+        assert_not_run(&update["params"]["update"], "c1");
+        let reply = client.messages.recv().await.unwrap();
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
     })
     .await;
     server.verify();
     assert_eq!(sent_status(&server), "rejected");
     assert!(!place.project().join("new.txt").exists());
+}
+
+fn assert_not_run(update: &Value, id: &str) {
+    assert_eq!(update["sessionUpdate"], "tool_call_update");
+    assert_eq!(update["toolCallId"], id);
+    assert_eq!(update["status"], "failed");
+    let content = &update["content"];
+    let text = content[0]["content"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Ход прерван до запуска инструмента"),
+        "{text}"
+    );
+    assert!(!content.to_string().contains("Результат вызова неизвестен"));
+}
+
+/// The editor sees each refusal once, before the prompt reply.
+async fn close_before_run(client: &mut Client, session: &str, ids: &[&str]) {
+    client.request(4, "session/close", &json!({"sessionId": session}));
+    let reply = client.reply().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["stopReason"], "cancelled");
+    let calls = client.updates("tool_call");
+    assert_eq!(calls.len(), ids.len());
+    let updates = client.updates("tool_call_update");
+    let count = updates.len();
+    let mut terminal = updates.into_iter().filter(|u| u["status"] != "in_progress");
+    for (call, id) in calls.into_iter().zip(ids) {
+        assert_eq!(call["toolCallId"], *id);
+        assert_eq!(call["status"], "in_progress");
+        assert_not_run(terminal.next().unwrap(), id);
+    }
+    assert!(terminal.next().is_none());
+    assert_eq!(client.reply().await["id"], 4);
+    assert_eq!(client.updates("tool_call_update").len(), count);
 }
 
 #[tokio::test]
@@ -460,12 +517,7 @@ async fn closing_at_a_question_ends_the_open_call_before_the_prompt_reply() {
         let session = client.started().await;
         client.prompt(3, &session);
         assert_eq!(client.reply().await["method"], "session/request_permission");
-        client.request(4, "session/close", &json!({"sessionId": session}));
-        let reply = client.reply().await;
-        assert_eq!(reply["id"], 3);
-        assert_eq!(reply["result"]["stopReason"], "cancelled");
-        assert_unfinished_call(&client, "c1");
-        assert_eq!(client.reply().await["id"], 4);
+        close_before_run(&mut client, &session, &["c1"]).await;
         assert_eq!(client.updates("tool_call_update").len(), 1);
     })
     .await;
@@ -492,30 +544,84 @@ async fn a_cancel_at_a_question_ends_the_turn_without_the_answer() {
     assert!(!place.project().join("new.txt").exists());
 }
 
-/// The engine also closes the call it has not started; the client is not told of it.
-#[tokio::test]
-async fn a_cancel_at_the_first_of_two_calls_says_nothing_of_the_second() {
-    let place = Place::new();
-    let server = MockServer::start();
-    let write = |path: &str| json!({"path": path, "content": "x"}).to_string();
-    let (first, second) = (write("one.txt"), write("two.txt"));
-    let calls = [
-        ("c1", "write_file", first.as_str()),
-        ("c2", "write_file", second.as_str()),
-    ];
+fn write_args(path: &str) -> String {
+    json!({"path": path, "content": "x"}).to_string()
+}
+
+/// A second write holds up both calls, even if the first is already approved.
+fn expect_interrupted_pair(server: &MockServer, name: &str, args: &str) {
+    let second = write_args("two.txt");
+    let calls = [("c1", name, args), ("c2", "write_file", second.as_str())];
     let asked = SseBuilder::new()
         .user_echo("u1", None)
         .assistant_start("a1", "u1")
         .assistant_final("a1", "u1", "", &calls, "tool_calls", None);
-    expect_message(&server, MockResponse::sse(asked.into_bytes()));
+    expect_message(server, MockResponse::sse(asked.into_bytes()));
     let echo = SseBuilder::new()
-        .tool_message("t1", "a1", "c1", "write_file", "rejected", Some("..."))
+        .tool_message("t1", "a1", "c1", name, "rejected", Some("..."))
         .tool_message("t2", "t1", "c2", "write_file", "rejected", Some("..."));
     server.expect_request(
         Expectation::post(&messages_path())
             .json_body_contains(json!({"parent_uuid": "a1", "role": "tool"}))
             .respond(MockResponse::sse(echo.into_bytes())),
     );
+}
+
+#[tokio::test]
+async fn closing_at_the_second_question_leaves_both_writes_unstarted() {
+    let place = Place::new();
+    let server = MockServer::start();
+    expect_interrupted_pair(&server, "write_file", &write_args("one.txt"));
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        let first = client.reply().await;
+        assert_eq!(first["params"]["toolCall"]["toolCallId"], "c1");
+        client.choose(&first, "allow_once");
+        let second = client.reply().await;
+        assert_eq!(second["params"]["toolCall"]["toolCallId"], "c2");
+        close_before_run(&mut client, &session, &["c1", "c2"]).await;
+    })
+    .await;
+    server.verify();
+    assert!(!place.project().join("one.txt").exists());
+    assert!(!place.project().join("two.txt").exists());
+    let sent = server.received();
+    let closing = sent.last().unwrap().json();
+    let results = closing["content"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(
+            result["content"],
+            "The call was not run because the turn was interrupted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn closing_before_sending_server_approval_reports_the_call_as_not_run() {
+    let place = Place::new();
+    let server = MockServer::start();
+    expect_interrupted_pair(&server, "RenameChat", "{}");
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        let question = client.reply().await;
+        assert_eq!(question["params"]["toolCall"]["toolCallId"], "c2");
+        close_before_run(&mut client, &session, &["c1", "c2"]).await;
+    })
+    .await;
+    server.verify();
+    assert_eq!(sent_status(&server), "rejected");
+}
+
+/// The engine also closes the call it has not started; the client is not told of it.
+#[tokio::test]
+async fn a_cancel_at_the_first_of_two_calls_says_nothing_of_the_second() {
+    let place = Place::new();
+    let server = MockServer::start();
+    expect_interrupted_pair(&server, "write_file", &write_args("one.txt"));
     connect(&place, place.load(&server.url()), async |mut client| {
         let session = client.started().await;
         client.prompt(3, &session);

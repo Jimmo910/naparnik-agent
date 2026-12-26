@@ -2,15 +2,20 @@
 
 #![cfg(test)]
 
+use std::pin::pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
 use naparnik_core::protocol::Event;
 use naparnik_core::session::{
-    JournalSink as _, JournalWriter, SessionLock, SessionMeta, list_sessions,
+    JournalSink as _, JournalWriter, LockError, SessionLock, SessionMeta, journal_path,
+    list_sessions,
 };
+use tokio::sync::oneshot;
 
 use super::*;
+use crate::commands::acp::live;
 
 /// `load`, whose second call and later ones block their thread: they report to the receiver and
 /// wait for the sender.
@@ -36,10 +41,8 @@ impl Client {
     }
 }
 
-#[tokio::test]
-async fn closing_during_load_skips_history_and_allows_an_immediate_reload() {
-    let place = Place::new();
-    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+/// A saved message without a remote conversation. Uses the first, unblocked settings read.
+fn saved_session(place: &Place, load: &Load) -> String {
     let ctx = load(&place.project()).unwrap();
     let meta = SessionMeta::new(
         ctx.cwd,
@@ -52,7 +55,14 @@ async fn closing_during_load_skips_history_and_allows_an_immediate_reload() {
             text: "вопрос".into(),
         })
         .unwrap();
-    let id = meta.session_id;
+    meta.session_id
+}
+
+#[tokio::test]
+async fn closing_during_load_skips_history_and_allows_an_immediate_reload() {
+    let place = Place::new();
+    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+    let id = saved_session(&place, &load);
     connect(&place, load, async |mut client| {
         client.initialize().await;
         let params = json!({"cwd": client.cwd, "sessionId": id});
@@ -85,6 +95,54 @@ async fn closing_during_load_skips_history_and_allows_an_immediate_reload() {
         assert_eq!(history[0]["content"]["text"], "вопрос");
     })
     .await;
+}
+
+#[tokio::test]
+async fn closing_a_load_with_the_lock_held_preserves_the_journal() {
+    let place = Place::new();
+    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+    let id = saved_session(&place, &load);
+    let path = journal_path(&place.data(), &id).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let (out, mut written) = unbounded_channel();
+    let (client, commands) = unbounded_channel();
+    let (end, _ended) = oneshot::channel();
+    let mut serving = pin!(live::run(live::Opening {
+        peer: Rc::new(rpc::Peer::new(out)),
+        load,
+        cwd: place.project(),
+        past: Some(id),
+        request: json!(2),
+        name: Rc::default(),
+        commands,
+        end,
+    }));
+    tokio::select! {
+        () = &mut serving => panic!("served before the start"),
+        report = blocked.recv() => report.unwrap(),
+    }
+    release.send(()).unwrap();
+    // Let the engine append its first event without polling the task that publishes history.
+    let started = async {
+        while std::fs::read(&path).unwrap().len() == before.len() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, started).await.unwrap();
+    assert!(matches!(
+        SessionLock::acquire(&path),
+        Err(LockError::Held { .. })
+    ));
+    drop(client);
+    tokio::time::timeout(WAIT, serving).await.unwrap();
+
+    let _lock = SessionLock::acquire(&path).unwrap();
+    assert!(std::fs::read(&path).unwrap().starts_with(&before));
+    let reply: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["error"]["code"], rpc::INVALID_REQUEST);
+    assert_eq!(reply["error"]["message"], text::LOAD_CANCELLED);
+    assert!(written.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -157,13 +215,7 @@ async fn a_cancel_and_a_close_work_while_another_session_starts() {
 /// shell writes its process id and becomes it.
 #[cfg(unix)]
 mod left {
-    use std::pin::pin;
-    use std::rc::Rc;
-
-    use tokio::sync::oneshot;
-
     use super::*;
-    use crate::commands::acp::live;
     use crate::mcp::{self, StartingServers};
 
     /// Adds the repository's MCP test server to the settings of `place`; the file it writes its

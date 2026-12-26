@@ -32,6 +32,9 @@ use crate::mcp::StartingServers;
 use crate::retention::Retention;
 use crate::session::{self, Mcp, Session, Setup, Source};
 
+/// Part of CLOSE_WAIT for the engine to report which calls ran.
+const CLOSING_EVENTS_WAIT: Duration = Duration::from_secs(1);
+
 /// The session of the terminal dialogue with nothing on the command line.
 const SETUP: Setup = Setup {
     mode: None,
@@ -526,9 +529,22 @@ impl Live {
         }
     }
 
+    /// A call can be visible before it runs. The engine reports calls it never ran before
+    /// sending the closing request, so stop reading as soon as every call has its result.
+    async fn drain_calls(&mut self) {
+        while self.turn.is_some() && !self.open_calls.is_empty() {
+            let Some(event) = self.session.handle.events.recv().await else {
+                break;
+            };
+            self.event(event);
+        }
+    }
+
     /// Stops the turn, then what the session left running. A question without an answer is
     /// never a "yes": the engine stops at it.
     async fn finish(mut self, mut log: impl std::io::Write) {
+        self.cancel();
+        let _ = tokio::time::timeout(CLOSING_EVENTS_WAIT, self.drain_calls()).await;
         self.end("cancelled");
         for note in self.notes {
             let _ = writeln!(log, "{}", sanitize(&note));
