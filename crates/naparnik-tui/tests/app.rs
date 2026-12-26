@@ -1798,6 +1798,20 @@ fn only_a_changed_final_newline_needs_a_warning_when_its_marker_does_not_fit() {
 }
 
 #[test]
+fn a_no_break_space_in_dropped_context_leaves_room_for_the_edit() {
+    use naparnik_tui::app::approval_diff;
+
+    let input = "@@ -1,2 +1,2 @@\n a\u{a0}b\n-old\n+new";
+    assert_eq!(approval_diff(input, 40, 2), ["-old", "+new"]);
+    let changed = "@@ -1 +1 @@\n-old\n+new\u{a0}";
+    assert!(
+        approval_diff(changed, 60, 1)
+            .join("\n")
+            .contains("невидимые")
+    );
+}
+
+#[test]
 fn a_terminal_shows_the_edit_even_when_an_extra_line_is_inserted_first() {
     use naparnik_tui::app::approval_diff;
 

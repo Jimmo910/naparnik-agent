@@ -95,7 +95,7 @@ fn overflow<'a>(
     let mut first = true;
     for line in lines {
         extra += 1;
-        invisible |= hidden(line);
+        invisible |= hidden(line, line.starts_with(['-', '+']));
         match line.as_bytes().first() {
             Some(b'-') => removed += 1,
             Some(b'+') => {
@@ -181,7 +181,7 @@ fn push_line<'a>(out: &mut Vec<String>, row: &Row<'a>, peer: Option<&Row<'_>>) -
             left.chars().count(),
             total,
             true,
-            hidden(left),
+            hidden(left, row.changed()),
         ));
     }
     out.push(format!("{sign}{shown}"));
@@ -190,7 +190,7 @@ fn push_line<'a>(out: &mut Vec<String>, row: &Row<'a>, peer: Option<&Row<'_>>) -
             right.chars().count(),
             total,
             false,
-            hidden(right),
+            hidden(right, row.changed()),
         ));
     }
     (shown, start + shown.len())

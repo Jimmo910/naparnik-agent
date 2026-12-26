@@ -212,19 +212,31 @@ impl Call {
         let (hunks, rest) = split_diff(text);
         let path = self.path.as_ref().filter(|_| self.kind == EDIT);
         let Some(path) = path.filter(|_| !hunks.is_empty()) else {
-            return vec![block(&fenced(text))];
+            return vec![block(&fenced(text.trim_end()))];
         };
         let path = path.to_string_lossy();
         let diff = |hunk: &Hunk| {
             let old = (!hunk.old.is_empty()).then_some(hunk.old.as_str());
             json!({"type": "diff", "path": path, "oldText": old, "newText": hunk.new})
         };
-        let mut content: Vec<Value> = hunks.iter().map(diff).collect();
+        Self::with_notes(hunks.iter().map(diff).collect(), &hunks, &rest)
+    }
+
+    /// An agent's question has no editor path. Keep the signed lines in the code block.
+    pub(super) fn agent_edit(text: &str) -> Vec<Value> {
+        let (hunks, _) = split_diff(text);
+        Self::with_notes(Vec::new(), &hunks, text)
+    }
+
+    fn with_notes(mut content: Vec<Value>, hunks: &[Hunk], rest: &str) -> Vec<Value> {
         if let Some(omitted) = rest.lines().find_map(display::diff::notice_count) {
             content.push(block(&display::diff::warning(omitted)));
         }
         // An editor gets unescaped excerpts. Check both the excerpts and the cut notices.
-        if hunks.iter().any(Hunk::hides) || rest.contains(naparnik_tools::fs::HIDDEN_IN_CUT) {
+        let hidden = rest
+            .lines()
+            .any(|line| line.starts_with(naparnik_tools::fs::HIDDEN_IN_CUT));
+        if hunks.iter().any(Hunk::hides) || hidden {
             content.push(block(screen::HIDDEN_CHARS));
         }
         let spaces: BTreeSet<_> = hunks
@@ -236,7 +248,7 @@ impl Call {
             content.push(block(&screen::special_spaces(spaces)));
         }
         let rest = rest
-            .lines()
+            .split_terminator('\n')
             .filter(|line| display::diff::notice_count(line).is_none())
             .collect::<Vec<_>>()
             .join("\n");
@@ -295,7 +307,10 @@ fn fenced(text: &str) -> String {
     while text.contains(&fence) {
         fence.push('`');
     }
-    format!("{fence}\n{}\n{fence}", sanitize(text.trim_end()))
+    format!(
+        "{fence}\n{}\n{fence}",
+        sanitize(text.trim_end_matches('\n'))
+    )
 }
 
 /// The two sides of one piece of a unified diff.

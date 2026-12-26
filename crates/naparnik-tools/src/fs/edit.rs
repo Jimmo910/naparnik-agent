@@ -666,6 +666,16 @@ mod tests {
     }
 
     #[test]
+    fn a_no_break_space_in_clipped_context_is_not_a_hidden_edit() {
+        let context = format!("{}\u{a0}\n", "a".repeat(2500));
+        let old = format!("{context}old\n");
+        let diff = unified_diff("f", &old, &format!("{context}new\n"));
+        assert!(!diff.contains(crate::fs::HIDDEN_IN_CUT), "{diff}");
+        let removed = unified_diff("f", &old, "new\n");
+        assert!(removed.contains(crate::fs::HIDDEN_IN_CUT), "{removed}");
+    }
+
+    #[test]
     fn the_diff_limit_counts_replaced_lines_once_even_across_the_cut() {
         let old = "old\n".repeat(300);
         let new = "new\n".repeat(300);

@@ -28,7 +28,7 @@ pub struct Renderer<O: Write, E: Write> {
     line_open: bool,
     /// Text deltas of the assistant message being streamed.
     streamed: String,
-    /// The label and whether the tool produces a single-file edit preview.
+    /// The label and whether the call applies a multi-file patch.
     calls: HashMap<String, (String, bool)>,
     /// The call whose `>` line was printed last (its result goes right under it).
     last_started: Option<String>,
@@ -153,9 +153,8 @@ impl<O: Write, E: Write> Renderer<O, E> {
                     format!("> {name} {summary}")
                 };
                 self.note(&label)?;
-                let file_edit =
-                    *kind == ToolKind::Client && naparnik_core::display::diff::file_edit(name);
-                self.calls.insert(call_id.clone(), (label, file_edit));
+                let patch = *kind == ToolKind::Client && name == "apply_agent_patch";
+                self.calls.insert(call_id.clone(), (label, patch));
                 self.last_started = Some(call_id.clone());
             }
             Event::ToolOutputDelta { call_id, text } => self.agent_progress(call_id, text)?,
@@ -297,9 +296,9 @@ impl<O: Write, E: Write> Renderer<O, E> {
         self.note(&line)
     }
 
-    pub fn file_edit(&self, call: Option<&str>) -> bool {
+    pub fn agent_patch(&self, call: Option<&str>) -> bool {
         call.and_then(|id| self.calls.get(id))
-            .is_some_and(|(_, edit)| *edit)
+            .is_some_and(|(_, patch)| *patch)
     }
 
     /// The `>` line of the command or file `summary` an agent asks about under its call
@@ -578,10 +577,11 @@ mod tests {
         assert_eq!(shown("c1", ApprovalKind::ServerTool, "x"), "");
         assert_eq!(shown("c2", ApprovalKind::Tool, "ls"), "");
         assert_eq!(renderer.agent_call(None, ApprovalKind::Tool, "x"), "");
-        assert!(!renderer.file_edit(Some("c3")));
-        assert!(renderer.file_edit(Some("c4")));
-        assert!(renderer.file_edit(Some("c5")));
-        assert!(!renderer.file_edit(None));
+        assert!(!renderer.agent_patch(Some("c1")));
+        assert!(renderer.agent_patch(Some("c3")));
+        assert!(!renderer.agent_patch(Some("c4")));
+        assert!(!renderer.agent_patch(Some("c5")));
+        assert!(!renderer.agent_patch(None));
     }
 
     /// A server call is named in Russian with its argument summary, its result line

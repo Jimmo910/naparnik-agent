@@ -89,7 +89,7 @@ fn layout(input: &str, width: u16, room: usize) -> (Vec<String>, Vec<String>) {
             .count();
         let invisible = hidden
             || pieces.iter().enumerate().any(|(i, piece)| {
-                piece.hidden || (ends[i].is_none() && diff::hidden(rows[i].line))
+                piece.hidden || (ends[i].is_none() && diff::hidden(rows[i].line, rows[i].changed()))
             });
         let notes = warnings(omitted.saturating_add(more), invisible, width);
         let slots = room.saturating_sub(notes.len());
@@ -173,7 +173,8 @@ fn excerpts(rows: &[diff::Row<'_>], width: usize) -> Vec<Piece> {
             Piece {
                 text,
                 end,
-                hidden: diff::hidden(&row.body[..start]) || diff::hidden(&row.body[end..]),
+                hidden: diff::hidden(&row.body[..start], row.changed())
+                    || diff::hidden(&row.body[end..], row.changed()),
             }
         })
         .collect()

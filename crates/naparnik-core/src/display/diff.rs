@@ -51,8 +51,8 @@ pub fn special_space(c: char) -> bool {
     !c.is_ascii() && c.is_whitespace()
 }
 
-pub fn hidden(text: &str) -> bool {
-    super::hides(text) || text.contains(special_space)
+pub fn hidden(text: &str, changed: bool) -> bool {
+    super::hides(text) || (changed && text.contains(special_space))
 }
 
 /// Offsets are UTF-8 boundaries in the body, without its diff sign.

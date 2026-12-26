@@ -76,6 +76,29 @@ pub(in crate::commands) enum Preview<'a> {
     Other(&'a str),
 }
 
+fn request_preview<'a>(
+    event: &'a Event,
+    renderer: &crate::render::Renderer<impl std::io::Write, impl std::io::Write>,
+) -> Option<Preview<'a>> {
+    let Event::ApprovalRequested {
+        call_id,
+        risk,
+        preview: Some(text),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    // A running agent forwards the edit under its own call.
+    Some(
+        if *risk == Some(Risk::Edit) && !renderer.agent_patch(call_id.as_deref()) {
+            Preview::File(text)
+        } else {
+            Preview::Other(text)
+        },
+    )
+}
+
 /// What is printed for an approval request: the preview of the change, if any (escaped, at most
 /// [`APPROVAL_PREVIEW_LINES`] lines), then the question line ([`approval_question`]).
 pub(super) fn approval_text(
@@ -216,7 +239,6 @@ impl Repl {
             summary,
             risk,
             reason,
-            preview,
             agent,
             always,
             ..
@@ -226,13 +248,7 @@ impl Repl {
         };
         let danger = call_danger(*kind, *risk, summary);
         let mut question = self.renderer.agent_call(call_id.as_ref(), *kind, summary);
-        let preview = preview.as_deref().map(|s| {
-            if self.renderer.file_edit(call_id.as_deref()) {
-                Preview::File(s)
-            } else {
-                Preview::Other(s)
-            }
-        });
+        let preview = request_preview(event, &self.renderer);
         question += &request_text(*kind, summary, reason.as_deref(), preview, danger);
         let rule = always.as_deref();
         if agent.and_then(AgentQuestion::consent).is_none() {
@@ -330,6 +346,91 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn both_dialogs_show_the_edit_a_running_agent_asks_about() {
+        use naparnik_core::config::PermissionMode;
+        use naparnik_core::protocol::ToolKind;
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{EditFile, ReadFile};
+        use naparnik_tui::{App, AppInput, AppOptions};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let line = format!(
+            "{}old{}old{}\n",
+            "a".repeat(1000),
+            "b".repeat(2997),
+            "c".repeat(997)
+        );
+        std::fs::write(root.join("f"), line).unwrap();
+        ReadFile.run(json!({"path":"f"}), &ctx).await;
+        let started = Event::ToolCallStarted {
+            call_id: "c1".into(),
+            name: "run_agent".into(),
+            summary: "code: example".into(),
+            kind: ToolKind::Client,
+        };
+        let mut renderer = crate::render::Renderer::new(Vec::new(), Vec::new());
+        renderer.event(&started).unwrap();
+        for all in [false, true] {
+            let (old, new) = if all {
+                ("old", "new")
+            } else {
+                ("oldb", "newb")
+            };
+            let args = json!({"path":"f", "old_string":old, "new_string":new, "replace_all":all});
+            let event = Event::ApprovalRequested {
+                request_id: 1,
+                call_id: Some("c1".into()),
+                kind: ApprovalKind::Tool,
+                summary: "f".into(),
+                risk: Some(Risk::Edit),
+                reason: None,
+                preview: Some(EditFile.preview(&args, &ctx).unwrap()),
+                agent: Some(AgentQuestion::Other),
+                reads_outside: Vec::new(),
+                always: None,
+            };
+            let check = |shown: &str| {
+                assert!(
+                    shown.contains("aoldb") && shown.contains("anewb"),
+                    "{shown}"
+                );
+                assert_eq!(
+                    shown.contains("Строк со скрытыми правками: 1"),
+                    all,
+                    "{shown}"
+                );
+                assert!(!shown.contains("partially shown"), "{shown}");
+            };
+            let preview = request_preview(&event, &renderer);
+            check(&request_text(ApprovalKind::Tool, "f", None, preview, None));
+            for width in [80, 40] {
+                let mut app = App::new(AppOptions {
+                    width,
+                    height: 40,
+                    no_color: false,
+                    mode: PermissionMode::Ask,
+                    trusted: true,
+                });
+                for e in [Event::TurnStarted, started.clone(), event.clone()] {
+                    app.handle(AppInput::Engine(e));
+                }
+                let height = naparnik_tui::terminal::viewport_rows(app.height());
+                let lines = naparnik_tui::app::dialog_lines(&app, width, height);
+                check(
+                    &lines
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        }
+    }
 
     /// The answers of a question about an agent: named above the prompt, taken only where they are
     /// offered, with the Russian layout too.

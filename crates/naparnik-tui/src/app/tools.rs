@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use naparnik_core::display::sanitize;
+use naparnik_core::display::{diff, sanitize};
 use naparnik_core::protocol::{CallStatus, Event, ToolKind};
 use naparnik_core::server_tools;
 use naparnik_core::slash::SHELL_CALL;
@@ -496,7 +496,7 @@ fn details(entry: &ToolEntry, width: u16, theme: Theme) -> Vec<Line<'static>> {
         }
         State::Running | State::Interrupted => Vec::new(),
         State::Missing => dim_first_line(&entry.preview, theme),
-        State::Done(CallStatus::Ok) if naparnik_core::display::diff::file_edit(&entry.name) => {
+        State::Done(CallStatus::Ok) if diff::file_edit(&entry.name) => {
             diff_lines(&entry.preview, theme)
         }
         State::Done(CallStatus::Ok) if entry.name == COMMAND_TOOL => command_result(entry, theme),
@@ -568,6 +568,9 @@ pub(crate) fn diff_lines_within(diff: &str, theme: Theme, rows: usize) -> Vec<Li
         .iter()
         .take(shown)
         .map(|line| {
+            if let Some(n) = diff::notice_count(line) {
+                return Line::from(Span::styled(diff::warning(n), theme.warning()));
+            }
             Line::from(Span::styled(
                 sanitize(line).into_owned(),
                 diff_style(line, theme),
@@ -586,6 +589,14 @@ pub(crate) fn diff_lines_within(diff: &str, theme: Theme, rows: usize) -> Vec<Li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_history_translates_only_the_unsigned_notice() {
+        let note = diff::notice(2, &[3, 6]);
+        let shown = diff_lines(&format!("+{note}\n{note}"), Theme::default());
+        assert_eq!(shown[0].to_string(), format!("+{note}"));
+        assert_eq!(shown[1].to_string(), "Строк со скрытыми правками: 2");
+    }
 
     #[test]
     fn carriage_returns_restart_the_line_and_only_the_tail_is_kept() {

@@ -260,7 +260,8 @@ impl ApprovalPrompt {
             summary,
             reason,
             preview,
-            file_edit: tool.is_some_and(naparnik_core::display::diff::file_edit),
+            // A running agent forwards the edit under its own call.
+            file_edit: risk == Some(Risk::Edit) && tool != Some("apply_agent_patch"),
             always,
             danger,
             risk,
