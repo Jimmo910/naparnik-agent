@@ -143,9 +143,14 @@ pub enum Mcp {
 
 impl Mcp {
     /// The servers to keep, or their start, already under way on the current runtime.
-    fn begin(self, ctx: &Context) -> Result<Arc<McpManager>, Starting<Arc<McpManager>>> {
+    fn begin(
+        self,
+        ctx: &Context,
+        non_interactive: bool,
+    ) -> Result<Arc<McpManager>, Starting<Arc<McpManager>>> {
         let reach = match self {
             Self::Reuse(manager) => return Ok(manager),
+            Self::Start if non_interactive => return Err(crate::mcp::spawn_for_exec(ctx)),
             Self::Start => StartingServers::default(),
             Self::StartInto(reach) => reach,
         };
@@ -469,7 +474,7 @@ pub async fn start(
     source: Source,
     mcp: Mcp,
 ) -> anyhow::Result<Session> {
-    let starting = mcp.begin(ctx);
+    let starting = mcp.begin(ctx, setup.non_interactive);
     let settings = &ctx.config.settings;
     let root = ctx.config.project_root.clone();
     let (client, key_warnings) = session_client(ctx, starting.is_ok())?;

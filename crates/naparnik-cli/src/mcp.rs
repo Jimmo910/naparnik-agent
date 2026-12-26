@@ -98,12 +98,18 @@ impl StartingServers {
 /// (at most the longest `startup_timeout`). Servers of the project file start only in a trusted
 /// project.
 pub fn spawn(ctx: &Context) -> Starting<McpManager> {
-    Starting::of(start_of(ctx))
+    Starting::of(start_of(ctx, false))
+}
+
+/// `exec` shares its manager like an interactive session but has no `/mcp` command.
+pub fn spawn_for_exec(ctx: &Context) -> Starting<Arc<McpManager>> {
+    let starting = start_of(ctx, false);
+    Starting::of(async move { Arc::new(starting.await) })
 }
 
 /// [`spawn`] for a session: the servers are also put into `reach` once they have started.
 pub fn spawn_into(ctx: &Context, reach: StartingServers) -> Starting<Arc<McpManager>> {
-    let starting = start_of(ctx);
+    let starting = start_of(ctx, true);
     Starting::of(async move {
         let servers = Arc::new(starting.await);
         reach.put(&servers);
@@ -112,7 +118,7 @@ pub fn spawn_into(ctx: &Context, reach: StartingServers) -> Starting<Arc<McpMana
 }
 
 /// The start [`spawn`] runs; the sandbox of the servers is probed here and now.
-fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
+fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager> + Send + use<> {
     let servers = ctx.config.settings.mcp_servers.clone();
     let sign_ins = ctx.dirs.mcp_auth_dir();
     // Its probe starts a process: only for a server that asks for it.
@@ -126,7 +132,11 @@ fn start_of(ctx: &Context) -> impl Future<Output = McpManager> + Send + use<> {
     async move {
         let start = async {
             let mut manager = McpManager::prepare(&servers, options, Some(sign_ins));
-            manager.start_servers().await;
+            if interactive {
+                manager.start_servers().await;
+            } else {
+                manager.start_for_command().await;
+            }
             manager
         };
         // On a line of its own: the TUI has left the cursor behind [`starting_text`].
@@ -212,8 +222,8 @@ pub async fn whole_text(manager: &McpManager) -> String {
     manager_text(manager)
 }
 
-/// `/mcp`: [`manager_text`] after the servers the user has signed in to elsewhere are connected, and
-/// the prompts that commands of `commands` hide.
+/// `/mcp` retries failed HTTP starts and picks up sign-in changes before showing [`manager_text`]
+/// and the prompts hidden by `commands`.
 pub async fn session_text(manager: &McpManager, commands: &Catalog) -> String {
     manager.pick_up_sign_ins().await;
     manager_text(manager) + &offers::hidden_text(commands)
@@ -491,6 +501,33 @@ mod tests {
         let line = "инструментов: 1\n    имя слишком длинное для API, модель получает короткое: \
                     real -> short\nОписания";
         assert!(shown.contains(line), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn only_interactive_sessions_suggest_retrying_with_mcp() {
+        use naparnik_testkit::oauth::{Answers, OAuthMcpServer, OAuthScript};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
+        site.script(|script| script.answers = Answers::Broken(503, "busy".to_owned()));
+        let user = ctx.dirs.user_config_file();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, format!("[mcp_servers.s]\nurl = \"{}\"\n", site.url)).unwrap();
+        ctx.reload().unwrap();
+
+        let hint = "Подключиться снова: /mcp";
+        let check = |manager: &McpManager, expected| {
+            assert!(has_failures(&manager.status()));
+            for text in [manager_text(manager), manager.warnings().join("\n")] {
+                assert!(text.contains("503"), "{text}");
+                assert_eq!(text.contains(hint), expected, "{text}");
+            }
+        };
+        check(&spawn(&ctx).await.unwrap(), false);
+        check(&spawn_for_exec(&ctx).await.unwrap(), false);
+        let session = spawn_into(&ctx, StartingServers::default()).await.unwrap();
+        check(&session, true);
     }
 
     /// `sandbox = true` where commands run without a sandbox: the server is not started, and

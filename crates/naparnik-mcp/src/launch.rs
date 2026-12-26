@@ -37,6 +37,8 @@ pub(crate) struct Problem {
     pub(crate) sign_in: bool,
     /// The stored sign-in could not be checked or renewed for now: the next connection may be made with it.
     pub(crate) not_renewed: bool,
+    /// The session would try the same settings again, so do not suggest a retry.
+    pub(crate) needs_settings: bool,
 }
 
 impl Problem {
@@ -46,6 +48,14 @@ impl Problem {
             screen,
             sign_in: false,
             not_renewed: false,
+            needs_settings: false,
+        }
+    }
+
+    pub(crate) fn settings(message: String) -> Self {
+        Self {
+            needs_settings: true,
+            ..Self::from(message)
         }
     }
 
@@ -72,6 +82,7 @@ impl Problem {
             screen: format!("{} {server}: {}", text::SERVER, text::needs_sign_in(server)),
             sign_in: true,
             not_renewed: false,
+            needs_settings: false,
         }
     }
 }
