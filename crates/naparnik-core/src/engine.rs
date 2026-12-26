@@ -772,10 +772,9 @@ impl State {
                 });
             }
             Err(Stop::Interrupted) => {
-                // The turn ends as interrupted either way; calls that could not be closed stay
-                // pending and are closed before the next input.
+                // The stream can fail after the server has taken the results.
                 if let Err(Stop::Api(e)) = self.close_pending(Note::Interrupted).await {
-                    self.warn(text::close_failed(&e.to_string()));
+                    self.warn(text::close_failed(&e.to_string(), self.pending.is_some()));
                 }
                 self.emit(Event::TurnInterrupted);
             }

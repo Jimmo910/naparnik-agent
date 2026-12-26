@@ -15,7 +15,13 @@ use crate::refusal::Note;
 const CLOSING_ROUNDS: u32 = 2;
 
 /// One deadline for sending the results, any retry and the entire response stream.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Outside an interrupt, allow two Retry-After pauses of up to 30 s each.
+fn close_timeout(note: Note) -> Duration {
+    match note {
+        Note::Interrupted => Duration::from_secs(10),
+        _ => Duration::from_secs(90),
+    }
+}
 
 impl State {
     pub(super) async fn conclude(&mut self, text: String) {
@@ -113,7 +119,7 @@ impl State {
             results.push(content);
         }
         let message = OutgoingMessage::tool_results(pending.parent, results).without_generation();
-        self.exchange(&conversation, message, false).await
+        self.exchange(&conversation, message, Some(note)).await
     }
 
     /// The engine cannot take another interrupt while closing calls.
@@ -121,9 +127,10 @@ impl State {
         &mut self,
         conversation: &str,
         message: OutgoingMessage,
+        note: Note,
     ) -> Result<(), Stop> {
         let closing = self.send_and_read(conversation, message, false);
-        match tokio::time::timeout(CLOSE_TIMEOUT, closing).await {
+        match tokio::time::timeout(close_timeout(note), closing).await {
             Ok(result) => result,
             Err(_) => {
                 // As on resume, the service may have accepted the results even though we
