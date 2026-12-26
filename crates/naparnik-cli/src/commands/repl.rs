@@ -877,6 +877,14 @@ mod tests {
         assert_eq!(lines.len(), APPROVAL_PREVIEW_LINES + 2);
         assert_eq!(lines[APPROVAL_PREVIEW_LINES - 1], "+39");
         assert_eq!(lines[APPROVAL_PREVIEW_LINES], "… ещё строк: 15");
+
+        let diff = "@@ -1 +1 @@\n-a\n+b\n… [more changes: 3]";
+        let shown = approval_text(ApprovalKind::Tool, "f", None, Some(diff));
+        assert!(
+            shown.contains("-a\n+b\nСкрыто фрагментов правки: 3"),
+            "{shown}"
+        );
+        assert!(!shown.contains("more changes"));
     }
 
     #[tokio::test]

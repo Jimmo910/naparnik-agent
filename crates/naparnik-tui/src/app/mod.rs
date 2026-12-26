@@ -62,7 +62,7 @@ use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{Event, Op};
 use ratatui::text::Line;
 
-pub use approval::{ApprovalPrompt, Choice};
+pub use approval::{ApprovalPrompt, Choice, approval_diff};
 pub use commands::next_mode;
 pub use draw::{Areas, draw, layout, wanted_rows};
 pub use history::LayoutHistoryLine;

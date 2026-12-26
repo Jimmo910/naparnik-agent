@@ -46,14 +46,12 @@ pub(crate) const NOT_IN_1251: &str =
     "the text has characters that the file's encoding (Windows-1251) does not have";
 pub(crate) const NO_CHANGES: &str = "(no changes)";
 pub(crate) const ADD_BOM: &str = "[+ UTF-8 BOM]";
-/// Appears only in a diff annotation, outside the file contents.
-pub const HIDDEN_IN_CUT: &str = "omitted text contains invisible or control characters";
 
 pub(crate) fn diff_line_cut(count: usize, total: usize, first: bool, hidden: bool) -> String {
     let side = if first { "first" } else { "last" };
     let marker = format!("… [line cut, {side} {count} of {total} characters omitted]");
     if hidden {
-        format!("{HIDDEN_IN_CUT} {marker}")
+        format!("{} {marker}", naparnik_core::display::diff::HIDDEN_IN_CUT)
     } else {
         marker
     }

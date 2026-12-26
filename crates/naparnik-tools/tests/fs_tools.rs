@@ -532,6 +532,92 @@ async fn long_line_previews_keep_the_change_after_a_long_common_prefix() {
 }
 
 #[tokio::test]
+async fn the_preview_counts_more_changes_in_a_long_line_only_when_they_are_hidden() {
+    let (_dir, ctx) = setup();
+    let mut line = "x".repeat(5000);
+    line.replace_range(10..11, "A");
+    line.replace_range(3000..3001, "A");
+    write(&ctx, "f", &line);
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path":"f", "old_string":"A", "new_string":"B", "replace_all":true});
+    let preview = EditFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("xBx") && preview.contains("[more changes: 1]"));
+    let out = call(&EditFile, &ctx, args).await;
+    assert_eq!(out.display.unwrap(), preview);
+    line.replace_range(3000..3001, "B");
+    let one = json!({"path":"f", "content":line});
+    assert!(
+        !WriteFile
+            .preview(&one, &ctx)
+            .unwrap()
+            .contains("more changes")
+    );
+}
+
+#[tokio::test]
+async fn inserted_deleted_and_moved_neighbours_do_not_hide_a_late_change() {
+    let (_dir, ctx) = setup();
+    let pad = "x".repeat(4000);
+    let tail = "y".repeat(997);
+    let a = format!("{pad}old{tail}\n");
+    let b = format!("{pad}new{tail}\n");
+    for (before, after) in [
+        (a.clone(), format!("extra\n{b}")),
+        (format!("extra\n{a}"), b.clone()),
+        (format!("short\n{a}"), format!("{b}other\n")),
+    ] {
+        write(&ctx, "f", before);
+        ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+        let args = json!({"path":"f", "content":after});
+        let preview = WriteFile.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("xoldy") && preview.contains("xnewy"));
+        assert!(!preview.contains("more changes"));
+    }
+}
+
+#[tokio::test]
+async fn reordered_lines_cannot_turn_into_identical_excerpts_without_a_warning() {
+    let (_dir, ctx) = setup();
+    let a = "a".repeat(3000);
+    let b = "b".repeat(3000);
+    let common = "c".repeat(150);
+    write(&ctx, "f", format!("{a}{common}X\n{b}{common}Y\n"));
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path":"f", "content":format!("{b}{common}X\n{a}{common}Y\n")});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("[more changes: 2]"), "{preview}");
+}
+
+#[tokio::test]
+async fn a_cut_insertion_or_a_replacement_past_the_window_is_reported() {
+    let (_dir, ctx) = setup();
+    let long = "a".repeat(5000);
+    let args = json!({"path":"f", "content":long});
+    let added = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(added.contains("[more changes: 1]"));
+    write(&ctx, "f", "b".repeat(5000));
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    assert!(
+        WriteFile
+            .preview(&args, &ctx)
+            .unwrap()
+            .contains("[more changes: 1]")
+    );
+}
+
+#[tokio::test]
+async fn carriage_returns_inside_or_at_the_end_of_a_line_stay_in_the_diff() {
+    let (_dir, ctx) = setup();
+    let original = format!("{}\rold\nend", "a".repeat(3000));
+    write(&ctx, "f", &original);
+    ok(&ReadFile, &ctx, json!({"path": "f"})).await;
+    let args = json!({"path":"f", "content":format!("{}\r", original.replace("old", "new"))});
+    let preview = WriteFile.preview(&args, &ctx).unwrap();
+    assert!(preview.contains("\rold") && preview.contains("\rnew"));
+    assert!(preview.contains("\n-end\n") && preview.contains("\n+end\r"));
+}
+
+#[tokio::test]
 async fn both_sides_stay_aligned_when_only_the_new_line_exceeds_the_limit() {
     let (_dir, ctx) = setup();
     let prefix = "x".repeat(1999);

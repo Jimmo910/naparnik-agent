@@ -1685,18 +1685,40 @@ fn the_dialog_shows_the_preview_of_an_edit() {
         "{narrow}"
     );
 
+    // Later changes on the same line, including a control character, must be counted.
+    let a = "a".repeat(140);
+    let b = "b".repeat(49);
+    let wide = format!("@@ -1 +1 @@\n-first{a}x{b}z\n+other{a}\u{200b}{b}!");
+    app.approval.as_mut().unwrap().preview = Some(wide);
+    let small = screen(&app, 60, 15);
+    assert!(small.contains("Скрыто фрагментов правки: 2"), "{small}");
+    assert!(small.contains("невидимые"), "{small}");
+
+    // A short dialog favours both sides of the actual edit over headers and context.
+    let context = " one\n two\n three";
+    let long = format!("--- a/f\n+++ b/f\n@@ -1,7 +1,7 @@\n{context}\n-old\n+new\n{context}");
+    app.approval.as_mut().unwrap().preview = Some(long);
+    let short = screen(&app, 60, 15);
+    assert!(short.contains("-old\n+new"), "{short}");
+
     // A long preview: at most 40 lines, and on a short viewport only what fits.
     for i in 0..60 {
         diff.push_str(&format!("+line {i}\n"));
     }
     app.approval.as_mut().unwrap().preview = Some(diff);
     let tall = screen(&app, 60, 80);
-    assert!(tall.contains("+line 34\n… ещё 25 строк"), "{tall}");
-    assert!(!tall.contains("+line 35"), "{tall}");
+    assert!(
+        tall.contains("+line 37\nСкрыто фрагментов правки: 22"),
+        "{tall}"
+    );
+    assert!(!tall.contains("+line 38"), "{tall}");
     let short = screen(&app, 60, 16);
     assert!(short.contains("4. Нет, с пояснением (Tab)"), "{short}");
     assert!(short.contains("› Сообщение"), "{short}");
-    assert!(short.contains("строк\n  1. Да (y)"), "{short}");
+    assert!(
+        short.contains("Скрыто фрагментов правки: 56\n  1. Да (y)"),
+        "{short}"
+    );
     assert_eq!(short.lines().count(), 16);
     // The answer is unchanged by the preview.
     settle(&mut app);
@@ -1710,6 +1732,54 @@ fn app_with_turn() -> App {
     let mut app = app(80);
     ev(&mut app, Event::TurnStarted);
     app
+}
+
+#[test]
+fn an_edit_never_loses_the_warning_in_a_tiny_or_narrow_window() {
+    use naparnik_tui::app::approval_diff;
+
+    let diff = "@@ -1 +1 @@\n-aXbYc\n+a1b2c";
+    for room in [0, 1] {
+        let shown = approval_diff(diff, 60, room);
+        assert_eq!(shown, ["Скрыто фрагментов правки: 2"]);
+    }
+    let long = format!(
+        "@@ -1 +1 @@\n-old{}X\n+new{}Y",
+        "a".repeat(80),
+        "a".repeat(80)
+    );
+    let shown = approval_diff(&long, 16, 4);
+    assert!(shown.iter().all(|line| line.width() <= 16));
+    let text = shown.join("");
+    assert!(text.contains("old") && text.contains("new"), "{text}");
+    assert!(text.contains("Скрыто фрагментов правки: 1"), "{text}");
+
+    // An escaped control character can look exactly like the literal text it replaces.
+    let escaped = approval_diff("@@ -1 +1 @@\n-a\\x0d\n+a\r", 60, 6).join("\n");
+    assert!(escaped.contains("Скрыто фрагментов правки: 1"), "{escaped}");
+    assert!(escaped.contains("невидимые"), "{escaped}");
+
+    let spaces = approval_diff("@@ -1 +1 @@\n-a \n+a\t", 60, 6).join("\n");
+    assert!(spaces.contains("-a␣\n+a⇥"), "{spaces}");
+
+    let pad = "c".repeat(50);
+    let swapped = format!("@@ -1,2 +1,2 @@\n-aaa{pad}X\n-bbb{pad}Y\n+bbb{pad}X\n+aaa{pad}Y");
+    let shown = approval_diff(&swapped, 30, 6).join("\n");
+    assert!(shown.contains("Скрыто фрагментов правки: 2"), "{shown}");
+}
+
+#[test]
+fn a_terminal_shows_the_edit_even_when_an_extra_line_is_inserted_first() {
+    use naparnik_tui::app::approval_diff;
+
+    let pad = "a".repeat(140);
+    let diff = format!("@@ -1 +1,2 @@\n-{pad}old\n+extra\n+{pad}new");
+    let shown = approval_diff(&diff, 36, 3).join("\n");
+    assert!(shown.contains("aold") && shown.contains("anew"), "{shown}");
+    assert!(
+        shown.contains("+extra") && !shown.contains("Скрыто"),
+        "{shown}"
+    );
 }
 
 #[test]

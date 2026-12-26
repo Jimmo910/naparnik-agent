@@ -38,15 +38,17 @@
 //! reason, [`naparnik_core::display::paragraph`]).
 //!
 //! An edit's question carries the engine's preview of the change (the unified diff); the dialog
-//! shows it between the question and the choices, colored like a tool's diff, at most
-//! [`MAX_DIFF_LINES`](super::MAX_DIFF_LINES) lines and never more than the viewport leaves room for (long lines are cut
-//! to the width, the rest is counted in "ещё N строк"), so the choices always stay in sight.
+//! shows up to [`MAX_DIFF_LINES`](super::MAX_DIFF_LINES) lines between the question and the choices.
+//! Both sides of a change take priority over context. A warning about omitted changes
+//! must fit too, or the dialog takes no answer.
 
 mod agent;
 mod always;
 mod asked;
 mod diff;
 mod refused;
+
+pub use diff::approval_diff;
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -995,6 +997,32 @@ mod tests {
         let shown = frame(&tool);
         assert!(shown.contains("ещё"), "{shown}");
         assert!(tool.on_screen.get());
+    }
+
+    #[test]
+    fn an_edit_requires_room_for_the_warning_even_if_all_choices_fit() {
+        let mut p = ApprovalPrompt::new(
+            1,
+            ApprovalKind::Tool,
+            "f".into(),
+            Some(Risk::Edit),
+            None,
+            None,
+            Some("edit_file"),
+        );
+        let rows = p.lines(80, Theme::default(), 20).len();
+        p.preview = Some("@@ -1 +1 @@\n-axby\n+a1b2".into());
+        let lines = p.lines(80, Theme::default(), rows);
+        p.drawn(lines.len() <= rows);
+        assert!(!p.on_screen.get());
+        let lines = p.lines(80, Theme::default(), rows + 1);
+        p.drawn(lines.len() <= rows + 1);
+        assert!(p.on_screen.get());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.to_string() == "Скрыто фрагментов правки: 2")
+        );
     }
 
     #[test]

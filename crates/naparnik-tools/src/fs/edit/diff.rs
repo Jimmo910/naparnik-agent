@@ -1,6 +1,8 @@
 //! A bounded unified diff for the permission question and the tool result.
 
-use naparnik_core::display::{diff_prefixes, hides};
+use std::borrow::Cow;
+
+use naparnik_core::display::{diff, hides};
 use similar::TextDiff;
 
 use crate::fs::{MAX_DIFF_LINES, MAX_LINE_CHARS, first_chars};
@@ -19,41 +21,87 @@ pub(super) fn write_diff(name: &str, old: &str, new: &str, added_bom: bool) -> S
 }
 
 pub(super) fn unified_diff(name: &str, old: &str, new: &str) -> String {
-    let diff = TextDiff::from_lines(old, new);
-    let full = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{name}"), &format!("b/{name}"))
-        .to_string();
+    let full = line_diff(name, old, new);
     if full.is_empty() {
         return model_text::NO_CHANGES.to_owned();
     }
-    let mut lines = full.lines();
+    let mut lines = full.split_terminator('\n');
     let shown: Vec<_> = lines.by_ref().take(MAX_DIFF_LINES).collect();
-    let prefixes = diff_prefixes(&shown, |s| s.chars().nth(MAX_LINE_CHARS).is_some());
+    let rows = diff::rows(&shown);
     let mut out = Vec::new();
-    for (line, common) in shown.into_iter().zip(prefixes) {
-        push_line(&mut out, line, common);
+    let long: Vec<_> = rows
+        .iter()
+        .map(|row| row.body.chars().nth(MAX_LINE_CHARS).is_some())
+        .collect();
+    let (bodies, mut ends): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            if long[i] || row.peer.is_some_and(|j| long[j]) {
+                let (body, end) = push_line(&mut out, row.line, row.prefix);
+                (body, Some(end))
+            } else {
+                out.push(row.line.to_owned());
+                (row.body, Some(row.body.len()))
+            }
+        })
+        .unzip();
+    for (end, ambiguous) in ends.iter_mut().zip(diff::ambiguous(&rows, &bodies)) {
+        if ambiguous {
+            *end = None;
+        }
     }
-    let extra = lines.count();
+    let mut omitted = diff::omitted(&rows, &ends);
+    let mut extra = 0;
+    let mut hidden = false;
+    for line in lines {
+        extra += 1;
+        omitted += usize::from(line.starts_with(['-', '+', '\\']));
+        hidden |= hides(line);
+    }
+    if hidden {
+        out.push(diff::HIDDEN_IN_CUT.to_owned());
+    }
+    if omitted > 0 {
+        out.push(diff::notice(omitted));
+    }
     if extra > 0 {
         out.push(model_text::diff_cut(extra));
     }
     out.join("\n")
 }
 
+/// Only LF separates lines in file tools. Protect a lone CR from the line tokenizer
+/// and its end-of-file detection. Escape the escape byte as well (UTF-16 can contain NUL).
+fn lf_text(text: &str) -> Cow<'_, str> {
+    if text.contains(['\r', '\0']) {
+        return Cow::Owned(text.replace('\0', "\0n").replace('\r', "\0r"));
+    }
+    Cow::Borrowed(text)
+}
+
+fn line_diff(name: &str, old: &str, new: &str) -> String {
+    let (old, new) = (lf_text(old), lf_text(new));
+    let name = name.replace('\n', "\\n").replace('\r', "\\r");
+    let full = TextDiff::from_lines(old.as_ref(), new.as_ref())
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{name}"), &format!("b/{name}"))
+        .to_string();
+    if full.contains('\0') {
+        return full.replace("\0r", "\r").replace("\0n", "\0");
+    }
+    full
+}
+
 /// Keep the sign and a window around the first difference. Side notes stand on their
 /// own lines so an editor can show the excerpt without treating a marker as file text.
-fn push_line(out: &mut Vec<String>, line: &str, common: usize) {
+fn push_line<'a>(out: &mut Vec<String>, line: &'a str, common: usize) -> (&'a str, usize) {
     let Some((sign, body)) = line.split_at_checked(1) else {
         out.push(line.to_owned());
-        return;
+        return (line, line.len());
     };
     let total = body.chars().count();
-    if common == 0 && total <= MAX_LINE_CHARS {
-        out.push(line.to_owned());
-        return;
-    }
     let prefix = &body[..common];
     let start = prefix
         .char_indices()
@@ -80,4 +128,5 @@ fn push_line(out: &mut Vec<String>, line: &str, common: usize) {
             hides(right),
         ));
     }
+    (shown, start + shown.len())
 }

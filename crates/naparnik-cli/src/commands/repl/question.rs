@@ -79,7 +79,12 @@ pub(super) fn approval_text(
     preview: Option<&str>,
 ) -> String {
     let mut out = String::new();
-    if let Some(preview) = preview {
+    if let Some(diff) = preview.filter(|s| s.lines().any(|line| line.starts_with("@@ "))) {
+        for line in naparnik_tui::app::approval_diff(diff, u16::MAX, APPROVAL_PREVIEW_LINES) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    } else if let Some(preview) = preview {
         let lines: Vec<&str> = preview.lines().collect();
         for line in lines.iter().take(APPROVAL_PREVIEW_LINES) {
             out.push_str(&sanitize(line));

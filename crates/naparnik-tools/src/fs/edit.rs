@@ -656,12 +656,20 @@ mod tests {
     }
 
     #[test]
+    fn preserving_lone_cr_does_not_confuse_it_with_literal_bytes() {
+        let diff = unified_diff("f", "x\0r\r\n", "y\0n\r");
+        assert!(diff.contains("\n-x\0r\r\n"), "{diff:?}");
+        assert!(diff.contains("\n+y\0n\r\n\\ No newline"), "{diff:?}");
+    }
+
+    #[test]
     fn diff_is_capped() {
         use crate::fs::MAX_DIFF_LINES;
 
         let old: String = (0..500).map(|i| format!("{i}\n")).collect();
         let diff = unified_diff("f", &old, "");
-        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 1);
+        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 2);
+        assert!(diff.contains("[more changes: 303]"));
         assert!(
             diff.ends_with(&model_text::diff_cut(503 - MAX_DIFF_LINES)),
             "{}",

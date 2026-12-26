@@ -220,10 +220,18 @@ impl Call {
             json!({"type": "diff", "path": path, "oldText": old, "newText": hunk.new})
         };
         let mut content: Vec<Value> = hunks.iter().map(diff).collect();
+        if let Some(omitted) = rest.lines().find_map(display::diff::notice_count) {
+            content.push(block(&display::diff::warning(omitted)));
+        }
         // An editor gets unescaped excerpts. Check both the excerpts and the cut notices.
         if hunks.iter().any(Hunk::hides) || rest.contains(naparnik_tools::fs::HIDDEN_IN_CUT) {
             content.push(block(screen::HIDDEN_CHARS));
         }
+        let rest = rest
+            .lines()
+            .filter(|line| display::diff::notice_count(line).is_none())
+            .collect::<Vec<_>>()
+            .join("\n");
         if !rest.is_empty() {
             content.push(block(&fenced(&rest)));
         }
@@ -330,7 +338,14 @@ fn split_diff(diff: &str) -> (Vec<Hunk>, String) {
     // Lines of the current piece still to come.
     let mut left = (0, 0);
     let mut previous = (false, false);
-    for line in diff.lines() {
+    // Tool diffs are joined with LF, without a final separator. A trailing CR is data.
+    let crlf = diff.ends_with("\r\n");
+    for raw in diff.split_terminator('\n') {
+        let line = if crlf {
+            raw.strip_suffix('\r').unwrap_or(raw)
+        } else {
+            raw
+        };
         if let Some(counts) = hunk_lines(line).filter(|_| left == (0, 0)) {
             left = counts;
             previous = (false, false);
@@ -423,6 +438,69 @@ mod tests {
         assert_eq!(read, [block(&format!("```\n{created}\n```"))]);
         assert_eq!(fenced("a ``` b\n"), "````\na ``` b\n````");
         assert!(call(EDIT).content(" \n").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_editor_and_terminal_account_for_the_same_long_edit() {
+        use naparnik_core::tool::{Tool, ToolContext};
+        use naparnik_tools::fs::{EditFile, ReadFile, WriteFile};
+        use naparnik_tui::app::approval_diff;
+        use naparnik_tui::terminal::viewport_rows;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let call = Call {
+            kind: EDIT,
+            path: Some(root.join("f")),
+            ..Call::default()
+        };
+        let pad = "a".repeat(3999);
+        let tail = "z".repeat(998);
+        let file = format!("one\ntwo\nthree\n{pad}old{tail}\nfive\nsix\nseven\n");
+        std::fs::write(root.join("f"), &file).unwrap();
+        ReadFile.run(json!({"path":"f"}), &ctx).await;
+        let args = json!({"path":"f", "old_string":"old", "new_string":"new"});
+        let diff = EditFile.preview(&args, &ctx).unwrap();
+        for height in [50, 30] {
+            // Input, separator, status, question, four choices and keys.
+            let room = usize::from(viewport_rows(height)) - 9;
+            let shown = approval_diff(&diff, 60, room);
+            assert!(shown.len() <= room);
+            let text = shown.join("\n");
+            assert!(text.contains("aoldz") && text.contains("anewz"), "{text}");
+            assert!(!text.contains("Скрыто"), "{text}");
+        }
+        let preview = |content: &str| {
+            let args = json!({"path":"f", "content":content});
+            WriteFile.preview(&args, &ctx).unwrap()
+        };
+        let changed = file.replace("old", "new");
+        let inserted = preview(&changed.replace(&pad, &format!("extra\n{pad}")));
+        let blocks = call.content(&inserted);
+        assert!(blocks[0]["oldText"].as_str().unwrap().contains("aoldz"));
+        assert!(blocks[0]["newText"].as_str().unwrap().contains("anewz"));
+        let start = file.find(&pad).unwrap();
+        let mut both = file;
+        for at in [start + 10, start + 3000] {
+            both.replace_range(at..at + 1, "b");
+        }
+        let twice = preview(&both);
+        let warning = block("Скрыто фрагментов правки: 1");
+        assert!(call.content(&twice).contains(&warning));
+        assert!(!call.content(&diff).contains(&warning));
+        assert!(
+            approval_diff(&twice, 60, 6).contains(&String::from("Скрыто фрагментов правки: 1"))
+        );
+    }
+
+    #[test]
+    fn a_lone_cr_at_the_end_of_the_last_line_survives_in_the_editor() {
+        let diff =
+            "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\r\n\\ No newline at end of file";
+        let (hunks, _) = split_diff(diff);
+        assert_eq!(hunks[0].old, "a");
+        assert_eq!(hunks[0].new, "a\r");
     }
 
     #[tokio::test]
