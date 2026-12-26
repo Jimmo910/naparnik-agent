@@ -1,7 +1,7 @@
 //! What the input field's keys and lines do in the app beyond sending a message: Ctrl+C, the
 //! external editor and the user's own `!` commands.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::Op;
@@ -9,9 +9,6 @@ use ratatui::text::Line;
 
 use super::{App, AppEffect, BURST_GAP, DOUBLE_PRESS};
 use crate::text;
-
-/// A terminal can pause between pasted lines for longer than the usual gap between keys.
-const ENTER_QUIET: Duration = Duration::from_millis(50);
 
 impl App {
     /// Ctrl+C: interrupts a turn (a second press within [`DOUBLE_PRESS`] while the turn still
@@ -57,38 +54,11 @@ impl App {
         }
     }
 
-    /// Only a held Enter needs a longer wait, both on a tick and before the next key.
-    pub(super) fn burst_gap(&self) -> Duration {
-        if self.input.enter_pending() {
-            ENTER_QUIET
-        } else {
-            BURST_GAP
-        }
-    }
-
-    pub(super) fn end_burst(&mut self, now: Instant, fx: &mut Vec<AppEffect>) {
-        let quiet = |key| now.saturating_duration_since(key) >= self.burst_gap();
+    /// No key followed the last one at once: a paste typed as keys has ended.
+    pub(super) fn end_burst(&mut self, now: Instant) {
+        let quiet = |key| now.saturating_duration_since(key) >= BURST_GAP;
         if self.last_key.is_some_and(quiet) {
-            self.resolve_enter(false, fx);
-        }
-    }
-
-    /// Finish marking pasted text before a send, including its resource mentions. A key
-    /// meant for the field must never answer a dialog that opened while it waited.
-    pub(super) fn resolve_enter(&mut self, continued: bool, fx: &mut Vec<AppEffect>) {
-        let enter = self.input.take_enter();
-        self.input.burst_key(continued);
-        if !enter {
-            return;
-        }
-        let modifiers = if continued || self.dialog_open() {
-            KeyModifiers::SHIFT
-        } else {
-            KeyModifiers::NONE
-        };
-        let key = KeyEvent::new(KeyCode::Enter, modifiers);
-        if let super::InputAction::Submit(message) = self.input.handle_key(key) {
-            self.submit_noted(message, fx);
+            self.input.burst_over();
         }
     }
 
