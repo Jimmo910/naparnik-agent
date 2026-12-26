@@ -37,27 +37,22 @@ fn walker(ctx: &ToolContext, root: &Path) -> ignore::Walk {
     builder.build()
 }
 
-/// The files the [`walker`] finds, each with its path relative to `root` (`/` separators); the
-/// error is the answer to a cancelled call. Symlinks are not followed (their type is not `file`), so
-/// the path is the file.
-fn files_under(ctx: &ToolContext, root: &Path) -> Result<Vec<(PathBuf, String)>, ToolOutput> {
-    let mut files = Vec::new();
-    for entry in walker(ctx, root) {
-        if ctx.cancel.is_cancelled() {
-            return Err(ToolOutput::error(model_text::CANCELLED));
-        }
-        let file = entry
-            .ok()
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()));
-        let Some(path) = file.map(DirEntry::into_path) else {
-            continue;
-        };
-        let rel = path.strip_prefix(root).map(slash_path);
-        if let Ok(rel) = rel {
-            files.push((path, rel));
-        }
-    }
-    Ok(files)
+/// Files in walk order, with their relative names. Callers check for cancellation at the end.
+fn files_under<'a>(
+    ctx: &'a ToolContext,
+    root: &'a Path,
+) -> impl Iterator<Item = (PathBuf, String)> + 'a {
+    walker(ctx, root)
+        .take_while(move |_| !ctx.cancel.is_cancelled())
+        .filter_map(move |entry| {
+            let file = entry.ok()?;
+            if !file.file_type()?.is_file() {
+                return None;
+            }
+            let path = file.into_path();
+            let rel = slash_path(path.strip_prefix(root).ok()?);
+            Some((path, rel))
+        })
 }
 
 /// A file name pattern that ignores case. globset matches bytes and its `case_insensitive` folds
@@ -150,12 +145,11 @@ fn glob(ctx: &ToolContext, pattern: &str, path: &str) -> ToolOutput {
     if !root.is_dir() {
         return no_dir(ctx, &root, path);
     }
-    let files = match files_under(ctx, &root) {
-        Ok(files) => files,
-        Err(cancelled) => return cancelled,
-    };
-    let names = files.into_iter().map(|(_, rel)| rel);
+    let names = files_under(ctx, &root).map(|(_, rel)| rel);
     let mut found: Vec<String> = names.filter(|rel| matcher.is_match(rel)).collect();
+    if ctx.cancel.is_cancelled() {
+        return ToolOutput::error(model_text::CANCELLED);
+    }
     if found.is_empty() {
         return ToolOutput::ok(model_text::NOTHING_FOUND);
     }
@@ -170,25 +164,27 @@ fn glob(ctx: &ToolContext, pattern: &str, path: &str) -> ToolOutput {
     ToolOutput::ok(out)
 }
 
-/// `grep(pattern, path?, glob?, ignore_case?, context?, output_mode?, offset?)`.
+/// `grep(pattern, path?, glob?, ignore_case?, context?, output_mode?, offset?, cursor?)`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Grep;
 
-struct GrepArgs {
-    pattern: String,
-    path: String,
-    glob: Option<String>,
-    ignore_case: bool,
-    view: View,
+pub(super) struct GrepArgs {
+    pub(super) pattern: String,
+    pub(super) path: String,
+    pub(super) glob: Option<String>,
+    pub(super) ignore_case: bool,
+    pub(super) view: View,
+    pub(super) cursor: Option<String>,
 }
 
-fn grep_args(args: &Value) -> Result<GrepArgs, String> {
+pub(super) fn grep_args(args: &Value) -> Result<GrepArgs, String> {
     let mode = args::opt_nonempty(args, "output_mode")?;
     Ok(GrepArgs {
         pattern: args::req_nonempty(args, "pattern")?,
         path: args::opt_nonempty(args, "path")?.unwrap_or_else(|| ".".to_owned()),
         glob: args::opt_nonempty(args, "glob")?,
         ignore_case: args::opt_bool(args, "ignore_case")?.unwrap_or(false),
+        cursor: args::opt_nonempty(args, "cursor")?,
         view: View {
             mode: Mode::parse(mode.as_deref())?,
             offset: args::opt_count(args, "offset")?.unwrap_or(0),
@@ -215,6 +211,7 @@ impl Tool for Grep {
                     "context": {"type": "integer", "minimum": 0, "maximum": MAX_CONTEXT},
                     "output_mode": {"type": "string", "enum": ["content", "files", "count"]},
                     "offset": {"type": "integer", "minimum": 0},
+                    "cursor": {"type": "string"},
                 },
                 "required": ["pattern"],
                 "additionalProperties": false,
@@ -244,25 +241,6 @@ impl Tool for Grep {
     }
 }
 
-/// Files to search under a directory and their relative names.
-fn grep_files(
-    ctx: &ToolContext,
-    root: &Path,
-    path: &str,
-    filter: Option<(&NameGlob, bool)>,
-) -> Result<Vec<(PathBuf, String)>, ToolOutput> {
-    if !root.is_dir() {
-        return Err(no_dir(ctx, root, path));
-    }
-    let mut files = files_under(ctx, root)?;
-    // Secret files (by the policy's own guard) are never searched; names stay visible to
-    // `glob` and `list_dir`.
-    files.retain(|(file, rel)| {
-        filter.is_none_or(|(glob, by_path)| selects(glob, by_path, rel)) && !ctx.is_secret(file)
-    });
-    Ok(files)
-}
-
 /// `glob` takes the file `rel`: its whole path with `by_path`, else its name.
 fn selects(glob: &NameGlob, by_path: bool, rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -283,22 +261,26 @@ fn grep(ctx: &ToolContext, args: &GrepArgs) -> ToolOutput {
     };
     let by_path = args.glob.as_deref().is_some_and(|g| g.contains('/'));
     let root = ctx.resolve(Path::new(&args.path));
+    if args.cursor.is_some() && !root.is_dir() {
+        return ToolOutput::error(model_text::GREP_RESTART);
+    }
     if root.is_file() {
         // The policy denies an explicit secret path before the call; this is a second line.
         if ctx.is_secret(&root) {
             return ToolOutput::error(model_text::secret_file(&args.path));
         }
         let file = (root, slash_path(Path::new(&args.path)));
-        return grep_page::report(ctx, &regex, &[file], args.view, true);
+        return grep_page::report(ctx, &regex, [file], args, true);
     }
-    let files = match grep_files(
-        ctx,
-        &root,
-        &args.path,
-        matcher.as_ref().map(|m| (m, by_path)),
-    ) {
-        Ok(f) => f,
-        Err(out) => return out,
-    };
-    grep_page::report(ctx, &regex, &files, args.view, false)
+    if !root.is_dir() {
+        return no_dir(ctx, &root, &args.path);
+    }
+    // Apply the same policy even to files before the continuation point.
+    let files = files_under(ctx, &root).filter(|(file, rel)| {
+        matcher.as_ref().is_none_or(|m| selects(m, by_path, rel)) && !ctx.is_secret(file)
+    });
+    grep_page::report(ctx, &regex, files, args, false)
 }
+
+#[cfg(test)]
+mod tests;

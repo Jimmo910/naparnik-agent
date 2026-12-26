@@ -117,12 +117,17 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn tracks_modes(root: &Path) -> std::io::Result<bool> {
+fn tracks_modes(root: &Path) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Git creates the worktree registration file with a regular file mode.
+    // The mark is created without execute permission, outside a recursive chmod of the copy.
+    let name = root.file_name().and_then(|name| name.to_str());
+    let marker = mark(root, name.ok_or(Error::Ownership)?).symlink_metadata()?;
     let registration = root.join(".git").symlink_metadata()?;
-    Ok(registration.permissions().mode() & 0o100 == 0)
+    if !marker.is_file() || !registration.is_file() {
+        return Err(Error::Ownership);
+    }
+    Ok(marker.permissions().mode() & registration.permissions().mode() & 0o100 == 0)
 }
 
 async fn matches_index(git: &Git<'_>) -> Result<bool> {
