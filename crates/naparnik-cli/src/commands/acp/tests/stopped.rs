@@ -37,7 +37,7 @@ impl Client {
 }
 
 /// The session is checked when it is loaded.
-fn expect_check(server: &MockServer) {
+pub(super) fn expect_check(server: &MockServer) {
     let conversation = format!("/public/v1/conversations/{CONVERSATION}");
     let found = MockResponse::json(200, &json!({"uuid": CONVERSATION}));
     server.expect_request(Expectation::get(&conversation).respond(found));
@@ -45,6 +45,54 @@ fn expect_check(server: &MockServer) {
 
 fn text_of(update: &Value) -> &str {
     update["content"]["text"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_large_edit_shows_only_complete_diffs_live_and_in_history() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let file = format!("{}\n", "a".repeat(40)).repeat(100);
+    let args = json!({"path": "new.txt", "content": file}).to_string();
+    let calls = [("c1", "write_file", args.as_str())];
+    let first = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .assistant_final("a1", "u1", "", &calls, "tool_calls", None);
+    expect_message(&server, MockResponse::sse(first.into_bytes()));
+    let next = SseBuilder::new()
+        .tool_message("t1", "a1", "c1", "write_file", "ok", Some("..."))
+        .assistant_start("a2", "t1")
+        .assistant_final("a2", "t1", "Готово.", &[], "stop", None);
+    server.expect_request(
+        Expectation::post(&messages_path()).respond(MockResponse::sse(next.into_bytes())),
+    );
+    expect_budget(&server);
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        let request = client.reply().await;
+        let preview = &request["params"]["toolCall"]["content"][1];
+        assert_eq!(preview["newText"], file);
+        client.choose(&request, "allow_once");
+        assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
+        let done = client.updates("tool_call_update").pop().unwrap().clone();
+        assert_eq!(done["status"], "completed");
+        let saved = std::fs::read_to_string(client.cwd.join("new.txt")).unwrap();
+        assert_eq!(saved, file);
+        let history = client.reopened(&server, &session).await;
+        let call = history.iter().find(|u| u["toolCallId"] == "c1").unwrap();
+        for update in [&done, call] {
+            let blocks = update["content"].as_array().unwrap();
+            if let Some(diff) = blocks.iter().find(|b| b["type"] == "diff") {
+                assert_eq!(diff["newText"], saved);
+            } else {
+                assert_eq!(text_of(&blocks[0]), "Сравнение показано не полностью.");
+                assert!(text_of(&blocks[1]).contains("@@"));
+            }
+        }
+    })
+    .await;
+    server.verify();
 }
 
 #[tokio::test]
