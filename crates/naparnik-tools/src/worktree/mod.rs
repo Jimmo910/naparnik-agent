@@ -67,6 +67,9 @@ pub enum Error {
     /// Git skipped part of a named copy while looking for work.
     #[error("Git could not open directories in the copy: {0}")]
     Unreadable(Directories),
+    /// A failed listing can also have directory warnings.
+    #[error("Git could not open directories in the copy: {dirs}. {cause}")]
+    WalkFailed { dirs: Directories, cause: String },
     /// Without its reflog the commits left behind in a named copy cannot be seen.
     #[error("the copy has no reflog")]
     NoReflog,

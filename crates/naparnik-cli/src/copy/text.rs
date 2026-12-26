@@ -23,6 +23,9 @@ pub(crate) fn no_worktree(error: &Error) -> String {
         Error::Untrusted(directory) => crate::text::git_untrusted(directory),
         Error::Staging(problem) => staging(problem),
         Error::Unreadable(dirs) => unreadable(dirs),
+        Error::WalkFailed { dirs, cause } => {
+            format!("{}. {}", unreadable(dirs), sanitize(cause))
+        }
         Error::Bare => "репозиторий git без рабочего каталога".to_owned(),
         Error::NoCommits => {
             "в репозитории git нет ни одного коммита (нужен хотя бы один)".to_owned()
@@ -92,7 +95,7 @@ fn unreadable(dirs: &Directories) -> String {
         (_, n) => format!("каталоги {} и ещё {n}", dirs.quoted()),
     };
     format!(
-        "git не смог открыть {named} и мог пропустить новые файлы. \
+        "git не смог открыть {named} и мог пропустить новые или изменённые файлы. \
          Восстановите доступ, прежде чем сохранять файлы и удалять копию"
     )
 }
@@ -321,21 +324,22 @@ pub(super) fn kept_for_ignored(
     )
 }
 
-/// The copy that only patches of agents keep, each session with its own; [`how_to_remove`] is added.
-pub(super) fn kept_for_patches(
-    name: &str,
-    root: &Path,
-    branch: &str,
-    patches: &[(String, Vec<String>)],
-) -> String {
+pub(super) fn kept_for_patches(root: &Path, branch: &str) -> String {
+    format!("Рабочая копия осталась: {}, ветка {branch}. ", shown(root))
+}
+
+/// Shown before removal commands even when other reasons also keep the copy.
+pub(super) fn pending(name: &str, patches: &[(String, Vec<String>)]) -> String {
+    if patches.is_empty() {
+        return String::new();
+    }
     let sessions = patches.iter().map(|(session, agents)| {
         let agents = agents.join(", ");
         format!("{agents} - naparnik --worktree {name} resume {session}")
     });
     let sessions: Vec<String> = sessions.collect();
     format!(
-        "Рабочая копия осталась: {}, ветка {branch}: не применены патчи агентов. Продолжить: {}. ",
-        shown(root),
+        "Ещё не применены патчи агентов. Продолжить: {}. ",
         sessions.join("; ")
     )
 }
@@ -377,8 +381,12 @@ pub(super) fn kept(name: &str, root: &Path, branch: &str, left: &Left) -> String
 
 /// Never put a path into a command if displaying it would change it or split the line.
 pub(crate) fn manual_path(path: &str, windows: bool) -> bool {
+    // Some callers only have a display string, possibly from a non-UTF-8 path.
+    if path.contains('\u{fffd}') || path.chars().any(char::is_control) {
+        return true;
+    }
     if !windows {
-        return path.contains(['\n', '\t']) || naparnik_core::display::hides(path);
+        return naparnik_core::display::hides(path);
     }
     path.ends_with('\\')
         || !path
@@ -445,13 +453,18 @@ pub(super) fn after_access(name: &str) -> String {
     format!("Проверьте изменения. Чтобы продолжить работу, выполните naparnik --worktree {name}.")
 }
 
-/// Added to [`kept`].
-pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: bool) -> String {
+/// When the check failed, the lock state is unknown.
+pub(super) fn how_to_remove(
+    original: &Path,
+    root: &Path,
+    branch: &str,
+    locked: Option<bool>,
+) -> String {
     let Argument { word, note } = quoted(root);
-    let unlock = if locked {
-        format!("git worktree unlock {word}, затем ")
-    } else {
-        String::new()
+    let unlock = match locked {
+        Some(true) => format!("git worktree unlock {word}, затем "),
+        Some(false) => String::new(),
+        None => format!("если копия заблокирована, сначала git worktree unlock {word}. Затем "),
     };
     format!(
         "{note}Удалить без сохранения, из каталога {}: {unlock}git worktree remove --force {word}, \
@@ -464,15 +477,15 @@ pub(super) fn how_to_remove(original: &Path, root: &Path, branch: &str, locked: 
 pub(super) fn how_to_remove_ignored(original: &Path, root: &Path, branch: &str) -> String {
     let Argument { word, note } = quoted(root);
     format!(
-        "{note}Удалить вместе с ними, из каталога {}: git worktree remove --force {word}, \
+        "{note}Удалить вместе с игнорируемыми файлами, из каталога {}: git worktree remove --force {word}, \
          затем git branch -d {branch}",
         shown(original)
     )
 }
 
-pub(super) fn not_removed(root: &Path, error: &Error) -> String {
+pub(super) fn not_removed(root: &Path, branch: &str, error: &Error) -> String {
     format!(
-        "Рабочая копия {} не удалена: {}",
+        "Рабочая копия {} (ветка {branch}) не удалена: {}",
         shown(root),
         sanitize(no_worktree(error).trim())
     )

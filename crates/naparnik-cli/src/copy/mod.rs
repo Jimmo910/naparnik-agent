@@ -212,6 +212,7 @@ impl SessionCopy {
         self.roots.apply(&mut self.tree);
         let (root, branch) = (self.tree.root(), self.tree.branch());
         let patches = agents::unapplied_from(&self.data, root);
+        let pending = text::pending(&self.name, &patches);
         let left = tokio::select! {
             biased;
             () = interrupted => Err(Error::Cancelled),
@@ -220,36 +221,36 @@ impl SessionCopy {
         match left {
             Ok(left) if left.only_ignored() => {
                 let kept = text::kept_for_ignored(&self.name, root, branch, &left.ignored);
-                kept + &text::how_to_remove_ignored(&self.original, root, branch)
+                kept + &pending + &text::how_to_remove_ignored(&self.original, root, branch)
             }
             Ok(left) if self.inside || !left.is_nothing() => {
                 let kept = text::kept(&self.name, root, branch, &left);
-                let locked = left.locked.is_some();
-                kept + &text::how_to_remove(&self.original, root, branch, locked)
+                let locked = Some(left.locked.is_some());
+                kept + &pending + &text::how_to_remove(&self.original, root, branch, locked)
             }
             Ok(_) if !patches.is_empty() => {
-                let kept = text::kept_for_patches(&self.name, root, branch, &patches);
-                kept + &text::how_to_remove(&self.original, root, branch, false)
+                let kept = text::kept_for_patches(root, branch);
+                kept + &pending + &text::how_to_remove(&self.original, root, branch, Some(false))
             }
             Ok(_) => match self.tree.remove().await {
                 Ok(with_branch) => text::removed(branch, with_branch),
-                Err(e) => self.not_removed(&e),
+                Err(e) => self.not_removed(&e, &pending),
             },
-            Err(e) => self.not_removed(&e),
+            Err(e) => self.not_removed(&e, &pending),
         }
     }
 
     /// Include recovery commands when the copy could not be checked.
-    fn not_removed(&self, error: &Error) -> String {
+    fn not_removed(&self, error: &Error, pending: &str) -> String {
         let (root, branch) = (self.tree.root(), self.tree.branch());
-        let why = text::not_removed(root, error);
+        let why = text::not_removed(root, branch, error);
         let advice = match error {
             Error::Settings(_) => text::NOT_LOOKED.to_owned(),
-            Error::Unreadable(_) => text::after_access(&self.name),
+            Error::Unreadable(_) | Error::WalkFailed { .. } => text::after_access(&self.name),
             _ => return why,
         };
-        let how = text::how_to_remove(&self.original, root, branch, false);
-        format!("{why}. {advice} {how}")
+        let how = text::how_to_remove(&self.original, root, branch, None);
+        format!("{why}. {advice} {pending}{how}")
     }
 }
 

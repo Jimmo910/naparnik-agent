@@ -176,7 +176,7 @@ async fn all_nested_repositories_without_a_commit_are_named_at_once() {
 /// causes ahead, and the others counted.
 #[test]
 fn a_long_error_of_git_add_is_cut_short() {
-    let said = |lines: &[String]| match refusal(&lines.join("\n"), b"") {
+    let said = |lines: &[String]| match refusal(&lines.join("\n"), Some(b"")) {
         Error::Git(message) => message,
         other => panic!("{other:?}"),
     };
@@ -192,7 +192,7 @@ fn a_long_error_of_git_add_is_cut_short() {
 #[test]
 fn only_errors_accompany_directory_names() {
     let other = |text: &str| {
-        let Error::Staging(details) = refusal(text, b"inner/\0") else {
+        let Error::Staging(details) = refusal(text, Some(b"inner/\0")) else {
             panic!("expected a staging error");
         };
         assert_eq!(details.nested.shown, ["inner"]);
@@ -307,7 +307,7 @@ fn other_errors_survive_even_after_many_nested_repositories() {
         paths.push_str(&format!("dir{i}/\0"));
     }
     errors.push_str("error: open(\"work\"): Permission denied\nfatal: cannot index work\n");
-    let error = refusal(&errors, paths.as_bytes());
+    let error = refusal(&errors, Some(paths.as_bytes()));
     let message = error.to_string();
     for part in [
         "\"dir0\"",
@@ -325,7 +325,7 @@ fn a_line_in_a_name_cannot_add_another_repository_to_the_report() {
     let path = "first\nerror: 'other/' does not have a commit checked out\nlast";
     let message = format!("error: '{path}/' does not have a commit checked out\n");
     let paths = format!("{path}/\0");
-    let Error::Staging(details) = refusal(&message, paths.as_bytes()) else {
+    let Error::Staging(details) = refusal(&message, Some(paths.as_bytes())) else {
         panic!("expected a staging error");
     };
     assert_eq!(details.nested.shown, [path]);
@@ -337,7 +337,7 @@ fn a_line_in_a_name_cannot_add_another_repository_to_the_report() {
 fn a_multiline_warning_and_an_error_keep_both_paths() {
     let message = "warning: could not open directory 'one\ntwo/': Permission denied\n\
                    error: 'inner/' does not have a commit checked out\n";
-    let Error::Staging(details) = refusal(message, b"inner/\0") else {
+    let Error::Staging(details) = refusal(message, Some(b"inner/\0")) else {
         panic!("expected a staging error");
     };
     assert_eq!(details.unreadable.shown, ["one\ntwo"]);
@@ -348,7 +348,7 @@ fn a_multiline_warning_and_an_error_keep_both_paths() {
 fn a_tracked_file_error_does_not_hide_the_directory_name() {
     let message = "warning: could not open directory 'src/': Permission denied\n\
                    src/a.txt: Permission denied\n";
-    let Error::Staging(details) = refusal(message, b"") else {
+    let Error::Staging(details) = refusal(message, Some(b"")) else {
         panic!("expected a staging error");
     };
     assert_eq!(details.unreadable.shown, ["src"]);
@@ -359,7 +359,7 @@ fn a_tracked_file_error_does_not_hide_the_directory_name() {
 fn a_partial_directory_name_is_counted_without_losing_the_next_warning() {
     let message = "warning: could not open directory 'a': b\nc/': Permission denied\n\
                    warning: could not open directory 'next/': Permission denied\n";
-    let Error::Staging(details) = refusal(message, b"") else {
+    let Error::Staging(details) = refusal(message, Some(b"")) else {
         panic!("expected a staging error");
     };
     assert_eq!(details.unreadable.shown, ["next"]);
@@ -367,9 +367,33 @@ fn a_partial_directory_name_is_counted_without_losing_the_next_warning() {
 }
 
 #[test]
+fn the_message_is_used_only_when_the_listing_failed() {
+    let message = "error: 'real/' does not have a commit checked out\r\n";
+    let Error::Staging(details) = refusal(message, Some(b"elsewhere/\0")) else {
+        panic!("expected a staging error");
+    };
+    assert!(details.nested.shown.is_empty());
+    assert_eq!(details.nested.more, 1);
+    let Error::Staging(details) = refusal(message, None) else {
+        panic!("expected a staging error");
+    };
+    assert_eq!(details.nested.shown, ["real"]);
+    for broken in [
+        "error: 'first/' does not have a commit checked out\nlast/' does not have a commit checked out\n",
+        "error: 'first\nerror: 'fake/' does not have a commit checked out\nlast/' does not have a commit checked out\n",
+    ] {
+        let Error::Staging(details) = refusal(broken, None) else {
+            panic!("expected a staging error");
+        };
+        assert!(details.nested.shown.is_empty());
+        assert_eq!(details.nested.more, 1);
+    }
+}
+
+#[test]
 fn an_ambiguous_diagnostic_does_not_identify_a_repository() {
     let message = "error: 'amb?/' does not have a commit checked out\n";
-    let error = refusal(message, b"amb?/\0amb\x01/\0");
+    let error = refusal(message, Some(b"amb?/\0amb\x01/\0"));
     assert!(!error.to_string().contains("\"amb?\""));
     assert!(!error.to_string().contains("\"amb\\u{1}\""));
     assert!(matches!(error, Error::Staging(it) if it.nested.more == 1));

@@ -784,6 +784,24 @@ fn removal_commands(path: &str) -> (String, String) {
 
 #[cfg(unix)]
 #[test]
+fn a_lossy_directory_never_becomes_a_command_argument() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let project = store::Project::Unknown;
+    let copy = Path::new(OsStr::from_bytes(b"work/bad\xffname"));
+    let registration = Error::Registration(std::io::Error::other("busy"));
+    let unlock = text::copy_left(copy, &registration, &project);
+    assert!(unlock.contains("git worktree unlock <каталог>"));
+    assert!(crate::text::git_untrusted(copy).ends_with("safe.directory <каталог>"));
+    let screen = text::unsaved(copy, &project);
+    assert!(screen.contains("git worktree remove --force --force <каталог>"));
+    let model = model_text::patch_failed("busy", copy, &project);
+    assert!(model.contains("git worktree remove --force --force <directory>"));
+}
+
+#[cfg(unix)]
+#[test]
 fn agent_commands_quote_the_directory_like_safe_directory() {
     let path = "work/it's $mine\x60";
     let copy = Path::new(path);
@@ -827,7 +845,11 @@ fn a_copy_timeout_has_separate_screen_and_model_texts() {
 fn slow_includes_are_not_a_request_for_a_commit() {
     let limit = Duration::from_secs(3);
     for error in [Error::IncludeTimeout(limit), Error::CheckTimeout(limit)] {
-        assert!(tool::no_copy(&error).text.contains("tell the user"));
+        let message = tool::no_copy(&error).text;
+        assert!(
+            message.contains("If it fails again, tell the user."),
+            "{message}"
+        );
     }
     let result = tool::no_copy(&Error::IncludeTimeout(Duration::from_secs(3)));
     assert!(result.text.contains("included"), "{result:?}");
