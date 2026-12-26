@@ -402,27 +402,56 @@ fn without_a_record_the_most_recent_marked_copy_wins() {
 
 #[test]
 fn recovery_retries_a_busy_backup() {
+    // Signal the actual retry, independent of shell startup. Leave file access and hashing intact.
     let hooks = r"
-$name = 'naparnik.1.00000000000000000000000000000000.new.exe.restore'
-$record = Join-Path $env:NK_DIR $name
-$backup = Join-Path $env:NK_DIR 'naparnik.exe.saved'
-$digest = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $backup).Hash
-[IO.File]::WriteAllText($record, 'naparnik.exe.saved ' + $digest)
-function Get-FileHash($LiteralPath) {
-    if (-not $global:tried) {
-        $global:tried = $true
-        throw [IO.IOException]::new('busy', 0x80070020)
-    }
-    Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath
+function Start-Sleep([int]$Milliseconds) {
+    [IO.File]::WriteAllText((Join-Path $env:NK_DIR 'retry'), 'waiting')
+    Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
 }";
     for shell in powershells() {
         let setup = Setup::new(&shell);
         std::fs::create_dir(&setup.dir).unwrap();
-        std::fs::write(setup.dir.join("naparnik.exe.saved"), "original").unwrap();
+        let original = setup.build("original");
+        // A .saved file can only be restored through the recorded digest.
+        let backup = setup.dir.join("naparnik.exe.saved");
+        std::fs::copy(&original, &backup).unwrap();
+        let hash = powershell(
+            &shell,
+            &[("NK_BACKUP", backup.as_os_str())],
+            "(Get-FileHash -LiteralPath $env:NK_BACKUP).Hash",
+        );
+        let record = setup
+            .dir
+            .join("naparnik.1.00000000000000000000000000000000.new.exe.restore");
+        std::fs::write(record, format!("naparnik.exe.saved {hash}")).unwrap();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&backup)
+            .unwrap();
+        let retry = setup.dir.join("retry");
         let missing = setup.tmp.path().join("missing.exe");
-        let out = run_with_hooks(&setup, &missing, hooks);
+        let out = std::thread::scope(|scope| {
+            let run = scope.spawn(|| run_with_hooks(&setup, &missing, hooks));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !retry.exists() && !run.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let retried = retry.exists();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(hold);
+            let out = run.join().unwrap();
+            assert!(
+                retried,
+                "no retry under {}: {}",
+                shell.display(),
+                show(&out)
+            );
+            out
+        });
         assert_eq!(out.status.code(), Some(1), "{}", show(&out));
-        assert_eq!(read(&setup.dest()), b"original");
+        assert!(!backup.exists(), "{}", show(&out));
+        assert_eq!(read(&setup.dest()), read(&original));
     }
 }
 

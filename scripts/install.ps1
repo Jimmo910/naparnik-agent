@@ -235,6 +235,16 @@ function Save-RestoreRecord([string]$Record, [string]$Backup, [string]$Hash) {
     }
 }
 
+# Open here so a sharing violation retains its Windows error code in PowerShell 5.1.
+function Get-RecoveryHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Get-RecoveryCopy {
     $files = Get-ChildItem -LiteralPath $dir -File -Force |
         Where-Object { Test-RegularFile $_ } | Sort-Object LastWriteTimeUtc -Descending
@@ -245,7 +255,7 @@ function Get-RecoveryCopy {
         $path = Join-Path $dir $Matches[1]
         $digest = $Matches[2]
         if ((Test-RegularFile (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)) -and
-            (Get-FileHash -LiteralPath $path).Hash -ceq $digest) { return $path }
+            (Get-RecoveryHash $path) -ceq $digest) { return $path }
     }
     # Released installers left no record or mark. Check their backups before looking for the archive.
     foreach ($item in $files) {

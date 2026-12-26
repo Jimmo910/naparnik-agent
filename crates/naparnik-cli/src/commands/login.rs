@@ -122,7 +122,10 @@ pub fn logout(dirs: &Dirs, env: &dyn EnvSource) -> anyhow::Result<u8> {
     let result = remove_key_files(&path)
         .with_context(|| format!("{} {}", text::LOGOUT_FAILED, path.display()))?;
     match (result.removed, result.link_target) {
-        (true, Some(target)) => println!("{}", text::logout_link(&path, &target)),
+        (true, Some(target)) => {
+            let remaining = target.is_file().then_some(target.as_path());
+            println!("{}", text::logout_link(&path, remaining));
+        }
         (true, None) => println!("{} {}", text::LOGOUT_DONE, path.display()),
         (false, _) => println!("{} {}", text::LOGOUT_NONE, path.display()),
     }

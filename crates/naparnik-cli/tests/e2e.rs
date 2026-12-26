@@ -522,17 +522,41 @@ fn logout_reports_staging_cleanup_separately() {
 #[cfg(unix)]
 #[test]
 fn logout_names_the_target_of_a_removed_link() {
+    use std::os::unix::fs::symlink;
+
     let sb = Sandbox::new();
     std::fs::create_dir_all(sb.config_dir()).unwrap();
     let target = sb.config_dir().join("linked-key");
     std::fs::write(&target, FAKE_KEY).unwrap();
-    std::os::unix::fs::symlink("linked-key", sb.key_file()).unwrap();
-    let r = run(sb.command(None, false), &["logout"]);
-    assert_eq!(r.code, Some(0), "{}", r.stderr);
-    assert!(!r.stdout.contains(FAKE_KEY));
-    assert!(r.stdout.contains("Удалена ссылка"), "{}", r.stdout);
-    assert!(r.stdout.contains("linked-key"), "{}", r.stdout);
-    assert!(target.exists() && !sb.key_file().is_symlink());
+    let absolute = target.canonicalize().unwrap();
+    let middle = sb.config_dir().join("middle");
+    symlink("linked-key", &middle).unwrap();
+    for link in ["linked-key", "middle"] {
+        symlink(link, sb.key_file()).unwrap();
+        let r = run(sb.command(None, false), &["logout"]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        assert!(!r.stdout.contains(FAKE_KEY));
+        assert!(r.stdout.contains("Удалена ссылка"), "{}", r.stdout);
+        let kept = format!("Файл с ключом остался: {}", absolute.display());
+        assert!(r.stdout.contains(&kept), "{}", r.stdout);
+        assert!(target.exists() && middle.is_symlink() && !sb.key_file().is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn logout_does_not_claim_a_key_remains_for_a_dangling_link_or_loop() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.config_dir()).unwrap();
+    for (link, code) in [("missing-key", 0), ("api_key", 1)] {
+        std::os::unix::fs::symlink(link, sb.key_file()).unwrap();
+        let r = run(sb.command(None, false), &["logout"]);
+        assert_eq!(r.code, Some(code), "{}", r.stderr);
+        assert!(r.stdout.contains("Удалена ссылка"), "{}", r.stdout);
+        assert!(!r.stdout.contains("Файл с ключом"), "{}", r.stdout);
+        assert!(!r.stdout.contains("missing-key"), "{}", r.stdout);
+        assert!(!sb.key_file().is_symlink());
+    }
 }
 
 #[test]

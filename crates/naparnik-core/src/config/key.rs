@@ -237,8 +237,13 @@ pub struct KeyRemoval {
 
 /// Report cleanup separately even if the link could not be resolved.
 pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
-    let link_target = std::fs::read_link(path).ok();
-    let staged = key_file_paths(path).and_then(|(_, staging)| remove_if_present(&staging));
+    let paths = key_file_paths(path);
+    // Even a loop is a link we can remove. Resolve a relative fallback from its directory.
+    let link_target = std::fs::read_link(path).ok().map(|link| match &paths {
+        Ok((target, _)) => target.clone(),
+        Err(_) => path.with_file_name(link),
+    });
+    let staged = paths.and_then(|(_, staging)| remove_if_present(&staging));
     Ok(KeyRemoval {
         removed: remove_if_present(path)?,
         link_target,
