@@ -38,7 +38,7 @@ pub enum HostRequest {
     /// `/server:prompt args`: ask the MCP server for the text; answered with [`HostReply::Prompt`] of
     /// the same `id`. Other requests go on meanwhile.
     Prompt { id: u64, call: Invocation },
-    /// Give the asked prompt up: the request to the server is dropped, no answer comes.
+    /// Stop preparing the message: drop the MCP prompt request or cancel the skill's tools.
     PromptStop,
     /// `/hooks`: the hooks, where they are from and whether they run.
     Hooks,
