@@ -32,20 +32,46 @@ fn command(root: &std::path::Path, server: &MockServer) -> io::Result<Command> {
 }
 
 fn response() -> MockResponse {
-    MockResponse::json(400, &json!({"error": "first\rsecond\u{1b}[2J"}))
+    MockResponse::json(400, &json!({"error": "first\rsecond\u{1b}[2J\r\nthird"}))
+}
+
+fn display_lines(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines = if cfg!(windows) {
+        text.replace("\r\n", "\n")
+    } else {
+        text.into_owned()
+    };
+    assert!(!lines.contains(['\r', '\x1b']), "{lines:?}");
+    lines
 }
 
 fn check_message(output: &Output, code: i32) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = display_lines(&output.stderr);
     assert_eq!(output.status.code(), Some(code), "{stderr:?}");
     assert!(stderr.contains("HTTP 400"), "{stderr:?}");
-    assert!(stderr.contains(r"first\x0dsecond\x1b[2J"), "{stderr:?}");
-    let lines = if cfg!(windows) {
-        stderr.replace("\r\n", "\n")
-    } else {
-        stderr.into_owned()
-    };
-    assert!(!lines.contains(['\r', '\x1b']), "{lines:?}");
+    assert!(
+        stderr.contains("first\\x0dsecond\\x1b[2J\nthird"),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn budget_shows_the_reset_text_in_the_common_format() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = MockServer::start();
+    let limit = json!({"used_percent": 12.5, "resets_at": "first\rsecond\u{1b}[2J"});
+    let body = json!({"limits": {"sliding_5h": limit, "weekly": null}});
+    server.expect_request(Expectation::get(BUDGET).respond(MockResponse::json(200, &body)));
+    let output = command(root.path(), &server)?.arg("budget").output()?;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = display_lines(&output.stdout);
+    assert!(
+        stdout.contains(r"12.5 % (сброс first\x0dsecond\x1b[2J)"),
+        "{stdout:?}"
+    );
+    server.verify();
+    Ok(())
 }
 
 #[test]

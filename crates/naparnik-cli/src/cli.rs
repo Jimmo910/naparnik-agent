@@ -658,6 +658,7 @@ mod tests {
             let shown = error.to_string();
             assert!(shown.contains("naparnik --continue"), "{shown}");
             assert!(shown.contains("exec --resume ИД"), "{shown}");
+            assert!(shown.contains("naparnik sessions"), "{shown}");
         }
         for args in [
             &["naparnik", "--continue"][..],

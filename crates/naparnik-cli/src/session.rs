@@ -609,7 +609,7 @@ pub async fn delete_conversation(client: &Client, conversation: &str, timeout: D
         text::WARNING,
         text::EXEC_DELETE_FAILED,
         sanitize(conversation),
-        sanitize(&problem)
+        crate::errors::display_message(&problem)
     );
 }
 

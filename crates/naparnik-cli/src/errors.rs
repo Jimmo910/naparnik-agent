@@ -23,7 +23,11 @@ pub const EXIT_SCHEMA: u8 = 4;
 /// Interrupted with Ctrl+C.
 pub const EXIT_INTERRUPTED: u8 = 130;
 
-/// One line for the user: the context chain, with API errors explained.
+pub(crate) fn display_message(message: &str) -> String {
+    sanitize(&message.replace("\r\n", "\n")).into_owned()
+}
+
+/// The context chain, with API errors explained.
 pub fn render(err: &anyhow::Error) -> String {
     let mut parts = Vec::new();
     for cause in err.chain() {
@@ -31,14 +35,14 @@ pub fn render(err: &anyhow::Error) -> String {
             parts.push(describe_api_error(api));
             break;
         }
-        parts.push(sanitize(&cause.to_string()).into_owned());
+        parts.push(display_message(&cause.to_string()));
     }
     parts.join(": ")
 }
 
 /// An API error with what to do about it.
 pub fn describe_api_error(e: &ApiError) -> String {
-    sanitize(&describe_error(e.kind(), &e.to_string())).into_owned()
+    display_message(&describe_error(e.kind(), &e.to_string()))
 }
 
 /// An error of `kind` with the text `e` and what to do about it (also for the engine's
@@ -124,8 +128,10 @@ mod tests {
 
     #[test]
     fn context_and_details_use_the_same_display_format() {
-        let err = anyhow::anyhow!("first\rsecond\nthird").context("outer\x1b");
-        assert_eq!(render(&err), "outer\\x1b: first\\x0dsecond\nthird");
+        let err = anyhow::anyhow!("first\rsecond\r\nthird\nlast").context("outer\x1b");
+        assert_eq!(render(&err), "outer\\x1b: first\\x0dsecond\nthird\nlast");
+        let api = ApiError::from_http_body(502, b"first\rsecond\r\nthird");
+        assert!(describe_api_error(&api).contains("first\\x0dsecond\nthird"));
     }
 
     #[test]

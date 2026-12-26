@@ -1109,7 +1109,7 @@ macOS и `/proc/<pid>/environ` на Linux): `main` после разбора а�
 `naparnik-cli::errors::describe_error`. Построчный диалог, `exec` и ACP зовут её при показе
 `Event::Error`; TUI о CLI не знает, поэтому получает её через `App::set_event_wording`: каждое событие
 движка (и `/btw`, и после `/resume`) проходит `errors::with_advice`, и совет оказывается в тексте.
-Для вывода ошибок и предупреждения об удалении диалога CLI использует `display::sanitize`.
+Для вывода сообщений сервиса в терминал CLI использует `display::sanitize`.
 Совет об ошибке сети называет прокси из среды (`naparnik-cli::proxy::advice`): те переменные, по
 которым reqwest выбирает его сам для `https` (`HTTPS_PROXY`, иначе `ALL_PROXY`, и `NO_PROXY`), без имени
 и пароля. О системном прокси совет не знает и отсылает к `doctor`.
