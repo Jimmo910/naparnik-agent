@@ -32,6 +32,7 @@ fn saved(tmp: &Path) -> store::Record {
             .into(),
         submodules: Vec::new(),
         litter: Default::default(),
+        ignored: Default::default(),
     };
     let top = tmp.join("proj").canonicalize().unwrap();
     store_at(tmp, SESSION).save(&patch, false, &top).unwrap()

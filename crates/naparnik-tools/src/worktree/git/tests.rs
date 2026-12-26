@@ -54,6 +54,19 @@ fn warns_once() -> &'static str {
 }
 
 #[tokio::test]
+async fn a_failed_reflog_probe_is_not_a_missing_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@exit /b 128\r\n"
+    } else {
+        "#!/bin/sh\nexit 128\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    assert!(matches!(git.reflog("HEAD").await, Err(Error::Git(_))));
+}
+
+#[tokio::test]
 async fn a_directory_that_disappeared_during_add_does_not_block_the_patch() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();

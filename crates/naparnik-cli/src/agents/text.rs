@@ -137,9 +137,10 @@ pub(super) fn not_released(copy: &Path, error: &std::io::Error, project: &Projec
 /// The notice about the work of an interrupted agent.
 pub(super) fn partial_patch(title: &str, record: &Record) -> String {
     format!(
-        "агент \"{title}\" остановлен; {}: {}",
-        patch(record),
-        list(&record.files)
+        "агент \"{title}\" остановлен, {}. Файлы патча — {}{}",
+        patch_location(record),
+        list(&record.files),
+        ignored(record)
     )
 }
 
@@ -164,6 +165,10 @@ pub(super) fn files(files: &[String]) -> String {
 }
 
 pub(super) fn patch(record: &Record) -> String {
+    patch_location(record) + &ignored(record)
+}
+
+fn patch_location(record: &Record) -> String {
     let partial = if record.partial {
         "частичный "
     } else {
@@ -173,6 +178,31 @@ pub(super) fn patch(record: &Record) -> String {
         "{partial}патч {} (в проект не внесён): {}",
         record.agent,
         record.patch.display()
+    )
+}
+
+pub(super) fn ignored(record: &Record) -> String {
+    super::work::ignored(
+        &record.ignored,
+        |pairs| {
+            format!(
+                "Патч удаляет исходные файлы. В копии остались похожие файлы, которые git игнорирует. \
+                 Это могут быть результаты сборки или файлы с правками. Возможные переносы — {pairs}."
+            )
+        },
+        |places| {
+            format!("Напарнику не удалось проверить переносы в игнорируемые места ({places}).")
+        },
+        |paths| format!("В патч не вошли точные копии удалённых файлов ({paths})"),
+        kept_copy,
+    )
+}
+
+fn kept_copy(root: &Path) -> String {
+    let copy = root.display().to_string();
+    format!(
+        "Напарник сохранил копию в {copy}. {}",
+        how_to_remove(&copy, &Project::of_copy(root))
     )
 }
 

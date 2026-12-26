@@ -7,6 +7,7 @@
 mod cleanup;
 mod git;
 mod litter;
+mod moves;
 pub mod named;
 mod staging;
 mod submodules;
@@ -18,6 +19,7 @@ use crate::git_settings::SettingsError;
 pub use cleanup::{remove_orphan, without_git};
 use git::{Git, Program, Step};
 pub use litter::Litter;
+pub use moves::Ignored;
 pub use staging::{Directories, Staging};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +66,8 @@ pub enum Error {
     /// Work appeared in a named copy that was to be removed.
     #[error("the copy has changed")]
     Changed,
+    #[error("another worktree removal is still in progress")]
+    RemovalBusy,
     /// Git skipped part of a named copy while looking for work.
     #[error("Git could not open directories in the copy: {0}")]
     Unreadable(Directories),
@@ -112,9 +116,8 @@ pub enum Error {
     /// Git has written the files of the patch, but could not be asked whether all of them are there.
     #[error("the patch is in the project, but it was not verified: {0}")]
     Unverified(Box<Error>),
-    /// Files may have been moved into the place of a submodule. The patch would delete the old
-    /// ones and cannot carry the new ones.
-    #[error("the patch deletes files, but these in the place of a submodule cannot be in it: {0}")]
+    /// The patch would delete files but cannot carry their possible destinations.
+    #[error("the patch deletes files but leaves out possible destinations: {0}")]
     Stranded(String),
     /// The patch would put that file or link where the project has the submodule.
     #[error("a directory above the submodule {0} was replaced by a file or a link")]
@@ -220,6 +223,8 @@ pub struct Patch {
     pub submodules: Vec<String>,
     /// New by-products of tools, which are not in the patch.
     pub litter: Litter,
+    /// Exact copies, possible moves and places the move check could not cover.
+    pub ignored: Ignored,
 }
 
 /// Renames appear as deletion plus addition. Both counts are None for binary data.
@@ -427,10 +432,7 @@ pub async fn finish(
     cancel: &CancellationToken,
 ) -> Result<Patch> {
     let program = git::program(&wt.source, &wt.closed_now(writable))?;
-    let mut git = Git::open(&program, &wt.root, cancel).await?;
-    if git.root.canonicalize()? != wt.root.canonicalize()? {
-        return Err(Error::Ownership);
-    }
+    let mut git = named::open_copy(&program, &wt.root, cancel).await?;
     let _index = copy_index(&mut git).await?;
     let known = submodules::stage_the_rest(&git).await?;
     let litter = litter::take_out(&git, &wt.base).await?;
@@ -454,27 +456,18 @@ pub async fn finish(
     };
     let bytes = git.run(&diff(&["--binary"])).await?;
     let stats = git.run(&diff(&["--numstat", "-z"])).await?;
-    let files = fields(&stats).map(change).collect::<Result<_>>()?;
+    let files = fields(&stats).map(staging::change).collect::<Result<_>>()?;
+    let ignored = if left_out.has_deletions {
+        moves::check(git, wt, &others).await?
+    } else {
+        Ignored::default()
+    };
     Ok(Patch {
         bytes,
         files,
         submodules: left_out.names(),
         litter,
-    })
-}
-
-fn change(record: &[u8]) -> Result<Change> {
-    let mut parts = utf8(record)?.splitn(3, '\t');
-    let invalid = || Error::Git("invalid numstat".into());
-    let mut count = || match parts.next() {
-        Some("-") => Ok(None),
-        Some(s) => s.parse().map(Some).map_err(|_| invalid()),
-        None => Err(invalid()),
-    };
-    Ok(Change {
-        added: count()?,
-        removed: count()?,
-        path: parts.next().ok_or_else(invalid)?.to_owned(),
+        ignored,
     })
 }
 

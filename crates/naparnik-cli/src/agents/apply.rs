@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use naparnik_core::permissions::PolicyDecision;
 use naparnik_core::protocol::{Event, Risk};
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutcome, ToolOutput, ToolSpec};
-use naparnik_tools::worktree::{self, Error, Litter};
+use naparnik_tools::worktree::{self, Error};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -251,11 +251,12 @@ fn git_failed(error: Error, files: &[String]) -> ToolOutput {
     }
 }
 
-/// The whole patch is in the project; `submodules` are those whose changes it does not have, and
-/// `litter` the by-products it does not have.
-fn done(agent: &str, files: &str, submodules: &[String], litter: &Litter) -> ToolOutput {
-    let mut model = model_text::applied(agent, files);
-    let mut screen = text::applied(agent, files);
+/// The whole patch is in the project. Repeat the warnings about paths it left out.
+fn done(record: &Record) -> ToolOutput {
+    let files = record.files.join(", ");
+    let (submodules, litter) = (&record.submodules, &record.litter);
+    let mut model = model_text::applied(&record.agent, &files) + &model_text::ignored(record);
+    let mut screen = text::applied(&record.agent, &files) + &text::ignored(record);
     if !submodules.is_empty() {
         model = format!("{model}\n{}", model_text::submodules(submodules));
         screen = format!("{screen}\n{}", text::submodules(submodules));
@@ -378,12 +379,7 @@ impl Tool for ApplyAgentPatch {
             let apply = delivery.patches.controlled(apply);
             let result = apply.await;
             let output = match result {
-                Ok(()) => done(
-                    &record.agent,
-                    &record.files.join(", "),
-                    &record.submodules,
-                    &record.litter,
-                ),
+                Ok(()) => done(&record),
                 Err(Error::OtherTop(found)) => {
                     ToolOutput::error(model_text::other_top(&top, &found))
                         .with_display(text::other_top(&top, &found))

@@ -212,6 +212,30 @@ pub(super) fn patch(record: &Record) -> String {
          does it when the user wants the changes",
         record.patch.display(),
         record.agent
+    ) + &ignored(record)
+}
+
+pub(super) fn ignored(record: &Record) -> String {
+    super::work::ignored(
+        &record.ignored,
+        |pairs| {
+            format!(
+                "Possible moves to ignored paths ({pairs}). The patch deletes the sources and \
+                 omits the destinations. They may be build output or contain edits."
+            )
+        },
+        |places| format!("Possible moves to ignored paths went unchecked ({places})."),
+        |paths| format!("Exact copies of deleted files were left out of the patch ({paths})"),
+        kept_copy,
+    )
+}
+
+fn kept_copy(root: &Path) -> String {
+    let copy = root.display().to_string();
+    format!(
+        "The copy was kept at {copy}. Tell the user to check it for files missing from the patch. \
+         Do not remove it yourself. {}",
+        removal_steps(&copy, &Project::of_copy(root))
     )
 }
 
