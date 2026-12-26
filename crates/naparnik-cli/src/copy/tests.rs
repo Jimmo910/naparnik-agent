@@ -72,6 +72,25 @@ impl SessionCopy {
 }
 
 #[tokio::test]
+async fn a_reset_in_the_original_leaves_the_last_branch_and_names_its_commit() {
+    let place = Place::new();
+    git(&place.project, &["commit", "-qm", "keep", "--allow-empty"]);
+    let commit = git(&place.project, &["rev-parse", "HEAD"]);
+    let mut copy = place.open("fix").await.unwrap();
+    git(&place.project, &["reset", "--hard", "HEAD~1"]);
+    let line = copy.close().await;
+    assert!(!copy.tree.root().exists());
+    assert_eq!(git(&place.project, &["rev-parse", "naparnik/fix"]), commit);
+    for part in [
+        commit.trim(),
+        "git branch -D naparnik/fix",
+        "сохранил ветку",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
+#[tokio::test]
 async fn the_end_of_a_copy_counts_directories_added_during_the_dialogue() {
     use naparnik_core::sandbox::CommandSandbox;
     use std::sync::Arc;

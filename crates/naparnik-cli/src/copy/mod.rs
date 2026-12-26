@@ -238,8 +238,8 @@ impl SessionCopy {
     }
 
     async fn remove(&self) -> String {
-        match self.tree.remove().await {
-            Ok(with_branch) => text::removed(self.tree.branch(), with_branch),
+        match self.tree.remove_with_report().await {
+            Ok(removal) => text::removed(self.tree.branch(), &removal),
             Err(e) => self.not_removed(&e, ""),
         }
     }

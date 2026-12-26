@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! New by-products of tools are left out of the patch and counted; the project's own files and
 //! rules hold.
-use super::{Error, Patch, Path, Repo, apply, finish, fs, git, remove};
+use super::{Patch, Path, Repo, apply, finish, fs, git, remove};
 
 /// A project without `.gitignore`, and without the rules of whoever runs the test.
 fn without_rules() -> Repo {
@@ -37,6 +37,13 @@ fn paths(patch: &Patch) -> Vec<&str> {
     patch.files.iter().map(|f| f.path.as_str()).collect()
 }
 
+fn kept_move(patch: &Patch, root: &Path, from: &str, to: &str) {
+    assert_eq!(patch.ignored.kept.as_deref(), Some(root));
+    assert_eq!(patch.ignored.moves, [(from.to_owned(), to.to_owned())]);
+    assert!(paths(patch).contains(&from));
+    assert!(!paths(patch).contains(&to));
+}
+
 #[tokio::test]
 async fn a_move_with_an_edit_to_an_ignored_file_keeps_the_copy() {
     let repo = Repo::new();
@@ -45,10 +52,64 @@ async fn a_move_with_an_edit_to_an_ignored_file_keeps_the_copy() {
     fs::rename(wt.root().join("other"), &moved).unwrap();
     fs::write(&moved, "original\nedit\n").unwrap();
     let before = git(wt.root(), &["status", "--porcelain"]);
-    let result = finish(&wt, &repo.token).await;
-    assert!(matches!(result, Err(Error::Stranded(files)) if files == "other.skip"));
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    kept_move(&patch, wt.root(), "other", "other.skip");
     assert_eq!(fs::read(moved).unwrap(), b"original\nedit\n");
     assert_eq!(git(wt.root(), &["status", "--porcelain"]), before);
+}
+
+#[tokio::test]
+async fn deleting_a_source_beside_compiled_output_keeps_the_patch_and_the_copy() {
+    let repo = Repo::new();
+    fs::write(repo.root.join(".gitignore"), "dist/\n").unwrap();
+    fs::create_dir(repo.root.join("src")).unwrap();
+    let body = "    const total = price * count;\n    return Math.round(total * 100) / 100;\n}\n";
+    let source = format!("function cost(price: number, count: number) {{\n{body}");
+    let built = format!("function cost(price, count) {{\n{body}");
+    fs::write(repo.root.join("src/util.ts"), source).unwrap();
+    git(&repo.root, &["add", "src/util.ts", ".gitignore"]);
+    git(&repo.root, &["commit", "-qm", "source"]);
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/util.js"), &built).unwrap();
+    fs::remove_file(root.join("src/util.ts")).unwrap();
+    fs::write(root.join("other"), "edited\n").unwrap();
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    kept_move(&patch, root, "src/util.ts", "dist/util.js");
+    assert_eq!(paths(&patch), ["other", "src/util.ts"]);
+    apply(&repo.root, &patch.bytes, &repo.token).await.unwrap();
+    assert!(!repo.root.join("src/util.ts").exists());
+    assert!(!repo.root.join("dist/util.js").exists());
+    assert_eq!(fs::read(repo.root.join("other")).unwrap(), b"edited\n");
+    assert_eq!(
+        fs::read_to_string(root.join("dist/util.js")).unwrap(),
+        built
+    );
+}
+
+#[tokio::test]
+async fn cache_and_environment_markers_skip_only_the_ignored_move_check() {
+    let repo = Repo::new();
+    let wt = repo.create().await;
+    let root = wt.root();
+    fs::remove_file(root.join("other")).unwrap();
+    for (dir, tag) in [
+        ("out.skip/cache", "CACHEDIR.TAG"),
+        ("env.skip", "pyvenv.cfg"),
+    ] {
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(tag), "").unwrap();
+        fs::write(dir.join("generated"), "original\nextra\n").unwrap();
+        fs::write(dir.join("exact"), "original\n").unwrap();
+    }
+    let wanted = ["cache/CACHEDIR.TAG", "cache/data", "env/pyvenv.cfg"];
+    write(root, &wanted);
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    assert_eq!(paths(&patch), [wanted[0], wanted[1], wanted[2], "other"]);
+    assert!(patch.ignored.kept.is_none() && patch.ignored.copies.is_empty());
+    assert!(patch.litter.is_empty());
 }
 
 #[tokio::test]
@@ -92,8 +153,9 @@ async fn a_build_copy_does_not_prevent_a_deletion_or_hide_an_edited_move() {
     assert_eq!(patch.ignored.copies, ["build.skip/other"]);
     assert!(patch.ignored.unchecked.is_empty());
     fs::write(root.join("notes.skip"), "original\nedit\n").unwrap();
-    let result = finish(&wt, &repo.token).await;
-    assert!(matches!(result, Err(Error::Stranded(path)) if path == "notes.skip"));
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    kept_move(&patch, root, "other", "notes.skip");
+    assert_eq!(patch.ignored.copies, ["build.skip/other"]);
 }
 
 #[tokio::test]
@@ -121,6 +183,7 @@ async fn a_rename_in_the_patch_wins_over_a_closer_ignored_match() {
     let patch = finish(&wt, &repo.token).await.unwrap();
     assert_eq!(paths(&patch), ["other", "renamed"]);
     assert_eq!(patch.ignored.copies, ["build.skip"]);
+    assert!(patch.ignored.kept.is_none());
     apply(&repo.root, &patch.bytes, &repo.token).await.unwrap();
     assert_eq!(
         fs::read(repo.root.join("renamed")).unwrap(),
@@ -142,8 +205,9 @@ async fn the_limit_counts_only_possible_matches_and_groups_unchecked_paths() {
     };
     fill("x");
     fs::write(root.join("notes.skip"), "original\nedit\n").unwrap();
-    let result = finish(&wt, &repo.token).await;
-    assert!(matches!(result, Err(Error::Stranded(path)) if path == "notes.skip"));
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    kept_move(&patch, root, "other", "notes.skip");
+    assert!(patch.ignored.unchecked.is_empty());
     fill("unrelated\n");
     let patch = finish(&wt, &repo.token).await.unwrap();
     assert_eq!(paths(&patch), ["other"]);
@@ -204,8 +268,9 @@ async fn a_non_utf8_ignored_name_does_not_stop_the_other_checks() {
     assert_eq!(paths(&patch), ["other"]);
     assert_eq!(patch.ignored.unchecked.len(), 1);
     fs::write(root.join("notes.skip"), "original\nedit\n").unwrap();
-    let result = finish(&wt, &repo.token).await;
-    assert!(matches!(result, Err(Error::Stranded(path)) if path == "notes.skip"));
+    let patch = finish(&wt, &repo.token).await.unwrap();
+    kept_move(&patch, root, "other", "notes.skip");
+    assert_eq!(patch.ignored.unchecked.len(), 1);
 }
 
 #[tokio::test]

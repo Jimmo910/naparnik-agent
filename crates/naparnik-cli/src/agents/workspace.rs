@@ -1,5 +1,5 @@
 //! Where a code agent works: a copy of the project with a command sandbox of its own, and what
-//! is left of it at the end: a patch and, if the move check was incomplete, the copy.
+//! is left of it at the end: a patch and, for possible or unchecked moves, the copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -1,5 +1,5 @@
-//! An extra check after the patch is complete. Only an edited move out of the patch
-//! can veto it. When in doubt keep both the patch and the working directory.
+//! Check ignored destinations after the patch is complete. A similar file can be
+//! build output or a move with edits. Keep the patch and the working directory.
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -14,9 +14,11 @@ const MAX_PLACES: usize = 50;
 pub struct Ignored {
     /// These paths contain an exact copy of a file deleted by the patch.
     pub copies: Vec<String>,
+    /// Possible moves out of the patch, from the deleted path to the ignored one.
+    pub moves: Vec<(String, String)>,
     /// Top directories and single files. A dot stands for the whole copy.
     pub unchecked: Vec<String>,
-    /// Kept for inspection if the check was incomplete.
+    /// Kept for inspection if the check was incomplete or found a possible move.
     pub kept: Option<PathBuf>,
 }
 
@@ -38,10 +40,10 @@ pub(super) async fn check(mut git: Git<'_>, wt: &Worktree, scope: &[String]) -> 
     let mut report = Ignored::default();
     match inspect(&mut git, &wt.base, scope, &mut report).await {
         Ok(()) => {}
-        Err(error @ (Error::Cancelled | Error::Stranded(_))) => return Err(error),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(_) => report.missed("."),
     }
-    if !report.unchecked.is_empty() {
+    if !report.moves.is_empty() || !report.unchecked.is_empty() {
         report.kept = Some(wt.root.clone());
     }
     Ok(report)
@@ -92,7 +94,7 @@ async fn inspect(
         .await
         .map_err(std::io::Error::other)??;
     match compare(git, base, scope, &deleted, &paths, report).await {
-        Err(error @ (Error::Cancelled | Error::Stranded(_))) => Err(error),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(_) => {
             for path in paths {
                 report.missed(&path);
@@ -112,12 +114,13 @@ struct Candidates {
 fn candidates(root: &Path, raw: &[u8], sizes: &BTreeSet<u64>) -> Candidates {
     let mut found = Candidates::default();
     let mut remaining = MAX_BYTES;
+    let mut by_product = litter::ignored_by_product(root);
     for name in fields(raw) {
         let Ok(path) = utf8(name) else {
             found.report.missed(&String::from_utf8_lossy(name));
             continue;
         };
-        if litter::is_by_product(root, path) {
+        if by_product(path) {
             continue;
         }
         let Some(size) = file_size(root, path) else {
@@ -270,7 +273,7 @@ async fn compare(
         let from = utf8(records.next().ok_or_else(invalid)?)?;
         let to = utf8(records.next().ok_or_else(invalid)?)?;
         if deleted.unpaired.contains(from) && paths.iter().any(|p| p == to) {
-            return Err(Error::Stranded(to.to_owned()));
+            report.moves.push((from.to_owned(), to.to_owned()));
         }
     }
     Ok(())

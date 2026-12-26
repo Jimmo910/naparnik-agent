@@ -6,7 +6,7 @@ use naparnik_core::display::sanitize;
 use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES, MAX_PATH_BYTES};
 use naparnik_tools::git_program::ProgramError;
 use naparnik_tools::git_settings::SettingsError;
-use naparnik_tools::worktree::named::Left;
+use naparnik_tools::worktree::named::{Left, Removal};
 use naparnik_tools::worktree::{Directories, Error, Staging};
 
 /// Ignored files named at most.
@@ -296,11 +296,18 @@ pub(super) fn copy_on(branch: Option<&str>) -> String {
     }
 }
 
-pub(super) fn removed(branch: &str, with_branch: bool) -> String {
-    if with_branch {
-        format!("Рабочая копия и ветка {branch} удалены: изменений в них не было")
-    } else {
-        format!("Рабочая копия удалена: изменений в ней не было. Ветка {branch} осталась")
+pub(super) fn removed(branch: &str, removal: &Removal) -> String {
+    match removal {
+        Removal::Complete => {
+            format!("Рабочая копия и ветка {branch} удалены: изменений в них не было")
+        }
+        Removal::BranchLeft => {
+            format!("Рабочая копия удалена: изменений в ней не было. Ветка {branch} осталась")
+        }
+        Removal::LastBranch(commit) => format!(
+            "Напарник удалил рабочую копию и сохранил ветку {branch}. Только она содержит коммит \
+             {commit}. Если коммит больше не нужен, удалите ветку в каталоге проекта командой git branch -D {branch}"
+        ),
     }
 }
 

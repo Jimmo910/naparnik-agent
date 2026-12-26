@@ -269,6 +269,20 @@ impl<'a> Git<'a> {
         }
     }
 
+    /// Only a negative answer from `exists` means there is no log. A failed probe
+    /// must never allow cleanup of a checkout that may have commits of its own.
+    pub(super) async fn reflog(&self, name: &str) -> Result<Vec<u8>> {
+        let probe = self
+            .launch(&["reflog", "exists", name], Stdio::null())
+            .await?;
+        if probe.status.code() == Some(1) && probe.stderr.is_empty() {
+            return Err(Error::NoReflog);
+        }
+        self.stdout(probe)?;
+        let args = ["reflog", "show", "--no-show-signature", "--format=%H", name];
+        self.run(&args).await
+    }
+
     /// The error of a Git that has said `stderr`. Only while it looks for the repository itself does it
     /// refuse one.
     fn failure(&self, stderr: &[u8]) -> Error {

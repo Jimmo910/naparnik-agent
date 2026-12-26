@@ -223,7 +223,7 @@ pub struct Patch {
     pub submodules: Vec<String>,
     /// New by-products of tools, which are not in the patch.
     pub litter: Litter,
-    /// Exact copies of deleted files and places the move check could not cover.
+    /// Exact copies, possible moves and places the move check could not cover.
     pub ignored: Ignored,
 }
 

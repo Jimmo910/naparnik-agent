@@ -216,16 +216,26 @@ pub(super) fn patch(record: &Record) -> String {
 }
 
 pub(super) fn ignored(record: &Record) -> String {
-    super::work::ignored(&record.ignored, unchecked, |paths| {
-        format!("Exact copies of deleted files were left out of the patch ({paths})")
-    })
+    super::work::ignored(
+        &record.ignored,
+        |pairs| {
+            format!(
+                "Possible moves to ignored paths ({pairs}). The patch deletes the sources and \
+                 omits the destinations. They may be build output or contain edits."
+            )
+        },
+        |places| format!("Possible moves to ignored paths went unchecked ({places})."),
+        |paths| format!("Exact copies of deleted files were left out of the patch ({paths})"),
+        kept_copy,
+    )
 }
 
-fn unchecked(places: &str, root: &Path) -> String {
+fn kept_copy(root: &Path) -> String {
+    let copy = root.display().to_string();
     format!(
-        "Possible moves to ignored paths went unchecked ({places}). The copy was kept at {}. \
-         Tell the user to check it for files missing from the patch. Do not remove it.",
-        root.display()
+        "The copy was kept at {copy}. Tell the user to check it for files missing from the patch. \
+         Do not remove it yourself. {}",
+        removal_steps(&copy, &Project::of_copy(root))
     )
 }
 

@@ -126,11 +126,39 @@ async fn a_copy_without_work_goes_and_leaves_the_repository_as_it_was() {
 async fn amending_the_original_does_not_strand_an_untouched_copy() {
     let repo = Repo::new();
     let copy = repo.named(&repo.root).await;
+    let start = repo.commit("HEAD");
     git(&repo.root, &["commit", "--amend", "-qm", "rewritten"]);
     assert_ne!(repo.commit("HEAD"), repo.commit(copy.branch()));
     assert_eq!(copy.left().await.unwrap(), NOTHING);
-    assert!(copy.remove().await.unwrap());
-    assert!(!repo.has_branch());
+    assert!(!copy.remove().await.unwrap());
+    assert!(!copy.root().exists());
+    assert_eq!(repo.commit(copy.branch()), start);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_branch_when_only_the_original_log_remembers_its_base() {
+    let repo = Repo::new();
+    git(&repo.root, &["commit", "-qm", "keep", "--allow-empty"]);
+    let start = repo.commit("HEAD");
+    let (_, mark) = repo.half_made();
+    git(&repo.root, &["reset", "--hard", "HEAD~1"]);
+    let copy = repo.named(&repo.root).await;
+    assert!(!mark.exists());
+    assert_eq!(repo.commit(copy.branch()), start);
+    assert_eq!(copy.left().await.unwrap().commits, 1);
+}
+
+#[tokio::test]
+async fn a_logged_base_no_longer_on_the_branch_keeps_the_copy_and_its_log() {
+    let repo = Repo::new();
+    git(&repo.root, &["commit", "-qm", "keep", "--allow-empty"]);
+    let copy = repo.named(&repo.root).await;
+    for root in [copy.root(), repo.root.as_path()] {
+        git(root, &["reset", "--hard", "HEAD~1"]);
+    }
+    assert_eq!(copy.left().await.unwrap().commits, 1);
+    assert!(matches!(copy.remove().await, Err(Error::Changed)));
+    assert!(copy.root().is_dir() && repo.has_branch());
 }
 
 #[tokio::test]
@@ -534,6 +562,70 @@ async fn an_interrupted_checkout_keeps_files_added_during_startup() {
     assert!(matches!(copy.make(stop).await, Err(Error::Cancelled)));
     assert_eq!(fs::read(notes).unwrap(), b"mine");
     assert!(repo.parent.join(".fix.making").is_file() && repo.has_branch());
+}
+
+#[tokio::test]
+async fn a_checkout_interrupted_mid_file_frees_the_name() {
+    for written in ["", "orig"] {
+        let repo = Repo::new();
+        let (root, mark) = repo.half_made();
+        fs::write(root.join("other"), written).unwrap();
+        let copy = repo.named(&repo.root).await;
+        assert!(!copy.exists() && !mark.exists());
+        assert_eq!(fs::read(root.join("other")).unwrap(), b"original\n");
+        assert!(root.join("src dir/code").is_file());
+    }
+}
+
+#[tokio::test]
+async fn a_partial_checkout_uses_the_bytes_git_writes_and_rechecks_before_removal() {
+    let repo = Repo::new();
+    fs::write(repo.root.join(".gitattributes"), "other text eol=crlf\n").unwrap();
+    git(&repo.root, &["add", ".gitattributes"]);
+    git(&repo.root, &["commit", "-qm", "checkout with CRLF"]);
+    let (root, mark) = repo.half_made();
+    fs::copy(
+        repo.root.join(".gitattributes"),
+        root.join(".gitattributes"),
+    )
+    .unwrap();
+    let path = root.join("other");
+    fs::write(&path, "original\r").unwrap();
+    let copy = repo.look(&repo.root, "fix").await.unwrap();
+    fs::write(&path, "origX").unwrap();
+    assert!(matches!(
+        copy.make(pending()).await,
+        Err(Error::Unfinished(_))
+    ));
+    assert_eq!(fs::read(path).unwrap(), b"origX");
+    assert!(mark.exists());
+}
+
+#[tokio::test]
+async fn an_interrupted_checkout_without_a_head_log_frees_the_name() {
+    let repo = Repo::new();
+    let (root, mark) = repo.half_made();
+    let log = git(&root, &["rev-parse", "--git-path", "logs/HEAD"]);
+    let log = root.join(String::from_utf8(log).unwrap().trim());
+    if log.exists() {
+        fs::rename(log, repo.parent.join("log")).unwrap();
+    }
+    let copy = repo.named(&repo.root).await;
+    assert!(!copy.exists() && !mark.exists());
+    assert!(root.join("src dir/code").is_file());
+}
+
+#[tokio::test]
+async fn a_partial_checkout_can_restart_with_reflogs_disabled() {
+    let repo = Repo::new();
+    git(&repo.root, &["config", "core.logAllRefUpdates", "false"]);
+    let (root, mark) = repo.half_made();
+    fs::write(root.join("other"), "ori").unwrap();
+    let copy = repo.named(&repo.root).await;
+    assert!(!mark.exists());
+    assert_eq!(fs::read(root.join("other")).unwrap(), b"original\n");
+    assert!(matches!(copy.remove().await, Err(Error::NoReflog)));
+    assert!(root.is_dir() && repo.has_branch());
 }
 
 #[tokio::test]

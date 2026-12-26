@@ -40,19 +40,29 @@ pub(super) fn for_screen(ran: &[Ran]) -> Vec<String> {
 /// The same paths in the same order when the patch is made and when it is applied.
 pub(super) fn ignored(
     report: &Ignored,
-    unchecked: fn(&str, &Path) -> String,
+    moves: fn(&str) -> String,
+    unchecked: fn(&str) -> String,
     copies: fn(&str) -> String,
+    kept: fn(&Path) -> String,
 ) -> String {
-    let mut note = String::new();
+    let mut lines = vec![String::new()];
+    if !report.moves.is_empty() {
+        let pairs = report
+            .moves
+            .iter()
+            .map(|(from, to)| format!("{from} -> {to}"));
+        lines.push(moves(&list(&pairs.collect::<Vec<_>>())));
+    }
+    if !report.unchecked.is_empty() {
+        lines.push(unchecked(&list(&report.unchecked)));
+    }
     if let Some(root) = &report.kept {
-        note.push('\n');
-        note.push_str(&unchecked(&list(&report.unchecked), root));
+        lines.push(kept(root));
     }
     if !report.copies.is_empty() {
-        note.push('\n');
-        note.push_str(&copies(&list(&report.copies)));
+        lines.push(copies(&list(&report.copies)));
     }
-    note
+    lines.join("\n")
 }
 
 impl Work {

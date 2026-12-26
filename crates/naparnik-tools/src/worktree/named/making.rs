@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Git, Named, Program, TIMEOUT, logged_in_original, open_copy, reference, reflog, tip};
-use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration};
+use super::{Git, Named, Program, TIMEOUT, open_copy, reference, tip};
+use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration, utf8};
 
 /// Git that was cancelled dies in the background.
 const GIT_ENDS: Duration = Duration::from_millis(300);
@@ -83,7 +83,12 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
     if !git.run(&staged).await?.is_empty() {
         return Ok(false);
     }
-    let log = reflog(&git, "HEAD").await?;
+    // Both callers checked the registered branch. Older Git first logs HEAD at the
+    // end of reset, so a new checkout can have files before it has any HEAD log.
+    let log = match git.reflog("HEAD").await {
+        Err(Error::NoReflog) => Vec::new(),
+        other => other?,
+    };
     let count = [
         "rev-list",
         "--count",
@@ -109,8 +114,40 @@ async fn check_files(program: &Program, root: &Path) -> Result<bool> {
         "--ignore-submodules=dirty",
     ];
     let found = git.walk(&args).await?;
-    // A partial tracked file cannot be distinguished from an edit. Only missing files are safe.
-    Ok(fields(&found).all(|entry| entry.starts_with(b" D ")))
+    for entry in fields(&found) {
+        if entry.starts_with(b" D ") {
+            continue;
+        }
+        let Some(path) = entry.strip_prefix(b" M ") else {
+            return Ok(false);
+        };
+        if !partial_file(&git, utf8(path)?).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The checkout may stop between creating a file and writing its last byte.
+/// Compare working-tree bytes, including Git's end-of-line conversion.
+async fn partial_file(git: &Git<'_>, path: &str) -> Result<bool> {
+    let file = git.root.join(path);
+    let meta = file.symlink_metadata()?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    if meta.len() == 0 {
+        return Ok(true);
+    }
+    let object = format!("HEAD:{path}");
+    let expected = git.run(&["cat-file", "--filters", &object]).await?;
+    if meta.len() >= expected.len() as u64 {
+        return Ok(false);
+    }
+    let written = tokio::task::spawn_blocking(move || fs::read(file))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(written.len() < expected.len() && expected.starts_with(&written))
 }
 
 impl Named {
@@ -225,18 +262,14 @@ impl Named {
         Ok(false)
     }
 
-    /// The mark proves where the branch began, not that another branch still holds it.
-    /// Include the branch reflog, even when the directory has disappeared.
-    async fn can_drop_branch(&self, original: &Git<'_>, base: &str) -> Result<bool> {
-        let log = match reflog(original, &reference(&self.branch)).await {
+    /// Check the tip and the branch log against live refs, even if the directory has disappeared.
+    pub(super) async fn can_drop_branch(&self, original: &Git<'_>, tip: &str) -> Result<bool> {
+        let log = match original.reflog(&reference(&self.branch)).await {
             Err(Error::NoReflog) => return Ok(false),
             result => result?,
         };
         let own = format!("--exclude={}", self.branch);
-        let mut args = vec!["rev-list", "--count", "--stdin", base, "--not", "HEAD"];
-        if logged_in_original(original, base).await? {
-            args.push(base);
-        }
+        let mut args = vec!["rev-list", "--count", "--stdin", tip, "--not", "HEAD"];
         args.extend([own.as_str(), "--branches", "--remotes"]);
         Ok(original.fed(&args, &log).await? == b"0\n")
     }

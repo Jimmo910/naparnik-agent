@@ -992,12 +992,16 @@ async fn sweep_once(dir: &Path, is_deleted: bool) -> Vec<String> {
 
 /// A code agent waiting for its last reply after writing a file in its copy.
 async fn paused_after_write() -> (Session, Arc<Semaphore>, PathBuf) {
+    paused_with_replies(vec![say("Итог.")]).await
+}
+
+async fn paused_with_replies(replies: Vec<Reply>) -> (Session, Arc<Semaphore>, PathBuf) {
     let gate = Arc::new(Semaphore::new(0));
     let agent = vec![
         calls(vec![write("w1", "src/new.rs", "work\n")]),
         Reply::Held(Arc::clone(&gate), "Готово.".into()),
     ];
-    let fake = one_coder(agent, vec![say("Итог.")]);
+    let fake = one_coder(agent, replies);
     let session = Session::start_in(repository(), fake, &Options::default());
     tokio::time::timeout(WAIT, async {
         while session.fake.sent("task-1").len() < 2 {
@@ -1010,6 +1014,65 @@ async fn paused_after_write() -> (Session, Arc<Semaphore>, PathBuf) {
     let file = copy.join("src/new.rs");
     assert_eq!(std::fs::read(&file).unwrap(), b"work\n");
     (session, gate, copy)
+}
+
+#[tokio::test]
+async fn a_possible_move_is_reported_with_the_patch_and_after_apply() {
+    let replies = vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")];
+    let (mut session, gate, copy) = paused_with_replies(replies).await;
+    let dir = agents_dir(session.tmp.path());
+    std::fs::write(copy.join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir(copy.join("build")).unwrap();
+    let file = copy.join("build/b.js");
+    std::fs::remove_file(copy.join("src/b.rs")).unwrap();
+    std::fs::write(&file, "one\ndirty\nextra\n").unwrap();
+    gate.add_permits(1);
+    let events = session.turn().await;
+    let pair = "src/b.rs -> build/b.js";
+    for report in [0, 1] {
+        let result = session.fake.results(PARENT, report).remove(0);
+        let model = text_of(&result);
+        assert_eq!(result.status, ToolStatus::Ok, "{model}");
+        assert!(model.contains(pair) && model.contains("kept"), "{model}");
+        assert!(!model.contains("unchecked"), "{model}");
+    }
+    let shown = format!("{events:?}");
+    assert_eq!(shown.matches(pair).count(), 2, "{shown}");
+    assert!(
+        shown.contains("git worktree remove --force --force"),
+        "{shown}"
+    );
+    assert!(!shown.contains("не удалось проверить переносы"), "{shown}");
+    assert!(!session.root().join("src/b.rs").exists());
+    assert_eq!(session.file("src/new.rs"), "work\n");
+    assert!(copy.with_extension("unsaved").is_file());
+    session.op(Op::Shutdown);
+    session.engine.task.await.unwrap();
+    sweep_once(&dir, true).await;
+    assert_eq!(std::fs::read(file).unwrap(), b"one\ndirty\nextra\n");
+}
+
+#[tokio::test]
+async fn a_stopped_agent_lists_patch_files_before_the_ignored_files() {
+    let (mut session, _gate, copy) = paused_after_write().await;
+    std::fs::write(copy.join(".gitignore"), "generated\n").unwrap();
+    std::fs::rename(copy.join("src/b.rs"), copy.join("generated")).unwrap();
+    session.op(Op::Interrupt);
+    let notice = |event: &Event| matches!(event, Event::Notice { message } if message.contains("частичный патч agent-1"));
+    let events = session.until(notice).await;
+    let Some(Event::Notice { message }) = events.last() else {
+        panic!("missing notice");
+    };
+    let (patch, extra) = message.split_once('\n').unwrap();
+    assert!(
+        patch.contains("src/b.rs") && patch.contains("src/new.rs"),
+        "{message}"
+    );
+    assert!(
+        extra.contains("generated") && !extra.contains("src/b.rs"),
+        "{message}"
+    );
+    session.no_copies().await;
 }
 
 #[tokio::test]
@@ -1038,6 +1101,10 @@ async fn an_incomplete_move_check_keeps_both_the_patch_and_the_copy() {
     );
     let shown = format!("{events:?}");
     assert!(shown.contains("не удалось проверить переносы"), "{shown}");
+    assert!(
+        shown.contains("git worktree remove --force --force"),
+        "{shown}"
+    );
     assert!(shown.contains("точные копии удалённых файлов"), "{shown}");
     assert!(!shown.contains("побочные файлы программ"), "{shown}");
     let record = std::fs::read(dir.join("agent-1.json")).unwrap();

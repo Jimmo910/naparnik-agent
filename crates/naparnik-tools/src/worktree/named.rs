@@ -68,6 +68,16 @@ pub struct Named {
     pub uncommitted: usize,
 }
 
+/// The result after the worktree directory has gone.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Removal {
+    Complete,
+    /// Git could not delete the branch, for example because it is in use.
+    BranchLeft,
+    /// No other branch or original HEAD protects this commit.
+    LastBranch(String),
+}
+
 /// What a session leaves in its copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Left {
@@ -253,20 +263,9 @@ fn lock_reason(own_dir: &Path) -> Result<Option<String>> {
     }
 }
 
-/// The commits in the reflog of `name`, one per line. Without the reflog nobody knows what was
-/// left behind: an error.
-async fn reflog(git: &Git<'_>, name: &str) -> Result<Vec<u8>> {
-    match git.run(&["reflog", "exists", name]).await {
-        Err(Error::Git(_)) => return Err(Error::NoReflog),
-        other => other?,
-    };
-    let args = ["reflog", "show", "--no-show-signature", "--format=%H", name];
-    git.run(&args).await
-}
-
 /// Whether the original still records a starting point after an amend or rebase.
 async fn logged_in_original(original: &Git<'_>, base: &str) -> Result<bool> {
-    match reflog(original, "HEAD").await {
+    match original.reflog("HEAD").await {
         Ok(log) => Ok(utf8(&log)?.lines().any(|commit| commit == base)),
         Err(Error::NoReflog) => Ok(false),
         Err(error) => Err(error),
@@ -396,16 +395,16 @@ impl Named {
     /// The commits of the copy that no other branch has, also those that only a reflog of the
     /// copy still knows (a detached `HEAD` left behind, `reset --hard`).
     async fn commits(&self, git: &Git<'_>, tip: Option<&str>) -> Result<usize> {
-        let mut logged = reflog(git, "HEAD").await?;
+        let mut logged = git.reflog("HEAD").await?;
         if tip.is_some() {
-            logged.extend(reflog(git, &reference(&self.branch)).await?);
+            logged.extend(git.reflog(&reference(&self.branch)).await?);
         }
         let own = format!("--exclude={}", self.branch);
         // The reflogs may be too long for the command line.
         let mut args = vec!["rev-list", "--count", "--stdin", "HEAD"];
         args.extend(tip);
         args.push("--not");
-        if !self.exists && !self.has_branch && self.base_held(git).await? {
+        if !self.exists && !self.has_branch && self.base_held(git, tip).await? {
             args.push(&self.head);
         }
         args.extend([own.as_str(), "--branches", "--remotes"]);
@@ -416,9 +415,14 @@ impl Named {
             .map_err(|_| Error::Git("invalid rev-list".into()))
     }
 
-    async fn base_held(&self, git: &Git<'_>) -> Result<bool> {
+    async fn base_held(&self, git: &Git<'_>, tip: Option<&str>) -> Result<bool> {
         if self.base_checked_out_elsewhere(git).await? {
             return Ok(true);
+        }
+        // A log is enough to release the directory only if we can leave the
+        // starting commit on its branch. A reset in the copy can break that link.
+        if tip != Some(self.head.as_str()) {
+            return Ok(false);
         }
         let cancel = CancellationToken::new();
         logged_in_original(&self.source(&cancel).await?, &self.head).await
@@ -428,6 +432,11 @@ impl Named {
     /// since work may have appeared. No file is deleted here: `git worktree remove` without
     /// `--force` does it and refuses a copy with changes. `false`: the branch is still there.
     pub async fn remove(&self) -> Result<bool> {
+        Ok(self.remove_with_report().await? == Removal::Complete)
+    }
+
+    /// Like [`Self::remove`], with the reason for keeping the branch.
+    pub async fn remove_with_report(&self) -> Result<Removal> {
         let _removing = self.lock_removal().await?;
         let (left, tip) = self.look().await?;
         if !left.is_nothing() {
@@ -435,10 +444,16 @@ impl Named {
         }
         let cancel = CancellationToken::new();
         let git = self.source(&cancel).await?;
+        // A reflog can expire. Check the live refs under the same lock as on restart.
+        let keep = match &tip {
+            Some(commit) => !self.can_drop_branch(&git, commit).await?,
+            None => false,
+        };
         self.take_away(&git, &[]).await?;
         Ok(match tip {
-            Some(tip) => self.delete_branch(&git, &tip).await.is_ok(),
-            None => true,
+            Some(commit) if keep => Removal::LastBranch(commit),
+            Some(tip) if self.delete_branch(&git, &tip).await.is_err() => Removal::BranchLeft,
+            _ => Removal::Complete,
         })
     }
 }

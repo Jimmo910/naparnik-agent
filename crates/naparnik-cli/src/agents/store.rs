@@ -65,7 +65,7 @@ impl Project {
         }
     }
 
-    fn of_copy(root: &Path) -> Self {
+    pub(super) fn of_copy(root: &Path) -> Self {
         let read = |name: &str| fs::read_to_string(root.parent()?.join(name)).ok();
         let saved = read(ORIGINAL).or_else(|| read(PROJECT));
         saved.map_or(Self::Unknown, |path| Self::at(path.into()))
@@ -264,6 +264,7 @@ impl Store {
             "litter": {"files": record.litter.files, "places": record.litter.places},
             "ignored": {
                 "copies": record.ignored.copies,
+                "moves": record.ignored.moves,
                 "unchecked": record.ignored.unchecked,
                 "kept": record.ignored.kept,
             },
@@ -367,6 +368,7 @@ fn load(dir: &Path, agent: &str) -> Option<Record> {
         litter,
         ignored: Ignored {
             copies: names(&ignored["copies"]).unwrap_or_default(),
+            moves: serde_json::from_value(ignored["moves"].clone()).unwrap_or_default(),
             unchecked: names(&ignored["unchecked"]).unwrap_or_default(),
             kept: ignored["kept"].as_str().map(PathBuf::from),
         },
