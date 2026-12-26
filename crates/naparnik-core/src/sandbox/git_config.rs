@@ -332,7 +332,8 @@ pub fn location_findings(location: &Path) -> Findings {
 /// file's directory), read as git reads it ([`gitfile_target`]). `None`: no existing directory.
 pub fn git_dir_of(location: &Path) -> Option<PathBuf> {
     let is_git = location.file_name().is_some_and(|name| {
-        crate::names::protected_key(&name.to_string_lossy()) == super::git::GIT_DIR
+        name.to_string_lossy()
+            .eq_ignore_ascii_case(super::git::GIT_DIR)
     });
     if !is_git {
         return Some(location.to_path_buf());

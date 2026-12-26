@@ -89,8 +89,8 @@
 //! does the guard there), the rest is kept lexically. The result is
 //! compared with the canonicalised project root by whole components (on Windows ignoring case,
 //! `/` vs `\` and the `\\?\` prefix that `canonicalize` adds). A protected path (a key file, a home
-//! secret) is compared by [`crate::names::protected_key`] on macOS and Windows and exactly on Linux.
-//! A link that lies in one is refused even when it leads elsewhere ([`protected`]).
+//! secret) is compared ignoring case on macOS too, and a link that lies in one is refused even
+//! when it leads elsewhere ([`protected`]).
 
 mod always;
 mod call;
@@ -1197,6 +1197,9 @@ mod tests {
             "id_ed25519.pub",
             "config/.env",
             "no-such-dir/.env.production",
+            ".e\u{200c}nv",
+            "id_r\u{17f}a",
+            "report:copy.PEM",
         ];
         for mode in ALL_MODES {
             let p = policy(&f, mode, &generous);
@@ -1272,43 +1275,13 @@ mod tests {
         for name in [
             "env",
             ".environment",
+            "test.key.bak",
             "pem",
             "keys.txt",
             "main.rs",
             "my_id_rsa",
         ] {
             assert!(!is_secret_name(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn file_tools_recognise_protected_spellings() {
-        let f = fixture();
-        let p = skip_all(&f, &PermissionRules::default());
-        for path in [
-            ".naparni\u{212a}/config.toml",
-            ".wor\u{212a}mate/settings_naparnik.toml",
-            ".workmate/\u{17f}ettings_naparnik.toml",
-            "WORKMA~1/SETTIN~1.TOM",
-        ] {
-            for tool in ["edit_file", "write_file", "apply_agent_patch"] {
-                let d = p.decide(tool, Risk::Edit, path, &write_access(path), &f.root);
-                assert_eq!(kind(&d), "ask", "{tool} {path}");
-            }
-        }
-        for path in ["sub/.g\u{200d}it/config", "GIT~1/hooks", ".git. /index"] {
-            let guard = p.guard();
-            assert_eq!(
-                guard.check(Path::new(path), &f.root, true),
-                PathVerdict::ProjectMeta,
-                "{path}"
-            );
-        }
-        for path in [".e\u{200c}nv", "id_r\u{17f}a", "key.pem::$DATA", "ENV~1"] {
-            let d = p.decide("read_file", Risk::ReadOnly, path, &read(path), &f.root);
-            assert_eq!(kind(&d), "deny", "{path}");
-            let d = p.decide("write_file", Risk::Edit, path, &write_access(path), &f.root);
-            assert_eq!(kind(&d), "deny", "{path}");
         }
     }
 
@@ -1326,6 +1299,10 @@ mod tests {
                 ("edit_file", ".git/config"),
                 ("write_file", ".naparnik/config.toml"),
                 ("write_file", crate::config::PROJECT_SETTINGS),
+                ("write_file", ".naparni\u{212a}/config.toml"),
+                ("write_file", ".wor\u{212a}mate/settings_naparnik.toml"),
+                ("write_file", ".workmate/\u{17f}ettings_naparnik.toml"),
+                ("edit_file", "sub/.g\u{200d}it/config"),
                 ("write_file", ".git/hooks/pre-commit"),
             ] {
                 let d = p.decide(tool, Risk::Edit, path, &write_access(path), &f.root);
@@ -1406,32 +1383,39 @@ mod tests {
     #[test]
     fn meta_components_any_depth_and_windows_names() {
         let parts = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let path = crate::config::PROJECT_SETTINGS
-            .split('/')
-            .collect::<Vec<_>>();
-        assert!(is_meta_path(&parts(&path)));
-        for list in [
-            &[".git", "config"][..],
-            &["src", ".git", "HEAD"],
-            &["a", "b", ".GIT"],
-            &[".naparnik", "config.toml"],
-            &["sub", ".Naparnik", "config.toml"],
-        ] {
-            assert!(is_meta_path(&parts(list)), "{list:?}");
-        }
-        for list in [
-            &["src", "main.rs"][..],
-            &[".github", "workflows"],
-            &[".gitignore"],
-            &["git", "x"],
-            &[".workmate", "commands", "settings_naparnik.toml"],
-            &[],
-        ] {
-            assert!(!is_meta_path(&parts(list)), "{list:?}");
+        for windows in [false, true] {
+            let path = crate::config::PROJECT_SETTINGS
+                .split('/')
+                .collect::<Vec<_>>();
+            assert!(is_meta_path(&parts(&path), windows));
+            for list in [
+                &[".git", "config"][..],
+                &["src", ".git", "HEAD"],
+                &["a", "b", ".GIT"],
+                &[".git. ", "index"],
+                &[".naparnik", "config.toml"],
+                &["sub", ".Naparnik", "config.toml"],
+            ] {
+                assert!(is_meta_path(&parts(list), windows), "{list:?}");
+            }
+            for list in [
+                &["src", "main.rs"][..],
+                &[".github", "workflows"],
+                &[".gitignore"],
+                &[".workmate", "commands", "settings_naparnik.toml"],
+                &["git", "x"],
+                &[],
+            ] {
+                assert!(!is_meta_path(&parts(list), windows), "{list:?}");
+            }
         }
         for name in [".git ", ".git.", ".git. .", ".naparnik.", ".NAPARNIK "] {
-            assert!(is_meta_path(&parts(&[name, "x"])), "{name:?}");
+            assert!(is_meta_path(&parts(&[name, "x"]), true), "{name:?}");
+            assert!(is_meta_path(&parts(&[name, "x"]), false), "{name:?}");
         }
+        let stream = parts(&[".git::$INDEX_ALLOCATION", "config"]);
+        assert!(is_meta_path(&stream, true));
+        assert!(!is_meta_path(&stream, false));
         assert_eq!(os_name("a.pem. ", true), "a.pem");
         assert_eq!(os_name("a.pem. ", false), "a.pem. ");
     }

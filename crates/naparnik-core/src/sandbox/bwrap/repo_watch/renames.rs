@@ -155,7 +155,7 @@ impl Dir {
         Ok(entries
             .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_dir()))
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| crate::names::protected_key(name) == HEAD)
+            .filter(|name| name.eq_ignore_ascii_case(HEAD))
             .collect())
     }
 
@@ -332,7 +332,7 @@ pub(super) fn block(roots: &[PathBuf], location: &Path, own: &Own) -> (Vec<Renam
 /// Looks at `location` from its root and hides the repository that stands there now.
 fn look(roots: &[PathBuf], location: &Path, own: &Own, renamed: &mut Vec<Rename>) -> Result<Step> {
     let name = location.file_name().unwrap_or_default().to_string_lossy();
-    if crate::names::protected_key(&name) != GIT_DIR {
+    if !name.eq_ignore_ascii_case(GIT_DIR) {
         return look_bare(&Dir::reach(roots, location)?, own, renamed);
     }
     let dir = Dir::reach(roots, location.parent().unwrap_or(location))?;

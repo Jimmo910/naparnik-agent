@@ -432,40 +432,6 @@ fn writes_inside_the_project_and_temp_work() {
     assert!(f.temp.join("sub").is_dir());
 }
 
-#[test]
-fn equivalent_names_follow_the_same_profile_rules() {
-    let Some(backend) = backend("equivalent_names_follow_the_same_profile_rules") else {
-        return;
-    };
-    let f = fixture();
-    let p = policy(&f, false);
-    let dir = ".wor\u{212a}mate";
-    for script in ["mkdir .WORKMATE", "mkdir .wor\u{212a}mate"] {
-        let result = sh(&backend, &p, script);
-        assert!(!result.ok, "{script}: {}", result.output);
-        assert!(
-            result.output.contains("Operation not permitted"),
-            "{script}"
-        );
-    }
-    fs::create_dir(f.project.join(dir)).unwrap();
-    let ordinary = sh(&backend, &p, "echo ok > .wor\u{212a}mate/WORKMATE.md");
-    assert!(ordinary.ok, "{}", ordinary.output);
-    for script in [
-        "mkdir .naparni\u{212a}",
-        "echo x > .wor\u{212a}mate/\u{17f}ettings_naparnik.toml",
-        "echo x > .git/con\u{fb01}g",
-        "echo x > .git/module\u{17f}",
-        "mkdir .wor\u{212a}mate/.g\u{200d}it",
-        "echo x > test.\u{212a}ey",
-        "echo x > .e\u{200c}nv",
-        "mv .wor\u{212a}mate moved",
-    ] {
-        let result = sh(&backend, &p, script);
-        assert!(!result.ok, "{script}: {}", result.output);
-    }
-}
-
 /// `.git/hooks`, `.git/config`, `.git/commondir` and `.naparnik/` stay read-only inside the
 /// writable project, also when they do not exist yet, in any letter case, and `.git` cannot be
 /// moved away (the other git rules: `tests/sandbox_git.rs`).

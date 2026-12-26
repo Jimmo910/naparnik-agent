@@ -3,14 +3,14 @@ use crate::config::{PROJECT_DIR, PROJECT_SETTINGS};
 use crate::names::protected_key;
 use std::path::Path;
 
-fn metadata<'a>(parts: impl Iterator<Item = &'a str>, include_git: bool) -> bool {
+fn settings<'a>(parts: impl Iterator<Item = &'a str>, windows: bool) -> bool {
     let Some((dir, file)) = PROJECT_SETTINGS.split_once('/') else {
         return true;
     };
     let mut in_dir = false;
     for part in parts {
-        let name = protected_key(part);
-        if name == PROJECT_DIR || (in_dir && name == file) || (include_git && name == ".git") {
+        let name = protected_key(part, windows);
+        if name == PROJECT_DIR || (in_dir && name == file) {
             return true;
         }
         in_dir = name == dir;
@@ -20,11 +20,12 @@ fn metadata<'a>(parts: impl Iterator<Item = &'a str>, include_git: bool) -> bool
 }
 
 pub(super) fn settings_path(path: &Path) -> bool {
-    metadata(path.iter().map(|s| s.to_str().unwrap_or("")), false)
+    settings(path.iter().map(|s| s.to_str().unwrap_or("")), cfg!(windows))
 }
 
-pub(super) fn is_meta_path(rest: &[String]) -> bool {
-    metadata(rest.iter().map(String::as_str), true)
+pub(super) fn is_meta_path(rest: &[String], windows: bool) -> bool {
+    settings(rest.iter().map(String::as_str), windows)
+        || rest.iter().any(|s| protected_key(s, windows) == ".git")
 }
 
 pub(super) fn prompt<'a>(

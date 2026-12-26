@@ -43,7 +43,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{SandboxError, ScanLimits, git_config};
-use crate::names::protected_key;
 
 pub(super) mod text;
 
@@ -124,7 +123,7 @@ pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>
                 });
             }
             let path = entry.path();
-            if protected_key(&entry.file_name().to_string_lossy()) == GIT_DIR {
+            if entry.file_name() == GIT_DIR {
                 if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
                     return Err(SandboxError::GitSymlink(path));
                 }
@@ -171,13 +170,11 @@ pub fn head_dirs(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, 
                 continue;
             };
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let key = protected_key(&name);
             if kind.is_dir() {
-                if key != GIT_DIR {
+                if name != GIT_DIR {
                     stack.push(entry.path());
                 }
-            } else if key == HEAD && !found.contains(&dir) {
+            } else if name.to_string_lossy().eq_ignore_ascii_case(HEAD) && !found.contains(&dir) {
                 if found.len() == limits.max_found {
                     return Err(SandboxError::TooManyHeadDirs {
                         limit: limits.max_found,
@@ -219,19 +216,6 @@ fn git_paths(path: &Path) -> Result<impl Iterator<Item = PathBuf>, SandboxError>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scans_classify_the_same_git_and_head_names() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let git = root.join(".g\u{200d}it");
-        fs::create_dir(&git).unwrap();
-        fs::write(git.join("HEAD"), "").unwrap();
-        fs::write(root.join("HE\u{200c}AD"), "").unwrap();
-        let roots = std::slice::from_ref(&root);
-        assert_eq!(git_entries(roots, ScanLimits::default()).unwrap(), [git]);
-        assert_eq!(head_dirs(roots, ScanLimits::default()).unwrap(), [root]);
-    }
 
     /// Nested repositories and `gitdir:` files (with the directory one names) are found, `.git`
     /// is not entered, a nested root is walked once, the limit refuses, a `.git` that is a

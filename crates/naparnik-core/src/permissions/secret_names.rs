@@ -48,8 +48,8 @@ pub fn is_secret_name(name: &str) -> bool {
 
 fn matches_any(forms: &[SecretName], name: &str) -> bool {
     let matches = |key: &str| forms.iter().any(|form| form.matches_key(key));
-    // A colon can also be part of a Unix name with a protected suffix.
-    matches(&protected_key(name)) || (name.contains(':') && matches(&crate::names::file_key(name)))
+    matches(&protected_key(name, cfg!(windows)))
+        || (cfg!(windows) && name.contains(':') && matches(&protected_key(name, false)))
 }
 
 #[cfg(test)]
@@ -62,19 +62,14 @@ mod tests {
             (SecretName::Exact(".env"), ".E\u{200d}NV. "),
             (SecretName::Prefix(".env."), ".EN\u{feff}V.local"),
             (SecretName::Prefix("id_rsa"), "id_r\u{17f}a.pub"),
-            (SecretName::Suffix(".key"), "a.\u{212a}ey:stream"),
+            (SecretName::Suffix(".key"), "a.\u{212a}ey"),
             (SecretName::Suffix(".pem"), "report:copy.PEM"),
         ] {
             assert!(form.matches(spelling), "{spelling}");
             assert!(is_secret_name(spelling), "{spelling}");
         }
-        for name in [
-            ".environment",
-            "env~draft",
-            "test.key.bak",
-            ".envy",
-            "my_id_rsa",
-        ] {
+        assert_eq!(is_secret_name("server.key:notes.md"), cfg!(windows));
+        for name in ["env~1", ".envy", "my_id_rsa"] {
             assert!(!is_secret_name(name), "{name}");
         }
     }

@@ -96,7 +96,7 @@ pub(super) fn folded(path: &Path) -> PathBuf {
         if let Component::Normal(name) = part
             && let Some(name) = name.to_str()
         {
-            let key = crate::names::protected_key(name);
+            let key = crate::names::protected_key(name, cfg!(windows));
             if !key.is_empty() {
                 out.push(key.as_ref());
                 continue;
@@ -134,6 +134,7 @@ impl PathGuard {
     /// `place` is a directory above the copy: the program's own directory, in which the copies lie
     /// (macOS and Windows: also that of the settings). As the sandbox does
     /// ([`crate::sandbox::SandboxPolicy::project_in_data_dir`]), it is closed around the copy only.
+    /// This exemption compares the resolved paths directly.
     fn is_around_copy(&self, place: &Path) -> bool {
         let below = |copy: &Path| components_under(copy, place);
         let below = self.copy.as_deref().and_then(below);
