@@ -106,8 +106,8 @@ impl ResumeState {
         })
     }
 
-    /// Start with the last saved position. Only events since the last conversation reset
-    /// describe its plan, pending calls and context size.
+    /// A reset starts a new plan and usage history. A rewind can be recorded before
+    /// its new position is saved, so look for pending results at the last saved leaf.
     pub fn from_journal(journal: &Journal) -> Option<Self> {
         let mut resume = Self::from_state(journal.last_state.as_ref()?)?;
         let records = &journal.records;
@@ -118,7 +118,7 @@ impl ResumeState {
         let current = &records[start..];
         resume.restore_context(current);
         if !resume.pending_calls.is_empty() {
-            resume.restore_results(current);
+            resume.restore_results(records);
         }
         resume.title_by_user = title::renamed_by_user(records);
         // Another leaf: the calls of the stopped turn were closed after it.
@@ -160,9 +160,11 @@ impl ResumeState {
         });
     }
 
-    /// A call id can recur in an older answer. Keep only the last event per id at the leaf.
+    /// A call id can recur in an older answer. At the leaf, remember both the last
+    /// event and whether the call started before an interruption closed the batch.
     fn restore_results(&mut self, records: &[JournalRecord]) {
         let mut latest = HashMap::new();
+        let mut started = HashSet::new();
         for record in records.iter().rev() {
             let JournalRecord::Event { event, .. } = record else {
                 continue;
@@ -181,8 +183,11 @@ impl ResumeState {
                         .collect();
                     break;
                 }
-                Event::ToolCallStarted { call_id, .. }
-                | Event::ToolCallFinished { call_id, .. } => {
+                Event::ToolCallStarted { call_id, .. } => {
+                    started.insert(call_id);
+                    latest.entry(call_id).or_insert(event);
+                }
+                Event::ToolCallFinished { call_id, .. } => {
                     latest.entry(call_id).or_insert(event);
                 }
                 _ => {}
@@ -192,12 +197,8 @@ impl ResumeState {
             let Some(event) = latest.get(&call.id) else {
                 continue;
             };
-            if matches!(event, Event::ToolCallStarted { .. }) {
-                self.context.uncertain.insert(call.id.clone());
-            }
-            if let Some(result) = restored_result(&call.id, event) {
-                self.context.done.insert(call.id.clone(), result);
-            }
+            self.context
+                .restore_result(&call.id, event, started.contains(&call.id));
         }
     }
 }
@@ -220,32 +221,43 @@ fn resets_context(record: &JournalRecord) -> bool {
     }
 }
 
-fn restored_result(id: &str, event: &Event) -> Option<ToolContent> {
-    let (status, text) = match event {
-        Event::ToolCallStarted { .. } => {
+impl ResumeContext {
+    fn restore_result(&mut self, id: &str, event: &Event, started: bool) {
+        let mut unknown = || {
+            self.uncertain.insert(id.to_owned());
             (ToolStatus::Rejected, model_text::UNKNOWN_CALL.to_owned())
-        }
-        Event::ToolCallFinished {
-            status,
-            output_preview,
-            ..
-        } => {
-            let status = match status {
-                CallStatus::Ok => ToolStatus::Ok,
-                CallStatus::Error => ToolStatus::Error,
-                CallStatus::Timeout => ToolStatus::Timeout,
-                // Never ask the server to run a previously approved call on closing.
-                CallStatus::Rejected | CallStatus::Accepted => return None,
-            };
-            (status, model_text::finished_call(output_preview))
-        }
-        _ => return None,
-    };
-    Some(ToolContent {
-        tool_call_id: id.to_owned(),
-        status,
-        content: Some(text),
-    })
+        };
+        let (status, text) = match event {
+            Event::ToolCallStarted { .. } => unknown(),
+            Event::ToolCallFinished {
+                status,
+                output_preview,
+                ..
+            } => {
+                let finished = |status| (status, model_text::finished_call(output_preview));
+                match status {
+                    CallStatus::Ok => finished(ToolStatus::Ok),
+                    CallStatus::Error => finished(ToolStatus::Error),
+                    CallStatus::Timeout => finished(ToolStatus::Timeout),
+                    // The service may have acted on the approval before sending headers.
+                    CallStatus::Accepted => unknown(),
+                    CallStatus::Rejected if started && output_preview == text::INTERRUPTED => {
+                        unknown()
+                    }
+                    CallStatus::Rejected => return,
+                }
+            }
+            _ => return,
+        };
+        self.done.insert(
+            id.to_owned(),
+            ToolContent {
+                tool_call_id: id.to_owned(),
+                status,
+                content: Some(text),
+            },
+        );
+    }
 }
 
 /// Where the last answer was stopped, unless the user sent a message, went back or began a new

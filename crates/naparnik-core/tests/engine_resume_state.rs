@@ -190,6 +190,11 @@ async fn refusals_and_server_approvals_are_never_replayed_as_completed_commands(
         assert_eq!(results[0].status, ToolStatus::Rejected);
         let text = results[0].content.as_deref().unwrap();
         assert!(!text.contains("wrote report"));
+        if status == CallStatus::Accepted {
+            assert!(text.contains("unknown whether") && !text.contains("was not run"));
+        } else {
+            assert!(text.contains("was not run") && !text.contains("unknown whether"));
+        }
     }
 }
 
@@ -264,6 +269,39 @@ async fn the_last_plan_survives_resume_and_compaction() {
         assert!(!text.contains("obsolete"));
         assert!(compact || !text.contains("kept over the compaction"));
     }
+}
+
+#[tokio::test]
+async fn a_rewind_without_a_new_state_keeps_the_result_of_the_pending_call() {
+    let resume = saved(true, |w| {
+        w.event(&started()).unwrap();
+        w.event(&finished(CallStatus::Ok)).unwrap();
+        w.event(&plan("old plan")).unwrap();
+        w.event(&usage(850)).unwrap();
+        // The process stopped after recording the rewind, before saving its new position.
+        w.op(&Op::Rewind(Box::new(Request {
+            message: 1,
+            to: Some(Place {
+                conversation: "conv-1".into(),
+                parent: Some("a0".into()),
+                preamble: false,
+            }),
+            files: vec![],
+        })))
+        .unwrap();
+    });
+    let sent = first_input(resume, Some("ok"), false).await;
+    let OutgoingContent::ToolResults(results) = &sent[0].content else {
+        panic!("expected tool results")
+    };
+    assert_eq!(sent[0].parent_uuid.as_deref(), Some("a1"));
+    assert_eq!(results[0].status, ToolStatus::Ok);
+    let preview = results[0].content.as_deref().unwrap();
+    assert!(preview.contains("wrote report") && !preview.contains("was not run"));
+    let OutgoingContent::Text(text) = &sent[1].content else {
+        panic!("expected user message")
+    };
+    assert!(!text.contains("old plan"));
 }
 
 #[tokio::test]

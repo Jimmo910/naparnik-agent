@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{FakeTool, Harness, Log, ROOT, budget, config, policy, registry};
-use naparnik_api::{ApiError, OutgoingContent, OutgoingMessage, ToolStatus};
+use naparnik_api::{ApiError, OutgoingContent, OutgoingMessage, ToolContent, ToolStatus};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::engine::{Engine, ResumeState};
 use naparnik_core::protocol::{Event, Op, Risk};
@@ -48,16 +48,25 @@ async fn start_in_mode(
     script: ScriptedBackend,
     mode: PermissionMode,
 ) -> (Harness, PathBuf) {
-    let meta = SessionMeta::new(ROOT.into(), ROOT.into(), "https://example.invalid".into());
-    let writer = JournalWriter::create(dir, &meta).unwrap();
-    let path = writer.path().unwrap().to_owned();
-    let mut config = config();
-    config.journal = Some(Box::new(writer));
     let tools = registry(vec![FakeTool::new(
         "edit_file",
         Risk::Edit,
         &Log::default(),
     )]);
+    start_with_tools(dir, script, mode, tools).await
+}
+
+async fn start_with_tools(
+    dir: &Path,
+    script: ScriptedBackend,
+    mode: PermissionMode,
+    tools: ToolRegistry,
+) -> (Harness, PathBuf) {
+    let meta = SessionMeta::new(ROOT.into(), ROOT.into(), "https://example.invalid".into());
+    let writer = JournalWriter::create(dir, &meta).unwrap();
+    let path = writer.path().unwrap().to_owned();
+    let mut config = config();
+    config.journal = Some(Box::new(writer));
     let h = Harness::start(script, tools, policy(mode), config).await;
     h.input("edit");
     (h, path)
@@ -185,6 +194,66 @@ async fn a_refused_closing_of_a_started_call_keeps_execution_uncertain() {
     assert!(text.contains("unknown whether") && text.contains("edit_file \"a.txt\" (c1)"));
     assert!(!text.contains("These calls ran"));
     h.finish().await;
+}
+
+async fn stopped_commands(calls: &[(&str, &str, &str)], quit: bool) -> Vec<ToolContent> {
+    let dir = tempfile::tempdir().unwrap();
+    let script = with_calls(calls);
+    script.expect_send_err(refused(500));
+    let log = Log::default();
+    let command = FakeTool::new("run_command", Risk::Execute, &log).hanging();
+    // Defer the second decision so it has no ToolCallStarted when the first is stopped.
+    let mut later = FakeTool::new("later", Risk::Edit, &log);
+    later.waits_for_earlier = true;
+    let tools = registry(vec![command, later]);
+    let (mut h, path) = start_with_tools(dir.path(), script, PermissionMode::FullAuto, tools).await;
+    log.wait_for("start run_command slow").await;
+    if !quit {
+        h.send(Op::Interrupt);
+        assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+    }
+    h.finish().await;
+    assert_eq!(log.lines(), ["start run_command slow"]);
+
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send_err(refused(422))
+        .expect_send(answer("a1"));
+    let h = resume(snapshot(&path), script, None).await;
+    let [closing, input]: [OutgoingMessage; 2] = h.sent().try_into().unwrap();
+    h.finish().await;
+    assert!(closing.no_generate);
+    let OutgoingContent::ToolResults(results) = closing.content else {
+        panic!("expected a closing")
+    };
+    assert_eq!(results.len(), calls.len());
+    assert_eq!(results[0].tool_call_id, "c1");
+    assert_eq!(results[0].status, ToolStatus::Rejected);
+    let text = results[0].content.as_deref().unwrap();
+    assert!(text.contains("unknown whether") && !text.contains("was not run"));
+    let note = question(&input);
+    assert!(note.contains("unknown whether") && note.contains("run_command \"slow\" (c1)"));
+    assert!(!note.contains("(c2)"));
+    results
+}
+
+const SLOW: (&str, &str, &str) = ("c1", "run_command", r#"{"command":"slow"}"#);
+
+#[tokio::test]
+async fn a_command_stopped_before_a_failed_closing_has_an_unknown_outcome_on_resume() {
+    for quit in [false, true] {
+        stopped_commands(&[SLOW], quit).await;
+    }
+}
+
+#[tokio::test]
+async fn only_the_unstarted_call_is_reported_as_not_run_after_an_interrupt() {
+    let results = stopped_commands(&[SLOW, ("c2", "later", "{}")], false).await;
+    assert_eq!(results[1].tool_call_id, "c2");
+    assert_eq!(results[1].status, ToolStatus::Rejected);
+    let text = results[1].content.as_deref().unwrap();
+    assert!(text.contains("was not run") && !text.contains("unknown whether"));
 }
 
 #[tokio::test]
