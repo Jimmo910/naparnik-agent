@@ -732,38 +732,40 @@ mod tests {
         session.mcp.shutdown().await;
     }
 
-    async fn slow_server(tmp: &tempfile::TempDir) -> (Session, Context, OAuthMcpServer) {
-        let root = tmp.path().canonicalize().unwrap();
-        let mut ctx = Context::fixture(&root, "https://example.invalid", "fake-key").unwrap();
-        let site = OAuthMcpServer::start(OAuthScript::default()).await.unwrap();
+    async fn slow_server(
+        tmp: &tempfile::TempDir,
+    ) -> anyhow::Result<(Session, Context, OAuthMcpServer)> {
+        let root = tmp.path().canonicalize()?;
+        let mut ctx = Context::fixture(&root, "https://example.invalid", "fake-key")?;
+        let site = OAuthMcpServer::start(OAuthScript::default()).await?;
         let user = ctx.dirs.user_config_file();
-        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&ctx.dirs.config)?;
         let settings = format!(
             "[mcp_servers.t]\nurl = \"{}\"\nstartup_timeout_sec = 60\n",
             site.url
         );
-        std::fs::write(&user, settings).unwrap();
-        ctx.reload().unwrap();
+        std::fs::write(&user, settings)?;
+        ctx.reload()?;
         ctx.config.settings.workmate.home = Some(root.join("user"));
-        let session = session_of(&ctx).await.unwrap();
+        let session = session_of(&ctx).await?;
         // The user signs in in a terminal; then the server is slow.
-        let terminal = crate::mcp::spawn(&ctx).await.unwrap();
+        let terminal = crate::mcp::spawn(&ctx).await?;
         let opened = |address: &str| {
             let address = address.to_owned();
             drop(tokio::spawn(async move { browse(&address).await }));
         };
         let signed_in = terminal.sign_in("t", opened, std::future::pending()).await;
-        assert!(signed_in.unwrap().connected.is_ok());
+        assert!(signed_in.is_ok_and(|login| login.connected.is_ok()));
         terminal.shutdown().await;
         site.script(|script| script.answers = Answers::Stalled);
-        (session, ctx, site)
+        Ok((session, ctx, site))
     }
 
     /// `/mcp` connects a server that takes its time: the requests after it are answered meanwhile.
     #[tokio::test]
     async fn a_server_that_connects_slowly_holds_up_no_other_request() {
         let tmp = tempfile::tempdir().unwrap();
-        let (session, ctx, site) = slow_server(&tmp).await;
+        let (session, ctx, site) = slow_server(&tmp).await.unwrap();
         let (requests, request_rx) = unbounded_channel();
         let (reply_tx, mut replies) = unbounded_channel();
         let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
@@ -795,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_are_answered_while_a_logout_waits() {
         let tmp = tempfile::tempdir().unwrap();
-        let (session, ctx, site) = slow_server(&tmp).await;
+        let (session, ctx, site) = slow_server(&tmp).await.unwrap();
         let (requests, request_rx) = unbounded_channel();
         let (reply_tx, mut replies) = unbounded_channel();
         let host = tokio::spawn(Host::new(&ctx, &session).serve(request_rx, reply_tx));
@@ -847,7 +849,7 @@ mod tests {
     #[tokio::test]
     async fn a_logout_waiting_for_the_file_lock_outlives_the_host() {
         let tmp = tempfile::tempdir().unwrap();
-        let (session, ctx, _site) = slow_server(&tmp).await;
+        let (session, ctx, _site) = slow_server(&tmp).await.unwrap();
         let record = std::fs::read_dir(ctx.dirs.mcp_auth_dir())
             .unwrap()
             .map(|file| file.unwrap().path())
