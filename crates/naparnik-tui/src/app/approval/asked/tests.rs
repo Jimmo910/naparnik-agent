@@ -208,6 +208,38 @@ fn a_plan_goes_back_with_what_to_change() {
 }
 
 #[test]
+fn a_long_revision_request_stays_editable_and_keeps_the_hidden_prefix() {
+    let mut ui = Ui::settled(plan("1. x"), 24);
+    assert!(ui.press(KeyCode::Tab).is_empty());
+    let paste = AppInput::Paste("界".repeat(2000));
+    assert!(ui.app.handle(paste).is_empty());
+    ui.screen();
+    assert!(ui.press(KeyCode::Backspace).is_empty());
+    let comment = Some("界".repeat(1999));
+    let fx = ui.press(KeyCode::Enter);
+    assert_eq!(fx.last(), Some(&op(Decision::Deny { comment })));
+}
+
+#[test]
+fn an_unchanged_plan_is_rendered_once_across_ticks_and_frames() {
+    use crate::markdown::WORK;
+
+    WORK.with(|work| work.set(0));
+    let mut ui = Ui::settled(plan("# Title\n\n- first\n- second"), 24);
+    let initial = WORK.with(std::cell::Cell::get);
+    assert!(initial > 0);
+    for _ in 0..10 {
+        ui.at += crate::terminal::TICK;
+        ui.app.handle(AppInput::Tick(ui.at));
+        ui.screen();
+    }
+    assert_eq!(WORK.with(std::cell::Cell::get), initial);
+    let approval = ui.app.approval.as_ref().unwrap();
+    approval.dialog(WIDTH / 2, ui.app.theme, 20);
+    assert!(WORK.with(std::cell::Cell::get) > initial);
+}
+
+#[test]
 fn a_long_plan_scrolls_and_may_be_answered_from_any_place() {
     let steps: Vec<String> = (1..=60).map(|n| format!("- шаг{n:02}")).collect();
     let mut ui = Ui::settled(plan(&steps.join("\n")), 30);

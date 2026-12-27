@@ -1639,6 +1639,39 @@ fn deny_with_a_comment_sends_the_comment() {
 }
 
 #[test]
+fn a_long_comment_can_be_edited_and_sent_in_a_small_window() {
+    let mut app = asking(8);
+    app.handle(AppInput::Resize(80, 24));
+    settle(&mut app);
+    assert!(key(&mut app, KeyCode::Tab).is_empty());
+    let pasted = format!("{}z", "ю".repeat(1999));
+    assert!(app.handle(AppInput::Paste(pasted)).is_empty());
+    let shown = screen(&app, 80, 12);
+    assert!(shown.contains("…ю") && shown.contains("юz▏"), "{shown}");
+    assert!(key(&mut app, KeyCode::Backspace).is_empty());
+    let deny = format!(r#"{{"type":"deny","comment":"{}"}}"#, "ю".repeat(1999));
+    assert_eq!(answer(&mut app, KeyCode::Enter), [approval_op(8, &deny)]);
+}
+
+#[test]
+fn a_clipped_comment_can_be_shortened_or_left_but_never_grants_permission() {
+    let mut app = asking(8);
+    settle(&mut app);
+    key(&mut app, KeyCode::Tab);
+    app.handle(AppInput::Paste("abc".into()));
+    app.handle(AppInput::Resize(80, 5));
+    assert!(key(&mut app, KeyCode::Backspace).is_empty());
+    let field = |app: &App| app.approval.as_ref().unwrap().comment.clone();
+    assert_eq!(field(&app).as_deref(), Some("ab"));
+    assert!(answer(&mut app, KeyCode::Esc).is_empty());
+    assert_eq!(field(&app), None);
+    for code in [KeyCode::Enter, KeyCode::Char('a'), KeyCode::Char('y')] {
+        assert!(answer(&mut app, code).is_empty());
+    }
+    assert!(app.approval.is_some());
+}
+
+#[test]
 fn typed_ahead_text_stays_in_the_input_and_does_not_answer() {
     let mut app = app(80);
     ev(&mut app, Event::TurnStarted);

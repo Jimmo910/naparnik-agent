@@ -10,7 +10,7 @@ use naparnik_core::tool::ToolOutcome;
 use naparnik_core::workmate::Invocation;
 use naparnik_mcp::{McpManager, McpServerState};
 use naparnik_testkit::mcp::McpScript;
-use naparnik_testkit::oauth::{OAuthMcpServer, OAuthScript};
+use naparnik_testkit::oauth::{Answers, OAuthMcpServer, OAuthScript};
 use rmcp::model::{Prompt, PromptArgument, Resource};
 use sign_in::{echo, prepare, server, sign_in, start};
 
@@ -54,6 +54,40 @@ async fn disconnected(site: &OAuthMcpServer, dir: &Path) -> McpManager {
     .unwrap();
     assert_eq!(manager.status()[0].state, McpServerState::Running);
     manager
+}
+
+#[tokio::test]
+async fn a_failed_http_restart_is_retried_by_mcp_or_the_next_call() {
+    for by_command in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = OAuthMcpServer::start(OAuthScript {
+            protected: &["resources/read"],
+            ..OAuthScript::default()
+        })
+        .await
+        .unwrap();
+        let session = disconnected(&site, tmp.path()).await;
+        site.script(|s| s.answers = Answers::Broken(503, "busy".to_owned()));
+        for _ in 0..=naparnik_mcp::MAX_RESTARTS {
+            let failed = echo(&session).await;
+            assert_eq!(failed.status, ToolOutcome::Error);
+            assert!(failed.text.contains("The call was not sent"));
+            let shown = failed.display.unwrap();
+            assert!(shown.contains("demo") && shown.contains("/mcp"), "{shown}");
+            assert!(shown.contains("при следующем вызове"), "{shown}");
+            assert!(session.status()[0].state.describe().ends_with("/mcp"));
+        }
+
+        site.script(|s| s.answers = Answers::Normally);
+        if by_command {
+            session.pick_up_sign_ins().await;
+            assert_eq!(session.status()[0].state, McpServerState::Running);
+        }
+        assert_eq!(echo(&session).await.status, ToolOutcome::Ok);
+        assert_eq!(session.status()[0].state, McpServerState::Running);
+        let log = site.log.lines();
+        assert_eq!(log.iter().filter(|s| *s == "call echo").count(), 1);
+    }
 }
 
 #[tokio::test]

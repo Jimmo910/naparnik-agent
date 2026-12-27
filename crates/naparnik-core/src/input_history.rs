@@ -5,7 +5,7 @@
 //! file (0600). A line that looks like it holds a secret, or starts with a space, is not kept.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,10 @@ use crate::session::create_private_dir;
 
 /// Most lines kept.
 pub const MAX_ENTRIES: usize = 1000;
+/// Larger messages stay in the interactive history of this run only.
+pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
+/// Includes JSON escapes and record separators.
+const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Credential variables of the sandbox's list that have none of its endings, and `Pwd` of a
 /// connection string.
 const SECRET_NAMES: [&str; 5] = [
@@ -26,8 +30,7 @@ const SECRET_NAMES: [&str; 5] = [
     "SECRET_KEY_BASE",
     "PWD",
 ];
-/// Another process writes for milliseconds; after this many tries 10 ms apart the line is lost
-/// rather than the terminal frozen.
+/// Give another instance this many tries 10 ms apart before skipping the line.
 const LOCK_TRIES: u32 = 100;
 const DAY_SECONDS: u64 = 86_400;
 
@@ -138,7 +141,11 @@ impl InputHistory {
 
     /// Adds `text` (a repeat of the newest line only renews it).
     pub fn add(&self, text: &str) -> io::Result<()> {
-        if text.trim().is_empty() || text.starts_with(' ') || self.holds_secret(text) {
+        if text.len() > MAX_ENTRY_BYTES
+            || text.trim().is_empty()
+            || text.starts_with(' ')
+            || self.holds_secret(text)
+        {
             return Ok(());
         }
         let dir = self.file.parent().unwrap_or(Path::new("."));
@@ -150,15 +157,23 @@ impl InputHistory {
             at: self.now(),
             text: text.to_owned(),
         });
-        let extra = entries.len().saturating_sub(MAX_ENTRIES);
-        entries.drain(..extra);
         // Created readable by the user only; the rename replaces the old file as a whole.
         let mut new = tempfile::Builder::new()
             .prefix(".history.")
             .tempfile_in(dir)?;
-        for entry in &entries {
-            serde_json::to_writer(&mut new, entry)?;
-            new.write_all(b"\n")?;
+        let mut remaining = MAX_FILE_BYTES;
+        let mut records = Vec::new();
+        for entry in entries.iter().rev().take(MAX_ENTRIES) {
+            let mut record = serde_json::to_vec(entry)?;
+            record.push(b'\n');
+            if record.len() > remaining {
+                break;
+            }
+            remaining -= record.len();
+            records.push(record);
+        }
+        for record in records.iter().rev() {
+            new.write_all(record)?;
         }
         new.as_file().sync_all()?;
         new.persist(&self.file).map_err(|e| e.error)?;
@@ -173,21 +188,34 @@ impl InputHistory {
 
     /// The lines of the file not older than `keep_days`; a damaged line is skipped.
     fn entries(&self) -> io::Result<Vec<Entry>> {
-        let bytes = match std::fs::read(&self.file) {
-            Ok(bytes) => bytes,
+        let mut file = match File::open(&self.file) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
+        // Older files can be larger. Read one extra byte to find the first complete record.
+        let limit = MAX_FILE_BYTES as u64 + 1;
+        let start = file.metadata()?.len().saturating_sub(limit);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
         let keep = u64::from(self.keep_days) * DAY_SECONDS;
         let oldest = match keep {
             0 => 0,
             keep => self.now().saturating_sub(keep),
         };
-        Ok(bytes
-            .split(|&b| b == b'\n')
+        let mut records = bytes.split(|&b| b == b'\n');
+        if bytes.len() > MAX_FILE_BYTES {
+            records.next();
+        }
+        let mut entries: Vec<_> = records
+            .rev()
             .filter_map(|line| serde_json::from_slice::<Entry>(line).ok())
-            .filter(|entry| entry.at >= oldest)
-            .collect())
+            .filter(|entry| entry.at >= oldest && entry.text.len() <= MAX_ENTRY_BYTES)
+            .take(MAX_ENTRIES)
+            .collect();
+        entries.reverse();
+        Ok(entries)
     }
 
     fn holds_secret(&self, text: &str) -> bool {
@@ -339,6 +367,38 @@ mod tests {
         assert_eq!(lines.len(), MAX_ENTRIES);
         assert_eq!(lines[0], "1");
         assert_eq!(lines[MAX_ENTRIES - 1], "ещё");
+    }
+
+    #[test]
+    fn a_large_paste_is_skipped_instead_of_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = history(tmp.path(), 30, day_100);
+        let boundary = "я".repeat(32 * 1024);
+        h.add(&boundary).unwrap();
+        h.add(&"x".repeat(1024 * 1024)).unwrap();
+        assert_eq!(h.load().unwrap(), [boundary]);
+    }
+
+    #[test]
+    fn the_file_keeps_whole_recent_entries_within_the_byte_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = history(tmp.path(), 30, day_100);
+        h.add("old").unwrap();
+        let entry = Entry {
+            at: 100 * DAY_SECONDS,
+            text: "\n".repeat(60 * 1024),
+        };
+        let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        let count = MAX_FILE_BYTES / line.len();
+        std::fs::write(h.file(), line.repeat(count + 2)).unwrap();
+        assert_eq!(h.load().unwrap().len(), count);
+        // Escaped newlines count twice on disk. The last record displaces another old one.
+        let newest = format!("z{}", entry.text);
+        h.add(&newest).unwrap();
+        let kept = h.load().unwrap();
+        assert_eq!(kept.len(), count);
+        assert_eq!(kept.last(), Some(&newest));
+        assert!(std::fs::metadata(h.file()).unwrap().len() <= MAX_FILE_BYTES as u64);
     }
 
     #[test]
