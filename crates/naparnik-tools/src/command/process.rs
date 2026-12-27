@@ -438,6 +438,7 @@ fn configure(
     command
         .envs(git_env::plain_paths(env_vars(), cfg!(windows)))
         .envs(go_cache)
+        .env(naparnik_core::tool::CHILD_COMMAND_VAR, "1")
         .current_dir(req.cwd)
         .stdin(stdin)
         .stdout(Stdio::from(stdout))
@@ -772,6 +773,24 @@ mod tests {
         assert_eq!(
             norm(&found.to_string_lossy()),
             "c:/proj/node_modules/.bin/eslint.cmd"
+        );
+    }
+
+    #[test]
+    fn child_marker_is_set_after_scrubbing_and_launcher_settings() {
+        let marker = "NAPARNIK_CHILD_COMMAND";
+        let req = Request {
+            scrub_env: &[marker],
+            launcher_env: &[(marker.to_owned(), OsString::from("override"))],
+            ..request(Program::Shell("echo test"))
+        };
+        let (_, writer) = io::pipe().unwrap();
+        let mut cmd = Command::new("unused");
+        configure(&mut cmd, &req, &writer).unwrap();
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .any(|(k, v)| k == marker && v == Some(std::ffi::OsStr::new("1")))
         );
     }
 

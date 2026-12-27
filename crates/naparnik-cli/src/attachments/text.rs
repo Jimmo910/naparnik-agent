@@ -1,5 +1,27 @@
 use naparnik_api::AttachmentStatus;
 
+pub(crate) const CHILD_COMMAND: &str = "В дочерней команде Напарника нельзя загружать вложения или давать согласие на загрузку. Запустите Напарник самостоятельно.";
+pub(crate) const COMMAND: &str =
+    "Согласие на загрузку вложений для этого ключа API и адреса сервиса";
+pub(crate) const CONSENT: &str = "Разрешить загрузку вложений для этого ключа API";
+pub(crate) const FORGET: &str = "Отозвать согласие на загрузку вложений";
+pub(crate) const STATUS: &str = "Проверить, сохранено ли согласие на загрузку вложений";
+pub(crate) const ATTACH: &str = "Прикрепить файл к задаче. Повторите для каждого файла (до 10)";
+pub(crate) const GRANTED: &str = "Согласие сохранено для этого ключа API и адреса сервиса.";
+pub(crate) const NOT_GRANTED: &str = "Согласие не сохранено для этого ключа API и адреса сервиса.";
+pub(crate) const UNCHANGED: &str = "Отмена. Согласие не изменилось.";
+pub(crate) const EXEC_CONSENT: &str = "Ничего не отправлено. Чтобы разрешить загрузку, выполните в терминале naparnik attachments consent.";
+pub(crate) const EXEC_OUTSIDE: &str =
+    "Файл вне проекта. Для отправки нужно отдельное разрешение. Воспользуйтесь /attach в диалоге.";
+pub(crate) const EXEC_ASK: &str =
+    "Для чтения файла нужно разрешение. Воспользуйтесь /attach в диалоге.";
+
+pub(crate) fn buffered(summary: &str, count: usize) -> String {
+    format!(
+        "{summary}\nПрограмма пропустила следующие строки ввода ({count}). Отправить этот вопрос с файлами?"
+    )
+}
+
 pub(crate) const NO_FILES: &str = "Вложений нет.";
 pub(crate) const NEXT: &str = "К следующему вопросу";
 pub(crate) const KNOWN: &str = "Загрузки этой сессии";

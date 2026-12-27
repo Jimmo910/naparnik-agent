@@ -104,6 +104,12 @@ impl State {
             return Err(failure(ErrorKind::Decode, text::inaccessible(&name)));
         }
         self.files.remember(index, &uploaded);
+        // A forced signal exit does not drain the engine's final notices.
+        if self.config.non_interactive {
+            self.emit(Event::Notice {
+                message: text::accepted(&uploaded.filename),
+            });
+        }
         if !matches!(
             uploaded.status,
             AttachmentStatus::Ready | AttachmentStatus::Failed

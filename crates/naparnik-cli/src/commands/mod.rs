@@ -50,6 +50,17 @@ async fn dialogue(
 /// returns the exit code. `since` gets the presses of Ctrl+C since the command has ended, if the copy had
 /// to be looked at after that.
 pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result<u8> {
+    if SystemEnv::is_child_command()
+        && (matches!(&cli.command, Some(Command::Exec(args)) if !args.attach.is_empty())
+            || matches!(
+                &cli.command,
+                Some(Command::Attachments(
+                    crate::cli::AttachmentsCommand::Consent
+                ))
+            ))
+    {
+        anyhow::bail!(crate::attachments::text::CHILD_COMMAND);
+    }
     // Before the copy: making it takes over Ctrl+C, and then nothing would end the wait for a
     // prompt from stdin.
     let task = match &cli.command {
@@ -162,6 +173,9 @@ async fn run_command(
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
         Some(Command::Doctor { offline: false }) => Box::pin(doctor(&cli)).await,
         Some(Command::Exec(args)) => exec::run(&cli, args, task, termination).await,
+        Some(Command::Attachments(action)) => {
+            repl::attachments(&Context::load(&cli)?, *action).await
+        }
         Some(Command::Mcp(command)) => Box::pin(mcp(&cli, command)).await,
         Some(Command::Sandbox(SandboxCommand::Clean { path })) => {
             sandbox::clean(&cli, path.as_deref())

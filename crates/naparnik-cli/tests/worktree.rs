@@ -228,6 +228,22 @@ fn an_untrusted_project_is_not_trusted_in_its_copy_and_no_work_leaves_no_copy() 
     place.server.verify();
 }
 
+#[test]
+fn a_relative_attachment_never_selects_the_committed_version_in_the_copy() {
+    let place = Place::new();
+    let project = place.project();
+    let path = project.join("form.pdf");
+    std::fs::write(&path, b"%PDF-1.7\nstartxref\n1\n%%EOF").unwrap();
+    git(&project, &["add", "form.pdf"]);
+    git(&project, &["commit", "-qm", "form"]);
+    std::fs::write(&path, b"%PDF-1.7\nupdated\nstartxref\n1\n%%EOF").unwrap();
+    let result = place.exec(&["--worktree", "fix", "--attach", "form.pdf", "Сверь"]);
+    let error = stderr(&result, 1);
+    assert!(error.contains("form.pdf"), "{error}");
+    assert!(!error.contains("naparnik attachments consent"), "{error}");
+    assert!(place.server.received().is_empty());
+}
+
 /// Standard input is empty here: the refusal comes before anything is made for the copy.
 #[test]
 fn the_prompt_from_stdin_is_read_before_the_copy_is_made() {
