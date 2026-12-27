@@ -18,7 +18,7 @@ use super::*;
 const UNKNOWN: &str = "20260101T000000Z-aaaaaa";
 
 fn user(text: &str) -> Event {
-    Event::UserMessage { text: text.into() }
+    Event::user(text.into())
 }
 
 fn answer(text: &str, tool_calls: Vec<ToolCallInfo>) -> Event {
@@ -239,6 +239,24 @@ async fn a_session_with_a_torn_state_loads_and_warns_after_more_events() {
     })
     .await;
     server.verify();
+}
+
+#[test]
+fn replay_shows_attachment_names_and_sizes_without_adding_them_to_input() {
+    let place = Place::new();
+    let question: Event = serde_json::from_value(json!({
+        "type":"user_message", "text":"question", "attachments":[{
+            "uuid":"00000000-0000-4000-8000-000000000b49",
+            "filename":"chart.png", "size_bytes":12345, "kind":"image"
+        }]
+    }))
+    .unwrap();
+    let id = place.save(&place.project(), "https://example.invalid", &[question]);
+    let journal = read_journal(&place.journal(&id)).unwrap();
+    assert_eq!(journal.user_messages(), ["question"]);
+    let updates = replay(&journal, &place.project(), MAX_HISTORY);
+    let displayed = updates[0].to_string();
+    assert!(displayed.contains("chart.png") && displayed.contains("12345"));
 }
 
 #[test]

@@ -14,11 +14,12 @@
 
 mod text;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use naparnik_api::{
-    ApiError, ConversationMessage, FinishReason, MessageAssembler, OutgoingContent,
+    ApiError, AttachmentRef, ConversationMessage, FinishReason, MessageAssembler, OutgoingContent,
     OutgoingMessage, Packet, Role, StreamEvent, ToolCallChunk, ToolContent, ToolStatus,
 };
 
@@ -29,7 +30,8 @@ use crate::session::UnconfirmedCall;
 /// A message in flight and what has arrived of the answer to it.
 pub(super) struct Sent {
     pub(super) message: OutgoingMessage,
-    committed: bool,
+    pub(super) committed: bool,
+    saved_files: HashMap<String, Vec<AttachmentRef>>,
     /// Start of this batch in the branch's list of unconfirmed results.
     batch_start: Option<usize>,
     /// The last message that arrived whole in this stream: an echo, a result, an answer.
@@ -47,6 +49,7 @@ impl Sent {
         Self {
             message,
             committed: false,
+            saved_files: HashMap::new(),
             batch_start: None,
             arrived: None,
             finished: false,
@@ -130,7 +133,14 @@ impl Sent {
     fn is_saved_as(&self, saved: &ConversationMessage) -> bool {
         match &self.message.content {
             OutgoingContent::Text(text) => {
-                saved.role == "user" && saved.user_text() == Some(text.as_str())
+                saved.role == "user"
+                    && saved.user_text() == Some(text.as_str())
+                    && saved.parent_uuid == self.message.parent_uuid
+                    && self
+                        .saved_files
+                        .get(&saved.uuid)
+                        .map_or(&[][..], Vec::as_slice)
+                        == self.message.attachments()
             }
             OutgoingContent::ToolResults(results) => {
                 is_result(saved) && results.iter().any(|sent| answers_same_call(saved, sent))
@@ -179,7 +189,11 @@ impl Sent {
     fn missed<'a>(&self, saved: &'a [ConversationMessage]) -> Option<Vec<&'a ConversationMessage>> {
         let mut missed = Vec::new();
         let mut last = if let Some(uuid) = &self.arrived {
-            saved.iter().find(|m| &m.uuid == uuid)?
+            let saved = saved.iter().find(|m| &m.uuid == uuid)?;
+            if saved.role == "user" && !self.is_saved_as(saved) {
+                return None;
+            }
+            saved
         } else {
             let own = self.own(saved)?;
             missed.push(own);
@@ -207,7 +221,11 @@ impl Sent {
         Some(
             missed
                 .into_iter()
-                .flat_map(|m| assembler.feed(&finished_packet(m)))
+                .flat_map(|m| {
+                    let mut packet = finished_packet(m);
+                    packet.attachments = self.saved_files.get(&m.uuid).cloned();
+                    assembler.feed(&packet)
+                })
                 .collect(),
         )
     }
@@ -231,6 +249,9 @@ impl State {
         if sent.message.role == Role::Tool {
             sent.batch_start = Some(self.commit_results());
         } else {
+            if !sent.message.attachments().is_empty() {
+                self.confirm_files();
+            }
             self.preamble_due = false;
             self.refresh_note = None;
             self.prefix_taken();
@@ -280,10 +301,26 @@ impl State {
         }
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
-        let saved = async move { backend.get_conversation(&conversation).await };
+        let saved = async move {
+            if let Some(client) = backend.attachment_client() {
+                let history = client.get_conversation(&conversation).await?;
+                let files = history
+                    .messages
+                    .iter()
+                    .filter_map(|m| Some((m.uuid.clone(), history.attachments(&m.uuid)?.to_vec())))
+                    .collect();
+                Ok::<_, ApiError>((history.messages, files))
+            } else {
+                Ok((
+                    backend.get_conversation(&conversation).await?,
+                    HashMap::new(),
+                ))
+            }
+        };
         // The stream is gone. Interrupting the lookup leaves unconfirmed results
         // for the same bounded closing as any other interrupted turn.
-        let saved = self.race_answer(saved, sent).await?.unwrap_or_default();
+        let (saved, files) = self.race_answer(saved, sent).await?.unwrap_or_default();
+        sent.saved_files = files;
         let Some(events) = sent.missed_events(&saved) else {
             self.without_answer(sent, &saved);
             return Err(error.into());

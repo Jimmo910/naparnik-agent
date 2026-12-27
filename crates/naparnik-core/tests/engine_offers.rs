@@ -183,7 +183,7 @@ async fn resources_go_behind_the_message_that_names_them() {
     h.input("see @srv:a");
     let events = h.turn().await;
     let text = "see @srv:a".to_owned();
-    assert!(events.contains(&Event::UserMessage { text }), "{events:?}");
+    assert!(events.contains(&Event::user(text)), "{events:?}");
     let message = "resource 1".to_owned();
     assert!(events.contains(&Event::Notice { message }), "{events:?}");
     // The text of a server for its prompt names nothing.
@@ -246,7 +246,7 @@ async fn the_pasted_text_of_a_message_names_no_resource() {
     h.input("see @srv:pasted");
     let events = h.turn().await;
     let text = "see @srv:pasted".to_owned();
-    assert!(events.contains(&Event::UserMessage { text }), "{events:?}");
+    assert!(events.contains(&Event::user(text)), "{events:?}");
     h.send(typed("why @srv:b\n"));
     h.send(Op::Btw {
         text: "why @srv:b @srv:pasted".to_owned(),

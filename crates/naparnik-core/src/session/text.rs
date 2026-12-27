@@ -2,6 +2,10 @@
 
 use crate::display::sanitize;
 
+pub(super) fn attachment_label(name: &str, size: u64) -> String {
+    format!("[{name} · {size} Б] ")
+}
+
 pub(crate) const CMD_RENAME_ARGS: &str = "<название>";
 pub(crate) const CMD_RENAME: &str = "назвать сессию";
 pub(crate) const RENAME_USAGE: &str = "Укажите: /rename <название>";

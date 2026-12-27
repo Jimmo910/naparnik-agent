@@ -53,6 +53,7 @@
 mod added_dirs;
 mod agent_answers;
 mod attach;
+mod attachments;
 mod btw;
 mod client_call;
 mod closing;
@@ -105,6 +106,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
+pub use attachments::{AttachmentDraft, CheckedAttachment};
 use client_call::{Edit, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
@@ -294,6 +296,7 @@ pub struct EngineHandle {
     pub policy: tokio::sync::watch::Receiver<PermissionPolicy>,
     /// What the user types during a turn; see [`crate::queue`].
     pub queue: MessageQueue,
+    attachments: attachments::Inbox,
 }
 
 /// Entry point; see the module docs.
@@ -324,6 +327,8 @@ impl Engine {
         let live = host.policy_changes();
         let steer = steer::Steer::default();
         let queue = steer.queue.clone();
+        let files = attachments::Files::default();
+        let attachments = files.inbox.clone();
         let state = State {
             backend,
             tools,
@@ -360,6 +365,7 @@ impl Engine {
             reported: diagnostics::Reported::default(),
             closing: false,
             steer,
+            files,
             kept: HashSet::new(),
             informed: tokio::task::JoinSet::new(),
             shutdown: false,
@@ -372,6 +378,7 @@ impl Engine {
             skill_tools,
             policy: live,
             queue,
+            attachments,
         }
     }
 }
@@ -514,6 +521,7 @@ struct State {
     closing: bool,
     /// The user's messages for the running turn.
     steer: steer::Steer,
+    files: attachments::Files,
     /// Files whose content before this turn is kept ([`rewind`]).
     kept: HashSet<PathBuf>,
     /// Hooks nothing waits for.
@@ -557,6 +565,7 @@ impl State {
                     continue;
                 }
                 Op::UserInput { text } => self.turn(text).await,
+                Op::SubmitAttachments => self.attachment_turn().await,
                 Op::UserCommand { command } => self.user_command(&command).await,
                 // Nothing is running: stale answers and interrupts are ignored.
                 Op::Approval { .. } | Op::Interrupt | Op::FinishAgents => {}
@@ -567,6 +576,7 @@ impl State {
                 Op::Compact { instruction } => self.compact(&instruction).await,
                 Op::SetMode { mode } => self.change_mode(mode),
                 Op::NewConversation => {
+                    self.files.inbox.clear_returned();
                     self.config.resume = None;
                     self.forget_conversation();
                 }
@@ -684,6 +694,10 @@ impl State {
                 true
             }
             Some(Op::Interrupt) => true,
+            Some(Op::SubmitAttachments) => {
+                self.refuse_busy_draft();
+                false
+            }
             Some(Op::BudgetRead(budget)) => {
                 self.budget_read(budget);
                 false
@@ -738,6 +752,7 @@ impl State {
         match self.budget_gate().await {
             Ok(Gate::Go) => {}
             Ok(Gate::Refused(message)) => {
+                self.return_draft();
                 self.emit(Event::Error {
                     kind: ErrorKind::BudgetExceeded,
                     message,
@@ -745,15 +760,13 @@ impl State {
                 return;
             }
             Ok(Gate::Declined) | Err(_) => {
+                self.return_draft();
                 self.emit(Event::TurnInterrupted);
                 return;
             }
         }
         // Only a turn that passed the budget gate is the user's message: the recap and the turn
         // count of the journal leave out inputs that were never sent.
-        self.emit(Event::UserMessage {
-            text: input.clone(),
-        });
         let cancel = CancellationToken::new();
         let mut stats = TurnStats::default();
         let result = match self.run_turn(&input, &cancel, &mut stats).await {
@@ -763,6 +776,7 @@ impl State {
         };
         cancel.cancel();
         self.server.reset();
+        self.return_draft();
         self.steer.put_back();
         self.turn_ended(&result).await;
         match result {
@@ -792,25 +806,13 @@ impl State {
         self.keep_partial_results();
     }
 
-    /// Ends the turn's [`State::partial`]: results of calls that are still pending (their send
-    /// failed) move into [`Pending::done`], the rest are dropped.
-    fn keep_partial_results(&mut self) {
-        let partial = std::mem::take(&mut self.partial);
-        if let Some(pending) = &mut self.pending {
-            for (call_id, content) in partial {
-                if pending.calls.iter().any(|c| c.id == call_id) {
-                    pending.done.insert(call_id, content);
-                }
-            }
-        }
-    }
-
     async fn run_turn(
         &mut self,
         input: &str,
         cancel: &CancellationToken,
         stats: &mut TurnStats,
     ) -> Result<(), Stop> {
+        self.prepare_question(input).await?;
         let conversation = self.start_with(input).await?;
         let result = self.call_rounds(&conversation, cancel, stats).await;
         self.leave_if_gone(result)
@@ -927,20 +929,7 @@ impl State {
         sent: &mut recover::Sent,
         interruptible: bool,
     ) -> Result<(), Stop> {
-        let send = send_with_retry(
-            Arc::clone(&self.backend),
-            Arc::clone(&self.config.sleep),
-            conversation.to_owned(),
-            &sent.message,
-        );
-        let mut stream = if interruptible {
-            let send = self.started.clone().sending(&sent.message, send);
-            self.race_answer(send, sent)
-                .await?
-                .inspect_err(|e| self.check_approval_refusal(sent, e))?
-        } else {
-            self.while_closing(send).await?
-        };
+        let mut stream = self.open_stream(conversation, sent, interruptible).await?;
         // A closing deadline can drop this future at the next await. Commit on successful
         // headers so the next input cannot resend the results, even without an echo.
         // Accepted server tools can also keep running without a first event.
@@ -953,6 +942,9 @@ impl State {
             } else {
                 self.while_closing(stream.next()).await
             };
+            if sent.needs_echo() && !sent.confirmed_by(&item) {
+                return self.unconfirmed(conversation, sent, item).await;
+            }
             match item {
                 None => {
                     self.commit_message(sent);
@@ -996,12 +988,18 @@ impl State {
                     })
                     .unwrap_or_default();
                 let ok = status.as_deref().is_none_or(|s| s == "ok");
-                self.server_renamed(ok, &name, content.as_deref(), structured_content.as_deref());
+                let summary = self.server_result(
+                    ok,
+                    &call_id,
+                    &name,
+                    content.as_deref(),
+                    structured_content.as_deref(),
+                );
                 self.leaf = Some(uuid);
                 self.pending = None;
                 self.sync_state();
                 self.emit(Event::ServerToolResult {
-                    summary: server_tools::result_summary(&name, content.as_deref()),
+                    summary,
                     call_id,
                     name,
                     status: if ok {

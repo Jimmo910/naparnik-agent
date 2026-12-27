@@ -5,7 +5,6 @@ use naparnik_api::{OutgoingMessage, ToolContent, ToolStatus};
 use super::{State, Stop};
 use crate::model_text;
 use crate::prompts::typed_words;
-use crate::protocol::Event;
 use crate::queue::{self, Message, MessageQueue};
 use crate::session::UnconfirmedCall;
 
@@ -99,6 +98,11 @@ impl State {
         let tools = self.race(registry.current_tools()).await?;
         let parent = self.leaf.clone();
         let message = OutgoingMessage::user(parent.clone(), content, tools);
+        let message = if note.is_none() {
+            message.with_attachments(self.files.references())
+        } else {
+            message
+        };
         let result = self.exchange(conversation, message, None).await;
         let unanswered = match &result {
             Err(Stop::Api(_)) => true,
@@ -117,7 +121,7 @@ impl State {
         self.steer.refused.clear();
         for message in std::mem::take(&mut self.steer.taken) {
             let text = message.text;
-            self.emit(Event::UserMessage { text });
+            self.user_message(text, Vec::new());
         }
     }
 }

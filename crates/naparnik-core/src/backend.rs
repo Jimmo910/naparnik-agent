@@ -11,6 +11,12 @@ use naparnik_api::{
 /// What the engine needs from the Naparnik API.
 #[async_trait]
 pub trait Backend: Send + Sync {
+    /// The same client and key as the conversation. A backend without file support
+    /// can still process ordinary messages.
+    fn attachment_client(&self) -> Option<Client> {
+        None
+    }
+
     /// Creates a conversation; returns its uuid.
     async fn create_conversation(&self, params: &ConversationParams) -> Result<String, ApiError>;
 
@@ -50,6 +56,10 @@ pub trait Backend: Send + Sync {
 
 #[async_trait]
 impl Backend for Client {
+    fn attachment_client(&self) -> Option<Client> {
+        Some(self.clone())
+    }
+
     async fn create_conversation(&self, params: &ConversationParams) -> Result<String, ApiError> {
         Ok(Client::create_conversation(self, params).await?.uuid)
     }

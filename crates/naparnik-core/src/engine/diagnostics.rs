@@ -178,7 +178,7 @@ impl State {
         let mut sent = Sent::new(message);
         let result = match closing {
             Some(note) => self.send_closing(conversation, &mut sent, note).await,
-            None => self.send_and_read(conversation, &mut sent, true).await,
+            None => self.deliver(conversation, &mut sent).await,
         };
         self.finish_delivery(&sent);
         let unsure = self.reported.unsure.take();

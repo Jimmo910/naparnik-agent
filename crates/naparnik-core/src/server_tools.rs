@@ -8,6 +8,8 @@
 //! of the text. Unknown tool names are shown as they are.
 
 pub(crate) mod decision;
+mod resource;
+pub(crate) use resource::{resource_tool, resource_uuid};
 
 use serde_json::Value;
 
@@ -101,6 +103,9 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
 /// results and the first titles; ITS document - its name and the lines returned; web page - its
 /// size and first line. Anything else, or a shape that does not match: the first line of the text.
 pub fn result_summary(name: &str, content: Option<&str>) -> String {
+    if resource_tool(name) {
+        return String::new();
+    }
     let Some(content) = content.filter(|c| !c.trim().is_empty()) else {
         return String::new();
     };

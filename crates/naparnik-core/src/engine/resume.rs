@@ -42,6 +42,7 @@ pub struct ResumeState {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResumeContext {
+    files: super::attachments::FileHistory,
     done: HashMap<String, ToolContent>,
     uncertain: HashSet<String>,
     arguments: HashMap<String, String>,
@@ -117,6 +118,7 @@ impl ResumeState {
             .map_or(0, |i| i + 1);
         let current = &records[start..];
         resume.restore_context(current);
+        resume.context.files = super::attachments::FileHistory::restore(journal);
         if !resume.pending_calls.is_empty() {
             resume.restore_results(records);
         }
@@ -335,6 +337,7 @@ impl State {
             }),
             _ => None,
         };
+        self.files.history = resume.context.files;
         self.conversation = Some(resume.conversation_uuid);
         self.leaf = resume.leaf_uuid;
         self.steer.refused = resume.context.refused;

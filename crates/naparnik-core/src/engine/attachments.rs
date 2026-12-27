@@ -1,0 +1,302 @@
+//! Explicit, single-message submissions. Only a wake-up crosses the op channel.
+
+mod delivery;
+mod text;
+mod upload;
+
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use naparnik_api::{ApiError, Attachment, AttachmentRef, ErrorKind};
+
+use super::{EngineHandle, State, Stop};
+use crate::permissions::PermissionPolicy;
+use crate::protocol::{AttachmentMeta, Event, Op};
+use crate::session::{Journal, JournalRecord};
+
+type Open = dyn Fn(&PermissionPolicy) -> Option<Cursor<Arc<[u8]>>> + Send + Sync;
+
+/// A checked snapshot. Recheck the selection and consent in the reader
+/// immediately before use. A refusal returns None, never a path or an I/O error.
+pub struct CheckedAttachment {
+    filename: String,
+    size: u64,
+    open: Arc<Open>,
+    owner: Weak<Mutex<Slot>>,
+    uploaded: Option<Attachment>,
+}
+
+impl CheckedAttachment {
+    pub fn new(
+        filename: &str,
+        size: u64,
+        open: impl Fn(&PermissionPolicy) -> Option<Cursor<Arc<[u8]>>> + Send + Sync + 'static,
+    ) -> Self {
+        let name = filename.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = match name.as_bytes() {
+            [letter, b':', ..] if letter.is_ascii_alphabetic() => &name[2..],
+            _ => name,
+        };
+        Self {
+            filename: name.to_owned(),
+            size,
+            open: Arc::new(open),
+            owner: Weak::new(),
+            uploaded: None,
+        }
+    }
+
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.size
+    }
+
+    pub fn uploaded(&self) -> Option<&Attachment> {
+        self.uploaded.as_ref()
+    }
+}
+
+/// Kept outside Op, Event and the journal, including on failure.
+pub struct AttachmentDraft {
+    pub text: String,
+    pub files: Vec<CheckedAttachment>,
+}
+
+impl AttachmentDraft {
+    pub fn new(text: String, files: Vec<CheckedAttachment>) -> Self {
+        Self { text, files }
+    }
+
+    fn metadata(&self) -> Vec<AttachmentMeta> {
+        let mut files = Vec::<AttachmentMeta>::new();
+        for file in self.files.iter().filter_map(CheckedAttachment::uploaded) {
+            if !files.iter().any(|f| f.uuid == file.uuid) {
+                files.push(AttachmentMeta {
+                    uuid: file.uuid.clone(),
+                    filename: file.filename.clone(),
+                    size_bytes: file.size_bytes,
+                    kind: file.kind,
+                });
+            }
+        }
+        files
+    }
+}
+
+impl std::fmt::Debug for AttachmentDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentDraft")
+            .field("count", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+enum Slot {
+    #[default]
+    Empty,
+    Pending(AttachmentDraft),
+    Sending,
+    Returned(AttachmentDraft),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Inbox(Arc<Mutex<Slot>>);
+
+impl Inbox {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin(&self) -> Option<AttachmentDraft> {
+        let mut slot = self.lock();
+        if matches!(*slot, Slot::Pending(_))
+            && let Slot::Pending(draft) = std::mem::replace(&mut *slot, Slot::Sending)
+        {
+            return Some(draft);
+        }
+        None
+    }
+
+    pub(super) fn clear_returned(&self) {
+        let mut slot = self.lock();
+        if matches!(*slot, Slot::Returned(_)) {
+            *slot = Slot::Empty;
+        }
+    }
+}
+
+impl EngineHandle {
+    /// Call only between turns, after checking the full selection and obtaining consent.
+    /// A busy inbox or closed engine returns the submitted draft immediately.
+    pub fn submit_attachments(&self, mut draft: AttachmentDraft) -> Result<(), AttachmentDraft> {
+        let mut slot = self.attachments.lock();
+        if !matches!(*slot, Slot::Empty) || self.ops.send(Op::SubmitAttachments).is_err() {
+            return Err(draft);
+        }
+        let owner = Arc::downgrade(&self.attachments.0);
+        for file in &mut draft.files {
+            if !file.owner.ptr_eq(&owner) {
+                // A different engine may use another service or key.
+                file.uploaded = None;
+                file.owner = owner.clone();
+            }
+        }
+        *slot = Slot::Pending(draft);
+        Ok(())
+    }
+
+    /// A retry is always a new explicit submission.
+    pub fn take_attachment_draft(&self) -> Option<AttachmentDraft> {
+        let mut slot = self.attachments.lock();
+        if matches!(*slot, Slot::Returned(_))
+            && let Slot::Returned(draft) = std::mem::take(&mut *slot)
+        {
+            return Some(draft);
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Files {
+    pub(super) inbox: Inbox,
+    draft: Option<AttachmentDraft>,
+    pub(super) history: FileHistory,
+}
+
+impl Files {
+    pub(super) fn pending(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub(super) fn references(&self) -> Vec<AttachmentRef> {
+        self.draft
+            .iter()
+            .flat_map(AttachmentDraft::metadata)
+            .map(|file| AttachmentRef { uuid: file.uuid })
+            .collect()
+    }
+}
+
+/// Message numbers count all user events, including the ones later rewound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FileHistory {
+    next: usize,
+    marks: Vec<(usize, String, String)>,
+}
+
+impl FileHistory {
+    pub(super) fn restore(journal: &Journal) -> Self {
+        let mut history = Self::default();
+        let mut conversation = None;
+        for record in &journal.records {
+            match record {
+                JournalRecord::Event {
+                    event: Event::ConversationStarted { conversation_uuid },
+                    ..
+                } => conversation = Some(conversation_uuid.clone()),
+                JournalRecord::Event {
+                    event: Event::UserMessage { attachments, .. },
+                    ..
+                } => history.add(conversation.as_deref(), attachments),
+                JournalRecord::Op {
+                    op: Op::NewConversation,
+                    ..
+                } => conversation = None,
+                JournalRecord::Op {
+                    op: Op::Rewind(request),
+                    ..
+                } if request.to.is_some() => {
+                    history.rewind(request.message);
+                    conversation = request
+                        .to
+                        .as_ref()
+                        .and_then(crate::rewind::Place::conversation);
+                }
+                _ => {}
+            }
+        }
+        history
+    }
+
+    fn add(&mut self, conversation: Option<&str>, files: &[AttachmentMeta]) {
+        if let Some(chat) = conversation {
+            for file in files {
+                self.marks
+                    .push((self.next, chat.to_owned(), file.uuid.clone()));
+            }
+        }
+        self.next += 1;
+    }
+
+    pub(super) fn rewind(&mut self, message: usize) {
+        self.marks.retain(|(n, _, _)| *n < message);
+    }
+
+    pub(super) fn contains(&self, conversation: Option<&str>, id: &str) -> bool {
+        self.marks
+            .iter()
+            .any(|(_, chat, file)| Some(chat.as_str()) == conversation && file == id)
+    }
+}
+
+impl State {
+    pub(super) async fn attachment_turn(&mut self) {
+        if let Some(draft) = self.files.inbox.begin() {
+            let input = draft.text.clone();
+            self.files.draft = Some(draft);
+            self.turn(input).await;
+        }
+    }
+
+    pub(super) fn refuse_busy_draft(&self) {
+        if let Some(draft) = self.files.inbox.begin() {
+            *self.files.inbox.lock() = Slot::Returned(draft);
+            self.warn(text::BUSY.to_owned());
+        }
+    }
+
+    pub(super) fn return_draft(&mut self) {
+        if let Some(draft) = self.files.draft.take() {
+            let uploaded = draft.metadata();
+            *self.files.inbox.lock() = Slot::Returned(draft);
+            self.emit(Event::Notice {
+                message: text::returned(&uploaded),
+            });
+        }
+    }
+
+    pub(super) fn user_message(&mut self, text: String, attachments: Vec<AttachmentMeta>) {
+        self.files
+            .history
+            .add(self.conversation.as_deref(), &attachments);
+        self.emit(Event::UserMessage { text, attachments });
+    }
+
+    pub(super) fn confirm_files(&mut self) {
+        if let Some(draft) = self.files.draft.take() {
+            *self.files.inbox.lock() = Slot::Empty;
+            let files = draft.metadata();
+            self.user_message(draft.text, files);
+            if let Some(conversation) = self.conversation.clone() {
+                self.rewind_point(&conversation);
+            }
+        }
+    }
+}
+
+fn failure(kind: ErrorKind, message: String) -> Stop {
+    Stop::Api(ApiError::AttachmentMessage { kind, message })
+}
+
+fn valid_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
