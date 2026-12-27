@@ -36,6 +36,14 @@ impl Decisions {
         }
         let listed =
             self.configured.auto_accept.iter().any(|n| n == name) || self.session.contains(name);
+        self.listed(listed)
+    }
+
+    pub(crate) fn resource(&self, attached: bool) -> Decision {
+        self.listed(attached && !self.configured.always_ask)
+    }
+
+    fn listed(&self, listed: bool) -> Decision {
         let limit = self.configured.max_auto_accept_in_row;
         if listed && self.in_row < limit {
             return Decision::AcceptListed;

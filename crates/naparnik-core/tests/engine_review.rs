@@ -118,7 +118,7 @@ async fn a_message_typed_during_a_review_does_not_allow_edits() {
     h.engine.queue.push(Queued::Message("исправь".to_owned()));
     h.input(&message);
     let events = h.turn().await;
-    let told = |e: &Event| matches!(e, Event::UserMessage { text } if text == "исправь");
+    let told = |e: &Event| matches!(e, Event::UserMessage { text, .. } if text == "исправь");
     assert!(events.iter().any(told));
     let refused = |call| result(call, ToolStatus::Rejected, Some(REFUSED));
     let results = vec![

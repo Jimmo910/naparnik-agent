@@ -17,6 +17,8 @@ use crate::session::UnconfirmedCall;
 use crate::text::restored_calls_dropped;
 
 /// The answer to a request of a conversation says that there is no such conversation.
+/// Attachment requests and ambiguous 404s are handled in attachments::delivery
+/// before this check. Only conversation failures may reach replacement.
 pub(super) fn is_gone(error: &ApiError) -> bool {
     error.status() == Some(404) && error.kind() == ErrorKind::NotFound
 }
@@ -62,13 +64,17 @@ impl State {
             other => other?,
         };
         self.restore_dirs().await?;
-        self.rewind_point(&conversation);
+        if !self.files.pending() {
+            self.rewind_point(&conversation);
+        }
         let typed = self.steer.typed_in(input);
         let added = self.behind_message(input, &typed).await?;
         match self.send_hooked(&conversation, input, None, &added).await {
             Err(Stop::Api(e)) if replaceable && is_gone(&e) => {
                 conversation = self.replace_conversation().await?;
-                self.rewind_point(&conversation);
+                if !self.files.pending() {
+                    self.rewind_point(&conversation);
+                }
                 self.send_hooked(&conversation, input, None, &added).await?;
             }
             other => other?,
