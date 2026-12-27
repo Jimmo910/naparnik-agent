@@ -186,7 +186,7 @@ fn task_tabs_have_a_visible_mark_that_counts_towards_the_width() {
 
 #[test]
 fn task_rows_are_built_once_for_each_width_and_theme() {
-    let mut rows = preview::TaskRows::default();
+    let mut rows = preview::PromptRows::default();
     let plain = Theme {
         no_color: true,
         ..Theme::default()

@@ -61,7 +61,7 @@ pub fn render_markdown(text: &str, width: u16, opts: RenderOptions) -> Vec<Line<
 #[cfg(test)]
 thread_local! {
     /// Test hook: bytes of source parsed, rendered or highlighted on this thread.
-    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `bytes` of source parsed, rendered or highlighted (for the tests; nothing otherwise).

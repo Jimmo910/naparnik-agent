@@ -12,11 +12,24 @@ use crate::text;
 
 /// A paste of more lines than this is folded.
 const PASTE_LINES: usize = 10;
-/// So is one of more characters, however few its lines: the field lays out its whole text for every frame.
+/// So is one of more characters, however few its lines.
 const PASTE_CHARS: usize = 2000;
 /// A burst of fewer characters is typing: two keys can come as fast. The shortest mention, `@a:b`,
 /// has as many.
 pub(crate) const MIN_BURST_CHARS: usize = 4;
+
+fn paste_label(pasted: &str, pastes: &mut u32) -> Option<String> {
+    let (lines, chars) = (pasted.lines().count(), pasted.chars().count());
+    if lines <= PASTE_LINES && chars <= PASTE_CHARS {
+        return None;
+    }
+    *pastes += 1;
+    Some(if lines > PASTE_LINES {
+        text::paste_label(*pastes, lines)
+    } else {
+        text::long_paste_label(*pastes, chars)
+    })
+}
 
 impl InputState {
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing
@@ -48,38 +61,32 @@ impl InputState {
 
     /// Puts `messages` sent from this field back into it, in front of the draft there is. What was
     /// pasted stays so, and a message the history of this run does not know (`History::sent`) counts
-    /// as pasted; a folded paste comes in full: its label stands for nothing in a new text.
+    /// as pasted. Rebuild labels from the full text, including the draft's pastes.
     pub(crate) fn bring_back(&mut self, messages: &[String]) {
         let mut fields: Vec<Editor> = messages.iter().map(|m| self.history.sent(m)).collect();
         if !self.is_empty() {
             fields.push(self.editor.clone());
         }
+        let mut pastes = self.pastes;
         self.change_text(|editor| {
             editor.clear();
             for (at, field) in fields.iter().enumerate() {
                 if at > 0 {
                     editor.insert(BETWEEN);
                 }
-                editor.append(field);
+                editor.append(field, |text| paste_label(text, &mut pastes));
             }
         });
+        self.pastes = pastes;
     }
 
     /// `start..end` was just pasted. Folds it if it is big.
     pub(super) fn pasted(&mut self, start: usize, end: usize) {
         self.editor.mark_pasted(start, end);
         let pasted = self.editor.expanded_range(start, end);
-        let (lines, chars) = (pasted.lines().count(), pasted.chars().count());
-        if lines <= PASTE_LINES && chars <= PASTE_CHARS {
-            return;
+        if let Some(label) = paste_label(&pasted, &mut self.pastes) {
+            self.editor.fold(start, end, &label);
         }
-        self.pastes += 1;
-        let label = if lines > PASTE_LINES {
-            text::paste_label(self.pastes, lines)
-        } else {
-            text::long_paste_label(self.pastes, chars)
-        };
-        self.editor.fold(start, end, &label);
     }
 
     /// A key is about to be applied; `burst`: it came right after the one before, as the keys of
