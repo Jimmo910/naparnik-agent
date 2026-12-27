@@ -264,26 +264,33 @@ async fn compact() {
 #[tokio::test]
 async fn context_tokens() {
     let server = MockServer::start();
-    server
-        .expect_request(
-            Expectation::get(&path(&format!(
-                "/conversations/{C}/context_tokens?branch=latest"
-            )))
-            .respond(MockResponse::json(
-                200,
-                &json!({"token_count": 6313, "max_context_length": 384000}),
-            )),
+    let endpoint = path(&format!("/conversations/{C}/context_tokens"));
+    let message = "00000000-0000-4000-8000-000000000a02";
+    let count = |n| {
+        MockResponse::json(
+            200,
+            &json!({"token_count": n, "max_context_length": 384000}),
         )
+    };
+    server
+        .expect_request(Expectation::get(&endpoint).respond(count(6313)))
+        .expect_request(Expectation::get(&endpoint).respond(count(6313)))
         .expect_request(
-            Expectation::get(&path(&format!("/conversations/{C}/context_tokens"))).respond(
-                MockResponse::api_error(404, "resource_not_found", json!("Not found")),
-            ),
-        );
+            Expectation::get(&format!("{endpoint}?branch={message}")).respond(count(42)),
+        )
+        .expect_request(Expectation::get(&endpoint).respond(MockResponse::api_error(
+            404,
+            "resource_not_found",
+            json!("No count"),
+        )));
     let (client, _) = client(&server);
-    let t = client.context_tokens(C, Some("latest")).await.unwrap();
+    let t = client.context_tokens(C, None).await.unwrap();
     assert_eq!((t.token_count, t.max_context_length), (6313, 384000));
+    assert_eq!(client.context_tokens(C, Some("latest")).await.unwrap(), t);
+    let branch = client.context_tokens(C, Some(message)).await.unwrap();
+    assert_eq!(branch.token_count, 42);
     let err = client.context_tokens(C, None).await.unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(err.status(), Some(404));
     server.verify();
 }
 

@@ -280,19 +280,19 @@ async fn a_crashed_server_is_restarted_once_on_the_next_call() {
 
     let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
     assert_eq!(out.status, ToolOutcome::Error);
+    assert!(f.log("t").iter().any(|line| line == "call crash"));
     // The model gets English; the screen (the display) shows Russian.
     assert!(
         out.text.starts_with("MCP server t: is not available"),
         "{}",
         out.text
     );
-    assert!(
-        out.display
-            .as_deref()
-            .is_some_and(|d| d.starts_with("сервер MCP t: недоступен")),
-        "{:?}",
-        out.display
-    );
+    assert!(out.text.contains("unknown"), "{}", out.text);
+    assert!(!out.text.contains("the call was not made"), "{}", out.text);
+    let screen = out.display.as_deref().unwrap();
+    assert!(screen.starts_with("сервер MCP t: недоступен"), "{screen}");
+    assert!(screen.contains("неизвестно"), "{screen}");
+    assert!(!screen.contains("вызов не выполнен"), "{screen}");
     assert_eq!(manager.status()[0].state, McpServerState::Crashed);
 
     let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
@@ -301,6 +301,118 @@ async fn a_crashed_server_is_restarted_once_on_the_next_call() {
     assert_ne!(second_pid, first_pid);
     assert_eq!(manager.status()[0].state, McpServerState::Running);
     assert_eq!(manager.status()[0].pid, Some(second_pid));
+    manager.shutdown().await;
+}
+
+/// The sleeper keeps stdout open after the server exits, even on Windows where it has no stdin.
+#[tokio::test]
+async fn a_timeout_after_a_crash_restarts_the_server_on_the_next_call() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let f = Fixture::new();
+    let mut config = f.server("t", &[]);
+    config.tool_timeout = Duration::from_secs(1);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    let first = manager.status()[0].pid.unwrap();
+    let out = call(&manager, &f.ctx(), "mcp__t__sleeper", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let sleeper: u32 = out.text.parse().unwrap();
+    assert!(alive(sleeper));
+
+    let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert!(out.text.contains("unknown"), "{}", out.text);
+    assert!(out.display.as_deref().unwrap().contains("неизвестно"));
+    assert_eq!(manager.status()[0].state, McpServerState::Crashed);
+    let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let second: u32 = out.text.parse().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(manager.status()[0].pid, Some(second));
+    wait_until("the sleeper is gone", || !alive(sleeper)).await;
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_timeouts_report_the_lost_calls_and_allow_interrupting_a_probe() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let f = Fixture::new();
+    let mut config = f.server("t", &[]);
+    config.tool_timeout = Duration::from_secs(1);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    let ctx = f.ctx();
+    let interrupt = f.ctx();
+    // On Unix the sleeper keeps both pipes open, so the pings wait for replies.
+    let out = call(&manager, &ctx, "mcp__t__sleeper", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let sleeper = out.text.parse().unwrap();
+    let crash = async {
+        wait_until("both calls reached the server", || {
+            f.log("t").iter().filter(|s| *s == "call slow").count() == 2
+        })
+        .await;
+        call(&manager, &ctx, "mcp__t__crash", json!({})).await
+    };
+    let cancel = async {
+        // After the call deadline, halfway through the two-second ping.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        interrupt.cancel.cancel();
+    };
+    let (slow, interrupted, crash, ()) = tokio::join!(
+        call(&manager, &ctx, "mcp__t__slow", json!({"seconds": 30})),
+        call(&manager, &interrupt, "mcp__t__slow", json!({"seconds": 30})),
+        crash,
+        cancel,
+    );
+    for out in [slow, crash] {
+        assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+        assert!(out.text.contains("unknown"), "{}", out.text);
+        assert!(out.display.unwrap().contains("неизвестно"));
+    }
+    assert_eq!(
+        interrupted.status,
+        ToolOutcome::Error,
+        "{}",
+        interrupted.text
+    );
+    assert!(interrupted.text.contains("interrupted by the user"));
+    assert_eq!(manager.status()[0].state, McpServerState::Crashed);
+    wait_until("the sleeper is gone", || !alive(sleeper)).await;
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_behind_an_exited_launcher_survives_a_slow_call() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let f = Fixture::new();
+    // Save stdin before the shell redirects it for the background command.
+    let args = ["-c", r#"exec 3<&0; "$1" <&3 &"#, "sh", SERVER_EXE];
+    let mut config = command_server("t", "sh", &args, BTreeMap::new());
+    config.tool_timeout = Duration::from_secs(1);
+    let manager = McpManager::start(&servers(vec![config]), f.options(false, &[])).await;
+    let launcher = manager.status()[0].pid.unwrap();
+    wait_until("the launcher exited", || !alive(launcher)).await;
+    let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    let server: u32 = out.text.parse().unwrap();
+    assert_ne!(server, launcher);
+    let slow = call(&manager, &f.ctx(), "mcp__t__slow", json!({"seconds": 30})).await;
+    assert_eq!(slow.status, ToolOutcome::Timeout, "{}", slow.text);
+    assert!(!slow.text.contains("unknown"), "{}", slow.text);
+    // The guard still owns the group. Its leader must hold the PID until cleanup.
+    assert_eq!(process_state(launcher), Some('Z'));
+    assert_eq!(manager.status()[0].state, McpServerState::Running);
+    let out = call(&manager, &f.ctx(), "mcp__t__pid", json!({})).await;
+    assert_eq!(out.status, ToolOutcome::Ok, "{}", out.text);
+    assert_eq!(out.text.parse::<u32>().unwrap(), server);
+    assert_eq!(manager.status()[0].pid, Some(launcher));
     manager.shutdown().await;
 }
 
@@ -435,26 +547,27 @@ async fn a_server_that_fails_to_start_gives_one_warning() {
 
 /// Whether `pid` is a running process (a zombie counts as gone). Linux reads `/proc`; macOS has
 /// none and asks `ps` for the state letters (`Z`: zombie; no line: no such process).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| state != "Z" && state != "X"),
-        Err(_) => false,
-    }
+    process_state(pid).is_some_and(|state| !matches!(state, 'Z' | 'X'))
+}
+
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn alive(pid: u32) -> bool {
+fn process_state(pid: u32) -> Option<char> {
     let out = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .unwrap();
-    let state = String::from_utf8_lossy(&out.stdout);
-    let state = state.trim();
-    !state.is_empty() && !state.starts_with('Z')
+    String::from_utf8_lossy(&out.stdout)
+        .trim_start()
+        .chars()
+        .next()
 }
 
 #[cfg(windows)]
@@ -648,15 +761,21 @@ async fn a_server_that_keeps_crashing_is_restarted_at_most_three_times() {
     let f = Fixture::new();
     let manager =
         McpManager::start(&servers(vec![f.server("t", &[])]), f.options(false, &[])).await;
-    let mut last = String::new();
-    for _ in 0..6 {
+    for attempt in 1..=6 {
         let out = call(&manager, &f.ctx(), "mcp__t__crash", json!({})).await;
         assert_eq!(out.status, ToolOutcome::Error, "{}", out.text);
-        last = out.text;
+        if attempt >= 4 {
+            assert!(out.text.contains("after 3 restarts"), "{}", out.text);
+        }
+        if attempt <= 4 {
+            assert!(out.text.contains("unknown"), "{}", out.text);
+        } else {
+            assert!(out.text.contains("the call was not made"), "{}", out.text);
+            assert!(out.display.unwrap().contains("вызов не выполнен"));
+        }
     }
     let starts = f.log("t").iter().filter(|l| *l == "start").count();
     assert_eq!(starts, 4, "{:?}", f.log("t"));
-    assert!(last.contains("after 3 restarts"), "{last}");
     let state = manager.status()[0].state.clone();
     assert!(
         matches!(&state, McpServerState::Failed(e) if e.contains("после 3 перезапусков")),
