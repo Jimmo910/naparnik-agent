@@ -1,12 +1,11 @@
 use std::future::pending;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
 use naparnik_api::{Attachment, AttachmentStatus, Client, ErrorKind};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{State, Stop, failure, text, valid_uuid};
+use super::{Snapshot, State, Stop, failure, text, valid_uuid};
 use crate::engine::ToolQuestion;
 use crate::protocol::{ApprovalKind, Event};
 
@@ -47,6 +46,11 @@ impl State {
             return Err(failure(ErrorKind::Validation, text::COUNT.to_owned()));
         }
         let client = self.file_client()?;
+        // The budget question can outlive consent or the original selection.
+        // Recheck the entire set before putting even one file on the service.
+        for index in 0..total {
+            self.open_snapshot(index).await?;
+        }
         for index in 0..total {
             self.prepare_file(&client, index, total).await?;
         }
@@ -59,15 +63,26 @@ impl State {
             .ok_or_else(|| failure(ErrorKind::Other, text::UNAVAILABLE.to_owned()))
     }
 
+    async fn open_snapshot(&mut self, index: usize) -> Result<Snapshot, Stop> {
+        let file = self.files.file(index)?;
+        let name = file.filename.clone();
+        let open = Arc::clone(&file.open);
+        let policy = self.policy.clone();
+        let read = tokio::task::spawn_blocking(move || open(&policy));
+        self.race(read)
+            .await?
+            .map_err(|_| failure(ErrorKind::Validation, text::recheck(&name)))?
+            .map_err(|reason| failure(ErrorKind::Validation, reason))
+    }
+
     async fn prepare_file(
         &mut self,
         client: &Client,
         index: usize,
         total: usize,
     ) -> Result<(), Stop> {
-        let Some(file) = self.files.draft.as_ref().and_then(|d| d.files.get(index)) else {
-            return Err(failure(ErrorKind::Validation, text::COUNT.to_owned()));
-        };
+        let reader = self.open_snapshot(index).await?;
+        let file = self.files.file(index)?;
         let name = file.filename.clone();
         let size = file.size_bytes();
         let progress = Progress {
@@ -80,15 +95,6 @@ impl State {
             .uploaded()
             .filter(|f| f.status != AttachmentStatus::Failed)
             .cloned();
-        let open = Arc::clone(&file.open);
-        let policy = self.policy.clone();
-        let read = tokio::task::spawn_blocking(move || open(&policy));
-        let reader = self
-            .race(read)
-            .await?
-            .ok()
-            .flatten()
-            .ok_or_else(|| failure(ErrorKind::Validation, text::recheck(&name)))?;
         let mut uploaded = if let Some(file) = previous {
             file
         } else {
@@ -118,7 +124,7 @@ impl State {
         &mut self,
         client: &Client,
         name: &str,
-        reader: Cursor<Arc<[u8]>>,
+        reader: Snapshot,
         progress: Progress,
     ) -> Result<Attachment, Stop> {
         progress.report(name, 0, false);
@@ -134,14 +140,12 @@ impl State {
         match self.race(request).await? {
             Ok(file) => Ok(file),
             Err(error) => {
-                if error.error.status() == Some(429) {
-                    let delay = error.retry_after.unwrap_or(POLL);
-                    self.race((self.config.sleep)(delay)).await?;
-                }
-                Err(failure(
-                    error.error.kind(),
-                    text::refused(name, &error.error),
-                ))
+                let reason = if error.error.status() == Some(429) {
+                    text::rate_limit(name, error.retry_after.unwrap_or(POLL).as_secs())
+                } else {
+                    text::refused(name, &error.error)
+                };
+                Err(failure(error.error.kind(), reason))
             }
         }
     }
@@ -194,6 +198,13 @@ impl State {
 }
 
 impl super::Files {
+    fn file(&self, index: usize) -> Result<&super::UploadFile, Stop> {
+        self.draft
+            .as_ref()
+            .and_then(|d| d.files.get(index))
+            .ok_or_else(|| failure(ErrorKind::Validation, text::COUNT.to_owned()))
+    }
+
     pub(super) fn remember(&mut self, index: usize, file: &Attachment) {
         if let Some(entry) = self.draft.as_mut().and_then(|d| d.files.get_mut(index)) {
             entry.uploaded = Some(file.clone());

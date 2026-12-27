@@ -14,11 +14,12 @@ use crate::permissions::PermissionPolicy;
 use crate::protocol::{AttachmentMeta, Event, Op};
 use crate::session::{Journal, JournalRecord};
 
-type Open = dyn Fn(&PermissionPolicy) -> Option<Cursor<Arc<[u8]>>> + Send + Sync;
+type Snapshot = Cursor<Arc<[u8]>>;
+type Open = dyn Fn(&PermissionPolicy) -> Result<Snapshot, String> + Send + Sync;
 
-/// A checked snapshot. Recheck the selection and consent in the reader
-/// immediately before use. A refusal returns None, never a path or an I/O error.
-pub struct CheckedAttachment {
+/// The reader rechecks access and consent for a checked snapshot. Return only
+/// a safe user-facing refusal, never a local path or a raw I/O error.
+pub struct UploadFile {
     filename: String,
     size: u64,
     open: Arc<Open>,
@@ -26,11 +27,11 @@ pub struct CheckedAttachment {
     uploaded: Option<Attachment>,
 }
 
-impl CheckedAttachment {
+impl UploadFile {
     pub fn new(
         filename: &str,
         size: u64,
-        open: impl Fn(&PermissionPolicy) -> Option<Cursor<Arc<[u8]>>> + Send + Sync + 'static,
+        open: impl Fn(&PermissionPolicy) -> Result<Snapshot, String> + Send + Sync + 'static,
     ) -> Self {
         let name = filename.rsplit(['/', '\\']).next().unwrap_or_default();
         let name = match name.as_bytes() {
@@ -62,17 +63,17 @@ impl CheckedAttachment {
 /// Kept outside Op, Event and the journal, including on failure.
 pub struct AttachmentDraft {
     pub text: String,
-    pub files: Vec<CheckedAttachment>,
+    pub files: Vec<UploadFile>,
 }
 
 impl AttachmentDraft {
-    pub fn new(text: String, files: Vec<CheckedAttachment>) -> Self {
+    pub fn new(text: String, files: Vec<UploadFile>) -> Self {
         Self { text, files }
     }
 
     fn metadata(&self) -> Vec<AttachmentMeta> {
         let mut files = Vec::<AttachmentMeta>::new();
-        for file in self.files.iter().filter_map(CheckedAttachment::uploaded) {
+        for file in self.files.iter().filter_map(UploadFile::uploaded) {
             if !files.iter().any(|f| f.uuid == file.uuid) {
                 files.push(AttachmentMeta {
                     uuid: file.uuid.clone(),
@@ -165,10 +166,18 @@ impl EngineHandle {
 pub(super) struct Files {
     pub(super) inbox: Inbox,
     draft: Option<AttachmentDraft>,
+    uncertain: bool,
     pub(super) history: FileHistory,
 }
 
 impl Files {
+    pub(super) fn new(history: FileHistory) -> Self {
+        Self {
+            history,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.draft.is_some()
     }
@@ -237,6 +246,10 @@ impl FileHistory {
         self.marks.retain(|(n, _, _)| *n < message);
     }
 
+    pub(super) fn has_files(&self, conversation: &str) -> bool {
+        self.marks.iter().any(|(_, chat, _)| chat == conversation)
+    }
+
     pub(super) fn contains(&self, conversation: Option<&str>, id: &str) -> bool {
         self.marks
             .iter()
@@ -249,6 +262,7 @@ impl State {
         if let Some(draft) = self.files.inbox.begin() {
             let input = draft.text.clone();
             self.files.draft = Some(draft);
+            self.files.uncertain = false;
             self.turn(input).await;
         }
     }
@@ -265,7 +279,7 @@ impl State {
             let uploaded = draft.metadata();
             *self.files.inbox.lock() = Slot::Returned(draft);
             self.emit(Event::Notice {
-                message: text::returned(&uploaded),
+                message: text::returned(&uploaded, self.files.uncertain),
             });
         }
     }

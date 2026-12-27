@@ -352,19 +352,31 @@ async fn four_minutes_of_processing_require_an_explicit_answer() {
 
 #[tokio::test]
 async fn an_explicit_retry_reuses_only_ready_files_and_rechecks_access() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let server = MockServer::start();
     upload(&server, "ready");
     let mut both = draft(ASK, &[NAME]);
+    // Consent is still present at preflight, but withdrawn during the first upload.
+    let allowed = AtomicBool::new(true);
     both.files
-        .push(CheckedAttachment::new("withdrawn.pdf", 1, |_| None));
+        .push(UploadFile::new("withdrawn.pdf", 1, move |_| {
+            if allowed.swap(false, Ordering::Relaxed) {
+                Ok(std::io::Cursor::new(Arc::from([1u8])))
+            } else {
+                Err("Consent withdrawn".to_owned())
+            }
+        }));
     let mut engine = start(&server, common::config());
     engine.submit_attachments(both).unwrap();
     assert!(matches!(
         turn(&mut engine).await.last(),
-        Some(Event::Error { .. })
+        Some(Event::Error { message, .. }) if message.contains("Consent withdrawn")
     ));
     let mut returned = engine.take_attachment_draft().unwrap();
     assert_eq!(returned.files.len(), 2);
+    assert_eq!(returned.files[0].uploaded().unwrap().uuid, FILE);
+    assert!(returned.files[1].uploaded().is_none());
     returned.files.pop();
     create(&server);
     send(&server, answer(echo(FILE, None), "u"));

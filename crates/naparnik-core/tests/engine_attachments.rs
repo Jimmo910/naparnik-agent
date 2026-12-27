@@ -4,17 +4,19 @@
 
 mod common;
 
+#[path = "attachments/access.rs"]
+mod access;
 #[path = "attachments/branches.rs"]
 mod branches;
+#[path = "attachments/delivery.rs"]
+mod delivery;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use naparnik_api::{ApiKey, ClientBuilder};
 use naparnik_core::config::PermissionMode;
-use naparnik_core::engine::{
-    AttachmentDraft, CheckedAttachment, Engine, EngineConfig, EngineHandle,
-};
+use naparnik_core::engine::{AttachmentDraft, Engine, EngineConfig, EngineHandle, UploadFile};
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::session::{JournalWriter, SessionMeta, markdown, read_journal, recap};
 use naparnik_core::tool::ToolRegistry;
@@ -97,10 +99,10 @@ fn start(server: &MockServer, mut config: EngineConfig) -> EngineHandle {
     )
 }
 
-fn snapshot(name: &str, data: Vec<u8>) -> CheckedAttachment {
+fn snapshot(name: &str, data: Vec<u8>) -> UploadFile {
     let bytes: Arc<[u8]> = data.into();
-    CheckedAttachment::new(name, bytes.len() as u64, move |_| {
-        Some(std::io::Cursor::new(Arc::clone(&bytes)))
+    UploadFile::new(name, bytes.len() as u64, move |_| {
+        Ok(std::io::Cursor::new(Arc::clone(&bytes)))
     })
 }
 
@@ -501,6 +503,7 @@ async fn after_a_cut_parent_text_and_files_must_all_match() {
             confirmed
         );
         assert_eq!(engine.take_attachment_draft().is_none(), confirmed);
+        assert_eq!(delivery::uncertain(&events), !confirmed);
         assert!(matches!(events.last(), Some(Event::Error { .. })));
         server.verify();
     }
@@ -523,6 +526,7 @@ async fn a_mismatched_echo_cannot_grant_permission_or_confirm_delivery() {
         e,
         Event::UserMessage { .. } | Event::AssistantMessage { .. }
     )));
+    assert!(delivery::uncertain(&events));
     assert!(engine.take_attachment_draft().is_some());
     server.verify();
 }

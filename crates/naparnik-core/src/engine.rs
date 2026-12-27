@@ -77,8 +77,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use naparnik_api::{
-    ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, EventStream,
-    OutgoingMessage, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
+    ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, SleepFn,
+    StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -106,7 +106,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
-pub use attachments::{AttachmentDraft, CheckedAttachment};
+pub use attachments::{AttachmentDraft, UploadFile};
 use client_call::{Edit, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
@@ -192,6 +192,8 @@ pub struct EngineConfig {
     /// the saved pending calls are closed first, the preamble is due with
     /// [`crate::model_text::RESUMED_NOTE`], and the read tracker is emptied.
     pub resume: Option<ResumeState>,
+    /// A journal can continue after /new without a conversation to resume.
+    file_history: attachments::FileHistory,
     /// Automatic compaction (`[compact]` of the settings).
     pub compact: CompactSettings,
     /// Warning and stop thresholds of the key's limits (`[budget]` of the settings).
@@ -241,6 +243,7 @@ impl EngineConfig {
             journal: None,
             backups: None,
             resume: None,
+            file_history: attachments::FileHistory::default(),
             compact: defaults.compact,
             budget: defaults.budget,
             ignore_budget: false,
@@ -327,7 +330,7 @@ impl Engine {
         let live = host.policy_changes();
         let steer = steer::Steer::default();
         let queue = steer.queue.clone();
-        let files = attachments::Files::default();
+        let files = attachments::Files::new(config.take_file_history());
         let attachments = files.inbox.clone();
         let state = State {
             backend,
@@ -1303,7 +1306,11 @@ impl State {
             // The server may have compacted already: refresh as after a compaction.
             self.after_compaction();
         }
-        let status = answer??;
+        let answer = answer?;
+        if answer.as_ref().is_err_and(gone::is_gone) && self.files.history.has_files(conversation) {
+            self.confirm_missing_chat(conversation, true).await?;
+        }
+        let status = answer?;
         self.after_compaction();
         let status = match status {
             naparnik_api::CompactStatus::Finished => "compact_finished".to_owned(),
@@ -1313,22 +1320,6 @@ impl State {
         let limited = status == "compact_limited";
         self.emit(Event::Compacted { status });
         Ok(limited)
-    }
-}
-
-/// `send`, repeated once after [`CONFLICT_RETRY_DELAY`] when the server answers 409 `conflict`.
-async fn send_with_retry(
-    backend: Arc<dyn Backend>,
-    sleep: SleepFn,
-    conversation: String,
-    message: &OutgoingMessage,
-) -> Result<EventStream, ApiError> {
-    match backend.send(&conversation, message).await {
-        Err(e) if e.kind() == ErrorKind::Conflict => {
-            sleep(CONFLICT_RETRY_DELAY).await;
-            backend.send(&conversation, message).await
-        }
-        other => other,
     }
 }
 

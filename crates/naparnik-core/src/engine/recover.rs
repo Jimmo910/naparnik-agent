@@ -139,7 +139,6 @@ impl Sent {
             OutgoingContent::Text(text) => {
                 saved.role == "user"
                     && saved.user_text() == Some(text.as_str())
-                    && saved.parent_uuid == self.message.parent_uuid
                     && self.saved_attachments(&saved.uuid) == self.message.attachments()
             }
             OutgoingContent::ToolResults(results) => {
@@ -189,15 +188,9 @@ impl Sent {
     fn missed<'a>(&self, saved: &'a [ConversationMessage]) -> Option<Vec<&'a ConversationMessage>> {
         let mut missed = Vec::new();
         let mut last = if let Some(uuid) = &self.arrived {
-            let saved = saved.iter().find(|m| &m.uuid == uuid)?;
-            // A plain echo already identifies the question even when history omits
-            // its full text. If either side has files, check all three fields.
-            let files =
-                !self.message.attachments().is_empty() || !self.saved_attachments(uuid).is_empty();
-            if saved.role == "user" && files && !self.is_saved_as(saved) {
-                return None;
-            }
-            saved
+            // An echo from this POST identifies the message even if the service
+            // moved it behind a stopped answer. Only own() needs a parent match.
+            saved.iter().find(|m| &m.uuid == uuid)?
         } else {
             let own = self.own(saved)?;
             missed.push(own);
@@ -368,7 +361,11 @@ impl State {
         if sent.message.role == Role::User
             && self.leaf != sent.message.parent_uuid
             && let Some(id) = &self.leaf
-            && saved.iter().any(|m| &m.uuid == id && sent.is_saved_as(m))
+            && saved.iter().any(|m| {
+                &m.uuid == id
+                    && m.role == "user"
+                    && (sent.arrived.as_ref() == Some(id) || sent.is_saved_as(m))
+            })
         {
             self.emit(Event::Notice {
                 message: text::QUESTION_SAVED.to_owned(),
@@ -534,22 +531,27 @@ mod tests {
     }
 
     #[test]
-    fn an_echo_identifies_a_plain_question_but_files_still_require_a_full_match() {
+    fn only_a_question_without_an_echo_requires_a_full_history_match() {
         let mut list = [question("u1"), answer("a1", "u1")];
         list[0].content = Value::Null;
-        let mut sent = sent_question(Some("u1"));
-        assert_eq!(uuids(&sent, &list), found(&["a1"]));
-        assert_eq!(uuids(&sent_question(None), &list), None);
+        let mut echoed = sent_question(Some("u1"));
+        let mut sent = sent_question(None);
+        assert_eq!(uuids(&echoed, &list), found(&["a1"]));
+        assert_eq!(uuids(&sent, &list), None);
 
         let files = vec![AttachmentRef {
             uuid: "00000000-0000-4000-8000-000000000001".to_owned(),
         }];
+        echoed.message = echoed.message.with_attachments(files.clone());
+        assert_eq!(uuids(&echoed, &list), found(&["a1"]));
+        list[0] = question("u1");
         sent.saved_files.insert("u1".to_owned(), files.clone());
         assert_eq!(uuids(&sent, &list), None);
         sent.message = sent.message.with_attachments(files);
+        assert_eq!(uuids(&sent, &list), found(&["u1", "a1"]));
+        list[0].parent_uuid = None;
         assert_eq!(uuids(&sent, &list), None);
         list[0] = question("u1");
-        assert_eq!(uuids(&sent, &list), found(&["a1"]));
         sent.saved_files.clear();
         assert_eq!(uuids(&sent, &list), None);
     }

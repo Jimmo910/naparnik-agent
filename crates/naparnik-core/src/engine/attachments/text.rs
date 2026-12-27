@@ -16,10 +16,14 @@ pub(super) const BUSY: &str = "Дождитесь конца хода. Сооб�
 pub(super) const QUESTION: &str = "Напишите вопрос к файлам.";
 pub(super) const COUNT: &str = "Выберите от одного до десяти файлов.";
 pub(super) const UNAVAILABLE: &str = "Загрузка файлов недоступна.";
-pub(super) const UNCERTAIN: &str = "Не удалось подтвердить доставку сообщения с файлами. Проверьте диалог перед повторной отправкой.";
+pub(super) const UNCERTAIN: &str = "Не удалось подтвердить доставку сообщения с файлами.";
 
-pub(super) fn returned(files: &[AttachmentMeta]) -> String {
-    let mut message = "Сообщение с файлами осталось в черновике.".to_owned();
+pub(super) fn returned(files: &[AttachmentMeta], uncertain: bool) -> String {
+    let mut message = if uncertain {
+        "Сервис мог уже принять сообщение. Проверьте диалог, прежде чем отправлять черновик ещё раз."
+    } else {
+        "Сообщение с файлами осталось в черновике."
+    }.to_owned();
     if !files.is_empty() {
         let names: Vec<_> = files.iter().map(|f| f.filename.as_str()).collect();
         message.push_str(&format!(
@@ -48,6 +52,10 @@ pub(super) fn inaccessible(name: &str) -> String {
     format!(
         "Не удалось получить файл \"{name}\" на сервисе. Проверьте доступ или загрузите файл снова."
     )
+}
+
+pub(super) fn rate_limit(name: &str, seconds: u64) -> String {
+    format!("Слишком много загрузок. Повторите загрузку файла \"{name}\" через {seconds} с.")
 }
 
 pub(super) fn refused(name: &str, error: &ApiError) -> String {

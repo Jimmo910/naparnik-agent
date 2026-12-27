@@ -8,7 +8,7 @@ use naparnik_api::{
 };
 
 use super::{State, Stop, failure, text};
-use crate::engine::{gone, recover::Sent, send_with_retry};
+use crate::engine::{diagnostics::send_with_retry, gone, recover::Sent};
 use crate::server_tools;
 
 impl Sent {
@@ -21,9 +21,8 @@ impl Sent {
         item: &Option<Result<StreamEvent, ApiError>>,
     ) -> bool {
         matches!(item, Some(Ok(StreamEvent::Echo {
-            uuid, parent_uuid, role: EchoRole::UserWithAttachments { attachments }, ..
-        })) if !uuid.is_empty() && parent_uuid == &self.message.parent_uuid
-            && attachments == self.message.attachments())
+            uuid, role: EchoRole::UserWithAttachments { attachments }, ..
+        })) if !uuid.is_empty() && attachments == self.message.attachments())
     }
 }
 
@@ -34,17 +33,27 @@ impl State {
         sent: &Sent,
         interruptible: bool,
     ) -> Result<EventStream, Stop> {
+        let mut posting = false;
         let send = send_with_retry(
             Arc::clone(&self.backend),
             Arc::clone(&self.config.sleep),
             conversation.to_owned(),
             &sent.message,
+            |started| posting = started,
         );
         if !interruptible {
-            return Ok(self.while_closing(send).await?);
+            let result = self.while_closing(send).await;
+            if let Err(error) = &result {
+                self.verify_access(conversation, sent, error, false).await?;
+            }
+            return Ok(result?);
         }
         let send = self.started.clone().sending(&sent.message, send);
-        match self.race_answer(send, sent).await? {
+        let result = self.race_answer(send, sent).await;
+        if sent.needs_echo() {
+            self.files.uncertain = posting;
+        }
+        match result? {
             Ok(stream) => Ok(stream),
             // Treat a lost response before the headers like a cut before the first echo.
             Err(e @ (ApiError::Network { .. } | ApiError::Timeout { .. })) if sent.needs_echo() => {
@@ -52,6 +61,7 @@ impl State {
             }
             Err(e) => {
                 self.check_approval_refusal(sent, &e);
+                self.verify_access(conversation, sent, &e, true).await?;
                 Err(e.into())
             }
         }
@@ -77,10 +87,6 @@ impl State {
         conversation: &str,
         sent: &mut Sent,
     ) -> Result<(), Stop> {
-        let reading = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.calls.iter().any(|c| server_tools::resource_tool(&c.name)));
         let mut result = self.send_and_read(conversation, sent, true).await;
         if let Err(Stop::Api(error)) = &result
             && sent.needs_echo()
@@ -93,15 +99,11 @@ impl State {
             self.recheck(file, &details.status).await?;
             result = self.send_and_read(conversation, sent, true).await;
         }
-        if let Err(Stop::Api(error)) = &result {
-            if (sent.needs_echo() || reading) && matches!(error.status(), Some(403 | 404)) {
-                self.verify_access(conversation, sent, error.kind()).await?;
-            }
-            if sent.needs_echo()
-                && (error.attachment_code().is_some() || error.status() == Some(422))
-            {
-                return Err(self.file_refusal(error));
-            }
+        if let Err(Stop::Api(error)) = &result
+            && sent.needs_echo()
+            && (error.attachment_code().is_some() || error.status() == Some(422))
+        {
+            return Err(self.file_refusal(error));
         }
         result
     }
@@ -159,14 +161,7 @@ impl State {
         failure(error.kind(), text::refused(&file.filename, error))
     }
 
-    /// A 404 for a missing file and a deleted chat have the same code. Only pass
-    /// through a conversation 404 if all files exist and GET confirms the loss.
-    async fn verify_access(
-        &mut self,
-        conversation: &str,
-        sent: &Sent,
-        refusal: ErrorKind,
-    ) -> Result<(), Stop> {
+    async fn check_files(&mut self, sent: &Sent) -> Result<(), Stop> {
         let client = self.file_client()?;
         for reference in sent.message.attachments() {
             let Some(file) = self.submitted_file(&reference.uuid) else {
@@ -179,14 +174,52 @@ impl State {
                     .as_ref()
                     .err()
                     .map_or(ErrorKind::NotFound, ApiError::kind);
-                self.files.forget(&file.uuid);
+                if check.as_ref().is_err_and(|e| e.status() == Some(404)) {
+                    self.files.forget(&file.uuid);
+                }
                 return Err(failure(kind, text::inaccessible(&file.filename)));
             }
         }
-        if refusal != ErrorKind::NotFound {
-            return Err(failure(refusal, text::MISSING.to_owned()));
+        Ok(())
+    }
+
+    async fn verify_access(
+        &mut self,
+        conversation: &str,
+        sent: &Sent,
+        error: &ApiError,
+        interruptible: bool,
+    ) -> Result<(), Stop> {
+        if sent.needs_echo() && matches!(error.status(), Some(403 | 404)) {
+            self.check_files(sent).await?;
         }
-        let check = self.race(client.get_conversation(conversation)).await?;
+        if !gone::is_gone(error) {
+            return Ok(());
+        }
+        let reading = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.calls.iter().any(|c| server_tools::resource_tool(&c.name)));
+        if sent.needs_echo() || reading || self.files.history.has_files(conversation) {
+            self.confirm_missing_chat(conversation, interruptible)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Only a separate GET can disambiguate a missing chat from missing storage.
+    pub(in crate::engine) async fn confirm_missing_chat(
+        &mut self,
+        conversation: &str,
+        interruptible: bool,
+    ) -> Result<(), Stop> {
+        let backend = Arc::clone(&self.backend);
+        let request = backend.get_conversation(conversation);
+        let check = if interruptible {
+            self.race(request).await?
+        } else {
+            self.while_closing(request).await
+        };
         if check.as_ref().is_err_and(gone::is_gone) {
             return Ok(());
         }

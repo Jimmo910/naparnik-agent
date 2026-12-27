@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use naparnik_api::{ApiError, ErrorKind, ToolCall, ToolContent, ToolStatus};
 
-use super::{CompactHold, Pending, State, title};
+use super::{CompactHold, EngineConfig, Pending, State, attachments::FileHistory, title};
 use crate::protocol::{CallStatus, Event, Op, PlanItem};
 use crate::session::{
     Journal, JournalRecord, PendingCall, SessionState, StoppedAt, UnconfirmedCall,
@@ -42,7 +42,7 @@ pub struct ResumeState {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResumeContext {
-    files: super::attachments::FileHistory,
+    files: FileHistory,
     done: HashMap<String, ToolContent>,
     uncertain: HashSet<String>,
     arguments: HashMap<String, String>,
@@ -58,6 +58,24 @@ impl From<&ToolCall> for PendingCall {
         Self {
             id: call.id.clone(),
             name: call.name.clone(),
+        }
+    }
+}
+
+impl EngineConfig {
+    /// Restore the journal's numbering and attachment grants even after /new.
+    pub fn resume_journal(&mut self, journal: &Journal) {
+        self.resume = ResumeState::from_journal(journal);
+        if self.resume.is_none() {
+            self.file_history = FileHistory::restore(journal);
+        }
+    }
+
+    // Do this before checking whether the last conversation is still accessible.
+    pub(super) fn take_file_history(&mut self) -> FileHistory {
+        match &mut self.resume {
+            Some(resume) => std::mem::take(&mut resume.context.files),
+            None => std::mem::take(&mut self.file_history),
         }
     }
 }
@@ -118,7 +136,7 @@ impl ResumeState {
             .map_or(0, |i| i + 1);
         let current = &records[start..];
         resume.restore_context(current);
-        resume.context.files = super::attachments::FileHistory::restore(journal);
+        resume.context.files = FileHistory::restore(journal);
         if !resume.pending_calls.is_empty() {
             resume.restore_results(records);
         }
@@ -337,7 +355,6 @@ impl State {
             }),
             _ => None,
         };
-        self.files.history = resume.context.files;
         self.conversation = Some(resume.conversation_uuid);
         self.leaf = resume.leaf_uuid;
         self.steer.refused = resume.context.refused;
