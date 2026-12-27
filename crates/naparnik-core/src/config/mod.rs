@@ -17,6 +17,7 @@
 //! off but not on, `compact.auto_threshold` may only be raised (compact later, i.e. less often),
 //! `budget.warn_percent` and `budget.stop_percent` may only be lowered (warn and stop earlier).
 
+pub mod attachment_consent;
 mod checks;
 mod editor;
 mod hooks;

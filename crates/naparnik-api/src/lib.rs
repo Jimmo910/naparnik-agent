@@ -25,7 +25,8 @@ pub use assembler::{
 pub use reqwest::dns;
 
 pub use client::attachments::{
-    Attachment, AttachmentKind, AttachmentRef, AttachmentStatus, UploadError,
+    Attachment, AttachmentKind, AttachmentRef, AttachmentStatus, UploadError, attachment_filename,
+    attachment_size_limit,
 };
 pub use client::{
     Client, ClientBuilder, DEFAULT_BASE_URL, EventStream, ProxyFn, RetryPolicy, SleepFn,

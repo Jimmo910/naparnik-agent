@@ -1,0 +1,231 @@
+use super::*;
+use naparnik_api::ClientBuilder;
+
+fn consent_for(dirs: &Dirs, address: &str, key: &ApiKey) -> Consent {
+    let client = ClientBuilder::new(key.clone())
+        .base_url(address)
+        .build()
+        .unwrap();
+    Consent::new(dirs, &client, key).unwrap()
+}
+
+fn pictures() -> [Arc<CheckedAttachment>; 1] {
+    let gif = b"GIF89a\x02\0\x03\0\x80\0\0";
+    let picture = CheckedAttachment::picture(r"C:\private-folder\макет.gif", gif.to_vec()).unwrap();
+    [Arc::new(picture)]
+}
+
+#[test]
+fn the_question_names_the_file_and_cancel_is_the_default() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("test-only").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    assert!(!consent.is_granted().unwrap());
+    let question = consent.question(&pictures()).unwrap();
+    assert_eq!(
+        question.text(),
+        concat!(
+            "макет.gif · 13 байт\n",
+            "Сервис 1С:Напарник хранит загруженные файлы бессрочно. ",
+            "При удалении диалога файлы остаются на сервере. ",
+            "Удалить их через эту программу нельзя. ",
+            "Это касается и файлов, после загрузки которых сообщение не удалось отправить. ",
+            "Разрешить загрузку файлов для этого ключа API?"
+        )
+    );
+    assert_eq!(Choice::Allow.label(), "Разрешить");
+    assert_eq!(Choice::default(), Choice::Cancel);
+    assert_eq!(Choice::Cancel.label(), "Отмена");
+    assert!(!question.answer(Choice::default()).unwrap());
+    assert!(!consent.is_granted().unwrap());
+    assert!(!dirs.config.exists());
+}
+
+#[test]
+fn consent_is_personal_per_address_key_and_warning_and_can_be_withdrawn() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let address = "https://example.org";
+    let key = ApiKey::parse("example-test-only").unwrap();
+    let other = ApiKey::parse("another-test-only").unwrap();
+    let first = consent_for(&dirs, address, &key);
+    assert!(
+        first
+            .question(&pictures())
+            .unwrap()
+            .answer(Choice::Allow)
+            .unwrap()
+    );
+    let file = dirs.config.join("attachment-consent.toml");
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(raw.contains(&trust::sha256_hex(key.expose_secret().as_bytes())));
+    assert!(!raw.contains(key.expose_secret()));
+    assert!(!raw.contains("макет"));
+    assert!(!raw.contains("private-folder"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let again = consent_for(&dirs, address, &key);
+    assert!(again.is_granted().unwrap());
+    let changed = consent_for(&dirs, "https://example.org/prefix", &key);
+    assert!(!changed.is_granted().unwrap());
+    let mut later = consent_for(&dirs, address, &key);
+    later.entry.version += 1;
+    assert!(!later.is_granted().unwrap());
+    let second = consent_for(&dirs, address, &other);
+    assert!(!second.is_granted().unwrap());
+    second
+        .question(&pictures())
+        .unwrap()
+        .answer(Choice::Allow)
+        .unwrap();
+    assert!(again.is_granted().unwrap());
+    first.withdraw().unwrap();
+    assert!(!again.is_granted().unwrap());
+    assert!(second.is_granted().unwrap());
+    first.withdraw().unwrap();
+    second.withdraw().unwrap();
+    assert!(!second.is_granted().unwrap());
+}
+
+#[test]
+fn malformed_data_and_non_files_fail_closed_without_disclosing_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    let file = dirs.config.join("attachment-consent.toml");
+    fs::create_dir_all(&file).unwrap();
+    assert!(consent.is_granted().is_err());
+    fs::rename(&file, dirs.config.join("previous")).unwrap();
+    let broken = "grant=true\nprivate-data";
+    fs::write(&file, broken).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let err = consent
+        .question(&pictures())
+        .unwrap()
+        .answer(Choice::Allow)
+        .unwrap_err();
+    assert_eq!(err, ConsentError::Damaged);
+    let refused = pictures()[0].require_consent(&consent).unwrap_err();
+    assert!(refused.to_string().contains("макет.gif"));
+    assert!(refused.to_string().contains(&err.to_string()));
+    assert!(!format!("{refused:?} {refused}").contains("private-folder"));
+    assert!(
+        err.to_string()
+            .contains("attachment-consent.toml повреждён")
+    );
+    assert!(!err.to_string().contains("private-data"));
+    assert!(!format!("{err:?}").contains(&root.path().display().to_string()));
+    assert_eq!(fs::read_to_string(file).unwrap(), broken);
+    assert!(consent.is_granted().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_cannot_supply_or_capture_consent() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent
+        .question(&pictures())
+        .unwrap()
+        .answer(Choice::Allow)
+        .unwrap();
+    let saved = dirs.config.join("attachment-consent.toml");
+    let moved = root.path().join("somewhere");
+    fs::rename(&saved, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, saved).unwrap();
+    assert!(consent.is_granted().is_err());
+    assert!(consent.withdraw().is_err());
+}
+
+#[test]
+fn consent_uses_the_upload_clients_address_and_checks_its_key() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("example-test-only").unwrap();
+    let client = ClientBuilder::new(key.clone())
+        .base_url("https://example.org/public/v1")
+        .build()
+        .unwrap();
+    let consent = Consent::new(&dirs, &client, &key).unwrap();
+    assert!(consent.question(&[]).is_none());
+    assert_eq!(
+        consent.entry.service_sha256,
+        trust::sha256_hex(client.base_url().as_bytes())
+    );
+    let other = ApiKey::parse("another-test-only").unwrap();
+    assert!(matches!(
+        Consent::new(&dirs, &client, &other),
+        Err(ConsentError::WrongKey)
+    ));
+    consent
+        .question(&pictures())
+        .unwrap()
+        .answer(Choice::Allow)
+        .unwrap();
+    assert!(
+        consent_for(&dirs, "https://example.org", &key)
+            .is_granted()
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_busy_lock_is_reported_and_never_grants_consent() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("test-only").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let held = lock(&dirs.config.join(LOCK)).unwrap();
+    let allow = || consent.question(&pictures()).unwrap().answer(Choice::Allow);
+    let error = allow().unwrap_err();
+    assert_eq!(error, ConsentError::Locked);
+    assert!(error.to_string().contains(LOCK));
+    assert!(!consent.is_granted().unwrap());
+    drop(held);
+    assert!(allow().unwrap());
+    assert!(consent.is_granted().unwrap());
+}
+
+#[test]
+fn access_denied_and_other_io_errors_name_only_the_affected_file() {
+    let error = io::Error::new(io::ErrorKind::PermissionDenied, "private-directory");
+    for name in [FILE, LOCK] {
+        let denied = store_error(name, &error);
+        assert_eq!(denied, ConsentError::Access(name));
+        assert!(denied.to_string().contains(name));
+        assert!(denied.to_string().contains("прав"));
+        assert!(!format!("{denied:?} {denied}").contains("private-directory"));
+        let other = store_error(name, &io::Error::other("private-directory"));
+        assert_eq!(other, ConsentError::Io(name));
+        assert!(!other.to_string().contains("прав"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_lock_permissions_name_the_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("test-only").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let path = dirs.config.join(LOCK);
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = consent.withdraw().unwrap_err();
+    assert_eq!(error, ConsentError::NotPrivate(LOCK));
+    assert!(error.to_string().contains(LOCK));
+}
