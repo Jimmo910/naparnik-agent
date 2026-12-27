@@ -1,5 +1,6 @@
 use naparnik_api::AttachmentStatus;
 
+pub(crate) const CHILD_COMMAND: &str = "В дочерней команде Напарника нельзя загружать вложения или давать согласие на загрузку. Запустите Напарник самостоятельно.";
 pub(crate) const COMMAND: &str =
     "Согласие на загрузку вложений для этого ключа API и адреса сервиса";
 pub(crate) const CONSENT: &str = "Разрешить загрузку вложений для этого ключа API";

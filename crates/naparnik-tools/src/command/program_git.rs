@@ -30,6 +30,7 @@ async fn git_runs_outside_the_terminals_foreground_group() {
 /// runs in a job: a drop stops all of it, and the end is the end of all of it, not of the first
 /// process alone.
 pub async fn git_output(mut cmd: Command) -> io::Result<Output> {
+    cmd.env(naparnik_core::tool::CHILD_COMMAND_VAR, "1");
     // On Unix only the group guard sends a signal.
     cmd.kill_on_drop(!cfg!(unix));
     finished(cmd).await

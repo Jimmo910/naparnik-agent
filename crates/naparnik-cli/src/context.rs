@@ -16,6 +16,8 @@ use crate::keypipe::{PipedKey, ProgramEnv};
 use crate::{proxy, text};
 
 pub struct Context {
+    /// Inherited from the process, independent of all configuration layers.
+    pub(crate) child_command: bool,
     pub dirs: Dirs,
     pub config: LoadedConfig,
     /// The working directory of the run (`--cwd` or the current one), absolute.
@@ -66,6 +68,7 @@ impl Context {
             piped_key: PipedKey::fixture(key),
             _copy: None,
             copy_roots: None,
+            child_command: false,
             key_reads: Default::default(),
         })
     }
@@ -97,6 +100,7 @@ impl Context {
             None
         };
         let ctx = Self {
+            child_command: SystemEnv::is_child_command(),
             config,
             _copy: copy,
             copy_roots: cli.copy_roots.clone(),

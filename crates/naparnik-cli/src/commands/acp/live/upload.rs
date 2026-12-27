@@ -12,6 +12,9 @@ use crate::commands::acp::files::{self, Binary};
 
 impl Live {
     pub(super) async fn file_input(&mut self, blocks: Vec<prompt::Block>, commands: &mut Commands) {
+        if self.ctx.child_command {
+            return self.finish_command(messages::CHILD_COMMAND);
+        }
         let mut files = Vec::new();
         let mut ordinary = Vec::new();
         for block in blocks {

@@ -50,6 +50,17 @@ async fn dialogue(
 /// returns the exit code. `since` gets the presses of Ctrl+C since the command has ended, if the copy had
 /// to be looked at after that.
 pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result<u8> {
+    if SystemEnv::is_child_command()
+        && (matches!(&cli.command, Some(Command::Exec(args)) if !args.attach.is_empty())
+            || matches!(
+                &cli.command,
+                Some(Command::Attachments(
+                    crate::cli::AttachmentsCommand::Consent
+                ))
+            ))
+    {
+        anyhow::bail!(crate::attachments::text::CHILD_COMMAND);
+    }
     // Before the copy: making it takes over Ctrl+C, and then nothing would end the wait for a
     // prompt from stdin.
     let task = match &cli.command {

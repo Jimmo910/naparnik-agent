@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{Consent, Draft, PermissionPolicy, ReadAnswer, path, text, upload_reader};
 
 pub struct Uploads {
+    child_command: bool,
     draft: Draft,
     question: Option<String>,
     consent: Consent,
@@ -26,8 +27,9 @@ pub struct Uploads {
 }
 
 impl Uploads {
-    pub fn new(consent: Consent, journal: Option<&Journal>) -> Self {
+    pub fn new(consent: Consent, journal: Option<&Journal>, child_command: bool) -> Self {
         let mut uploads = Self {
+            child_command,
             draft: Draft::default(),
             question: None,
             consent,
@@ -53,7 +55,7 @@ impl Uploads {
     pub(crate) fn for_message(&self, draft: Draft) -> Self {
         Self {
             draft,
-            ..Self::new(self.consent.clone(), None)
+            ..Self::new(self.consent.clone(), None, self.child_command)
         }
     }
 
@@ -159,6 +161,9 @@ impl Uploads {
         policy: &PermissionPolicy,
         ask: impl FnMut(String) -> F,
     ) -> Result<Option<String>, String> {
+        if self.child_command && selects_file(&command) {
+            return Err(text::CHILD_COMMAND.to_owned());
+        }
         match command {
             FileCommand::Add(input) => self.add_path(cwd, &input, policy, ask).await?,
             FileCommand::Pick => return Err(text::BAD_PATH.to_owned()),
@@ -273,6 +278,9 @@ impl Uploads {
         policy: &PermissionPolicy,
         mut ask: impl FnMut(String) -> F,
     ) -> Result<AttachmentDraft, String> {
+        if self.child_command {
+            return Err(text::CHILD_COMMAND.to_owned());
+        }
         if message.trim().is_empty() || self.draft.files().is_empty() {
             return Err(files::text::QUESTION.to_owned());
         }
@@ -323,6 +331,13 @@ impl Uploads {
             files::text::BUSY.to_owned()
         })
     }
+}
+
+pub(crate) fn selects_file(command: &FileCommand) -> bool {
+    matches!(
+        command,
+        FileCommand::Pick | FileCommand::Add(_) | FileCommand::Clipboard
+    )
 }
 
 async fn blocking<T: Send + 'static>(

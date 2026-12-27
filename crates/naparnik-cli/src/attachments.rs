@@ -6,6 +6,7 @@ pub(crate) mod path;
 pub(crate) mod text;
 
 pub use flow::Uploads;
+pub(crate) use flow::selects_file;
 
 use std::io::Cursor;
 use std::path::Path;

@@ -33,6 +33,46 @@ fn upload(server: &MockServer, id: &str, status: &str) {
 }
 
 #[test]
+fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
+    let (sb, server) = setup();
+    grant(&sb, &server);
+    let nested = || {
+        let mut cmd = sb.command(Some(&server.url()), true);
+        cmd.env("NAPARNIK_CHILD_COMMAND", "1");
+        cmd
+    };
+    for args in [
+        &["exec", "--yolo", "--attach", "form.pdf", "Сравни"][..],
+        &["attachments", "consent"],
+    ] {
+        let result = run(nested(), args);
+        assert_eq!(result.code, Some(1), "{}", result.stderr);
+        assert!(
+            result.stderr.contains("дочерней команде"),
+            "{}",
+            result.stderr
+        );
+    }
+    let result = run_with_stdin(
+        nested(),
+        &["--no-tui", "--yolo", "--trust-project"],
+        "/attach form.pdf\n/attachments\n/quit\n",
+    );
+    assert!(
+        result.stderr.contains("дочерней команде"),
+        "{}",
+        result.stderr
+    );
+    assert!(result.stdout.contains("Вложений нет"));
+    assert!(
+        run(nested(), &["attachments", "status"])
+            .stdout
+            .contains("Согласие сохранено")
+    );
+    assert!(server.received().is_empty());
+}
+
+#[test]
 fn relative_attachments_follow_the_launch_folder_across_cwd_and_resume() {
     for resume in [false, true] {
         let (sb, server) = setup();

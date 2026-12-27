@@ -249,6 +249,7 @@ fn set_env(command: &mut Command, start: &Start<'_>) {
     for (name, value) in start.env {
         command.env(name, value.expose());
     }
+    command.env(naparnik_core::tool::CHILD_COMMAND_VAR, "1");
 }
 
 /// Starts `start` as the root of its own process tree with the scrubbed environment plus its own.
@@ -430,7 +431,8 @@ mod tests {
     /// server inside.
     #[test]
     fn a_sandboxed_start_has_the_environment_of_its_launcher() {
-        let hidden = ["LD_PRELOAD".to_owned()];
+        let marker = "NAPARNIK_CHILD_COMMAND";
+        let hidden = ["LD_PRELOAD".to_owned(), marker.to_owned()];
         let start = Start {
             program: PathBuf::from("bwrap"),
             args: Vec::new(),
@@ -442,6 +444,10 @@ mod tests {
         let mut command = Command::new(&start.program);
         set_env(&mut command, &start);
         let set: HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            set[std::ffi::OsStr::new(marker)],
+            Some(std::ffi::OsStr::new("1"))
+        );
         assert_eq!(set[std::ffi::OsStr::new("LD_PRELOAD")], None);
         let carried = set[std::ffi::OsStr::new("CARRIED")];
         assert_eq!(carried, Some(std::ffi::OsStr::new("/p/a.so")));

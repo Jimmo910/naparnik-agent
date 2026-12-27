@@ -140,6 +140,10 @@ impl Repl {
     }
 
     pub(super) async fn file_command(&mut self, mut command: FileCommand) -> io::Result<()> {
+        if self.ctx.child_command && crate::attachments::selects_file(&command) {
+            eprintln!("{}", text::CHILD_COMMAND);
+            return Ok(());
+        }
         let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
         if command == FileCommand::Pick {
             let prompt = format!("{} > ", files::text::ASK_PATH);

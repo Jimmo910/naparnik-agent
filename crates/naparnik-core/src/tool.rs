@@ -35,6 +35,9 @@ pub use server_calls::{known_names, server_call_name};
 /// inherited pipe, `naparnik-cli` `keypipe.rs`): the number of that pipe's descriptor. Not secret.
 pub const KEY_FD_VAR: &str = "NAPARNIK_KEY_FD";
 
+/// Set last on programs launched for tools, hooks, checks and agents.
+pub const CHILD_COMMAND_VAR: &str = "NAPARNIK_CHILD_COMMAND";
+
 /// Variables removed from the environment of every program the agent starts (commands, checks,
 /// MCP servers): the API key must not reach programs that could print it into the conversation,
 /// and the restart marker [`KEY_FD_VAR`] must not make a child take a descriptor for the key.

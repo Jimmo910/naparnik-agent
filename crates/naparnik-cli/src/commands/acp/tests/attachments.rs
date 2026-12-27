@@ -106,6 +106,27 @@ async fn image_and_blob_are_checked_together_and_sent_only_after_both_answers() 
 }
 
 #[tokio::test]
+async fn nested_editor_refuses_binary_input_before_any_permission() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let base = place.load(&server.url());
+    let load: Load = Arc::new(move |cwd| {
+        let mut ctx = base(cwd)?;
+        ctx.child_command = true;
+        ctx.config.settings.skip_all_confirmations = true;
+        Ok(ctx)
+    });
+    connect(&place, load, async |mut client| {
+        let session = client.started().await;
+        client.send(3, &session, &json!([task(), picture(), form()]));
+        assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
+        assert!(client.shown().contains("дочерней команде"));
+    })
+    .await;
+    assert!(server.received().is_empty());
+}
+
+#[tokio::test]
 async fn rejection_and_cancel_leave_no_files_for_the_next_prompt() {
     let place = Place::new();
     let server = MockServer::start();
