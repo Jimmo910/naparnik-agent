@@ -105,7 +105,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
-use client_call::{Edit, Planned};
+use client_call::{CheckedCall, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
 pub use tool_host::{ToolHost, ToolQuestion};
@@ -451,14 +451,12 @@ struct Run {
     call_id: String,
     tool: Arc<dyn Tool>,
     args: Value,
-    /// Read-only or [`Tool::parallel`]: runs in the concurrent batch.
-    concurrent: bool,
+    /// None for the concurrent batch (read-only or [`Tool::parallel`]).
+    ordered: Option<CheckedCall>,
     /// The user approved running it without the sandbox ([`Tool::escalation`]).
     unsandboxed: bool,
     /// The files an edit writes, for `/rewind`.
     changes: Vec<PathBuf>,
-    /// For the second look at an edit.
-    edit: Option<Edit>,
 }
 
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender
@@ -1077,7 +1075,7 @@ impl State {
         let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
             match self.plan_call(call, &ctx, stats).await? {
-                Some(Planned::Allowed(run)) if run.concurrent => parallel.push(run),
+                Some(Planned::Allowed(run)) if run.ordered.is_none() => parallel.push(run),
                 planned => in_order.extend(planned),
             }
         }

@@ -222,6 +222,10 @@ impl Tool for RunAgent {
         let Ok(place) = place else {
             return ToolOutput::error(model_text::NO_ENGINE);
         };
+        if engine.policy().mode() == naparnik_core::config::PermissionMode::Plan {
+            let reason = naparnik_core::refusal::DenyReason::PlanReadOnly;
+            return ToolOutput::error(reason.model()).with_display(reason.screen());
+        }
         progress(ctx, text::STARTED);
         let (label, role) = (job.label(), job.role);
         // Dropped with this call: that stops the agent.

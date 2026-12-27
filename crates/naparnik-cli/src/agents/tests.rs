@@ -637,8 +637,7 @@ async fn an_agent_is_asked_about_and_answers_with_checked_references() {
     session.cleaned_up(&["conv-2"]).await;
 }
 
-#[tokio::test]
-async fn three_agents_run_at_once_and_the_fourth_waits() {
+async fn three_running_agents() -> (Session, Arc<Semaphore>) {
     let gate = Arc::new(Semaphore::new(0));
     let held = |text: &str| vec![Reply::Held(Arc::clone(&gate), text.to_owned())];
     let calls = ["1", "2", "3", "4"].map(|n| agent(&format!("c{n}"), &format!("task-{n}")));
@@ -667,6 +666,32 @@ async fn three_agents_run_at_once_and_the_fourth_waits() {
         4,
         "the parent and three agents"
     );
+    (session, gate)
+}
+
+#[tokio::test]
+async fn agents_use_the_current_mode() {
+    let (mut session, gate) = three_running_agents().await;
+    session.op(Op::SetMode {
+        mode: PermissionMode::Plan,
+    });
+    gate.add_permits(1);
+    let events = session.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert!(session.fake.sent("task-4").is_empty());
+    assert_eq!(session.fake.server().created, 4);
+    let results = session.fake.results(PARENT, 0);
+    assert_eq!(results[3].tool_call_id, "c4");
+    assert_eq!(
+        text_of(&results[3]),
+        naparnik_core::refusal::DenyReason::PlanReadOnly.model()
+    );
+    session.cleaned_up(&["conv-2", "conv-3", "conv-4"]).await;
+}
+
+#[tokio::test]
+async fn three_agents_run_at_once_and_the_fourth_waits() {
+    let (mut session, gate) = three_running_agents().await;
     gate.add_permits(1);
     let events = session.turn().await;
     let end = events.last();

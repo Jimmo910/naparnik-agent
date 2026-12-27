@@ -17,8 +17,8 @@
 //! tool of the server; no rule for some of the server's tools does. "Always" for it saves
 //! `<tool>(<server>:*)`, which names no tool of the server. The pattern is matched against a
 //! whole string: `*` matches any run of characters (including `/` and none at all), `?` exactly
-//! one character, `[*]` and `[?]` a literal `*` / `?`, every other character itself; a `/` in the
-//! pattern also matches `\`.
+//! one character, `[*]` and `[?]` a literal `*` / `?`, every other character itself. For an
+//! `allow` rule with a literal summary the comparison is character by character.
 //!
 //! For a file tool (a read-only or editing call that names paths, [`PathAccess`]) the string is
 //! the path as the guard resolved it ([`PathGuard::locate`]): relative to the resolved project

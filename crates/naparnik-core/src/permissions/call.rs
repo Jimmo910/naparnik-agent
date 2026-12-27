@@ -1,7 +1,7 @@
 //! Resolve a call once for both restrictive and permissive rules.
 use super::{
     DenyReason, PATHS_CASE_INSENSITIVE, PathAccess, PathGuard, PathVerdict, PermissionPolicy, Risk,
-    Rule, has_shell_control, is_mcp_tool, metadata, resolve_path,
+    Rule, Token, has_shell_control, is_mcp_tool, metadata, resolve_path,
 };
 use std::path::{Path, PathBuf};
 
@@ -113,9 +113,7 @@ impl<'a> Call<'a> {
 
     pub(super) fn allowed_by(&self, rule: &Rule) -> bool {
         if !self.file_call {
-            return rule.matches(self.tool, self.summary)
-                && self.outside.is_none()
-                && !(self.chained && rule.has_wildcards());
+            return self.outside.is_none() && self.summary_allowed_by(rule);
         }
         rule.names_tool(self.tool)
             && self.targets.iter().all(|(path, out)| match rule.pattern() {
@@ -125,5 +123,14 @@ impl<'a> Call<'a> {
                         && (!out || rule.is_absolute_pattern())
                 }
             })
+    }
+
+    fn summary_allowed_by(&self, rule: &Rule) -> bool {
+        if rule.has_wildcards() {
+            return !self.chained && rule.matches(self.tool, self.summary);
+        }
+        let literal = self.summary.chars().map(Token::Lit);
+        rule.names_tool(self.tool)
+            && (rule.pattern().is_none() || rule.tokens.iter().cloned().eq(literal))
     }
 }
