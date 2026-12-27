@@ -1,11 +1,12 @@
 //! The line dialog has no key events. Require a fresh code on a terminal:
 //! neither a pipe, typeahead, a marked paste nor a generic "yes" is an answer.
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::session::new_session_id;
 use naparnik_core::slash::{Command, FileCommand, files, parse_with};
+use tokio::sync::Mutex;
 
 use super::{Read, Repl, Terminal};
 use crate::attachments::text;
@@ -25,28 +26,69 @@ impl Drop for PasteGuard {
     }
 }
 
-impl Terminal {
-    async fn file_answer(&mut self, question: &str, read: bool) -> bool {
-        matches!(self.choice(question, read, false).await, Action::Allow)
+struct FilePrompts<'a> {
+    term: &'a mut Terminal,
+    eof: &'a mut bool,
+    status: io::Result<()>,
+}
+
+impl<'a> FilePrompts<'a> {
+    fn new(term: &'a mut Terminal, eof: &'a mut bool) -> Self {
+        Self {
+            term,
+            eof,
+            status: Ok(()),
+        }
     }
 
-    async fn choice(&mut self, question: &str, read: bool, offer: bool) -> Action {
-        if !self.lines.drop_typeahead || !std::io::stdout().is_terminal() {
+    // The dialogue checks for a saved stdin error on exit, just as for /rewind.
+    fn line(&mut self, read: Read) -> Option<String> {
+        match read {
+            Read::Line(line) => Some(line),
+            Read::Eof => {
+                *self.eof = true;
+                None
+            }
+            Read::Interrupted | Read::Due => {
+                println!();
+                None
+            }
+        }
+    }
+
+    // The shared callback takes only a yes or no. Refuse first, then propagate
+    // the original prompt error as soon as the operation returns.
+    async fn confirm(&mut self, question: &str, read: bool) -> bool {
+        if self.status.is_err() || *self.eof {
+            return false;
+        }
+        match self.choice(question, read, false).await {
+            Ok(action) => matches!(action, Action::Allow),
+            Err(error) => {
+                self.status = Err(error);
+                false
+            }
+        }
+    }
+
+    async fn choice(&mut self, question: &str, read: bool, offer: bool) -> io::Result<Action> {
+        if !self.term.lines.drop_typeahead || !io::stdout().is_terminal() {
             if !read {
-                println!("{question}");
+                writeln!(io::stdout(), "{question}")?;
             }
             eprintln!("{}", text::TERMINAL);
-            return Action::Cancel;
+            return Ok(Action::Cancel);
         }
         let id = new_session_id();
         let code = &id[id.len() - 4..];
         let prompt = text::confirm(question, code, offer);
         let _paste = PasteGuard;
-        match self.ask(&prompt).await {
-            Read::Line(line) if line == code => Action::Allow,
-            Read::Line(line) if offer && line == format!("-{code}") => Action::Keep,
+        let read = self.term.ask(&prompt).await?;
+        Ok(match self.line(read) {
+            Some(line) if line == code => Action::Allow,
+            Some(line) if offer && line == format!("-{code}") => Action::Keep,
             _ => Action::Cancel,
-        }
+        })
     }
 }
 
@@ -67,17 +109,19 @@ impl Repl {
         .map(drop)
     }
 
-    pub(super) async fn file_command(&mut self, mut command: FileCommand) {
+    pub(super) async fn file_command(&mut self, mut command: FileCommand) -> io::Result<()> {
+        let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
         if command == FileCommand::Pick {
             let prompt = format!("{} > ", files::text::ASK_PATH);
-            command = match self.term.read_line(&prompt).await {
-                Read::Line(path) => FileCommand::attach(&path),
-                _ => FileCommand::Pick,
+            let read = prompts.term.read_line(&prompt).await?;
+            let Some(path) = prompts.line(read) else {
+                return Ok(());
             };
+            command = FileCommand::attach(&path);
         }
         // A line terminal cannot distinguish a typed /attach from a multiline paste.
         // Confirm the selection before opening the file, even with saved storage consent.
-        if self.term.lines.drop_typeahead {
+        if prompts.term.lines.drop_typeahead {
             let question = match &command {
                 FileCommand::Add(path) => {
                     Some(files::text::offer(naparnik_api::attachment_filename(path)))
@@ -86,25 +130,27 @@ impl Repl {
                 _ => None,
             };
             if let Some(body) = question
-                && !self.term.file_answer(&body, true).await
+                && !matches!(prompts.choice(&body, true, false).await?, Action::Allow)
             {
                 println!("{}", self.session.uploads.lock().await.summary());
-                return;
+                return Ok(());
             }
         }
-        self.apply_file_command(command).await;
+        self.apply_file_command(command).await
     }
 
-    async fn apply_file_command(&mut self, command: FileCommand) {
+    async fn apply_file_command(&mut self, command: FileCommand) -> io::Result<()> {
         let mut uploads = self.session.uploads.lock().await;
         let policy = self.session.handle.policy.borrow().clone();
-        let term = &tokio::sync::Mutex::new(&mut self.term);
+        let prompts = Mutex::new(FilePrompts::new(&mut self.term, &mut self.eof));
+        let answers = &prompts;
         let list = command == FileCommand::List;
         let result = uploads
             .command(command, &self.ctx.cwd, &policy, |body: String| async move {
-                term.lock().await.file_answer(&body, true).await
+                answers.lock().await.confirm(&body, true).await
             })
             .await;
+        prompts.into_inner().status?;
         match result {
             Ok(Some(report)) => println!("{report}"),
             Ok(None) => {}
@@ -113,6 +159,7 @@ impl Repl {
         if !list {
             println!("{}", uploads.summary());
         }
+        Ok(())
     }
 
     /// Only an input from the main prompt takes the current draft, never loop
@@ -131,10 +178,11 @@ impl Repl {
                 eprintln!("{}", text::USE_ATTACH);
                 return Ok(true);
             }
-            match self.term.choice(&offer, true, true).await {
+            let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
+            match prompts.choice(&offer, true, true).await? {
                 Action::Allow => {
                     self.apply_file_command(FileCommand::Add(path.to_owned()))
-                        .await;
+                        .await?;
                     return Ok(true);
                 }
                 Action::Cancel => return Ok(true),
@@ -158,14 +206,14 @@ impl Repl {
         let mut uploads = self.session.uploads.lock().await;
         let policy = self.session.handle.policy.borrow().clone();
         uploads.keep_question(input);
-        let prepared = {
-            let term = &tokio::sync::Mutex::new(&mut self.term);
-            uploads
-                .prepare(input.to_owned(), &policy, |body: String| async move {
-                    term.lock().await.file_answer(&body, false).await
-                })
-                .await
-        };
+        let prompts = Mutex::new(FilePrompts::new(&mut self.term, &mut self.eof));
+        let answers = &prompts;
+        let prepared = uploads
+            .prepare(input.to_owned(), &policy, |body: String| async move {
+                answers.lock().await.confirm(&body, false).await
+            })
+            .await;
+        prompts.into_inner().status?;
         let sender = self.session.handle.attachment_sender();
         let result = prepared.and_then(|draft| uploads.send(&sender, draft, None));
         if let Err(error) = result {

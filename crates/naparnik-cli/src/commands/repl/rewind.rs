@@ -25,7 +25,7 @@ impl Repl {
             return Ok(());
         }
         let labels: Vec<String> = points.iter().map(rewind::label).collect();
-        let Some(index) = self.pick_line(text::REWIND_TITLE, &labels).await else {
+        let Some(index) = self.pick_line(text::REWIND_TITLE, &labels).await? else {
             return Ok(());
         };
         let message = points[index].message;
@@ -43,24 +43,24 @@ impl Repl {
         print_lines(&offer.notes());
         let choices = offer.choices();
         let labels: Vec<String> = choices.iter().map(|c| c.label().to_owned()).collect();
-        let Some(index) = self.pick_line(text::REWIND_WHAT, &labels).await else {
+        let Some(index) = self.pick_line(text::REWIND_WHAT, &labels).await? else {
             return Ok(());
         };
         let choice = choices[index];
         let (mut overwrite, mut outside) = (false, false);
         if offer.asks(choice) {
-            let Some(yes) = self.confirm_files(&offer.conflict_lines()).await else {
+            let Some(yes) = self.confirm_files(&offer.conflict_lines()).await? else {
                 return Ok(());
             };
             overwrite = yes;
-            let Some(yes) = self.confirm_files(&offer.outside_lines(overwrite)).await else {
+            let Some(yes) = self.confirm_files(&offer.outside_lines(overwrite)).await? else {
                 return Ok(());
             };
             outside = yes;
         }
         self.send(offer.request(choice, overwrite, outside))?;
-        self.wait(|e| matches!(e, Event::Notice { .. })).await?;
-        if choice.conversation() {
+        let reply = self.wait(|event| choice.is_reply(event)).await?;
+        if matches!(reply, Event::Notice { .. }) && choice.conversation() {
             // The user takes over: the goal would go on at once from the place gone back to.
             self.stop_goal();
             super::signals::clear_context(&mut self.status);
@@ -70,36 +70,40 @@ impl Repl {
         Ok(())
     }
 
-    async fn confirm_files(&mut self, lines: &[String]) -> Option<bool> {
+    async fn confirm_files(&mut self, lines: &[String]) -> std::io::Result<Option<bool>> {
         if lines.is_empty() {
-            return Some(false);
+            return Ok(Some(false));
         }
         print_lines(lines);
-        let answer = self.rewind_answer(text::REWIND_OVERWRITE).await?;
+        let Some(answer) = self.rewind_answer(text::REWIND_OVERWRITE).await? else {
+            return Ok(None);
+        };
         let yes = parse_yes_no(&answer);
         if yes.is_none() {
             println!("{}", text::REWIND_CANCELLED);
         }
-        yes
+        Ok(yes)
     }
 
     /// Shows a numbered list and asks for a number; `None`: cancelled.
-    async fn pick_line(&mut self, title: &str, rows: &[String]) -> Option<usize> {
+    async fn pick_line(&mut self, title: &str, rows: &[String]) -> std::io::Result<Option<usize>> {
         println!("{title}");
         for (n, row) in rows.iter().enumerate() {
             println!("{:>3}  {}", n + 1, sanitize(row));
         }
-        let answer = self.rewind_answer(text::REWIND_NUMBER).await?;
+        let Some(answer) = self.rewind_answer(text::REWIND_NUMBER).await? else {
+            return Ok(None);
+        };
         let index = pick(&answer, rows.len());
         if index.is_none() {
             println!("{}", text::REWIND_CANCELLED);
         }
-        index
+        Ok(index)
     }
 
     /// The answer to `prompt`; `None`: cancelled by an empty line, Ctrl+C or the end of input.
-    async fn rewind_answer(&mut self, prompt: &str) -> Option<String> {
-        match self.term.ask(prompt).await {
+    async fn rewind_answer(&mut self, prompt: &str) -> std::io::Result<Option<String>> {
+        Ok(match self.term.ask(prompt).await? {
             Read::Line(line) if !line.trim().is_empty() => Some(line),
             Read::Line(_) => None,
             Read::Eof => {
@@ -110,7 +114,7 @@ impl Repl {
                 println!();
                 None
             }
-        }
+        })
     }
 }
 

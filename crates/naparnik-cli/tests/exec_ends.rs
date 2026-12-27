@@ -1,4 +1,4 @@
-//! How a run of exec ends when the reader goes away or a signal arrives.
+//! How exec and the line dialogue end when the reader goes away or a signal arrives.
 
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -17,12 +17,13 @@ fn exec(dir: &TempDir, server: &MockServer) -> io::Result<Command> {
     command(dir, server, Command::new(BIN), TASK)
 }
 
-fn command(
-    dir: &TempDir,
-    server: &MockServer,
-    mut cmd: Command,
-    task: &str,
-) -> io::Result<Command> {
+fn command(dir: &TempDir, server: &MockServer, cmd: Command, task: &str) -> io::Result<Command> {
+    let mut cmd = program(dir, server, cmd)?;
+    cmd.args(["exec", "--ignore-budget", task]);
+    Ok(cmd)
+}
+
+fn program(dir: &TempDir, server: &MockServer, mut cmd: Command) -> io::Result<Command> {
     let root = dir.path();
     for name in ["project/.git", "home", "config"] {
         fs::create_dir_all(root.join(name))?;
@@ -42,8 +43,7 @@ fn command(
         .env("HTTPS_PROXY", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(["exec", "--ignore-budget", task]);
+        .stderr(Stdio::piped());
     Ok(cmd)
 }
 
@@ -156,7 +156,7 @@ fn a_closed_output_still_deletes_the_conversation() -> io::Result<()> {
 
 #[cfg(unix)]
 mod signals {
-    use std::io::BufRead as _;
+    use std::io::{BufRead as _, Write as _};
     use std::sync::Arc;
 
     use naparnik_testkit::{running_pid, wait_until_gone, write_executable};
@@ -297,12 +297,32 @@ mod signals {
 
     #[test]
     fn term_during_the_final_worktree_check_keeps_the_copy() -> io::Result<()> {
+        if hosted_ci() {
+            signal_during_check(false, "-TERM", 143)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signals_after_the_line_dialogue_interrupt_the_final_worktree_check() -> io::Result<()> {
         if !hosted_ci() {
             return Ok(());
         }
+        signal_during_check(true, "-TERM", 143)?;
+        signal_during_check(true, "-HUP", 129)
+    }
+
+    fn signal_during_check(dialogue: bool, signal: &str, code: i32) -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let server = MockServer::start();
-        let mut cmd = exec(&dir, &server)?;
+        let mut cmd = if dialogue {
+            let mut cmd = program(&dir, &server, Command::new(BIN))?;
+            cmd.args(["--no-tui", "--trust-project"])
+                .stdin(Stdio::piped());
+            cmd
+        } else {
+            exec(&dir, &server)?
+        };
         for args in [
             &["init", "-q"][..],
             &["commit", "--allow-empty", "-qm", "initial"],
@@ -343,6 +363,9 @@ exec /usr/bin/git "$@"
             .stderr(fs::File::create(&errors)?)
             .arg("--worktree=sample")
             .spawn()?);
+        if let Some(mut stdin) = run.0.stdin.take() {
+            writeln!(stdin, "{TASK}")?;
+        }
         wait_for(30, || {
             server.received().len() == 2 || matches!(run.0.try_wait(), Ok(Some(_)))
         });
@@ -359,8 +382,8 @@ exec /usr/bin/git "$@"
             marker.metadata().is_ok_and(|m| m.len() > 0) || matches!(run.0.try_wait(), Ok(Some(_)))
         });
         assert!(marker.exists(), "{}", fs::read_to_string(errors)?);
-        run.signal("-TERM")?;
-        run.check_exit(143)?;
+        run.signal(signal)?;
+        run.check_exit(code)?;
         let copy = fs::read_to_string(marker)?;
         assert!(std::path::Path::new(copy.trim()).join(".git").is_file());
         server.verify();

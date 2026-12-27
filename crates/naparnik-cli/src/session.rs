@@ -128,7 +128,7 @@ pub struct Session {
     /// What `/context` measures: the preamble's parts and the tools offered.
     pub context: ContextSources,
     /// The agents started with `run_agent`.
-    agents: Agents,
+    pub(crate) agents: Agents,
     /// Whether the agents work without questions.
     pub consent: consent::ConsentStatus,
 }

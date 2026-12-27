@@ -101,6 +101,49 @@ mod tests {
         PathAccess::Write(path.into())
     }
 
+    #[test]
+    fn saved_rules_match_the_exact_summary() {
+        let place = place();
+        for (tool, risk, summary, other) in [
+            (
+                "run_command",
+                Risk::Execute,
+                "cat 'logs/day.txt'",
+                r"cat 'logs\day.txt'",
+            ),
+            (
+                "fetch",
+                Risk::Network,
+                "https://example.com/a/b?q=*",
+                r"https://example.com/a\b?q=*",
+            ),
+        ] {
+            let mut policy = policy(&place, PermissionMode::Ask, &[]);
+            let rule = policy
+                .always_rule(tool, risk, summary, &[], &place.root)
+                .unwrap();
+            policy.add_allow_rule(&rule).unwrap();
+            let decide = |text| policy.decide(tool, risk, text, &[], &place.root);
+            assert_eq!(decide(summary), PolicyDecision::Allow);
+            assert!(matches!(decide(other), PolicyDecision::Ask { .. }));
+        }
+    }
+
+    #[test]
+    fn restrictive_rules_match_command_patterns() {
+        let place = place();
+        let rules = PermissionRules {
+            deny: vec!["run_command(*a/b*)".into()],
+            ask: vec!["run_command(echo c/d)".into()],
+            ..PermissionRules::default()
+        };
+        let policy =
+            PermissionPolicy::new(PermissionMode::FullAuto, &rules, &place.root, vec![]).unwrap();
+        let decide = |text| policy.decide("run_command", Risk::Execute, text, &[], &place.root);
+        assert!(matches!(decide(r"echo a\b"), PolicyDecision::Deny { .. }));
+        assert!(matches!(decide(r"echo c\d"), PolicyDecision::Ask { .. }));
+    }
+
     /// Whatever is asked about: with the offered rule the same call is not asked again, and
     /// without one the plain form would not have helped (but for a dangerous command).
     #[test]
