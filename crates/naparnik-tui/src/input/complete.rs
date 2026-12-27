@@ -69,14 +69,17 @@ impl Files {
     /// The `most` paths best matching `query`: the highest score first, then the shortest, then
     /// by name. An empty query takes the first ones of the walk.
     fn best(&self, query: &str, most: usize) -> Vec<&str> {
+        self.matching(query, most, |_| true)
+    }
+
+    fn matching(&self, query: &str, most: usize, accept: impl Fn(&str) -> bool) -> Vec<&str> {
+        let paths = self.paths.iter().filter(|(path, _)| accept(path));
         if query.is_empty() {
-            let first = self.paths.iter().take(most);
+            let first = paths.take(most);
             return first.map(|(path, _)| path.as_str()).collect();
         }
         let query: Vec<char> = lower(query).chars().collect();
-        let mut found: Vec<(i64, &str)> = self
-            .paths
-            .iter()
+        let mut found: Vec<(i64, &str)> = paths
             .filter_map(|(path, folded)| score(&query, folded).map(|s| (s, path.as_str())))
             .collect();
         // Only the best ones are sorted: the order is total, so they come out as from a full sort.
@@ -155,11 +158,40 @@ pub(crate) fn popup(
     commands: &[CommandInfo],
     files: &Files,
 ) -> Option<Popup> {
+    if let Some(query) = text.strip_prefix("/attach ") {
+        return attachment_popup(query, cursor, files);
+    }
     let popup = match command_popup(text, cursor, commands) {
         Some(popup) => popup,
         None => path_popup(text, cursor, files)?,
     };
     (!popup.items.is_empty() || popup.cut).then_some(popup)
+}
+
+/// Use the local file index only. Tab completes the entire argument, without an @.
+fn attachment_popup(query: &str, cursor: usize, files: &Files) -> Option<Popup> {
+    let start = "/attach ".len();
+    if start + query.len() != cursor || query.ends_with(' ') || query.starts_with("--") {
+        return None;
+    }
+    let query = query.trim_start_matches('"');
+    let items: Vec<_> = files
+        .matching(query, MAX_ITEMS, naparnik_core::slash::files::supported)
+        .into_iter()
+        .map(|path| Item {
+            label: path.to_owned(),
+            detail: String::new(),
+            replacement: format!("\"{path}\""),
+            unfinished: false,
+        })
+        .collect();
+    (!items.is_empty()).then_some(Popup {
+        kind: Kind::Path,
+        range: start..cursor,
+        items,
+        selected: 0,
+        cut: files.cut,
+    })
 }
 
 /// `/name` while the cursor is in the first word of a field that starts with `/`.

@@ -12,7 +12,7 @@ use common::{Harness, ROOT, budget, config, policy, result, tool_msg};
 use naparnik_api::{ApiError, CompactStatus, ErrorKind, ToolStatus};
 use naparnik_core::config::{CompactSettings, PermissionMode, Ratio};
 use naparnik_core::engine::{Engine, EngineConfig, PreambleSource, ResumeState};
-use naparnik_core::protocol::{CallStatus, Event, Op};
+use naparnik_core::protocol::{CallStatus, Event, Op, ToolKind};
 use naparnik_core::session::{
     JournalSink, JournalWriter, PendingCall, SessionMeta, SessionState, read_journal,
 };
@@ -147,6 +147,35 @@ async fn resume_sends_the_next_message_under_the_saved_leaf_with_the_note() {
             conversation: "conv-1".into()
         }
     );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_resumed_chat_reports_an_unavailable_mcp_tool() {
+    let name = "mcp__demo__lookup";
+    let script = ScriptedBackend::new();
+    script
+        .expect_get_conversation(Ok(()))
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("u8", Some("a7"))
+                .assistant_start("a8", "u8")
+                .assistant_final("a8", "u8", "", &[("c1", name, "{}")], "tool_calls", None),
+        )
+        .expect_send(SseBuilder::new().assistant_final("a9", "a8", "Done", &[], "stop", None))
+        .always_budget(Ok(budget()));
+    let (mut h, _) = start(script, resumed_config(resume("conv-1", "a7", &[]))).await;
+    h.input("дальше");
+    let events = h
+        .until(|e| matches!(e, Event::ToolCallStarted { .. }))
+        .await;
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCallStarted {
+        name: tool, kind: ToolKind::Client, ..
+    } if tool == name)));
+    h.turn().await;
+    let gone = "This tool is no longer available. Do not retry it until it is listed again.";
+    let expected = result("c1", ToolStatus::Error, Some(gone));
+    assert_eq!(h.sent()[1], tool_msg("a8", vec![expected]));
     h.finish().await;
 }
 

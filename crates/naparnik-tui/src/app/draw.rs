@@ -63,7 +63,7 @@ fn parts(app: &App, area: Rect) -> Parts {
         tools,
         plan,
         approval: dialog_lines(app, width, area.height),
-        queue: app.queue_lines(width),
+        queue: app.file_and_queue_lines(width),
     }
 }
 
@@ -74,6 +74,9 @@ pub fn dialog_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
     let room = height.saturating_sub(app.input.desired_height(width).saturating_add(2));
     if let Some(approval) = &app.approval {
         return approval.window(width, theme, approval.dialog_room(room, height));
+    }
+    if app.files.asking() {
+        return app.files.lines(width, height, app.last_tick);
     }
     if let Some(trust) = &app.trust {
         // On a low screen the input field makes room (only the status line stays).

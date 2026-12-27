@@ -1037,10 +1037,10 @@ async fn a_picture_is_refused_by_its_content() {
         let out = ReadFile.run(json!({"path": path}), &ctx).await;
         assert_eq!(out.status, ToolOutcome::Error);
         assert!(
-            out.text.contains("does not accept pictures") && !out.text.contains("pixels"),
+            out.text.contains("cannot read pictures") && !out.text.contains("pixels"),
             "{}",
             out.text
         );
-        assert!(out.display.unwrap().contains("картинки не принимает"));
+        assert!(out.display.unwrap().contains("/attach"));
     }
 }

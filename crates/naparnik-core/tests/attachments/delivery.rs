@@ -179,7 +179,15 @@ async fn confirm_after_ignored(
             .iter()
             .any(|e| matches!(e, Event::AssistantMessage { text, .. } if text == "ok"))
     );
-    assert!(!events.iter().any(|e| matches!(e, Event::Warning { .. })));
+    let warnings: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("проигнорировал вызовы инструментов"));
     assert!(engine.take_attachment_draft().is_none());
     input(engine);
     turn(engine).await;

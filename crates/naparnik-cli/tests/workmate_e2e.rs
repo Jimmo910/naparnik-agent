@@ -310,6 +310,28 @@ fn exec_sends_a_skill_body_with_its_parameters() {
     assert_eq!(user_text(&first_message(&server)), sent);
 }
 
+#[test]
+fn exec_keeps_double_dashes_inside_a_parameter_and_the_task_separate() {
+    let sb = Sandbox::new();
+    write(
+        &sb.home().join(".workmate/skills/demo-navyk/SKILL.md"),
+        &DEMO.replace("${line}", "${line} (${text})"),
+    );
+    let server = MockServer::start();
+    expect_turn(&server);
+    let params = "text=login -- urgent;line=7";
+    let task = "explain git diff --";
+    let r = run(
+        sb.command(&server.url()),
+        &["exec", "--skill", "demo-navyk", "--params", params, task],
+    );
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    server.verify();
+    let line = format!("/demo-navyk {params} -- {task}");
+    let body = format!("# Демо-навык\n\nНомер строки: 7 (login -- urgent).\n\n{task}");
+    assert_eq!(user_text(&first_message(&server)), invoked(&line, &body));
+}
+
 /// A missing `${line}`: an error naming it, nothing is sent, exit code 1.
 #[test]
 fn exec_refuses_a_skill_without_its_variables() {

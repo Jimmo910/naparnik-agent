@@ -8,7 +8,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use super::check::{at_path, check_error};
-use super::reader::checked_journal_files;
+use super::reader::{checked_journal_files, parse_journal};
 use super::{JournalWriter, SessionMeta, create_private_dir, read_journal, same_base_url};
 use crate::rewind::BACKUPS_EXT;
 
@@ -117,11 +117,22 @@ fn uses(path: &Path, conversation: &str, base_url: &str) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(at_path(path, &e)),
     };
+    snapshot_uses(path, &bytes, conversation, base_url)
+}
+
+fn snapshot_uses(
+    path: &Path,
+    bytes: &[u8],
+    conversation: &str,
+    base_url: &str,
+) -> io::Result<bool> {
     // The cheap test first: most journals never mention it.
-    if !String::from_utf8_lossy(&bytes).contains(conversation) {
+    if !String::from_utf8_lossy(bytes).contains(conversation) {
         return Ok(false);
     }
-    let journal = read_journal(path).map_err(check_error)?;
+    // Do not reopen the path. If this snapshot shows a shared conversation, retention
+    // checks again under the removal lock.
+    let journal = parse_journal(path, bytes).map_err(check_error)?;
     Ok(same_base_url(&journal.meta.base_url, base_url)
         && journal.conversations().iter().any(|c| c == conversation))
 }
@@ -266,6 +277,18 @@ mod tests {
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].session_id, first);
         }
+    }
+
+    #[test]
+    fn a_journal_removed_after_reading_is_checked_from_its_snapshot() {
+        let data = tempfile::tempdir().unwrap();
+        let (_, path) = journal(data.path(), &[], "shared", "mentioned");
+        let bytes = fs::read(&path).unwrap();
+        // Another worker removes the journal between the read and the conversation check.
+        fs::remove_file(&path).unwrap();
+        assert!(snapshot_uses(&path, &bytes, "shared", "http://x").unwrap());
+        assert!(!snapshot_uses(&path, &bytes, "mentioned", "http://x").unwrap());
+        assert!(!uses(&path, "shared", "http://x").unwrap());
     }
 
     #[test]

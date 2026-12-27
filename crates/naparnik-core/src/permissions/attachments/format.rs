@@ -39,7 +39,9 @@ impl Format {
                 let package = office::kind(bytes);
                 (
                     package == Some(expected),
-                    package.is_none() && bytes.starts_with(b"PK\x03\x04"),
+                    package.is_none()
+                        && bytes.starts_with(b"PK\x03\x04")
+                        && !office::has_directory(bytes),
                 )
             }
         };
