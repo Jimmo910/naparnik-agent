@@ -166,6 +166,9 @@ impl Repl {
             return Ok(());
         }
         let input = std::mem::take(&mut self.term.typed);
+        if self.file_in_turn(&input) {
+            return Ok(());
+        }
         let entry = match parse_input_with(&input, &self.session.workmate) {
             Input::Empty => return Ok(()),
             // Before the parser's trim: only a `!` typed first is a command.

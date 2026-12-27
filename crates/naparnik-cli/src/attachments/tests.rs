@@ -162,3 +162,70 @@ fn a_shared_reader_outlives_detach_and_reports_refusals_as_text() {
         "Файл plot.png не найден. Проверьте путь."
     );
 }
+
+#[tokio::test]
+async fn a_read_answer_does_not_answer_the_storage_question() {
+    use naparnik_core::slash::FileCommand;
+
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::fixture(root.path(), "https://example.org", "test-only").unwrap();
+    let policy = file_policy(&ctx).unwrap();
+    let (_, consent) = client_with_consent(&ctx, ctx.key().unwrap()).unwrap();
+    let mut uploads = Uploads::new(consent.clone(), None);
+    let path = root.path().join("outside.png");
+    fs::write(&path, PNG).unwrap();
+    let add = || FileCommand::Add(path.to_string_lossy().into_owned());
+    let mut prompts = Vec::new();
+    let error = uploads
+        .command(add(), &ctx.cwd, &policy, async |screen: String| {
+            prompts.push(screen);
+            false
+        })
+        .await
+        .unwrap_err();
+    assert!(!error.contains(root.path().to_string_lossy().as_ref()));
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("вне проекта"));
+    assert!(uploads.marks().is_empty());
+    uploads
+        .command(add(), &ctx.cwd, &policy, async |_| true)
+        .await
+        .unwrap();
+    let mut image = PNG.to_vec();
+    image[19] = 5;
+    fs::write(ctx.cwd.join("local.png"), image).unwrap();
+    uploads
+        .command(
+            FileCommand::Add("local.png".into()),
+            &ctx.cwd,
+            &policy,
+            async |_| panic!(),
+        )
+        .await
+        .unwrap();
+    let result = uploads
+        .prepare("check".into(), &policy, async |screen: String| {
+            prompts.push(screen);
+            false
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("бессрочно"));
+    assert!(prompts[1].contains("outside.png · 29 байт"));
+    assert!(prompts[1].contains("local.png · 29 байт"));
+    assert!(!prompts[1].contains(root.path().to_string_lossy().as_ref()));
+    assert!(!consent.is_granted().unwrap());
+    assert_eq!(uploads.marks().len(), 2);
+    let draft = uploads
+        .prepare("check".into(), &policy, async |_| true)
+        .await
+        .unwrap();
+    assert_eq!(draft.files.len(), 2);
+    assert!(consent.is_granted().unwrap());
+    uploads
+        .command(FileCommand::Forget, &ctx.cwd, &policy, async |_| true)
+        .await
+        .unwrap();
+    assert!(!consent.is_granted().unwrap());
+}

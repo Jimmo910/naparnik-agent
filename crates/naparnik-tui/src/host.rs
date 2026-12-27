@@ -37,7 +37,10 @@ pub enum HostRequest {
     McpResources(Option<String>),
     /// `/server:prompt args`: ask the MCP server for the text; answered with [`HostReply::Prompt`] of
     /// the same `id`. Other requests go on meanwhile.
-    Prompt { id: u64, call: Invocation },
+    Prompt {
+        id: u64,
+        call: Invocation,
+    },
     /// Stop preparing the message: drop the MCP prompt request or cancel the skill's tools.
     PromptStop,
     /// `/hooks`: the hooks, where they are from and whether they run.
@@ -78,7 +81,10 @@ pub enum HostRequest {
     /// [`HostReply::CopiedLast`].
     CopyLast(CopyWhat),
     /// `/context [all]`: the parts of the context, with the numbers of the last answer in it.
-    Context { all: bool, usage: Option<LastUsage> },
+    Context {
+        all: bool,
+        usage: Option<LastUsage>,
+    },
     /// `/resume`: the sessions of the project that can be resumed (most recent first).
     ResumeList,
     /// Del in the `/resume` list, confirmed: delete the session; answered with
@@ -93,13 +99,49 @@ pub enum HostRequest {
     RewindOffer(usize),
     /// Run the `!tool(...)` calls of a `.workmate` skill ([`Expansion::tool_calls`]) through the
     /// session's permission policy; answered with [`HostReply::SkillResults`] of the same `id`.
-    SkillTools { id: u64, expansion: Expansion },
+    SkillTools {
+        id: u64,
+        expansion: Expansion,
+    },
     /// Put the text the user selected with the mouse on the clipboard; answered with
     /// [`HostReply::Copied`].
     Copy(String),
-    /// These paths, as the user typed or dropped them, look like pictures: is one of them an
-    /// existing picture file? Answered with [`HostReply::Pictures`].
-    Pictures(Vec<String>),
+    FilesForMessage(FileRequest),
+}
+
+/// Paths and questions are private to the host and its current screen.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileRequest {
+    Command(naparnik_core::slash::FileCommand),
+    Answer(bool),
+    Send {
+        message: String,
+        typed: Option<String>,
+    },
+    Cancel,
+    Delivered(Vec<naparnik_core::protocol::AttachmentMeta>),
+    Recover,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileReply {
+    Question(String),
+    Draft {
+        marks: Vec<String>,
+        report: Result<Option<String>, String>,
+    },
+}
+
+impl std::fmt::Debug for FileRequest {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("FileRequest(..)")
+    }
+}
+
+impl std::fmt::Debug for FileReply {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("FileReply(..)")
+    }
 }
 
 /// What a front end knows for `/status`.
@@ -154,9 +196,15 @@ pub enum HostReply {
     /// The answer to [`HostRequest::ResumeList`].
     ResumeList(Vec<ResumeEntry>),
     /// The session is deleted or archived: it leaves the list, `note` says what was done.
-    SessionGone { path: PathBuf, note: String },
+    SessionGone {
+        path: PathBuf,
+        note: String,
+    },
     /// The session stays where it was: `why` says it.
-    SessionKept { path: PathBuf, why: String },
+    SessionKept {
+        path: PathBuf,
+        why: String,
+    },
     /// The answer to [`HostRequest::RewindList`], the newest message first.
     RewindList(Vec<RewindEntry>),
     /// The answer to [`HostRequest::RewindOffer`].
@@ -172,7 +220,10 @@ pub enum HostReply {
         untracked: Vec<String>,
     },
     /// The answer to [`HostRequest::Fork`]: the branch to switch to and the lines to show.
-    Forked { entry: ResumeEntry, note: String },
+    Forked {
+        entry: ResumeEntry,
+        note: String,
+    },
     /// The results of [`HostRequest::SkillTools`] in call order, and the warnings.
     SkillResults {
         id: u64,
@@ -187,8 +238,7 @@ pub enum HostReply {
     /// The project's files for `@` completion ([`crate::input::scan_files`]); the host sends it
     /// unasked when the TUI starts.
     Files(FileIndex),
-    /// The answer to [`HostRequest::Pictures`].
-    Pictures(bool),
+    FilesForMessage(FileReply),
     /// The answer to [`HostRequest::Copy`].
     Copied(Copied),
     /// The answer to [`HostRequest::CopyLast`]: where the text went and what to say about it.

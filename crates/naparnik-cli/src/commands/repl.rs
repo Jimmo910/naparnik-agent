@@ -54,6 +54,7 @@ mod answers;
 mod background;
 mod changes;
 mod context;
+mod files;
 mod loops;
 mod mcp;
 mod memory;
@@ -480,6 +481,10 @@ impl Repl {
                 }
                 Typed::Eof | Typed::Quit => break,
             };
+            if self.file_input(&input).await? {
+                self.show_notices()?;
+                continue;
+            }
             match parse_input_with(&input, &self.session.workmate) {
                 // Before the parser's trim: only a `!` typed first is a command.
                 _ if input.starts_with('!') => self.shell(&input).await?,
@@ -495,20 +500,9 @@ impl Repl {
         Ok(())
     }
 
-    async fn send_message(&mut self, text: String) -> anyhow::Result<()> {
-        self.send(Op::UserInput { text })?;
-        self.wait(|e| {
-            matches!(
-                e,
-                Event::TurnCompleted { .. } | Event::TurnInterrupted | Event::Error { .. }
-            )
-        })
-        .await
-        .map(drop)
-    }
-
     async fn command(&mut self, command: Command) -> anyhow::Result<()> {
         match command {
+            Command::Files(command) => self.file_command(command).await,
             Command::Help => println!("{}", text::repl_help(&self.session.workmate)),
             Command::New => self.new_conversation()?,
             Command::Trust(arg) => println!("{}", self.trust.run(&arg)),
@@ -671,6 +665,7 @@ impl Repl {
                     }
                     self.observe(&event);
                     self.renderer.event(&event)?;
+                    self.file_event(&event).await?;
                     self.queue_event(&event)?;
                     if let Event::Error { kind, message } = &event
                         && budget::wants_reset_time(*kind, message)

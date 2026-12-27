@@ -1,18 +1,68 @@
-//! Pictures in the input field: the service does not take them, and the user is told so.
-//! What reaches the program is an empty paste (the clipboard has no text: some terminals send it
-//! for a picture), the path of a file dropped on the window, as a paste or, on Windows, as typed
-//! keys, or `@path` in a message. The text itself is left as it is: a path may be meant as a path.
-//! Whether the file is there and is a picture, the host finds out ([`HostRequest::Pictures`]).
+//! The field keeps text and file marks separate. Opening a path and uploading a
+//! selection are two independent actions, both initiated at the keyboard.
+use std::time::Instant;
 
-use naparnik_core::slash::shell_command;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use naparnik_core::protocol::{Event, Op};
+use naparnik_core::slash::{Command, FileCommand, files, shell_command};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
 
+use super::lines::wrap;
 use super::{App, AppEffect};
-use crate::host::HostRequest;
+use crate::host::{FileReply, FileRequest, HostRequest};
 use crate::text;
 
-const EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
-/// Most paths of one message the host is asked about.
-const MAX_ASKED: usize = 8;
+mod question;
+use question::Question;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct Files {
+    marks: Vec<String>,
+    selected: Option<usize>,
+    question: Option<Question>,
+    waiting: bool,
+    submitted: Option<String>,
+    progress: Option<String>,
+    kept: Option<String>,
+}
+
+impl std::fmt::Debug for Files {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("Files")
+            .field("count", &self.marks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Files {
+    pub(super) fn busy(&self) -> bool {
+        self.waiting || self.asking()
+    }
+
+    pub(super) fn asking(&self) -> bool {
+        self.question.is_some()
+    }
+
+    pub(super) fn lines(
+        &self,
+        width: u16,
+        height: u16,
+        now: Option<Instant>,
+    ) -> Vec<Line<'static>> {
+        self.question
+            .as_ref()
+            .map(|q| q.lines(width, height.saturating_sub(1), now))
+            .unwrap_or_default()
+    }
+}
+
+fn request(action: FileRequest) -> AppEffect {
+    AppEffect::Host(HostRequest::FilesForMessage(action))
+}
 
 /// Why a key that asks for a paste pasted nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,196 +88,197 @@ impl App {
         self.note(&why, self.theme.warning(), fx);
     }
 
-    /// A paste, and the note about a picture in it when it went to the input field.
     pub(super) fn paste_noted(&mut self, pasted: &str, fx: &mut Vec<AppEffect>) {
-        let to_field = !self.dialog_open();
-        self.paste(pasted);
-        if !to_field {
+        if self.files.asking() {
+            self.held = None;
+            if let Some(question) = &mut self.files.question {
+                question.allow = false;
+            }
             return;
         }
-        if pasted.is_empty() {
+        if self.dialog_open() {
+            self.paste(pasted);
+        } else if pasted.is_empty() {
             self.note(text::PASTE_WITHOUT_TEXT, self.theme.warning(), fx);
+        } else if files::dropped(pasted).is_some() && !self.input.text().starts_with("/attach ") {
+            self.offer_file(pasted);
+        } else {
+            self.files.selected = None;
+            self.paste(pasted);
         }
-        ask_host(full_path(pasted).into_iter().collect(), fx);
     }
 
-    /// Sends the message of the field. A picture named in it is only a path for the model, and the
-    /// user is told so: after an `@` that was typed, or as the whole message, which is what a dropped
-    /// file leaves on Windows. A command is not a message.
+    fn offer_file(&mut self, pasted: &str) {
+        if let Some(path) = files::dropped(pasted) {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            let body = files::text::offer(name);
+            self.files.question = Some(Question::new(body, Some(pasted.to_owned())));
+        }
+    }
+
+    /// Only a submission from the field can take this draft. Commands, scheduled
+    /// messages, queue deliveries and mentions never consume its marks.
     pub(super) fn submit_noted(&mut self, message: String, fx: &mut Vec<AppEffect>) {
         let typed = self.input.take_typed();
-        let pictures = if self.parse(&message).is_some() || shell_command(&message).is_some() {
-            Vec::new()
+        let kept = self.files.kept.take().as_ref() == Some(&message);
+        let command = self.parse(&message);
+        if let Some(Command::Files(command)) = command {
+            self.file_command(command, fx);
+            return;
+        }
+        if !kept
+            && matches!(command, None | Some(Command::Unknown(_)))
+            && files::dropped(&message).is_some()
+        {
+            self.offer_file(&message);
+            return;
+        }
+        if !kept && (command.is_some() || shell_command(&message).is_some()) {
+            self.submit_typed(message, typed, fx);
+        } else if !self.files.marks.is_empty() {
+            if !self.between_turns() {
+                self.input.bring_back(&[message]);
+                self.note(files::text::BUSY, self.theme.warning(), fx);
+                return;
+            }
+            self.files.waiting = true;
+            self.files.submitted = Some(message.clone());
+            self.follow_transcript_tail();
+            fx.push(request(FileRequest::Send { message, typed }));
+        } else if kept {
+            self.echo(&message, fx);
+            self.send_at_transcript_tail(message, fx);
         } else {
-            let own = typed.as_deref().unwrap_or(&message);
-            full_path(&message).map_or_else(|| mentioned_pictures(own), |path| vec![path])
-        };
-        self.submit_typed(message, typed, fx);
-        ask_host(pictures, fx);
-    }
-
-    /// The host has looked at the paths.
-    pub(super) fn pictures_found(&mut self, found: bool, fx: &mut Vec<AppEffect>) {
-        if found {
-            self.note(text::PICTURE_NOT_ACCEPTED, self.theme.warning(), fx);
-        }
-    }
-}
-
-fn ask_host(pictures: Vec<String>, fx: &mut Vec<AppEffect>) {
-    if !pictures.is_empty() {
-        fx.push(AppEffect::Host(HostRequest::Pictures(pictures)));
-    }
-}
-
-fn is_picture(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(name, extension)| {
-        !name.is_empty() && EXTENSIONS.iter().any(|e| extension.eq_ignore_ascii_case(e))
-    })
-}
-
-/// The full path of a picture that is the whole `text`, as terminals type a dropped file: bare, in
-/// quotes or as a `file://` address.
-fn full_path(text: &str) -> Option<String> {
-    let path = text.trim().trim_matches(['"', '\'']);
-    let drive = path.as_bytes().get(1..3);
-    let full = path.starts_with(['/', '~'])
-        || path.starts_with("file://")
-        || path.starts_with(r"\\")
-        || drive.is_some_and(|d| d == br":\" || d == b":/");
-    (full && !path.contains('\n') && is_picture(path)).then(|| path.to_owned())
-}
-
-/// The pictures of `@path` and `@"path with spaces"` in a message.
-fn mentioned_pictures(message: &str) -> Vec<String> {
-    let word_start = |at: usize| {
-        let before = message[..at].chars().next_back();
-        before.is_none_or(char::is_whitespace)
-    };
-    message
-        .match_indices('@')
-        .filter(|&(at, _)| word_start(at))
-        .map(|(at, _)| mentioned(&message[at + 1..]))
-        .filter(|path| is_picture(path))
-        .take(MAX_ASKED)
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The path at the start of `rest`, the text after an `@`.
-fn mentioned(rest: &str) -> &str {
-    match rest.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next().unwrap_or_default(),
-        None => {
-            let word = rest.split(char::is_whitespace).next().unwrap_or_default();
-            word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')'])
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use naparnik_core::config::PermissionMode;
-    use naparnik_core::protocol::Op;
-
-    use super::*;
-    use crate::app::{AppInput, AppOptions};
-    use crate::host::HostReply;
-
-    fn app() -> App {
-        App::new(AppOptions {
-            width: 100,
-            height: 20,
-            no_color: true,
-            mode: PermissionMode::Ask,
-            trusted: true,
-        })
-    }
-
-    /// The paths the host is asked about.
-    fn asked(fx: &[AppEffect]) -> Vec<&str> {
-        fx.iter()
-            .filter_map(|effect| match effect {
-                AppEffect::Host(HostRequest::Pictures(paths)) => Some(paths),
-                _ => None,
-            })
-            .flatten()
-            .map(String::as_str)
-            .collect()
-    }
-
-    fn paste(app: &mut App, pasted: &str) -> Vec<AppEffect> {
-        app.handle(AppInput::Paste(pasted.into()))
-    }
-
-    fn submit(app: &mut App, message: &str) -> Vec<AppEffect> {
-        app.input.set_text(message);
-        let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        app.handle(AppInput::Key(key, Instant::now()))
-    }
-
-    #[test]
-    fn a_dropped_path_is_asked_about_and_stays() {
-        for (pasted, path) in [
-            ("/home/user/shot.PNG", "/home/user/shot.PNG"),
-            ("'/home/user/my shot.jpg' ", "/home/user/my shot.jpg"),
-            (r"C:\shots\a.bmp", r"C:\shots\a.bmp"),
-            ("file:///home/user/a.webp", "file:///home/user/a.webp"),
-        ] {
-            let mut app = app();
-            assert_eq!(asked(&paste(&mut app, pasted)), [path]);
-            assert_eq!(app.input.text(), pasted);
-        }
-        for text in ["/home/user/a.rs", "see a.png", "a.png", "line\n/x/a.png"] {
-            assert_eq!(paste(&mut app(), text), [], "{text}");
+            self.submit_typed(message, typed, fx);
         }
     }
 
-    #[test]
-    fn the_note_comes_only_for_a_picture_that_is_there() {
-        for (found, noted) in [(true, true), (false, false)] {
-            let fx = app().handle(AppInput::Host(HostReply::Pictures(found)));
-            assert_eq!(format!("{fx:?}").contains("не принимает"), noted);
+    pub(super) fn file_command(&mut self, command: FileCommand, fx: &mut Vec<AppEffect>) {
+        self.files.selected = None;
+        if command == FileCommand::Pick {
+            self.input.set_text("/attach ");
+            self.note(text::FILE_PATH, self.theme.dim(), fx);
+            return;
+        }
+        self.files.waiting = true;
+        fx.push(request(FileRequest::Command(command)));
+    }
+
+    pub(super) fn clear_files(&mut self, fx: &mut Vec<AppEffect>) {
+        if !self.files.marks.is_empty() {
+            self.files = Files::default();
+            self.file_command(FileCommand::Clear, fx);
         }
     }
 
-    #[test]
-    fn a_paste_without_text_is_answered() {
-        let mut app = app();
-        let fx = paste(&mut app, "");
-        assert!(format!("{fx:?}").contains("нет текста"));
-        assert!(app.input.is_empty());
-    }
-
-    #[test]
-    fn the_pictures_of_a_message_are_asked_about() {
-        for (message, pictures) in [
-            ("что здесь? @docs/shot.png", vec!["docs/shot.png"]),
-            ("@\"my shots/a.jpeg\" что это", vec!["my shots/a.jpeg"]),
-            ("сравни @a.gif, и @b.png", vec!["a.gif", "b.png"]),
-            // A file dropped on the window on Windows.
-            (r"C:\my shots\a.png", vec![r"C:\my shots\a.png"]),
-            ("поправь @src/main.rs", vec![]),
-            ("вставь a.png в README", vec![]),
-            ("mail@a.png", vec![]),
-        ] {
-            let fx = submit(&mut app(), message);
-            let sent = AppEffect::SendOp(Op::UserInput {
-                text: message.into(),
-            });
-            assert!(fx.contains(&sent), "{fx:?}");
-            assert_eq!(asked(&fx), pictures, "{message}");
+    pub(super) fn file_reply(&mut self, reply: FileReply, fx: &mut Vec<AppEffect>) {
+        self.held = None;
+        match reply {
+            FileReply::Question(body) => self.files.question = Some(Question::new(body, None)),
+            FileReply::Draft { marks, report } => {
+                self.files.marks = marks;
+                self.files.waiting = false;
+                self.files.question = None;
+                self.files.progress = None;
+                if let Some(message) = self.files.submitted.take() {
+                    self.input.bring_back(&[message]);
+                }
+                match report {
+                    Ok(Some(body)) => self.note_text(&body, fx),
+                    Ok(None) => {}
+                    Err(error) => self.note(&error, self.theme.warning(), fx),
+                }
+            }
         }
     }
 
-    #[test]
-    fn a_command_is_not_asked_about() {
-        for command in ["/rename Обзор @logo.png", "/find @logo.png", "!ls @a.png"] {
-            let fx = submit(&mut app(), command);
-            assert!(asked(&fx).is_empty(), "{command}");
+    pub(super) fn file_event(&mut self, event: &Event, fx: &mut Vec<AppEffect>) {
+        if let Some(progress) = files::text::progress(event) {
+            self.files.progress = Some(progress);
         }
+        match event {
+            Event::UserMessage { text, attachments } if !attachments.is_empty() => {
+                let mut marks = Vec::new();
+                for (i, file) in attachments.iter().enumerate() {
+                    marks.push(files::text::mark(i, &file.filename, file.size_bytes));
+                }
+                self.echo(&format!("{}\n{text}", marks.join("  ")), fx);
+                self.files = Files::default();
+                fx.push(request(FileRequest::Delivered(attachments.clone())));
+            }
+            Event::Error { .. }
+            | Event::TurnInterrupted
+            | Event::TurnCompleted { .. }
+            | Event::Warning { .. }
+                if self.files.submitted.is_some() =>
+            {
+                fx.push(request(FileRequest::Recover))
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn file_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) -> bool {
+        if !burst && self.pasted_file_command(key, fx) {
+            return true;
+        }
+        if !key.modifiers.is_empty() || burst || self.input.is_popup_open() {
+            return false;
+        }
+        if key.code == KeyCode::Enter
+            && self.input.text().trim().is_empty()
+            && !self.files.marks.is_empty()
+        {
+            self.note(files::text::QUESTION, self.theme.warning(), fx);
+            return true;
+        }
+        if let Some(index) = self.files.selected.take() {
+            match key.code {
+                KeyCode::Delete | KeyCode::Backspace => {
+                    self.file_command(FileCommand::Remove(index), fx)
+                }
+                KeyCode::Left => self.files.selected = Some(index.saturating_sub(1)),
+                KeyCode::Right => {
+                    self.files.selected = Some((index + 1).min(self.files.marks.len() - 1))
+                }
+                KeyCode::Esc | KeyCode::Down => {}
+                _ => return false,
+            }
+            return true;
+        }
+        if key.code == KeyCode::Up && self.input.cursor() == 0 && !self.files.marks.is_empty() {
+            self.files.selected = Some(0);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn file_and_queue_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let mut rows = self.queue_lines(width);
+        if self.files.asking()
+            || self.approval.is_some()
+            || (!self.files.waiting && self.dialog_open())
+        {
+            return rows;
+        }
+        let mut line = Line::default();
+        for (index, mark) in self.files.marks.iter().enumerate() {
+            let mut style = self.theme.bold();
+            if self.files.selected == Some(index) {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            if index > 0 {
+                line.push_span("  ");
+            }
+            line.push_span(Span::styled(mark.clone(), style));
+        }
+        if !self.files.marks.is_empty() {
+            rows.extend(wrap(line, width));
+        }
+        if self.files.waiting {
+            let status = self.files.progress.as_deref().unwrap_or(text::FILE_WAIT);
+            rows.extend(wrap(Line::from(status.to_owned()), width));
+        }
+        rows
     }
 }

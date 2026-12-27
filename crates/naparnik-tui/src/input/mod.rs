@@ -106,6 +106,12 @@ pub enum InputAction {
     Ignored,
 }
 
+fn private(text: &str) -> bool {
+    use naparnik_core::slash::{Command, files, parse};
+    matches!(parse(text), Some(Command::Find(_) | Command::Files(_)))
+        || files::dropped(text).is_some()
+}
+
 /// State of the input field.
 #[derive(Debug, Default)]
 pub struct InputState {
@@ -158,6 +164,15 @@ impl InputState {
         self.editor.cursor()
     }
 
+    pub(crate) fn pasted_command(&self) -> bool {
+        let field = self.editor.text();
+        let command = field.trim_start();
+        let start = field.len() - command.len();
+        let end = command.find(char::is_whitespace).unwrap_or(command.len());
+        self.editor.is_pasted(start)
+            || (command.starts_with('/') && (start..start + end).any(|i| self.editor.is_pasted(i)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.editor.text().is_empty()
     }
@@ -175,7 +190,7 @@ impl InputState {
 
     /// [`Self::clear`] that Up can undo (Ctrl+C): the text goes to the history of this run.
     pub fn discard(&mut self) {
-        if !self.editor.text().trim().is_empty() {
+        if !self.editor.text().trim().is_empty() && !private(self.editor.text()) {
             self.history.push(&self.editor);
         }
         self.clear();
@@ -321,6 +336,11 @@ impl InputState {
             KeyCode::Down => popup.selected = (popup.selected + 1) % count,
             KeyCode::Char('n') if ctrl => popup.selected = (popup.selected + 1) % count,
             KeyCode::Tab if key.modifiers.is_empty() => return Some(self.accept(false)),
+            KeyCode::Enter
+                if key.modifiers.is_empty() && self.editor.text().starts_with("/attach ") =>
+            {
+                return None;
+            }
             KeyCode::Enter if key.modifiers.is_empty() => return Some(self.accept(true)),
             KeyCode::Esc => {
                 self.popup = None;
@@ -439,10 +459,7 @@ impl InputState {
         if text.starts_with('!') && !self.editor.text().starts_with('!') {
             text.insert(0, '\n');
         }
-        if !matches!(
-            naparnik_core::slash::parse(&text),
-            Some(naparnik_core::slash::Command::Find(_))
-        ) {
+        if !private(&text) {
             self.history.push(&self.editor);
             if let Some(sink) = &mut self.sink.0 {
                 sink(&text);

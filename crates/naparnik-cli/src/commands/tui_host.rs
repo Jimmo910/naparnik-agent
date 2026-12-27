@@ -21,6 +21,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
+mod files;
+
 use crate::clipboard;
 use crate::commands::{budget, diff, session_admin};
 use crate::context::Context;
@@ -56,6 +58,7 @@ pub(super) fn tools_text(tools: &[String], server_auto_accept: &[String]) -> Str
 pub(super) struct Host {
     client: Arc<Client>,
     ops: UnboundedSender<Op>,
+    uploads: files::Worker,
     /// The server a session deleted from `/resume` must be of.
     base_url: String,
     tools: Vec<String>,
@@ -130,6 +133,7 @@ impl Host {
         Self {
             client: Arc::clone(&session.client),
             ops: session.handle.ops.clone(),
+            uploads: files::Worker::new(ctx, session),
             base_url: config.settings.base_url.clone(),
             tools: session.tools.clone(),
             mcp: Arc::clone(&session.mcp),
@@ -174,6 +178,7 @@ impl Host {
                 let _ = copied.send(HostReply::Copied(end));
             }
         });
+        let files = self.uploads.start(&replies);
         let mut offers = JoinSet::new();
         offers.spawn(tell_of_offers(self.offers_changes.clone(), replies.clone()));
         // A closed channel means all preceding logouts have finished.
@@ -231,11 +236,8 @@ impl Host {
                 self.sign_in = None;
                 continue;
             }
-            if let HostRequest::Pictures(paths) = request {
-                // A path may be on a disk that does not answer.
-                let found = super::pictures::any(self.project_root.clone(), paths);
-                let replies = replies.clone();
-                tokio::spawn(async move { replies.send(HostReply::Pictures(found.await)) });
+            if let HostRequest::FilesForMessage(action) = request {
+                files.request(action);
                 continue;
             }
             tokio::select! {
@@ -392,9 +394,9 @@ impl Host {
                 }
             }
             HostRequest::Copy(text) => HostReply::Copied(clipboard::copy(&SystemEnv, text).await),
-            HostRequest::Pictures(paths) => {
-                let root = self.project_root.clone();
-                HostReply::Pictures(super::pictures::any(root, paths).await)
+            // Served on the dedicated file channel above.
+            HostRequest::FilesForMessage(_) => {
+                HostReply::Error(crate::attachments::text::FAILED.to_owned())
             }
             HostRequest::RewindList => match rewind::list(self.journal.path.as_deref()).await {
                 Ok(points) => HostReply::RewindList(points.iter().map(rewind_entry).collect()),

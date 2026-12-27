@@ -1,0 +1,124 @@
+//! One ordered request stream per terminal host. File I/O waits off the screen loop.
+//! Dropping the host cancels a pending question, including the blocking reader behind it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use naparnik_core::engine::AttachmentSender;
+use naparnik_core::permissions::PermissionPolicy;
+use naparnik_tui::host::{FileReply, FileRequest, HostReply};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, watch};
+
+use super::{Context, Session};
+use crate::attachments::{Uploads, text};
+
+#[derive(Clone)]
+pub(super) struct Worker {
+    cwd: PathBuf,
+    policy: watch::Receiver<PermissionPolicy>,
+    uploads: Arc<Mutex<Uploads>>,
+    sender: AttachmentSender,
+}
+
+pub(super) struct Channel {
+    requests: UnboundedSender<(FileRequest, watch::Receiver<()>)>,
+    answers: UnboundedSender<bool>,
+    cancel: watch::Sender<()>,
+}
+
+impl Channel {
+    pub(super) fn request(&self, action: FileRequest) {
+        match action {
+            FileRequest::Answer(allow) => {
+                let _ = self.answers.send(allow);
+            }
+            FileRequest::Cancel => {
+                let _ = self.cancel.send(());
+            }
+            action => {
+                let _ = self.requests.send((action, self.cancel.subscribe()));
+            }
+        }
+    }
+}
+
+impl Worker {
+    pub(super) fn new(ctx: &Context, session: &Session) -> Self {
+        Self {
+            cwd: ctx.cwd.clone(),
+            policy: session.handle.policy.clone(),
+            uploads: Arc::clone(&session.uploads),
+            sender: session.handle.attachment_sender(),
+        }
+    }
+
+    pub(super) fn start(&self, replies: &UnboundedSender<HostReply>) -> Channel {
+        let (requests, mut actions) = unbounded_channel::<(FileRequest, watch::Receiver<()>)>();
+        let (answers, mut choices) = unbounded_channel::<bool>();
+        let worker = self.clone();
+        let replies = replies.clone();
+        tokio::spawn(async move {
+            while let Some((action, mut cancel)) = actions.recv().await {
+                let mut uploads = worker.uploads.lock().await;
+                let report = tokio::select! {
+                    biased;
+                    () = replies.closed() => return,
+                    _ = cancel.changed(), if matches!(action, FileRequest::Command(_) | FileRequest::Send { .. }) => Err(text::CANCELLED.to_owned()),
+                    result = worker.perform(action, &mut uploads, &replies, &mut choices) => {
+                        let Some(report) = result else { continue };
+                        report
+                    }
+                };
+                let draft = FileReply::Draft {
+                    marks: uploads.marks(),
+                    report,
+                };
+                if replies.send(HostReply::FilesForMessage(draft)).is_err() {
+                    return;
+                }
+            }
+        });
+        Channel {
+            requests,
+            answers,
+            cancel: watch::Sender::default(),
+        }
+    }
+
+    /// A successful submission is answered by the engine. The host updates its
+    /// selection only on delivery or when the engine returns a draft.
+    async fn perform(
+        &self,
+        action: FileRequest,
+        uploads: &mut Uploads,
+        replies: &UnboundedSender<HostReply>,
+        choices: &mut UnboundedReceiver<bool>,
+    ) -> Option<Result<Option<String>, String>> {
+        let ask = async |body: String| {
+            // A cancellation can win the race with the previous answer.
+            while choices.try_recv().is_ok() {}
+            let question = HostReply::FilesForMessage(FileReply::Question(body));
+            replies.send(question).is_ok() && choices.recv().await == Some(true)
+        };
+        let policy = self.policy.borrow().clone();
+        match action {
+            FileRequest::Command(command) => {
+                Some(uploads.command(command, &self.cwd, &policy, ask).await)
+            }
+            FileRequest::Send { message, typed } => {
+                let result = uploads
+                    .prepare(message, &policy, ask)
+                    .await
+                    .and_then(|draft| uploads.send(&self.sender, draft, typed));
+                result.err().map(Err)
+            }
+            FileRequest::Delivered(files) => {
+                uploads.delivered(&files);
+                None
+            }
+            FileRequest::Recover => uploads.recover(&self.sender).map(|_| Ok(None)),
+            FileRequest::Answer(_) | FileRequest::Cancel => None,
+        }
+    }
+}

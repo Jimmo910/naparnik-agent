@@ -565,8 +565,8 @@ pub(crate) fn batch_cut(chars: usize) -> String {
 
 pub(crate) fn picture(what: &str) -> String {
     format!(
-        "{what} is a picture: the service does not accept pictures, so its content cannot be seen; \
-         ask the user to describe it or to give the text"
+        "read_file cannot read pictures ({what}). Only the user can attach an image to a question. \
+         Ask the user to attach it or describe it."
     )
 }
 
