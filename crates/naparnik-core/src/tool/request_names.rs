@@ -5,11 +5,12 @@
 //! ones.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use naparnik_api::{ClientTool, StreamEvent};
 use sha2::{Digest as _, Sha256};
 
-use super::ToolRegistry;
+use super::{Tool, ToolRegistry};
 
 /// Longest tool name the API takes, in characters.
 pub const MAX_REQUEST_NAME_CHARS: usize = 64;
@@ -66,13 +67,52 @@ fn free_name(name: &str, hash: &str, taken: &BTreeSet<String>) -> String {
     }
 }
 
+/// The names sent in one user message and the client tools they identify, for all its rounds.
+#[derive(Default)]
+pub(crate) struct OfferedTools {
+    real_names: BTreeMap<String, String>,
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+}
+
+impl OfferedTools {
+    pub(crate) fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
+    }
+}
+
 impl ToolRegistry {
-    /// Over all tools, offered now or not: a short name means the same tool for the whole session.
+    /// Take the list once: a server can publish new tools while a specification is being read.
+    pub(crate) async fn for_message(&self) -> (Vec<ClientTool>, OfferedTools) {
+        let mut names = Vec::new();
+        let mut offered = OfferedTools::default();
+        let mut definitions = Vec::<ClientTool>::new();
+        for tool in self.all() {
+            if !tool.offered() {
+                names.push(tool.spec().name);
+                continue;
+            }
+            let spec = tool.current_spec().await;
+            names.push(spec.name.clone());
+            offered.tools.insert(spec.name.clone(), tool);
+            definitions.push(spec.into());
+        }
+        let short = shortened_names(&names);
+        for spec in &mut definitions {
+            let real = spec.name.clone();
+            if let Some(name) = short.get(&real) {
+                spec.name.clone_from(name);
+            }
+            offered.real_names.insert(spec.name.clone(), real);
+        }
+        (definitions, offered)
+    }
+
+    /// Include registered tools even when their mode keeps them out of the request.
     fn shortened(&self) -> BTreeMap<String, String> {
         shortened_names(&self.names())
     }
 
-    /// `tools` with their names as the API takes them: the one place a request gets them from.
+    /// Static definitions with their names as the API takes them.
     pub(super) fn with_request_names(&self, mut tools: Vec<ClientTool>) -> Vec<ClientTool> {
         let short = self.shortened();
         for tool in &mut tools {
@@ -92,10 +132,19 @@ impl ToolRegistry {
     }
 
     /// `event` with the real names of the tools the model calls.
-    pub(crate) fn with_real_names(&self, mut event: StreamEvent) -> StreamEvent {
+    pub(crate) fn with_real_names(
+        &self,
+        mut event: StreamEvent,
+        offered: &OfferedTools,
+    ) -> StreamEvent {
         if let StreamEvent::AssistantMessage(message) = &mut event {
             for call in &mut message.tool_calls {
-                call.name = self.real_name(&call.name);
+                // A later list can give the same short name to another tool.
+                call.name = offered
+                    .real_names
+                    .get(&call.name)
+                    .cloned()
+                    .unwrap_or_else(|| self.real_name(&call.name));
             }
         }
         event

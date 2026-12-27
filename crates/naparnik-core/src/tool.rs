@@ -26,6 +26,7 @@ use crate::sandbox::CommandSandbox;
 mod request_names;
 mod server_calls;
 mod text;
+pub(crate) use request_names::OfferedTools;
 pub use request_names::{MAX_REQUEST_NAME_CHARS, request_names, shortened_names};
 pub(crate) use server_calls::server_call;
 pub use server_calls::{known_names, server_call_name};
@@ -619,6 +620,25 @@ impl ToolRegistry {
         self.all().into_iter().find(|t| t.spec().name == name)
     }
 
+    /// A configured server owns its prefix even when its list is empty.
+    pub(crate) fn belongs_to_mcp(&self, name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(MCP_TOOL_PREFIX) else {
+            return name == MCP_RESOURCE_TOOL;
+        };
+        if let Some((server, _)) = rest.split_once("__") {
+            return !server.is_empty() && self.shared.servers().contains_key(server);
+        }
+        // A long server name itself can be shortened by free_name.
+        name.len() == MAX_REQUEST_NAME_CHARS
+            && rest.split_once('_').is_some_and(|(prefix, suffix)| {
+                let hash = suffix.split('_').next().unwrap_or_default();
+                !prefix.is_empty()
+                    && hash.len() == 8
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && self.shared.servers().keys().any(|s| s.starts_with(prefix))
+            })
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.all().iter().map(|t| t.spec().name).collect()
     }
@@ -633,11 +653,7 @@ impl ToolRegistry {
     /// The `tools` field of the next user message: the tools offered now ([`Tool::offered`]),
     /// each by its [`Tool::current_spec`], a name too long for the API shortened.
     pub async fn current_tools(&self) -> Vec<ClientTool> {
-        let mut tools = Vec::new();
-        for tool in self.all().into_iter().filter(|t| t.offered()) {
-            tools.push(tool.current_spec().await.into());
-        }
-        self.with_request_names(tools)
+        self.for_message().await.0
     }
 
     /// [`Self::current_tools`] by their [`Tool::spec`]: no look at the project.
@@ -751,6 +767,23 @@ mod tests {
     fn named(names: &[&'static str]) -> Vec<Arc<dyn Tool>> {
         let tool = |name: &&'static str| Arc::new(Named(name)) as Arc<dyn Tool>;
         names.iter().map(tool).collect()
+    }
+
+    #[test]
+    fn mcp_servers_own_their_full_and_short_request_names() {
+        for size in [48, 49, 50, 60] {
+            let shared = SharedTools::default();
+            let mut registry = ToolRegistry::new();
+            registry.share(shared.clone());
+            let server = "a".repeat(size);
+            shared.replace(&server, vec![]);
+            let name = format!("mcp__{server}__warehouse_report");
+            assert!(registry.belongs_to_mcp(&name));
+            let short = request_names(&[name]);
+            assert!(registry.belongs_to_mcp(&short[0]));
+            assert!(!registry.belongs_to_mcp("mcp__a__warehouse_report"));
+            assert!(!registry.belongs_to_mcp("mcp__knowledge-hub__Search_ITS"));
+        }
     }
 
     /// What a server offers now is what every clone of the registry has, at the place of the servers:

@@ -32,6 +32,11 @@ async fn limit_counts_the_envelope_and_rejects_overflow_before_reading() {
         .unwrap();
     let envelope = server.received()[0].body.len() as u64 - SIZE;
     let fits = MAX - envelope;
+    assert_eq!(naparnik_api::attachment_size_limit(NAME), fits);
+    assert_eq!(
+        naparnik_api::attachment_size_limit(&format!("\"{NAME}")),
+        fits - 3
+    );
     for size in [fits + 1, u64::MAX] {
         let err = api
             .upload_attachment(

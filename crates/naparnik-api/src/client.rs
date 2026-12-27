@@ -234,7 +234,7 @@ fn auth_header(key: &ApiKey) -> Result<HeaderValue, BuildError> {
 pub struct Client {
     http: reqwest::Client,
     base: Url,
-    /// Only to hide the key if a server error message repeats it.
+    /// Redact echoed secrets and verify the key used for attachment consent.
     key: ApiKey,
     request_timeout: Duration,
     compact_timeout: Duration,

@@ -162,8 +162,8 @@ fn finish_with_replay(
     result
 }
 
-/// How long leaving the screen waits for a deletion asked for from `/resume`.
-const REMOVAL_WAIT: Duration = Duration::from_secs(10);
+/// How long leaving the screen waits for a batch of deletions or logouts.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// A confirmed deletion is not dropped with the host: quitting and switching wait for its end,
 /// and say which one is not confirmed in time.
@@ -178,11 +178,89 @@ async fn finish_removals(
     app.append_transcript_text(text::REMOVAL_WAITING);
     // Only a notice: a screen that cannot be drawn does not stop the waiting.
     let _ = terminal.redraw(app);
-    let unconfirmed = await_removals(app, replies, REMOVAL_WAIT).await;
+    let unconfirmed = await_removals(app, replies, EXIT_WAIT).await;
     for journal in unconfirmed {
         let id = journal.file_stem().unwrap_or_default().to_string_lossy();
         app.append_transcript_text(&format!("{} {id}", text::REMOVAL_UNCONFIRMED));
     }
+}
+
+/// Leave the screen as soon as all requested logouts have answered.
+pub(super) async fn wait_logouts(
+    mut pending: Vec<String>,
+    requests: UnboundedSender<HostRequest>,
+    mut replies: UnboundedReceiver<HostReply>,
+    host: &mut JoinHandle<()>,
+    limit: Duration,
+    interrupt: impl Future<Output = ()>,
+) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let collect = async {
+        while !pending.is_empty() {
+            let Some(reply) = replies.recv().await else {
+                break;
+            };
+            if let HostReply::SignOutEnded { server, end } = reply
+                && let Some(index) = pending.iter().position(|name| name == &server)
+            {
+                pending.remove(index);
+                lines.push(end.unwrap_or_else(|why| format!("{}: {why}", text::ERROR)));
+            }
+        }
+        finish_host(requests, replies, host).await;
+    };
+    let interrupted = tokio::select! {
+        biased;
+        _ = tokio::time::timeout(limit, collect) => false,
+        () = interrupt => true,
+    };
+    lines.extend(
+        pending
+            .iter()
+            .map(|server| crate::mcp::logout_unconfirmed(server)),
+    );
+    (lines, interrupted)
+}
+
+async fn finish_logouts(
+    terminal: &mut AdaptiveTerminal,
+    app: &mut App,
+    requests: UnboundedSender<HostRequest>,
+    replies: UnboundedReceiver<HostReply>,
+    mut host: JoinHandle<()>,
+) -> bool {
+    let pending = app.take_logouts();
+    if pending.is_empty() {
+        return false;
+    }
+    app.append_transcript_text(crate::mcp::LOGOUT_WAITING);
+    app.follow_transcript_tail();
+    let _ = terminal.redraw(app);
+    let (lines, interrupted) = wait_logouts(
+        pending,
+        requests,
+        replies,
+        &mut host,
+        EXIT_WAIT,
+        terminal.wait_for_interrupt(),
+    )
+    .await;
+    for line in lines {
+        app.append_transcript_text(&line);
+    }
+    let _ = terminal.redraw(app);
+    interrupted
+}
+
+/// Close the channels and join the host, including queued logouts.
+pub(super) async fn finish_host(
+    requests: UnboundedSender<HostRequest>,
+    replies: UnboundedReceiver<HostReply>,
+    host: impl Future<Output = Result<(), tokio::task::JoinError>>,
+) {
+    drop(replies);
+    drop(requests);
+    let _ = host.await;
 }
 
 /// Keep one screen alive while replacing sessions; leaving it restores the shell before replay.
@@ -203,41 +281,52 @@ async fn run_terminal(
         let policy = session.handle.policy.clone();
         let files = send_files(ctx.config.project_root.clone(), policy, reply_tx.clone());
         let host = Host::new(ctx, session);
+        let closing = host.closing.clone();
         // What has changed since the app was made; the host tells of the changes from here on.
         let _ = reply_tx.send(HostReply::OffersChanged);
         let host = tokio::spawn(host.serve(request_rx, reply_tx));
         let exit = run_screen(&mut terminal, session, &requests, &mut replies, app, log).await;
         files.abort();
         finish_removals(&mut terminal, app, &mut replies).await;
-        host.abort();
+        closing.send_replace(true);
+        if finish_logouts(&mut terminal, app, requests, replies, host).await {
+            break Ok(EXIT_INTERRUPTED);
+        }
         match exit {
             Ok(Exit::Resume(entry)) => {
                 // A `/fork` goes on in the mode it was made in.
                 let mode = app.take_fork_mode().or(setup.mode);
                 let setup = Setup { mode, ..setup };
-                let switched = tokio::select! {
-                    switched = open_next(ctx, setup, retention, session, &entry, app) => switched,
+                let next = tokio::select! {
+                    result = open_next(ctx, setup, retention, session, &entry, app) => result?,
                     () = terminal.wait_for_interrupt() => break Ok(EXIT_INTERRUPTED),
                 };
-                if let Some(next) = switched? {
+                let switched = next.is_some();
+                if let Some(next) = next {
                     // Once shutdown begins, a second interrupt must not drop the old session.
                     switch(session, next, app, &mut terminal).await;
                 }
-                app.host_replaced();
-                app.status.mode = session.mode;
-                app.status.context_percent = None;
-                // The loops of the old session end with it.
-                let loops = LoopLimits::from(&ctx.config.settings.loops);
-                let stop_percent = ctx.config.settings.budget.stop_percent.get();
-                app.set_loops(loops, stop_percent, session.loop_pace.clone());
-                app.set_queue(session.handle.queue.clone());
-                app.set_background(session.background.clone());
-                app.set_workmate(std::sync::Arc::clone(&session.workmate));
+                finish_resume(ctx, app, session, switched);
             }
             Ok(Exit::Quit | Exit::Edit(_) | Exit::EditFile(_)) => break Ok(EXIT_OK),
             Err(e) => break Err(e.into()),
         }
     }
+}
+
+fn finish_resume(ctx: &Context, app: &mut App, session: &Session, switched: bool) {
+    app.host_replaced();
+    if !switched {
+        return;
+    }
+    app.status.mode = session.mode;
+    app.status.context_percent = None;
+    let loops = LoopLimits::from(&ctx.config.settings.loops);
+    let stop_percent = ctx.config.settings.budget.stop_percent.get();
+    app.set_loops(loops, stop_percent, session.loop_pace.clone());
+    app.set_queue(session.handle.queue.clone());
+    app.set_background(session.background.clone());
+    app.set_workmate(std::sync::Arc::clone(&session.workmate));
 }
 
 /// The TUI's loop until it ends for good: the external editor is served on the way, while the
@@ -426,6 +515,31 @@ mod tests {
     use naparnik_tui::AppInput;
 
     #[tokio::test]
+    async fn an_interrupt_keeps_logout_results_and_names_the_remaining_server() {
+        let (tx, replies) = unbounded_channel();
+        let (requests, _rx) = unbounded_channel();
+        let mut host = tokio::spawn(async {});
+        tx.send(HostReply::SignOutEnded {
+            server: "one".into(),
+            end: Err("Busy".into()),
+        })
+        .unwrap();
+        let (lines, interrupted) = wait_logouts(
+            vec!["one".into(), "two".into()],
+            requests,
+            replies,
+            &mut host,
+            Duration::from_secs(10),
+            std::future::ready(()),
+        )
+        .await;
+        assert!(interrupted);
+        assert!(lines[0].contains("Busy"));
+        assert!(lines[1].contains("naparnik mcp logout two"));
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[tokio::test]
     async fn resume_from_the_screen_keeps_a_saved_plan() -> anyhow::Result<()> {
         use naparnik_core::session::{JournalSink as _, JournalWriter, SessionState, journal_path};
 
@@ -547,6 +661,53 @@ mod tests {
         let _held = naparnik_core::session::SessionLock::acquire(&path).unwrap();
         let error = open_for_switch(&path).await.unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(LockError::Held { .. })));
+    }
+
+    #[tokio::test]
+    async fn staying_in_the_session_keeps_its_loops_and_goal() -> anyhow::Result<()> {
+        use naparnik_core::queue::{MessageQueue, Queued};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let ctx = Context::fixture(&root, "https://example.invalid", "fake")?;
+        let setup = Setup {
+            mode: Some(PermissionMode::Ask),
+            max_rounds: None,
+            non_interactive: false,
+            persist_rules: false,
+            ignore_budget: false,
+            prefetch_budget: false,
+            yolo: false,
+        };
+        let source = Source::New { journal: false };
+        let mut current = session::start(&ctx, setup, source, session::Mcp::Start).await?;
+        let mut app = session_app(TuiOptions::from_env(current.mode, true));
+        let queue = MessageQueue::default();
+        queue.push(Queued::Command("/loop 1m check".into()));
+        queue.push(Queued::Command("/goal ready".into()));
+        app.set_queue(queue);
+        app.handle(AppInput::Tick(std::time::Instant::now()));
+        app.handle(AppInput::Engine(Event::TurnStarted));
+        app.handle(AppInput::Engine(Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls: 0,
+            executed_calls: 0,
+            stopped_by_user: false,
+        }));
+        let before = app.loop_status().unwrap();
+        assert!(
+            before.contains("цикл") && before.contains("цель"),
+            "{before}"
+        );
+        app.status.mode = PermissionMode::AutoEdit;
+        finish_resume(&ctx, &mut app, &current, false);
+        assert_eq!(app.loop_status(), Some(before));
+        assert_eq!(app.status.mode, PermissionMode::AutoEdit);
+        finish_resume(&ctx, &mut app, &current, true);
+        assert_eq!(app.loop_status(), None);
+        assert_eq!(app.status.mode, current.mode);
+        current.close().await;
+        Ok(())
     }
 
     #[tokio::test]

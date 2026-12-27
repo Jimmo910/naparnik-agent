@@ -51,8 +51,9 @@ pub(super) struct Loops {
     /// The input being handled may start a due run: a tick, or the `/loop` that created a
     /// loop. Not a key: a message the user sends when a run is due goes first.
     may_start: bool,
-    /// The tasks with pasted text, each with the words of its command the user typed.
-    typed: HashMap<String, String>,
+    /// Words of the original command, by loop number.
+    typed: HashMap<usize, String>,
+    goal_typed: Option<String>,
 }
 
 impl Default for Loops {
@@ -67,6 +68,7 @@ impl Default for Loops {
             ended: None,
             may_start: false,
             typed: HashMap::new(),
+            goal_typed: None,
         }
     }
 }
@@ -80,12 +82,12 @@ impl Loops {
         self.may_start = tick;
     }
 
-    /// The command that gives `task` was sent; `typed`: its words the user typed, if a part was pasted.
-    fn set_typed(&mut self, task: &str, typed: Option<String>) {
-        match typed {
-            Some(typed) => self.typed.insert(task.to_owned(), typed),
-            None => self.typed.remove(task),
-        };
+    fn typed_for(&self, run: &Run) -> Option<String> {
+        if run.goal.is_some() {
+            self.goal_typed.clone()
+        } else {
+            self.typed.get(&run.number).cloned()
+        }
     }
 }
 
@@ -100,6 +102,7 @@ impl App {
         self.loops.asked = None;
         self.loops.ended = None;
         self.loops.typed.clear();
+        self.loops.goal_typed = None;
     }
 
     /// The status line part: `цель: ход K из M · цикл: N, через M:SS`; `None` without any.
@@ -154,7 +157,7 @@ impl App {
         let (run, stopped) = self.loops.scheduler.take_due(now, over);
         self.loop_notices(&stopped, fx);
         if let Some(run) = run {
-            let typed = self.loops.typed.get(&run.task).cloned();
+            let typed = self.loops.typed_for(&run);
             self.with_typed(typed, fx, |app, fx| app.start_run(&run, now, fx));
             self.note_sent(fx);
         }
@@ -230,8 +233,13 @@ impl App {
     }
 
     /// Notices of ended loops; a budget stop also shows the limits with their reset times.
-    fn loop_notices(&self, stopped: &[Stopped], fx: &mut Vec<AppEffect>) {
+    fn loop_notices(&mut self, stopped: &[Stopped], fx: &mut Vec<AppEffect>) {
         for s in stopped {
+            if s.number == 0 {
+                self.loops.goal_typed = None;
+            } else {
+                self.loops.typed.remove(&s.number);
+            }
             let style = match s.reason {
                 StopReason::Met(_) => self.theme.ok(),
                 _ => self.theme.warning(),
@@ -251,13 +259,13 @@ impl App {
         let Some(now) = self.loops.now else {
             return;
         };
-        if let LoopCommand::Start { task, .. } = &command {
-            self.loops.set_typed(task, self.typed.clone());
-        }
         let scheduler = &mut self.loops.scheduler;
         let result = match command {
             LoopCommand::List => Ok(scheduler.list_text(now)),
             LoopCommand::Stop(target) => scheduler.stop(target).map(|stopped| {
+                for s in &stopped {
+                    self.loops.typed.remove(&s.number);
+                }
                 stopped
                     .iter()
                     .map(ToString::to_string)
@@ -266,9 +274,12 @@ impl App {
             }),
             LoopCommand::Start { interval, task } => {
                 self.loops.may_start = true;
-                scheduler
-                    .create(interval, &task, now)
-                    .map(|number| created_text(number, interval))
+                scheduler.create(interval, &task, now).map(|number| {
+                    if let Some(words) = self.typed.take() {
+                        self.loops.typed.insert(number, words);
+                    }
+                    created_text(number, interval)
+                })
             }
             LoopCommand::Invalid(e) => Err(e),
         };
@@ -286,8 +297,10 @@ impl App {
         // The queue comes before `drive_loops`: the goal may have been met by the turn just ended.
         self.finish_run(now, fx);
         self.loops.may_start |= !command.at_once();
-        if let GoalCommand::Set(condition) = &command {
-            self.loops.set_typed(condition, self.typed.clone());
+        match &command {
+            GoalCommand::Set(_) => self.loops.goal_typed = self.typed.take(),
+            GoalCommand::Stop => self.loops.goal_typed = None,
+            GoalCommand::Show => {}
         }
         let text = self.loops.scheduler.goal_command(command, now);
         self.note_text(&text, fx);

@@ -84,6 +84,11 @@ pub struct UploadError {
 }
 
 impl Client {
+    /// Check the identity used for upload consent without exposing the client's key.
+    pub fn uses_key(&self, key: &crate::ApiKey) -> bool {
+        &self.key == key
+    }
+
     /// Pass a bare name, the exact file size in bytes and a reader. The 25 MiB limit includes
     /// the multipart envelope. Check status even on HTTP 200: both Ready and Failed are terminal.
     /// Progress is cumulative file bytes read by the HTTP stack, not server acknowledgement.
@@ -97,7 +102,7 @@ impl Client {
         progress: impl FnMut(u64) + Send + 'static,
         cancel: impl Future<Output = ()>,
     ) -> Result<Attachment, UploadError> {
-        let name = basename(filename);
+        let name = attachment_filename(filename);
         if invalid_name(name) || name.chars().any(char::is_control) {
             return Err(UploadError {
                 filename: text::FILE.into(),
@@ -192,8 +197,8 @@ async fn cancellable<T>(
     }
 }
 
-// Handle both path conventions on every host, including Windows drive-relative names.
-fn basename(name: &str) -> &str {
+/// Handle both path conventions on every host, including Windows drive-relative names.
+pub fn attachment_filename(name: &str) -> &str {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     match name.as_bytes() {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => &name[2..],
@@ -207,7 +212,7 @@ fn invalid_name(name: &str) -> bool {
 
 fn decode_filename<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-    let name = basename(&raw);
+    let name = attachment_filename(&raw);
     Ok(if invalid_name(name) {
         text::FILE.to_owned()
     } else {
@@ -248,6 +253,26 @@ impl UploadState {
     }
 }
 
+/// Largest payload for a bare file name. Random boundary values always have the same width.
+pub fn attachment_size_limit(filename: &str) -> u64 {
+    let (header, tail) = envelope(filename, &boundary(0, 0));
+    MAX_UPLOAD_BYTES.saturating_sub((header.len() + tail.len()) as u64)
+}
+
+fn boundary(first: u64, second: u64) -> String {
+    format!("naparnik-{first:016x}{second:016x}")
+}
+
+fn envelope(filename: &str, boundary: &str) -> (Bytes, Bytes) {
+    let quoted = filename.replace('"', "%22");
+    let header = Bytes::from(format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{quoted}\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    ));
+    let tail = Bytes::from(format!("\r\n--{boundary}--\r\n"));
+    (header, tail)
+}
+
 // One part, delimited independently of the name and data. Only the header and the current
 // chunk need buffering. Never forward a reader's error text (it can include the local path).
 fn multipart(
@@ -258,18 +283,9 @@ fn multipart(
     active: Weak<UploadState>,
 ) -> Result<(String, u64, Body), ApiError> {
     let random = RandomState::new();
-    let boundary = format!(
-        "naparnik-{:016x}{:016x}",
-        random.hash_one(0u8),
-        random.hash_one(1u8)
-    );
+    let boundary = boundary(random.hash_one(0u8), random.hash_one(1u8));
     let content_type = format!("multipart/form-data; boundary={boundary}");
-    let quoted = filename.replace('"', "%22");
-    let header = Bytes::from(format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{quoted}\"\r\n\
-         Content-Type: application/octet-stream\r\n\r\n"
-    ));
-    let tail = Bytes::from(format!("\r\n--{boundary}--\r\n"));
+    let (header, tail) = envelope(filename, &boundary);
     let length = size_bytes.saturating_add((header.len() + tail.len()) as u64);
     if length > MAX_UPLOAD_BYTES {
         return Err(ApiError::FileTooLarge);

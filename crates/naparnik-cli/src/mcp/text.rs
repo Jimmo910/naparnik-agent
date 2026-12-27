@@ -59,6 +59,20 @@ pub const SIGN_IN_AGAIN: &str = "Сервер больше не знает пр�
      зарегистрировалась заново, войдите ещё раз.";
 /// In a running session.
 pub const SIGNED_IN_SESSION: &str = "Модель получит их со следующим сообщением.";
+pub const LOGOUT_WAITING: &str =
+    "Жду выхода с сервера MCP до 10 секунд. Ctrl+C прервёт ожидание и закроет программу.";
+pub fn logout_unconfirmed(server: &str) -> String {
+    if let Ok(name) = naparnik_core::config::McpServerName::try_from(server.to_owned()) {
+        format!(
+            "Выход с сервера {name} не подтверждён. Повторите команду naparnik mcp logout {name}"
+        )
+    } else {
+        format!(
+            "Выход с сервера {} не подтверждён.",
+            naparnik_core::display::sanitize(server)
+        )
+    }
+}
 pub fn signed_out(server: &str) -> String {
     format!(
         "Вход на сервер {server} удалён с этого компьютера. Сам сервер об этом не знает: если нужно, \
