@@ -148,7 +148,7 @@ impl Rewind {
             // Both choices and the keys stay in view while the paths scroll.
             let fixed = 3 + usize::from(dialog.text_refused);
             out = dialog.paths.scrolled(
-                wrap_all(out, width),
+                &wrap_all(out, width),
                 room.saturating_sub(fixed),
                 theme,
                 text::asked_scroll,

@@ -7,7 +7,7 @@ use crate::prompts::typed_words;
 use crate::protocol::{Event, ToolKind};
 use crate::queue::{self, Message, MessageQueue};
 use crate::session::UnconfirmedCall;
-use crate::tool::ToolContext;
+use crate::tool::{ToolContext, belongs_to_mcp};
 use crate::{model_text, text};
 
 #[derive(Debug, Default)]
@@ -134,7 +134,7 @@ impl State {
             if !tool.offered() {
                 return self.plan_client(call, tool, ctx, stats).await;
             }
-        } else if !self.tools.belongs_to_mcp(&call.name) {
+        } else if !belongs_to_mcp(&call.name) {
             self.decide_server(call, stats).await?;
             return Ok(None);
         }

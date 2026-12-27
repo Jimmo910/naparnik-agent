@@ -24,7 +24,7 @@ use super::{Conn, Live, McpServerState, Server};
 use crate::launch::Problem;
 use crate::lists::List;
 use crate::oauth::{self, Address, Records, SignedInClient};
-use crate::text;
+use crate::{model_text, text};
 
 /// Use ring for the reqwest client in rmcp. Installing twice keeps the first provider.
 pub(crate) fn install_tls_provider() {
@@ -249,18 +249,32 @@ impl Server {
     }
 
     /// The next call or `/mcp` retries the HTTP connection. Suggest `/mcp` for a temporary failure.
-    pub(super) fn connect_later(&self, conn: &mut Conn, problem: &Problem) -> String {
-        if problem.not_renewed || matches!(conn, Conn::Idle) {
+    pub(super) fn connect_later(
+        &self,
+        conn: &mut Conn,
+        problem: &Problem,
+        hint: fn(&str) -> String,
+    ) -> String {
+        if problem.not_renewed || matches!(conn, Conn::Idle | Conn::Down { .. }) {
             *conn = Conn::Due {
                 signed_in: problem.not_renewed || self.stored_mark().is_some(),
             };
         }
         let mut why = self.clean(&problem.screen);
         if self.retry_hint.load(Ordering::Relaxed) && !problem.needs_settings {
-            why = text::connect_again(&why);
+            why = hint(&why);
         }
         self.set_state(McpServerState::Failed(why.clone()));
         why
+    }
+
+    /// The connection attempt failed before the call was sent.
+    pub(super) fn reconnect_failed(&self, conn: &mut Conn, problem: &Problem) -> (String, String) {
+        let why = self.connect_later(conn, problem, text::retry_on_call);
+        let name = self.name();
+        let screen = format!("{} {name}: {why}", text::SERVER);
+        let model = model_text::reconnect_failed(name, &self.clean(&problem.model));
+        (model, screen)
     }
 
     /// The problem behind `error`: a sign-in is missing only if one can help.
@@ -442,7 +456,7 @@ impl Server {
         }
     }
 
-    /// On `/mcp`, retry a failed HTTP start, pick up a sign-in or logout made elsewhere and replace
+    /// On `/mcp`, retry a failed HTTP connection, pick up a sign-in or logout made elsewhere and replace
     /// a connection that lost its stream of events.
     pub(crate) async fn pick_up(self: &Arc<Self>) {
         if !matches!(self.config.transport, McpTransport::Http { .. }) {
