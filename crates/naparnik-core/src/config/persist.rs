@@ -165,7 +165,7 @@ fn lock(path: &Path) -> Result<File, PersistError> {
     name.push(".lock");
     let companion = path.with_file_name(name);
     if let Some(dir) = companion.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
+        std::fs::create_dir_all(dir).map_err(|e| io_error(path, &e))?;
     }
     if companion.symlink_metadata().is_ok_and(|m| !m.is_file()) {
         return Err(io_error(&companion, &io::ErrorKind::InvalidInput.into()));
@@ -416,6 +416,16 @@ mod tests {
             std::fs::read_to_string(target).unwrap(),
             original.replace("light", "dark")
         );
+    }
+
+    #[test]
+    fn a_directory_error_names_the_settings_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        std::fs::write(&dir, "not a directory").unwrap();
+        let user = dir.join("config.toml");
+        let error = lock(&user).unwrap_err();
+        assert!(matches!(error, PersistError::Io { path, .. } if path == user));
     }
 
     #[test]
