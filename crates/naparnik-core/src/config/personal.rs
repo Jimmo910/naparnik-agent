@@ -13,6 +13,9 @@ use super::persist::{PersistError, io_error, write_document};
 use super::{Dirs, Settings, trust};
 use crate::text;
 
+/// Allow time for a batch of synced writes on Windows.
+const LOCK_TRIES: usize = if cfg!(windows) { 500 } else { 100 };
+
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
@@ -131,7 +134,7 @@ fn lock(dirs: &Dirs, path: &Path) -> Result<File, PersistError> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| io_error(&lock_path, &e))?;
-    for _ in 0..100 {
+    for _ in 0..LOCK_TRIES {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
