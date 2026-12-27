@@ -28,10 +28,10 @@ pub(crate) fn program(command: &str, child_path: Option<&str>, cwd: &Path) -> Pa
         let process_path = std::env::var("PATH").ok();
         let pathext = std::env::var("PATHEXT").ok();
         let path = child_path.or(process_path.as_deref());
-        if let Some(found) =
-            resolve_windows_command(command, path, pathext.as_deref(), &|p| p.is_file())
-        {
-            return found;
+        if let Some(found) = resolve_windows_command(command, path, pathext.as_deref(), &|p| {
+            cwd.join(p).is_file()
+        }) {
+            return cwd.join(found);
         }
     }
     PathBuf::from(command)
@@ -49,6 +49,22 @@ fn has_directory(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_path_entries_start_in_the_server_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let local = cwd.join("node_modules").join(".bin");
+        let other = cwd.join("other");
+        for bin in [&local, &other] {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(bin.join("example-server.cmd"), "").unwrap();
+        }
+        let path = format!(r"node_modules\.bin;{}", other.display());
+        let found = program("example-server", Some(&path), cwd);
+        assert_eq!(found.parent(), Some(local.as_path()));
+    }
 
     #[test]
     fn elsewhere_the_command_is_started_as_written() {
