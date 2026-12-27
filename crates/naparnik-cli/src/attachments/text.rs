@@ -17,16 +17,9 @@ pub(crate) const REMOTE: &str =
     "В удалённом терминале буфер обмена недоступен. Сохраните картинку в файл и выполните /attach.";
 pub(crate) const TERMINAL: &str = "Подтвердить выбор можно только в терминале.";
 
-pub(crate) const USE_ATTACH: &str = "Чтобы прикрепить файл, укажите путь после /attach.";
-
 pub(crate) const CLIPBOARD: &str = "Прикрепить картинку из буфера обмена?";
 
-pub(crate) fn confirm(question: &str, code: &str, offer: bool) -> String {
-    if offer {
-        return format!(
-            "\x1b[?2004h{question}\nПрикрепить — {code}. Оставить текстом — -{code}. Отмена — Enter > "
-        );
-    }
+pub(crate) fn confirm(question: &str, code: &str) -> String {
     format!("\x1b[?2004h{question}\nРазрешить — наберите {code}. Отмена — Enter > ")
 }
 

@@ -106,6 +106,20 @@ impl Worker {
         };
         let policy = self.policy.borrow().clone();
         match action {
+            FileRequest::Inspect(paste) => {
+                let input = paste.clone();
+                let name = tokio::task::spawn_blocking(move || {
+                    crate::attachments::path::offered_name(&input)
+                })
+                .await
+                .ok()
+                .flatten();
+                let _ = replies.send(HostReply::FilesForMessage(FileReply::Inspected {
+                    paste,
+                    name,
+                }));
+                None
+            }
             FileRequest::Command(command) => {
                 Some(uploads.command(command, &self.cwd, &policy, ask).await)
             }

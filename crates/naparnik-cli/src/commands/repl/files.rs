@@ -11,12 +11,6 @@ use tokio::sync::Mutex;
 use super::{Read, Repl, Terminal};
 use crate::attachments::text;
 
-enum Action {
-    Allow,
-    Keep,
-    Cancel,
-}
-
 struct PasteGuard;
 
 impl Drop for PasteGuard {
@@ -26,15 +20,48 @@ impl Drop for PasteGuard {
     }
 }
 
+/// Uploads in a turn are sequential. The index distinguishes equal file names.
+#[derive(Default)]
+pub(super) struct Progress {
+    last: Option<(usize, u64, bool)>,
+}
+
+impl Progress {
+    fn update(&mut self, event: &Event) -> Option<String> {
+        let Event::AttachmentProgress {
+            index,
+            sent,
+            size_bytes,
+            processing,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let tenth = sent
+            .saturating_mul(10)
+            .checked_div(*size_bytes)
+            .unwrap_or(0)
+            .min(10);
+        let current = (*index, tenth, *processing);
+        if self.last.replace(current) == Some(current) {
+            return None;
+        }
+        files::text::progress(event)
+    }
+}
+
 struct FilePrompts<'a> {
     term: &'a mut Terminal,
     eof: &'a mut bool,
     status: io::Result<()>,
+    interactive: bool,
 }
 
 impl<'a> FilePrompts<'a> {
     fn new(term: &'a mut Terminal, eof: &'a mut bool) -> Self {
         Self {
+            interactive: term.lines.drop_typeahead && io::stdout().is_terminal(),
             term,
             eof,
             status: Ok(()),
@@ -62,8 +89,8 @@ impl<'a> FilePrompts<'a> {
         if self.status.is_err() || *self.eof {
             return false;
         }
-        match self.choice(question, read, false).await {
-            Ok(action) => matches!(action, Action::Allow),
+        match self.choice(question, read).await {
+            Ok(allow) => allow,
             Err(error) => {
                 self.status = Err(error);
                 false
@@ -71,24 +98,20 @@ impl<'a> FilePrompts<'a> {
         }
     }
 
-    async fn choice(&mut self, question: &str, read: bool, offer: bool) -> io::Result<Action> {
-        if !self.term.lines.drop_typeahead || !io::stdout().is_terminal() {
+    async fn choice(&mut self, question: &str, read: bool) -> io::Result<bool> {
+        if !self.interactive {
             if !read {
                 writeln!(io::stdout(), "{question}")?;
             }
             eprintln!("{}", text::TERMINAL);
-            return Ok(Action::Cancel);
+            return Ok(false);
         }
         let id = new_session_id();
         let code = &id[id.len() - 4..];
-        let prompt = text::confirm(question, code, offer);
+        let prompt = text::confirm(question, code);
         let _paste = PasteGuard;
         let read = self.term.ask(&prompt).await?;
-        Ok(match self.line(read) {
-            Some(line) if line == code => Action::Allow,
-            Some(line) if offer && line == format!("-{code}") => Action::Keep,
-            _ => Action::Cancel,
-        })
+        Ok(self.line(read).as_deref() == Some(code))
     }
 }
 
@@ -123,14 +146,14 @@ impl Repl {
         // Confirm the selection before opening the file, even with saved storage consent.
         if prompts.term.lines.drop_typeahead {
             let question = match &command {
-                FileCommand::Add(path) => {
-                    Some(files::text::offer(naparnik_api::attachment_filename(path)))
-                }
+                FileCommand::Add(path) => Some(files::text::offer(
+                    &crate::attachments::path::display_name(path),
+                )),
                 FileCommand::Clipboard => Some(text::CLIPBOARD.to_owned()),
                 _ => None,
             };
             if let Some(body) = question
-                && !matches!(prompts.choice(&body, true, false).await?, Action::Allow)
+                && !prompts.choice(&body, true).await?
             {
                 println!("{}", self.session.uploads.lock().await.summary());
                 return Ok(());
@@ -169,33 +192,10 @@ impl Repl {
         if matches!(command, Some(Command::New)) {
             self.session.uploads.lock().await.clear();
         }
-        if input.starts_with('!') || !matches!(command, None | Some(Command::Unknown(_))) {
-            return Ok(false);
-        }
-        if let Some(path) = files::dropped(input) {
-            let offer = files::text::offer(naparnik_api::attachment_filename(path));
-            if !self.term.lines.drop_typeahead {
-                eprintln!("{}", text::USE_ATTACH);
-                return Ok(true);
-            }
-            let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
-            match prompts.choice(&offer, true, true).await? {
-                Action::Allow => {
-                    self.apply_file_command(FileCommand::Add(path.to_owned()))
-                        .await?;
-                    return Ok(true);
-                }
-                Action::Cancel => return Ok(true),
-                Action::Keep => {}
-            }
-        } else if command.is_some() {
-            return Ok(false);
-        }
-        if self.session.uploads.lock().await.is_empty() {
-            if command.is_some() {
-                self.send_message(input.to_owned()).await?;
-                return Ok(true);
-            }
+        if input.starts_with('!')
+            || command.is_some()
+            || self.session.uploads.lock().await.is_empty()
+        {
             return Ok(false);
         }
         self.send_files(input.trim()).await?;
@@ -231,7 +231,7 @@ impl Repl {
             return true;
         }
         let command = parse_with(input, &self.session.workmate);
-        if matches!(command, Some(Command::Files(_))) || files::dropped(input).is_some() {
+        if matches!(command, Some(Command::Files(_))) {
             eprintln!("{}", files::text::BUSY);
             return true;
         }
@@ -248,8 +248,12 @@ impl Repl {
         false
     }
 
-    pub(super) async fn file_event(&mut self, event: &Event) -> anyhow::Result<()> {
-        if let Some(progress) = files::text::progress(event) {
+    pub(super) async fn file_event(
+        &mut self,
+        event: &Event,
+        progress: &mut Progress,
+    ) -> anyhow::Result<()> {
+        if let Some(progress) = progress.update(event) {
             self.renderer.close_line()?;
             eprintln!("{progress}");
         }
@@ -273,5 +277,70 @@ impl Repl {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{IdlePresses, Lines};
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_reads_decline_both_file_questions_and_preserve_the_error() -> io::Result<()> {
+        for outside in [false, true] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut term = Terminal {
+                lines: Lines::new(rx, true),
+                interrupts: crate::signals::Interrupts::new()?,
+                presses: IdlePresses::new(),
+                typed: String::new(),
+                paste_open: false,
+            };
+            tx.send(Err(io::ErrorKind::ConnectionReset.into())).unwrap();
+            tx.send(Ok("yes".into())).unwrap();
+            let mut eof = false;
+            let mut prompts = FilePrompts::new(&mut term, &mut eof);
+            prompts.interactive = true;
+            assert!(!prompts.confirm("question", outside).await);
+            assert!(*prompts.eof);
+            assert_eq!(
+                prompts.term.lines.check().unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_reports_each_tenth_and_processing_once_per_file() {
+        let mut progress = Progress::default();
+        for index in 1..=2 {
+            for sent in 0..=100 {
+                for repeat in [false, true] {
+                    let event = Event::AttachmentProgress {
+                        filename: "a.pdf".into(),
+                        index,
+                        total: 2,
+                        sent,
+                        size_bytes: 100,
+                        processing: false,
+                    };
+                    assert_eq!(
+                        progress.update(&event).is_some(),
+                        sent.is_multiple_of(10) && !repeat
+                    );
+                }
+            }
+            let event = Event::AttachmentProgress {
+                filename: "a.pdf".into(),
+                index,
+                total: 2,
+                sent: 100,
+                size_bytes: 100,
+                processing: true,
+            };
+            assert!(progress.update(&event).is_some());
+            assert!(progress.update(&event).is_none());
+        }
     }
 }

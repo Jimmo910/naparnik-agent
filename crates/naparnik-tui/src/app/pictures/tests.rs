@@ -52,35 +52,183 @@ fn accept(app: &mut App) -> Vec<AppEffect> {
 }
 
 #[test]
-fn paste_and_drop_offer_a_choice_without_putting_the_directory_in_history() {
+fn paste_and_drop_offer_only_a_checked_file_and_never_record_an_attachment() {
     for path in [
-        "/folder/a.pdf",
+        "'/folder/a.pdf'",
         r"C:\folder\a.xlsx",
         "'file:///folder/a%20b.jpg' ",
     ] {
         let mut app = app();
-        assert!(app.handle(AppInput::Paste(path.into())).is_empty());
+        inspect(&mut app, path);
         assert!(app.input.is_empty());
-        assert!(!format!("{:?}", dialog_lines(&app, 80, 15)).contains("folder"));
+        let window = format!("{:?}", dialog_lines(&app, 80, 15));
+        assert!(window.contains("photo 1.jpg") && !window.contains("folder"));
         let fx = accept(&mut app);
-        assert!(matches!(
-            &fx[..],
-            [AppEffect::Host(HostRequest::FilesForMessage(
-                FileRequest::Command(FileCommand::Add(_))
-            ))]
-        ));
+        assert_eq!(
+            fx,
+            [request(FileRequest::Command(FileCommand::attach(path)))]
+        );
         assert!(app.input.history().is_empty());
     }
+}
+
+fn inspect(app: &mut App, path: &str) {
+    let fx = app.handle(AppInput::Paste(path.into()));
+    assert_eq!(fx, [request(FileRequest::Inspect(path.into()))]);
+    reply(
+        app,
+        FileReply::Inspected {
+            paste: path.into(),
+            name: Some("photo 1.jpg".into()),
+        },
+    );
+}
+
+#[test]
+fn keep_and_escape_only_paste_even_with_a_draft_ready_for_upload() {
+    for key in [KeyCode::Enter, KeyCode::Esc] {
+        let mut app = app();
+        mark(&mut app);
+        let path = "'file:///folder/photo%201.jpg' ";
+        inspect(&mut app, path);
+        let at = show(&mut app);
+        assert!(press(&mut app, key, at).is_empty());
+        assert!(app.handle(AppInput::Tick(at + BURST_GAP)).is_empty());
+        assert_eq!(app.input.expanded_text(), path);
+        assert_eq!(app.files.marks.len(), 1);
+        assert!(app.input.history().is_empty());
+        let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+        assert!(
+            matches!(&fx[..], [AppEffect::Host(HostRequest::FilesForMessage(
+            FileRequest::Send { message, .. }
+        ))] if message == path)
+        );
+    }
+}
+
+#[test]
+fn a_path_after_a_command_stays_its_argument_even_with_a_draft() {
+    for prefix in ["!open ", "/review "] {
+        for draft in [false, true] {
+            let mut app = app();
+            if draft {
+                mark(&mut app);
+            }
+            app.input.set_text(prefix);
+            let path = "~/scan.pdf";
+            assert!(app.handle(AppInput::Paste(path.into())).is_empty());
+            assert!(!app.files.asking());
+            let line = format!("{prefix}{path}");
+            let op = if prefix == "!open " {
+                Op::UserCommand {
+                    command: format!("open {path}"),
+                }
+            } else {
+                let Some(Command::Prompt(text)) = app.parse(&line) else {
+                    panic!()
+                };
+                Op::UserInput { text }
+            };
+            let fx = press(&mut app, KeyCode::Enter, Instant::now());
+            assert!(fx.contains(&AppEffect::SendOp(op)), "{fx:?}");
+            assert!(!fx.iter().any(|e| matches!(e, AppEffect::Host(_))));
+            assert_eq!(app.files.marks.len(), usize::from(draft));
+            assert_eq!(app.input.history(), [line]);
+        }
+    }
+}
+
+#[test]
+fn ordinary_text_and_commands_remain_in_history_with_no_offer_on_enter() {
+    for line in [
+        "~/in.csv сделай out.xlsx",
+        r"C:\data\in.csv преобразуй в out.xlsx",
+        "/my-command docs/spec.pdf",
+        "/dir/file.pdf",
+        "~/one.pdf ~/two.pdf",
+        "~/a.bmp",
+        "~/a.pdf",
+    ] {
+        let mut app = app();
+        if line == "~/a.pdf" {
+            app.input.set_text(line);
+        } else {
+            assert!(app.handle(AppInput::Paste(line.into())).is_empty());
+        }
+        assert_eq!(app.input.expanded_text(), line);
+        let fx = press(&mut app, KeyCode::Enter, Instant::now());
+        assert!(!app.files.asking());
+        assert_eq!(app.input.history(), [line]);
+        assert_eq!(
+            fx.contains(&AppEffect::SendOp(Op::UserInput { text: line.into() })),
+            !line.starts_with('/')
+        );
+    }
+}
+
+#[test]
+fn missing_files_and_late_replies_never_eat_text() {
+    for more in ["", " extra", "~/second.pdf"] {
+        let mut app = app();
+        let path = "~/first.pdf";
+        app.handle(AppInput::Paste(path.into()));
+        if !more.is_empty() {
+            app.handle(AppInput::Paste(more.into()));
+        }
+        reply(
+            &mut app,
+            FileReply::Inspected {
+                paste: path.into(),
+                name: (!more.is_empty()).then(|| "first.pdf".into()),
+            },
+        );
+        assert_eq!(app.input.expanded_text(), format!("{path}{more}"));
+        assert!(!app.files.asking());
+    }
+}
+
+#[test]
+fn a_key_before_the_reply_or_another_paste_in_the_offer_keeps_both_parts() {
     let mut app = app();
-    let path = r"C:\folder\a.pdf";
-    assert!(enter(&mut app, path).is_empty());
-    assert!(app.input.history().is_empty());
-    let now = show(&mut app);
-    press(&mut app, KeyCode::Enter, now);
-    app.handle(AppInput::Tick(now + BURST_GAP));
-    assert_eq!(app.input.text(), path);
-    assert!(
-        enter(&mut app, path).contains(&AppEffect::SendOp(Op::UserInput { text: path.into() }))
+    let path = "~/one.pdf";
+    app.handle(AppInput::Paste(path.into()));
+    press(&mut app, KeyCode::Char('!'), Instant::now());
+    reply(
+        &mut app,
+        FileReply::Inspected {
+            paste: path.into(),
+            name: Some("one.pdf".into()),
+        },
+    );
+    assert!(!app.files.asking());
+    assert_eq!(app.input.expanded_text(), "~/one.pdf!");
+
+    app.input.clear();
+    inspect(&mut app, path);
+    assert!(app.handle(AppInput::Paste(" ~/two.pdf".into())).is_empty());
+    assert!(!app.files.asking());
+    assert_eq!(app.input.expanded_text(), "~/one.pdf ~/two.pdf");
+}
+
+#[test]
+fn a_paste_during_a_turn_goes_through_the_normal_queue() {
+    use naparnik_core::queue::{MessageQueue, Queued};
+
+    let mut app = app();
+    let queue = MessageQueue::default();
+    app.set_queue(queue.clone());
+    app.handle(AppInput::Engine(Event::TurnStarted));
+    for path in ["~/file.pdf", "/my-command docs/spec.pdf"] {
+        assert!(app.handle(AppInput::Paste(path.into())).is_empty());
+        app.last_key = None;
+        press(&mut app, KeyCode::Enter, Instant::now());
+    }
+    assert_eq!(
+        queue.snapshot(),
+        [
+            Queued::Message("~/file.pdf".into()),
+            Queued::Command("/my-command docs/spec.pdf".into()),
+        ]
     );
 }
 

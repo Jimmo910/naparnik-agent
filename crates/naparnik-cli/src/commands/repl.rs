@@ -655,6 +655,7 @@ impl Repl {
 
     /// Prints events until `done` matches one (returned); answers approval requests on the way.
     async fn wait(&mut self, done: impl Fn(&Event) -> bool) -> anyhow::Result<Event> {
+        let mut progress = files::Progress::default();
         loop {
             tokio::select! {
                 event = self.session.handle.events.recv() => {
@@ -667,7 +668,7 @@ impl Repl {
                     }
                     self.observe(&event);
                     self.renderer.event(&event)?;
-                    self.file_event(&event).await?;
+                    self.file_event(&event, &mut progress).await?;
                     self.queue_event(&event)?;
                     if let Event::Error { kind, message } = &event
                         && budget::wants_reset_time(*kind, message)

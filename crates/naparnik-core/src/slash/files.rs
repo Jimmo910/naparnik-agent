@@ -72,23 +72,20 @@ fn absolute(path: &str) -> bool {
 }
 
 pub fn dropped(text: &str) -> Option<&str> {
-    let path = unquoted(text.trim());
-    if path
-        .strip_prefix('/')
-        .and_then(|s| s.split_whitespace().next())
-        .is_some_and(super::is_builtin)
-        || !absolute(path)
-        || !supported(path)
-        || path.contains(['\n', '\r', '"'])
-    {
+    let raw = text.trim();
+    if raw.starts_with(['/', '!']) || text.chars().any(char::is_control) {
         return None;
     }
-    // Two space-separated full paths, with or without shell quotes.
-    if path
-        .split_whitespace()
-        .skip(1)
-        .any(|s| absolute(s.trim_start_matches('\'')))
-    {
+    let path = unquoted(raw);
+    if !absolute(path) || !supported(path) || path.contains('"') {
+        return None;
+    }
+    // Only one shell word. Never infer a file from the beginning and end of a sentence.
+    if raw == path {
+        if path.replace(r"\ ", "").contains(char::is_whitespace) {
+            return None;
+        }
+    } else if raw.starts_with('\'') && path.contains('\'') {
         return None;
     }
     Some(path)
@@ -110,9 +107,20 @@ mod tests {
         ] {
             assert_eq!(dropped(&format!("'{path}' ")), Some(path));
         }
+        let escaped = r"~/my\ shot.png";
+        assert_eq!(dropped(escaped), Some(escaped));
         for text in [
             "",
             "see /d/a.png",
+            "/d/a.png",
+            "!open ~/a.png",
+            "/my-command docs/spec.pdf",
+            "~/in.csv сделай out.xlsx",
+            r"C:\data\in.csv преобразуй в out.xlsx",
+            "~/one.png ~/two.png",
+            "'~/one.png' '~/two.png'",
+            "~/a.png\n",
+            "~/a.bmp",
             "@/d/a.png",
             "a.png",
             "/one.png /two.jpg",

@@ -331,7 +331,10 @@ fn final_progress(ctx: &ToolContext, finished: &Finished, line: &str) {
 fn report(label: &str, finished: &Finished, facts: &Facts, ctx: &ToolContext) -> ToolOutput {
     let (status, outcome) = match &finished.status {
         Status::Done => (model_text::DONE.to_owned(), text::DONE.to_owned()),
-        Status::Early => (model_text::EARLY.to_owned(), text::EARLY.to_owned()),
+        Status::Early => (
+            model_text::early(finished.timeout),
+            text::early(finished.timeout),
+        ),
         Status::Stopped => (model_text::STOPPED.to_owned(), text::STOPPED.to_owned()),
         Status::Limit => (model_text::LIMIT.to_owned(), text::LIMIT.to_owned()),
         Status::Failed(why) => {

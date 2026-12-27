@@ -27,7 +27,7 @@ pub(super) struct Files {
     waiting: bool,
     submitted: Option<String>,
     progress: Option<String>,
-    kept: Option<String>,
+    pending_paste: Option<String>,
 }
 
 impl std::fmt::Debug for Files {
@@ -89,30 +89,44 @@ impl App {
     }
 
     pub(super) fn paste_noted(&mut self, pasted: &str, fx: &mut Vec<AppEffect>) {
-        if self.files.asking() {
+        self.flush_paste();
+        if let Some(question) = &mut self.files.question {
             self.held = None;
-            if let Some(question) = &mut self.files.question {
-                question.allow = false;
-            }
-            return;
+            question.allow = false;
+            let Some(first) = question.paste.take() else {
+                return;
+            };
+            self.files.question = None;
+            self.input.paste(&first);
         }
         if self.dialog_open() {
             self.paste(pasted);
         } else if pasted.is_empty() {
             self.note(text::PASTE_WITHOUT_TEXT, self.theme.warning(), fx);
-        } else if files::dropped(pasted).is_some() && !self.input.text().starts_with("/attach ") {
-            self.offer_file(pasted);
         } else {
             self.files.selected = None;
-            self.paste(pasted);
+            if self.can_offer() && files::dropped(pasted).is_some() {
+                self.rewind.disarm();
+                self.files.pending_paste = Some(pasted.to_owned());
+                fx.push(request(FileRequest::Inspect(pasted.to_owned())));
+            } else {
+                self.paste(pasted);
+            }
         }
     }
 
-    fn offer_file(&mut self, pasted: &str) {
-        if let Some(path) = files::dropped(pasted) {
-            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-            let body = files::text::offer(name);
-            self.files.question = Some(Question::new(body, Some(pasted.to_owned())));
+    fn can_offer(&self) -> bool {
+        self.between_turns()
+            && self.input.is_empty()
+            && !self.input.is_popup_open()
+            && !self.dialog_open()
+    }
+
+    /// The host checks the file off the input loop. A following keystroke or
+    /// paste must see the first paste in the field, even on a slow filesystem.
+    pub(super) fn flush_paste(&mut self) {
+        if let Some(paste) = self.files.pending_paste.take() {
+            self.input.paste(&paste);
         }
     }
 
@@ -120,37 +134,24 @@ impl App {
     /// messages, queue deliveries and mentions never consume its marks.
     pub(super) fn submit_noted(&mut self, message: String, fx: &mut Vec<AppEffect>) {
         let typed = self.input.take_typed();
-        let kept = self.files.kept.take().as_ref() == Some(&message);
         let command = self.parse(&message);
         if let Some(Command::Files(command)) = command {
             self.file_command(command, fx);
             return;
         }
-        if !kept
-            && matches!(command, None | Some(Command::Unknown(_)))
-            && files::dropped(&message).is_some()
-        {
-            self.offer_file(&message);
+        if command.is_some() || shell_command(&message).is_some() || self.files.marks.is_empty() {
+            self.submit_typed(message, typed, fx);
             return;
         }
-        if !kept && (command.is_some() || shell_command(&message).is_some()) {
-            self.submit_typed(message, typed, fx);
-        } else if !self.files.marks.is_empty() {
-            if !self.between_turns() {
-                self.input.bring_back(&[message]);
-                self.note(files::text::BUSY, self.theme.warning(), fx);
-                return;
-            }
-            self.files.waiting = true;
-            self.files.submitted = Some(message.clone());
-            self.follow_transcript_tail();
-            fx.push(request(FileRequest::Send { message, typed }));
-        } else if kept {
-            self.echo(&message, fx);
-            self.send_at_transcript_tail(message, fx);
-        } else {
-            self.submit_typed(message, typed, fx);
+        if !self.between_turns() {
+            self.input.bring_back(&[message]);
+            self.note(files::text::BUSY, self.theme.warning(), fx);
+            return;
         }
+        self.files.waiting = true;
+        self.files.submitted = Some(message.clone());
+        self.follow_transcript_tail();
+        fx.push(request(FileRequest::Send { message, typed }));
     }
 
     pub(super) fn file_command(&mut self, command: FileCommand, fx: &mut Vec<AppEffect>) {
@@ -172,8 +173,22 @@ impl App {
     }
 
     pub(super) fn file_reply(&mut self, reply: FileReply, fx: &mut Vec<AppEffect>) {
-        self.held = None;
         match reply {
+            FileReply::Inspected { paste, name } => {
+                if self.files.pending_paste.as_ref() != Some(&paste) {
+                    return;
+                }
+                if let Some(name) = name
+                    && self.can_offer()
+                {
+                    let body = files::text::offer(&name);
+                    self.files.question =
+                        Some(Question::new(body, self.files.pending_paste.take()));
+                } else {
+                    self.flush_paste();
+                }
+                return;
+            }
             FileReply::Question(body) => self.files.question = Some(Question::new(body, None)),
             FileReply::Draft { marks, report } => {
                 self.files.marks = marks;
@@ -190,6 +205,7 @@ impl App {
                 }
             }
         }
+        self.held = None;
     }
 
     pub(super) fn file_event(&mut self, event: &Event, fx: &mut Vec<AppEffect>) {
@@ -197,6 +213,7 @@ impl App {
             self.files.progress = Some(progress);
         }
         match event {
+            Event::TurnStarted => self.flush_paste(),
             Event::UserMessage { text, attachments } if !attachments.is_empty() => {
                 let mut marks = Vec::new();
                 for (i, file) in attachments.iter().enumerate() {

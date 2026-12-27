@@ -569,6 +569,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checking_a_paste_never_submits_a_draft_with_saved_consent() -> anyhow::Result<()> {
+        use naparnik_core::config::attachment_consent::Choice;
+        use naparnik_core::permissions::attachments::CheckedAttachment;
+        use naparnik_core::slash::FileCommand;
+        use naparnik_tui::host::{FileReply, FileRequest};
+
+        let tmp = tempfile::tempdir()?;
+        let server = naparnik_testkit::MockServer::start();
+        let ctx = Context::fixture(tmp.path(), &server.url(), "fake-key")?;
+        let mut session = session_of(&ctx).await?;
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03\x08\x02\0\0\0";
+        std::fs::write(ctx.cwd.join("local.png"), png)?;
+        let (_, consent) = crate::attachments::client_with_consent(&ctx, ctx.key()?)?;
+        let file = CheckedAttachment::picture("local.png", png.to_vec()).unwrap();
+        assert!(
+            consent
+                .question(&[Arc::new(file)])
+                .unwrap()
+                .answer(Choice::Allow)?
+        );
+        let (tx, mut rx) = unbounded_channel();
+        let channel = files::Worker::new(&ctx, &session).start(&tx);
+        channel.request(FileRequest::Command(FileCommand::Add("local.png".into())));
+        assert!(matches!(rx.recv().await, Some(HostReply::FilesForMessage(
+            FileReply::Draft { report: Ok(None), marks }
+        )) if marks.len() == 1));
+
+        for (name, exists) in [("local.png", true), ("absent.png", false)] {
+            let path = format!("'{}'", ctx.cwd.join(name).display());
+            channel.request(FileRequest::Inspect(path.clone()));
+            let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?;
+            assert!(matches!(reply, Some(HostReply::FilesForMessage(
+                FileReply::Inspected { paste, name: found }
+            )) if paste == path && found.as_deref() == exists.then_some(name)));
+        }
+        assert_eq!(session.uploads.lock().await.marks().len(), 1);
+        assert!(server.received().is_empty());
+        drop(channel);
+        session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_earlier_answer_cannot_grant_consent_to_the_next_question() {
         use naparnik_core::slash::FileCommand;
         use naparnik_tui::host::{FileReply, FileRequest};

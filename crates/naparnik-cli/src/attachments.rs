@@ -2,7 +2,7 @@
 //! No model tool constructs it.
 
 mod flow;
-mod path;
+pub(crate) mod path;
 pub(crate) mod text;
 
 pub use flow::Uploads;

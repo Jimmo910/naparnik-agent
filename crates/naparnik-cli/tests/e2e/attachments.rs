@@ -58,6 +58,47 @@ fn grant(sb: &Sandbox, server: &MockServer) {
 }
 
 #[test]
+fn piped_messages_that_end_in_file_names_reach_the_model_verbatim() {
+    for message in [
+        "~/in.csv сделай out.xlsx",
+        r"C:\data\in.csv преобразуй в out.xlsx",
+        "~/scan.png",
+    ] {
+        let sb = Sandbox::new();
+        let server = MockServer::start();
+        expect_create(&server);
+        expect_user_message(&server, SseBuilder::answer("u1", "a1", "ok").into_bytes());
+        expect_budget(&server);
+        let run = run_with_stdin(
+            sb.command(Some(&server.url()), true),
+            &["--no-tui", "--trust-project"],
+            &format!("{message}\n/quit\n"),
+        );
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        server.verify();
+        assert_user_message(&server, message);
+    }
+}
+
+#[test]
+fn a_command_with_a_path_cannot_send_a_draft_with_saved_consent() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    grant(&sb, &server);
+    std::fs::write(sb.tmp.path().join("project/scan.png"), PNG).unwrap();
+    let run = run_with_stdin(
+        sb.command(Some(&server.url()), true),
+        &["--no-tui", "--trust-project"],
+        "/attach scan.png\n/my-command docs/spec.pdf\n/attachments\n/quit\n",
+    );
+    let both = format!("{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.code, Some(0), "{both}");
+    assert!(both.contains("/my-command"), "{both}");
+    assert!(both.matches("[1. scan.png").count() >= 2, "{both}");
+    assert!(server.received().is_empty());
+}
+
+#[test]
 fn the_line_dialog_sends_only_a_checked_file_and_lists_it_after_delivery() {
     let sb = Sandbox::new();
     let server = MockServer::start();

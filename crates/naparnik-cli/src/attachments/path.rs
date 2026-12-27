@@ -7,18 +7,37 @@ use naparnik_core::sandbox::home_dir;
 
 use super::text;
 
+/// Check only metadata here. Reading the file still requires the user's selection
+/// and the normal permission checks, including the separate outside-project question.
+pub(crate) fn offered_name(paste: &str) -> Option<String> {
+    let input = naparnik_core::slash::files::dropped(paste)?;
+    let path = resolve(input).ok()?;
+    if !path.is_absolute() || !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(naparnik_api::attachment_filename(path.to_str()?).to_owned())
+}
+
+pub(crate) fn display_name(input: &str) -> String {
+    let path = resolve(input).ok();
+    let name = path.as_deref().and_then(Path::to_str).unwrap_or(input);
+    naparnik_api::attachment_filename(name).to_owned()
+}
+
 pub(crate) fn resolve(input: &str) -> Result<PathBuf, String> {
     let path = if let Some(url) = input.strip_prefix("file://") {
         let address = url.strip_prefix("localhost").unwrap_or(url);
         if !address.starts_with('/') {
             return Err(text::BAD_PATH.to_owned());
         }
-        let path = percent_decoded(address);
+        let path = percent_decoded(&address.replace(r"\ ", " "));
         if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') {
             path[1..].to_owned()
         } else {
             path
         }
+    } else if cfg!(unix) && input.starts_with("~/") {
+        input.replace(r"\ ", " ")
     } else if cfg!(unix) && input.starts_with('/') && input.contains('\\') {
         unescaped(input)
     } else {
@@ -64,6 +83,30 @@ fn percent_decoded(address: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_regular_files_with_a_supported_name_are_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("photo 1.png");
+        std::fs::write(&file, b"").unwrap();
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        std::fs::create_dir(dir.path().join("folder.pdf")).unwrap();
+        std::fs::write(dir.path().join("file.csv"), b"").unwrap();
+        for name in ["missing.png", "link.png", "folder.pdf", "file.csv"] {
+            assert_eq!(
+                offered_name(&format!("'{}'", dir.path().join(name).display())),
+                None
+            );
+        }
+        for paste in [
+            format!("'{}'", file.display()),
+            format!("file://{}", file.display().to_string().replace(' ', "%20")),
+            format!("'{}'", file.display().to_string().replace(' ', r"\ ")),
+        ] {
+            assert_eq!(offered_name(&paste).as_deref(), Some("photo 1.png"));
+        }
+    }
 
     #[test]
     fn a_dropped_path_is_read_as_the_terminal_writes_it() {

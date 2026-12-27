@@ -402,6 +402,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn path_like_lines_keep_their_normal_place_in_the_queue() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let message = "~/in.csv сделай out.xlsx";
+        let command = "/my-command docs/spec.pdf";
+        for line in [message, command, "~/one.pdf"] {
+            assert!(!repl.file_input(line).await?);
+            repl.typed_in_turn(line)?;
+        }
+        assert_eq!(
+            repl.session.handle.queue.snapshot(),
+            [
+                Queued::Message(message.into()),
+                Queued::Command(command.into()),
+                Queued::Message("~/one.pdf".into()),
+            ]
+        );
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_failed_attachment_path_read_ends_the_dialogue() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;

@@ -107,9 +107,8 @@ pub enum InputAction {
 }
 
 fn private(text: &str) -> bool {
-    use naparnik_core::slash::{Command, files, parse};
+    use naparnik_core::slash::{Command, parse};
     matches!(parse(text), Some(Command::Find(_) | Command::Files(_)))
-        || files::dropped(text).is_some()
 }
 
 /// State of the input field.

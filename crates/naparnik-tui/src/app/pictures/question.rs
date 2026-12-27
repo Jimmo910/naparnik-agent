@@ -8,7 +8,7 @@ use super::*;
 
 pub(super) struct Question {
     body: String,
-    paste: Option<String>,
+    pub(super) paste: Option<String>,
     pub(super) allow: bool,
     offset: Cell<usize>,
     last: Cell<usize>,
@@ -154,9 +154,8 @@ impl App {
         };
         if allow {
             self.file_command(FileCommand::attach(&pasted), fx);
-        } else if !cancel {
+        } else {
             self.input.paste(&pasted);
-            self.files.kept = Some(self.input.expanded_text());
         }
     }
 }
