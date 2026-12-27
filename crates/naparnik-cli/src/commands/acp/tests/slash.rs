@@ -47,7 +47,7 @@ impl Client {
 fn sent_text(server: &MockServer) -> String {
     let received = server.received();
     let sent = received.iter().find(|r| r.path == messages_path()).unwrap();
-    sent.json().to_string()
+    sent.json()["content"].as_str().unwrap().to_owned()
 }
 
 fn simple_answer() -> MockResponse {
@@ -139,6 +139,30 @@ fn file(text: &str) -> Value {
 }
 
 #[tokio::test]
+async fn review_keeps_the_line_break_between_attached_paths() {
+    let place = Place::new();
+    let server = MockServer::start();
+    expect_message(&server, simple_answer());
+    expect_budget(&server);
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        let prompt = json!([
+            {"type": "text", "text": "/review "},
+            {"type": "resource_link", "name": "a", "uri": "file:///p/a"},
+            {"type": "text", "text": "\n"},
+            {"type": "resource_link", "name": "b", "uri": "file:///p/b"},
+        ]);
+        client.send(3, &session, &prompt);
+        let reply = client.reply().await;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    })
+    .await;
+    server.verify();
+    let sent = sent_text(&server);
+    assert!(sent.contains("\n\n/p/a\n/p/b"), "{sent}");
+}
+
+#[tokio::test]
 async fn a_skill_of_a_trusted_project_gets_the_attached_file() {
     let place = Place::new();
     let dir = place.project().join(".workmate/skills/skilled");
@@ -186,6 +210,16 @@ async fn an_attachment_is_no_argument_and_a_link_no_command() {
         assert!(shown.ends_with(text::NO_ATTACHMENTS), "{shown}");
         let memory = client.answer_to(&session, "/memory").await;
         assert!(!memory.contains("fake-notes"), "{memory}");
+
+        client.updates.clear();
+        let blanks = json!([
+            {"type": "text", "text": "/memory"},
+            {"type": "text", "text": " "},
+            {"type": "text", "text": "\n"},
+        ]);
+        client.send(8, &session, &blanks);
+        assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
+        assert_eq!(client.shown(), memory);
 
         let link = json!({"type": "resource_link", "name": "a", "uri": "file:/status"});
         client.send(4, &session, &json!([link]));

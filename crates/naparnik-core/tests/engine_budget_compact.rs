@@ -66,7 +66,7 @@ impl Backend for Hanging {
         std::future::pending().await
     }
 
-    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError> {
+    async fn context_tokens(&self, conversation: &str) -> Result<Option<ContextTokens>, ApiError> {
         self.inner.context_tokens(conversation).await
     }
 
