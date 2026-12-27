@@ -31,6 +31,7 @@
 //! that job at most until its cap since the start is over.
 
 mod structured;
+mod text;
 mod turns;
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
@@ -55,7 +56,7 @@ use crate::render::Renderer;
 use crate::retention::Retention;
 use crate::session::{self, Session, Setup, Source};
 use crate::signals::{self, Interrupts};
-use crate::text;
+use crate::text as common;
 
 /// How the turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +129,7 @@ pub(super) async fn run(
     let mut session = tokio::select! {
         session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
         () = interrupts.next() => {
-            eprintln!("\n{}", text::INTERRUPTED);
+            eprintln!("\n{}", common::INTERRUPTED);
             return Ok(EXIT_INTERRUPTED);
         }
     };
@@ -229,7 +230,7 @@ async fn wind_down(
         let _ = writeln!(
             std::io::stderr(),
             "{} {}",
-            text::SESSION_SAVED,
+            common::SESSION_SAVED,
             session.session_id
         );
     }
@@ -312,7 +313,7 @@ async fn wait_started(
 ) -> anyhow::Result<Result<(), String>> {
     loop {
         let Some(event) = session.handle.events.recv().await else {
-            bail!(text::ENGINE_GONE);
+            bail!(common::ENGINE_GONE);
         };
         if let Event::ResumeFailed {
             conversation_uuid,
@@ -451,7 +452,7 @@ impl Leave {
 async fn exit_now(leave: &Leave, interrupts: &mut Interrupts) -> ! {
     let first = interrupts.presses() == 1;
     if first {
-        let _ = writeln!(std::io::stderr(), "\n{}", text::INTERRUPTED);
+        let _ = writeln!(std::io::stderr(), "\n{}", common::INTERRUPTED);
     }
     leave
         .exit(i32::from(EXIT_INTERRUPTED), first.then_some(interrupts))
@@ -536,7 +537,7 @@ impl Output {
         }
         eprintln!(
             "{}: {}",
-            text::ERROR,
+            common::ERROR,
             naparnik_core::display::sanitize(message)
         );
     }

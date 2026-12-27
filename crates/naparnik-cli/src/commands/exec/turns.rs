@@ -10,11 +10,11 @@ use naparnik_core::protocol::{Event, Op};
 use tokio::time::timeout;
 
 use super::structured::{self, Checked, Structured};
-use super::{Leave, Outcome, Output, exit_now};
+use super::{Leave, Outcome, Output, exit_now, text};
 use crate::commands::budget;
 use crate::session::Session;
 use crate::signals::{Interrupts, STOP_TIMEOUT};
-use crate::text;
+use crate::text as common;
 
 /// What the turns showed so far.
 pub(super) struct Turns {
@@ -96,7 +96,7 @@ impl Turns {
         op: Op,
     ) -> anyhow::Result<(Outcome, Option<Checked>)> {
         if session.handle.ops.send(op).is_err() {
-            bail!(text::ENGINE_GONE);
+            bail!(common::ENGINE_GONE);
         }
         let mut started = false;
         loop {
@@ -105,10 +105,10 @@ impl Turns {
                     let Some(event) = event else {
                         // Shutdown during session_start ends the engine without a turn event.
                         if self.interrupted && !started {
-                            let _ = writeln!(std::io::stderr(), "{}", text::INTERRUPTED);
+                            let _ = writeln!(std::io::stderr(), "{}", common::INTERRUPTED);
                             return Ok((Outcome::Interrupted, None));
                         }
-                        out.error(text::ENGINE_GONE);
+                        out.error(common::ENGINE_GONE);
                         return Ok((Outcome::Failed, None));
                     };
                     started |= matches!(event, Event::TurnStarted);
