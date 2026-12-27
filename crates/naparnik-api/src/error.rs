@@ -5,7 +5,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::key::ApiKey;
-use crate::text;
+use crate::{AttachmentStatus, text};
 
 /// Which wait ran out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,47 @@ pub enum ApiError {
     /// A timeout ran out.
     #[error("{}: {kind}", text::TIMEOUT_ERROR)]
     Timeout { kind: TimeoutKind },
+    /// A file-specific HTTP or stream error, with the original error intact.
+    #[error("{source}")]
+    Attachment {
+        details: AttachmentFailure,
+        #[source]
+        source: Box<ApiError>,
+    },
+    #[error("{}", text::CANCELLED)]
+    Cancelled,
+    #[error("{}", text::INVALID_FILENAME)]
+    InvalidFilename,
+}
+
+/// The structured part of the two object-valued attachment errors.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AttachmentFailure {
+    pub attachment_uuid: String,
+    pub status: AttachmentStatus,
+}
+
+/// File-specific actions are distinct from the general categories in [`ErrorKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentErrorCode {
+    NotReady,
+    ProcessingFailed,
+    TooManyAttachments,
+    FileTooLarge,
+    UnsupportedMediaType,
+}
+
+impl AttachmentErrorCode {
+    fn parse(code: &str) -> Option<Self> {
+        Some(match code {
+            "attachment_not_ready" => Self::NotReady,
+            "attachment_processing_failed" => Self::ProcessingFailed,
+            "too_many_attachments" => Self::TooManyAttachments,
+            "file_too_large" => Self::FileTooLarge,
+            "unsupported_media_type" => Self::UnsupportedMediaType,
+            _ => return None,
+        })
+    }
 }
 
 fn type_suffix(error_type: &Option<String>) -> String {
@@ -109,6 +150,15 @@ pub enum ErrorKind {
 impl ErrorKind {
     /// Maps the server's `error_type` code; `None` for codes this client does not know.
     pub fn from_error_type(error_type: &str) -> Option<Self> {
+        if let Some(code) = AttachmentErrorCode::parse(error_type) {
+            return Some(match code {
+                AttachmentErrorCode::TooManyAttachments | AttachmentErrorCode::ProcessingFailed => {
+                    Self::Validation
+                }
+                // In particular, a pending file must not trigger the generic 409 retry.
+                _ => Self::Other,
+            });
+        }
         Some(match error_type {
             "no_token" | "invalid_token" | "token_not_found" => Self::Unauthorized,
             "budget_exceeded" => Self::BudgetExceeded,
@@ -158,6 +208,9 @@ impl ApiError {
             Self::Network { .. } => ErrorKind::Network,
             Self::Decode { .. } => ErrorKind::Decode,
             Self::Timeout { .. } => ErrorKind::Timeout,
+            Self::Attachment { source, .. } => source.kind(),
+            Self::Cancelled => ErrorKind::Other,
+            Self::InvalidFilename => ErrorKind::Validation,
         }
     }
 
@@ -165,6 +218,7 @@ impl ApiError {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Http { status, .. } => Some(*status),
+            Self::Attachment { source, .. } => source.status(),
             _ => None,
         }
     }
@@ -175,8 +229,35 @@ impl ApiError {
             Self::Http { error_type, .. } | Self::Stream { error_type, .. } => {
                 error_type.as_deref()
             }
+            Self::Attachment { source, .. } => source.error_type(),
             _ => None,
         }
+    }
+
+    pub fn attachment_code(&self) -> Option<AttachmentErrorCode> {
+        AttachmentErrorCode::parse(self.error_type()?)
+    }
+
+    pub fn attachment(&self) -> Option<&AttachmentFailure> {
+        match self {
+            Self::Attachment { details, .. } => Some(details),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_attachment(self, value: Option<&Value>) -> Self {
+        if matches!(
+            self.attachment_code(),
+            Some(AttachmentErrorCode::NotReady | AttachmentErrorCode::ProcessingFailed)
+        ) && let Some(value) = value
+            && let Ok(details) = serde::Deserialize::deserialize(value)
+        {
+            return Self::Attachment {
+                details,
+                source: Box::new(self),
+            };
+        }
+        self
     }
 
     /// Builds an [`ApiError::Http`] from a status and an error body
@@ -196,7 +277,8 @@ impl ApiError {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 message: render_error_value(map.get("error").unwrap_or(&Value::Null)),
-            };
+            }
+            .with_attachment(map.get("error"));
             return match key {
                 Some(key) => error.redact(key),
                 None => error,
@@ -221,8 +303,13 @@ impl ApiError {
     }
 
     pub(crate) fn redact(mut self, key: &ApiKey) -> Self {
+        self.hide_key(key);
+        self
+    }
+
+    fn hide_key(&mut self, key: &ApiKey) {
         let hide = |s: &mut String| *s = s.replace(key.expose_secret(), "***");
-        match &mut self {
+        match self {
             Self::Http {
                 error_type,
                 message,
@@ -238,9 +325,15 @@ impl ApiError {
                 hide(message);
             }
             Self::Decode { message } | Self::Network { message } => hide(message),
-            Self::Timeout { .. } => {}
+            Self::Attachment { source, details } => {
+                source.hide_key(key);
+                hide(&mut details.attachment_uuid);
+                if let AttachmentStatus::Unknown(value) = &mut details.status {
+                    hide(value);
+                }
+            }
+            Self::Timeout { .. } | Self::Cancelled | Self::InvalidFilename => {}
         }
-        self
     }
 
     /// Builds an [`ApiError::Stream`] from the fields of an in-stream error packet.
@@ -249,6 +342,7 @@ impl ApiError {
             error_type: error_type.map(str::to_owned),
             message: render_error_value(error),
         }
+        .with_attachment(Some(error))
     }
 }
 
@@ -336,6 +430,18 @@ mod tests {
             assert_eq!(ErrorKind::from_error_type(code), Some(kind), "{code}");
         }
         assert_eq!(ErrorKind::from_error_type("something_new"), None);
+    }
+
+    #[test]
+    fn pending_file_is_not_a_concurrent_generation() {
+        let error = ApiError::from_http_body(
+            409,
+            br#"{"error_type":"attachment_not_ready","error":{"message":"pending",
+                 "attachment_uuid":"00000000-0000-4000-8000-000000000010","status":"uploaded"}}"#,
+        );
+        assert_ne!(error.kind(), ErrorKind::Conflict);
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.error_type(), Some("attachment_not_ready"));
     }
 
     #[test]
