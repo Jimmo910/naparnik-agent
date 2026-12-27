@@ -63,6 +63,21 @@ fn sign_in_at(output: &mut impl std::io::BufRead, rt: &Runtime) -> String {
     }
 }
 
+/// The browser's reply precedes the token exchange and the connection to the server.
+fn repl_sign_in(child: &mut Child, output: &mut impl std::io::BufRead, rt: &Runtime) -> String {
+    let mut seen = sign_in_at(output, rt);
+    while !seen.contains("выполнен") {
+        assert_ne!(
+            output.read_line(&mut seen).unwrap(),
+            0,
+            "REPL ended during sign-in ({}): {}\n{seen}",
+            child.wait().unwrap(),
+            std::io::read_to_string(child.stderr.take().unwrap()).unwrap()
+        );
+    }
+    seen
+}
+
 fn rest_of(mut child: Child, mut output: impl std::io::Read, mut seen: String) -> Run {
     drop(child.stdin.take());
     output.read_to_string(&mut seen).unwrap();
@@ -287,6 +302,13 @@ fn a_sign_in_of_the_command_line_serves_the_sessions_until_logout() {
 /// `/mcp logout` after `naparnik mcp logout` in another terminal disconnects the session and says so.
 #[test]
 fn repl_logout_after_a_logout_in_a_terminal() {
+    // Exercise the intermittent exit in fresh Windows processes. Every run must pass.
+    for _ in 0..if cfg!(windows) { 16 } else { 1 } {
+        logout_in_a_terminal();
+    }
+}
+
+fn logout_in_a_terminal() {
     let sb = Sandbox::new();
     let (rt, _site) = site(&sb);
     let server = MockServer::start();
@@ -296,10 +318,7 @@ fn repl_logout_after_a_logout_in_a_terminal() {
     let mut output = BufReader::new(child.stdout.take().unwrap());
     // First the question about the trust in the project.
     input.write_all(b"n\n/mcp login t\n").unwrap();
-    let mut seen = sign_in_at(&mut output, &rt);
-    while !seen.contains("выполнен") {
-        assert_ne!(output.read_line(&mut seen).unwrap(), 0, "{seen}");
-    }
+    let seen = repl_sign_in(&mut child, &mut output, &rt);
     let logout = run(program(), &["mcp", "logout", "t"]);
     assert_eq!(logout.code, Some(0), "{}", logout.stderr);
     input
@@ -329,10 +348,7 @@ fn repl_offers_the_tools_from_the_sign_in_to_the_logout() {
     let mut output = BufReader::new(child.stdout.take().unwrap());
     // First the question about the trust in the project.
     input.write_all(b"n\n/mcp login t\n").unwrap();
-    let mut seen = sign_in_at(&mut output, &rt);
-    while !seen.contains("выполнен") {
-        assert_ne!(output.read_line(&mut seen).unwrap(), 0, "{seen}");
-    }
+    let seen = repl_sign_in(&mut child, &mut output, &rt);
     input
         .write_all("/tools\nСкажи привет\n/mcp logout t\n/tools\n/mcp\n/quit\n".as_bytes())
         .unwrap();
