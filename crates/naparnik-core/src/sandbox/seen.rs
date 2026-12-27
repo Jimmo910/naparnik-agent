@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 use super::{CommandSandbox, SandboxError, SandboxNotice, SandboxPolicy, bwrap};
 use crate::model_text;
 
+impl SandboxError {
+    pub(super) fn refuses_line(&self) -> String {
+        format!("{}: {self}", crate::text::SANDBOX_DOCTOR_REFUSES)
+    }
+}
+
 /// What the preamble says about the sandbox: present only when it is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreambleSandbox {

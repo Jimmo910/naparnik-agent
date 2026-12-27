@@ -27,6 +27,127 @@ fn echo(n: usize) -> Reply {
     calls(vec![command(&format!("x{n}"), &format!("echo {n}"))])
 }
 
+async fn check_waiting_start(options: &Options, op: Op) {
+    let (mut session, gate) = three_with(options).await;
+    session.op(op);
+    gate.add_permits(1);
+    let events = session
+        .until(|e| {
+            matches!(
+                e,
+                Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+            )
+        })
+        .await;
+    let Some(Event::ApprovalRequested {
+        request_id,
+        call_id,
+        agent,
+        preview,
+        ..
+    }) = events.last()
+    else {
+        unreachable!("{events:?}");
+    };
+    assert_eq!(call_id.as_deref(), Some("c4"));
+    assert_eq!(*agent, START);
+    assert_eq!(preview.as_deref(), Some("task-4"));
+    session.op(Op::Approval {
+        request_id: *request_id,
+        decision: no(),
+    });
+    assert_eq!(questions(&session.turn().await), 0);
+    assert!(session.fake.sent("task-4").is_empty());
+    session.cleaned_up(&["conv-2", "conv-3", "conv-4"]).await;
+}
+
+#[tokio::test]
+async fn a_waiting_start_asks_in_ask_mode() {
+    let op = Op::SetMode {
+        mode: PermissionMode::Ask,
+    };
+    check_waiting_start(&Options::default(), op).await;
+}
+
+#[tokio::test]
+async fn agents_ask_applies_to_a_waiting_start() {
+    let options = Options {
+        consent: Some(AgentConsent::WithoutSandbox),
+        ..asking()
+    };
+    check_waiting_start(&options, Op::AgentsAsk).await;
+}
+
+async fn change_while_deciding(
+    first: (String, String, String),
+    mut options: Options,
+    change: Op,
+) -> Session {
+    options.rules = held();
+    let last = call("hold", "read_file", &json!({"path": "src/a.rs"}));
+    let replies = vec![calls(vec![first, last]), say("Готово.")];
+    let mut session = Session::start(one_runner(replies), &options);
+    let events = session
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Some(Event::ApprovalRequested {
+        request_id,
+        summary,
+        ..
+    }) = events.last()
+    else {
+        unreachable!()
+    };
+    assert!(summary.ends_with("a.rs"), "{summary}");
+    session.op(change);
+    session.op(Op::Approval {
+        request_id: *request_id,
+        decision: no(),
+    });
+    session
+}
+
+#[tokio::test]
+async fn agents_ask_applies_to_a_waiting_command_and_read() {
+    let read = call("r1", "read_file", &json!({"path": "../outside.txt"}));
+    for first in [command("x1", "echo one"), read] {
+        let options = Options {
+            consent: Some(AgentConsent::WithoutSandbox),
+            ..asking()
+        };
+        let mut session = change_while_deciding(first, options, Op::AgentsAsk).await;
+        let asked = session.asked(no()).await;
+        assert_eq!(asked.agent, CALL);
+        if asked.risk == Some(Risk::Execute) {
+            assert!(asked.reason.contains("run_command"), "{}", asked.reason);
+        }
+        assert_eq!(questions(&session.turn().await), 0);
+        assert_eq!(statuses(&session, 0), [ToolStatus::Rejected; 2]);
+    }
+}
+
+#[tokio::test]
+async fn ask_mode_applies_to_a_waiting_read_and_server_call() {
+    let read = call("r1", "read_file", &json!({"path": "../outside.txt"}));
+    let server = call("s1", "mcp__web__fetch", &json!({}));
+    for (first, kind) in [
+        (read, ApprovalKind::Tool),
+        (server, ApprovalKind::ServerTool),
+    ] {
+        let options = Options {
+            confirmations: Confirmations::SkipAll,
+            ..Options::default()
+        };
+        let change = Op::SetMode {
+            mode: PermissionMode::Ask,
+        };
+        let mut session = change_while_deciding(first, options, change).await;
+        assert_eq!(session.asked(no()).await.kind, kind);
+        assert_eq!(questions(&session.turn().await), 0);
+        assert_eq!(statuses(&session, 0), [ToolStatus::Rejected; 2]);
+    }
+}
+
 /// The statuses of the results message `n` of the only agent.
 fn statuses(session: &Session, n: usize) -> Vec<ToolStatus> {
     let results = session.fake.results("task-1", n);

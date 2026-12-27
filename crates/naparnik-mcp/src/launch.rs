@@ -275,9 +275,7 @@ pub(crate) fn spawn(
     #[cfg(windows)]
     wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
     wrap.wrap(KillOnDrop);
-    let mut child = ChildGuard {
-        child: wrap.spawn()?,
-    };
+    let mut child = ChildGuard::new(wrap.spawn()?);
     let stdout = child.child.stdout().take();
     let stdin = child.child.stdin().take();
     let stderr = child.child.stderr().take();

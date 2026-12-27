@@ -565,6 +565,7 @@ pub struct PermissionPolicy {
     mode: PermissionMode,
     /// "Always" in a question about an agent.
     agents: Option<crate::config::AgentConsent>,
+    pub(crate) agent_resets: u64,
     confirmations: Confirmations,
     allow: Vec<Rule>,
     ask: Vec<Rule>,
@@ -591,6 +592,7 @@ impl PermissionPolicy {
         Ok(Self {
             mode,
             agents: None,
+            agent_resets: 0,
             confirmations: Confirmations::Normal,
             allow: parse_all(&rules.allow)?,
             ask: parse_all(&rules.ask)?,
@@ -609,11 +611,6 @@ impl PermissionPolicy {
 
     pub fn confirmations(&self) -> Confirmations {
         self.confirmations
-    }
-
-    /// Nothing is asked now: [`Confirmations::SkipAll`] and the mode is `full-auto`.
-    pub fn skips_confirmations(&self) -> bool {
-        skips_confirmations(self.mode, self.confirmations)
     }
 
     pub fn guard(&self) -> &PathGuard {

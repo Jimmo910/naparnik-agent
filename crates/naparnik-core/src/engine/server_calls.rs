@@ -29,11 +29,10 @@ impl State {
         call: &ToolCall,
         stats: &mut TurnStats,
     ) -> Result<(), Stop> {
-        let summary = server_summary(call);
         self.emit(Event::ToolCallStarted {
             call_id: call.id.clone(),
             name: call.name.clone(),
-            summary: summary.clone(),
+            summary: server_summary(call),
             kind: ToolKind::Server,
         });
         if call.name == server_tools::RENAME_CHAT && self.title_by_user {
@@ -60,10 +59,48 @@ impl State {
             self.reject(&call.id, refusal, stats);
             return Ok(());
         }
+        if route == ServerDecision::Accept {
+            stats.at_dispatch.push(call.clone());
+            return Ok(());
+        }
+        self.finish_server(call, route, stats).await
+    }
+
+    /// Decide calls covered by the confirmations switch when the results are ready.
+    /// Each hook and each final decision contributes once to the turn.
+    pub(super) async fn decide_at_dispatch(&mut self, stats: &mut TurnStats) -> Result<(), Stop> {
+        let mut waiting = std::mem::take(&mut stats.at_dispatch).into_iter();
+        while let Some(call) = waiting.next() {
+            self.race(std::future::ready(())).await?;
+            let route = self.server.decide(&self.policy, &call.name);
+            if route == ServerDecision::Accept {
+                self.accept(&call.id, stats);
+                for other in waiting {
+                    self.accept(&other.id, stats);
+                }
+                self.started.dispatch();
+                break;
+            }
+            self.finish_server(&call, route, stats).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_server(
+        &mut self,
+        call: &ToolCall,
+        route: ServerDecision,
+        stats: &mut TurnStats,
+    ) -> Result<(), Stop> {
+        if route == ServerDecision::Reject {
+            self.reject(&call.id, Note::NonInteractive.texts(), stats);
+            return Ok(());
+        }
         if self.server.accept_after_hooks(route) {
             self.accept(&call.id, stats);
             return Ok(());
         }
+        let summary = server_summary(call);
         if let ServerDecision::Limit(limit) = route {
             // The in-a-row limit: continue (the answer resets the count) or stop the turn.
             let decision = self
@@ -83,7 +120,7 @@ impl State {
             stats.stopped = true;
             return Err(Stop::Declined(Note::ServerLimit));
         }
-        let can_remember = !resource && self.server.can_remember();
+        let can_remember = !server_tools::resource_tool(&call.name) && self.server.can_remember();
         let mut question = ToolQuestion::new(ApprovalKind::ServerTool, summary);
         question.always = can_remember.then(|| call.name.clone());
         let decision = self.ask(Some(call.id.clone()), question).await?;

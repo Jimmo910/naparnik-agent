@@ -594,11 +594,61 @@ fn the_project_can_be_reached_even_when_its_parent_cannot_be_listed() {
     let secret = s.project.join(".env");
     touch(&secret);
     let mut policy = policy_of(&s, &SandboxSettings::default());
-    policy.add_root(&outer, None);
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
     let found = policy.project_secrets(ScanLimits::default());
+    policy.add_root(&outer, None);
+    let denied = parent.read_dir().is_err();
+    let explicit = policy.scan_roots().any(|root| root == &s.project);
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(found.unwrap(), [secret]);
+    assert_eq!(found.unwrap(), std::slice::from_ref(&secret));
+    if denied {
+        assert!(explicit);
+    }
+    assert_eq!(
+        policy.project_secrets(ScanLimits::default()).unwrap(),
+        [secret]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_scan_requires_complete_directory_listings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = sample();
+    let dir = s.project.join("src");
+    let nested = dir.join("sub");
+    fs::create_dir_all(nested.join(".git")).unwrap();
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    policy.add_root(&nested, None);
+    let limits = ScanLimits::default();
+    let cache = SecretsCache::default();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+    let denied = dir.read_dir().is_err();
+    let secrets = cache.scan(&policy, limits);
+    let repos = git::git_entries(&policy.git_roots, limits);
+    let heads = git::head_dirs(&policy.git_roots, limits);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        assert!(secrets.is_err());
+        assert!(repos.is_err());
+        assert!(heads.is_err());
+    }
+    let scan = cache.scan(&policy, limits).unwrap();
+    assert!(scan.git.contains(&nested.join(".git")));
+}
+
+#[cfg(unix)]
+#[test]
+fn git_scan_visits_each_explicit_directory_once() {
+    let s = sample();
+    let link = s.project.join("linked");
+    let nested = s.base.join("other/project");
+    fs::create_dir_all(nested.join(".git")).unwrap();
+    std::os::unix::fs::symlink(nested.parent().unwrap(), &link).unwrap();
+    let roots = [s.project.clone(), link.join("project")];
+    let repos = git::git_entries(&roots, ScanLimits::default()).unwrap();
+    assert!(repos.contains(&nested.join(".git")));
 }
 
 #[test]

@@ -3,6 +3,7 @@
 
 mod in_order;
 mod only_reads;
+mod parallel;
 mod vendor_lock;
 
 use std::path::PathBuf;
@@ -115,11 +116,14 @@ impl State {
         let Seen { targets, locked } = self.look_at(changes.clone()).await?;
         // After what was waited for: the mode may have changed meanwhile.
         let mode = self.policy.mode();
+        let skips = self.policy.skips_confirmations();
+        let resets = self.policy.agent_resets;
         let decision = self.decide_call(name, risk, &summary, &paths);
         let own_question = tool.must_ask(&args, ctx);
         let must_ask = own_question.is_some();
         let decision = with_own_question(decision, own_question);
         let decision = self.with_vendor_lock(decision, &locked);
+        let parent = self.agent_approval(&decision, risk);
         let escalation = tool.escalation(&args);
         let unsandboxed = escalation.is_some();
         let asked = Asked {
@@ -167,10 +171,14 @@ impl State {
         Ok(allowed.then(|| Run {
             call_id: call.id.clone(),
             args,
-            ordered: (!concurrent).then(|| CheckedCall {
+            parallel: concurrent,
+            checked: Box::new(CheckedCall {
                 call: call.clone(),
                 tool: Arc::clone(&tool),
                 mode,
+                resets,
+                parent,
+                check_mode: !concurrent || (skips && !paths.is_empty()),
             }),
             edit: (risk == Risk::Edit).then_some(Edit {
                 targets,

@@ -209,6 +209,10 @@ impl SecretsCache {
         }
         self.scans.fetch_add(1, Ordering::Relaxed);
         let result = ProjectScan::walk_in(policy, limits, &search);
+        if matches!(result, Err(SandboxError::ScanDirectory(_))) {
+            *state = None;
+            return result;
+        }
         let stamps = match &result {
             Ok(scan) => stamps(scan, &roots),
             Err(_) => BTreeMap::new(),

@@ -192,6 +192,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_saves_the_selected_mode_for_resume() {
+        use naparnik_core::config::PermissionMode;
+        use naparnik_core::session::read_journal;
+
+        let (_tmp, server, mut session) = at_permission_question().await;
+        let mode = PermissionMode::Plan;
+        session.handle.ops.send(Op::Interrupt).unwrap();
+        session.handle.ops.send(Op::SetMode { mode }).unwrap();
+        session.close().await;
+        server.verify();
+        let journal = read_journal(session.journal_path.as_deref().unwrap()).unwrap();
+        assert_eq!(journal.last_state.unwrap().mode, mode);
+    }
+
+    #[tokio::test]
     async fn closing_at_a_permission_question_waits_for_the_engine_to_finish() {
         let (_tmp, server, mut session) = at_permission_question().await;
         session.close().await;

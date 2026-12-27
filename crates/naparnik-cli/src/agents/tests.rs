@@ -696,6 +696,10 @@ async fn three_agents_run_at_once_and_the_fourth_waits() {
 }
 
 async fn three_running_agents() -> (Session, Arc<Semaphore>) {
+    three_with(&Options::default()).await
+}
+
+async fn three_with(options: &Options) -> (Session, Arc<Semaphore>) {
     let gate = Arc::new(Semaphore::new(0));
     let held = |text: &str| vec![Reply::Held(Arc::clone(&gate), text.to_owned())];
     let calls = ["1", "2", "3", "4"].map(|n| agent(&format!("c{n}"), &format!("task-{n}")));
@@ -709,7 +713,7 @@ async fn three_running_agents() -> (Session, Arc<Semaphore>) {
         ("task-3", held("answer-3")),
         ("task-4", held("answer-4")),
     ]);
-    let mut session = Session::start(fake, &Options::default());
+    let mut session = Session::start(fake, options);
     session
         .until(|e| matches!(e, Event::ToolOutputDelta { text, .. } if text.starts_with("ждёт")))
         .await;
