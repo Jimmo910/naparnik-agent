@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use super::background::Watch;
 use super::{Repl, loops, typed};
 use crate::history;
 use crate::session::{self, Source};
@@ -27,7 +26,7 @@ impl Repl {
         drop(old.lock);
         self.mode = self.session.mode;
         self.loops = loops::scheduler(&self.ctx, &self.session);
-        self._watch = Watch::over(&self.session, &self.ctx);
+        self.watch.switch(&self.session, &self.ctx);
         self.conversation = None;
         self.status = None;
         eprint!("{}", self.session.terminal_recap(recap));

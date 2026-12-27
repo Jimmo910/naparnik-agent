@@ -191,19 +191,12 @@ impl Terminal {
         let drop_typeahead = std::io::stdin().is_terminal();
         std::thread::spawn(move || read_lines(io::stdin().lock(), &tx));
         Ok(Self {
-            lines: Lines {
-                rx: lines,
-                drop_typeahead,
-            },
+            lines: Lines::new(lines, drop_typeahead),
             interrupts: Interrupts::new()?,
             presses: IdlePresses::new(),
             typed: String::new(),
             paste_open: false,
         })
-    }
-
-    async fn read_line(&mut self, prompt: &str) -> io::Result<Read> {
-        self.read_until(prompt, None).await
     }
 
     /// [`Self::read_line`] that gives up with [`Read::Due`] at `due`; a line or Ctrl+C that
@@ -216,7 +209,7 @@ impl Terminal {
         }
         Ok(tokio::select! {
             biased;
-            line = self.lines.recv() => line.transpose()?.map_or(Read::Eof, Read::Line),
+            line = self.lines.recv() => line.map_or(Read::Eof, Read::Line),
             () = self.interrupts.next() => Read::Interrupted,
             () = loops::sleep_until(due) => Read::Due,
         })
@@ -291,7 +284,7 @@ struct Repl {
     loops: naparnik_core::loops::Scheduler,
     signals: LineSignals,
     deliveries: naparnik_core::queue::Deliveries,
-    _watch: background::Watch,
+    watch: background::Watch,
 }
 
 /// Which session the dialogue starts with.
@@ -330,7 +323,12 @@ pub(super) fn load(
     })
 }
 
-pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<u8> {
+pub(super) async fn run(
+    cli: &Cli,
+    args: &SessionArgs,
+    start: Start,
+    termination: &mut super::exec::Termination,
+) -> anyhow::Result<u8> {
     let (mut ctx, journal) = load(cli, args, start)?;
     if !super::onboarding::permit_session(&ctx).await? {
         return Ok(EXIT_OK);
@@ -362,6 +360,8 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
             return Ok(EXIT_INTERRUPTED);
         }
     };
+    termination.listen(&ctx.renewals);
+    let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);
     let (mode, confirmations) = (session.mode, session.confirmations);
     eprintln!(
@@ -379,7 +379,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         trust: super::trust::TrustCommand::new(&ctx),
         loops: loops::scheduler(&ctx, &session),
         signals: signals::start(&ctx),
-        _watch: background::Watch::over(&session, &ctx),
+        watch,
         ctx,
         setup,
         session,
@@ -401,7 +401,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     if result.is_ok() {
         repl.retention.finish().await;
     }
-    repl._watch.finish().await;
+    repl.watch.finish().await;
     result.map(|()| EXIT_OK)
 }
 
@@ -412,6 +412,7 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
     eprint!("{question}");
     loop {
         let Read::Line(line) = term.ask(text::TRUST_QUESTION).await? else {
+            term.lines.check()?;
             return Ok(false);
         };
         if matches!(line.trim(), "q" | "Q" | "3" | "/quit" | "/exit") {
@@ -493,7 +494,7 @@ impl Repl {
             }
             self.show_notices()?;
         }
-        Ok(())
+        self.term.lines.check().map_err(Into::into)
     }
 
     async fn send_message(&mut self, text: String) -> anyhow::Result<()> {
@@ -685,7 +686,7 @@ impl Repl {
                 }
                 () = self.term.interrupts.next() => self.send(Op::Interrupt)?,
                 Some(line) = self.term.lines.recv(), if self.term.lines.drop_typeahead => {
-                    self.typed_in_turn(&line?)?;
+                    self.typed_in_turn(&line)?;
                 }
             }
         }
@@ -725,13 +726,12 @@ mod tests {
     #[test]
     fn typeahead_does_not_discard_a_read_error() {
         let (tx, rx) = unbounded_channel();
-        let mut lines = Lines {
-            rx,
-            drop_typeahead: true,
-        };
+        let mut lines = Lines::new(rx, true);
+        tx.send(Ok("first".to_owned())).unwrap();
         tx.send(Err(std::io::ErrorKind::ConnectionReset.into()))
             .unwrap();
-        let error = lines.typeahead().unwrap_err();
+        assert_eq!(lines.typeahead(), ["first"]);
+        let error = lines.check().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
 
@@ -745,10 +745,7 @@ mod tests {
         }
         drop(tx);
         let mut term = Terminal {
-            lines: Lines {
-                rx,
-                drop_typeahead: false,
-            },
+            lines: Lines::new(rx, false),
             interrupts: crate::signals::Interrupts::new()?,
             presses: super::IdlePresses::new(),
             typed: String::new(),
@@ -964,35 +961,29 @@ mod tests {
     #[tokio::test]
     async fn lines_typed_before_a_question_do_not_answer_it() {
         let (tx, rx) = unbounded_channel();
-        let mut lines = Lines {
-            rx,
-            drop_typeahead: true,
-        };
+        let mut lines = Lines::new(rx, true);
         // Typed during the turn, before the approval question appeared.
         tx.send(Ok("y".to_owned())).unwrap();
         tx.send(Ok("a".to_owned())).unwrap();
-        assert_eq!(lines.typeahead().unwrap(), ["y", "a"]);
+        assert_eq!(lines.typeahead(), ["y", "a"]);
         // Typed after the question: this is the answer.
         tx.send(Ok("n".to_owned())).unwrap();
-        assert_eq!(lines.recv().await.unwrap().unwrap(), "n");
-        assert!(lines.typeahead().unwrap().is_empty());
+        assert_eq!(lines.recv().await.as_deref(), Some("n"));
+        assert!(lines.typeahead().is_empty());
         // The end of input survives the drop.
         tx.send(Ok("y".to_owned())).unwrap();
         drop(tx);
-        assert_eq!(lines.typeahead().unwrap(), ["y"]);
+        assert_eq!(lines.typeahead(), ["y"]);
         assert!(lines.recv().await.is_none());
     }
 
     #[tokio::test]
     async fn piped_lines_answer_questions_in_order() {
         let (tx, rx) = unbounded_channel();
-        let mut lines = Lines {
-            rx,
-            drop_typeahead: false,
-        };
+        let mut lines = Lines::new(rx, false);
         tx.send(Ok("y".to_owned())).unwrap();
-        assert!(lines.typeahead().unwrap().is_empty());
-        assert_eq!(lines.recv().await.unwrap().unwrap(), "y");
+        assert!(lines.typeahead().is_empty());
+        assert_eq!(lines.recv().await.as_deref(), Some("y"));
     }
 
     /// A dangerous command: the question names the danger (once, also when it is the reason, as

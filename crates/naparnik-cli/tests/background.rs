@@ -292,6 +292,59 @@ async fn a_signal_ends_foreground_commands_of_the_user_and_the_model() {
     }
 }
 
+/// Leave the agent in the middle of its reply. Its DELETE starts only after shutdown
+/// and takes longer than the main engine's closing request.
+#[cfg(unix)]
+#[test]
+fn termination_waits_for_agent_cleanup() -> std::io::Result<()> {
+    if !hosted_ci() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let server = MockServer::start();
+    expect_create(&server);
+    let args = json!({"title": "Поиск", "task": "Найди файл", "role": "research"});
+    let sse = SseBuilder::new().user_echo("u1", None);
+    expect_message(&server, None, calls(sse, "a1", "u1", "run_agent", &args));
+    expect_budget(&server);
+    let id = "00000000-0000-4000-8000-000000000002";
+    let agent = path(&format!("/conversations/{id}"));
+    let created = json!({"uuid": id, "create_time": "2026-10-01T00:00:00+00:00"});
+    server.expect_request(
+        Expectation::post(&path("/conversations")).respond(MockResponse::json(200, &created)),
+    );
+    let messages = format!("{agent}/messages");
+    let held = MockResponse::sse_paused(Vec::new(), Default::default(), Vec::new());
+    server.expect_request(Expectation::post(&messages).respond(held));
+    let delay = Duration::from_millis(800);
+    server.expect_any_order(
+        Expectation::delete(&agent).respond(MockResponse::empty(204).delay(delay)),
+    );
+    let closed = SseBuilder::new().tool_message("t1", "a1", "c-a1", "run_agent", "rejected", None);
+    expect_message(&server, Some("a1"), closed);
+
+    let mut child = naparnik(&tmp, &server)
+        .args(["--no-tui", "--trust-project", "--mode", "ask"])
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"search\ny\n")?;
+    let start = Instant::now();
+    while !server.received().iter().any(|r| r.path == messages) {
+        assert!(child.try_wait()?.is_none());
+        if start.elapsed() >= Duration::from_secs(30) {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stop = Instant::now();
+    terminate(&mut child, "-TERM", 143)?;
+    assert!(stop.elapsed() >= delay);
+    server.verify();
+    Ok(())
+}
+
 #[test]
 fn exec_neither_offers_nor_starts_background_commands() {
     let tmp = tempfile::tempdir().unwrap();
