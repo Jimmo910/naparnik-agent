@@ -81,10 +81,7 @@ fn write_session(
             text: format!("{text} + preamble?"),
         })
         .unwrap();
-        w.event(&Event::UserMessage {
-            text: (*text).to_owned(),
-        })
-        .unwrap();
+        w.event(&Event::user((*text).to_owned())).unwrap();
         w.event(&Event::AssistantMessage {
             uuid: format!("a{i}"),
             text: format!("answer to {text}"),
@@ -294,7 +291,7 @@ fn create_never_overwrites_and_append_continues() {
     assert!(JournalWriter::create(tmp.path(), &meta("bad id", "/p")).is_err());
 
     let mut w = JournalWriter::append(&path).unwrap();
-    w.event(&Event::UserMessage { text: "two".into() }).unwrap();
+    w.event(&Event::user("two".into())).unwrap();
     w.state(&state(Some("c1"), Some("leaf-2"))).unwrap();
     let j = read_journal(&path).unwrap();
     assert_eq!(j.user_messages(), vec!["one", "two"]);
@@ -315,7 +312,7 @@ fn append_after_a_torn_line_starts_a_new_line() {
         .unwrap();
 
     let mut w = JournalWriter::append(&path).unwrap();
-    w.event(&Event::UserMessage { text: "two".into() }).unwrap();
+    w.event(&Event::user("two".into())).unwrap();
     w.state(&state(Some("c1"), Some("leaf-2"))).unwrap();
     let j = read_journal(&path).unwrap();
     assert_eq!(j.user_messages(), vec!["one", "two"]);
@@ -608,7 +605,7 @@ fn a_cut_answer_is_kept_for_the_recap_and_the_export() {
         .unwrap()
         .with_clock(fixed_clock);
     let path = w.path().unwrap().to_path_buf();
-    w.event(&Event::UserMessage { text: "q".into() }).unwrap();
+    w.event(&Event::user("q".into())).unwrap();
     let place = StoppedAt {
         leaf: Some("u1".into()),
         answer: Some("a1".into()),
@@ -652,7 +649,7 @@ fn an_answer_that_may_be_cut_is_marked_in_the_recap_and_the_export() {
         let event = r#""type":"assistant_message","uuid":"a1","text":"Ответ","tool_calls":[]"#;
         format!("{{\"ts\":\"2026-12-18T10:20:30.045Z\",\"event\":{{{event}{mark}}}}}\n")
     };
-    w.event(&Event::UserMessage { text: "q".into() }).unwrap();
+    w.event(&Event::user("q".into())).unwrap();
     let begin = fs::read_to_string(&path).unwrap();
     for (mark, end, heading) in [
         ("", AnswerEnd::Whole, "## Напарник\n\nОтвет\n"),
@@ -909,10 +906,7 @@ impl<R: io::Seek> io::Seek for Counting<R> {
 fn a_summary_of_a_long_journal_reads_only_its_head_and_tail() {
     let tmp = tempfile::tempdir().unwrap();
     let mut w = JournalWriter::create(tmp.path(), &meta(ID_A, "/p")).unwrap();
-    w.event(&Event::UserMessage {
-        text: "первый вопрос".into(),
-    })
-    .unwrap();
+    w.event(&Event::user("первый вопрос".into())).unwrap();
     w.state(&state(Some("c-old"), Some("leaf-old"))).unwrap();
     let answer = "ответ ".repeat(200);
     for i in 0..8_000 {
@@ -924,10 +918,7 @@ fn a_summary_of_a_long_journal_reads_only_its_head_and_tail() {
         })
         .unwrap();
     }
-    w.event(&Event::UserMessage {
-        text: "второй вопрос".into(),
-    })
-    .unwrap();
+    w.event(&Event::user("второй вопрос".into())).unwrap();
     w.state(&state(Some("c-new"), Some("leaf-new"))).unwrap();
     let path = w.path().unwrap().to_path_buf();
     drop(w);
@@ -969,7 +960,7 @@ fn write_long_message(data: &Path, lines: usize, old: bool) -> (PathBuf, String)
     let mut w = JournalWriter::create(data, &meta(ID_A, "/p")).unwrap();
     w.op(&Op::UserInput { text: text.clone() }).unwrap();
     w.event(&Event::TurnStarted).unwrap();
-    w.event(&Event::UserMessage { text: text.clone() }).unwrap();
+    w.event(&Event::user(text.clone())).unwrap();
     w.state(&state(Some("c"), Some("leaf"))).unwrap();
     let path = w.path().unwrap().to_path_buf();
     drop(w);
@@ -1067,7 +1058,7 @@ fn a_long_output_of_a_command_is_not_a_long_message() {
     .unwrap();
     let text = "Что в журнале?".to_owned();
     w.op(&Op::UserInput { text: text.clone() }).unwrap();
-    w.event(&Event::UserMessage { text }).unwrap();
+    w.event(&Event::user(text)).unwrap();
     let summary = summarize(w.path().unwrap()).unwrap();
     assert!(!summary.turns_complete);
     assert!(!summary.message_unread);

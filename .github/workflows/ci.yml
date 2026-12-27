@@ -131,6 +131,8 @@ jobs:
         run: rustc -vV
       - name: Build (cargo build -p naparnik-cli)
         run: cargo build -p naparnik-cli --locked
+      - name: Check the main thread stack reserve
+        run: pwsh -NoProfile -File scripts/check-windows-stack.ps1 target/debug/naparnik.exe
       - name: Build the tests (cargo test --workspace --no-run)
         run: cargo test --workspace --locked --no-run
       # The tests of the command sandbox compare access lists. In the runner's own TEMP the lists of new files are not

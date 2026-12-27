@@ -384,7 +384,7 @@ mod tests {
     fn recap_shows_the_last_three_user_messages_and_the_last_answer() {
         let user = |t: &str| JournalRecord::Event {
             ts: String::new(),
-            event: Event::UserMessage { text: t.into() },
+            event: Event::user(t.into()),
         };
         let answer = |t: &str| JournalRecord::Event {
             ts: String::new(),
@@ -436,9 +436,7 @@ mod tests {
         let mut writer = JournalWriter::create(data.path(), &meta).unwrap();
         let file = naparnik_core::attached_file("/p/garden.txt", "3 груши");
         writer
-            .event(&Event::UserMessage {
-                text: format!("{file}Сколько груш?"),
-            })
+            .event(&Event::user(format!("{file}Сколько груш?")))
             .unwrap();
         drop(writer);
         let sessions = list_sessions(data.path());
@@ -464,7 +462,7 @@ mod tests {
         let mut writer = JournalWriter::create(data.path(), &meta).unwrap();
         writer.op(&Op::UserInput { text: text.clone() }).unwrap();
         writer.event(&Event::TurnStarted).unwrap();
-        writer.event(&Event::UserMessage { text }).unwrap();
+        writer.event(&Event::user(text)).unwrap();
         let session = summarize(writer.path().unwrap()).unwrap();
         assert!(!session.turns_complete);
         let ending = "ходов: 1+  [вложение garden.txt] Сколько груш?";
@@ -495,9 +493,7 @@ mod tests {
         let meta = SessionMeta::new("/p".into(), "/p".into(), "http://x".into());
         let mut writer = JournalWriter::create(data.path(), &meta).unwrap();
         writer
-            .event(&Event::UserMessage {
-                text: "переименуй диалог".into(),
-            })
+            .event(&Event::user("переименуй диалог".into()))
             .unwrap();
         let mut state = SessionState {
             conversation_uuid: Some("c".into()),

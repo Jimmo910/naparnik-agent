@@ -5,7 +5,7 @@
     "Cargo.toml": "739c91eddcf80e56ba54e301b62c2467ba1ceffd2af53854e7b7e146c7ed360e",
     "crates/naparnik-api/Cargo.toml": "90cb987c9d8446e4749efde6c16c0b4699428968218f023a6249cf67452cac9b",
     "crates/naparnik-cli/Cargo.toml": "9989d3528633cb5e22fa58b220c0c513ad25a1b45e44748ccc0a375e288853f0",
-    "crates/naparnik-cli/build.rs": "78ed9baefbb8c4ae03aede71696363da7039ee2059cb6abba22225b2d08276a9",
+    "crates/naparnik-cli/build.rs": "7077bba0c648d1d1fa7e1380f70b111807867d664f46514504ebfa96543efeda",
     "crates/naparnik-core/Cargo.toml": "c51ab0ae98bb60c020101925236fac75e7a44dff0b6e52ad1bd18debcac0b36a",
     "crates/naparnik-mcp/Cargo.toml": "ab21a20bb5a59d1fa8c214927f39ef83d4567c53e1b9beb117923a65392d8a95",
     "crates/naparnik-testkit/Cargo.toml": "7cb0f57ee0a5381394a14e64fa8de2dbb796e814039ac6c248f0233a3e4fd447",

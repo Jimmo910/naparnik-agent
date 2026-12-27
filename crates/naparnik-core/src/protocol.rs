@@ -13,6 +13,15 @@ use crate::config::{AgentConsent, PermissionMode};
 use crate::text;
 use crate::user_question::UserQuestion;
 
+/// The complete journal representation of a confirmed attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    pub uuid: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub kind: naparnik_api::AttachmentKind,
+}
+
 /// A command from the front end.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -25,6 +34,9 @@ pub enum Op {
     Typed { words: String },
     /// The user's message; starts a turn.
     UserInput { text: String },
+    /// Wake the engine for a checked draft. No data or path in the op.
+    #[serde(skip)]
+    SubmitAttachments,
     /// `!command`: run by the user, without a question. A turn with one call; the command and
     /// its result go to the model with the next message.
     UserCommand { command: String },
@@ -241,9 +253,20 @@ pub enum Event {
     },
     /// The user's own text (never the environment preamble). Emitted after
     /// [`Event::TurnStarted`] once the budget gate let the turn go on; a turn stopped by the gate
-    /// has none.
+    /// has none. A question with files waits for delivery confirmation.
     UserMessage {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentMeta>,
+    },
+    /// Transient. Bytes read by the HTTP client, then processing on the service.
+    AttachmentProgress {
+        filename: String,
+        index: usize,
+        total: usize,
+        sent: u64,
+        size_bytes: u64,
+        processing: bool,
     },
     TurnStarted,
     TextDelta {
@@ -406,6 +429,13 @@ pub enum Event {
 }
 
 impl Event {
+    pub fn user(text: String) -> Self {
+        Self::UserMessage {
+            text,
+            attachments: Vec::new(),
+        }
+    }
+
     /// The last event of an [`Op::Compact`] that did not fail: other warnings may come while it
     /// waits, and a compaction that was not enough is followed by the warning that says so.
     pub fn ends_compact(&self) -> bool {
@@ -517,7 +547,7 @@ mod tests {
             r#"{"type":"session_started","session_id":"s1","conversation_uuid":null,"cwd":"/p"}"#,
         );
         same(
-            Event::UserMessage { text: "q".into() },
+            Event::user("q".into()),
             r#"{"type":"user_message","text":"q"}"#,
         );
         same(Event::TurnStarted, r#"{"type":"turn_started"}"#);
