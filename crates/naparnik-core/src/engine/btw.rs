@@ -11,7 +11,7 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use naparnik_api::{ApiError, OutgoingMessage, StreamEvent};
 
-use super::{Gate, State, Stop, send_with_retry};
+use super::{Gate, State, Stop, diagnostics::send_with_retry};
 use crate::model_text;
 use crate::preamble::compose_user_message;
 use crate::protocol::Event;
@@ -95,6 +95,7 @@ impl State {
             Arc::clone(&self.config.sleep),
             conversation,
             message,
+            |_| {},
         );
         let mut stream = self.race(send).await??;
         while let Some(item) = self.race(stream.next()).await? {

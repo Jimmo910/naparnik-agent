@@ -258,6 +258,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
             }
             Event::SessionStarted { .. }
             | Event::ConversationStarted { .. }
+            | Event::AttachmentProgress { .. }
             | Event::UserMessage { .. }
             | Event::TurnStarted
             | Event::ReasoningDelta { .. }

@@ -176,7 +176,7 @@ impl<'a> Sent<'a> {
         match record {
             JournalRecord::Event {
                 ts,
-                event: Event::UserMessage { text },
+                event: Event::UserMessage { text, .. },
             } => {
                 self.messages += 1;
                 self.last = Some((ts, shown(text)));

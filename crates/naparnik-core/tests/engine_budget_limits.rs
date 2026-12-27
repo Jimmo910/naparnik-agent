@@ -365,7 +365,7 @@ fn user_messages(events: &[Event]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|e| match e {
-            Event::UserMessage { text } => Some(text.as_str()),
+            Event::UserMessage { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()

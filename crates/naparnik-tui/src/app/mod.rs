@@ -614,7 +614,9 @@ impl App {
                 self.end_turn(fx);
                 self.note(text::TURN_INTERRUPTED, self.theme.dim(), fx);
             }
-            Event::UserMessage { .. } | Event::ReasoningDelta { .. } => {}
+            Event::AttachmentProgress { .. }
+            | Event::UserMessage { .. }
+            | Event::ReasoningDelta { .. } => {}
         }
     }
 }

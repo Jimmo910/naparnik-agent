@@ -31,7 +31,7 @@ fn event(app: &mut App, event: Event) -> Vec<AppEffect> {
 
 fn begin(app: &mut App, text: &str) {
     event(app, Event::TurnStarted);
-    let fx = event(app, Event::UserMessage { text: text.into() });
+    let fx = event(app, Event::user(text.into()));
     assert!(fx.is_empty(), "the turn's own message is on the screen");
 }
 
@@ -102,12 +102,7 @@ fn enter_puts_the_message_above_the_field_and_the_engine_takes_it() {
 
     let taken = taken(&queue);
     assert_eq!(taken, ["не трогай\nтесты"]);
-    let fx = event(
-        &mut app,
-        Event::UserMessage {
-            text: taken[0].clone(),
-        },
-    );
+    let fx = event(&mut app, Event::user(taken[0].clone()));
     let [AppEffect::InsertHistory(lines)] = fx.as_slice() else {
         panic!("{fx:?}");
     };

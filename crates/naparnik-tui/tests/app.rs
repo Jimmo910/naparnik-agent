@@ -233,15 +233,7 @@ fn plain_answer() {
         ]
     );
     assert!(app.input.is_empty());
-    assert!(
-        ev(
-            &mut app,
-            Event::UserMessage {
-                text: "Привет".into()
-            }
-        )
-        .is_empty()
-    );
+    assert!(ev(&mut app, Event::user("Привет".into())).is_empty());
     assert!(ev(&mut app, Event::TurnStarted).is_empty());
     assert!(app.is_busy());
     // The first delta opens the answer with a blank line; an unfinished line stays live.

@@ -260,9 +260,7 @@ impl Written {
 
     fn turn(&mut self, message: &str) {
         self.event(&Event::TurnStarted);
-        self.event(&Event::UserMessage {
-            text: message.into(),
-        });
+        self.event(&Event::user(message.into()));
     }
 
     fn cut(&mut self, text: &str) {
