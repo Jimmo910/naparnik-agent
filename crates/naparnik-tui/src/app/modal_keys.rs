@@ -204,8 +204,11 @@ impl App {
             }
             return;
         }
-        // Scrolling a long command; not on screen whole: no key may answer it.
-        if approval.blocks_slash(key) || approval.scroll_key(key) || !approval.on_screen.get() {
+        if approval.blocks_slash(key) || approval.scroll_key(key) {
+            return;
+        }
+        if !approval.on_screen.get() {
+            approval.clipped_key(key.code);
             return;
         }
         let shown = approval.shown_at.get().unwrap_or(at);

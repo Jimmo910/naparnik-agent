@@ -220,6 +220,9 @@ pub(crate) fn not_checked(host: &str, why: &str) -> String {
 pub(crate) fn connect_again(why: &str) -> String {
     format!("{why}. Подключиться снова: /mcp")
 }
+pub(crate) fn retry_on_call(why: &str) -> String {
+    format!("{why}. Напарник повторит подключение при следующем вызове или по команде /mcp")
+}
 pub(crate) const UNREACHABLE: &str = "нет связи";
 pub(crate) const SILENT: &str = "нет ответа";
 pub(crate) const UNUSABLE: &str = "ответ не подходит";

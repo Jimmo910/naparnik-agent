@@ -68,7 +68,7 @@ use ratatui::text::{Line, Span};
 use super::lines::{truncate, wrap_all};
 use crate::text;
 use crate::theme::Theme;
-use preview::{PreviewKind, TaskRows};
+use preview::{PreviewKind, PromptRows};
 
 /// The marker, the number and a space before the text of a choice.
 const CHOICE_INDENT: u16 = 5;
@@ -94,7 +94,7 @@ pub struct ApprovalPrompt {
     /// The agent's task or a preview of the change, from the engine.
     pub preview: Option<String>,
     preview_kind: PreviewKind,
-    task_rows: RefCell<TaskRows>,
+    body_rows: RefCell<PromptRows>,
     /// What "всегда" allows (a permission rule, or a server tool for this session); `None` when
     /// there is no such choice.
     pub always: Option<String>,
@@ -176,7 +176,7 @@ impl Scroll {
         theme: Theme,
     ) -> Vec<Line<'static>> {
         if require_all {
-            return self.scrolled(question, room, theme, text::approval_scroll);
+            return self.scrolled(&question, room, theme, text::approval_scroll);
         }
         self.window.set((0, question.len(), question.len()));
         middle_cut(question, room, theme)
@@ -186,21 +186,17 @@ impl Scroll {
     /// total) when they do not fit.
     pub(super) fn scrolled(
         &self,
-        lines: Vec<Line<'static>>,
+        lines: &[Line<'static>],
         room: usize,
         theme: Theme,
         marker: fn(usize, usize, usize) -> String,
     ) -> Vec<Line<'static>> {
         let total = lines.len();
         let range = self.page(total, room);
+        let mut out = lines[range.clone()].to_vec();
         if total <= room {
-            return lines;
+            return out;
         }
-        let mut out: Vec<_> = lines
-            .into_iter()
-            .skip(range.start)
-            .take(range.len())
-            .collect();
         out.push(Line::from(Span::styled(
             marker(range.start + 1, range.end, total),
             theme.dim(),
@@ -275,7 +271,7 @@ impl ApprovalPrompt {
             reason,
             preview,
             preview_kind: PreviewKind::of(kind, risk, tool),
-            task_rows: RefCell::default(),
+            body_rows: RefCell::default(),
             always: None,
             danger,
             risk,
@@ -515,11 +511,12 @@ impl ApprovalPrompt {
         }
         match &self.comment {
             Some(comment) => {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{} ", text::APPROVAL_COMMENT), theme.bold()),
-                    Span::raw(sanitize(&comment.replace('\n', " ")).into_owned()),
-                    Span::styled("▏", theme.accent()),
-                ]));
+                lines.push(refused::comment_line(
+                    text::APPROVAL_COMMENT,
+                    comment,
+                    width,
+                    theme,
+                ));
                 lines.push(Line::from(Span::styled(
                     text::APPROVAL_COMMENT_KEYS,
                     theme.dim(),
