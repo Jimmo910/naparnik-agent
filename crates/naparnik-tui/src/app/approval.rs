@@ -55,7 +55,7 @@ mod task_tests;
 
 pub use diff::approval_diff;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -68,7 +68,7 @@ use ratatui::text::{Line, Span};
 use super::lines::{truncate, wrap_all};
 use crate::text;
 use crate::theme::Theme;
-use preview::PreviewKind;
+use preview::{PreviewKind, TaskRows};
 
 /// The marker, the number and a space before the text of a choice.
 const CHOICE_INDENT: u16 = 5;
@@ -94,6 +94,7 @@ pub struct ApprovalPrompt {
     /// The agent's task or a preview of the change, from the engine.
     pub preview: Option<String>,
     preview_kind: PreviewKind,
+    task_rows: RefCell<TaskRows>,
     /// What "всегда" allows (a permission rule, or a server tool for this session); `None` when
     /// there is no such choice.
     pub always: Option<String>,
@@ -131,8 +132,6 @@ pub(crate) struct Scroll {
     window: Cell<(usize, usize, usize)>,
     /// Every line before this one has been drawn (the window grows it only from where it was).
     seen: Cell<usize>,
-    /// Width at which the rows of an agent's task were counted.
-    task_width: Cell<u16>,
 }
 
 impl Scroll {
@@ -193,20 +192,33 @@ impl Scroll {
         marker: fn(usize, usize, usize) -> String,
     ) -> Vec<Line<'static>> {
         let total = lines.len();
+        let range = self.page(total, room);
+        if total <= room {
+            return lines;
+        }
+        let mut out: Vec<_> = lines
+            .into_iter()
+            .skip(range.start)
+            .take(range.len())
+            .collect();
+        out.push(Line::from(Span::styled(
+            marker(range.start + 1, range.end, total),
+            theme.dim(),
+        )));
+        out
+    }
+
+    /// Keep one row for the position marker when there are several pages.
+    fn page(&self, total: usize, room: usize) -> std::ops::Range<usize> {
         if total <= room {
             self.window.set((0, total, total));
-            return lines;
+            return 0..total;
         }
         let height = room.saturating_sub(1).max(1);
         let first = self.first.get().min(total - height);
         self.first.set(first);
         self.window.set((first, first + height, total));
-        let mut out: Vec<Line<'static>> = lines.into_iter().skip(first).take(height).collect();
-        out.push(Line::from(Span::styled(
-            marker(first + 1, first + height, total),
-            theme.dim(),
-        )));
-        out
+        first..first + height
     }
 
     /// Every line of the question has been drawn.
@@ -263,6 +275,7 @@ impl ApprovalPrompt {
             reason,
             preview,
             preview_kind: PreviewKind::of(kind, risk, tool),
+            task_rows: RefCell::default(),
             always: None,
             danger,
             risk,
@@ -464,8 +477,7 @@ impl ApprovalPrompt {
         });
     }
 
-    /// Reserve the choices and keys first, then fit the question and preview above them.
-    pub(crate) fn lines(&self, width: u16, theme: Theme, rows: usize) -> Vec<Line<'static>> {
+    fn title(&self, width: u16, theme: Theme) -> Vec<Line<'static>> {
         let summary = sanitize(&self.summary);
         let lead = match self.kind {
             ApprovalKind::ContinueTurn => text::APPROVAL_CONTINUE.to_owned(),
@@ -492,7 +504,11 @@ impl ApprovalPrompt {
                 }
             })
             .collect();
-        let question = wrap_all(question, width);
+        wrap_all(question, width)
+    }
+
+    /// Reserve the choices and keys first, then fit the question and preview above them.
+    pub(crate) fn lines(&self, width: u16, theme: Theme, rows: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         for (n, choice) in self.choices().into_iter().enumerate() {
             lines.extend(self.choice_lines(n, choice, width, theme));
@@ -513,8 +529,11 @@ impl ApprovalPrompt {
                 lines.push(Line::from(Span::styled(self.keys(), theme.dim())));
             }
         }
-        let tail = wrap_all(lines, width);
-        let mut head = self.head(question, width, rows.saturating_sub(tail.len()), theme);
+        let mut tail = wrap_all(lines, width);
+        let mut head = self.head(width, rows.saturating_sub(tail.len()), theme);
+        if self.preview_kind == PreviewKind::AgentTask {
+            self.task_hint(&mut tail, theme);
+        }
         head.extend(tail);
         head
     }

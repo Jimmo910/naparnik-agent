@@ -7,6 +7,10 @@ use super::*;
 use crate::app::{ANSWER_DELAY, App, AppEffect, AppInput, AppOptions, BURST_GAP, draw};
 
 fn open(width: u16, task: &str, agent: Option<AgentQuestion>) -> App {
+    open_with_tool(width, task, agent, Some("run_agent"))
+}
+
+fn open_with_tool(width: u16, task: &str, agent: Option<AgentQuestion>, tool: Option<&str>) -> App {
     let mut app = App::new(AppOptions {
         width,
         height: 24,
@@ -16,12 +20,14 @@ fn open(width: u16, task: &str, agent: Option<AgentQuestion>) -> App {
     });
     app.set_adaptive_screen(true);
     app.handle(AppInput::Engine(Event::TurnStarted));
-    app.handle(AppInput::Engine(Event::ToolCallStarted {
-        call_id: "c1".into(),
-        name: "run_agent".into(),
-        summary: "research: files".into(),
-        kind: ToolKind::Client,
-    }));
+    if let Some(name) = tool {
+        app.handle(AppInput::Engine(Event::ToolCallStarted {
+            call_id: "c1".into(),
+            name: name.into(),
+            summary: "research: files".into(),
+            kind: ToolKind::Client,
+        }));
+    }
     app.handle(AppInput::Engine(Event::ApprovalRequested {
         request_id: 7,
         call_id: Some("c1".into()),
@@ -70,8 +76,137 @@ fn answer(decision: Decision) -> AppEffect {
 const START: Option<AgentQuestion> = Some(AgentQuestion::Start { sandboxed: true });
 
 #[test]
+fn the_start_question_selects_the_full_task_view() {
+    for tool in [None, Some("read_file")] {
+        let task = format!("{}TAIL", "x".repeat(996));
+        let mut app = open_with_tool(80, &task, START, tool);
+        let mut at = Instant::now();
+        let first = screen(&app);
+        assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+        assert!(first.contains("PgDn") && !first.contains("TAIL"), "{first}");
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+        assert!(screen(&app).contains("TAIL"));
+        assert_eq!(
+            press(&mut app, &mut at, KeyCode::Char('y')),
+            [answer(Decision::Allow)]
+        );
+    }
+}
+
+#[test]
+fn a_task_explains_when_to_approve_and_how_to_scroll() {
+    for width in [40, 80] {
+        let mut app = open(width, &"step\n".repeat(15), START);
+        let mut at = Instant::now();
+        let first = screen(&app);
+        let hint = "Чтобы разрешить, долистайте до конца";
+        assert!(first.contains(hint), "{first}");
+        assert!(first.contains("PgDn/PgUp"), "{first}");
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+        let last = screen(&app);
+        assert!(!last.contains(hint), "{last}");
+        assert!(last.contains("Esc - нет"), "{last}");
+    }
+}
+
+#[test]
+fn a_three_hundred_character_task_fits_one_page_at_eighty_columns() {
+    let mut app = open(80, &format!("{}TAIL", "x".repeat(296)), START);
+    let shown = screen(&app);
+    assert!(shown.contains("TAIL") && !shown.contains("PgDn"), "{shown}");
+    let yes = press(&mut app, &mut Instant::now(), KeyCode::Char('y'));
+    assert_eq!(yes, [answer(Decision::Allow)]);
+}
+
+#[test]
+fn two_thousand_characters_take_three_pages_at_eighty_columns() {
+    let mut app = open(80, &format!("{}TAIL", "x".repeat(1996)), START);
+    let mut at = Instant::now();
+    for _ in 0..2 {
+        assert!(!screen(&app).contains("TAIL"));
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    }
+    assert!(screen(&app).contains("TAIL"));
+    let yes = press(&mut app, &mut at, KeyCode::Char('y'));
+    assert_eq!(yes, [answer(Decision::Allow)]);
+}
+
+#[test]
+fn a_task_can_be_read_and_approved_in_ten_rows() {
+    for sandboxed in [true, false] {
+        let agent = Some(AgentQuestion::Start { sandboxed });
+        let mut app = open(40, "first\nsecond\nlast step", agent);
+        app.handle(AppInput::Resize(40, 10));
+        let mut at = Instant::now();
+        let first = screen(&app);
+        assert!(first.contains("PgDn/PgUp"), "{first}");
+        assert!(
+            first.contains("Чтобы разрешить, долистайте до конца"),
+            "{first}"
+        );
+        assert!(press(&mut app, &mut at, KeyCode::Char('a')).is_empty());
+        for _ in 0..3 {
+            if screen(&app).contains("last step") {
+                break;
+            }
+            assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+        }
+        assert!(screen(&app).contains("last step"));
+        let yes = press(&mut app, &mut at, KeyCode::Char('a'));
+        assert_eq!(yes, [answer(Decision::AllowAlways)]);
+    }
+}
+
+#[test]
+fn a_paste_notice_leaves_room_to_read_the_task_in_ten_rows() {
+    let agent = Some(AgentQuestion::Start { sandboxed: false });
+    let mut app = open(40, "first\nlast step", agent);
+    app.handle(AppInput::Resize(40, 10));
+    app.handle(AppInput::Paste("some text".into()));
+    let first = screen(&app);
+    assert!(first.contains("текст не принят"), "{first}");
+    assert!(
+        first.contains("до конца") && first.contains("PgDn"),
+        "{first}"
+    );
+    let mut at = Instant::now();
+    for _ in 0..2 {
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    }
+    assert!(screen(&app).contains("last step"));
+}
+
+#[test]
+fn task_tabs_have_a_visible_mark_that_counts_towards_the_width() {
+    let task = format!("a\tb\n{}\tZ", "x".repeat(39));
+    let shown = screen(&open(40, &task, START));
+    assert!(shown.contains("a⇥b"), "{shown}");
+    assert!(shown.contains("x⇥\nZ"), "{shown}");
+}
+
+#[test]
+fn task_rows_are_built_once_for_each_width_and_theme() {
+    let mut rows = preview::TaskRows::default();
+    let plain = Theme {
+        no_color: true,
+        ..Theme::default()
+    };
+    let mut builds = 0;
+    for (width, theme) in [(80, Theme::default()), (40, Theme::default()), (40, plain)] {
+        for _ in 0..3 {
+            let lines = rows.get(width, theme, || {
+                builds += 1;
+                vec![Line::from("task")]
+            });
+            assert_eq!(lines.len(), 1);
+        }
+    }
+    assert_eq!(builds, 3);
+}
+
+#[test]
 fn page_down_shows_the_end_of_a_single_line_task_before_approval() {
-    let task = format!("{}TAIL", "x".repeat(296));
+    let task = format!("{}TAIL", "x".repeat(996));
     for (key, decision) in [('y', Decision::Allow), ('a', Decision::AllowAlways)] {
         let mut app = open(80, &task, START);
         let mut at = Instant::now();
@@ -92,7 +227,7 @@ fn page_down_shows_the_end_of_a_single_line_task_before_approval() {
 
 #[test]
 fn an_ask_rule_task_scrolls_with_the_wheel_at_forty_columns() {
-    let task = format!("{}TAIL", "я".repeat(296));
+    let task = format!("{}TAIL", "я".repeat(796));
     let mut app = open(40, &task, None);
     let mut at = Instant::now();
     let first = screen(&app);
@@ -122,7 +257,7 @@ fn an_ask_rule_task_scrolls_with_the_wheel_at_forty_columns() {
 
 #[test]
 fn a_wider_window_counts_the_rewrapped_task_from_the_start() {
-    let mut app = open(40, &format!("{}TAIL", "x".repeat(296)), START);
+    let mut app = open(40, &format!("{}TAIL", "x".repeat(996)), START);
     let mut at = Instant::now();
     screen(&app);
     assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
@@ -145,7 +280,13 @@ fn either_refusal_key_works_on_the_first_page() {
             let mut app = open(40, &"step\n".repeat(60), START);
             app.handle(AppInput::Resize(40, height));
             let mut at = Instant::now();
-            assert!(screen(&app).contains("PgDn"));
+            let shown = screen(&app);
+            if height == 8 {
+                assert!(shown.contains("Увеличьте высоту окна"), "{shown}");
+                assert!(!shown.contains("PgDn"), "{shown}");
+            } else {
+                assert!(shown.contains("PgDn"), "{shown}");
+            }
             assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
             let denied = answer(Decision::Deny { comment: None });
             assert_eq!(press(&mut app, &mut at, code), [denied]);
