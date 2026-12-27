@@ -89,7 +89,7 @@ fn block(block: &Value) -> Option<Block> {
         "resource" => {
             let resource = &block["resource"];
             let uri = resource["uri"].as_str()?;
-            if resource.get("blob").is_some() {
+            if !resource["blob"].is_null() {
                 return super::files::Binary::resource(resource, uri).map(Block::Binary);
             }
             Some(Block::Resource {

@@ -163,6 +163,44 @@ async fn rejection_and_cancel_leave_no_files_for_the_next_prompt() {
 }
 
 #[tokio::test]
+async fn pictures_use_the_transmitted_format_and_optional_fields_accept_null() {
+    let place = Place::new();
+    let server = MockServer::start();
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        for (uri, name) in [
+            (
+                json!("zed:///agent/pasted-image?name=ignored"),
+                "pasted-image.png",
+            ),
+            (json!("file:photo.jpg"), "photo.png"),
+            (json!("file:///private-area/photo.jpg"), "photo.png"),
+            (Value::Null, "image-1.png"),
+        ] {
+            let mut image = picture();
+            let outside = uri == "file:///private-area/photo.jpg";
+            image["uri"] = uri;
+            let blob = json!({"type":"resource","resource":{
+                "uri":"file:table.pdf","mimeType":null,"text":null,"blob":PDF}});
+            let text = json!({"type":"resource","resource":{
+                "uri":"untitled:note","text":"note","blob":null}});
+            client.send(3, &session, &json!([task(), image, blob, text]));
+            if outside {
+                let request = permission(&mut client, "вне проекта").await;
+                assert!(request.to_string().contains(name));
+                client.choose(&request, "allow_once");
+            }
+            let request = permission(&mut client, name).await;
+            assert!(request.to_string().contains("table.pdf"));
+            client.choose(&request, "reject_once");
+            assert_eq!(client.reply().await["result"]["stopReason"], "end_turn");
+        }
+    })
+    .await;
+    assert!(server.received().is_empty());
+}
+
+#[tokio::test]
 async fn invalid_batches_never_reach_permission_or_upload() {
     let place = Place::new();
     let server = MockServer::start();
@@ -175,6 +213,11 @@ async fn invalid_batches_never_reach_permission_or_upload() {
             json!([task(), picture(), picture()]),
             json!([task(), {"type":"image","data":PDF,"mimeType":"application/pdf"}]),
             json!([task(), {"type":"image","data":PNG,"mimeType":"image/jpeg"}]),
+            json!([task(), {"type":"image","uri":"file:photo.jpg","data":PDF,"mimeType":"image/png"}]),
+            json!([task(), {"type":"image","uri":"file:secret.key","data":PNG,"mimeType":"image/png"}]),
+            json!([task(), {"type":"image","uri":"untitled:secret.key","data":PNG,"mimeType":"image/png"}]),
+            json!([task(), {"type":"resource","resource":{
+                "uri":"file:photo.jpg","blob":PNG,"mimeType":"image/png"}}]),
             json!([task(), {"type":"image","data":"%%%=","mimeType":"image/png"}]),
             json!([task(), {"type":"resource","resource":{
                 "uri":"file:///private-area/.env.pdf","mimeType":"application/pdf","blob":PDF}}]),
@@ -218,6 +261,10 @@ async fn an_editor_buffer_keeps_its_read_rules_even_with_confirmations_disabled(
         };
         client.send(3, &session, &buffer("closed.pdf"));
         assert_eq!(client.error(&json!(3)).await, rpc::INVALID_PARAMS);
+        let mut image = picture();
+        image["uri"] = json!("file:closed.pdf");
+        client.send(5, &session, &json!([task(), image]));
+        assert_eq!(client.error(&json!(5)).await, rpc::INVALID_PARAMS);
         client.send(4, &session, &buffer("unsaved.pdf"));
         let request = permission(&mut client, "unsaved.pdf").await;
         client.choose(&request, "reject_once");

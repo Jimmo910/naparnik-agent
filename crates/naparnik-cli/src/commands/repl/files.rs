@@ -106,6 +106,10 @@ impl<'a> FilePrompts<'a> {
     }
 
     async fn choice(&mut self, question: &str, read: bool) -> io::Result<bool> {
+        self.ask_code(question, read, false).await
+    }
+
+    async fn ask_code(&mut self, question: &str, read: bool, buffered: bool) -> io::Result<bool> {
         if !self.interactive {
             if !read {
                 writeln!(io::stdout(), "{question}")?;
@@ -117,7 +121,10 @@ impl<'a> FilePrompts<'a> {
         let code = &id[id.len() - 4..];
         let prompt = text::confirm(question, code);
         let _paste = PasteGuard;
-        let read = self.term.ask(&prompt).await?;
+        let read = self
+            .term
+            .ask_with_code(&prompt, buffered.then_some(code))
+            .await?;
         Ok(self.line(read).as_deref() == Some(code))
     }
 }
@@ -228,9 +235,10 @@ impl Repl {
         prompts.status?;
         if prepared.is_ok() && prompts.term.lines.buffered() {
             let count = prompts.term.lines.typeahead().len();
+            prompts.term.paste_open |= count > 0;
             let question = text::buffered(&uploads.summary(), count);
             let mut prompts = FilePrompts::new(prompts.term, prompts.eof);
-            if !prompts.choice(&question, false).await? {
+            if !prompts.ask_code(&question, false, true).await? {
                 eprintln!("{}", text::CANCELLED);
                 if let Ok(draft) = prepared {
                     uploads.defer(draft);

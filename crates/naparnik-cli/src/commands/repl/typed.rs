@@ -106,6 +106,14 @@ impl Terminal {
     /// A question outside a turn: lines typed before it are dropped first. Returns a line that may
     /// be an answer ([`Self::reply`]) or an empty one.
     pub(super) async fn ask(&mut self, prompt: &str) -> io::Result<Read> {
+        self.ask_with_code(prompt, None).await
+    }
+
+    pub(super) async fn ask_with_code(
+        &mut self,
+        prompt: &str,
+        code: Option<&str>,
+    ) -> io::Result<Read> {
         let dropped = self.lines.typeahead().len();
         if dropped > 0 {
             eprintln!("{} {dropped}", text::TYPEAHEAD_DROPPED);
@@ -117,11 +125,25 @@ impl Terminal {
             let Read::Line(line) = &read else {
                 return Ok(read);
             };
-            match self.refusal(line, now().saturating_duration_since(asked)) {
+            match self.refusal_for(line, now().saturating_duration_since(asked), code) {
                 Some(why) => eprintln!("{why}"),
                 None => return Ok(read),
             }
         }
+    }
+
+    // Only the send confirmation has a fresh code after discarding buffered lines.
+    // A complete line containing just that code needs no second Enter. Never accept a suffix.
+    fn refusal_for(
+        &mut self,
+        line: &str,
+        after: Duration,
+        code: Option<&str>,
+    ) -> Option<&'static str> {
+        if after >= ANSWER_DELAY && code == Some(line) {
+            self.paste_open = false;
+        }
+        self.refusal(line, after)
     }
 
     /// Why the line read `after` the question of [`Self::ask`] is no answer whatever it says.
@@ -437,6 +459,12 @@ mod tests {
         tx.send(Ok("yes".to_owned()))?;
         drop(tx);
         assert!(repl.file_input("first line").await?);
+        assert!(repl.term.paste_open);
+        assert_eq!(
+            repl.term.refusal("tail of paste1234", ANSWER_DELAY),
+            Some(text::ANSWER_AFTER_TEXT)
+        );
+        assert_eq!(repl.term.refusal("1234", ANSWER_DELAY), None);
         assert!(server.received().is_empty());
         assert!(!repl.session.uploads.lock().await.is_empty());
         repl.session.close().await;
@@ -598,6 +626,24 @@ mod tests {
     }
 
     /// The terminal hands over the last line of a paste with the next Enter, long after the rest.
+    #[tokio::test]
+    async fn a_complete_paste_allows_the_first_fresh_code_only_after_the_prompt() {
+        let mut term = terminal(true);
+        term.paste_open = true;
+        assert_eq!(
+            term.refusal_for("1234", Duration::ZERO, Some("1234")),
+            Some(text::ANSWER_TOO_SOON)
+        );
+        assert_eq!(term.refusal_for("1234", ANSWER_DELAY, Some("1234")), None);
+        assert!(!term.paste_open);
+        term.paste_open = true;
+        assert_eq!(
+            term.refusal_for("tail1234", ANSWER_DELAY, Some("1234")),
+            Some(text::ANSWER_AFTER_TEXT)
+        );
+        assert_eq!(term.refusal_for("1234", ANSWER_DELAY, Some("1234")), None);
+    }
+
     #[tokio::test]
     async fn the_end_of_a_paste_does_not_answer() {
         let mut term = terminal(true);

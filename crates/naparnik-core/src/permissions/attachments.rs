@@ -174,21 +174,29 @@ impl CheckedAttachment {
         Self::checked(name, bytes, None)
     }
 
-    /// An editor may supply a file URI for an unsaved buffer. Check its location and
-    /// restrictive rules without requiring an existing file or granting the model access.
+    /// Check the original name and location before changing a re-encoded image's
+    /// extension. Editor buffers need not have a file on disk.
     pub fn embedded_access(
-        &self,
+        original: &str,
         policy: &PermissionPolicy,
         cwd: &Path,
-        path: &Path,
+        path: Option<&Path>,
     ) -> Result<Vec<ReadReason>, Refusal> {
         use super::{PATHS_CASE_INSENSITIVE, PathVerdict, Rule, components_under, shown_root};
 
+        let name = if original.is_empty() {
+            text::FILE.to_owned()
+        } else {
+            checked_name(original)?
+        };
+        let Some(path) = path else {
+            return Ok(Vec::new());
+        };
         let guard = policy.guard();
         let root = guard.root();
         let (verdict, resolved) = guard.for_root(root).locate(path, cwd, false);
         if verdict == PathVerdict::Secret {
-            return Err(Refusal::new(&self.filename, Reason::Secret));
+            return Err(Refusal::new(&name, Reason::Secret));
         }
         let named = cwd.join(path);
         let alias = components_under(&named, root).map(|parts| parts.join("/"));
@@ -198,7 +206,7 @@ impl CheckedAttachment {
             test(&resolved) || test(&absolute) || alias.as_deref().is_some_and(test)
         };
         if policy.deny.iter().any(matches) {
-            return Err(Refusal::new(&self.filename, Reason::Denied));
+            return Err(Refusal::new(&name, Reason::Denied));
         }
         let mut reasons = Vec::new();
         if policy.ask.iter().any(matches) {

@@ -21,9 +21,9 @@ pub(super) struct Binary {
 
 impl Binary {
     pub(super) fn image(block: &Value) -> Option<Self> {
-        let uri = match block.get("uri") {
-            Some(uri) => Some(uri.as_str()?.to_owned()),
-            None => None,
+        let uri = match &block["uri"] {
+            Value::Null => None,
+            uri => Some(uri.as_str()?.to_owned()),
         };
         Some(Self {
             uri,
@@ -34,12 +34,12 @@ impl Binary {
     }
 
     pub(super) fn resource(resource: &Value, uri: &str) -> Option<Self> {
-        if resource.get("text").is_some() || uri.is_empty() {
+        if !resource["text"].is_null() || uri.is_empty() {
             return None;
         }
-        let mime = match resource.get("mimeType") {
-            Some(mime) => Some(mime.as_str()?.to_owned()),
-            None => None,
+        let mime = match &resource["mimeType"] {
+            Value::Null => None,
+            mime => Some(mime.as_str()?.to_owned()),
         };
         Some(Self {
             uri: Some(uri.to_owned()),
@@ -49,17 +49,24 @@ impl Binary {
         })
     }
 
-    fn checked(&self, index: usize) -> Result<(CheckedAttachment, Option<PathBuf>), String> {
-        let declared = self.mime.as_deref().map(extension).transpose()?;
+    fn checked(
+        &self,
+        index: usize,
+        policy: &PermissionPolicy,
+        cwd: &Path,
+    ) -> Result<(CheckedAttachment, Vec<ReadReason>), String> {
         let (mut name, path) = self
             .uri
             .as_deref()
             .map(source)
             .transpose()?
             .unwrap_or_default();
-        if let Some(ext) = declared {
-            if name.is_empty() {
-                name = format!("image-{index}.{ext}");
+        let reasons = CheckedAttachment::embedded_access(&name, policy, cwd, path.as_deref())
+            .map_err(|e| e.to_string())?;
+        if let Some(mime) = &self.mime {
+            let ext = extension(mime)?;
+            if self.image {
+                name = image_name(&name, index, ext);
             } else if !matches_extension(&name, ext) {
                 return Err(text::BAD_TYPE.to_owned());
             }
@@ -70,7 +77,18 @@ impl Binary {
         } else {
             CheckedAttachment::embedded(&name, bytes)
         };
-        Ok((result.map_err(|e| e.to_string())?, path))
+        Ok((result.map_err(|e| e.to_string())?, reasons))
+    }
+}
+
+fn image_name(name: &str, index: usize, ext: &str) -> String {
+    // Editors may re-encode a picture and keep the original URI.
+    if matches_extension(name, ext) {
+        return name.to_owned();
+    }
+    match Path::new(name).file_stem().and_then(|s| s.to_str()) {
+        Some(stem) if !stem.trim().is_empty() => format!("{stem}.{ext}"),
+        _ => format!("image-{index}.{ext}"),
     }
 }
 
@@ -138,16 +156,11 @@ pub(super) fn check(
     let mut draft = Draft::default();
     let mut questions = Vec::new();
     for (i, binary) in files.into_iter().enumerate() {
-        let (file, path) = binary.checked(i + 1).map_err(invalid)?;
-        if let Some(path) = path {
-            let reasons = file
-                .embedded_access(policy, cwd, &path)
-                .map_err(|e| invalid(e.to_string()))?;
-            for reason in reasons {
-                let label =
-                    naparnik_core::slash::files::text::mark(i, file.filename(), file.size_bytes());
-                questions.push((reason, label));
-            }
+        let (file, reasons) = binary.checked(i + 1, policy, cwd).map_err(invalid)?;
+        for reason in reasons {
+            let label =
+                naparnik_core::slash::files::text::mark(i, file.filename(), file.size_bytes());
+            questions.push((reason, label));
         }
         draft
             .add_checked(file)
