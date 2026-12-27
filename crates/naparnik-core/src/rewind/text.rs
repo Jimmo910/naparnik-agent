@@ -25,12 +25,56 @@ pub(crate) fn rewind_file_failed(path: &std::path::Path, why: &str) -> String {
     format!("файл {} не возвращён: {why}", path.display())
 }
 
+const FILE_COUNT: &str = "Возвращено файлов: ";
+
+fn conversation_note(conversation: bool) -> &'static str {
+    if conversation {
+        "Разговор вернулся к выбранному месту. "
+    } else {
+        ""
+    }
+}
+
 /// The end of a rewind: `files` put back, `conversation` gone back.
 pub(crate) fn rewound(files: usize, conversation: bool) -> String {
-    let files = format!("Возвращено файлов: {files}.");
-    if conversation {
-        format!("Разговор вернулся к выбранному месту. {files}")
-    } else {
-        files
+    format!("{}{FILE_COUNT}{files}.", conversation_note(conversation))
+}
+
+pub(super) fn is_rewound(message: &str, conversation: bool) -> bool {
+    message
+        .strip_prefix(conversation_note(conversation))
+        .and_then(|line| line.strip_prefix(FILE_COUNT))
+        .and_then(|count| count.strip_suffix('.'))
+        .is_some_and(|count| count.parse::<usize>().is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Event;
+    use crate::rewind::Choice;
+
+    #[test]
+    fn only_the_final_notice_or_the_busy_warning_ends_a_rewind() {
+        let busy = Event::Warning {
+            message: REWIND_BUSY.into(),
+        };
+        let file = Event::Warning {
+            message: rewind_file_failed(std::path::Path::new("one"), REWIND_CHANGED),
+        };
+        let other = Event::Notice {
+            message: "Фоновая команда завершилась".into(),
+        };
+        for choice in [Choice::Both, Choice::Files, Choice::Conversation] {
+            assert!(choice.is_reply(&busy));
+            assert!(!choice.is_reply(&file));
+            assert!(!choice.is_reply(&other));
+            for count in [0, 12] {
+                let done = Event::Notice {
+                    message: rewound(count, choice.conversation()),
+                };
+                assert!(choice.is_reply(&done));
+            }
+        }
     }
 }

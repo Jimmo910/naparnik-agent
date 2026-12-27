@@ -22,7 +22,7 @@
 //! `/diff` runs the fixed read-only `git diff --stat` (no engine, no shell; sandboxed when the
 //! sandbox is active), hardened as described in [`super::diff`]; no permission table for it.
 
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -33,7 +33,7 @@ use naparnik_core::protocol::{Decision, Event, Op};
 use naparnik_core::session::{LockError, list_sessions};
 use naparnik_core::slash::{Command, DiffShow, Input, parse_input_with};
 use naparnik_tui::notify::LineSignals;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::cli::{Cli, SessionArgs};
 use crate::commands::budget;
@@ -169,34 +169,29 @@ struct Terminal {
     paste_open: bool,
 }
 
+/// Only EOF closes the channel without an error. Never send a partial line on failure.
+fn read_lines(input: impl io::BufRead, tx: &UnboundedSender<io::Result<String>>) {
+    for bytes in input.split(b'\n') {
+        let line = bytes.map(|buf| {
+            String::from_utf8_lossy(&buf)
+                .trim_end_matches('\r')
+                .to_owned()
+        });
+        let failed = line.is_err();
+        if tx.send(line).is_err() || failed {
+            break;
+        }
+    }
+}
+
 impl Terminal {
     fn new() -> anyhow::Result<Self> {
         let (tx, lines) = unbounded_channel();
         // Before the thread reads: on Windows a question about a pipe waits for a read of it.
         let drop_typeahead = std::io::stdin().is_terminal();
-        std::thread::spawn(move || {
-            let stdin = std::io::stdin();
-            let mut stdin = stdin.lock();
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match stdin.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        let line = line.trim_end_matches(['\n', '\r']).to_owned();
-                        if tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        std::thread::spawn(move || read_lines(io::stdin().lock(), &tx));
         Ok(Self {
-            lines: Lines {
-                rx: lines,
-                drop_typeahead,
-            },
+            lines: Lines::new(lines, drop_typeahead),
             interrupts: Interrupts::new()?,
             presses: IdlePresses::new(),
             typed: String::new(),
@@ -204,36 +199,33 @@ impl Terminal {
         })
     }
 
-    async fn read_line(&mut self, prompt: &str) -> Read {
-        self.read_until(prompt, None).await
-    }
-
     /// [`Self::read_line`] that gives up with [`Read::Due`] at `due`; a line or Ctrl+C that
     /// came first wins.
-    async fn read_until(&mut self, prompt: &str, due: Option<Instant>) -> Read {
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(prompt.as_bytes());
-        let _ = stdout.flush();
-        drop(stdout);
-        tokio::select! {
+    async fn read_until(&mut self, prompt: &str, due: Option<Instant>) -> io::Result<Read> {
+        {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(prompt.as_bytes())?;
+            stdout.flush()?;
+        }
+        Ok(tokio::select! {
             biased;
             line = self.lines.recv() => line.map_or(Read::Eof, Read::Line),
             () = self.interrupts.next() => Read::Interrupted,
             () = loops::sleep_until(due) => Read::Due,
-        }
+        })
     }
 
     /// One input with `\` continuations; [`Typed::Due`] at `due` if nothing was typed by then.
-    async fn read_input(&mut self, due: Option<Instant>) -> Typed {
+    async fn read_input(&mut self, due: Option<Instant>) -> io::Result<Typed> {
         let mut acc = std::mem::take(&mut self.typed);
         let mut prompt = answers::prompt_after(&acc);
         loop {
             match self
                 .read_until(prompt, due.filter(|_| acc.is_empty()))
-                .await
+                .await?
             {
-                Read::Eof => return Typed::Eof,
-                Read::Due => return Typed::Due,
+                Read::Eof => return Ok(Typed::Eof),
+                Read::Due => return Ok(Typed::Due),
                 Read::Interrupted => {
                     println!();
                     if !acc.is_empty() {
@@ -244,14 +236,14 @@ impl Terminal {
                     }
                     match self.presses.press() {
                         Press::Hint => eprintln!("{}", text::REPL_CTRL_C_HINT),
-                        Press::Quit => return Typed::Quit,
+                        Press::Quit => return Ok(Typed::Quit),
                     }
                 }
                 Read::Line(line) => {
                     self.presses.reset();
                     self.paste_open = false;
                     if !continue_line(&mut acc, &line) {
-                        return Typed::Input(acc);
+                        return Ok(Typed::Input(acc));
                     }
                     prompt = text::REPL_CONTINUATION;
                 }
@@ -292,7 +284,7 @@ struct Repl {
     loops: naparnik_core::loops::Scheduler,
     signals: LineSignals,
     deliveries: naparnik_core::queue::Deliveries,
-    _watch: background::Watch,
+    watch: background::Watch,
 }
 
 /// Which session the dialogue starts with.
@@ -331,7 +323,12 @@ pub(super) fn load(
     })
 }
 
-pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<u8> {
+pub(super) async fn run(
+    cli: &Cli,
+    args: &SessionArgs,
+    start: Start,
+    termination: &mut super::exec::Termination,
+) -> anyhow::Result<u8> {
     let (mut ctx, journal) = load(cli, args, start)?;
     if !super::onboarding::permit_session(&ctx).await? {
         return Ok(EXIT_OK);
@@ -363,6 +360,8 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
             return Ok(EXIT_INTERRUPTED);
         }
     };
+    termination.listen(&ctx.renewals);
+    let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);
     let (mode, confirmations) = (session.mode, session.confirmations);
     eprintln!(
@@ -380,7 +379,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         trust: super::trust::TrustCommand::new(&ctx),
         loops: loops::scheduler(&ctx, &session),
         signals: signals::start(&ctx),
-        _watch: background::Watch::over(&session, &ctx),
+        watch,
         ctx,
         setup,
         session,
@@ -397,12 +396,13 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         git: None,
         deliveries: naparnik_core::queue::Deliveries::default(),
     };
-    repl.startup().await?;
     let result = repl.run().await;
     repl.session.close().await;
-    result?;
-    repl.retention.finish().await;
-    Ok(EXIT_OK)
+    if result.is_ok() {
+        repl.retention.finish().await;
+    }
+    repl.watch.finish().await;
+    result.map(|()| EXIT_OK)
 }
 
 async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<bool> {
@@ -411,7 +411,8 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
     };
     eprint!("{question}");
     loop {
-        let Read::Line(line) = term.ask(text::TRUST_QUESTION).await else {
+        let Read::Line(line) = term.ask(text::TRUST_QUESTION).await? else {
+            term.lines.check()?;
             return Ok(false);
         };
         if matches!(line.trim(), "q" | "Q" | "3" | "/quit" | "/exit") {
@@ -461,11 +462,12 @@ impl Repl {
     }
 
     async fn run(&mut self) -> anyhow::Result<()> {
+        self.startup().await?;
         while !self.eof {
             self.signal_idle();
             let typed = match self.next_queued() {
                 Some(typed) => typed,
-                None => self.term.read_input(self.loops.next_due()).await,
+                None => self.term.read_input(self.loops.next_due()).await?,
             };
             let input = match typed {
                 Typed::Input(input) => input,
@@ -492,7 +494,7 @@ impl Repl {
             }
             self.show_notices()?;
         }
-        Ok(())
+        self.term.lines.check().map_err(Into::into)
     }
 
     async fn send_message(&mut self, text: String) -> anyhow::Result<()> {
@@ -599,7 +601,7 @@ impl Repl {
         let answer = if number.is_empty() {
             println!("{}", text::REPL_RESUME_TITLE);
             print!("{}", history::numbered(&sessions));
-            match self.term.ask(text::REPL_RESUME_PROMPT).await {
+            match self.term.ask(text::REPL_RESUME_PROMPT).await? {
                 Read::Line(line) => line,
                 Read::Eof => {
                     self.eof = true;
@@ -700,26 +702,56 @@ mod tests {
     use super::*;
     use naparnik_core::protocol::{ApprovalKind, Risk};
 
+    #[test]
+    fn the_reader_reports_a_failure_after_the_last_complete_line() {
+        use std::io::{self, Read as _};
+
+        struct Broken;
+        impl io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        let input = io::BufReader::new(b"first\r\npartial".as_slice().chain(Broken));
+        let (tx, mut rx) = unbounded_channel();
+        read_lines(input, &tx);
+        drop(tx);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), "first");
+        let error = rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(rx.is_closed() && rx.is_empty());
+    }
+
+    #[test]
+    fn typeahead_does_not_discard_a_read_error() {
+        let (tx, rx) = unbounded_channel();
+        let mut lines = Lines::new(rx, true);
+        tx.send(Ok("first".to_owned())).unwrap();
+        tx.send(Err(std::io::ErrorKind::ConnectionReset.into()))
+            .unwrap();
+        assert_eq!(lines.typeahead(), ["first"]);
+        let error = lines.check().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
     #[tokio::test]
     async fn research_stays_out_of_denial_comments_but_agent_phrases_are_allowed()
     -> anyhow::Result<()> {
         let comment = "Поручи агенту в src/main.rs проверить это";
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         for line in ["/research", "/research пример", comment] {
-            tx.send(line.to_owned())?;
+            tx.send(Ok(line.to_owned()))?;
         }
         drop(tx);
         let mut term = Terminal {
-            lines: Lines {
-                rx,
-                drop_typeahead: false,
-            },
+            lines: Lines::new(rx, false),
             interrupts: crate::signals::Interrupts::new()?,
             presses: super::IdlePresses::new(),
             typed: String::new(),
             paste_open: false,
         };
-        assert!(matches!(term.read_approval_comment().await, Read::Line(line) if line == comment));
+        assert!(matches!(term.read_approval_comment().await?, Read::Line(line) if line == comment));
         Ok(())
     }
 
@@ -929,33 +961,27 @@ mod tests {
     #[tokio::test]
     async fn lines_typed_before_a_question_do_not_answer_it() {
         let (tx, rx) = unbounded_channel();
-        let mut lines = Lines {
-            rx,
-            drop_typeahead: true,
-        };
+        let mut lines = Lines::new(rx, true);
         // Typed during the turn, before the approval question appeared.
-        tx.send("y".to_owned()).unwrap();
-        tx.send("a".to_owned()).unwrap();
+        tx.send(Ok("y".to_owned())).unwrap();
+        tx.send(Ok("a".to_owned())).unwrap();
         assert_eq!(lines.typeahead(), ["y", "a"]);
         // Typed after the question: this is the answer.
-        tx.send("n".to_owned()).unwrap();
+        tx.send(Ok("n".to_owned())).unwrap();
         assert_eq!(lines.recv().await.as_deref(), Some("n"));
         assert!(lines.typeahead().is_empty());
         // The end of input survives the drop.
-        tx.send("y".to_owned()).unwrap();
+        tx.send(Ok("y".to_owned())).unwrap();
         drop(tx);
         assert_eq!(lines.typeahead(), ["y"]);
-        assert_eq!(lines.recv().await, None);
+        assert!(lines.recv().await.is_none());
     }
 
     #[tokio::test]
     async fn piped_lines_answer_questions_in_order() {
         let (tx, rx) = unbounded_channel();
-        let mut lines = Lines {
-            rx,
-            drop_typeahead: false,
-        };
-        tx.send("y".to_owned()).unwrap();
+        let mut lines = Lines::new(rx, false);
+        tx.send(Ok("y".to_owned())).unwrap();
         assert!(lines.typeahead().is_empty());
         assert_eq!(lines.recv().await.as_deref(), Some("y"));
     }
