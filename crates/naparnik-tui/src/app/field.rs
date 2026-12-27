@@ -75,6 +75,7 @@ impl App {
         pass: PassContext,
         fx: &mut Vec<AppEffect>,
     ) {
+        self.flush_paste();
         let gap = self.last_key.map_or(Duration::MAX, |previous| {
             at.saturating_duration_since(previous)
         });

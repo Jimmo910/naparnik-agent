@@ -55,6 +55,7 @@ impl App {
     /// Some dialog has the keyboard.
     pub(crate) fn dialog_open(&self) -> bool {
         self.approval.is_some()
+            || self.files.busy()
             || self.trust.is_some()
             || self.resume.is_some()
             || self.rewind.is_open()
@@ -103,7 +104,7 @@ impl App {
         let chord = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let asks_enter = self.trust.is_some() || self.rewind.is_open();
+        let asks_enter = self.files.asking() || self.trust.is_some() || self.rewind.is_open();
         let asks_letter = self.resume.as_ref().is_some_and(|list| list.deleting);
         match key.code {
             KeyCode::Enter => asks_enter,
@@ -135,7 +136,9 @@ impl App {
         burst: bool,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
-        if self.trust.is_some() {
+        if self.files.busy() {
+            self.file_window(key, at, burst, fx);
+        } else if self.trust.is_some() {
             self.trust_key(key, burst, fx);
         } else if self.resume.is_some() {
             self.resume_key(key, burst, fx);

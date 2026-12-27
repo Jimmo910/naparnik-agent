@@ -202,6 +202,9 @@ impl Repl {
             return Ok(());
         }
         let input = std::mem::take(&mut self.term.typed);
+        if self.file_in_turn(&input) {
+            return Ok(());
+        }
         let entry = match parse_input_with(&input, &self.session.workmate) {
             Input::Empty => return Ok(()),
             // Before the parser's trim: only a `!` typed first is a command.
@@ -396,6 +399,52 @@ mod tests {
             eof: false,
             git: None,
         })
+    }
+
+    #[tokio::test]
+    async fn path_like_lines_keep_their_normal_place_in_the_queue() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let message = "~/in.csv сделай out.xlsx";
+        let command = "/my-command docs/spec.pdf";
+        for line in [message, command, "~/one.pdf"] {
+            assert!(!repl.file_input(line).await?);
+            repl.typed_in_turn(line)?;
+        }
+        assert_eq!(
+            repl.session.handle.queue.snapshot(),
+            [
+                Queued::Message(message.into()),
+                Queued::Command(command.into()),
+                Queued::Message("~/one.pdf".into()),
+            ]
+        );
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_path_read_ends_the_dialogue() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let (input, lines) = tokio::sync::mpsc::unbounded_channel();
+        repl.term.lines = Lines::new(lines, false);
+        input.send(Ok("/attach".to_owned()))?;
+        input.send(Err(io::ErrorKind::ConnectionReset.into()))?;
+        drop(input);
+        let error = repl.run().await.unwrap_err();
+        assert_eq!(
+            error.downcast::<io::Error>()?.kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert!(repl.eof);
+        assert!(repl.session.uploads.lock().await.is_empty());
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
     }
 
     #[tokio::test]
