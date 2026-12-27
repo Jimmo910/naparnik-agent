@@ -100,6 +100,12 @@ impl Live {
             Some(Block::Text(text)) => self.recognized(text),
             _ => None,
         };
+        if blocks.iter().any(|block| matches!(block, Block::Binary(_))) {
+            if command.is_some() {
+                return self.finish_command(text::NO_ATTACHMENTS);
+            }
+            return self.file_input(blocks, commands).await;
+        }
         let Some(command) = command else {
             let text = self.message(blocks);
             return self.start_turn(Op::UserInput { text });

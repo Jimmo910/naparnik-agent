@@ -1,13 +1,14 @@
 //! Session-local checked selection. Only the screen callback sees a read prompt.
 //! Keep the engine's readers on return so a retry reuses any accepted UUIDs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use naparnik_api::{AttachmentStatus, attachment_filename};
 use naparnik_core::config::{SystemEnv, attachment_consent::Choice};
 use naparnik_core::display::sanitize;
 use naparnik_core::engine::{AttachmentDraft, AttachmentSender, UploadFile};
+use naparnik_core::permissions::attachments::ReadReason;
 use naparnik_core::protocol::{AttachmentMeta, Event};
 use naparnik_core::session::{Journal, JournalRecord};
 use naparnik_core::slash::{FileCommand, files};
@@ -16,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{Consent, Draft, PermissionPolicy, ReadAnswer, path, text, upload_reader};
 
 pub struct Uploads {
+    child_command: bool,
     draft: Draft,
     question: Option<String>,
     consent: Consent,
@@ -25,8 +27,9 @@ pub struct Uploads {
 }
 
 impl Uploads {
-    pub fn new(consent: Consent, journal: Option<&Journal>) -> Self {
+    pub fn new(consent: Consent, journal: Option<&Journal>, child_command: bool) -> Self {
         let mut uploads = Self {
+            child_command,
             draft: Draft::default(),
             question: None,
             consent,
@@ -46,6 +49,14 @@ impl Uploads {
             }
         }
         uploads
+    }
+
+    /// Each editor prompt owns a separate batch, even after refusal or cancellation.
+    pub(crate) fn for_message(&self, draft: Draft) -> Self {
+        Self {
+            draft,
+            ..Self::new(self.consent.clone(), None, self.child_command)
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -150,6 +161,9 @@ impl Uploads {
         policy: &PermissionPolicy,
         ask: impl FnMut(String) -> F,
     ) -> Result<Option<String>, String> {
+        if self.child_command && selects_file(&command) {
+            return Err(text::CHILD_COMMAND.to_owned());
+        }
         match command {
             FileCommand::Add(input) => self.add_path(cwd, &input, policy, ask).await?,
             FileCommand::Pick => return Err(text::BAD_PATH.to_owned()),
@@ -216,12 +230,57 @@ impl Uploads {
         Ok(())
     }
 
+    /// Literal argv paths. Never interpret a file name as a command or open the clipboard.
+    pub(crate) async fn prepare_exec(
+        &mut self,
+        cwd: &Path,
+        paths: &[PathBuf],
+        message: String,
+        policy: &PermissionPolicy,
+    ) -> Result<AttachmentDraft, String> {
+        let (cwd, paths, check) = (cwd.to_owned(), paths.to_vec(), policy.clone());
+        self.draft = blocking(move || {
+            let mut draft = Draft::default();
+            for path in paths {
+                let mut reason = None;
+                let result = draft.add_file(&check, &cwd, &path, |prompt| {
+                    reason = Some(prompt.reason());
+                    ReadAnswer::Cancel
+                });
+                if let Some(reason) = reason {
+                    let why = match reason {
+                        ReadReason::Outside => text::EXEC_OUTSIDE,
+                        ReadReason::Rule => text::EXEC_ASK,
+                    };
+                    return Err(format!(
+                        "{} {why}",
+                        naparnik_api::attachment_filename(&path.to_string_lossy())
+                    ));
+                }
+                result.map_err(|e| e.to_string())?;
+            }
+            Ok(draft)
+        })
+        .await?;
+        let mut warning = None;
+        let result = self
+            .prepare(message, policy, |question| {
+                warning = Some(format!("{question}\n{}", text::EXEC_CONSENT));
+                std::future::ready(false)
+            })
+            .await;
+        result.map_err(|error| warning.unwrap_or(error))
+    }
+
     pub async fn prepare<F: Future<Output = bool>>(
         &mut self,
         message: String,
         policy: &PermissionPolicy,
         mut ask: impl FnMut(String) -> F,
     ) -> Result<AttachmentDraft, String> {
+        if self.child_command {
+            return Err(text::CHILD_COMMAND.to_owned());
+        }
         if message.trim().is_empty() || self.draft.files().is_empty() {
             return Err(files::text::QUESTION.to_owned());
         }
@@ -257,6 +316,10 @@ impl Uploads {
         Ok(AttachmentDraft::new(message, readers))
     }
 
+    pub(crate) fn defer(&mut self, draft: AttachmentDraft) {
+        self.retry = draft.files;
+    }
+
     pub fn send(
         &mut self,
         sender: &AttachmentSender,
@@ -264,10 +327,17 @@ impl Uploads {
         typed: Option<String>,
     ) -> Result<(), String> {
         sender.submit(draft, typed).map_err(|returned| {
-            self.retry = returned.files;
+            self.defer(returned);
             files::text::BUSY.to_owned()
         })
     }
+}
+
+pub(crate) fn selects_file(command: &FileCommand) -> bool {
+    matches!(
+        command,
+        FileCommand::Pick | FileCommand::Add(_) | FileCommand::Clipboard
+    )
 }
 
 async fn blocking<T: Send + 'static>(

@@ -86,6 +86,7 @@ fn launcher(program: &str, loader_vars: &[(String, OsString)]) -> Command {
     {
         cmd.env_remove(name);
     }
+    cmd.env(naparnik_core::tool::CHILD_COMMAND_VAR, "1");
     cmd
 }
 

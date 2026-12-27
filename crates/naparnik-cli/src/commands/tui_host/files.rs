@@ -22,6 +22,7 @@ pub(super) struct Worker {
 }
 
 pub(super) struct Channel {
+    replies: UnboundedSender<HostReply>,
     requests: UnboundedSender<(FileRequest, watch::Receiver<()>)>,
     answers: watch::Sender<bool>,
     cancel: watch::Sender<()>,
@@ -30,6 +31,15 @@ pub(super) struct Channel {
 impl Channel {
     pub(super) fn request(&self, action: FileRequest) {
         match action {
+            // A stalled network drive must never hold up a command or its cancellation.
+            FileRequest::Inspect(paste) => {
+                let replies = self.replies.clone();
+                tokio::task::spawn_blocking(move || {
+                    let name = crate::attachments::path::offered_name(&paste);
+                    let inspected = FileReply::Inspected { paste, name };
+                    let _ = replies.send(HostReply::FilesForMessage(inspected));
+                });
+            }
             FileRequest::Answer(allow) => {
                 let _ = self.answers.send(allow);
             }
@@ -57,6 +67,12 @@ impl Worker {
         let (requests, mut actions) = unbounded_channel::<(FileRequest, watch::Receiver<()>)>();
         let (answers, choices) = watch::channel(false);
         let worker = self.clone();
+        let channel = Channel {
+            replies: replies.clone(),
+            requests,
+            answers,
+            cancel: watch::Sender::default(),
+        };
         let replies = replies.clone();
         tokio::spawn(async move {
             while let Some((action, mut cancel)) = actions.recv().await {
@@ -79,11 +95,7 @@ impl Worker {
                 }
             }
         });
-        Channel {
-            requests,
-            answers,
-            cancel: watch::Sender::default(),
-        }
+        channel
     }
 
     /// A successful submission is answered by the engine. The host updates its
@@ -106,20 +118,6 @@ impl Worker {
         };
         let policy = self.policy.borrow().clone();
         match action {
-            FileRequest::Inspect(paste) => {
-                let input = paste.clone();
-                let name = tokio::task::spawn_blocking(move || {
-                    crate::attachments::path::offered_name(&input)
-                })
-                .await
-                .ok()
-                .flatten();
-                let _ = replies.send(HostReply::FilesForMessage(FileReply::Inspected {
-                    paste,
-                    name,
-                }));
-                None
-            }
             FileRequest::Command(command) => {
                 Some(uploads.command(command, &self.cwd, &policy, ask).await)
             }
@@ -135,7 +133,7 @@ impl Worker {
                 None
             }
             FileRequest::Recover => uploads.recover(&self.sender).map(|_| Ok(None)),
-            FileRequest::Answer(_) | FileRequest::Cancel => None,
+            FileRequest::Inspect(_) | FileRequest::Answer(_) | FileRequest::Cancel => None,
         }
     }
 }
