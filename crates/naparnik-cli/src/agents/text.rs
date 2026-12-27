@@ -6,7 +6,7 @@ use naparnik_core::permissions::shown_root;
 use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
-use super::runner::Ran;
+use super::runner::{Ran, Timeout};
 use super::store::{Project, Record};
 use crate::copy::text::{Argument, directory_argument, no_worktree};
 
@@ -20,7 +20,8 @@ pub(super) const FINISHING: &str = "заканчивает и отдаёт на�
 pub(super) const EARLY: &str = "закончен раньше по вашей просьбе";
 pub(super) const NOT_STARTED: &str = "не запущен: вы попросили агентов закончить";
 pub(super) const STOPPED: &str = "остановлен";
-pub(super) const LIMIT: &str = "остановлен на пределе раундов или лимита ключа";
+pub(super) const LIMIT: &str =
+    "остановлен по лимиту раундов, вызовов серверных инструментов или расхода ключа";
 
 pub(super) const BAD_ARGUMENTS: &str = "неверные аргументы: нужны название, задача и роль агента";
 
@@ -31,6 +32,22 @@ pub(super) fn unknown_agent(name: &str) -> String {
 pub(super) const DELETE_TIMEOUT: &str = "сервер не ответил вовремя";
 
 pub(super) const FAILURE: &str = "сбой";
+
+pub(super) fn early(timeout: Option<Timeout>) -> String {
+    let detail = match timeout {
+        None => return EARLY.to_owned(),
+        Some(Timeout::Previous) => {
+            "Заключительный ответ не пришёл за 90 секунд. В отчёте — последнее полученное сообщение"
+        }
+        Some(Timeout::Cut) => {
+            "За 90 секунд пришла только часть заключительного ответа. В отчёте — последнее полученное сообщение (ответ оборван)"
+        }
+        Some(Timeout::Empty) => {
+            "Заключительный ответ не пришёл за 90 секунд. У агента нет сообщений с текстом"
+        }
+    };
+    format!("{EARLY}. {detail}")
+}
 
 pub(super) fn failed(why: &str) -> String {
     format!("{FAILURE}: {why}")
@@ -49,15 +66,27 @@ pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> 
 }
 
 /// The reason of an agent's question: whose question it is, about which tool, and why.
-pub(super) fn question_reason(title: &str, tool: Option<&str>, reason: Option<&str>) -> String {
+pub(super) fn question_reason(
+    title: &str,
+    tool: Option<&str>,
+    cwd: Option<&Path>,
+    reason: Option<&str>,
+) -> String {
     let mut line = format!("агент \"{title}\"");
     if let Some(tool) = tool {
         line.push_str(&format!(", {tool}"));
+    }
+    if let Some(dir) = cwd {
+        line.push_str(&format!(", каталог команды \"{}\"", shown_root(dir)));
     }
     if let Some(reason) = reason {
         line.push_str(&format!(": {reason}"));
     }
     line
+}
+
+pub(super) fn creation_pending(title: &str) -> String {
+    format!("Сервер не ответил вовремя. Диалог агента \"{title}\" мог остаться на сервере.")
 }
 
 pub(super) fn not_deleted(title: &str, why: &str) -> String {

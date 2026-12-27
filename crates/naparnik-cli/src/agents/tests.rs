@@ -44,6 +44,8 @@ enum Reply {
     Say(String, Vec<(String, String, String)>),
     /// The same as `Say` without calls, once the gate opens.
     Held(Arc<Semaphore>, String),
+    /// Send these events, then leave the stream open.
+    HangAfter(Vec<StreamEvent>),
     Hang,
     Fail,
 }
@@ -228,7 +230,13 @@ impl Backend for Fake {
         let uuid = format!("{conv}-m{}", server.sent.len());
         let echo = echoes(&uuid, message);
         let open = Arc::clone(&self.open);
-        let reply = server.replies.get_mut(&key).unwrap().pop_front();
+        let mut reply = server.replies.get_mut(&key).unwrap().pop_front();
+        let echo = if let Some(Reply::HangAfter(events)) = &mut reply {
+            let events = std::mem::take(events).into_iter().map(Ok);
+            echo.chain(futures_util::stream::iter(events)).boxed()
+        } else {
+            echo
+        };
         let last = async move {
             let event = match reply.expect("no more replies") {
                 Reply::Say(text, calls) => answer(&uuid, text, calls),
@@ -236,7 +244,7 @@ impl Backend for Fake {
                     let _open = gate.acquire().await;
                     answer(&uuid, text, Vec::new())
                 }
-                Reply::Hang => std::future::pending().await,
+                Reply::Hang | Reply::HangAfter(_) => std::future::pending().await,
                 Reply::Fail => return Err(http(500)),
             };
             drop(open);
@@ -639,6 +647,24 @@ async fn an_agent_is_asked_about_and_answers_with_checked_references() {
 }
 
 #[tokio::test]
+async fn the_report_explains_how_many_references_were_checked() {
+    let tmp = project();
+    std::fs::write(tmp.path().join("proj/src/a.rs"), "line\n".repeat(201)).unwrap();
+    let refs: Vec<_> = (1..=201).map(|n| format!("src/a.rs:{n}")).collect();
+    let fake = one_agent(vec![say(&refs.join(" "))]);
+    let mut session = Session::start_in(tmp, fake, &Options::default());
+    session.turn().await;
+    let result = result(&session);
+    let text = text_of(&result);
+    assert!(
+        text.contains("found in the project: 200; NOT verified"),
+        "{text}"
+    );
+    assert!(text.contains("first 200"), "{text}");
+    assert!(text.contains(": 1: src/a.rs:201\n"), "{text}");
+}
+
+#[tokio::test]
 async fn three_agents_run_at_once_and_the_fourth_waits() {
     let (mut session, gate) = three_running_agents().await;
     gate.add_permits(1);
@@ -802,6 +828,28 @@ async fn an_interrupt_stops_the_agent_and_deletes_its_conversation() {
     session.op(Op::Interrupt);
     session.turn().await;
     session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
+async fn an_interrupt_during_slow_creation_warns_about_the_agent_conversation() {
+    let mut fake = one_agent(vec![Reply::Hang]);
+    fake.create_delay = Duration::from_secs(3);
+    let mut session = Session::start(fake, &Options::default());
+    tokio::time::timeout(WAIT, async {
+        while session.fake.server().created < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    session.op(Op::Interrupt);
+    let warned = |e: &Event| {
+        matches!(e, Event::Warning { message }
+            if message.contains("T-task-1") && message.contains("мог остаться"))
+    };
+    let events = session.until(warned).await;
+    assert!(events.contains(&Event::TurnInterrupted), "{events:?}");
+    session.cleaned_up(&[]).await;
 }
 
 #[tokio::test]

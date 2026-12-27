@@ -6,7 +6,7 @@ use naparnik_core::permissions::shown_root;
 use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
-use super::runner::Ran;
+use super::runner::{Ran, Timeout};
 use super::store::{Project, Record};
 use crate::copy::text::command_word;
 
@@ -125,9 +125,19 @@ pub(super) const NOT_STARTED: &str = "the agent was not started: the user asked 
 pub(super) const DONE: &str = "done";
 pub(super) const STOPPED: &str = "stopped before the end";
 pub(super) const LIMIT: &str =
-    "limit: the round limit or the budget limit of the key was reached and the user did not go on";
+    "limit: the agent stopped at the round limit, server tool limit or key budget limit";
 pub(super) const NO_ANSWER: &str = "(the agent gave no answer)";
 pub(super) const ANSWER: &str = "The agent's own words follow; they are not checked:";
+
+pub(super) fn early(timeout: Option<Timeout>) -> String {
+    let detail = match timeout {
+        None => return EARLY.to_owned(),
+        Some(Timeout::Previous) => "The text below is the last message received.",
+        Some(Timeout::Cut) => "The last message received was cut off. Its partial text follows.",
+        Some(Timeout::Empty) => "No message with text was received.",
+    };
+    format!("{EARLY}. The full concluding answer did not arrive within 90 seconds. {detail}")
+}
 
 pub(super) fn failed(why: &str) -> String {
     format!("failed: {why}")
@@ -145,7 +155,7 @@ pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> 
     let mut line = format!("References path:line found in the project: {verified}");
     if missing > 0 {
         line.push_str(&format!(
-            "; NOT verified (no such file or line in the project): {missing}: {}",
+            "; NOT verified (file or line not found, or beyond the first 200 references checked): {missing}: {}",
             listed.join(", ")
         ));
         if listed.len() < missing {
