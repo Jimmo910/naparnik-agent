@@ -119,9 +119,19 @@ async fn loading_a_plan_keeps_it_and_shows_how_to_leave_it_before_the_first_prom
         client.load(2, &id);
         let reply = client.reply().await;
         assert_eq!(reply["result"]["modes"]["currentModeId"], "plan", "{reply}");
+        let modes = reply["result"]["modes"]["availableModes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            modes.iter().any(|mode| mode["id"] == "full-auto"),
+            "{reply}"
+        );
         let shown = client.shown();
         let hint = "Сессия продолжается в режиме plan. Для выхода выберите режим ask в редакторе.";
         assert_eq!(shown.matches(hint).count(), 1, "{shown}");
+        let params = json!({"sessionId": id, "modeId": "full-auto"});
+        client.request(3, "session/set_mode", &params);
+        assert_eq!(client.reply().await["result"], json!({}));
         while server.received().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

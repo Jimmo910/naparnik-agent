@@ -451,13 +451,12 @@ fn add_workmate(
     Ok((catalog, Arc::new(rules)))
 }
 
-/// A saved plan survives the skip setting. An explicit mode or the command-line
-/// `--yolo` still overrides the journal. A new session has no journal mode to override.
+/// A saved plan survives the skip setting. Only command-line flags can override it.
+/// `NAPARNIK_MODE` is part of the configured limit in [`effective_mode`].
 fn mode_override(ctx: &Context, setup: Setup, opened: &Opened) -> Option<PermissionMode> {
     let plan = opened.saved_mode == Some(PermissionMode::Plan);
-    let skip = ctx.config.settings.skip_all_confirmations && !plan;
-    let explicit = setup.mode.or(opened.saved_mode.and(ctx.config.env_mode));
-    explicit.or((setup.yolo || skip).then_some(PermissionMode::FullAuto))
+    let full_auto = setup.yolo || (ctx.config.settings.skip_all_confirmations && !plan);
+    setup.mode.or(full_auto.then_some(PermissionMode::FullAuto))
 }
 
 /// The starting mode, its confirmations switch and whether to show the saved plan hint.

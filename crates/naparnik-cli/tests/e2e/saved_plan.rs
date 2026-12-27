@@ -59,11 +59,13 @@ fn switching_in_the_line_dialogue_keeps_the_saved_plan() {
 }
 
 #[test]
-fn exec_resume_keeps_the_saved_plan_unless_the_run_sets_a_mode() {
-    for (env, flag, expected) in [
-        (None, None, "plan"),
-        (Some("ask"), None, "ask"),
-        (Some("ask"), Some("auto-edit"), "auto-edit"),
+fn exec_resume_keeps_the_saved_plan_unless_a_command_line_flag_overrides_it() {
+    for (env, flags, expected) in [
+        (None, &[][..], "plan"),
+        (Some("ask"), &[][..], "plan"),
+        (Some("full-auto"), &[][..], "plan"),
+        (Some("plan"), &["--mode", "auto-edit"][..], "auto-edit"),
+        (Some("ask"), &["--yolo"][..], "full-auto, без подтверждений"),
     ] {
         let sb = Sandbox::new();
         let server = MockServer::start();
@@ -76,9 +78,7 @@ fn exec_resume_keeps_the_saved_plan_unless_the_run_sets_a_mode() {
             cmd.env("NAPARNIK_MODE", mode);
         }
         let mut args = vec!["exec", "--resume", id.as_str()];
-        if let Some(mode) = flag {
-            args.extend(["--mode", mode]);
-        }
+        args.extend_from_slice(flags);
         args.push("Ещё");
         let r = run(cmd, &args);
         assert_eq!(r.code, Some(0), "{}", r.stderr);
@@ -86,6 +86,9 @@ fn exec_resume_keeps_the_saved_plan_unless_the_run_sets_a_mode() {
         let status = format!(", режим {expected}\n");
         assert!(r.stderr.contains(&status), "{}", r.stderr);
         assert_eq!(r.stderr.contains("--mode ask"), expected == "plan");
-        assert!(!r.stderr.contains("Подтверждения отключены"));
+        assert_eq!(
+            r.stderr.contains("Подтверждения отключены"),
+            flags.contains(&"--yolo")
+        );
     }
 }

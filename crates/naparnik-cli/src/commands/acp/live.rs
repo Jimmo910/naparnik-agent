@@ -13,7 +13,7 @@ use std::time::Duration;
 use naparnik_api::ErrorKind;
 use naparnik_core::config::{KeyLookupError, PermissionMode};
 use naparnik_core::display::sanitize;
-use naparnik_core::permissions::PathVerdict;
+use naparnik_core::permissions::{Confirmations, PathVerdict};
 use naparnik_core::protocol::{Decision, Event, Op};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -241,12 +241,14 @@ impl Live {
         }
     }
 
-    /// The modes the client may choose: `full-auto` only where the user's settings start in it
-    /// (a saved session may go on in a narrower mode).
+    /// Keep `full-auto` available when the user's settings would start a new session in
+    /// it, even if this session resumed in `plan`.
     fn offered(&self) -> Vec<PermissionMode> {
         let started = [self.session.mode, self.ctx.config.settings.mode];
+        let full_auto = self.session.confirmations == Confirmations::SkipAll
+            || started.contains(&PermissionMode::FullAuto);
         let mut modes = PermissionMode::ALL.to_vec();
-        modes.retain(|mode| *mode != PermissionMode::FullAuto || started.contains(mode));
+        modes.retain(|mode| *mode != PermissionMode::FullAuto || full_auto);
         modes
     }
 
