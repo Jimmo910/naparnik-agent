@@ -25,6 +25,8 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use naparnik_core::background::Job;
+#[cfg(windows)]
+use naparnik_core::tool::ToolContext;
 use naparnik_core::winpath::resolve_windows_command;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessSession;
@@ -45,6 +47,9 @@ use super::output::OutputBuffer;
 #[cfg(windows)]
 pub(super) use super::powershell::powershell_args;
 use super::{git_env, go_env};
+
+#[cfg(windows)]
+mod survivor;
 
 /// How long to drain the pipe after the leader (Unix) or the whole job (Windows) exits.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -86,6 +91,9 @@ pub(crate) struct Request<'a> {
     pub(crate) session_dir: Option<&'a Path>,
     /// The timeout does not apply while this is in the background.
     pub(crate) job: Option<&'a Job>,
+    /// Continue watching a wrapped command if its children outlive the deadline.
+    #[cfg(windows)]
+    pub(crate) watch: Option<&'a ToolContext>,
     /// `None`: stdin is closed, stderr goes with stdout.
     pub(crate) streams: Option<Streams<'a>>,
 }
@@ -106,12 +114,13 @@ pub(crate) enum Ending {
     Cancelled,
 }
 
-#[derive(Debug)]
 pub(crate) struct Finished {
     pub(crate) ending: Ending,
     pub(crate) output: OutputBuffer,
     /// The Windows shell exited but the job was still active at the deadline.
     pub(crate) children_running: bool,
+    #[cfg(windows)]
+    survivor: Option<survivor::Survivor>,
 }
 
 #[derive(Debug)]
@@ -195,16 +204,6 @@ impl Guard {
         self.armed = false;
         self.child.inner_mut().wait().await
     }
-
-    /// Closing the last handle would terminate a live job (KillOnDrop), even if we
-    /// disarmed the guard. Keep it until the last process exits or the runtime ends.
-    #[cfg(windows)]
-    fn keep_running(mut self) {
-        self.armed = false;
-        tokio::spawn(async move {
-            let _ = self.child.wait().await;
-        });
-    }
 }
 
 #[cfg(unix)]
@@ -241,6 +240,8 @@ pub(crate) async fn run(
             ending: Ending::Cancelled,
             output,
             children_running: false,
+            #[cfg(windows)]
+            survivor: None,
         });
     }
     let (reader, writer) = io::pipe().map_err(RunError::Pipe)?;
@@ -266,16 +267,20 @@ pub(crate) async fn run(
     {
         // The job may have emptied before the completion callback ran.
         let children_running = guard.child.try_wait().map_err(RunError::Wait)?.is_none();
-        if children_running {
-            guard.keep_running();
+        let survivor = if children_running {
+            let survivor = survivor::Survivor::new(guard, req.watch);
+            survivor::drain_queued(&mut rx, &mut output, on_output);
+            Some(survivor)
         } else {
             guard.armed = false;
             let _ = timeout(EXIT_GRACE, drain(&mut rx, &mut output, on_output)).await;
-        }
+            None
+        };
         return Ok(Finished {
             ending: Ending::Exited(status),
             output,
             children_running,
+            survivor,
         });
     }
 
@@ -301,6 +306,8 @@ pub(crate) async fn run(
         ending,
         output,
         children_running: false,
+        #[cfg(windows)]
+        survivor: None,
     })
 }
 
@@ -616,6 +623,8 @@ mod tests {
             launcher_env: &[],
             session_dir: None,
             job: None,
+            #[cfg(windows)]
+            watch: None,
             streams: None,
         }
     }

@@ -349,6 +349,7 @@ pub(crate) fn legacy_project_file(new: &str) -> String {
 }
 pub(crate) const PERSIST_NOT_REGULAR: &str =
     "это не обычный файл или каталог: настройки не сохранены";
+pub(crate) const PERSIST_BUSY: &str = "файл занят, повторите сохранение через несколько секунд";
 
 // Session journal (`session/`).
 pub(crate) const JOURNAL_READ_FAILED: &str = "не удалось прочитать журнал сеанса";

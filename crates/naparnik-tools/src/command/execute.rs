@@ -144,6 +144,8 @@ async fn drive(
         launcher_env: launch.launcher_env(),
         session_dir: launch.session_dir(),
         job: Some(&job),
+        #[cfg(windows)]
+        watch: launch.is_sandboxed().then_some(&ctx),
         streams: None,
     };
     let mut kept = JobOutput::default();
@@ -155,11 +157,15 @@ async fn drive(
     };
     let result = process::run(request, job.stop_token(), &mut on_output).await;
     kept.finish(&job);
+    let sandboxed = launch.is_sandboxed();
+    let notice = launch.finish(&ctx);
+    #[cfg(windows)]
+    let result = result.map(|finished| finished.keep_running(&ctx));
     Done {
         result,
         cwd: args.cwd,
-        sandboxed: launch.is_sandboxed(),
-        notice: launch.finish(&ctx),
+        sandboxed,
+        notice,
     }
 }
 

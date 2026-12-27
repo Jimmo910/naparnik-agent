@@ -7,10 +7,10 @@ use super::*;
 use crate::app::{ANSWER_DELAY, App, AppEffect, AppInput, AppOptions, BURST_GAP, draw};
 
 fn open(width: u16, task: &str, agent: Option<AgentQuestion>) -> App {
-    open_with_tool(width, task, agent, Some("run_agent"))
+    open_with_tools(width, task, agent, &["run_agent"])
 }
 
-fn open_with_tool(width: u16, task: &str, agent: Option<AgentQuestion>, tool: Option<&str>) -> App {
+fn open_with_tools(width: u16, task: &str, agent: Option<AgentQuestion>, tools: &[&str]) -> App {
     let mut app = App::new(AppOptions {
         width,
         height: 24,
@@ -20,7 +20,7 @@ fn open_with_tool(width: u16, task: &str, agent: Option<AgentQuestion>, tool: Op
     });
     app.set_adaptive_screen(true);
     app.handle(AppInput::Engine(Event::TurnStarted));
-    if let Some(name) = tool {
+    for &name in tools {
         app.handle(AppInput::Engine(Event::ToolCallStarted {
             call_id: "c1".into(),
             name: name.into(),
@@ -76,10 +76,22 @@ fn answer(decision: Decision) -> AppEffect {
 const START: Option<AgentQuestion> = Some(AgentQuestion::Start { sandboxed: true });
 
 #[test]
+fn an_ask_rule_question_uses_the_latest_call_with_its_id() {
+    let task = "step\n".repeat(30);
+    let mut app = open_with_tools(80, &task, None, &["read_file", "run_agent"]);
+    let first = screen(&app);
+    assert!(
+        first.contains("Чтобы разрешить, долистайте до конца"),
+        "{first}"
+    );
+    assert!(press(&mut app, &mut Instant::now(), KeyCode::Char('y')).is_empty());
+}
+
+#[test]
 fn the_start_question_selects_the_full_task_view() {
-    for tool in [None, Some("read_file")] {
+    for tools in [&[][..], &["read_file"]] {
         let task = format!("{}TAIL", "x".repeat(996));
-        let mut app = open_with_tool(80, &task, START, tool);
+        let mut app = open_with_tools(80, &task, START, tools);
         let mut at = Instant::now();
         let first = screen(&app);
         assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
