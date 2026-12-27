@@ -251,7 +251,7 @@ CI проверяет каждый pull request в `main`, каждый push в 
 | `quality (Linux)` | `ubuntu-24.04` | `scripts/check.sh --part quality`: selfcheck (архитектура: слои, размеры, глобальное состояние и др.), git-guard и его тесты, тесты `sonar.sh`, сверка списков пакетов выпуска с графом зависимостей и её тест, тесты скриптов выпуска, `cargo fmt --check`, clippy `-D warnings`, cargo deny. Поиск секретов обязателен: без gitleaks задание падает |
 | `build and test (Linux)` | `ubuntu-24.04` | `scripts/check.sh --part build-test --windows` с настоящими тестами песочницы (bwrap и Landlock), затем `scripts/pty-smoke.sh` |
 | `build and test (macOS)` | `macos-15` | `cargo test --workspace --locked --no-fail-fast` с настоящими тестами песочницы (sandbox-exec), `scripts/pty-smoke.sh` |
-| `build and test (Windows)` | `windows-2025` | `cargo build -p naparnik-cli --locked`, сборка всех тестов, `cargo test --workspace --locked --no-fail-fast` |
+| `build and test (Windows)` | `windows-2025` | `cargo build -p naparnik-cli --locked`, проверка резерва стека в `naparnik.exe`, сборка всех тестов, `cargo test --workspace --locked --no-fail-fast` |
 | `sonar` | `ubuntu-24.04` | `scripts/sonar.sh`: анализ PR или ветки в SonarQube Cloud; красные ворота роняют задание |
 
 Общее для всех заданий: `NAPARNIK_LOCKED=1` (cargo с `--locked`); права только на чтение (`permissions: contents:
@@ -271,7 +271,11 @@ read`); используются только действия самого GitH
 ядре включён Landlock, и без любого из них падает: иначе тесты второго слоя песочницы молча пропустились бы.
 Те же тесты на своей машине с Ubuntu требуют той же настройки.
 
-Windows: тесты идут под администратором, во временном каталоге с обычными наследуемыми правами. Два теста
+В Windows после сборки с MSVC скрипт `scripts/check-windows-stack.ps1` читает поле `SizeOfStackReserve` из
+PE-заголовка `naparnik.exe` и выводит размер в байтах. Если для стека главного потока зарезервировано
+меньше 8 МиБ, проверка завершается ошибкой.
+
+Тесты Windows идут под администратором, во временном каталоге с обычными наследуемыми правами. Два теста
 пропускаются: `login_rejects_empty_input` бесконечно ждёт ввода с консоли, а `labels_of_the_user_come_back` нужен
 пользователь без права ставить метки целостности. Второй стоит запускать на своей машине под обычной учётной
 записью, если правка касается песочницы Windows.
@@ -363,5 +367,8 @@ SonarQube Cloud: `scripts/sonar.sh` запускает сканер с пров�
   ([RELEASE-NOTICES.md](RELEASE-NOTICES.md));
 - есть архивы всех пяти целей, и их суммы те же, что посчитало задание сборки. Архивы идут между заданиями через
   кеш, в ключе которого номер запуска и попытки, поэтому повторный запуск не возьмёт архивы прежней попытки.
+
+Перед запуском `naparnik.exe` из архива для Windows (сборка GNU) задание `run` проверяет резерв стека
+тем же скриптом `scripts/check-windows-stack.ps1`, что и в CI.
 
 Любая ошибка останавливает выпуск целиком. Право записи в репозиторий есть только у задания `publish`.

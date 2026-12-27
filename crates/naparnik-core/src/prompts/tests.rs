@@ -219,7 +219,7 @@ fn the_schema_of_a_task_names_no_reply_language() {
 fn a_recap_shows_no_text_of_the_program_for_a_schema() {
     let event = |text: String| JournalRecord::Event {
         ts: String::new(),
-        event: Event::UserMessage { text },
+        event: Event::user(text),
     };
     let review = schema_task(&prompt("/review main"), "{}");
     assert!(only_reads(&review));
@@ -242,7 +242,7 @@ fn a_recap_shows_no_text_of_the_program_for_a_schema() {
 fn a_recap_shows_the_typed_line() {
     let event = |text: String| JournalRecord::Event {
         ts: String::new(),
-        event: Event::UserMessage { text },
+        event: Event::user(text),
     };
     let journal = Journal {
         path: PathBuf::from("x.jsonl"),

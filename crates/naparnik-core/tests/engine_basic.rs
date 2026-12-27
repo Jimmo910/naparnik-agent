@@ -51,9 +51,7 @@ async fn plain_answer() {
         events,
         vec![
             Event::TurnStarted,
-            Event::UserMessage {
-                text: "Привет".into()
-            },
+            Event::user("Привет".into()),
             Event::ConversationStarted {
                 conversation_uuid: "conv-1".into()
             },
@@ -579,7 +577,7 @@ async fn preamble_goes_with_the_first_message_and_after_compact_only() {
     let shown: Vec<_> = user_messages
         .iter()
         .filter_map(|e| match e {
-            Event::UserMessage { text } => Some(text.as_str()),
+            Event::UserMessage { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();

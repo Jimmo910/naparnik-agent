@@ -81,7 +81,7 @@ impl Repl {
         self.keep_typeahead()?;
         let decision = loop {
             let asked = now();
-            let line = match self.term.read_line(text::ASKED_PROMPT).await {
+            let line = match self.term.read_line(text::ASKED_PROMPT).await? {
                 Read::Line(line) => line,
                 other => return Ok(self.stop_asking(&other)),
             };
@@ -92,7 +92,7 @@ impl Repl {
                 Reply::Answer(Typed::Leave) => return Ok(leave(question, request_id)),
                 Reply::Answer(Typed::Pick(Pick::Text)) => {
                     let prompt = format!("{} ", question.field());
-                    let text = match self.term.read_comment(&prompt).await {
+                    let text = match self.term.read_comment(&prompt).await? {
                         Read::Line(text) => text,
                         other => return Ok(self.stop_asking(&other)),
                     };

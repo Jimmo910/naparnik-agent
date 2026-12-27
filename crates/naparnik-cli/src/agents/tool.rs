@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use naparnik_core::display::{paragraph, sanitize};
 use naparnik_core::protocol::{AgentQuestion, Risk};
+use naparnik_core::refusal::DenyReason;
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolSpec, truncate_middle};
 use naparnik_core::workmate::{AgentFile, Catalog};
 use naparnik_tools::git_settings::SettingsError;
@@ -165,13 +166,17 @@ impl Tool for RunAgent {
         spec(obstacle.as_ref(), &self.host.workmate)
     }
 
-    async fn precheck(&self, args: &Value, _ctx: &ToolContext) -> Option<ToolOutput> {
+    async fn precheck(&self, args: &Value, ctx: &ToolContext) -> Option<ToolOutput> {
         let job = match self.job(args) {
             Ok(job) => job,
             Err((model, screen)) => return Some(ToolOutput::error(model).with_display(screen)),
         };
         if job.role != Role::Code {
             return None;
+        }
+        if ctx.host.as_ref().is_some_and(|host| host.only_reads()) {
+            let reason = DenyReason::ReviewReadOnly;
+            return Some(ToolOutput::error(reason.model()).with_display(reason.screen()));
         }
         let error = self.host.store.obstacle().await?;
         Some(no_copy(&error))

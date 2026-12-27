@@ -40,7 +40,18 @@ impl State {
             self.keep_title(&call.id);
             return Ok(());
         }
-        let route = self.server.decide(&self.policy, &call.name);
+        let resource = server_tools::resource_tool(&call.name);
+        let route = if resource {
+            let attached =
+                server_tools::resource_uuid(&call.name, &call.arguments).is_some_and(|id| {
+                    self.files
+                        .history
+                        .contains(self.conversation.as_deref(), &id)
+                });
+            self.server.resource(attached)
+        } else {
+            self.server.decide(&self.policy, &call.name)
+        };
         if route == ServerDecision::Reject {
             self.reject(&call.id, Note::NonInteractive.texts(), stats);
             return Ok(());
@@ -72,7 +83,7 @@ impl State {
             stats.stopped = true;
             return Err(Stop::Declined(Note::ServerLimit));
         }
-        let can_remember = self.server.can_remember();
+        let can_remember = !resource && self.server.can_remember();
         let mut question = ToolQuestion::new(ApprovalKind::ServerTool, summary);
         question.always = can_remember.then(|| call.name.clone());
         let decision = self.ask(Some(call.id.clone()), question).await?;
@@ -86,6 +97,28 @@ impl State {
             self.reject(&call.id, Note::user_comment(comment), stats);
         }
         Ok(())
+    }
+
+    /// Result packets can omit the name. Check the calls of this batch too,
+    /// before forwarding any content to the title or the journal.
+    pub(super) fn server_result(
+        &mut self,
+        ok: bool,
+        call_id: &str,
+        name: &str,
+        content: Option<&str>,
+        structured: Option<&str>,
+    ) -> String {
+        if server_tools::resource_tool(name)
+            || self.reported.calls.iter().any(|call| {
+                (call.id == call_id || call_id.is_empty())
+                    && server_tools::resource_tool(&call.name)
+            })
+        {
+            return String::new();
+        }
+        self.server_renamed(ok, name, content, structured);
+        server_tools::result_summary(name, content)
     }
 
     /// `RenameChat` after the user's `/rename`: refused, so the server's title stays too. Not

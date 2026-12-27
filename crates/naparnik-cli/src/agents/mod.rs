@@ -93,6 +93,7 @@ pub(crate) fn unapplied_from(data_dir: &Path, top: &Path) -> Vec<(String, Vec<St
 
 /// The agents of one session: the places they run in. A place is taken until its agent has
 /// stopped and its conversation is deleted.
+#[derive(Clone)]
 pub(crate) struct Agents(Arc<Semaphore>, Arc<apply::Patches>);
 
 impl Agents {
@@ -119,7 +120,7 @@ impl Agents {
         late
     }
 
-    async fn wait_agents(&self) {
+    pub(crate) async fn wait_agents(&self) {
         let _ = tokio::time::timeout(SETTLE_TIMEOUT, self.0.acquire_many(MAX_AGENTS)).await;
     }
 }

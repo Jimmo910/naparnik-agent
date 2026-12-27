@@ -19,15 +19,46 @@ mod text;
 use std::mem::replace;
 use std::sync::Arc;
 
-use naparnik_api::{ConversationMessage, Diagnostics, OutgoingMessage, ToolCall};
+use naparnik_api::{
+    ApiError, ConversationMessage, Diagnostics, ErrorKind, EventStream, OutgoingMessage, SleepFn,
+    ToolCall,
+};
 
 use super::recover::Sent;
-use super::{BUDGET_TIMEOUT, Pending, State, Stop};
+use super::{BUDGET_TIMEOUT, CONFLICT_RETRY_DELAY, Pending, State, Stop};
+use crate::backend::Backend;
 use crate::refusal::Note;
 use crate::session::StoppedAt;
 
 /// A report names a message by the first characters of its uuid, so many of them.
 const SHORT_UUID: usize = 8;
+
+/// The caller may drop the future on Esc. Mark a POST only when polled.
+/// A 4xx refusal clears the mark. A 5xx can follow a stored message.
+pub(super) async fn send_with_retry(
+    backend: Arc<dyn Backend>,
+    sleep: SleepFn,
+    conversation: String,
+    message: &OutgoingMessage,
+    mut posting: impl FnMut(bool),
+) -> Result<EventStream, ApiError> {
+    let mut retry = true;
+    loop {
+        posting(true);
+        let result = backend.send(&conversation, message).await;
+        if let Err(error) = &result {
+            if matches!(error.status(), Some(400..=499)) {
+                posting(false);
+            }
+            if retry && error.kind() == ErrorKind::Conflict {
+                retry = false;
+                sleep(CONFLICT_RETRY_DELAY).await;
+                continue;
+            }
+        }
+        return result;
+    }
+}
 
 /// Whether `named`, an `anchor` or a `branch_tail`, is the message `uuid`: its beginning or all of
 /// it. A value shorter than the service sends names nothing.
@@ -178,7 +209,7 @@ impl State {
         let mut sent = Sent::new(message);
         let result = match closing {
             Some(note) => self.send_closing(conversation, &mut sent, note).await,
-            None => self.send_and_read(conversation, &mut sent, true).await,
+            None => self.deliver(conversation, &mut sent).await,
         };
         self.finish_delivery(&sent);
         let unsure = self.reported.unsure.take();

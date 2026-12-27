@@ -11,6 +11,19 @@ use crate::protocol::{CallStatus, Event};
 use crate::tool::{ToolOutcome, ToolOutput, truncate_for_both};
 
 impl State {
+    /// Ends the turn's [`State::partial`]: results of calls that are still pending (their send
+    /// failed) move into [`Pending::done`], the rest are dropped.
+    pub(super) fn keep_partial_results(&mut self) {
+        let partial = std::mem::take(&mut self.partial);
+        if let Some(pending) = &mut self.pending {
+            for (call_id, content) in partial {
+                if pending.calls.iter().any(|c| c.id == call_id) {
+                    pending.done.insert(call_id, content);
+                }
+            }
+        }
+    }
+
     /// The call has run. Its result also carries the news about background commands
     /// ([`crate::background`]), which the screen has got already.
     pub(super) fn finish_run(&mut self, call_id: &str, output: ToolOutput, stats: &mut TurnStats) {

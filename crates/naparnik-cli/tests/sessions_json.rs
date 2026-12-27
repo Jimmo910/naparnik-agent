@@ -113,7 +113,7 @@ fn a_session_with_a_very_long_first_message_is_named_in_the_table() -> anyhow::R
     let mut journal = JournalWriter::create(&home.path().join("data"), &meta)?;
     journal.op(&Op::UserInput { text: text.clone() })?;
     journal.event(&Event::TurnStarted)?;
-    journal.event(&Event::UserMessage { text })?;
+    journal.event(&Event::user(text))?;
     drop(journal);
 
     let r = run(home.path(), &["sessions"])?;
@@ -159,14 +159,12 @@ fn write_inventory_journal(
     };
     let mut journal = JournalWriter::create(&data, &meta)?;
     for _ in 0..turns {
-        journal.event(&Event::UserMessage {
-            text: "private prompt marker".to_owned(),
-        })?;
+        journal.event(&Event::user("private prompt marker".to_owned()))?;
     }
     if long {
-        journal.event(&Event::UserMessage {
-            text: "x".repeat(usize::try_from(SUMMARY_HEAD_BYTES)?),
-        })?;
+        journal.event(&Event::user(
+            "x".repeat(usize::try_from(SUMMARY_HEAD_BYTES)?),
+        ))?;
     }
     journal.state(&SessionState {
         conversation_uuid: Some("00000000-0000-4000-8000-000000000001".to_owned()),

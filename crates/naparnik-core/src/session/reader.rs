@@ -332,7 +332,7 @@ pub(crate) fn summarize_from<R: Read + Seek>(
     for raw in lines.iter().skip(1) {
         match parse_line(raw) {
             Ok(Line::Record(JournalRecord::Event {
-                event: Event::UserMessage { text },
+                event: Event::UserMessage { text, .. },
                 ..
             })) => {
                 events.push((sent, text));

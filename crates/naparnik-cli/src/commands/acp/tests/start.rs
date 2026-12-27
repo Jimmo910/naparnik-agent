@@ -51,9 +51,7 @@ fn saved_session(place: &Place, load: &Load) -> String {
     );
     JournalWriter::create(&place.data(), &meta)
         .unwrap()
-        .event(&Event::UserMessage {
-            text: "вопрос".into(),
-        })
+        .event(&Event::user("вопрос".into()))
         .unwrap();
     meta.session_id
 }

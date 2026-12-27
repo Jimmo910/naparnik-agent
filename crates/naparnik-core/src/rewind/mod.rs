@@ -176,7 +176,7 @@ impl<'a> Sent<'a> {
         match record {
             JournalRecord::Event {
                 ts,
-                event: Event::UserMessage { text },
+                event: Event::UserMessage { text, .. },
             } => {
                 self.messages += 1;
                 self.last = Some((ts, shown(text)));
@@ -331,6 +331,16 @@ impl Choice {
 
     pub fn files(self) -> bool {
         self != Self::Conversation
+    }
+
+    /// The final notice or the refusal of this rewind. A file warning or a notice from
+    /// a background command may arrive first.
+    pub fn is_reply(self, event: &Event) -> bool {
+        match event {
+            Event::Warning { message } => message == text::REWIND_BUSY,
+            Event::Notice { message } => text::is_rewound(message, self.conversation()),
+            _ => false,
+        }
     }
 }
 
