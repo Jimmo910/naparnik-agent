@@ -1,5 +1,5 @@
-//! The end of an agent, also an early one: asked to finish, it gets one more turn without tools
-//! ([`Op::Conclude`]) and answers with what it has.
+//! An agent asked to finish can give one more answer without tools ([`Op::Conclude`])
+//! if it has started work and has yet to give its final answer.
 
 use std::time::Duration;
 
@@ -89,11 +89,26 @@ impl Conclusion {
 }
 
 impl Child {
-    /// Stops the child's turn; the last answer follows in [`Self::interrupted`]. The end at once
-    /// while the model has not said a word.
+    pub(super) fn track_answer(&mut self, text: &str, answered: bool) {
+        if self.stage == Stage::Silent {
+            self.stage = Stage::Working;
+        }
+        self.answered = answered;
+        if !text.trim().is_empty() {
+            text.clone_into(&mut self.text);
+        }
+    }
+
+    /// Stops the child's turn. [`Self::interrupted`] asks for a last answer if needed.
     pub(super) fn finish_early(&mut self) -> Option<Status> {
         if self.stage == Stage::Silent {
-            return Some(Status::Early);
+            // The finish request can win the select with the first answer already queued.
+            self.track_queued();
+            return Some(if self.answered {
+                Status::Done
+            } else {
+                Status::Early
+            });
         }
         progress(&self.ctx, text::FINISHING);
         self.stage = Stage::Stopping;
@@ -105,6 +120,8 @@ impl Child {
         match self.stage {
             Stage::Silent | Stage::Working if self.limit => Some(Status::Limit),
             Stage::Silent | Stage::Working => Some(Status::Stopped),
+            // Only the end-of-turn hook or the budget request may have been interrupted.
+            Stage::Stopping if self.answered => Some(Status::Done),
             Stage::Stopping => {
                 self.stage = Stage::LastAnswer(sleep(LAST_ANSWER_TIMEOUT).deadline());
                 let text = model_text::FINISH.to_owned();

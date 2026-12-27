@@ -231,8 +231,7 @@ impl State {
     }
 
     /// Warns unless the conversation on the server shows that the message went behind what is left
-    /// of the stopped turn. The answer to the message has ended: an interrupt gives up the look, and
-    /// ends the turn only if the answer has calls (or the program is closing).
+    /// of the stopped turn. An interrupt stops the turn even if the answer has no calls.
     async fn look_behind(&mut self, conversation: &str, moved: &Moved) -> Result<(), Stop> {
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
@@ -242,10 +241,7 @@ impl State {
         if !expected {
             self.warn_moved();
         }
-        match saved {
-            Err(stop) if self.shutdown || self.pending.is_some() => Err(stop),
-            _ => Ok(()),
-        }
+        saved.map(|_| ())
     }
 
     /// [`State::race`] for a part of the answer to `sent`. When it is stopped, the text shown so far

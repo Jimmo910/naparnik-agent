@@ -165,6 +165,8 @@ struct Child {
     sandbox: Arc<CommandSandbox>,
     cwd: PathBuf,
     stage: Stage,
+    /// The last assistant message ended the task, even if the engine is still busy.
+    answered: bool,
     conclusion: Conclusion,
     /// The tool the child called last: its question is about that call.
     tool: String,
@@ -243,6 +245,7 @@ impl Child {
             sandbox,
             cwd,
             stage: Stage::Silent,
+            answered: false,
             conclusion: Conclusion::default(),
             tool: String::new(),
             creating: false,
@@ -497,14 +500,12 @@ impl Child {
             self.conclusion.track(event);
         }
         match event {
-            Event::AssistantMessage { text, .. } => {
-                if self.stage == Stage::Silent {
-                    self.stage = Stage::Working;
-                }
-                if !text.trim().is_empty() {
-                    self.text.clone_from(text);
-                }
-            }
+            Event::AssistantMessage {
+                text,
+                tool_calls,
+                perhaps_cut,
+                ..
+            } => self.track_answer(text, tool_calls.is_empty() && !*perhaps_cut),
             Event::UserMessage { .. } => self.creating = self.conversation.is_none(),
             Event::ConversationStarted { conversation_uuid } => {
                 self.creating = false;

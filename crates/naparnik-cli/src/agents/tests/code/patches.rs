@@ -38,6 +38,37 @@ fn saved(tmp: &Path) -> store::Record {
     store_at(tmp, SESSION).save(&patch, false, &top).unwrap()
 }
 
+#[tokio::test]
+async fn finish_during_the_budget_request_keeps_the_answer_and_the_full_patch() {
+    let report = "Добавил файл. Проверки не запускал.";
+    let work = calls(vec![write("w1", "src/new.rs", "new\n")]);
+    let agent = vec![work, say(report), say("Лишний ответ.")];
+    let mut fake = one_coder(agent, vec![say("Итог.")]);
+    let started = Arc::new(tokio::sync::Notify::new());
+    // The parent's input, the agent's task and the result of its write.
+    fake.stall_budget_after = Some((3, Arc::clone(&started)));
+    let mut session = Session::start_in(repository(), fake, &Options::default());
+    tokio::time::timeout(WAIT, started.notified())
+        .await
+        .unwrap();
+    session.op(Op::FinishAgents);
+    let events = session.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    let progress = progress_of(&events, "c1");
+    assert!(progress.iter().any(|line| line == text::FINISHING));
+    assert_eq!(session.fake.sent("task-1").len(), 2);
+    let result = result(&session);
+    let text = text_of(&result);
+    assert_eq!(result.status, ToolStatus::Ok, "{text}");
+    assert!(text.contains("Status: done\n"), "{text}");
+    assert!(text.ends_with(report), "{text}");
+    let record = store_at(session.tmp.path(), SESSION)
+        .load("agent-1")
+        .unwrap();
+    assert!(!record.partial);
+    session.no_copies().await;
+}
+
 fn apply_turn() -> Reply {
     calls(vec![apply("p1", "agent-1")])
 }
