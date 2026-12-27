@@ -377,14 +377,15 @@ impl Client {
             .ok_or_else(|| self.missing_field("result.status"))
     }
 
-    /// `GET /conversations/{uuid}/context_tokens[?branch=]`; `branch` is `latest` or a message
-    /// uuid. An empty conversation answers 404.
+    /// `GET /conversations/{uuid}/context_tokens`. Pass a message uuid for a specific branch.
+    /// Both `None` and `Some("latest")` omit the parameter. A 404 means the count is unavailable.
     pub async fn context_tokens(
         &self,
         conversation: &str,
         branch: Option<&str>,
     ) -> Result<ContextTokens, ApiError> {
         let query: Vec<(&str, String)> = branch
+            .filter(|&b| b != "latest")
             .map(|b| ("branch", b.to_owned()))
             .into_iter()
             .collect();
@@ -794,10 +795,10 @@ mod tests {
             client
                 .url(
                     &["conversations", "c 1", "context_tokens"],
-                    &[("branch", "latest".into())]
+                    &[("branch", "m 1".into())]
                 )
                 .as_str(),
-            "http://127.0.0.1:9/proxy/public/v1/conversations/c%201/context_tokens?branch=latest"
+            "http://127.0.0.1:9/proxy/public/v1/conversations/c%201/context_tokens?branch=m+1"
         );
         let client = Client::new(key()).unwrap();
         assert_eq!(

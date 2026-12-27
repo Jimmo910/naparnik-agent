@@ -374,7 +374,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
         text::REPL_GREETING_HINT
     );
     if let Some(recap) = recap {
-        eprint!("{recap}");
+        eprint!("{}", session.terminal_recap(recap));
     }
     let mut repl = Repl {
         trust: super::trust::TrustCommand::new(&ctx),
