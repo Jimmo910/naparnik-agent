@@ -282,6 +282,11 @@ async fn startup(
     if let Err(message) = wait_started(session, out).await? {
         return Ok(Err(message));
     }
+    if session.resumed_plan {
+        out.event(&Event::Notice {
+            message: text::EXEC_RESUMED_PLAN.into(),
+        })?;
+    }
     let skill = prompt
         .skill
         .as_ref()

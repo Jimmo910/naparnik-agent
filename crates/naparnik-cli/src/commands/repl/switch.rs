@@ -30,7 +30,7 @@ impl Repl {
         self._watch = Watch::over(&self.session, &self.ctx);
         self.conversation = None;
         self.status = None;
-        eprint!("{recap}");
+        eprint!("{}", self.session.terminal_recap(recap));
         // Typed behind the command, for the session that is closed.
         typed::print_not_sent(&old.handle.queue);
         self.startup().await

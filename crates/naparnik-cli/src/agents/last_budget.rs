@@ -65,8 +65,7 @@ impl LastBudget {
             }
         };
         match result {
-            Ok(mut budget) => {
-                Self::discard_expired(&mut budget.limits);
+            Ok(budget) => {
                 let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
                 last.clone_from(&budget.limits);
                 Ok(budget)
@@ -196,6 +195,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_reading_is_kept_when_the_local_clock_is_ahead() {
+        let mut reading = measured(99.0);
+        // The service still has 30 minutes until reset, but the local clock is past it.
+        let limit = reading.limits.sliding_5h.as_mut().unwrap();
+        limit.resets_at = Some("2000-01-01T00:30:00Z".into());
+        let fake = ScriptedBackend::new();
+        fake.expect_budget(Ok(reading.clone()))
+            .expect_budget(Err(failure()));
+        let backend = LastBudget::new(fake.shared());
+        assert_eq!(backend.budget().await, Ok(reading));
+        assert_eq!(backend.budget().await, Err(failure()));
+    }
+
+    #[tokio::test]
     async fn each_limit_expires_at_its_own_reset() {
         let expired = BudgetLimit {
             used_percent: 99.9,
@@ -204,11 +217,11 @@ mod tests {
         let mut reading = measured(1.0);
         reading.limits.weekly = Some(expired.clone());
         let fake = ScriptedBackend::new();
-        fake.expect_budget(Ok(reading))
+        fake.expect_budget(Ok(reading.clone()))
             .expect_budget(Err(failure()))
             .expect_budget(Err(failure()));
         let backend = LastBudget::new(fake.shared());
-        assert_eq!(backend.budget().await, Ok(measured(1.0)));
+        assert_eq!(backend.budget().await, Ok(reading));
         assert_eq!(backend.budget().await, Ok(measured(1.0)));
         // The remaining limit resets between lookups.
         backend.last.lock().unwrap().sliding_5h = Some(expired);
