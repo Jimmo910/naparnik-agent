@@ -640,6 +640,28 @@ fn a_project_scan_requires_complete_directory_listings() {
 
 #[cfg(unix)]
 #[test]
+fn project_and_git_scans_share_the_directory_access_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = sample();
+    let dir = s.project.join("volume");
+    fs::create_dir(&dir).unwrap();
+    let mut policy = policy_of(&s, &SandboxSettings::default());
+    let limits = ScanLimits::default();
+    let probe = Some(listing::DirectoryProbe(|_, _| Some((false, false))));
+    policy.directory_probe = probe;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let secrets = policy.project_secrets(limits);
+    let repos = git::git_entries_with(&policy.git_roots, limits, probe);
+    let heads = git::head_dirs_with(&policy.git_roots, limits, probe);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(secrets.unwrap().is_empty());
+    assert_eq!(repos.unwrap(), [s.project.join(".git")]);
+    assert!(heads.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn git_scan_visits_each_explicit_directory_once() {
     let s = sample();
     let link = s.project.join("linked");

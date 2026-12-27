@@ -146,8 +146,35 @@ pub fn platform_backend(policy: &SandboxPolicy) -> Arc<dyn SandboxBackend> {
 /// directories of tools this process's environment names (`sandbox::bwrap::view::tool_dirs`).
 pub fn command_sandbox(mode: SandboxMode, mut policy: SandboxPolicy) -> CommandSandbox {
     policy.tool_dirs = sandbox::bwrap::view::tool_dirs(&env_var);
+    #[cfg(unix)]
+    {
+        policy.directory_probe = Some(sandbox::listing::DirectoryProbe(directory_access));
+    }
     let backend = platform_backend(&policy);
     CommandSandbox::new(mode, policy, backend, &SandboxProbe::new(PROBE_LIMIT))
+}
+
+#[cfg(unix)]
+fn directory_access(dir: &std::path::Path, error: &io::Error) -> Option<(bool, bool)> {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    use rustix::io::Errno;
+
+    if error.raw_os_error() != Some(Errno::ACCESS.raw_os_error()) {
+        return None;
+    }
+    let meta = dir.metadata().ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let owned = meta.uid() == rustix::process::geteuid().as_raw();
+    let searchable = match accessat(CWD, dir, Access::EXEC_OK, AtFlags::EACCESS) {
+        Ok(()) => true,
+        Err(Errno::ACCESS) => false,
+        Err(_) => return None,
+    };
+    Some((owned, searchable))
 }
 
 // The tests run Unix programs: on other targets the module is not built at all (no unused

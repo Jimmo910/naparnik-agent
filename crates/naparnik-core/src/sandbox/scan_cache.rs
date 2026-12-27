@@ -65,7 +65,7 @@ impl ProjectScan {
         let mut git = if policy.git_roots.is_empty() {
             Vec::new()
         } else {
-            git::git_entries(&policy.git_roots, limits)?
+            git::git_entries_with(&policy.git_roots, limits, policy.directory_probe)?
         };
         for dir in git::linked_dirs(&policy.linked_git) {
             if !git.contains(&dir) {

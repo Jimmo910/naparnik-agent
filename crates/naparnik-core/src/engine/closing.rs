@@ -1,7 +1,7 @@
 //! The turn without tools ([`crate::protocol::Op::Conclude`]): an agent asked to finish answers
 //! with what it has. Also the closing of calls that get no answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -18,6 +18,29 @@ use crate::tool::ToolOutput;
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
+
+/// Operations received during closing keep their place ahead of the channel.
+/// The ordinary consumer records each one when it handles it.
+pub(super) struct Ops {
+    channel: tokio::sync::mpsc::UnboundedReceiver<Op>,
+    pending: VecDeque<Op>,
+}
+
+impl Ops {
+    pub(super) fn new(channel: tokio::sync::mpsc::UnboundedReceiver<Op>) -> Self {
+        Self {
+            channel,
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<Op> {
+        match self.pending.pop_front() {
+            Some(op) => Some(op),
+            None => self.channel.recv().await,
+        }
+    }
+}
 
 /// The futures of one answer share this state so a queued call is marked only
 /// when first polled, even in a batch.
@@ -116,12 +139,11 @@ impl State {
         let mut request = std::pin::pin!(request);
         loop {
             tokio::select! {
-                Some(op) = self.ops.recv() => {
+                Some(op) = self.ops.channel.recv() => {
                     if matches!(op, Op::SetMode { .. }) {
                         self.on_op_in_turn(Some(op));
                     } else {
-                        self.record_op(&op);
-                        self.queued.push_back(op);
+                        self.ops.pending.push_back(op);
                     }
                 }
                 Some(event) = self.tool_events.recv() => self.on_tool_event(event),

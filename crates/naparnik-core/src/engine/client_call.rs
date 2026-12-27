@@ -179,6 +179,7 @@ impl State {
                 resets,
                 parent,
                 check_mode: !concurrent || (skips && !paths.is_empty()),
+                has_paths: !paths.is_empty(),
             }),
             edit: (risk == Risk::Edit).then_some(Edit {
                 targets,

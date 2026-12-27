@@ -42,6 +42,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::listing::DirectoryProbe;
 use super::{SandboxError, ScanLimits, git_config};
 
 pub(super) mod text;
@@ -99,8 +100,16 @@ pub const GIT_KEEP_TREES: &[&str] = &["refs", "logs"];
 /// file or a `commondir` that is not a regular file the program can read, of at most 256 KiB
 /// ([`SandboxError::GitPathFile`]).
 pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
+    git_entries_with(roots, limits, None)
+}
+
+pub(super) fn git_entries_with(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
-    walk(roots, limits, |_, entry, kind, git| {
+    walk(roots, limits, probe, |_, entry, kind, git| {
         if git {
             let path = entry.path();
             if kind.is_symlink() {
@@ -122,6 +131,7 @@ pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>
 fn walk(
     roots: &[PathBuf],
     limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
     mut visit: impl FnMut(&Path, &fs::DirEntry, fs::FileType, bool) -> Result<(), SandboxError>,
 ) -> Result<(), SandboxError> {
     let mut seen = 0usize;
@@ -129,7 +139,7 @@ fn walk(
     stack.sort();
     stack.dedup();
     while let Some(dir) = stack.pop() {
-        for entry in super::listing::entries(&dir)? {
+        for entry in super::listing::entries(&dir, probe)? {
             let (entry, kind) = entry?;
             seen += 1;
             if seen > limits.max_entries {
@@ -157,8 +167,16 @@ fn walk(
 /// `.git` directories and symlinks are not entered; a root inside another is walked once.
 /// Past `limits` the result is an error (the caller refuses the command).
 pub fn head_dirs(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
+    head_dirs_with(roots, limits, None)
+}
+
+pub(super) fn head_dirs_with(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
-    walk(roots, limits, |dir, entry, kind, _| {
+    walk(roots, limits, probe, |dir, entry, kind, _| {
         let name = entry.file_name();
         if !kind.is_dir()
             && name.to_string_lossy().eq_ignore_ascii_case(HEAD)

@@ -33,11 +33,14 @@ pub(in crate::engine) struct CheckedCall {
     pub(super) resets: u64,
     pub(super) parent: Option<AgentApproval>,
     pub(super) check_mode: bool,
+    pub(super) has_paths: bool,
 }
 
 impl CheckedCall {
     pub(in crate::engine) fn current(&self, policy: &PermissionPolicy) -> bool {
-        (!self.check_mode || self.mode == policy.mode())
+        let check_mode =
+            self.check_mode || (self.has_paths && policy.mode() == PermissionMode::Plan);
+        (!check_mode || self.mode == policy.mode())
             && self
                 .parent
                 .as_ref()

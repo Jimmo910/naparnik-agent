@@ -24,7 +24,7 @@
 pub mod bwrap;
 pub mod git;
 pub mod git_config;
-mod listing;
+pub mod listing;
 pub mod loader_env;
 pub mod policy;
 pub mod scan_cache;

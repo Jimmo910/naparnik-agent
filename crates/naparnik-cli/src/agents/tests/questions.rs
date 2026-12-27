@@ -127,6 +127,21 @@ async fn agents_ask_applies_to_a_waiting_command_and_read() {
 }
 
 #[tokio::test]
+async fn plan_applies_to_a_waiting_read_with_consent() {
+    let options = Options {
+        consent: Some(AgentConsent::WithoutSandbox),
+        ..asking()
+    };
+    let read = call("r1", "read_file", &json!({"path": "../outside.txt"}));
+    let change = Op::SetMode {
+        mode: PermissionMode::Plan,
+    };
+    let mut session = change_while_deciding(read, options, change).await;
+    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(statuses(&session, 0), [ToolStatus::Rejected; 2]);
+}
+
+#[tokio::test]
 async fn ask_mode_applies_to_a_waiting_read_and_server_call() {
     let read = call("r1", "read_file", &json!({"path": "../outside.txt"}));
     let server = call("s1", "mcp__web__fetch", &json!({}));

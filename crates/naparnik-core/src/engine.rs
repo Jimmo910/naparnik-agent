@@ -342,7 +342,7 @@ impl Engine {
             host,
             policy,
             config,
-            ops: ops_rx,
+            ops: closing::Ops::new(ops_rx),
             events: events_tx,
             tool_events_tx: tool_events_tx.clone(),
             tool_events: tool_events_rx,
@@ -485,7 +485,7 @@ struct State {
     host: tool_host::HostSide,
     policy: PermissionPolicy,
     config: EngineConfig,
-    ops: UnboundedReceiver<Op>,
+    ops: closing::Ops,
     events: UnboundedSender<Event>,
     /// Tools emit into this channel ([`crate::tool::ToolContext::events`]); the engine forwards
     /// the events.
