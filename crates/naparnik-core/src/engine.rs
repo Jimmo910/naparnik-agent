@@ -106,7 +106,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
-pub use attachments::{AttachmentDraft, UploadFile};
+pub use attachments::{AttachmentDraft, AttachmentSender, UploadFile};
 use client_call::{Edit, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
@@ -948,7 +948,7 @@ impl State {
                 self.while_closing(stream.next()).await
             };
             if sent.needs_echo() && !sent.confirmed_by(&item) {
-                if recover::Sent::skip_ignored(&item, &mut after_ignored) {
+                if self.skip_ignored(&item, &mut after_ignored) {
                     continue;
                 }
                 return self.unconfirmed(conversation, sent, item).await;
@@ -1288,11 +1288,12 @@ impl State {
             measured: false,
             low: None,
         });
-        if matches!(
-            answer,
-            Err(_) | Ok(Err(ApiError::Timeout { .. } | ApiError::Network { .. }))
-        ) {
-            // The server may have compacted already: refresh as after a compaction.
+        let refresh = match &answer {
+            Ok(Err(error)) => compaction_uncertain(error),
+            // Success or an interrupt after the server may already have compacted.
+            Ok(Ok(_)) | Err(_) => true,
+        };
+        if refresh {
             self.after_compaction();
         }
         let answer = answer?;
@@ -1300,7 +1301,6 @@ impl State {
             self.confirm_missing_chat(conversation, true).await?;
         }
         let status = answer?;
-        self.after_compaction();
         let status = match status {
             naparnik_api::CompactStatus::Finished => "compact_finished".to_owned(),
             naparnik_api::CompactStatus::Limited => "compact_limited".to_owned(),
@@ -1310,6 +1310,14 @@ impl State {
         self.emit(Event::Compacted { status });
         Ok(limited)
     }
+}
+
+fn compaction_uncertain(error: &ApiError) -> bool {
+    matches!(error.status(), Some(500..=599))
+        || matches!(
+            error,
+            ApiError::Timeout { .. } | ApiError::Network { .. } | ApiError::Decode { .. }
+        )
 }
 
 fn can_skip_compaction(error: &ApiError) -> bool {

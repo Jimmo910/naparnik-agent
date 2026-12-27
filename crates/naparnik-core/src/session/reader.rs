@@ -135,27 +135,15 @@ pub fn read_journal(path: &Path) -> Result<Journal, JournalError> {
         path: path.to_path_buf(),
         source,
     })?;
+    parse_journal(path, &bytes)
+}
+
+pub(super) fn parse_journal(path: &Path, bytes: &[u8]) -> Result<Journal, JournalError> {
     let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    let meta = parse_header(path, &lines)?;
     let last_non_empty = lines
         .iter()
         .rposition(|l| !l.iter().all(u8::is_ascii_whitespace));
-
-    let bad_header = |message: String| JournalError::BadHeader {
-        path: path.to_path_buf(),
-        message,
-    };
-    let meta = match lines.first().map(|l| parse_line(l)) {
-        Some(Ok(Line::Meta(meta))) => meta,
-        Some(Ok(_)) => return Err(bad_header(format!("not a {META_TYPE} line"))),
-        Some(Err(message)) => return Err(bad_header(message)),
-        None => return Err(bad_header("empty file".to_owned())),
-    };
-    if meta.version > JOURNAL_VERSION {
-        return Err(JournalError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            version: meta.version,
-        });
-    }
 
     let mut journal = Journal {
         path: path.to_path_buf(),
@@ -183,6 +171,26 @@ pub fn read_journal(path: &Path) -> Result<Journal, JournalError> {
         }
     }
     Ok(journal)
+}
+
+fn parse_header(path: &Path, lines: &[&[u8]]) -> Result<SessionMeta, JournalError> {
+    let bad_header = |message: String| JournalError::BadHeader {
+        path: path.to_path_buf(),
+        message,
+    };
+    let meta = match lines.first().map(|l| parse_line(l)) {
+        Some(Ok(Line::Meta(meta))) => meta,
+        Some(Ok(_)) => return Err(bad_header(format!("not a {META_TYPE} line"))),
+        Some(Err(message)) => return Err(bad_header(message)),
+        None => return Err(bad_header("empty file".to_owned())),
+    };
+    if meta.version > JOURNAL_VERSION {
+        return Err(JournalError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            version: meta.version,
+        });
+    }
+    Ok(meta)
 }
 
 pub(super) fn parse_line(raw: &[u8]) -> Result<Line, String> {
@@ -296,10 +304,6 @@ pub(crate) fn summarize_from<R: Read + Seek>(
         path: path.to_path_buf(),
         source,
     };
-    let bad_header = |message: String| JournalError::BadHeader {
-        path: path.to_path_buf(),
-        message,
-    };
     let head_len = len.min(SUMMARY_HEAD_BYTES);
     let mut head = Vec::new();
     reader
@@ -311,18 +315,7 @@ pub(crate) fn summarize_from<R: Read + Seek>(
     let mut lines: Vec<&[u8]> = head.split(|b| *b == b'\n').collect();
     // The last line of the part read may be cut.
     let cut = if complete { None } else { lines.pop() };
-    let meta = match lines.first().map(|l| parse_line(l)) {
-        Some(Ok(Line::Meta(meta))) => meta,
-        Some(Ok(_)) => return Err(bad_header(format!("not a {META_TYPE} line"))),
-        Some(Err(message)) => return Err(bad_header(message)),
-        None => return Err(bad_header("empty file".to_owned())),
-    };
-    if meta.version > JOURNAL_VERSION {
-        return Err(JournalError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            version: meta.version,
-        });
-    }
+    let meta = parse_header(path, &lines)?;
     // With their numbers: a rewind names a message by it ([`Journal::branch`]).
     let mut events: Vec<(usize, String)> = Vec::new();
     let mut sent = 0;

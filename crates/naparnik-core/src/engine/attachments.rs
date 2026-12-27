@@ -99,7 +99,7 @@ impl std::fmt::Debug for AttachmentDraft {
 enum Slot {
     #[default]
     Empty,
-    Pending(AttachmentDraft),
+    Pending(AttachmentDraft, Option<String>),
     Sending,
     Returned(AttachmentDraft),
 }
@@ -112,12 +112,12 @@ impl Inbox {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn begin(&self) -> Option<AttachmentDraft> {
+    fn begin(&self) -> Option<(AttachmentDraft, Option<String>)> {
         let mut slot = self.lock();
-        if matches!(*slot, Slot::Pending(_))
-            && let Slot::Pending(draft) = std::mem::replace(&mut *slot, Slot::Sending)
+        if matches!(*slot, Slot::Pending(..))
+            && let Slot::Pending(draft, typed) = std::mem::replace(&mut *slot, Slot::Sending)
         {
-            return Some(draft);
+            return Some((draft, typed));
         }
         None
     }
@@ -130,10 +130,38 @@ impl Inbox {
     }
 }
 
+/// The terminal host prepares uploads off the event loop. It never owns the event receiver.
+#[derive(Clone)]
+pub struct AttachmentSender {
+    ops: tokio::sync::mpsc::UnboundedSender<Op>,
+    attachments: Inbox,
+}
+
 impl EngineHandle {
+    pub fn attachment_sender(&self) -> AttachmentSender {
+        AttachmentSender {
+            ops: self.ops.clone(),
+            attachments: self.attachments.clone(),
+        }
+    }
+
+    pub fn submit_attachments(&self, draft: AttachmentDraft) -> Result<(), AttachmentDraft> {
+        self.attachment_sender().submit(draft, None)
+    }
+
+    pub fn take_attachment_draft(&self) -> Option<AttachmentDraft> {
+        self.attachment_sender().take()
+    }
+}
+
+impl AttachmentSender {
     /// Call only between turns, after checking the full selection and obtaining consent.
     /// A busy inbox or closed engine returns the submitted draft immediately.
-    pub fn submit_attachments(&self, mut draft: AttachmentDraft) -> Result<(), AttachmentDraft> {
+    pub fn submit(
+        &self,
+        mut draft: AttachmentDraft,
+        typed: Option<String>,
+    ) -> Result<(), AttachmentDraft> {
         let mut slot = self.attachments.lock();
         if !matches!(*slot, Slot::Empty) || self.ops.send(Op::SubmitAttachments).is_err() {
             return Err(draft);
@@ -146,12 +174,12 @@ impl EngineHandle {
                 file.owner = owner.clone();
             }
         }
-        *slot = Slot::Pending(draft);
+        *slot = Slot::Pending(draft, typed);
         Ok(())
     }
 
     /// A retry is always a new explicit submission.
-    pub fn take_attachment_draft(&self) -> Option<AttachmentDraft> {
+    pub fn take(&self) -> Option<AttachmentDraft> {
         let mut slot = self.attachments.lock();
         if matches!(*slot, Slot::Returned(_))
             && let Slot::Returned(draft) = std::mem::take(&mut *slot)
@@ -259,7 +287,8 @@ impl FileHistory {
 
 impl State {
     pub(super) async fn attachment_turn(&mut self) {
-        if let Some(draft) = self.files.inbox.begin() {
+        if let Some((draft, typed)) = self.files.inbox.begin() {
+            self.steer.typed = typed;
             let input = draft.text.clone();
             self.files.draft = Some(draft);
             self.files.uncertain = false;
@@ -268,7 +297,7 @@ impl State {
     }
 
     pub(super) fn refuse_busy_draft(&self) {
-        if let Some(draft) = self.files.inbox.begin() {
+        if let Some((draft, _)) = self.files.inbox.begin() {
             *self.files.inbox.lock() = Slot::Returned(draft);
             self.warn(text::BUSY.to_owned());
         }
