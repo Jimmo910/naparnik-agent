@@ -252,6 +252,11 @@ fn result(
         Ok(finished) => finished,
         Err(e) => return with_notice(ToolOutput::error(not_run(e)), done.notice),
     };
+    if finished.children_running {
+        ctx.emit(Event::Warning {
+            message: text::CHILDREN_RUNNING.to_owned(),
+        });
+    }
     let max = ctx.limits.max_output_chars;
     let cut = Cell::new(false);
     let body = finished.output.render_with(max, decode_output, |omitted| {

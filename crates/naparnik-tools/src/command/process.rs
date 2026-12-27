@@ -46,8 +46,7 @@ use super::output::OutputBuffer;
 pub(super) use super::powershell::powershell_args;
 use super::{git_env, go_env};
 
-/// After the shell exits: how long to wait for processes it left in the background to close the
-/// output before they are killed.
+/// How long to drain the pipe after the leader (Unix) or the whole job (Windows) exits.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// After SIGTERM: how long the tree may take to exit before SIGKILL (Unix).
 #[cfg(unix)]
@@ -111,6 +110,8 @@ pub(crate) enum Ending {
 pub(crate) struct Finished {
     pub(crate) ending: Ending,
     pub(crate) output: OutputBuffer,
+    /// The Windows shell exited but the job was still active at the deadline.
+    pub(crate) children_running: bool,
 }
 
 #[derive(Debug)]
@@ -157,15 +158,20 @@ impl Guard {
         Pid::from_raw(id).filter(|_| id > 1)
     }
 
-    /// On Windows the job may outlive the shell. Wait only for the original process.
+    /// On Windows the job may outlive the shell. Wait for the whole job.
     async fn exited(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            (&mut self.exit).await.map_err(io::Error::other)?
+            // With SIGCHLD ignored, ECHILD can mean the kernel already reaped the leader.
+            (&mut self.exit)
+                .await
+                .map_err(io::Error::other)
+                .flatten()
+                .inspect_err(|_| self.armed = false)
         }
         #[cfg(windows)]
         {
-            self.child.inner_mut().wait().await.map(|_| ())
+            self.child.wait().await.map(|_| ())
         }
     }
 
@@ -188,6 +194,16 @@ impl Guard {
     async fn reap(&mut self) -> io::Result<ExitStatus> {
         self.armed = false;
         self.child.inner_mut().wait().await
+    }
+
+    /// Closing the last handle would terminate a live job (KillOnDrop), even if we
+    /// disarmed the guard. Keep it until the last process exits or the runtime ends.
+    #[cfg(windows)]
+    fn keep_running(mut self) {
+        self.armed = false;
+        tokio::spawn(async move {
+            let _ = self.child.wait().await;
+        });
     }
 }
 
@@ -212,8 +228,8 @@ impl Drop for Guard {
 /// Receives every piece of output as it is read, in order (for live display).
 pub(crate) type OnOutput<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
 
-/// Runs the command until it exits, the timeout fires or `cancel` is triggered; in the last two
-/// cases the whole process tree is stopped and the output collected so far is returned.
+/// Stops the tree on cancellation or timeout. On Windows a `run_command` shell that already
+/// exited at the deadline leaves the rest of its job running.
 pub(crate) async fn run(
     req: Request<'_>,
     cancel: &CancellationToken,
@@ -224,6 +240,7 @@ pub(crate) async fn run(
         return Ok(Finished {
             ending: Ending::Cancelled,
             output,
+            children_running: false,
         });
     }
     let (reader, writer) = io::pipe().map_err(RunError::Pipe)?;
@@ -241,42 +258,26 @@ pub(crate) async fn run(
         .spawn(move || pump(reader, &tx))
         .map_err(RunError::Pipe)?;
 
-    let deadline = tokio::time::sleep(req.timeout);
-    tokio::pin!(deadline);
-    let mut open = true;
-    let mut timed = true;
-    let stop = loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break Some(Ending::Cancelled),
-            () = &mut deadline, if timed => {
-                if req.job.is_some_and(Job::is_background) {
-                    timed = false;
-                    continue;
-                }
-                // The command may have exited while we were displaying its last output.
-                tokio::select! {
-                    biased;
-                    status = guard.exited() => {
-                        status.map_err(RunError::Wait)?;
-                        break None;
-                    }
-                    () = std::future::ready(()) => break Some(Ending::TimedOut),
-                }
-            }
-            chunk = rx.recv(), if open => match chunk {
-                Some(chunk) => {
-                    output.push(&chunk);
-                    on_output(&chunk);
-                }
-                None => open = false,
-            },
-            status = guard.exited() => {
-                status.map_err(RunError::Wait)?;
-                break None;
-            }
+    let stop = monitor(&req, cancel, &mut guard, &mut rx, &mut output, on_output).await?;
+    #[cfg(windows)]
+    if matches!(stop, Some(Ending::TimedOut))
+        && req.job.is_some()
+        && let Some(status) = guard.child.inner_mut().try_wait().map_err(RunError::Wait)?
+    {
+        // The job may have emptied before the completion callback ran.
+        let children_running = guard.child.try_wait().map_err(RunError::Wait)?.is_none();
+        if children_running {
+            guard.keep_running();
+        } else {
+            guard.armed = false;
+            let _ = timeout(EXIT_GRACE, drain(&mut rx, &mut output, on_output)).await;
         }
-    };
+        return Ok(Finished {
+            ending: Ending::Exited(status),
+            output,
+            children_running,
+        });
+    }
 
     let ending = if let Some(reason) = stop {
         if matches!(reason, Ending::TimedOut)
@@ -296,7 +297,62 @@ pub(crate) async fn run(
         }
         Ending::Exited(guard.reap().await.map_err(RunError::Wait)?)
     };
-    Ok(Finished { ending, output })
+    Ok(Finished {
+        ending,
+        output,
+        children_running: false,
+    })
+}
+
+/// Keep one wait alive across output chunks, including while only descendants are running.
+async fn monitor(
+    req: &Request<'_>,
+    cancel: &CancellationToken,
+    guard: &mut Guard,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    output: &mut OutputBuffer,
+    on_output: OnOutput<'_>,
+) -> Result<Option<Ending>, RunError> {
+    let wait = guard.exited();
+    tokio::pin!(wait);
+    let deadline = tokio::time::sleep(req.timeout);
+    tokio::pin!(deadline);
+    let mut open = true;
+    let mut timed = true;
+    let stop = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Some(Ending::Cancelled),
+            () = &mut deadline, if timed => {
+                if req.job.is_some_and(Job::is_background) {
+                    timed = false;
+                    continue;
+                }
+                // The command may have exited while we were displaying its last output.
+                tokio::select! {
+                    biased;
+                    status = &mut wait => {
+                        status.map_err(RunError::Wait)?;
+                        break None;
+                    }
+                    () = std::future::ready(()) => break Some(Ending::TimedOut),
+                }
+            }
+            chunk = rx.recv(), if open => match chunk {
+                Some(chunk) => {
+                    output.push(&chunk);
+                    on_output(&chunk);
+                }
+                None => open = false,
+            },
+            status = &mut wait => {
+                status.map_err(RunError::Wait)?;
+                break None;
+            }
+        }
+    };
+
+    Ok(stop)
 }
 
 /// Stops the whole tree: SIGTERM to the group, SIGKILL after [`TERM_GRACE`] (Unix); terminating
@@ -333,8 +389,8 @@ async fn drain(
     }
 }
 
-/// Reads the merged output on a plain thread. It ends when every writer has closed the pipe or
-/// the receiver is gone (checked after each read).
+/// Reads the merged output on a plain thread. A surviving Windows process may keep writing
+/// after we return its shell's status. Drain those writes without retaining them.
 fn pump(mut reader: io::PipeReader, tx: &mpsc::Sender<Vec<u8>>) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
@@ -342,6 +398,8 @@ fn pump(mut reader: io::PipeReader, tx: &mpsc::Sender<Vec<u8>>) {
             Ok(0) => break,
             Ok(n) => {
                 if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    #[cfg(windows)]
+                    let _ = io::copy(&mut reader, &mut io::sink());
                     break;
                 }
             }
@@ -466,8 +524,7 @@ pub(crate) fn env_var(name: &str) -> Option<OsString> {
 /// The program to start for the first element of an argument list. On Windows (`windows`) it is
 /// looked up the way a shell does ([`resolve_windows_command`]: `eslint` is `eslint.cmd`, which
 /// Windows itself would not find); relative directories in both the command and `PATH`
-/// start at `cwd`, where the process starts. Not found, or
-/// elsewhere: as written.
+/// start at `cwd`, where the process starts. Keep that base even on a miss.
 pub(super) fn argv_program(
     program: &str,
     cwd: &Path,
@@ -492,6 +549,9 @@ pub(super) fn argv_program(
             })
         {
             return in_cwd(&found);
+        }
+        if program.contains(['/', '\\']) {
+            return in_cwd(Path::new(program));
         }
     }
     PathBuf::from(program)
@@ -594,6 +654,30 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn an_observer_error_disarms_the_guard_before_drop() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            return;
+        }
+        let command = "exit 0";
+        let req = request(Program::Shell(command));
+        let (_reader, writer) = io::pipe().unwrap();
+        let child = spawn_shell(command, &req, &writer).unwrap();
+        // Emulate automatic reaping without changing SIGCHLD for the other tests.
+        let (tx, exit) = oneshot::channel();
+        let mut guard = Guard {
+            child,
+            exit,
+            armed: true,
+        };
+        tx.send(Err(rustix::io::Errno::CHILD.into())).unwrap();
+        assert!(guard.exited().await.is_err());
+        let armed = guard.can_signal();
+        guard.reap().await.unwrap();
+        assert!(!armed);
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_exit_during_a_slow_output_callback_wins_over_the_deadline() {
         if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
@@ -663,6 +747,19 @@ mod tests {
             argv_program("eslint", cwd, false, &lookup),
             PathBuf::from("eslint")
         );
+    }
+
+    #[test]
+    fn a_missing_check_with_a_directory_stays_relative_to_the_project_on_windows() {
+        let lookup = FakeLookup {
+            path: r"C:\npm",
+            files: vec!["bin/missing.exe", "C:/npm/missing.exe"],
+        };
+        let cwd = Path::new("C:/proj");
+        for name in ["bin/missing", r"bin\missing", "bin/lint.custom"] {
+            let program = argv_program(name, cwd, true, &lookup);
+            assert_eq!(program, cwd.join(name));
+        }
     }
 
     #[test]

@@ -96,6 +96,8 @@ pub(crate) fn exit_signal_line(signal: i32) -> String {
 }
 
 pub(crate) const EXIT_UNKNOWN: &str = "exit code: unknown";
+pub(crate) const CHILDREN_RUNNING: &str = "The time limit was reached after the shell exited. \
+    Processes it started are still running. Closing Naparnik will stop them.";
 
 /// First line when the timeout fired.
 pub(crate) fn timed_out_line(secs: u64) -> String {

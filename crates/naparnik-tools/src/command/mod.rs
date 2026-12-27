@@ -235,6 +235,11 @@ fn to_output(finished: &Finished, timeout: Duration, body: &str) -> ToolOutput {
         }
     };
     match &finished.ending {
+        Ending::Exited(status) if finished.children_running => ToolOutput::ok(with_head(&format!(
+            "{}\n{}",
+            status_line(*status),
+            model_text::CHILDREN_RUNNING
+        ))),
         Ending::Exited(status) => ToolOutput::ok(with_head(&status_line(*status))),
         Ending::TimedOut => ToolOutput::timeout(with_head(&model_text::timed_out_line(
             timeout.as_secs().max(1),

@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use naparnik_core::config::{Check, CheckOrigin};
+use naparnik_core::protocol::Event;
 use naparnik_core::tool::{Tool, ToolContext, ToolOutcome, ToolRegistry};
-use naparnik_testkit::{check_console_is_left_alone, wait_until_gone};
+use naparnik_testkit::{check_console_is_left_alone, is_gone, wait_until_gone};
 use naparnik_tools::{Checks, RunCommand};
 use serde_json::json;
 
@@ -20,25 +21,58 @@ fn a_command_leaves_the_console_as_it_was() {
 }
 
 #[tokio::test]
-async fn shell_exit_ends_the_command_even_if_a_helper_keeps_the_pipe_open() {
+async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ctx = ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let mut ctx = ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    ctx.events = Some(tx);
+    // Only this helper checks the stop file. It also exits on its own if the test fails.
     let command = "$p = Start-Process powershell -NoNewWindow -PassThru \
-        -ArgumentList '-NoProfile','-Command','Start-Sleep 60'; $p.Id; exit 0";
-    let args = json!({"command": command, "timeout_sec": 20});
+        -ArgumentList '-NoProfile','-Command','Start-Sleep 5; Set-Content ready yes; \
+        for ($i=0; $i -lt 600 -and !(Test-Path stop); $i++) { Start-Sleep -Milliseconds 100 }; \
+        if (Test-Path stop) { Set-Content stopped yes }'; \
+        $p.Id; exit 7";
+    let args = json!({"command": command, "timeout_sec": 15});
     let start = Instant::now();
     let out = RunCommand.run(args, &ctx).await;
     let elapsed = start.elapsed();
+    let helper = out.text.lines().find_map(|s| s.trim().parse::<u32>().ok());
+    let gone = helper.map(is_gone).transpose();
+    std::fs::write(dir.path().join("stop"), b"stop").unwrap();
+    if let Some(pid) = helper {
+        wait_until_gone(pid).await.unwrap();
+    }
+    assert_eq!(gone.unwrap(), Some(false), "{}", out.text);
+    assert!(dir.path().join("ready").is_file());
+    assert!(dir.path().join("stopped").is_file());
+    assert!(elapsed >= Duration::from_secs(15), "{elapsed:?}");
     assert_eq!(out.status, ToolOutcome::Ok, "{elapsed:?}: {}", out.text);
-    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
-    let mut lines = out.text.lines();
-    assert_eq!(lines.next(), Some("exit code: 0"), "{}", out.text);
-    let helper = lines.next().unwrap().trim().parse::<u32>().unwrap();
-    assert!(helper > 1);
-    wait_until_gone(helper).await.unwrap();
+    assert_eq!(
+        out.text.lines().next(),
+        Some("exit code: 7"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("still running"), "{}", out.text);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(
+        |event| matches!(event, Event::Warning { message } if message.contains("ещё работают"))
+    ));
+}
+
+#[tokio::test]
+async fn the_command_waits_for_the_helper_to_finish_before_the_deadline() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let command = "Start-Process powershell -NoNewWindow \
+        -ArgumentList '-NoProfile','-Command','Start-Sleep 5; Set-Content done yes'; exit 0";
+    let text = output_of(dir.path(), command).await;
+    assert_eq!(text.trim(), "exit code: 0");
+    assert!(dir.path().join("done").is_file());
 }
 
 /// The output of `command` run by `run_command`.
