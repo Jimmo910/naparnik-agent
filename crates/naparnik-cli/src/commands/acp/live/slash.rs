@@ -60,7 +60,10 @@ impl Known {
             Event::ConversationStarted { conversation_uuid } => {
                 self.conversation = Some(conversation_uuid.clone());
             }
-            Event::ResumeFailed { .. } => self.conversation = None,
+            Event::ResumeFailed { .. } => {
+                self.conversation = None;
+                self.context_percent = None;
+            }
             Event::Compacted { .. } => self.context_percent = None,
             Event::Status {
                 context_percent, ..
@@ -90,7 +93,7 @@ impl Live {
 
     /// Sends the prompt to the model or carries out the command its first block is, if that is
     /// text: the other blocks are attached to the command.
-    pub(super) async fn input(&mut self, mut blocks: Vec<Block>, commands: &mut Commands) {
+    pub(super) async fn input(&mut self, blocks: Vec<Block>, commands: &mut Commands) {
         // A long list of a server may have come since the last time.
         self.tell_commands();
         let command = match blocks.first() {
@@ -101,9 +104,7 @@ impl Live {
             let text = self.message(blocks);
             return self.start_turn(Op::UserInput { text });
         };
-        blocks.remove(0);
-        blocks.retain(|block| !block.is_blank());
-        self.slash(command, blocks, commands).await;
+        self.slash(command, attachments(blocks), commands).await;
     }
 
     /// The command `text` is. Text that only looks like one (a path) is for the model.
@@ -271,6 +272,15 @@ impl Live {
     }
 }
 
+/// Blocks after the command. White space alone is not an attachment, but can separate two paths.
+fn attachments(mut blocks: Vec<Block>) -> Vec<Block> {
+    blocks.remove(0);
+    if blocks.iter().all(Block::is_blank) {
+        blocks.clear();
+    }
+    blocks
+}
+
 /// What of `level` the client is told of.
 fn shown(level: Level, trusted: bool) -> bool {
     trusted || level != Level::Project
@@ -323,17 +333,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compaction_clears_the_context_percentage_in_the_editor() {
+    fn compaction_and_failed_resume_clear_the_context_percentage_in_the_editor() {
         let mut known = Known::default();
-        known.observe(&Event::Status {
+        let status = Event::Status {
             context_percent: Some(85.0),
             sliding_5h_percent: None,
             weekly_percent: None,
             mode: naparnik_core::config::PermissionMode::Ask,
-        });
+        };
+        known.observe(&status);
         assert_eq!(known.context_percent, Some(85.0));
         known.observe(&Event::Compacted {
             status: "compact_finished".into(),
+        });
+        assert_eq!(known.context_percent, None);
+
+        known.observe(&status);
+        assert_eq!(known.context_percent, Some(85.0));
+        known.observe(&Event::ResumeFailed {
+            conversation_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            kind: naparnik_api::ErrorKind::NotFound,
+            message: "missing".into(),
         });
         assert_eq!(known.context_percent, None);
     }

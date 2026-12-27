@@ -399,6 +399,58 @@ async fn hooks_add_text_for_the_model() {
 }
 
 #[tokio::test]
+async fn a_long_hook_reply_is_parsed_before_its_text_is_shortened() {
+    use naparnik_core::hooks::{HookCall, HookRunner as _};
+    use naparnik_core::tool::{ToolContext, truncate_middle};
+
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let project = Project::new();
+    let ctx = ToolContext::new(project.root(), project.root());
+    let hook = hook(HookEvent::UserMessage, &["run", "reply.txt"]);
+    let hooks = Hooks::new(&[hook], HookTrust::default(), "s1");
+    // The test program prints {"text":"..."} and a newline, 12 bytes besides the text.
+    for text in ["я".repeat(70_000), "a".repeat(512_000 - 12)] {
+        project.write("reply.txt", &format!("say\n{text}\n"));
+        let answer = hooks.run(HookCall::user_message("go"), &ctx).await;
+        assert_eq!(answer.texts, [truncate_middle(&text, 4000)]);
+        assert!(answer.texts[0].chars().count() <= 4000);
+    }
+}
+
+#[tokio::test]
+async fn only_hooks_that_add_text_warn_about_oversized_stdout() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let project = Project::new();
+    // One byte over the limit for user_message, a much longer reply for after_tool.
+    project.write(
+        "message.txt",
+        &format!("say\n{}\n", "x".repeat(512_001 - 12)),
+    );
+    project.write("after.txt", &format!("say\n{}\n", "x".repeat(2_000_000)));
+    let hooks = [
+        hook(HookEvent::UserMessage, &["run", "message.txt"]),
+        guard(before(&["log", "before.log", "run", "after.txt"])),
+        hook(HookEvent::AfterTool, &["run", "after.txt"]),
+        hook(HookEvent::AfterTool, &["say", "a", "say", "b"]),
+    ];
+    let turn = project.turn(&hooks, PermissionMode::FullAuto, "ok").await;
+    assert_eq!(turn.message, "go");
+    assert_eq!(turn.result.status, ToolStatus::Ok);
+    assert!(!turn.said().contains("a hook"));
+    assert_eq!(turn.warnings.len(), 2, "{:?}", turn.warnings);
+    assert!(turn.warnings[0].contains("message.txt"));
+    assert!(turn.warnings[1].contains("after.txt"));
+    for warning in turn.warnings {
+        assert!(!warning.contains("before.log"), "{warning}");
+        assert!(warning.contains("512000"), "{warning}");
+    }
+}
+
+#[tokio::test]
 async fn the_other_events_only_inform() {
     let project = Project::new();
     let hooks = [

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use naparnik_api::{Budget, BudgetLimit, Client, ErrorKind};
+use naparnik_core::display::sanitize;
 use naparnik_core::time::local_time;
 
 use crate::context::Context;
@@ -89,7 +90,7 @@ fn limit_line_in(limit: Option<&BudgetLimit>, tz: &TimeZone) -> String {
 /// `сброс 2026-12-18 03:43`, or that there is none.
 pub fn reset_text(limit: &BudgetLimit, tz: &TimeZone) -> String {
     match limit.resets_at.as_deref() {
-        Some(at) => format!("{} {}", text::BUDGET_RESETS, local_time(at, tz)),
+        Some(at) => format!("{} {}", text::BUDGET_RESETS, sanitize(&local_time(at, tz))),
         None => text::BUDGET_NO_RESET.to_owned(),
     }
 }

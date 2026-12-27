@@ -29,7 +29,8 @@ pub trait Backend: Send + Sync {
         instruction: &str,
     ) -> Result<CompactStatus, ApiError>;
 
-    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError>;
+    /// Latest branch. A 404 here says nothing about whether the conversation exists.
+    async fn context_tokens(&self, conversation: &str) -> Result<Option<ContextTokens>, ApiError>;
 
     async fn delete_conversation(&self, conversation: &str) -> Result<(), ApiError>;
 
@@ -73,8 +74,11 @@ impl Backend for Client {
         Client::compact(self, conversation, instruction).await
     }
 
-    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError> {
-        Client::context_tokens(self, conversation, Some("latest")).await
+    async fn context_tokens(&self, conversation: &str) -> Result<Option<ContextTokens>, ApiError> {
+        match Client::context_tokens(self, conversation, None).await {
+            Err(e) if e.status() == Some(404) => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     async fn delete_conversation(&self, conversation: &str) -> Result<(), ApiError> {
