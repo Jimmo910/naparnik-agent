@@ -356,7 +356,7 @@ async fn wait_started(
 pub(super) struct Termination(Option<(watch::Receiver<i32>, Renewals)>);
 
 impl Termination {
-    fn listen(&mut self, renewals: &Renewals) {
+    pub(super) fn listen(&mut self, renewals: &Renewals) {
         let signal = signals::terminated();
         let (send, recv) = watch::channel(0);
         self.0 = Some((recv, renewals.clone()));

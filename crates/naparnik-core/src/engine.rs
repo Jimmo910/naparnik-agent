@@ -461,8 +461,8 @@ struct Run {
     call_id: String,
     tool: Arc<dyn Tool>,
     args: Value,
-    /// Read-only or [`Tool::parallel`]: runs in the concurrent batch.
-    concurrent: bool,
+    /// None for the concurrent batch (read-only or [`Tool::parallel`]).
+    ordered: Option<client_call::CheckedCall>,
     /// The user approved running it without the sandbox ([`Tool::escalation`]).
     unsandboxed: bool,
     /// The files an edit writes, for `/rewind`.
@@ -1076,7 +1076,7 @@ impl State {
         let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
             match self.plan_call(call, &ctx, stats).await? {
-                Some(Planned::Allowed(run)) if run.concurrent => parallel.push(run),
+                Some(Planned::Allowed(run)) if run.ordered.is_none() => parallel.push(run),
                 planned => in_order.extend(planned),
             }
         }

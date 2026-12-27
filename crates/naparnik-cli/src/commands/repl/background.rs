@@ -1,37 +1,68 @@
 //! Background commands in the line dialogue ([`naparnik_core::background`]).
 
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::Repl;
+use crate::commands::exec::Termination;
 use crate::context::Context;
 use crate::session::Session;
 use crate::signals;
 
-/// Ends the program after its background commands on SIGTERM and SIGHUP, whose default action would
-/// leave them running (Unix). Watches over one session, as long as it lives.
-pub(super) struct Watch(JoinHandle<()>);
+/// Watches one session for SIGTERM and SIGHUP. Replacing it on a session switch drops `cancel`.
+pub(super) struct Watch {
+    termination: Termination,
+    cancel: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
 
 impl Watch {
-    pub(super) fn over(session: &Session, ctx: &Context) -> Self {
+    pub(super) fn over(session: &Session, ctx: &Context, termination: &Termination) -> Self {
+        let mut signal = termination.clone();
+        let (cancel, done) = oneshot::channel();
+        let ops = session.handle.ops.clone();
         let background = session.background.clone();
+        let agents = session.agents.clone();
         let servers = std::sync::Arc::downgrade(&session.mcp);
+        let sandbox = session.sandbox.clone();
         let renewals = ctx.renewals.clone();
-        Self(tokio::spawn(async move {
-            let code = signals::terminated().await;
-            background.close().await;
+        let task = tokio::spawn(async move {
+            let code = tokio::select! {
+                biased;
+                code = signal.wait() => code,
+                _ = done => return,
+            };
+            // Dropping run_agent tells the agent to stop. Its task still owns a
+            // place until it finishes cleanup. All three waits share the same limit.
+            let _ = tokio::join!(
+                signals::stop_engine(&ops),
+                background.close(),
+                tokio::time::timeout(signals::STOP_TIMEOUT, agents.wait_agents()),
+            );
             // `process::exit` runs no destructors.
             if let Some(servers) = servers.upgrade() {
                 servers.kill_now();
             }
+            sandbox.close();
             crate::mcp::last_renewals(&renewals, signals::pressed(None)).await;
             std::process::exit(code);
-        }))
+        });
+        Self {
+            termination: termination.clone(),
+            cancel,
+            task,
+        }
     }
-}
 
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.0.abort();
+    pub(super) fn switch(&mut self, session: &Session, ctx: &Context) {
+        *self = Self::over(session, ctx, &self.termination);
+    }
+
+    /// EOF or an engine error can follow the signal. Let a shutdown already under way
+    /// finish cleanup and set the exit code even when the prompt has returned.
+    pub(super) async fn finish(self) {
+        drop(self.cancel);
+        let _ = self.task.await;
     }
 }
 

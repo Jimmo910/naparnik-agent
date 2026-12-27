@@ -1,5 +1,5 @@
-//! End-to-end: a background command of the line dialogue ends with the program, whichever way it
-//! ends, and `exec` has none.
+//! End-to-end: commands of the line dialogue end with the program, and `exec` has no
+//! background commands.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -187,10 +187,43 @@ fn the_end_of_the_dialogue_ends_a_background_command() {
     assert!(wait_gone(pid), "{pid} survived");
 }
 
+#[cfg(unix)]
+fn hosted_ci() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+}
+
+/// Only the unreaped child we started. A PID from command output is for observation only.
+#[cfg(unix)]
+fn terminate(child: &mut std::process::Child, signal: &str, code: i32) -> std::io::Result<()> {
+    assert!(hosted_ci());
+    assert!(child.try_wait()?.is_none());
+    let pid = child.id();
+    assert!(pid > 1);
+    let sent = Command::new("/bin/kill")
+        .args([signal, &pid.to_string()])
+        .status()?;
+    assert!(sent.success());
+    let start = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() >= Duration::from_secs(10) {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(child.wait()?.code(), Some(code), "{signal}");
+    Ok(())
+}
+
 /// The terminal window is closed, or somebody ends the program.
 #[cfg(unix)]
 #[test]
 fn a_signal_ends_a_background_command() {
+    if !hosted_ci() {
+        return;
+    }
     for (signal, code) in [("-TERM", 143), ("-HUP", 129)] {
         let tmp = tempfile::tempdir().unwrap();
         let server = MockServer::start();
@@ -204,16 +237,112 @@ fn a_signal_ends_a_background_command() {
         stdin.write_all("n\nзапусти\n".as_bytes()).unwrap();
         let pid = pid(&server);
         assert!(!is_gone(pid).unwrap());
-        let sent = Command::new("kill")
-            .args([signal, &child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
+        terminate(&mut child, signal, code).unwrap();
         assert!(wait_gone(pid), "{pid} survived {signal}");
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(code), "{signal}");
         drop(stdin);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_ends_foreground_commands_of_the_user_and_the_model() {
+    if !hosted_ci() {
+        return;
+    }
+    let command = "echo $$ > pid; sleep 60";
+    for (signal, code) in [("-TERM", 143), ("-HUP", 129)] {
+        for user in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = MockServer::start();
+            let input = if user {
+                format!("!{command}\n")
+            } else {
+                expect_create(&server);
+                let args = json!({"command": command});
+                let sse = SseBuilder::new().user_echo("u1", None);
+                expect_message(&server, None, calls(sse, "a1", "u1", "run_command", &args));
+                let closed = SseBuilder::new().tool_message(
+                    "t1",
+                    "a1",
+                    "c-a1",
+                    "run_command",
+                    "rejected",
+                    None,
+                );
+                expect_message(&server, Some("a1"), closed);
+                "запусти\n".to_owned()
+            };
+            let mut child = naparnik(&tmp, &server)
+                .args(["--no-tui", "--trust-project", "--yolo"])
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).unwrap();
+            if user {
+                // EOF immediately after the interrupted turn must not replace the signal code.
+                drop(stdin);
+            }
+            let pid = naparnik_testkit::running_pid(&tmp.path().join("project/pid"))
+                .await
+                .unwrap();
+            terminate(&mut child, signal, code).unwrap();
+            assert!(wait_gone(pid), "{pid} survived {signal}");
+            server.verify();
+        }
+    }
+}
+
+/// Leave the agent in the middle of its reply. Its DELETE starts only after shutdown
+/// and takes longer than the main engine's closing request.
+#[cfg(unix)]
+#[test]
+fn termination_waits_for_agent_cleanup() -> std::io::Result<()> {
+    if !hosted_ci() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let server = MockServer::start();
+    expect_create(&server);
+    let args = json!({"title": "Поиск", "task": "Найди файл", "role": "research"});
+    let sse = SseBuilder::new().user_echo("u1", None);
+    expect_message(&server, None, calls(sse, "a1", "u1", "run_agent", &args));
+    expect_budget(&server);
+    let id = "00000000-0000-4000-8000-000000000002";
+    let agent = path(&format!("/conversations/{id}"));
+    let created = json!({"uuid": id, "create_time": "2026-10-01T00:00:00+00:00"});
+    server.expect_request(
+        Expectation::post(&path("/conversations")).respond(MockResponse::json(200, &created)),
+    );
+    let messages = format!("{agent}/messages");
+    let held = MockResponse::sse_paused(Vec::new(), Default::default(), Vec::new());
+    server.expect_request(Expectation::post(&messages).respond(held));
+    let delay = Duration::from_millis(800);
+    server.expect_any_order(
+        Expectation::delete(&agent).respond(MockResponse::empty(204).delay(delay)),
+    );
+    let closed = SseBuilder::new().tool_message("t1", "a1", "c-a1", "run_agent", "rejected", None);
+    expect_message(&server, Some("a1"), closed);
+
+    let mut child = naparnik(&tmp, &server)
+        .args(["--no-tui", "--trust-project", "--mode", "ask"])
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"search\ny\n")?;
+    let start = Instant::now();
+    while !server.received().iter().any(|r| r.path == messages) {
+        assert!(child.try_wait()?.is_none());
+        if start.elapsed() >= Duration::from_secs(30) {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stop = Instant::now();
+    terminate(&mut child, "-TERM", 143)?;
+    assert!(stop.elapsed() >= delay);
+    server.verify();
+    Ok(())
 }
 
 #[test]

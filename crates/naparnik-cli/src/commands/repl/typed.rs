@@ -3,6 +3,7 @@
 //! after it, and nothing typed for the model answers a question. Piped input is a script: its
 //! lines are read in order, by the questions too.
 
+use std::io;
 use std::time::Duration;
 
 use naparnik_core::config::PermissionMode;
@@ -36,20 +37,47 @@ pub(super) enum Typed {
 
 /// Lines of stdin, read on a thread ahead of the questions that consume them.
 pub(super) struct Lines {
-    pub(super) rx: UnboundedReceiver<String>,
+    rx: UnboundedReceiver<io::Result<String>>,
+    failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
     /// is a script whose lines are meant in order, so it is kept.
     pub(super) drop_typeahead: bool,
 }
 
 impl Lines {
+    pub(super) fn new(rx: UnboundedReceiver<io::Result<String>>, drop_typeahead: bool) -> Self {
+        Self {
+            rx,
+            failed: None,
+            drop_typeahead,
+        }
+    }
+
+    /// A failed read acts like EOF, including while the engine is still answering.
+    /// Report the error only when the dialogue ends.
+    fn line(&mut self, read: io::Result<String>) -> Option<String> {
+        match read {
+            Ok(line) => Some(line),
+            Err(error) => {
+                self.failed = Some(error);
+                None
+            }
+        }
+    }
+
+    pub(super) fn check(&mut self) -> io::Result<()> {
+        self.failed.take().map_or(Ok(()), Err)
+    }
+
     /// Takes the lines that were read but not consumed yet: they were typed before the question
     /// was printed and meant for something else, so they must not answer it.
     /// The end of input is kept.
     pub(super) fn typeahead(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
         while self.drop_typeahead
-            && let Ok(line) = self.rx.try_recv()
+            && self.failed.is_none()
+            && let Ok(read) = self.rx.try_recv()
+            && let Some(line) = self.line(read)
         {
             lines.push(line);
         }
@@ -58,14 +86,22 @@ impl Lines {
 
     /// The next line; `None` at the end of input.
     pub(super) async fn recv(&mut self) -> Option<String> {
-        self.rx.recv().await
+        if self.failed.is_some() {
+            return None;
+        }
+        let read = self.rx.recv().await?;
+        self.line(read)
     }
 }
 
 impl Terminal {
+    pub(super) async fn read_line(&mut self, prompt: &str) -> io::Result<Read> {
+        self.read_until(prompt, None).await
+    }
+
     /// A question outside a turn: lines typed before it are dropped first. Returns a line that may
     /// be an answer ([`Self::reply`]) or an empty one.
-    pub(super) async fn ask(&mut self, prompt: &str) -> Read {
+    pub(super) async fn ask(&mut self, prompt: &str) -> io::Result<Read> {
         let dropped = self.lines.typeahead().len();
         if dropped > 0 {
             eprintln!("{} {dropped}", text::TYPEAHEAD_DROPPED);
@@ -73,13 +109,13 @@ impl Terminal {
         }
         loop {
             let asked = now();
-            let read = self.read_line(prompt).await;
+            let read = self.read_line(prompt).await?;
             let Read::Line(line) = &read else {
-                return read;
+                return Ok(read);
             };
             match self.refusal(line, now().saturating_duration_since(asked)) {
                 Some(why) => eprintln!("{why}"),
-                None => return read,
+                None => return Ok(read),
             }
         }
     }
@@ -312,7 +348,7 @@ mod tests {
     fn terminal(drop_typeahead: bool) -> Terminal {
         let (_, rx) = tokio::sync::mpsc::unbounded_channel();
         Terminal {
-            lines: Lines { rx, drop_typeahead },
+            lines: Lines::new(rx, drop_typeahead),
             interrupts: crate::signals::Interrupts::new().unwrap(),
             presses: crate::commands::repl::IdlePresses::new(),
             typed: String::new(),
@@ -345,7 +381,7 @@ mod tests {
             trust: TrustCommand::new(&ctx),
             loops: loops::scheduler(&ctx, &session),
             retention: session::start_retention(&ctx, &session),
-            _watch: background::Watch::over(&session, &ctx),
+            watch: background::Watch::over(&session, &ctx, &Default::default()),
             mode: session.mode,
             ctx,
             setup,
@@ -360,6 +396,77 @@ mod tests {
             eof: false,
             git: None,
         })
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_waits_for_turn_completion() -> anyhow::Result<()> {
+        use futures_util::FutureExt as _;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let (input, lines) = unbounded_channel();
+        repl.term.lines = Lines::new(lines, true);
+        let (ops, mut sent) = unbounded_channel();
+        let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
+        let (events, rx) = unbounded_channel();
+        repl.session.handle.events = rx;
+        events.send(Event::SessionStarted {
+            session_id: "s1".into(),
+            conversation_uuid: None,
+            cwd: repl.ctx.cwd.clone(),
+        })?;
+        input.send(Ok("go".into()))?;
+        {
+            let mut run = Box::pin(repl.run());
+            assert!(run.as_mut().now_or_never().is_none());
+            assert!(matches!(sent.try_recv()?, Op::UserInput { .. }));
+            input.send(Err(io::ErrorKind::ConnectionReset.into()))?;
+            drop(input);
+            assert!(run.as_mut().now_or_never().is_none());
+            events.send(Event::TurnCompleted {
+                last_message_uuid: Some("a1".into()),
+                denied_calls: 0,
+                executed_calls: 1,
+                stopped_by_user: false,
+            })?;
+            let error = tokio::time::timeout(Duration::from_secs(5), run)
+                .await?
+                .unwrap_err();
+            assert_eq!(
+                error.downcast::<io::Error>()?.kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        }
+        assert!(sent.is_empty());
+        assert!(repl.session.handle.events.is_empty());
+        repl.session.handle.ops = engine;
+        repl.session.close().await;
+        repl.retention.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_trust_question_reports_a_failed_read() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = crate::context::Context::fixture(
+            &tmp.path().canonicalize()?,
+            "https://example.invalid",
+            "fake-key-trust",
+        )?;
+        let mut term = terminal(false);
+        let (input, lines) = tokio::sync::mpsc::unbounded_channel();
+        term.lines = Lines::new(lines, false);
+        input.send(Err(io::ErrorKind::ConnectionReset.into()))?;
+        drop(input);
+        let error = super::super::ask_trust(&mut ctx, &mut term)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<io::Error>()?.kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        Ok(())
     }
 
     #[tokio::test]
