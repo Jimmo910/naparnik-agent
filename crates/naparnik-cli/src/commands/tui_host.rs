@@ -855,6 +855,7 @@ mod tests {
         let mut removed = false;
         loop {
             match tokio::time::timeout(limit, next()).await.unwrap() {
+                HostReply::Text(list) => assert!(list.contains("Серверы MCP"), "{list}"),
                 HostReply::SignOutEnded {
                     server,
                     end: Ok(text),
