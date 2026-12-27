@@ -9,6 +9,7 @@
 mod apply;
 mod host;
 mod job;
+mod last_budget;
 mod model_text;
 mod references;
 mod role;

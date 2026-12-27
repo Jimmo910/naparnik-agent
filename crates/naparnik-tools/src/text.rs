@@ -125,6 +125,9 @@ pub(crate) fn pdf_no_text(path: &str, from: usize, to: usize, total: usize) -> S
     format!("{pages} из {total} нет текста (похоже на скан), картинки не распознаются: {path}")
 }
 
+pub(crate) const CHILDREN_RUNNING: &str = "Время ожидания истекло. Оболочка завершилась, \
+    запущенные ею программы ещё работают. При выходе из Напарника они остановятся.";
+
 // ---- Background commands ------------------------------------------------------------------------
 
 /// In the question about a command.
