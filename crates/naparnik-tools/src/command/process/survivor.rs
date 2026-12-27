@@ -1,37 +1,45 @@
 //! A Windows command whose shell exited while the rest of the job is still running.
 
-use naparnik_core::{protocol::Event, tool::ToolContext};
+use naparnik_core::{protocol::Event, sandbox::CommandWatch, tool::ToolContext};
 use tokio::sync::mpsc;
 
-use super::{Guard, OnOutput, OutputBuffer};
+use super::{Finished, Guard, OnOutput, OutputBuffer};
 
-impl Guard {
-    /// Closing the last handle would terminate a live job (KillOnDrop), even if we
-    /// disarmed the guard. Keep it until the last process exits or the runtime ends.
-    pub(super) fn keep_running(mut self, ctx: Option<&ToolContext>) {
-        self.armed = false;
-        // Join the current snapshot before the foreground watch finishes. The
-        // background flag alone marks concurrent changes but takes no final snapshot.
-        let watches = ctx.map(|ctx| {
-            (
-                ctx.sandbox.background_starts(),
-                ctx.sandbox.command_starts(),
-            )
-        });
-        let events = ctx
-            .and_then(|ctx| ctx.events.as_ref())
-            .map(|tx| tx.downgrade());
+pub(super) struct Survivor {
+    guard: Guard,
+    watch: Option<CommandWatch>,
+}
+
+impl Survivor {
+    /// Join the current snapshot before the foreground watch finishes.
+    pub(super) fn new(guard: Guard, ctx: Option<&ToolContext>) -> Self {
+        let watch = ctx.map(|ctx| ctx.sandbox.command_starts());
+        Self { guard, watch }
+    }
+}
+
+impl Finished {
+    /// After the shell's changes have been checked, mark the remaining work as
+    /// background and keep the job handle until the last process exits (KillOnDrop).
+    pub(in crate::command) fn keep_running(mut self, ctx: &ToolContext) -> Self {
+        let Some(Survivor { mut guard, watch }) = self.survivor.take() else {
+            return self;
+        };
+        guard.armed = false;
+        let running = watch.as_ref().map(|_| ctx.sandbox.background_starts());
+        let events = ctx.events.as_ref().map(|tx| tx.downgrade());
         tokio::spawn(async move {
-            let _ = self.child.wait().await;
-            if let Some((_running, watch)) = watches
-                && let Some(notice) = watch.finish()
+            let _ = guard.child.wait().await;
+            if let Some(notice) = watch.and_then(CommandWatch::finish)
                 && let Some(tx) = events.and_then(|tx| tx.upgrade())
             {
                 let _ = tx.send(Event::Warning {
                     message: notice.screen,
                 });
             }
+            drop(running);
         });
+        self
     }
 }
 

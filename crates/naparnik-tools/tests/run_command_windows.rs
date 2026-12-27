@@ -89,7 +89,8 @@ async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     ctx.events = Some(tx);
     // Only this helper checks the stop file. It also exits on its own if the test fails.
-    let command = "$p = Start-Process powershell -NoNewWindow -PassThru \
+    let command = "Copy-Item sample .git/config.worktree; \
+        $p = Start-Process powershell -NoNewWindow -PassThru \
         -ArgumentList '-NoProfile','-Command','Start-Sleep 5; Set-Content ready yes; \
         for ($i=0; $i -lt 600 -and !(Test-Path stop); $i++) { Start-Sleep -Milliseconds 100 }; \
         if (Test-Path stop) { Copy-Item sample .git/config.worktree; Set-Content stopped yes }'; \
@@ -98,6 +99,10 @@ async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
     let start = Instant::now();
     let out = RunCommand.run(args, &ctx).await;
     let elapsed = start.elapsed();
+    // The helper writes the same name only after it sees the stop file.
+    let git = dir.path().join(".git");
+    let renamed = !git.join("config.worktree").exists()
+        && git.join("config.worktree.naparnik-blocked").is_file();
     // Give the task holding the job time to run before checking the helper.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let helper = out.text.lines().find_map(|s| s.trim().parse::<u32>().ok());
@@ -107,6 +112,7 @@ async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
         wait_until_gone(pid).await.unwrap();
     }
     assert_eq!(gone.unwrap(), Some(false), "{}", out.text);
+    assert!(renamed, "{}", out.text);
     assert!(dir.path().join("ready").is_file());
     assert!(dir.path().join("stopped").is_file());
     assert!(elapsed >= Duration::from_secs(15), "{elapsed:?}");
@@ -132,7 +138,7 @@ async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
     })
     .await
     .unwrap();
-    assert!(dir.path().join(".git/config.worktree").is_file());
+    assert!(git.join("config.worktree").is_file());
 }
 
 #[tokio::test]

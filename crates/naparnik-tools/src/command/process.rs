@@ -114,12 +114,13 @@ pub(crate) enum Ending {
     Cancelled,
 }
 
-#[derive(Debug)]
 pub(crate) struct Finished {
     pub(crate) ending: Ending,
     pub(crate) output: OutputBuffer,
     /// The Windows shell exited but the job was still active at the deadline.
     pub(crate) children_running: bool,
+    #[cfg(windows)]
+    survivor: Option<survivor::Survivor>,
 }
 
 #[derive(Debug)]
@@ -239,6 +240,8 @@ pub(crate) async fn run(
             ending: Ending::Cancelled,
             output,
             children_running: false,
+            #[cfg(windows)]
+            survivor: None,
         });
     }
     let (reader, writer) = io::pipe().map_err(RunError::Pipe)?;
@@ -264,17 +267,20 @@ pub(crate) async fn run(
     {
         // The job may have emptied before the completion callback ran.
         let children_running = guard.child.try_wait().map_err(RunError::Wait)?.is_none();
-        if children_running {
-            guard.keep_running(req.watch);
+        let survivor = if children_running {
+            let survivor = survivor::Survivor::new(guard, req.watch);
             survivor::drain_queued(&mut rx, &mut output, on_output);
+            Some(survivor)
         } else {
             guard.armed = false;
             let _ = timeout(EXIT_GRACE, drain(&mut rx, &mut output, on_output)).await;
-        }
+            None
+        };
         return Ok(Finished {
             ending: Ending::Exited(status),
             output,
             children_running,
+            survivor,
         });
     }
 
@@ -300,6 +306,8 @@ pub(crate) async fn run(
         ending,
         output,
         children_running: false,
+        #[cfg(windows)]
+        survivor: None,
     })
 }
 

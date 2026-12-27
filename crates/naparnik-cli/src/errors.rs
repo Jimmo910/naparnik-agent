@@ -158,11 +158,9 @@ mod tests {
         let tariff = shown(402, br#"{"error":"x","error_type":"no_active_tariff"}"#);
         assert!(tariff.contains("нет активной опции"), "{tariff}");
         assert!(
-            tariff.contains("Привяжите ключ API к опции тарифа"),
+            tariff.ends_with("Проверьте тариф сервиса 1С:Напарник на code.1c.ai/tokens."),
             "{tariff}"
         );
-        assert!(tariff.contains("1С:Напарник"), "{tariff}");
-        assert!(tariff.contains("code.1c.ai/tokens"), "{tariff}");
         let slow = shown(429, br#"{"error":"x","error_type":"rate_limit_exceeded"}"#);
         assert!(slow.contains("HTTP 429"), "{slow}");
         assert!(slow.contains(text::RATE_LIMITED_HINT), "{slow}");
