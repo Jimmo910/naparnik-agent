@@ -149,7 +149,7 @@ async fn a_hanging_budget_delays_turn_completed_by_the_timeout_only() {
 }
 
 #[tokio::test]
-async fn interrupt_during_the_budget_fetch_completes_the_turn_at_once() {
+async fn interrupt_during_the_budget_fetch_stops_the_turn_at_once() {
     let script = ScriptedBackend::new();
     script
         .expect_create("conv-1")
@@ -165,13 +165,13 @@ async fn interrupt_during_the_budget_fetch_completes_the_turn_at_once() {
     let events = h.turn().await;
     assert!(asked.elapsed() < QUICK, "{:?}", asked.elapsed());
     assert!(
-        matches!(events.last(), Some(Event::TurnCompleted { .. })),
+        matches!(events.last(), Some(Event::TurnInterrupted)),
         "{events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, Event::Budget { .. } | Event::TurnInterrupted)),
+            .any(|e| matches!(e, Event::Budget { .. } | Event::TurnCompleted { .. })),
         "{events:?}"
     );
     h.finish().await;

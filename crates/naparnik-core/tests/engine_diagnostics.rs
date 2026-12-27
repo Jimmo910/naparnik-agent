@@ -540,9 +540,9 @@ async fn a_moved_message_that_is_stopped_too_is_a_warning_without_a_look() {
     h.finish().await;
 }
 
-/// Esc while the program looks at the conversation: the answer has ended already.
+/// The answer is on screen, but Esc during the lookup must still stop the turn.
 #[tokio::test]
-async fn an_interrupt_of_the_look_does_not_interrupt_a_finished_answer() {
+async fn an_interrupt_of_the_look_stops_the_turn_after_a_finished_answer() {
     let tmp = tempfile::tempdir().unwrap();
     let script = ScriptedBackend::new();
     script
@@ -556,7 +556,8 @@ async fn an_interrupt_of_the_look_does_not_interrupt_a_finished_answer() {
     h.input("два");
     interrupt_the_look(&h).await;
     let events = h.turn().await;
-    assert!(completed(&events), "{events:?}");
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, Event::Budget { .. })));
     assert_eq!(warnings(&events).len(), 1, "{events:?}");
     h.finish().await;
 }

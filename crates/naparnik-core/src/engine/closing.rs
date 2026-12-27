@@ -1,7 +1,7 @@
 //! The turn without tools ([`crate::protocol::Op::Conclude`]): an agent asked to finish answers
 //! with what it has. Also the closing of calls that get no answer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -14,26 +14,52 @@ use crate::model_text;
 use crate::preamble::compose_user_message;
 use crate::protocol::{CallStatus, Event, ToolKind};
 use crate::refusal::Note;
+use crate::tool::ToolOutput;
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
 
-/// Calls of this answer whose execution or approval send actually began. The futures
-/// share the set so a queued call is marked only when first polled, even in a batch.
+/// The futures of one answer share this state so a queued call is marked only
+/// when first polled, even in a batch.
 #[derive(Clone, Default)]
-pub(super) struct Started(Arc<Mutex<HashSet<String>>>);
+pub(super) struct Started(Arc<Mutex<Calls>>);
+
+#[derive(Default)]
+struct Calls {
+    /// Calls whose execution or approval send actually began.
+    ids: HashSet<String>,
+    /// Completed tools whose after_tool hooks have yet to return.
+    in_hooks: HashMap<String, ToolOutput>,
+}
 
 impl Started {
-    fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
+    fn calls(&self) -> MutexGuard<'_, Calls> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn clear(&self) {
-        self.ids().clear();
+        *self.calls() = Calls::default();
     }
 
     pub(super) fn record(&self, id: &str) {
-        self.ids().insert(id.to_owned());
+        self.calls().ids.insert(id.to_owned());
+    }
+
+    /// Dropping the hook leaves the original result for the closing message.
+    /// Inline skill calls have no id and no pending message.
+    pub(super) async fn during_hook<F: Future>(
+        &self,
+        id: Option<&str>,
+        output: &ToolOutput,
+        hook: F,
+    ) -> F::Output {
+        let Some(id) = id else {
+            return hook.await;
+        };
+        self.calls().in_hooks.insert(id.to_owned(), output.clone());
+        let answer = hook.await;
+        self.calls().in_hooks.remove(id);
+        answer
     }
 
     pub(super) async fn sending<F: Future>(self, message: &OutgoingMessage, send: F) -> F::Output {
@@ -58,6 +84,22 @@ fn close_timeout(note: Note) -> Duration {
 }
 
 impl State {
+    /// The answer is complete, but the user can still stop the next automatic turn.
+    pub(super) async fn complete_turn(&mut self, stats: &TurnStats, interrupted: bool) {
+        let interrupted = interrupted || self.emit_budget().await.is_err();
+        self.emit_status();
+        if interrupted {
+            self.emit(Event::TurnInterrupted);
+        } else {
+            self.emit(Event::TurnCompleted {
+                last_message_uuid: self.leaf.clone(),
+                denied_calls: stats.denied,
+                executed_calls: stats.executed,
+                stopped_by_user: stats.stopped,
+            });
+        }
+    }
+
     /// Keep the closing request uninterruptible, but still forward the result of a tool
     /// that outlived its turn. The front end can leave before the network deadline.
     pub(super) async fn while_closing<F: Future>(&mut self, request: F) -> F::Output {
@@ -134,12 +176,19 @@ impl State {
     fn closing_note(&mut self, id: &str, note: Note) -> Note {
         let note = self.host.closing_note(id, note);
         if note == Note::Interrupted {
-            if !self.started.ids().contains(id) {
+            if !self.started.calls().ids.contains(id) {
                 return Note::NotStarted;
             }
             self.mark_uncertain(id);
         }
         note
+    }
+
+    pub(super) fn finish_interrupted_hooks(&mut self, stats: &mut TurnStats) {
+        let outputs = std::mem::take(&mut self.started.calls().in_hooks);
+        for (id, output) in outputs {
+            self.finish_run(&id, output, stats);
+        }
     }
 
     fn mark_uncertain(&mut self, id: &str) {

@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use common::{Harness, Log, ROOT, budget, config, policy};
-use naparnik_core::config::PermissionMode;
+use naparnik_core::config::{HookEvent, PermissionMode};
 use naparnik_core::engine::{SkillToolCall, SkillToolResults};
+use naparnik_core::hooks::{HookAnswer, HookCall, HookRunner};
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{Event, Op, Risk};
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
@@ -103,6 +104,46 @@ fn read(path: &str) -> SkillToolCall {
 
 fn refused(results: &SkillToolResults, i: usize) -> bool {
     results.results[i].contains("was not run") && results.results[i].contains("read_file")
+}
+
+struct WarningHook;
+
+#[async_trait]
+impl HookRunner for WarningHook {
+    fn wants(&self, event: HookEvent, _: Option<&str>) -> bool {
+        event == HookEvent::AfterTool
+    }
+
+    async fn run(&self, _: HookCall, ctx: &ToolContext) -> HookAnswer {
+        ctx.emit(Event::ToolOutputDelta {
+            call_id: "c1".into(),
+            text: "progress".into(),
+        });
+        ctx.emit(Event::Warning {
+            message: "hook failed".into(),
+        });
+        HookAnswer::default()
+    }
+}
+
+#[tokio::test]
+async fn a_skill_returns_after_tool_warnings_without_live_output() {
+    let mut config = config();
+    config.hooks = Some(Arc::new(WarningHook));
+    let mut h = Harness::start(
+        ScriptedBackend::new(),
+        tools(&Log::default()),
+        policy(PermissionMode::Ask),
+        config,
+    )
+    .await;
+    let path = format!("{ROOT}/a.txt");
+    let out = h.engine.skill_tools.run(vec![read(&path)]).await;
+    assert_eq!(out.results, [format!("text of {path}")]);
+    assert_eq!(out.warnings, ["hook failed"]);
+    h.send(Op::Shutdown);
+    h.engine.task.await.unwrap();
+    assert!(h.engine.events.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]

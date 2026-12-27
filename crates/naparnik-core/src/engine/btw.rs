@@ -79,9 +79,9 @@ impl State {
         self.show(Event::Notice {
             message: text::NOT_KEPT.to_owned(),
         });
-        self.emit_budget().await;
+        let result = self.emit_budget().await;
         self.emit_status();
-        Ok(())
+        result
     }
 
     /// Unlike [`State::exchange`] it changes nothing of the conversation's state.

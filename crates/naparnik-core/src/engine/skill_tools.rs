@@ -137,8 +137,9 @@ impl State {
         cancel: CancellationToken,
     ) -> SkillToolResults {
         let mut ctx = self.tool_context(cancel);
-        // No live output: these calls have no `ToolCallStarted` the front end could attach it to.
-        ctx.events = None;
+        // Only warnings reach the user. Live output has no ToolCallStarted to attach it to.
+        let (events, mut received) = mpsc::unbounded_channel();
+        ctx.events = Some(events);
         let mut out = SkillToolResults::default();
         for call in calls {
             let tool = self.tools.get(&call.tool).filter(|tool| {
@@ -169,6 +170,11 @@ impl State {
                 Some(tool) => {
                     let tool = self.hooked(&call.tool, tool);
                     let output = tool.run(call.arguments, &ctx).await;
+                    while let Ok(event) = received.try_recv() {
+                        if let Event::Warning { message } = event {
+                            out.warnings.push(message);
+                        }
+                    }
                     let limit = self.config.limits.max_output_chars;
                     out.results.push(truncate_for_both(&output.text, limit).0);
                 }
