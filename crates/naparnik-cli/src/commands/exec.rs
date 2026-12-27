@@ -166,7 +166,7 @@ async fn drive(
     let retention = session::start_retention(ctx, session);
     let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
     let started = tokio::select! {
-        started = startup(session, &mut out, &mut prompt, ctx, opts) => started,
+        started = startup(session, &mut out, &mut prompt, opts) => started,
         () = interrupts.next() => exit_now(leave, interrupts).await,
     };
     if let Err(message) = started.inspect_err(|_| {
@@ -280,7 +280,6 @@ async fn startup(
     session: &mut Session,
     out: &mut Output,
     prompt: &mut Prompt,
-    ctx: &Context,
     opts: &ExecArgs,
 ) -> anyhow::Result<Result<(), String>> {
     if let Err(message) = wait_started(session, out).await? {
@@ -312,11 +311,24 @@ async fn startup(
                 let policy = session.handle.policy.borrow().clone();
                 let mut uploads = session.uploads.lock().await;
                 let task = std::mem::take(&mut prompt.text);
+                let launch = std::env::current_dir()?;
                 match uploads
-                    .prepare_exec(&ctx.cwd, &opts.attach, task, &policy)
+                    .prepare_exec(&launch, &opts.attach, task, &policy)
                     .await
                 {
-                    Ok(draft) => prompt.draft = Some(draft),
+                    Ok(draft) => {
+                        for (path, file) in opts.attach.iter().zip(&draft.files) {
+                            eprintln!(
+                                "{}",
+                                text::selected(
+                                    path.is_relative(),
+                                    file.filename(),
+                                    file.size_bytes()
+                                )
+                            );
+                        }
+                        prompt.draft = Some(draft);
+                    }
                     Err(message) => return Ok(Err(message)),
                 }
             }

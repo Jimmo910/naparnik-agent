@@ -33,6 +33,38 @@ fn upload(server: &MockServer, id: &str, status: &str) {
 }
 
 #[test]
+fn relative_attachments_follow_the_launch_folder_across_cwd_and_resume() {
+    for resume in [false, true] {
+        let (sb, server) = setup();
+        let project = sb.tmp.path().join("project");
+        let launch = project.join("launch-only");
+        std::fs::create_dir(&launch).unwrap();
+        std::fs::write(launch.join("chart.png"), PNG).unwrap();
+        let mut other = PNG.to_vec();
+        other.push(1);
+        std::fs::write(project.join("chart.png"), other).unwrap();
+        let mut cmd = sb.command(Some(&server.url()), true);
+        cmd.current_dir(&launch).arg("exec");
+        if resume {
+            exec_once(&sb, &server, &[], false);
+            expect_conversation_exists(&server);
+            cmd.arg("--resume").arg(session_id_of(&journals(&sb)[0]));
+        } else {
+            cmd.args(["--cwd", ".."]);
+        }
+        let result = run(cmd, &["--attach", "chart.png", "Сравни"]);
+        assert_eq!(result.code, Some(1), "{}", result.stderr);
+        assert!(
+            result.stderr.contains("chart.png · 29 байт"),
+            "{}",
+            result.stderr
+        );
+        assert!(!result.stderr.contains("launch-only"));
+        server.verify();
+    }
+}
+
+#[test]
 fn exec_attaches_only_explicit_files_and_keeps_stdout_clean() {
     for json in [false, true] {
         let (sb, server) = setup();
@@ -57,6 +89,11 @@ fn exec_attaches_only_explicit_files_and_keeps_stdout_clean() {
         let r = run_with_stdin(sb.command(Some(&server.url()), true), &args, "Сравни");
         assert_eq!(r.code, Some(0), "{}", r.stderr);
         assert!(r.stderr.contains("Загрузка 2 из 2"), "{}", r.stderr);
+        assert!(
+            r.stderr.contains("Каталог запуска · form.pdf · 26 Б"),
+            "{}",
+            r.stderr
+        );
         if json {
             let events: Vec<Value> = r
                 .stdout

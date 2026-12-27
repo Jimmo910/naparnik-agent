@@ -1,5 +1,14 @@
 //! Messages specific to `naparnik exec`.
 
+pub(super) fn selected(relative: bool, name: &str, bytes: u64) -> String {
+    let source = if relative {
+        "Каталог запуска"
+    } else {
+        "Абсолютный путь"
+    };
+    format!("{source} · {name} · {bytes} Б")
+}
+
 pub(super) const EXEC_STDIN_NOT_UTF8: &str = "текст задачи из stdin не в UTF-8; передайте его в UTF-8 (в PowerShell: $OutputEncoding = [Text.Encoding]::UTF8)";
 pub(super) const EXEC_EMPTY_PROMPT: &str = "пустой текст задачи";
 
