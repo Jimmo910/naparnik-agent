@@ -5,7 +5,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::key::ApiKey;
-use crate::text;
+use crate::{AttachmentStatus, text};
 
 /// Which wait ran out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,51 @@ pub enum ApiError {
     /// A timeout ran out.
     #[error("{}: {kind}", text::TIMEOUT_ERROR)]
     Timeout { kind: TimeoutKind },
+    /// A file-specific HTTP or stream error, with the original error intact.
+    #[error("{source}")]
+    Attachment {
+        details: AttachmentFailure,
+        #[source]
+        source: Box<ApiError>,
+    },
+    #[error("{}", text::CANCELLED)]
+    Cancelled,
+    #[error("{}", text::INVALID_FILENAME)]
+    InvalidFilename,
+    #[error("{}", text::FILE_TOO_LARGE)]
+    FileTooLarge,
+    #[error("{}", text::FILE_SIZE_MISMATCH)]
+    FileSizeMismatch,
+}
+
+/// The structured part of the two object-valued attachment errors.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AttachmentFailure {
+    pub attachment_uuid: String,
+    pub status: AttachmentStatus,
+}
+
+/// File-specific actions are distinct from the general categories in [`ErrorKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentErrorCode {
+    NotReady,
+    ProcessingFailed,
+    TooManyAttachments,
+    FileTooLarge,
+    UnsupportedMediaType,
+}
+
+impl AttachmentErrorCode {
+    fn parse(code: &str) -> Option<Self> {
+        Some(match code {
+            "attachment_not_ready" => Self::NotReady,
+            "attachment_processing_failed" => Self::ProcessingFailed,
+            "too_many_attachments" => Self::TooManyAttachments,
+            "file_too_large" => Self::FileTooLarge,
+            "unsupported_media_type" => Self::UnsupportedMediaType,
+            _ => return None,
+        })
+    }
 }
 
 fn type_suffix(error_type: &Option<String>) -> String {
@@ -109,6 +154,15 @@ pub enum ErrorKind {
 impl ErrorKind {
     /// Maps the server's `error_type` code; `None` for codes this client does not know.
     pub fn from_error_type(error_type: &str) -> Option<Self> {
+        if let Some(code) = AttachmentErrorCode::parse(error_type) {
+            return Some(match code {
+                AttachmentErrorCode::TooManyAttachments | AttachmentErrorCode::ProcessingFailed => {
+                    Self::Validation
+                }
+                // In particular, a pending file must not trigger the generic 409 retry.
+                _ => Self::Other,
+            });
+        }
         Some(match error_type {
             "no_token" | "invalid_token" | "token_not_found" => Self::Unauthorized,
             "budget_exceeded" => Self::BudgetExceeded,
@@ -158,6 +212,11 @@ impl ApiError {
             Self::Network { .. } => ErrorKind::Network,
             Self::Decode { .. } => ErrorKind::Decode,
             Self::Timeout { .. } => ErrorKind::Timeout,
+            Self::Attachment { source, .. } => source.kind(),
+            Self::Cancelled => ErrorKind::Other,
+            Self::InvalidFilename | Self::FileTooLarge | Self::FileSizeMismatch => {
+                ErrorKind::Validation
+            }
         }
     }
 
@@ -165,6 +224,7 @@ impl ApiError {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Http { status, .. } => Some(*status),
+            Self::Attachment { source, .. } => source.status(),
             _ => None,
         }
     }
@@ -175,28 +235,58 @@ impl ApiError {
             Self::Http { error_type, .. } | Self::Stream { error_type, .. } => {
                 error_type.as_deref()
             }
+            Self::Attachment { source, .. } => source.error_type(),
             _ => None,
         }
     }
 
+    pub fn attachment_code(&self) -> Option<AttachmentErrorCode> {
+        if matches!(self, Self::FileTooLarge) {
+            return Some(AttachmentErrorCode::FileTooLarge);
+        }
+        AttachmentErrorCode::parse(self.error_type()?)
+    }
+
+    pub fn attachment(&self) -> Option<&AttachmentFailure> {
+        match self {
+            Self::Attachment { details, .. } => Some(details),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_attachment(self, value: Option<&Value>) -> Self {
+        if matches!(
+            self.attachment_code(),
+            Some(AttachmentErrorCode::NotReady | AttachmentErrorCode::ProcessingFailed)
+        ) && let Some(value) = value
+            && let Ok(details) = serde::Deserialize::deserialize(value)
+        {
+            return Self::Attachment {
+                details,
+                source: Box::new(self),
+            };
+        }
+        self
+    }
+
     /// Builds an [`ApiError::Http`] from a status and an error body
-    /// `{"error": string | object | list, "error_type": "..."}`; a non-JSON body is kept as text.
+    /// `{"error": string | object | list, "error_type": "..."}`. Never echo a raw 422 body.
     pub fn from_http_body(status: u16, body: &[u8]) -> Self {
         Self::http_body(status, body, None)
     }
 
     pub(crate) fn http_body(status: u16, body: &[u8], key: Option<&ApiKey>) -> Self {
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body)
-            && (map.contains_key("error") || map.contains_key("error_type"))
-        {
+        let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let detail = parsed.get("error").or_else(|| parsed.get("detail"));
+        let code = parsed.get("error_type").and_then(Value::as_str);
+        if status == 422 || detail.is_some() || code.is_some() {
+            let value = detail.or_else(|| parsed.is_array().then_some(&parsed));
             let error = Self::Http {
                 status,
-                error_type: map
-                    .get("error_type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                message: render_error_value(map.get("error").unwrap_or(&Value::Null)),
-            };
+                error_type: code.map(str::to_owned),
+                message: render_detail(value.unwrap_or(&Value::Null), status == 422),
+            }
+            .with_attachment(value);
             return match key {
                 Some(key) => error.redact(key),
                 None => error,
@@ -221,8 +311,13 @@ impl ApiError {
     }
 
     pub(crate) fn redact(mut self, key: &ApiKey) -> Self {
+        self.hide_key(key);
+        self
+    }
+
+    fn hide_key(&mut self, key: &ApiKey) {
         let hide = |s: &mut String| *s = s.replace(key.expose_secret(), "***");
-        match &mut self {
+        match self {
             Self::Http {
                 error_type,
                 message,
@@ -238,9 +333,19 @@ impl ApiError {
                 hide(message);
             }
             Self::Decode { message } | Self::Network { message } => hide(message),
-            Self::Timeout { .. } => {}
+            Self::Attachment { source, details } => {
+                source.hide_key(key);
+                hide(&mut details.attachment_uuid);
+                if let AttachmentStatus::Unknown(value) = &mut details.status {
+                    hide(value);
+                }
+            }
+            Self::Timeout { .. }
+            | Self::Cancelled
+            | Self::InvalidFilename
+            | Self::FileTooLarge
+            | Self::FileSizeMismatch => {}
         }
-        self
     }
 
     /// Builds an [`ApiError::Stream`] from the fields of an in-stream error packet.
@@ -249,6 +354,7 @@ impl ApiError {
             error_type: error_type.map(str::to_owned),
             message: render_error_value(error),
         }
+        .with_attachment(Some(error))
     }
 }
 
@@ -256,8 +362,12 @@ impl ApiError {
 ///
 /// A string stays as is. A 422 list of `{type, loc, msg, input}` becomes
 /// `"body.tools.0.name: String should match ..."` items joined with `"; "`.
-/// An object uses its `message`/`msg`/`detail` string if present, else compact JSON.
+/// Validation items never include the request body (`input`) or the validator's context (`ctx`).
 pub fn render_error_value(error: &Value) -> String {
+    render_detail(error, false)
+}
+
+fn render_detail(error: &Value, validation: bool) -> String {
     match error {
         Value::Null => text::NO_DETAILS.to_owned(),
         Value::String(s) => s.clone(),
@@ -269,11 +379,20 @@ pub fn render_error_value(error: &Value) -> String {
                 parts.join("; ")
             }
         }
-        Value::Object(map) => ["message", "msg", "detail"]
-            .iter()
-            .find_map(|k| map.get(*k).and_then(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| error.to_string()),
+        Value::Object(map) => {
+            if let Some(message) = ["message", "msg"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str))
+            {
+                message.to_owned()
+            } else if let Some(detail) = map.get("detail") {
+                render_detail(detail, true)
+            } else if validation || map.contains_key("input") || map.contains_key("ctx") {
+                text::NO_DETAILS.to_owned()
+            } else {
+                error.to_string()
+            }
+        }
         other => other.to_string(),
     }
 }
@@ -283,9 +402,10 @@ fn render_validation_item(item: &Value) -> String {
     let loc = item.get("loc").and_then(Value::as_array).map(|parts| {
         parts
             .iter()
-            .map(|p| match p {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
+            .filter_map(|p| match p {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
             })
             .collect::<Vec<_>>()
             .join(".")
@@ -293,10 +413,7 @@ fn render_validation_item(item: &Value) -> String {
     match (loc, msg) {
         (Some(loc), Some(msg)) if !loc.is_empty() => format!("{loc}: {msg}"),
         (_, Some(msg)) => msg.to_owned(),
-        _ => match item {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        },
+        _ => render_detail(item, true),
     }
 }
 
@@ -336,6 +453,18 @@ mod tests {
             assert_eq!(ErrorKind::from_error_type(code), Some(kind), "{code}");
         }
         assert_eq!(ErrorKind::from_error_type("something_new"), None);
+    }
+
+    #[test]
+    fn pending_file_is_not_a_concurrent_generation() {
+        let error = ApiError::from_http_body(
+            409,
+            br#"{"error_type":"attachment_not_ready","error":{"message":"pending",
+                 "attachment_uuid":"00000000-0000-4000-8000-000000000010","status":"uploaded"}}"#,
+        );
+        assert_ne!(error.kind(), ErrorKind::Conflict);
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.error_type(), Some("attachment_not_ready"));
     }
 
     #[test]

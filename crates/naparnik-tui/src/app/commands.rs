@@ -143,10 +143,10 @@ impl App {
         }
     }
 
-    /// Commands for a running turn too: `/trust` changes nothing in the running session, `/agents`,
-    /// `/finish`, `/ps`, `/goal` and `/goal stop` are about what may be running now. All others wait
-    /// in the queue, `/agents run` as the message it stands for. The same while the message of a command
-    /// is being prepared ([`Self::is_occupied`]).
+    /// `/mode` changes permissions for running agents too. `/trust` changes nothing in this session.
+    /// `/agents`, `/finish`, `/ps`, `/goal` and `/goal stop` concern what may be running now.
+    /// Other commands wait in the queue, `/agents run` as a message. The same applies while the
+    /// message of a command is being prepared ([`Self::is_occupied`]).
     pub(super) fn works_in_turn(&self, message: &str) -> bool {
         let command = self.parse(message);
         let waits = match &command {
@@ -159,6 +159,7 @@ impl App {
                 command,
                 Some(
                     Command::Trust(_)
+                        | Command::Mode(_)
                         | Command::Agents(_)
                         | Command::Finish
                         | Command::Ps(_)

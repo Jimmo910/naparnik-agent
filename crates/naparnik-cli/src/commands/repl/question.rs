@@ -2,6 +2,8 @@
 //! which answers count.
 
 mod asked;
+#[cfg(test)]
+mod task_tests;
 
 use naparnik_core::danger::{self, Danger};
 use naparnik_core::display::sanitize;
@@ -72,6 +74,7 @@ pub(super) const APPROVAL_PREVIEW_LINES: usize = 40;
 #[derive(Clone, Copy)]
 pub(in crate::commands) enum Preview<'a> {
     File(&'a str),
+    Execution(&'a str),
     Other(&'a str),
 }
 
@@ -88,18 +91,16 @@ fn request_preview<'a>(
     else {
         return None;
     };
-    // A running agent forwards the edit under its own call.
-    Some(
-        if *risk == Some(Risk::Edit) && !renderer.agent_patch(call_id.as_deref()) {
-            Preview::File(text)
-        } else {
-            Preview::Other(text)
-        },
-    )
+    Some(match risk {
+        // A running agent forwards the edit under its own call.
+        Some(Risk::Edit) if !renderer.agent_patch(call_id.as_deref()) => Preview::File(text),
+        // An agent's task (including a start under an ask rule) or a background run notice.
+        Some(Risk::Execute) => Preview::Execution(text),
+        _ => Preview::Other(text),
+    })
 }
 
-/// What is printed for an approval request: the preview of the change, if any (escaped, at most
-/// [`APPROVAL_PREVIEW_LINES`] lines), then the question line ([`approval_question`]).
+/// The full task or up to [`APPROVAL_PREVIEW_LINES`] lines of changes, then the question.
 pub(super) fn approval_text(
     kind: ApprovalKind,
     summary: &str,
@@ -110,6 +111,11 @@ pub(super) fn approval_text(
     if let Some(Preview::File(diff)) = preview {
         for line in naparnik_tui::app::approval_diff(diff, u16::MAX, APPROVAL_PREVIEW_LINES) {
             out.push_str(&line);
+            out.push('\n');
+        }
+    } else if let Some(Preview::Execution(task)) = preview {
+        for line in task.lines() {
+            out.push_str(&sanitize(line));
             out.push('\n');
         }
     } else if let Some(Preview::Other(preview)) = preview {

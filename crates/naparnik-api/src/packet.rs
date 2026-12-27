@@ -4,7 +4,9 @@ use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::AttachmentRef;
 use crate::diagnostics::{Diagnostics, diagnostics_or_none};
+use crate::types::attachments_or_none;
 
 /// A packet as it comes from the server. Every field is optional; unknown fields are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -15,6 +17,9 @@ pub struct Packet {
     pub parent_uuid: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    /// UUIDs returned on a user echo or a tool result, in message order.
+    #[serde(default, deserialize_with = "attachments_or_none")]
+    pub attachments: Option<Vec<AttachmentRef>>,
     /// `"chat_assistant"`, `"tool"`, `"chat_skill_user"`, `null` in deltas.
     #[serde(default, rename = "type")]
     pub message_type: Option<String>,
@@ -128,6 +133,7 @@ pub enum PacketView<'a> {
     UserEcho {
         uuid: &'a str,
         parent_uuid: Option<&'a str>,
+        attachments: Option<&'a [AttachmentRef]>,
     },
     /// A finished `role: tool` packet: an echo of a sent tool result or a server tool's result.
     Tool {
@@ -181,7 +187,11 @@ impl Packet {
         let parent_uuid = self.parent_uuid.as_deref();
         let finished = self.finished.unwrap_or(false);
         match (self.role.as_deref(), finished) {
-            (Some("user"), true) => PacketView::UserEcho { uuid, parent_uuid },
+            (Some("user"), true) => PacketView::UserEcho {
+                uuid,
+                parent_uuid,
+                attachments: self.attachments.as_deref(),
+            },
             (Some("tool"), true) => PacketView::Tool {
                 uuid,
                 parent_uuid,
@@ -287,7 +297,8 @@ mod tests {
             echo.view(),
             PacketView::UserEcho {
                 uuid: "u1",
-                parent_uuid: None
+                parent_uuid: None,
+                attachments: None
             }
         );
 

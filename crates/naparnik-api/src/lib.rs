@@ -24,11 +24,17 @@ pub use assembler::{
 /// DNS resolver types for [`ClientBuilder::dns_resolver`] (re-exported from `reqwest`).
 pub use reqwest::dns;
 
+pub use client::attachments::{
+    Attachment, AttachmentKind, AttachmentRef, AttachmentStatus, UploadError,
+};
 pub use client::{
     Client, ClientBuilder, DEFAULT_BASE_URL, EventStream, ProxyFn, RetryPolicy, SleepFn,
 };
 pub use diagnostics::Diagnostics;
-pub use error::{ApiError, BuildError, ErrorKind, TimeoutKind, render_error_value};
+pub use error::{
+    ApiError, AttachmentErrorCode, AttachmentFailure, BuildError, ErrorKind, TimeoutKind,
+    render_error_value,
+};
 pub use key::{ApiKey, KeyError};
 pub use packet::{
     FunctionChunk, Packet, PacketContent, PacketDetails, PacketView, ToolCallChunk, Usage,

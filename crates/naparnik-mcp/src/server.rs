@@ -697,8 +697,7 @@ mod tests {
         assert!(!declares("http://127.0.0.1:1/mcp", false));
     }
 
-    #[test]
-    fn error_texts_lose_expanded_secrets() {
+    fn http_server(env: &HashMap<String, String>) -> Server {
         let config = McpServerConfig {
             name: McpServerName::try_from("s".to_owned()).unwrap(),
             source: McpSource::User,
@@ -713,8 +712,28 @@ mod tests {
             tools_allow: None,
             tools_deny: Vec::new(),
         };
+        Server::new(config, context(env))
+    }
+
+    /// An inline connection made the chain of futures for `/mcp login` overflow the Windows stack.
+    #[test]
+    fn attempt_does_not_embed_the_connection_future() {
+        use std::mem::size_of_val;
+
+        let server = http_server(&HashMap::new());
+        let mut conn = Conn::Idle;
+        let attempt = size_of_val(&server.attempt(&mut conn));
+        let connect = size_of_val(&server.connect(tokio::time::Instant::now()));
+        assert!(
+            attempt < connect,
+            "attempt = {attempt}, connect = {connect}"
+        );
+    }
+
+    #[test]
+    fn error_texts_lose_expanded_secrets() {
         let env: HashMap<String, String> = HashMap::from([("T".to_owned(), "tok-9".to_owned())]);
-        let server = Server::new(config, context(&env));
+        let server = http_server(&env);
         let template = EnvTemplate::new("Bearer ${T}");
         let value = template.expand(&env).unwrap();
         server.remember_secrets(&template, &value);
