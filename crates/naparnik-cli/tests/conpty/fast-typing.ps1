@@ -1,11 +1,50 @@
-# Loaded by conpty-smoke.ps1. The delay starts at the last character, with
-# no screen read (or the extra sleep of Type-Keys) between it and Enter.
-function Send-TimedWord($Delay) {
-    $pty.Send([string]$settings.word[0])
-    [Threading.Thread]::Sleep(30)
-    $pty.Send([string]$settings.word[1])
-    [Threading.Thread]::Sleep($Delay)
+# Loaded by conpty-smoke.ps1. Keep the measurements in Stopwatch ticks.
+function New-Series($Phase, $Word, $Delay) {
+    return @{
+        Name = "$Phase $($Word.Length) letters"
+        Word = $Word
+        Delay = $Delay
+        Breaks = 0
+        Gaps = @()
+        Remaining = @()
+    }
+}
+
+# Aim below the 25 ms fast-character threshold for the longer word.
+# Time the writes themselves, with no screen read before Enter.
+function Send-TimedWord($Series) {
+    $word = $Series.Word
+    $pause = if ($word.Length -ge 6) { 10 } else { 30 }
+    for ($i = 0; $i -lt ($word.Length - 1); $i++) {
+        $pty.Send([string]$word[$i])
+        [Threading.Thread]::Sleep($pause)
+    }
+    $lastLetter = [string]$word[-1]
+    $from = [Diagnostics.Stopwatch]::GetTimestamp()
+    $pty.Send($lastLetter)
+    [Threading.Thread]::Sleep($Series.Delay)
+    $enter = [Diagnostics.Stopwatch]::GetTimestamp()
     $pty.Send([string][char]13)
+    $Series.Gaps += ($enter - $from)
+    $Series.Entered = $enter
+}
+
+function Format-Times($Ticks) {
+    $sorted = @($Ticks | Sort-Object)
+    $middle = ($sorted.Count - 1) / 2
+    $median = ($sorted[[Math]::Floor($middle)] + $sorted[[Math]::Ceiling($middle)]) / 2
+    $ms = 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    return '{0:F1}/{1:F1}/{2:F1}' -f ($sorted[0] * $ms), ($median * $ms), ($sorted[-1] * $ms)
+}
+
+function Write-Series($Series, $Action) {
+    $n = $Series.Gaps.Count
+    Assert-Scenario ($n -eq $settings.typing -and $Series.Remaining.Count -eq $n) 'incomplete series'
+    $summary = "fast typing $($settings.load) $($Series.Name), $($Series.Delay) ms"
+    $counts = "$Action $($n - $Series.Breaks), line break $($Series.Breaks) of $n"
+    $gap = Format-Times $Series.Gaps
+    $left = Format-Times $Series.Remaining
+    Write-Output "${summary}: $counts, gap $gap ms, Enter to done $left ms (min/median/max)"
 }
 
 # The status occupies the last row. While the model works the empty field
@@ -30,15 +69,18 @@ function Test-Streaming($Screen) {
         (Row-Of $Screen "done-${turn}-") -eq -1
 }
 
-function Measure-DuringAnswer($Delay) {
-    Send-TimedWord $Delay
-    $result = Await-Screen "turn $turn, $Delay ms: one queued word or one line break" {
+function Measure-DuringAnswer($Series) {
+    $typed = $prompt + $Series.Word
+    Send-TimedWord $Series
+    $result = Await-Screen "turn $turn, $($Series.Name) $($Series.Delay) ms: one queued word or one line break" {
         param($s)
         (Test-Streaming $s) -and ((Test-OneQueued $s) -or (Test-LineBreak $s))
     }
-    $lineBreak = Test-LineBreak $result
-    if ($lineBreak) { $pty.Send([string][char]21) }  # Ctrl+U deletes the newline.
-    else { $pty.Send([string][char]27 + '[A') }     # Up takes the message back.
+    if (Test-LineBreak $result) {
+        $Series.Breaks++
+        $pty.Send([string][char]21)  # Ctrl+U deletes the newline.
+    }
+    else { $pty.Send([string][char]27 + '[A') }  # Up takes the message back.
     [void](Await-Screen 'one word back in the field and nothing left in the queue' {
         param($s)
         $s.Rows[-2] -ceq $typed -and $s.CursorX -eq $typed.Length -and $s.CursorY -eq ($s.Rows.Count - 2) -and
@@ -49,54 +91,78 @@ function Measure-DuringAnswer($Delay) {
         param($s)
         (Test-Streaming $s) -and (Test-FreshField $s)
     })
-    return [int]$lineBreak
+}
+
+function Measure-Idle($Series) {
+    $typed = $prompt + $Series.Word
+    Send-TimedWord $Series
+    $result = Await-Screen "idle turn ${turn}: answer or line break" {
+        param($s)
+        (Test-LineBreak $s) -or ((Test-Streaming $s) -and (Test-FreshField $s))
+    }
+    if (Test-LineBreak $result) {
+        $Series.Breaks++
+        Write-Output "Idle line break on turn $turn"
+        # Only now submit the retained word and newline to start this turn.
+        Start-Sleep -Milliseconds 400
+        $pty.Send([string][char]13)
+        [void](Await-Screen "answer $turn after a second Enter" {
+            param($s)
+            (Test-Streaming $s) -and (Test-FreshField $s)
+        })
+    }
 }
 
 function Invoke-FastTyping {
     [void](Await-Screen 'initial trust choice' { param($s) (Row-Of $s 'Enter') -ge 0 })
     Type-Keys ([string][char]13)
     $prompt = [string][char]0x203A + ' '
-    $typed = $prompt + $settings.word
     $initial = Await-Screen 'empty input before the first turn' {
         param($s)
         $s.Title.Contains($settings.title) -and (Row-Of $s 'Naparnik v') -ge 0 -and
             $s.CursorX -eq 2 -and $s.Rows[-2].StartsWith($prompt)
     }
     $empty = $initial.Rows[-2]
-    $idle = 0
-    $fast = 0
-    $slow = 0
+    $idle = New-Series 'idle' $settings.idleWord 60
+    $during = @(
+        New-Series 'during answer' $settings.shortWord 60
+        New-Series 'during answer' $settings.shortWord 150
+        New-Series 'during answer' $settings.longWord 60
+        New-Series 'during answer' $settings.longWord 150
+    )
+    $all = @($idle) + $during
+    $margin = @()
     $count = $settings.typing
     foreach ($turn in 1..$count) {
-        Send-TimedWord 60
-        $result = Await-Screen "idle turn ${turn}: answer or line break" {
-            param($s)
-            (Test-LineBreak $s) -or ((Test-Streaming $s) -and (Test-FreshField $s))
+        Measure-Idle $idle
+        # Rotate the order so each series sees the same stages of the answer.
+        for ($i = 0; $i -lt $during.Count; $i++) {
+            $index = ($turn - 1 + $i) % $during.Count
+            Measure-DuringAnswer $during[$index]
         }
-        if (Test-LineBreak $result) {
-            $idle++
-            Write-Output "Idle line break on turn $turn"
-            # Only now submit the retained word and newline to start this turn.
-            Start-Sleep -Milliseconds 400
-            $pty.Send([string][char]13)
-            [void](Await-Screen "answer $turn after a second Enter" {
-                param($s)
-                (Test-Streaming $s) -and (Test-FreshField $s)
-            })
+        $cleared = [Diagnostics.Stopwatch]::GetTimestamp()
+        # The first observed final marker, before waiting for the idle title.
+        [void](Await-Screen "end of answer $turn" { param($s) (Row-Of $s "done-${turn}-") -ge 0 })
+        $done = [Diagnostics.Stopwatch]::GetTimestamp()
+        $margin += ($done - $cleared)
+        foreach ($series in $all) {
+            $series.Remaining += ($done - $series.Entered)
         }
-        $fast += Measure-DuringAnswer 60
-        $slow += Measure-DuringAnswer 150
         [void](Await-Screen "idle after answer $turn" {
             param($s)
             $s.Title.Contains($settings.title) -and (Row-Of $s "done-${turn}-") -ge 0 -and
                 (Test-FreshField $s)
         })
     }
-    Write-Output "fast typing during answer, 60 ms: queued $($count - $fast), line break $fast of $count"
-    Write-Output "fast typing during answer, 150 ms: queued $($count - $slow), line break $slow of $count"
-    Write-Output "fast typing idle, 60 ms: sent $($count - $idle), line break $idle of $count"
+    Write-Series $idle 'sent'
+    foreach ($series in $during) { Write-Series $series 'queued' }
+    Write-Output "fast typing $($settings.load) last clear to done $(Format-Times $margin) ms (min/median/max)"
     $pty.Send([string][char]4)
     [void](Await-Exit)
-    Assert-Scenario ($slow -le 2) 'more than two line breaks at 150 ms during answers'
-    Assert-Scenario ($idle -lt $count) 'every idle Enter became a line break'
+    foreach ($series in $during) {
+        if ($series.Delay -eq 150) {
+            Assert-Scenario ($series.Breaks -le 2) "$($series.Name): more than two line breaks at 150 ms"
+        }
+    }
+    Assert-Scenario ($idle.Breaks -lt $count) 'every idle Enter became a line break'
 }

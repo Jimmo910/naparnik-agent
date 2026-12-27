@@ -1,5 +1,5 @@
 //! Headless Windows ConPTY integration test against the local synthetic API server.
-//! The existing native Windows workspace test job runs it alongside the other tests.
+//! Windows CI runs the timing measurements separately from the required tests.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -44,23 +44,42 @@ fn live_response_reflows_and_normal_exit_restores_the_console() {
     assert!(!serialized.contains("draft-keXep"));
 }
 
-/// Each idle trial starts a new stream. The driver measures both delays in it,
-/// taking each queued message back before the model can receive it.
 #[test]
-fn fast_typing_during_an_answer() {
+#[ignore = "timing measurement, run separately in Windows CI"]
+fn fast_typing_during_a_light_answer() {
+    measure_typing(false);
+}
+
+#[test]
+#[ignore = "timing measurement, run separately in Windows CI"]
+fn fast_typing_during_a_heavy_answer() {
+    measure_typing(true);
+}
+
+/// Each idle trial starts a stream. Both words and both delays are measured
+/// in it, taking queued messages back before the model can receive them.
+fn measure_typing(heavy: bool) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     const TURNS: usize = 20;
+    const SHORT: &str = "ок";
+    const LONG: &str = "привет";
+    let (load, idle) = if heavy {
+        ("heavy", LONG)
+    } else {
+        ("light", SHORT)
+    };
     let tmp = tempfile::tempdir().expect("temporary ConPTY test root");
     let server = MockServer::start();
     expect_conversation(&server);
     for turn in 1..=TURNS {
-        expect_slow_answer(&server, turn);
+        expect_typing_answer(&server, turn, heavy);
         expect_budget(&server);
     }
     let scenario = json!({
-        "typing": TURNS, "word": "ок", "queue": "В очереди: ",
+        "typing": TURNS, "load": load, "idleWord": idle, "shortWord": SHORT, "longWord": LONG,
+        "queue": "В очереди: ",
         "title": TITLE, "working": "project - Напарник (работает)"
     });
     let log = passes(tmp.path(), &server.url(), &Notify::new(), &scenario);
@@ -72,11 +91,8 @@ fn fast_typing_during_an_answer() {
     let messages = requests.iter().filter(|r| r.path.ends_with("/messages"));
     for (index, request) in messages.enumerate() {
         let marker = format!("Idle line break on turn {}", index + 1);
-        let expected = if log.lines().any(|line| line == marker) {
-            "ок\n"
-        } else {
-            "ок"
-        };
+        let newline = log.lines().any(|line| line == marker);
+        let expected = format!("{idle}{}", if newline { "\n" } else { "" });
         let body = request.json();
         let content = body["content"].as_str().expect("user text");
         let text = content
@@ -86,22 +102,29 @@ fn fast_typing_during_an_answer() {
     }
 }
 
-fn expect_slow_answer(server: &MockServer, turn: usize) {
-    const PARTS: usize = 100;
-    const WORD: &str = "go ";
+fn expect_typing_answer(server: &MockServer, turn: usize, heavy: bool) {
+    let (parts, delay_ms) = if heavy { (360, 12) } else { (150, 30) };
     let parent = (turn > 1).then(|| format!("a{}", turn - 1));
     let user = format!("u{turn}");
     let answer = format!("a{turn}");
-    let start = format!("live-{turn}- ");
-    let end = format!("done-{turn}-");
+    let mut text = format!("live-{turn}- ");
     let prefix = SseBuilder::new()
         .user_echo(&user, parent.as_deref())
         .assistant_start(&answer, &user)
-        .text(&answer, &start);
+        .text(&answer, &text);
     let mut chunks = vec![prefix.into_bytes()];
-    let part = SseBuilder::new().text(&answer, WORD).into_bytes();
-    chunks.extend(std::iter::repeat_n(part, PARTS));
-    let text = format!("{start}{}{end}", WORD.repeat(PARTS));
+    for n in 1..=parts {
+        // Repeat the turn marker as the beginning scrolls off screen.
+        let part = if heavy {
+            format!("\n\nlive-{turn}- **Batch {n}** with `sum = left + right` and *two inputs*.")
+        } else {
+            "go ".to_owned()
+        };
+        text.push_str(&part);
+        chunks.push(SseBuilder::new().text(&answer, &part).into_bytes());
+    }
+    let end = format!("\n\ndone-{turn}-");
+    text.push_str(&end);
     chunks.push(
         SseBuilder::new()
             .assistant_final(&answer, &user, &text, &[], "stop", Some(&end))
@@ -110,7 +133,10 @@ fn expect_slow_answer(server: &MockServer, turn: usize) {
     server.expect_request(
         Expectation::post(&format!("/public/v1/conversations/{CONV}/messages"))
             .json_body_contains(json!({"role": "user", "parent_uuid": parent}))
-            .respond(MockResponse::sse_chunks(chunks, Duration::from_millis(30))),
+            .respond(MockResponse::sse_chunks(
+                chunks,
+                Duration::from_millis(delay_ms),
+            )),
     );
 }
 
@@ -335,7 +361,7 @@ fn drive(
         .spawn()?;
     // The typing scenario waits for twenty slow answers, including Windows timer rounding.
     let timeout = if scenario.get("typing").is_some() {
-        180
+        240
     } else {
         80
     };

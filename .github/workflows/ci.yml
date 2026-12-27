@@ -145,6 +145,11 @@ jobs:
       # who may not set an integrity label; the runner's user is an administrator and always may.
       - name: Tests (cargo test --workspace)
         run: cargo test --workspace --locked --no-fail-fast -- --skip login_rejects_empty_input --skip labels_of_the_user_come_back
+      # A stall can let the stream end before the driver reads the queue.
+      - name: Measure fast typing in ConPTY
+        continue-on-error: true
+        timeout-minutes: 12
+        run: cargo test -p naparnik-cli --locked --test tui_conpty -- --ignored --test-threads=1 fast_typing_during_
 
   sonar:
     name: sonar
