@@ -260,7 +260,7 @@ impl Backend for Fake {
         Err(http(500))
     }
 
-    async fn context_tokens(&self, _: &str) -> Result<ContextTokens, ApiError> {
+    async fn context_tokens(&self, _: &str) -> Result<Option<ContextTokens>, ApiError> {
         Err(http(500))
     }
 

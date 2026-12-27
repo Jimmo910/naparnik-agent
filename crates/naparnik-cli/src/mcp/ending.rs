@@ -47,7 +47,7 @@ pub async fn last_renewals(renewals: &Renewals, interrupted: impl Future<Output 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::future::pending;
     use std::sync::Arc;
     use std::time::Duration;
@@ -139,6 +139,25 @@ mod tests {
             };
             tokio::task::spawn_blocking(program).await.unwrap()
         }
+    }
+
+    /// A renewal already under way when exec ends. Keep the server and its directory
+    /// alive until the caller has released the reply and checked the result.
+    pub(crate) async fn held_renewal() -> anyhow::Result<(Renewals, impl Fn())> {
+        let place = Place::new().await;
+        let start = crate::mcp::spawn_for_exec(&place.ctx);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while place.count("token refresh_token") == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        drop(start);
+        Ok((place.ctx.renewals.clone(), move || {
+            place
+                .site
+                .script(|script| script.refresh = Refresh::Normally);
+        }))
     }
 
     /// The program is interrupted while its servers start: the renewal that has begun is stored, and the

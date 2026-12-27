@@ -95,7 +95,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     );
     startup_notices(&ctx, &mut app, warnings_before_trust);
     if let Some(recap) = recap {
-        app.append_transcript_text(&recap);
+        app.append_transcript_text(&session.terminal_recap(recap));
     }
     let loops = LoopLimits::from(&ctx.config.settings.loops);
     let stop_percent = ctx.config.settings.budget.stop_percent.get();
@@ -386,8 +386,8 @@ async fn open_next(
     let mcp = session::Mcp::Reuse(std::sync::Arc::clone(&session.mcp));
     let session = session::start(ctx, setup, Source::Resume(Box::new(locked)), mcp).await?;
     Ok(Some(Next {
+        recap: session.terminal_recap(recap),
         session,
-        recap,
         sent,
     }))
 }
@@ -431,6 +431,57 @@ mod tests {
     use naparnik_core::protocol::{Event, Op};
     use naparnik_core::session::{JournalRecord, SessionMeta};
     use naparnik_tui::AppInput;
+
+    #[tokio::test]
+    async fn resume_from_the_screen_keeps_a_saved_plan() -> anyhow::Result<()> {
+        use naparnik_core::session::{JournalSink as _, JournalWriter, SessionState, journal_path};
+
+        let tmp = tempfile::tempdir()?;
+        let base = "https://example.invalid";
+        let mut ctx = Context::fixture(&tmp.path().canonicalize()?, base, "fake-key")?;
+        ctx.config.settings.skip_all_confirmations = true;
+        let meta = SessionMeta::new(ctx.cwd.clone(), ctx.cwd.clone(), base.into());
+        JournalWriter::create(&ctx.dirs.data, &meta)?.state(&SessionState {
+            conversation_uuid: None,
+            leaf_uuid: None,
+            pending_calls: Vec::new(),
+            unconfirmed_calls: Vec::new(),
+            preamble_due: false,
+            mode: PermissionMode::Plan,
+            title: None,
+            extra_dirs: Vec::new(),
+        })?;
+        let entry = ResumeEntry {
+            path: journal_path(&ctx.dirs.data, &meta.session_id).unwrap(),
+            session_id: meta.session_id,
+            label: String::new(),
+            search: String::new(),
+        };
+        let setup = Setup {
+            mode: None,
+            max_rounds: None,
+            non_interactive: false,
+            persist_rules: false,
+            ignore_budget: false,
+            prefetch_budget: false,
+            yolo: false,
+        };
+        let new = Source::New { journal: false };
+        let mut current = session::start(&ctx, setup, new, session::Mcp::Start).await?;
+        assert_eq!(current.mode, PermissionMode::FullAuto);
+        let retention = session::start_retention(&ctx, &current);
+        let mut app = session_app(TuiOptions::from_env(current.mode, true));
+        let mut next = open_next(&ctx, setup, &retention, &mut current, &entry, &mut app)
+            .await?
+            .unwrap();
+        current.leave(|_| {}).await;
+        next.session.close().await;
+        retention.finish().await;
+        assert_eq!(next.session.mode, PermissionMode::Plan);
+        let hint = "режиме plan. Для выхода введите /mode ask.";
+        assert!(next.recap.contains(hint), "{}", next.recap);
+        Ok(())
+    }
 
     #[test]
     fn a_switch_keeps_pending_notices_and_warnings_in_the_transcript() {
