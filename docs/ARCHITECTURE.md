@@ -307,10 +307,15 @@ trait Backend {
     async fn send(&self, conversation: &str, message: OutgoingMessage) -> Result<PacketStream>;
     async fn budget(&self) -> Result<Budget>;
     async fn compact(&self, conversation: &str, instruction: &str) -> Result<CompactStatus>;
-    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens>;
+    async fn context_tokens(&self, conversation: &str) -> Result<Option<ContextTokens>>;
     async fn get_conversation(&self, conversation: &str) -> Result<Vec<ConversationMessage>>;
 }
 ```
+
+`Backend::context_tokens` запрашивает число токенов в последней ветке без параметра `branch`.
+Если сервис отвечает 404, метод возвращает `Ok(None)`. Это значит только, что число токенов неизвестно.
+Движок и интерфейсы этот метод не вызывают. Для автосжатия и строки состояния движок берёт
+`usage.total_tokens` и `max_context_length` из ответа модели.
 
 **Инструмент**:
 
