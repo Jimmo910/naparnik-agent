@@ -31,6 +31,7 @@ use process_wrap::tokio::ProcessSession;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 #[cfg(windows)]
 use process_wrap::tokio::{CreationFlags, JobObject, KillOnDrop};
+// The pinned cap-std -> cap-primitives dependency enables rustix's process feature on Unix.
 #[cfg(unix)]
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use tokio::process::Command;
@@ -256,23 +257,25 @@ pub(crate) async fn run(
                 // The command may have exited while we were displaying its last output.
                 tokio::select! {
                     biased;
-                    status = guard.exited() => status.map_err(RunError::Wait)?,
+                    status = guard.exited() => {
+                        status.map_err(RunError::Wait)?;
+                        break None;
+                    }
                     () = std::future::ready(()) => break Some(Ending::TimedOut),
                 }
             }
-            chunk = rx.recv(), if open => {
-                match chunk {
-                    Some(chunk) => {
-                        output.push(&chunk);
-                        on_output(&chunk);
-                    }
-                    None => open = false,
+            chunk = rx.recv(), if open => match chunk {
+                Some(chunk) => {
+                    output.push(&chunk);
+                    on_output(&chunk);
                 }
-                continue;
+                None => open = false,
+            },
+            status = guard.exited() => {
+                status.map_err(RunError::Wait)?;
+                break None;
             }
-            status = guard.exited() => status.map_err(RunError::Wait)?,
         }
-        break None;
     };
 
     let ending = if let Some(reason) = stop {
