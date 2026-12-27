@@ -77,6 +77,10 @@ impl LastBudget {
 
 #[async_trait]
 impl Backend for LastBudget {
+    fn attachment_client(&self) -> Option<naparnik_api::Client> {
+        self.inner.attachment_client()
+    }
+
     async fn budget(&self) -> Result<Budget, ApiError> {
         self.read(FALLBACK_AFTER, self.inner.budget()).await
     }
@@ -120,6 +124,10 @@ impl Backend for LastBudget {
         self.inner.get_conversation(conversation).await
     }
 }
+
+#[cfg(test)]
+#[path = "last_budget/attachments.rs"]
+mod attachments;
 
 #[cfg(test)]
 mod tests {

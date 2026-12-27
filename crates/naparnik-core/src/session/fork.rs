@@ -144,11 +144,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        writer
-            .event(&Event::UserMessage {
-                text: message.to_owned(),
-            })
-            .unwrap();
+        writer.event(&Event::user(message.to_owned())).unwrap();
         writer
             .state(&SessionState {
                 conversation_uuid: Some(current.to_owned()),

@@ -57,7 +57,7 @@ fn is_call(event: &Event) -> bool {
 /// The Markdown of one event; `None`: it is not part of the export.
 fn event_block(event: &Event) -> Option<String> {
     match event {
-        Event::UserMessage { text } => Some(said(text::EXPORT_USER, shown(text))),
+        Event::UserMessage { text, .. } => Some(said(text::EXPORT_USER, shown(text))),
         Event::AssistantMessage {
             text: answer,
             perhaps_cut,
@@ -208,7 +208,7 @@ mod tests {
     }
 
     fn user(text: &str) -> JournalRecord {
-        event(Event::UserMessage { text: text.into() })
+        event(Event::user(text.into()))
     }
 
     fn answer(text: &str) -> JournalRecord {

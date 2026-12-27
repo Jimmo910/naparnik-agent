@@ -253,6 +253,7 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
                 })
             }
             Op::Typed { .. }
+            | Op::SubmitAttachments
             | Op::BudgetRead(_)
             | Op::Interrupt
             | Op::FinishAgents
@@ -266,7 +267,10 @@ impl<W: Write + Send> JournalSink for JournalWriter<W> {
     fn event(&mut self, event: &Event) -> io::Result<()> {
         if matches!(
             event,
-            Event::TextDelta { .. } | Event::ReasoningDelta { .. } | Event::ToolOutputDelta { .. }
+            Event::AttachmentProgress { .. }
+                | Event::TextDelta { .. }
+                | Event::ReasoningDelta { .. }
+                | Event::ToolOutputDelta { .. }
         ) {
             return Ok(());
         }

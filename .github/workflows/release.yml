@@ -213,6 +213,7 @@ jobs:
             # As README tells users to; Git Bash of the runner has no unzip.
             powershell -NoProfile -Command "Expand-Archive 'dist/$name.zip' unpacked"
             program="$PWD/unpacked/$name/naparnik.exe"
+            pwsh -NoProfile -File scripts/check-windows-stack.ps1 "$program"
           else
             tar -xzf "dist/$name.tar.gz" -C unpacked
             program="$PWD/unpacked/$name/naparnik"

@@ -190,7 +190,7 @@ fn mark(mark: Mark) -> JournalRecord {
 }
 
 fn message(text: &str) -> [JournalRecord; 2] {
-    let event = Event::UserMessage { text: text.into() };
+    let event = Event::user(text.into());
     let place = Place {
         conversation: "c".into(),
         parent: Some("p".into()),
@@ -374,7 +374,7 @@ fn points_are_the_messages_that_started_a_turn_as_they_were_typed() {
     let ts = String::new;
     let user = |text: String| JournalRecord::Event {
         ts: ts(),
-        event: Event::UserMessage { text },
+        event: Event::user(text),
     };
     let point = || JournalRecord::Mark {
         ts: ts(),

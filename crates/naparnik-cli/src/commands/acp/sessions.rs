@@ -147,7 +147,12 @@ impl Replay {
                     self.open_plan = Some(call_id.clone());
                 }
             }
-            Event::UserMessage { text } => self.say(USER, &said(text)),
+            Event::UserMessage { text, attachments } => {
+                self.say(
+                    USER,
+                    &naparnik_core::session::with_attachments(&said(text), attachments),
+                );
+            }
             Event::AssistantMessage {
                 text: answer,
                 perhaps_cut,

@@ -53,6 +53,7 @@
 mod added_dirs;
 mod agent_answers;
 mod attach;
+mod attachments;
 mod btw;
 mod client_call;
 mod closing;
@@ -76,8 +77,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use naparnik_api::{
-    ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, EventStream,
-    OutgoingMessage, SleepFn, StreamEvent, ToolCall, ToolContent, ToolStatus,
+    ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, SleepFn,
+    StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -105,6 +106,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
+pub use attachments::{AttachmentDraft, UploadFile};
 use client_call::{Edit, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
@@ -190,6 +192,8 @@ pub struct EngineConfig {
     /// the saved pending calls are closed first, the preamble is due with
     /// [`crate::model_text::RESUMED_NOTE`], and the read tracker is emptied.
     pub resume: Option<ResumeState>,
+    /// A journal can continue after /new without a conversation to resume.
+    file_history: attachments::FileHistory,
     /// Automatic compaction (`[compact]` of the settings).
     pub compact: CompactSettings,
     /// Warning and stop thresholds of the key's limits (`[budget]` of the settings).
@@ -239,6 +243,7 @@ impl EngineConfig {
             journal: None,
             backups: None,
             resume: None,
+            file_history: attachments::FileHistory::default(),
             compact: defaults.compact,
             budget: defaults.budget,
             ignore_budget: false,
@@ -294,6 +299,7 @@ pub struct EngineHandle {
     pub policy: tokio::sync::watch::Receiver<PermissionPolicy>,
     /// What the user types during a turn; see [`crate::queue`].
     pub queue: MessageQueue,
+    attachments: attachments::Inbox,
 }
 
 /// Entry point; see the module docs.
@@ -324,6 +330,8 @@ impl Engine {
         let live = host.policy_changes();
         let steer = steer::Steer::default();
         let queue = steer.queue.clone();
+        let files = attachments::Files::new(config.take_file_history());
+        let attachments = files.inbox.clone();
         let state = State {
             backend,
             tools,
@@ -361,6 +369,7 @@ impl Engine {
             reported: diagnostics::Reported::default(),
             closing: false,
             steer,
+            files,
             kept: HashSet::new(),
             informed: tokio::task::JoinSet::new(),
             shutdown: false,
@@ -373,6 +382,7 @@ impl Engine {
             skill_tools,
             policy: live,
             queue,
+            attachments,
         }
     }
 }
@@ -516,6 +526,7 @@ struct State {
     closing: bool,
     /// The user's messages for the running turn.
     steer: steer::Steer,
+    files: attachments::Files,
     /// Files whose content before this turn is kept ([`rewind`]).
     kept: HashSet<PathBuf>,
     /// Hooks nothing waits for.
@@ -559,6 +570,7 @@ impl State {
                     continue;
                 }
                 Op::UserInput { text } => self.turn(text).await,
+                Op::SubmitAttachments => self.attachment_turn().await,
                 Op::UserCommand { command } => self.user_command(&command).await,
                 // Nothing is running: stale answers and interrupts are ignored.
                 Op::Approval { .. } | Op::Interrupt | Op::FinishAgents => {}
@@ -569,6 +581,7 @@ impl State {
                 Op::Compact { instruction } => self.compact(&instruction).await,
                 Op::SetMode { mode } => self.change_mode(mode),
                 Op::NewConversation => {
+                    self.files.inbox.clear_returned();
                     self.config.resume = None;
                     self.forget_conversation();
                 }
@@ -686,6 +699,10 @@ impl State {
                 true
             }
             Some(Op::Interrupt) => true,
+            Some(Op::SubmitAttachments) => {
+                self.refuse_busy_draft();
+                false
+            }
             Some(Op::BudgetRead(budget)) => {
                 self.budget_read(budget);
                 false
@@ -740,6 +757,7 @@ impl State {
         match self.budget_gate().await {
             Ok(Gate::Go) => {}
             Ok(Gate::Refused(message)) => {
+                self.return_draft();
                 self.emit(Event::Error {
                     kind: ErrorKind::BudgetExceeded,
                     message,
@@ -747,15 +765,13 @@ impl State {
                 return;
             }
             Ok(Gate::Declined) | Err(_) => {
+                self.return_draft();
                 self.emit(Event::TurnInterrupted);
                 return;
             }
         }
         // Only a turn that passed the budget gate is the user's message: the recap and the turn
         // count of the journal leave out inputs that were never sent.
-        self.emit(Event::UserMessage {
-            text: input.clone(),
-        });
         let cancel = CancellationToken::new();
         let mut stats = TurnStats::default();
         let result = match self.run_turn(&input, &cancel, &mut stats).await {
@@ -765,6 +781,7 @@ impl State {
         };
         cancel.cancel();
         self.server.reset();
+        self.return_draft();
         self.steer.put_back();
         let interrupted = self.turn_ended(&result).await;
         match result {
@@ -788,25 +805,13 @@ impl State {
         self.keep_partial_results();
     }
 
-    /// Ends the turn's [`State::partial`]: results of calls that are still pending (their send
-    /// failed) move into [`Pending::done`], the rest are dropped.
-    fn keep_partial_results(&mut self) {
-        let partial = std::mem::take(&mut self.partial);
-        if let Some(pending) = &mut self.pending {
-            for (call_id, content) in partial {
-                if pending.calls.iter().any(|c| c.id == call_id) {
-                    pending.done.insert(call_id, content);
-                }
-            }
-        }
-    }
-
     async fn run_turn(
         &mut self,
         input: &str,
         cancel: &CancellationToken,
         stats: &mut TurnStats,
     ) -> Result<(), Stop> {
+        self.prepare_question(input).await?;
         let conversation = self.start_with(input).await?;
         let result = self.call_rounds(&conversation, cancel, stats).await;
         self.leave_if_gone(result)
@@ -923,32 +928,26 @@ impl State {
         sent: &mut recover::Sent,
         interruptible: bool,
     ) -> Result<(), Stop> {
-        let send = send_with_retry(
-            Arc::clone(&self.backend),
-            Arc::clone(&self.config.sleep),
-            conversation.to_owned(),
-            &sent.message,
-        );
-        let mut stream = if interruptible {
-            let send = self.started.clone().sending(&sent.message, send);
-            self.race_answer(send, sent)
-                .await?
-                .inspect_err(|e| self.check_approval_refusal(sent, e))?
-        } else {
-            self.while_closing(send).await?
-        };
+        let mut stream = self.open_stream(conversation, sent, interruptible).await?;
         // A closing deadline can drop this future at the next await. Commit on successful
         // headers so the next input cannot resend the results, even without an echo.
         // Accepted server tools can also keep running without a first event.
         if !interruptible || sent.accepts_calls() {
             self.commit_message(sent);
         }
+        let mut after_ignored = false;
         loop {
             let item = if interruptible {
                 self.after_headers(stream.next(), sent).await?
             } else {
                 self.while_closing(stream.next()).await
             };
+            if sent.needs_echo() && !sent.confirmed_by(&item) {
+                if recover::Sent::skip_ignored(&item, &mut after_ignored) {
+                    continue;
+                }
+                return self.unconfirmed(conversation, sent, item).await;
+            }
             match item {
                 None => {
                     self.commit_message(sent);
@@ -992,12 +991,18 @@ impl State {
                     })
                     .unwrap_or_default();
                 let ok = status.as_deref().is_none_or(|s| s == "ok");
-                self.server_renamed(ok, &name, content.as_deref(), structured_content.as_deref());
+                let summary = self.server_result(
+                    ok,
+                    &call_id,
+                    &name,
+                    content.as_deref(),
+                    structured_content.as_deref(),
+                );
                 self.leaf = Some(uuid);
                 self.pending = None;
                 self.sync_state();
                 self.emit(Event::ServerToolResult {
-                    summary: server_tools::result_summary(&name, content.as_deref()),
+                    summary,
                     call_id,
                     name,
                     status: if ok {
@@ -1299,7 +1304,11 @@ impl State {
             // The server may have compacted already: refresh as after a compaction.
             self.after_compaction();
         }
-        let status = answer??;
+        let answer = answer?;
+        if answer.as_ref().is_err_and(gone::is_gone) && self.files.history.has_files(conversation) {
+            self.confirm_missing_chat(conversation, true).await?;
+        }
+        let status = answer?;
         self.after_compaction();
         let status = match status {
             naparnik_api::CompactStatus::Finished => "compact_finished".to_owned(),
@@ -1309,22 +1318,6 @@ impl State {
         let limited = status == "compact_limited";
         self.emit(Event::Compacted { status });
         Ok(limited)
-    }
-}
-
-/// `send`, repeated once after [`CONFLICT_RETRY_DELAY`] when the server answers 409 `conflict`.
-async fn send_with_retry(
-    backend: Arc<dyn Backend>,
-    sleep: SleepFn,
-    conversation: String,
-    message: &OutgoingMessage,
-) -> Result<EventStream, ApiError> {
-    match backend.send(&conversation, message).await {
-        Err(e) if e.kind() == ErrorKind::Conflict => {
-            sleep(CONFLICT_RETRY_DELAY).await;
-            backend.send(&conversation, message).await
-        }
-        other => other,
     }
 }
 

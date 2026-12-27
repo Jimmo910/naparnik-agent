@@ -14,11 +14,12 @@
 
 mod text;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use naparnik_api::{
-    ApiError, ConversationMessage, FinishReason, MessageAssembler, OutgoingContent,
+    ApiError, AttachmentRef, ConversationMessage, FinishReason, MessageAssembler, OutgoingContent,
     OutgoingMessage, Packet, Role, StreamEvent, ToolCallChunk, ToolContent, ToolStatus,
 };
 
@@ -29,7 +30,8 @@ use crate::session::UnconfirmedCall;
 /// A message in flight and what has arrived of the answer to it.
 pub(super) struct Sent {
     pub(super) message: OutgoingMessage,
-    committed: bool,
+    pub(super) committed: bool,
+    saved_files: HashMap<String, Vec<AttachmentRef>>,
     /// Start of this batch in the branch's list of unconfirmed results.
     batch_start: Option<usize>,
     /// The last message that arrived whole in this stream: an echo, a result, an answer.
@@ -47,6 +49,7 @@ impl Sent {
         Self {
             message,
             committed: false,
+            saved_files: HashMap::new(),
             batch_start: None,
             arrived: None,
             finished: false,
@@ -125,12 +128,18 @@ impl Sent {
         }
     }
 
+    fn saved_attachments(&self, uuid: &str) -> &[AttachmentRef] {
+        self.saved_files.get(uuid).map_or(&[], Vec::as_slice)
+    }
+
     /// `saved` is the message we sent (or the first of the results we sent, or the result of the
     /// server tool we accepted): nothing of it has arrived, so only its place and content tell.
     fn is_saved_as(&self, saved: &ConversationMessage) -> bool {
         match &self.message.content {
             OutgoingContent::Text(text) => {
-                saved.role == "user" && saved.user_text() == Some(text.as_str())
+                saved.role == "user"
+                    && saved.user_text() == Some(text.as_str())
+                    && self.saved_attachments(&saved.uuid) == self.message.attachments()
             }
             OutgoingContent::ToolResults(results) => {
                 is_result(saved) && results.iter().any(|sent| answers_same_call(saved, sent))
@@ -179,6 +188,8 @@ impl Sent {
     fn missed<'a>(&self, saved: &'a [ConversationMessage]) -> Option<Vec<&'a ConversationMessage>> {
         let mut missed = Vec::new();
         let mut last = if let Some(uuid) = &self.arrived {
+            // An echo from this POST identifies the message even if the service
+            // moved it behind a stopped answer. Only own() needs a parent match.
             saved.iter().find(|m| &m.uuid == uuid)?
         } else {
             let own = self.own(saved)?;
@@ -207,7 +218,11 @@ impl Sent {
         Some(
             missed
                 .into_iter()
-                .flat_map(|m| assembler.feed(&finished_packet(m)))
+                .flat_map(|m| {
+                    let mut packet = finished_packet(m);
+                    packet.attachments = self.saved_files.get(&m.uuid).cloned();
+                    assembler.feed(&packet)
+                })
                 .collect(),
         )
     }
@@ -231,6 +246,9 @@ impl State {
         if sent.message.role == Role::Tool {
             sent.batch_start = Some(self.commit_results());
         } else {
+            if !sent.message.attachments().is_empty() {
+                self.confirm_files();
+            }
             self.preamble_due = false;
             self.refresh_note = None;
             self.prefix_taken();
@@ -280,10 +298,26 @@ impl State {
         }
         let backend = Arc::clone(&self.backend);
         let conversation = conversation.to_owned();
-        let saved = async move { backend.get_conversation(&conversation).await };
+        let saved = async move {
+            if let Some(client) = backend.attachment_client() {
+                let history = client.get_conversation(&conversation).await?;
+                let files = history
+                    .messages
+                    .iter()
+                    .filter_map(|m| Some((m.uuid.clone(), history.attachments(&m.uuid)?.to_vec())))
+                    .collect();
+                Ok::<_, ApiError>((history.messages, files))
+            } else {
+                Ok((
+                    backend.get_conversation(&conversation).await?,
+                    HashMap::new(),
+                ))
+            }
+        };
         // The stream is gone. Interrupting the lookup leaves unconfirmed results
         // for the same bounded closing as any other interrupted turn.
-        let saved = self.race_answer(saved, sent).await?.unwrap_or_default();
+        let (saved, files) = self.race_answer(saved, sent).await?.unwrap_or_default();
+        sent.saved_files = files;
         let Some(events) = sent.missed_events(&saved) else {
             self.without_answer(sent, &saved);
             return Err(error.into());
@@ -327,7 +361,11 @@ impl State {
         if sent.message.role == Role::User
             && self.leaf != sent.message.parent_uuid
             && let Some(id) = &self.leaf
-            && saved.iter().any(|m| &m.uuid == id && sent.is_saved_as(m))
+            && saved.iter().any(|m| {
+                &m.uuid == id
+                    && m.role == "user"
+                    && (sent.arrived.as_ref() == Some(id) || sent.is_saved_as(m))
+            })
         {
             self.emit(Event::Notice {
                 message: text::QUESTION_SAVED.to_owned(),
@@ -490,6 +528,32 @@ mod tests {
         let list = [result("error"), answer("a1", "t1")];
         let accepted = sent_result(ToolStatus::Accepted);
         assert_eq!(uuids(&accepted, &list), found(&["t1", "a1"]));
+    }
+
+    #[test]
+    fn only_a_question_without_an_echo_requires_a_full_history_match() {
+        let mut list = [question("u1"), answer("a1", "u1")];
+        list[0].content = Value::Null;
+        let mut echoed = sent_question(Some("u1"));
+        let mut sent = sent_question(None);
+        assert_eq!(uuids(&echoed, &list), found(&["a1"]));
+        assert_eq!(uuids(&sent, &list), None);
+
+        let files = vec![AttachmentRef {
+            uuid: "00000000-0000-4000-8000-000000000001".to_owned(),
+        }];
+        echoed.message = echoed.message.with_attachments(files.clone());
+        assert_eq!(uuids(&echoed, &list), found(&["a1"]));
+        list[0] = question("u1");
+        sent.saved_files.insert("u1".to_owned(), files.clone());
+        assert_eq!(uuids(&sent, &list), None);
+        sent.message = sent.message.with_attachments(files);
+        assert_eq!(uuids(&sent, &list), found(&["u1", "a1"]));
+        list[0].parent_uuid = None;
+        assert_eq!(uuids(&sent, &list), None);
+        list[0] = question("u1");
+        sent.saved_files.clear();
+        assert_eq!(uuids(&sent, &list), None);
     }
 
     #[test]

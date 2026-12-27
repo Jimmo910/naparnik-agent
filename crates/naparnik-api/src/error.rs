@@ -61,6 +61,9 @@ pub enum ApiError {
         #[source]
         source: Box<ApiError>,
     },
+    /// Safe explanation of an attachment failure, without the response body.
+    #[error("{message}")]
+    AttachmentMessage { kind: ErrorKind, message: String },
     #[error("{}", text::CANCELLED)]
     Cancelled,
     #[error("{}", text::INVALID_FILENAME)]
@@ -213,6 +216,7 @@ impl ApiError {
             Self::Decode { .. } => ErrorKind::Decode,
             Self::Timeout { .. } => ErrorKind::Timeout,
             Self::Attachment { source, .. } => source.kind(),
+            Self::AttachmentMessage { kind, .. } => *kind,
             Self::Cancelled => ErrorKind::Other,
             Self::InvalidFilename | Self::FileTooLarge | Self::FileSizeMismatch => {
                 ErrorKind::Validation
@@ -332,7 +336,9 @@ impl ApiError {
                 }
                 hide(message);
             }
-            Self::Decode { message } | Self::Network { message } => hide(message),
+            Self::Decode { message }
+            | Self::Network { message }
+            | Self::AttachmentMessage { message, .. } => hide(message),
             Self::Attachment { source, details } => {
                 source.hide_key(key);
                 hide(&mut details.attachment_uuid);
