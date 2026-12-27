@@ -13,6 +13,8 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::layout::{Cache, Row};
+
 /// Spaces a tab is replaced with (a tab has no fixed width in a terminal cell grid).
 const TAB_SPACES: &str = "    ";
 
@@ -25,9 +27,10 @@ struct Fold {
 }
 
 /// Text of the field and the cursor position.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Editor {
     text: String,
+    cache: Cache,
     /// Byte offset of the cursor, always on a grapheme boundary and outside the placeholders.
     cursor: usize,
     /// In the order of the text.
@@ -116,6 +119,10 @@ impl Editor {
         &self.text
     }
 
+    pub(super) fn rows(&self, width: usize) -> std::cell::Ref<'_, [Row]> {
+        self.cache.get(&self.text, width)
+    }
+
     pub(crate) fn cursor(&self) -> usize {
         self.cursor
     }
@@ -151,21 +158,26 @@ impl Editor {
         self.pasted = found;
     }
 
-    /// Adds the text of `other` in full at the end; its pasted parts stay pasted.
-    pub(crate) fn append(&mut self, other: &Self) {
+    /// Append the original text, giving each large pasted part a fresh placeholder.
+    pub(super) fn append(&mut self, other: &Self, mut label: impl FnMut(&str) -> Option<String>) {
         self.move_to_end();
         let mut from = 0;
         for (range, text) in other.pasted.iter().zip(other.pasted_texts()) {
             self.insert(&other.text[from..range.start]);
             let start = self.cursor;
             self.insert(&text);
-            self.mark_pasted(start, self.cursor);
+            if let Some(label) = label(&text) {
+                self.fold(start, self.cursor, &label);
+            } else {
+                self.mark_pasted(start, self.cursor);
+            }
             from = range.end;
         }
         self.insert(&other.text[from..]);
     }
 
     pub(crate) fn clear(&mut self) {
+        self.cache.invalidate();
         self.pasted.clear();
         self.folds.clear();
         self.text.clear();
@@ -215,6 +227,7 @@ impl Editor {
     /// whole, the ones after the change move with it. Of a pasted part what is left stays pasted;
     /// `with` is not.
     fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
+        self.cache.invalidate();
         for fold in &self.folds {
             if fold.start < end && fold.end > start {
                 start = start.min(fold.start);
@@ -704,7 +717,7 @@ mod tests {
             let e = with_pastes(parts);
             assert_eq!(e.typed().as_deref(), typed, "{parts}");
             let mut twice = Editor::with("a ");
-            twice.append(&e);
+            twice.append(&e, |_| None);
             let typed = typed.map(|typed| format!("a {typed}"));
             assert_eq!(twice.typed(), typed, "{parts}");
             assert_eq!(twice.expanded(), format!("a {}", e.expanded()));

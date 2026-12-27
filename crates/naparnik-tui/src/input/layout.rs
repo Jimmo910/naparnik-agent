@@ -2,6 +2,8 @@
 //! is on screen and where Up/Down move it. Shared by rendering and by the Up/Down keys, so the
 //! cursor moves over the rows the user sees.
 
+use std::cell::{Ref, RefCell};
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -12,11 +14,44 @@ pub(crate) struct Row {
     pub(crate) end: usize,
 }
 
+/// One editor owns the rows for its current text and the last width.
+#[derive(Debug, Default)]
+pub(super) struct Cache {
+    layout: RefCell<(usize, Vec<Row>)>,
+}
+
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        // History and drafts only need the editor, not its screen geometry.
+        Self::default()
+    }
+}
+
+impl Cache {
+    pub(super) fn get(&self, text: &str, width: usize) -> Ref<'_, [Row]> {
+        if self.layout.borrow().0 != width {
+            *self.layout.borrow_mut() = (width, rows(text, width));
+        }
+        Ref::map(self.layout.borrow(), |(_, rows)| rows.as_slice())
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.layout.get_mut().0 = 0;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static WRAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits `text` into rows at most `width` columns wide (at least 1). Each line wraps at
 /// grapheme boundaries, by display width (wide characters take two columns, a character wider
 /// than the row gets a row of its own). A line that exactly fills its last row gets an extra
 /// empty row: a cursor after it is shown there instead of past the right edge.
 pub(crate) fn rows(text: &str, width: usize) -> Vec<Row> {
+    #[cfg(test)]
+    WRAPS.with(|count| count.set(count.get() + 1));
     let width = width.max(1);
     let mut rows = Vec::new();
     let mut line_start = 0;
@@ -53,13 +88,11 @@ fn is_line_end(rows: &[Row], index: usize) -> bool {
 
 /// Row index and display column of the byte offset `pos`.
 pub(crate) fn locate(text: &str, rows: &[Row], pos: usize) -> (usize, usize) {
-    for (index, row) in rows.iter().enumerate() {
-        let inside = pos < row.end || (pos == row.end && is_line_end(rows, index));
-        if row.start <= pos && inside {
-            return (index, text[row.start..pos].width());
-        }
-    }
-    (rows.len().saturating_sub(1), 0)
+    let index = rows
+        .partition_point(|row| row.start <= pos)
+        .saturating_sub(1);
+    let col = rows.get(index).and_then(|row| text.get(row.start..pos));
+    (index, col.map_or(0, UnicodeWidthStr::width))
 }
 
 /// Byte offset in row `index` closest to display column `col` (not past it). The end of a row

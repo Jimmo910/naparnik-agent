@@ -457,7 +457,7 @@ impl InputState {
     /// older/newer history entry.
     fn vertical(&mut self, up: bool) {
         let text = self.editor.text();
-        let rows = layout::rows(text, Self::text_width(self.width.get()));
+        let rows = self.editor.rows(Self::text_width(self.width.get()));
         let (row, col) = layout::locate(text, &rows, self.editor.cursor());
         let col = *self.preferred_col.get_or_insert(col);
         let target = if up {
@@ -467,9 +467,11 @@ impl InputState {
         };
         if let Some(target) = target {
             let pos = layout::offset_at(text, &rows, target, col);
+            drop(rows);
             self.editor.set_cursor(pos);
             return;
         }
+        drop(rows);
         let recalled = if up {
             self.history.older(&self.editor)
         } else {

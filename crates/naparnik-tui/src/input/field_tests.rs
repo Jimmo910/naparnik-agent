@@ -37,6 +37,38 @@ fn burst(s: &mut InputState, text: &str) {
 }
 
 #[test]
+fn returned_pastes_keep_their_text_and_do_not_turn_into_typed_mentions() {
+    let mut s = InputState::new();
+    let unknown = format!("@s:a {}", "я".repeat(3000));
+    typed(&mut s, "draft ");
+    s.paste(&lines(12));
+    s.bring_back(std::slice::from_ref(&unknown));
+    assert_eq!(s.text().matches("[вставка ").count(), 2);
+    assert_eq!(send(&mut s), format!("{unknown}\n\ndraft {}", lines(12)));
+    assert!(!s.take_typed().unwrap().contains("@s:a"));
+}
+
+#[test]
+fn unchanged_frames_share_the_field_layout_until_edit_or_resize() {
+    use super::layout::WRAPS;
+
+    let mut s = InputState::new();
+    s.set_text(&lines(120));
+    WRAPS.with(|count| count.set(0));
+    for _ in 0..10 {
+        draw(&s, 50, None);
+    }
+    assert_eq!(WRAPS.with(std::cell::Cell::get), 1);
+    s.handle_key(key(KeyCode::Left));
+    draw(&s, 50, None);
+    assert_eq!(WRAPS.with(std::cell::Cell::get), 1);
+    draw(&s, 40, None);
+    s.set_text("x");
+    assert_eq!(draw(&s, 40, None).0, ["› x"]);
+    assert_eq!(WRAPS.with(std::cell::Cell::get), 3);
+}
+
+#[test]
 fn a_big_paste_is_a_placeholder_and_is_sent_in_full() {
     let mut s = InputState::new();
     typed(&mut s, "вот: ");

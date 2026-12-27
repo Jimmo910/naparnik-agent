@@ -135,7 +135,8 @@ impl ApprovalPrompt {
     ) -> Vec<Line<'static>> {
         let title = Span::styled(question.title(), theme.accent().patch(theme.bold()));
         let mut out = wrap_all(vec![Line::from(title)], width);
-        let body = body_lines(question, width, theme);
+        let mut cache = self.body_rows.borrow_mut();
+        let body = cache.get(width, theme, || body_lines(question, width, theme));
         let mut tail = self.tail(question, width, theme, true);
         if out.len() + body.len().min(BODY_ROWS) + tail.len() > rows {
             tail = self.tail(question, width, theme, false);
@@ -169,12 +170,11 @@ impl ApprovalPrompt {
             }
         }
         let keys = if let Some(field) = &self.comment {
-            let label = Span::styled(format!("{} ", question.field()), theme.bold());
-            let typed = sanitize(&field.replace('\n', " ")).into_owned();
-            let cursor = Span::styled("▏", theme.accent());
-            out.extend(wrap_all(
-                vec![Line::from(vec![label, Span::raw(typed), cursor])],
+            out.push(super::refused::comment_line(
+                question.field(),
+                field,
                 width,
+                theme,
             ));
             text::ASKED_FIELD_KEYS.to_owned()
         } else {

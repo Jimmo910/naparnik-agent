@@ -137,16 +137,18 @@ impl App {
 
     /// The rows above the input field; none while a dialog needs the room and the keyboard.
     pub(super) fn queue_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let entries = self.queue.shared.snapshot();
-        if entries.is_empty() || self.dialog_open() {
+        if self.dialog_open() {
+            return Vec::new();
+        }
+        let (count, shown) = self.queue.shared.preview(SHOWN, usize::from(width) + 1);
+        if count == 0 {
             return Vec::new();
         }
         let style = self.theme.dim();
         let row = |text: String| truncate(Line::from(Span::styled(text, style)), width);
-        let shown = entries.iter().skip(entries.len().saturating_sub(SHOWN));
-        std::iter::once(row(text::queue_header(entries.len())))
-            .chain(shown.map(|entry| {
-                let text = sanitize(entry.shown()).replace('\n', text::APPROVAL_LINE_BREAK);
+        std::iter::once(row(text::queue_header(count)))
+            .chain(shown.iter().map(|entry| {
+                let text = sanitize(entry).replace('\n', text::APPROVAL_LINE_BREAK);
                 row(format!("  › {text}"))
             }))
             .collect()

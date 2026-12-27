@@ -19,15 +19,15 @@ pub(super) enum PreviewKind {
     Other,
 }
 
-/// The title, reason and task belong to one prompt. Only the layout changes.
+/// The task, plan or question belongs to one prompt. Only the layout and style change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct TaskRows {
+pub(super) struct PromptRows {
     width: u16,
     theme: Theme,
     lines: Vec<Line<'static>>,
 }
 
-impl TaskRows {
+impl PromptRows {
     pub(super) fn get(
         &mut self,
         width: u16,
@@ -102,7 +102,7 @@ impl ApprovalPrompt {
     }
 
     fn task_page(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {
-        let mut cache = self.task_rows.borrow_mut();
+        let mut cache = self.body_rows.borrow_mut();
         if cache.width != width {
             self.scroll.first.set(0);
             self.scroll.seen.set(0);
