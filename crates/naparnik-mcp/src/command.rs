@@ -28,10 +28,10 @@ pub(crate) fn program(command: &str, child_path: Option<&str>, cwd: &Path) -> Pa
         let process_path = std::env::var("PATH").ok();
         let pathext = std::env::var("PATHEXT").ok();
         let path = child_path.or(process_path.as_deref());
-        if let Some(found) =
-            resolve_windows_command(command, path, pathext.as_deref(), &|p| p.is_file())
-        {
-            return found;
+        if let Some(found) = resolve_windows_command(command, path, pathext.as_deref(), &|p| {
+            cwd.join(p).is_file()
+        }) {
+            return cwd.join(found);
         }
     }
     PathBuf::from(command)

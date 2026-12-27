@@ -10,7 +10,8 @@ const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
 
 /// After the model's command: `-Command` turns a failing last statement into exit code 1, also
 /// when it is a program that exited with its own code (`git` with 128); that code is passed
-/// through instead. A failing cmdlet stays 1, a successful end 0, an `exit N` of the command wins.
+/// through instead. A failing cmdlet can inherit a previous program's nonzero `$LASTEXITCODE`,
+/// otherwise it gives 1. A successful end gives 0 and an explicit `exit N` wins.
 #[cfg(any(windows, test))]
 const POWERSHELL_EPILOGUE: &str =
     "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n";

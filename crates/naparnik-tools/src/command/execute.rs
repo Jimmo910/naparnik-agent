@@ -194,8 +194,11 @@ async fn wait(
             }
             done = &mut *work => return End::Done(Box::new(done)),
             // Not a command that is being stopped: the model would hear that it goes on.
-            () = asked, if listening && !job.stop_token().is_cancelled() => {
-                if let Some(id) = background.and_then(|list| list.add(job)) {
+            () = asked, if listening => {
+                // The timeout can start stopping the tree during this same select.
+                if !job.stop_token().is_cancelled()
+                    && let Some(id) = background.and_then(|list| list.add(job))
+                {
                     return End::Moved(id);
                 }
                 listening = false;
