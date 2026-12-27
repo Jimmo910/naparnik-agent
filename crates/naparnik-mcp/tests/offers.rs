@@ -541,6 +541,21 @@ async fn names_that_collide_are_shown_in_status_and_once_at_start() {
     assert!(manager.warnings()[0].ends_with(&notes[0]));
 }
 
+#[tokio::test]
+async fn dropped_tool_names_share_one_line_in_status_and_at_start() {
+    let tool = |name| rmcp::model::Tool::new(name, "Demo", Arc::new(serde_json::Map::new()));
+    let script = McpScript {
+        tools: Some(vec![tool("one__two"), tool("one\n\ttwo")]),
+        ..McpScript::default()
+    };
+    let site = McpHttpServer::scripted(script).await.unwrap();
+    let manager = start(&site).await;
+    for line in [&manager.status()[0].notes[0], &manager.warnings()[0]] {
+        assert!(line.ends_with("one two"), "{line:?}");
+        assert!(!line.contains(['\n', '\t']), "{line:?}");
+    }
+}
+
 /// A server that spells one command in many ways: they count as one, and the prompt behind them is there.
 #[tokio::test]
 async fn prompts_with_one_command_count_once() {

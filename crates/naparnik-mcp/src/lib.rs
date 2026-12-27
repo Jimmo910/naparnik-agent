@@ -51,7 +51,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use naparnik_core::config::{EnvSource, FilePins, McpServerConfig, McpServers, McpSource};
-use naparnik_core::display::sanitize;
 use naparnik_core::proxy::ProxyChoice;
 use naparnik_core::sandbox::{BackgroundWatch, CommandSandbox, CommandWatch};
 use naparnik_core::tool::{SharedTools, Tool, shortened_names};
@@ -69,8 +68,7 @@ pub use sign_in::{SignInError, SignedIn, SignedOut};
 use tokio::sync::watch;
 use tool::has_usable_schema;
 pub use tool::{
-    MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, schema_chars,
-    tool_name,
+    MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, tool_name,
 };
 
 /// Total size of all MCP tool definitions above which `doctor`, `/mcp` and the session start
@@ -468,16 +466,9 @@ fn not_started(
     servers.values().zip(held).map(server).collect()
 }
 
-/// The server's own tool names, comma-separated, control characters escaped, cut to
-/// [`MAX_NAMES_CHARS`].
+/// Tool or prompt names on one safe line, cut to [`MAX_NAMES_CHARS`].
 fn names_list(names: &[&str]) -> String {
-    let joined = sanitize(&names.join(", ")).into_owned();
-    if joined.chars().count() <= MAX_NAMES_CHARS {
-        return joined;
-    }
-    let mut cut: String = joined.chars().take(MAX_NAMES_CHARS - 1).collect();
-    cut.push('…');
-    cut
+    line::line(&names.join(", "), MAX_NAMES_CHARS)
 }
 
 impl McpManager {
