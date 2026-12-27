@@ -1,7 +1,6 @@
 //! Reading resources: the tool [`ResourceTool`] for the model and the words `@server:address` in the
 //! user's message. An address goes to the server as it is; nothing is opened here for it, whatever
-//! its scheme. Only text is given: the service takes no pictures, and other bytes are of no use to
-//! the model.
+//! its scheme. We pass on only resource text. Users can attach images separately.
 
 use std::sync::Arc;
 

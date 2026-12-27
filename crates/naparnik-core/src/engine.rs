@@ -106,7 +106,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
-pub use attachments::{AttachmentDraft, UploadFile};
+pub use attachments::{AttachmentDraft, AttachmentSender, UploadFile};
 use client_call::{Edit, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
@@ -943,7 +943,7 @@ impl State {
                 self.while_closing(stream.next()).await
             };
             if sent.needs_echo() && !sent.confirmed_by(&item) {
-                if recover::Sent::skip_ignored(&item, &mut after_ignored) {
+                if self.skip_ignored(&item, &mut after_ignored) {
                     continue;
                 }
                 return self.unconfirmed(conversation, sent, item).await;

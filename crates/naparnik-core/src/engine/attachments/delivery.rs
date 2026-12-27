@@ -15,10 +15,13 @@ impl Sent {
     pub(in crate::engine) fn needs_echo(&self) -> bool {
         !self.committed && !self.message.attachments().is_empty()
     }
+}
 
+impl State {
     /// The service can close an earlier call before echoing our question.
     /// Its echo and optional diagnostics must not become our recovery point.
     pub(in crate::engine) fn skip_ignored(
+        &mut self,
         item: &Option<Result<StreamEvent, ApiError>>,
         after_ignored: &mut bool,
     ) -> bool {
@@ -31,11 +34,16 @@ impl Sent {
                 *after_ignored = true;
                 true
             }
-            Some(Ok(StreamEvent::Diagnostics(_))) => std::mem::take(after_ignored),
+            Some(Ok(StreamEvent::Diagnostics(report))) if std::mem::take(after_ignored) => {
+                self.on_diagnostics(report);
+                true
+            }
             _ => false,
         }
     }
+}
 
+impl Sent {
     pub(in crate::engine) fn confirmed_by(
         &self,
         item: &Option<Result<StreamEvent, ApiError>>,

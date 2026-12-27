@@ -129,6 +129,7 @@ fn check_task(task: &str, fixed: bool, workmate: &Catalog) -> Result<(), LoopErr
         | Command::Rewind
         | Command::Fork
         | Command::Mode(_)
+        | Command::Files(_)
         | Command::Find(_)
         | Command::Mouse
         | Command::Theme(_)
