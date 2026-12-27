@@ -26,6 +26,8 @@ mod offers;
 mod sign_in;
 mod text;
 
+#[cfg(test)]
+pub(crate) use ending::tests::held_renewal;
 pub use ending::{Starting, last_renewals};
 pub use offers::resources_text;
 #[cfg(test)]

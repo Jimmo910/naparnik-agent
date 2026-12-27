@@ -103,8 +103,10 @@ fn one_line(json: &str) -> String {
         quoted = escaped || c != '"';
         escaped = !escaped && c == '\\';
         if is_unsafe(c) {
-            // Writing to a `String` cannot fail.
-            let _ = write!(out, "\\u{:04x}", u32::from(c));
+            // Each JSON escape holds one UTF-16 code unit. Writing to a `String` cannot fail.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
         } else {
             out.push(c);
         }
@@ -164,6 +166,14 @@ mod tests {
         assert_eq!(line, "{\"a\":\"\\u009b2J\\u202e\"}");
         assert_eq!(value["a"], json!("\u{9b}2J\u{202e}"));
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+    }
+
+    #[test]
+    fn escaped_characters_outside_the_bmp_keep_the_checked_value() -> Result<(), Reason> {
+        let (value, line) = read("{\"\u{e0100}\":\"\u{1d173}\"}")?;
+        assert_eq!(line, r#"{"\udb40\udd00":"\ud834\udd73"}"#);
+        assert_eq!(serde_json::from_str::<Value>(&line).ok(), Some(value));
+        Ok(())
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 pub(crate) mod consent;
 mod isolation;
+mod mode;
 pub(crate) mod shutdown;
 mod tools;
 
@@ -16,6 +17,7 @@ use naparnik_api::{Client, ConversationParams};
 use naparnik_core::background::Background;
 use naparnik_core::config::{CheckOrigin, Dirs, PermissionMode, add_project_allow_rule, find_key};
 use naparnik_core::context_report::ContextSources;
+use naparnik_core::display::sanitize;
 use naparnik_core::engine::{
     Engine, EngineConfig, EngineHandle, PersistRuleFn, PreambleSource, ResumeState,
 };
@@ -43,6 +45,8 @@ use crate::text;
 pub(crate) use isolation::{
     close_original, command_sandbox, protected_files, sandbox_policy, server_sandbox,
 };
+pub(crate) use mode::confirmations;
+use mode::session_mode;
 use tools::{background_of, builtin_tools, dialog_tools, loop_tools};
 
 /// How long `exec` waits for the conversation to be deleted on exit.
@@ -52,8 +56,7 @@ pub const DELETE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy)]
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender
 pub struct Setup {
-    /// `--mode`. `None`: the mode saved in a resumed session unless it is wider than the
-    /// settings' mode, otherwise the settings' mode (see [`effective_mode`]).
+    /// `--mode` or the mode carried over by a fork (see [`session_mode`]).
     pub mode: Option<PermissionMode>,
     pub max_rounds: Option<u32>,
     /// `exec`: every `Ask` is refused.
@@ -90,6 +93,8 @@ pub struct Session {
     pub journal_failed: Arc<AtomicBool>,
     /// The permission mode the session started with.
     pub mode: PermissionMode,
+    /// The journal was in plan mode and the session is continuing in it.
+    pub resumed_plan: bool,
     /// The confirmations switch of the session's policy (in effect while the mode is
     /// `full-auto`).
     pub confirmations: Confirmations,
@@ -130,6 +135,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// Add the hint only after the mode for this run is known.
+    pub fn terminal_recap(&self, mut recap: String) -> String {
+        if self.resumed_plan {
+            recap.push_str(text::RESUMED_PLAN);
+            recap.push('\n');
+        }
+        recap
+    }
+
     /// The names of all client tools offered to the model now.
     pub fn tool_names(&self) -> Vec<String> {
         self.context.tool_names(&self.tools)
@@ -212,42 +226,6 @@ pub fn onec_status(report: &DetectionReport) -> Vec<String> {
         .into_iter()
         .map(|line| format!("{} {line}", text::ONEC_STATUS))
         .collect()
-}
-
-/// The mode of a session: `--mode`; else the one saved in the resumed session, but never wider
-/// than `configured` (the settings' mode after the trust check and `NAPARNIK_MODE`); else
-/// `configured`. The second value is the warning to print when the saved mode was narrowed.
-pub fn effective_mode(
-    explicit: Option<PermissionMode>,
-    saved: Option<PermissionMode>,
-    configured: PermissionMode,
-) -> (PermissionMode, Option<String>) {
-    match (explicit, saved) {
-        (Some(mode), _) => (mode, None),
-        (None, Some(saved)) if saved.is_wider_than(configured) => (
-            configured,
-            Some(format!(
-                "{} {saved} {} {configured}",
-                text::SESSION_MODE_WIDER,
-                text::SESSION_MODE_WIDER_USED
-            )),
-        ),
-        (None, Some(saved)) => (saved, None),
-        (None, None) => (configured, None),
-    }
-}
-
-/// The confirmations switch: off by `--yolo`, `[permissions] skip_all_confirmations` of the user
-/// file or `NAPARNIK_YOLO` (never by the project file, see `naparnik_core::config`). The switch
-/// has effect only while the mode is `full-auto`, so when it is on and no `--mode` is given the
-/// session starts in `full-auto` (`--yolo` with another `--mode` is refused by
-/// [`crate::cli::Cli::check`]; the setting with another `--mode` waits for `/mode full-auto`).
-pub fn confirmations(yolo: bool, skip_all_setting: bool) -> Confirmations {
-    if yolo || skip_all_setting {
-        Confirmations::SkipAll
-    } else {
-        Confirmations::Normal
-    }
 }
 
 /// The journal side of a session start.
@@ -444,25 +422,6 @@ fn add_workmate(
     Ok((catalog, Arc::new(rules)))
 }
 
-/// The mode the session starts in and its confirmations switch; their warnings join the others.
-fn session_mode(
-    ctx: &Context,
-    setup: Setup,
-    opened: &mut Opened,
-) -> (PermissionMode, Confirmations) {
-    let settings = &ctx.config.settings;
-    let confirmations = confirmations(setup.yolo, settings.skip_all_confirmations);
-    let explicit = setup
-        .mode
-        .or((confirmations == Confirmations::SkipAll).then_some(PermissionMode::FullAuto));
-    let (mode, narrowed) = effective_mode(explicit, opened.saved_mode, settings.mode);
-    opened.warnings.extend(narrowed);
-    if confirmations == Confirmations::SkipAll && mode == PermissionMode::FullAuto {
-        opened.warnings.insert(0, text::YOLO_WARNING.to_owned());
-    }
-    (mode, confirmations)
-}
-
 /// Builds and spawns the engine (on the current tokio runtime) for `source`. Waits for the MCP
 /// servers to start (at most the longest `startup_timeout`): their tools are offered from the
 /// first message; a server that failed gives a start warning.
@@ -479,7 +438,7 @@ pub async fn start(
     let background = background_of(&source);
     let mut opened = open_journal(ctx, source);
     opened.warnings.extend(key_warnings);
-    let (mode, confirmations) = session_mode(ctx, setup, &mut opened);
+    let (mode, confirmations, resumed_plan) = session_mode(ctx, setup, &mut opened);
 
     let mut registry = builtin_tools(ctx, setup.non_interactive, &background)?;
     // 1C roots: the 1C tools (only then: a project without 1C does not pay for their
@@ -559,6 +518,7 @@ pub async fn start(
         journal_path: opened.path,
         journal_failed: opened.failed,
         mode,
+        resumed_plan,
         confirmations,
         resumed_conversation,
         lock: opened.lock,
@@ -604,9 +564,11 @@ pub async fn delete_conversation(client: &Client, conversation: &str, timeout: D
             Err(_) => text::EXEC_DELETE_TIMEOUT.to_owned(),
         };
     eprintln!(
-        "{}: {} {conversation}: {problem}",
+        "{}: {} {}: {}",
         text::WARNING,
-        text::EXEC_DELETE_FAILED
+        text::EXEC_DELETE_FAILED,
+        sanitize(conversation),
+        crate::errors::display_message(&problem)
     );
 }
 
@@ -617,6 +579,7 @@ mod startup;
 mod tests {
     use std::sync::atomic::Ordering;
 
+    use super::mode::effective_mode;
     use super::*;
 
     #[test]
