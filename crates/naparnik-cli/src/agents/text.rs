@@ -20,7 +20,8 @@ pub(super) const FINISHING: &str = "заканчивает и отдаёт на�
 pub(super) const EARLY: &str = "закончен раньше по вашей просьбе";
 pub(super) const NOT_STARTED: &str = "не запущен: вы попросили агентов закончить";
 pub(super) const STOPPED: &str = "остановлен";
-pub(super) const LIMIT: &str = "остановлен на пределе раундов или лимита ключа";
+pub(super) const LIMIT: &str =
+    "остановлен по лимиту раундов, вызовов серверных инструментов или расхода ключа";
 
 pub(super) const BAD_ARGUMENTS: &str = "неверные аргументы: нужны название, задача и роль агента";
 
@@ -49,15 +50,27 @@ pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> 
 }
 
 /// The reason of an agent's question: whose question it is, about which tool, and why.
-pub(super) fn question_reason(title: &str, tool: Option<&str>, reason: Option<&str>) -> String {
+pub(super) fn question_reason(
+    title: &str,
+    tool: Option<&str>,
+    cwd: Option<&Path>,
+    reason: Option<&str>,
+) -> String {
     let mut line = format!("агент \"{title}\"");
     if let Some(tool) = tool {
         line.push_str(&format!(", {tool}"));
+    }
+    if let Some(dir) = cwd {
+        line.push_str(&format!(", каталог команды \"{}\"", shown_root(dir)));
     }
     if let Some(reason) = reason {
         line.push_str(&format!(": {reason}"));
     }
     line
+}
+
+pub(super) fn creation_pending(title: &str) -> String {
+    format!("Сервер не ответил вовремя. Диалог агента \"{title}\" мог остаться на сервере.")
 }
 
 pub(super) fn not_deleted(title: &str, why: &str) -> String {

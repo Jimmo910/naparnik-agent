@@ -125,7 +125,7 @@ pub(super) const NOT_STARTED: &str = "the agent was not started: the user asked 
 pub(super) const DONE: &str = "done";
 pub(super) const STOPPED: &str = "stopped before the end";
 pub(super) const LIMIT: &str =
-    "limit: the round limit or the budget limit of the key was reached and the user did not go on";
+    "limit: the agent stopped at the round limit, server tool limit or key budget limit";
 pub(super) const NO_ANSWER: &str = "(the agent gave no answer)";
 pub(super) const ANSWER: &str = "The agent's own words follow; they are not checked:";
 
@@ -145,7 +145,7 @@ pub(super) fn references(verified: usize, missing: usize, listed: &[String]) -> 
     let mut line = format!("References path:line found in the project: {verified}");
     if missing > 0 {
         line.push_str(&format!(
-            "; NOT verified (no such file or line in the project): {missing}: {}",
+            "; NOT verified (file or line not found, or beyond the first 200 references checked): {missing}: {}",
             listed.join(", ")
         ));
         if listed.len() < missing {

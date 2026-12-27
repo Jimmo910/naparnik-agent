@@ -110,6 +110,25 @@ async fn the_consent_leaves_out_what_is_dangerous() {
 }
 
 #[tokio::test]
+async fn declining_the_server_tool_limit_stops_the_agent_at_the_limit() {
+    let validate = |id| calls(vec![call(id, "mcp__syntax-checker__validate", &json!({}))]);
+    let fake = one_runner(vec![validate("s1"), validate("s2")]);
+    let mut session = Session::start_configured(project(), fake, &Options::default(), |config| {
+        config.server_tools.max_auto_accept_in_row = 1;
+    });
+    assert_eq!(
+        session.asked(no()).await.kind,
+        ApprovalKind::ServerToolLimit
+    );
+    assert_eq!(statuses(&session, 0), [ToolStatus::Accepted]);
+    session.turn().await;
+    let result = result(&session);
+    assert_eq!(result.status, ToolStatus::Error);
+    assert!(text_of(&result).contains("Status: limit: "), "{result:?}");
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
 async fn a_server_tool_approval_lasts_only_for_the_agent_that_asked() {
     const TOOL: &str = "mcp__web__fetch";
     let fetch = |id| calls(vec![call(id, TOOL, &json!({"url": "https://example.org"}))]);
@@ -361,6 +380,49 @@ async fn asked_of_two(tmp: tempfile::TempDir, role: Start, commands: [&str; 2]) 
 type Start = fn(&str, &str) -> (String, String, String);
 
 #[tokio::test]
+async fn an_agent_question_names_the_command_directory() {
+    let tmp = project();
+    std::fs::create_dir(tmp.path().join("proj/other")).unwrap();
+    let echo_in = |id, cwd: &str| {
+        let args = json!({"command": "echo 1", "cwd": cwd});
+        call(id, "run_command", &args)
+    };
+    let replies = vec![
+        calls(vec![echo_in("x1", "src"), echo_in("x2", "other")]),
+        calls(vec![echo_in("x3", "other"), echo_in("x4", "src/../other")]),
+        say("Готово."),
+    ];
+    let mut session = Session::start_in(tmp, one_runner(replies), &asking());
+    assert_eq!(session.asked(Decision::Allow).await.agent, START);
+    for dir in ["src", "other"] {
+        let asked = session.asked(Decision::Allow).await;
+        assert_eq!(asked.agent, CALL);
+        assert_eq!(asked.summary, "echo 1");
+        let path = session.root().join(dir).canonicalize().unwrap();
+        let shown = naparnik_core::permissions::shown_root(&path);
+        assert!(asked.reason.contains(&shown), "{}", asked.reason);
+    }
+    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(statuses(&session, 0), [ToolStatus::Ok, ToolStatus::Ok]);
+    assert_eq!(statuses(&session, 1), [ToolStatus::Ok, ToolStatus::Ok]);
+}
+
+#[tokio::test]
+async fn the_report_keeps_the_exit_code_when_a_later_message_reuses_an_id() {
+    let replies = vec![
+        calls(vec![command("x1", "exit 3")]),
+        read("x1", "src/a.rs"),
+        say("Готово."),
+    ];
+    let mut session = Session::start(one_runner(replies), &Options::default());
+    session.turn().await;
+    assert_eq!(statuses(&session, 1), [ToolStatus::Ok]);
+    let result = result(&session);
+    let text = text_of(&result);
+    assert!(text.contains("Command: exit 3 -> exit code: 3\n"), "{text}");
+}
+
+#[tokio::test]
 async fn the_same_question_of_two_agents_is_asked_once() {
     let same = ["echo 1", "echo 1"];
     assert_eq!(asked_of_two(project(), runner, same).await, 1);
@@ -443,7 +505,9 @@ async fn an_agent_asked_to_finish_returns_what_it_has() {
     session.asked(Decision::Allow).await;
     session.asked(Decision::Allow).await;
     assert_eq!(session.asked(Decision::FinishAgent).await.agent, CALL);
-    let events = session.turn().await;
+    let events = tokio::time::timeout(Duration::from_secs(2), session.turn())
+        .await
+        .unwrap();
     assert_eq!(questions(&events), 0);
     let progress = progress_of(&events, "c1");
     assert!(
@@ -463,6 +527,26 @@ async fn an_agent_asked_to_finish_returns_what_it_has() {
     assert_eq!(result.status, ToolStatus::Ok);
     assert!(text.contains("Status: finished early: "), "{text}");
     assert!(text.contains("Command: echo 1 -> exit code: 0\n"), "{text}");
+    assert!(text.ends_with("Нашёл половину."), "{text}");
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
+async fn finish_returns_the_last_message_when_the_concluding_answer_times_out() {
+    let first = Reply::Say("Нашёл половину.".into(), vec![command("x1", "echo 1")]);
+    let mut session = Session::start(one_runner(vec![first, Reply::Hang]), &asking());
+    assert_eq!(session.asked(Decision::Allow).await.agent, START);
+    session
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    session.op(Op::FinishAgents);
+    let events = session.turn().await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert_eq!(texts(&session, "task-1"), [model_text::FINISH]);
+    let result = result(&session);
+    let text = text_of(&result);
+    assert_eq!(result.status, ToolStatus::Ok);
+    assert!(text.contains("Status: finished early: "), "{text}");
     assert!(text.ends_with("Нашёл половину."), "{text}");
     session.cleaned_up(&["conv-2"]).await;
 }

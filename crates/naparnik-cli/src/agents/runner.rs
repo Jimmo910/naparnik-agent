@@ -2,6 +2,7 @@
 //! call that started it: when the call is dropped (an interrupt), it still stops the child and
 //! deletes the child's conversation.
 
+mod commands;
 mod stage;
 
 use std::future::Future;
@@ -31,6 +32,7 @@ use super::job::Job;
 use super::role::Role;
 use super::workspace::{Work, Workspace};
 use super::{model_text, text};
+use commands::Commands;
 use stage::Stage;
 
 /// The longest wait for each step of stopping a child.
@@ -39,11 +41,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest progress line, in characters.
 const PROGRESS_CHARS: usize = 200;
-/// Longest command in the report, in characters.
-const COMMAND_CHARS: usize = 200;
-const RUN_COMMAND: &str = "run_command";
-/// How the result of a command that ran begins (`naparnik_tools::command`).
-const EXIT_CODE: &str = "exit code: ";
 
 /// How the agent ended, from the events of its engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +50,7 @@ pub(super) enum Status {
     Early,
     Failed(String),
     Stopped,
-    /// The round limit or the budget stop, and the user did not go on.
+    /// A round, server tool or budget limit stopped the agent.
     Limit,
 }
 
@@ -82,7 +79,6 @@ impl Finished {
 /// A command the agent called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Ran {
-    call_id: String,
     pub(super) command: String,
     /// `exit code: 0`; `None`: it did not run or has not ended.
     pub(super) exit: Option<String>,
@@ -132,7 +128,7 @@ async fn run(mut child: Child, host: &AgentHost, ctx: &ToolContext) -> Finished 
     Finished {
         status,
         text: child.text,
-        commands: child.commands,
+        commands: child.commands.ran,
         work: None,
     }
 }
@@ -166,7 +162,7 @@ struct Child {
     /// The user did not let the child go on after a limit.
     limit: bool,
     text: String,
-    commands: Vec<Ran>,
+    commands: Commands,
 }
 
 impl Child {
@@ -240,7 +236,7 @@ impl Child {
             conversation: None,
             limit: false,
             text: String::new(),
-            commands: Vec::new(),
+            commands: Commands::default(),
         })
     }
 
@@ -250,6 +246,7 @@ impl Child {
         loop {
             tokio::select! {
                 biased;
+                () = self.stage.last_answer_timeout() => return Status::Early,
                 Ok(()) = self.policy.changed() => self.follow_mode(),
                 () = self.ctx.finish_asked(), if !self.stage.finishing() => {
                     question = None;
@@ -341,6 +338,7 @@ impl Child {
         risk: Option<Risk>,
         reason: Option<&str>,
         command: &str,
+        cwd: PathBuf,
     ) -> Option<QuestionKey> {
         let ordinary = kind == ApprovalKind::Tool
             && risk == Some(Risk::Execute)
@@ -348,7 +346,7 @@ impl Child {
         ordinary.then(|| QuestionKey {
             tool: self.tool.clone(),
             what: command.to_owned(),
-            cwd: self.cwd.clone(),
+            cwd,
             reason: reason.map(str::to_owned),
         })
     }
@@ -410,8 +408,13 @@ impl Child {
             return None;
         }
         let tool = call_id.is_some().then_some(self.tool.as_str());
+        let cwd = call_id
+            .as_deref()
+            .and_then(|id| self.commands.directory(id, &summary, &self.cwd));
+        let shown = cwd.as_deref().filter(|dir| *dir != self.cwd.as_path());
+        let why = text::question_reason(&self.title, tool, shown, reason.as_deref());
         let key = if reads_outside.is_empty() {
-            self.key(kind, risk, reason.as_deref(), &summary)
+            cwd.and_then(|dir| self.key(kind, risk, reason.as_deref(), &summary, dir))
         } else {
             Some(self.read_key(&reads_outside))
         };
@@ -419,7 +422,7 @@ impl Child {
             kind,
             summary,
             risk,
-            reason: Some(text::question_reason(&self.title, tool, reason.as_deref())),
+            reason: Some(why),
             preview,
             agent: Some(agent),
             reads_outside,
@@ -430,7 +433,10 @@ impl Child {
         let ctx = self.ctx.clone();
         let asked = Asked {
             request_id,
-            ends_turn: kind == ApprovalKind::ContinueTurn,
+            ends_turn: matches!(
+                kind,
+                ApprovalKind::ContinueTurn | ApprovalKind::ServerToolLimit
+            ),
         };
         Some(Box::pin(async move {
             let decision = ctx.ask_user(question).await;
@@ -452,7 +458,9 @@ impl Child {
             Event::Warning { message } => {
                 progress(&self.ctx, &format!("{}: {message}", text::WARNING));
             }
-            Event::TurnCompleted { .. } => return Some(self.completed()),
+            Event::TurnCompleted {
+                stopped_by_user, ..
+            } => return Some(self.completed(stopped_by_user)),
             Event::TurnInterrupted => return self.interrupted(),
             Event::Error { kind, message } => {
                 return Some(if kind == ErrorKind::BudgetExceeded {
@@ -469,6 +477,7 @@ impl Child {
     /// Whether there is a conversation to delete, the last message, and the commands with their
     /// exit codes.
     fn track(&mut self, event: &Event) {
+        self.commands.track(event);
         match event {
             Event::AssistantMessage { text, .. } => {
                 if self.stage == Stage::Silent {
@@ -478,34 +487,14 @@ impl Child {
                     self.text.clone_from(text);
                 }
             }
-            Event::ToolCallStarted {
-                call_id,
-                name,
-                summary,
-                ..
-            } if name == RUN_COMMAND => self.commands.push(Ran {
-                call_id: call_id.clone(),
-                command: paragraph(&sanitize(summary), COMMAND_CHARS),
-                exit: None,
-            }),
-            Event::ToolCallFinished {
-                call_id,
-                output_preview,
-                ..
-            } => {
-                let ran = self.commands.iter_mut().rfind(|c| c.call_id == *call_id);
-                if let Some(ran) = ran {
-                    let line = output_preview.lines().next();
-                    ran.exit = line.filter(|l| l.starts_with(EXIT_CODE)).map(str::to_owned);
-                }
-            }
-            // Right after it the engine creates the conversation.
-            Event::UserMessage { .. } => self.creating = true,
+            Event::UserMessage { .. } => self.creating = self.conversation.is_none(),
             Event::ConversationStarted { conversation_uuid } => {
                 self.creating = false;
                 self.conversation = Some(conversation_uuid.clone());
             }
-            Event::Error { .. } | Event::TurnInterrupted => self.creating = false,
+            Event::Error { .. } | Event::TurnInterrupted | Event::TurnCompleted { .. } => {
+                self.creating = false;
+            }
             _ => {}
         }
     }
@@ -529,6 +518,11 @@ impl Child {
             }
         })
         .await;
+        if self.creating {
+            self.ctx.emit(Event::Warning {
+                message: text::creation_pending(&self.title),
+            });
+        }
         let _ = self.engine.ops.send(Op::Shutdown);
         if timeout(STOP_TIMEOUT, &mut self.engine.task).await.is_err() {
             self.engine.task.abort();

@@ -638,6 +638,24 @@ async fn an_agent_is_asked_about_and_answers_with_checked_references() {
 }
 
 #[tokio::test]
+async fn the_report_explains_how_many_references_were_checked() {
+    let tmp = project();
+    std::fs::write(tmp.path().join("proj/src/a.rs"), "line\n".repeat(201)).unwrap();
+    let refs: Vec<_> = (1..=201).map(|n| format!("src/a.rs:{n}")).collect();
+    let fake = one_agent(vec![say(&refs.join(" "))]);
+    let mut session = Session::start_in(tmp, fake, &Options::default());
+    session.turn().await;
+    let result = result(&session);
+    let text = text_of(&result);
+    assert!(
+        text.contains("found in the project: 200; NOT verified"),
+        "{text}"
+    );
+    assert!(text.contains("first 200"), "{text}");
+    assert!(text.contains(": 1: src/a.rs:201\n"), "{text}");
+}
+
+#[tokio::test]
 async fn three_agents_run_at_once_and_the_fourth_waits() {
     let gate = Arc::new(Semaphore::new(0));
     let held = |text: &str| vec![Reply::Held(Arc::clone(&gate), text.to_owned())];
@@ -776,6 +794,28 @@ async fn an_interrupt_stops_the_agent_and_deletes_its_conversation() {
     session.op(Op::Interrupt);
     session.turn().await;
     session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
+async fn an_interrupt_during_slow_creation_warns_about_the_agent_conversation() {
+    let mut fake = one_agent(vec![Reply::Hang]);
+    fake.create_delay = Duration::from_secs(3);
+    let mut session = Session::start(fake, &Options::default());
+    tokio::time::timeout(WAIT, async {
+        while session.fake.server().created < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    session.op(Op::Interrupt);
+    let warned = |e: &Event| {
+        matches!(e, Event::Warning { message }
+            if message.contains("T-task-1") && message.contains("мог остаться"))
+    };
+    let events = session.until(warned).await;
+    assert!(events.contains(&Event::TurnInterrupted), "{events:?}");
+    session.cleaned_up(&[]).await;
 }
 
 #[tokio::test]
