@@ -26,8 +26,8 @@ function Test-OneQueued($Screen) {
 }
 
 function Test-Streaming($Screen) {
-    return $Screen.Title.Contains($settings.working) -and (Row-Of $Screen "live-$turn-") -ge 0 -and
-        (Row-Of $Screen "done-$turn-") -eq -1
+    return $Screen.Title.Contains($settings.working) -and (Row-Of $Screen "live-${turn}-") -ge 0 -and
+        (Row-Of $Screen "done-${turn}-") -eq -1
 }
 
 function Measure-DuringAnswer($Delay) {
@@ -69,7 +69,7 @@ function Invoke-FastTyping {
     $count = $settings.typing
     foreach ($turn in 1..$count) {
         Send-TimedWord 60
-        $result = Await-Screen "idle turn $turn: answer or line break" {
+        $result = Await-Screen "idle turn ${turn}: answer or line break" {
             param($s)
             (Test-LineBreak $s) -or ((Test-Streaming $s) -and (Test-FreshField $s))
         }
@@ -88,7 +88,7 @@ function Invoke-FastTyping {
         $slow += Measure-DuringAnswer 150
         [void](Await-Screen "idle after answer $turn" {
             param($s)
-            $s.Title.Contains($settings.title) -and (Row-Of $s "done-$turn-") -ge 0 -and
+            $s.Title.Contains($settings.title) -and (Row-Of $s "done-${turn}-") -ge 0 -and
                 (Test-FreshField $s)
         })
     }
