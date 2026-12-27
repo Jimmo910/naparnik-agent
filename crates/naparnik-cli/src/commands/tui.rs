@@ -215,29 +215,36 @@ async fn run_terminal(
                 // A `/fork` goes on in the mode it was made in.
                 let mode = app.take_fork_mode().or(setup.mode);
                 let setup = Setup { mode, ..setup };
-                let switched = tokio::select! {
-                    switched = open_next(ctx, setup, retention, session, &entry, app) => switched,
+                let next = tokio::select! {
+                    result = open_next(ctx, setup, retention, session, &entry, app) => result?,
                     () = terminal.wait_for_interrupt() => break Ok(EXIT_INTERRUPTED),
                 };
-                if let Some(next) = switched? {
+                let switched = next.is_some();
+                if let Some(next) = next {
                     // Once shutdown begins, a second interrupt must not drop the old session.
                     switch(session, next, app, &mut terminal).await;
                 }
-                app.host_replaced();
-                app.status.mode = session.mode;
-                app.status.context_percent = None;
-                // The loops of the old session end with it.
-                let loops = LoopLimits::from(&ctx.config.settings.loops);
-                let stop_percent = ctx.config.settings.budget.stop_percent.get();
-                app.set_loops(loops, stop_percent, session.loop_pace.clone());
-                app.set_queue(session.handle.queue.clone());
-                app.set_background(session.background.clone());
-                app.set_workmate(std::sync::Arc::clone(&session.workmate));
+                finish_resume(ctx, app, session, switched);
             }
             Ok(Exit::Quit | Exit::Edit(_) | Exit::EditFile(_)) => break Ok(EXIT_OK),
             Err(e) => break Err(e.into()),
         }
     }
+}
+
+fn finish_resume(ctx: &Context, app: &mut App, session: &Session, switched: bool) {
+    app.host_replaced();
+    if !switched {
+        return;
+    }
+    app.status.mode = session.mode;
+    app.status.context_percent = None;
+    let loops = LoopLimits::from(&ctx.config.settings.loops);
+    let stop_percent = ctx.config.settings.budget.stop_percent.get();
+    app.set_loops(loops, stop_percent, session.loop_pace.clone());
+    app.set_queue(session.handle.queue.clone());
+    app.set_background(session.background.clone());
+    app.set_workmate(std::sync::Arc::clone(&session.workmate));
 }
 
 /// The TUI's loop until it ends for good: the external editor is served on the way, while the
@@ -496,6 +503,53 @@ mod tests {
         let _held = naparnik_core::session::SessionLock::acquire(&path).unwrap();
         let error = open_for_switch(&path).await.unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(LockError::Held { .. })));
+    }
+
+    #[tokio::test]
+    async fn staying_in_the_session_keeps_its_loops_and_goal() -> anyhow::Result<()> {
+        use naparnik_core::queue::{MessageQueue, Queued};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let ctx = Context::fixture(&root, "https://example.invalid", "fake")?;
+        let setup = Setup {
+            mode: Some(PermissionMode::Ask),
+            max_rounds: None,
+            non_interactive: false,
+            persist_rules: false,
+            ignore_budget: false,
+            prefetch_budget: false,
+            yolo: false,
+        };
+        let source = Source::New { journal: false };
+        let mut current = session::start(&ctx, setup, source, session::Mcp::Start).await?;
+        let mut app = session_app(TuiOptions::from_env(current.mode, true));
+        let queue = MessageQueue::default();
+        queue.push(Queued::Command("/loop 1m check".into()));
+        queue.push(Queued::Command("/goal ready".into()));
+        app.set_queue(queue);
+        app.handle(AppInput::Tick(std::time::Instant::now()));
+        app.handle(AppInput::Engine(Event::TurnStarted));
+        app.handle(AppInput::Engine(Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls: 0,
+            executed_calls: 0,
+            stopped_by_user: false,
+        }));
+        let before = app.loop_status().unwrap();
+        assert!(
+            before.contains("цикл") && before.contains("цель"),
+            "{before}"
+        );
+        app.status.mode = PermissionMode::AutoEdit;
+        finish_resume(&ctx, &mut app, &current, false);
+        assert_eq!(app.loop_status(), Some(before));
+        assert_eq!(app.status.mode, PermissionMode::AutoEdit);
+        finish_resume(&ctx, &mut app, &current, true);
+        assert_eq!(app.loop_status(), None);
+        assert_eq!(app.status.mode, current.mode);
+        current.close().await;
+        Ok(())
     }
 
     #[tokio::test]

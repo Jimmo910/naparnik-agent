@@ -69,7 +69,8 @@ pub use paths::{
 };
 pub use persist::{PersistError, save_setting, save_trust};
 pub use personal::{
-    AgentConsent, add_project_allow_rule, agent_consent, save_agent_consent, withdraw_agent_consent,
+    AgentConsent, add_project_allow_rule, agent_consent, project_allow_rules, save_agent_consent,
+    withdraw_agent_consent,
 };
 pub use pins::{FilePins, changed_file, pin_files};
 pub use sandbox::{SandboxLayer, SandboxMode, SandboxSettings, expand_home};

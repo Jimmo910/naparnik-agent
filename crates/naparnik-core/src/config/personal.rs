@@ -3,7 +3,10 @@
 //! settings file has a key for that consent.
 
 use serde::Deserialize as _;
+use std::fs::File;
+use std::io::{self, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use toml_edit::{Array, DocumentMut, value};
 
 use super::persist::{PersistError, io_error, write_document};
@@ -112,6 +115,32 @@ fn write(path: &Path, rules: Rules) -> Result<(), PersistError> {
     write_document(path, &doc)
 }
 
+/// Hold the sibling lock through the atomic replacement of the document.
+fn lock(dirs: &Dirs, path: &Path) -> Result<File, PersistError> {
+    let lock_path = path.with_extension("lock");
+    std::fs::create_dir_all(&dirs.config).map_err(|e| io_error(&dirs.config, &e))?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| io_error(&lock_path, &e))?;
+    for _ in 0..100 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(e)) => return Err(io_error(&lock_path, &e)),
+        }
+    }
+    Err(io_error(&lock_path, &io::ErrorKind::WouldBlock.into()))
+}
+
+/// The personal rules saved for this project at the start of a session.
+pub fn project_allow_rules(dirs: &Dirs, root: &Path) -> Result<Vec<String>, PersistError> {
+    Ok(read(&file(dirs, root)?)?.allow.unwrap_or_default())
+}
+
 /// The saved consent to agents without questions and the file that holds it. `None` also for a
 /// file that cannot be read: the load of the settings has warned about it.
 pub fn agent_consent(dirs: &Dirs, root: &Path) -> Option<(AgentConsent, PathBuf)> {
@@ -127,6 +156,7 @@ pub fn save_agent_consent(
     consent: AgentConsent,
 ) -> Result<PathBuf, PersistError> {
     let path = file(dirs, root)?;
+    let _lock = lock(dirs, &path)?;
     let mut rules = read(&path)?;
     if rules.agents < Some(consent) {
         rules.agents = Some(consent);
@@ -138,6 +168,11 @@ pub fn save_agent_consent(
 /// Removes the saved consent, if any; the rules stay.
 pub fn withdraw_agent_consent(dirs: &Dirs, root: &Path) -> Result<(), PersistError> {
     let path = file(dirs, root)?;
+    let dir = &dirs.config;
+    if !dir.try_exists().map_err(|e| io_error(dir, &e))? {
+        return Ok(());
+    }
+    let _lock = lock(dirs, &path)?;
     let mut rules = read(&path)?;
     if rules.agents.take().is_some() {
         write(&path, rules)?;
@@ -146,11 +181,8 @@ pub fn withdraw_agent_consent(dirs: &Dirs, root: &Path) -> Result<(), PersistErr
 }
 
 pub(super) fn apply(dirs: &Dirs, root: &Path, settings: &mut Settings, warnings: &mut Vec<String>) {
-    match file(dirs, root).and_then(|path| read(&path)) {
-        Ok(rules) => settings
-            .permissions
-            .allow
-            .extend(rules.allow.unwrap_or_default()),
+    match project_allow_rules(dirs, root) {
+        Ok(rules) => settings.permissions.allow.extend(rules),
         Err(_) => warnings.push(text::INVALID_ALLOW.into()),
     }
 }
@@ -161,6 +193,7 @@ pub fn add_project_allow_rule(
     rule: &str,
 ) -> Result<PathBuf, PersistError> {
     let path = file(dirs, root)?;
+    let _lock = lock(dirs, &path)?;
     let mut rules = read(&path)?;
     let allow = rules.allow.get_or_insert_default();
     if !allow.iter().any(|item| item == rule) {
@@ -180,6 +213,51 @@ mod tests {
     use crate::config::{
         LoadOptions, SettingsLayer, load_with_trust, project_config_file, save_trust,
     };
+
+    #[test]
+    fn parallel_updates_keep_every_project_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dirs = &Dirs::from_bases(root, root);
+        let path = save_agent_consent(dirs, root, AgentConsent::InSandbox).unwrap();
+        let start = &std::sync::Barrier::new(9);
+        let rule = |writer, index| format!("run_command(echo {writer}-{index})");
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                scope.spawn(move || {
+                    start.wait();
+                    for index in 0..20 {
+                        add_project_allow_rule(dirs, root, &rule(writer, index)).unwrap();
+                    }
+                });
+            }
+            start.wait();
+            withdraw_agent_consent(dirs, root).unwrap();
+        });
+        let saved = read(&path).unwrap().allow.unwrap();
+        assert_eq!(saved.len(), 160);
+        for writer in 0..8 {
+            for index in 0..20 {
+                assert!(saved.contains(&rule(writer, index)));
+            }
+        }
+        assert_eq!(agent_consent(dirs, root), None);
+    }
+
+    #[test]
+    fn personal_updates_require_the_project_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dirs = &Dirs::from_bases(root, root);
+        let path = file(dirs, root).unwrap();
+        std::fs::create_dir_all(path.with_extension("lock")).unwrap();
+        let original = "allow = []\nagents = \"in_sandbox\"\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(add_project_allow_rule(dirs, root, "edit_file").is_err());
+        assert!(withdraw_agent_consent(dirs, root).is_err());
+        assert!(save_agent_consent(dirs, root, AgentConsent::WithoutSandbox).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
 
     #[test]
     fn personal_rules_are_local_validated_and_independent_of_trust() {
