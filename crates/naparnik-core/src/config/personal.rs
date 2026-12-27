@@ -115,9 +115,14 @@ fn write(path: &Path, rules: Rules) -> Result<(), PersistError> {
     write_document(path, &doc)
 }
 
+fn lock_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{stem}.lock"))
+}
+
 /// Hold the sibling lock through the atomic replacement of the document.
 fn lock(dirs: &Dirs, path: &Path) -> Result<File, PersistError> {
-    let lock_path = path.with_extension("lock");
+    let lock_path = lock_path(path);
     std::fs::create_dir_all(&dirs.config).map_err(|e| io_error(&dirs.config, &e))?;
     let file = File::options()
         .read(true)
@@ -245,12 +250,27 @@ mod tests {
     }
 
     #[test]
+    fn only_the_document_has_the_allow_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dirs = Dirs::from_bases(root, root);
+        let path = add_project_allow_rule(&dirs, root, "edit_file").unwrap();
+        let documents: Vec<_> = std::fs::read_dir(&dirs.config)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("allow-"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(documents, [path]);
+    }
+
+    #[test]
     fn personal_updates_require_the_project_lock() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let dirs = &Dirs::from_bases(root, root);
         let path = file(dirs, root).unwrap();
-        std::fs::create_dir_all(path.with_extension("lock")).unwrap();
+        std::fs::create_dir_all(lock_path(&path)).unwrap();
         let original = "allow = []\nagents = \"in_sandbox\"\n";
         std::fs::write(&path, original).unwrap();
         assert!(add_project_allow_rule(dirs, root, "edit_file").is_err());
