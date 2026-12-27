@@ -312,7 +312,26 @@ async fn a_fatal_git_error_is_preserved_in_both_patch_checks() {
 }
 
 #[tokio::test]
-async fn exit_one_means_a_conflict_before_writing_and_a_partial_patch_afterwards() {
+async fn exit_one_without_stderr_is_a_git_error_in_both_patch_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let script = if cfg!(windows) {
+        "@exit /b 1\r\n"
+    } else {
+        "#!/bin/sh\nexit 1\n"
+    };
+    let git = scripted(dir.path(), script, &cancel);
+    for step in [Step::Check, Step::Verify] {
+        let error = git.patch(b"patch", step).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Git(why) if !why.is_empty()),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exit_one_with_stderr_means_a_conflict_before_writing_and_a_partial_patch_afterwards() {
     if !on_ci() {
         return;
     }
