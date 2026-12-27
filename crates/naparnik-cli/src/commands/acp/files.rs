@@ -82,7 +82,7 @@ fn source(uri: &str) -> Result<(String, Option<PathBuf>), &'static str> {
             && !host.is_empty()
             && !host.eq_ignore_ascii_case("localhost")
         {
-            return Err(text::BAD_DATA);
+            return Err(text::BAD_URI);
         }
         local
     } else if let Some((scheme, rest)) = address.split_once(':')
@@ -90,7 +90,7 @@ fn source(uri: &str) -> Result<(String, Option<PathBuf>), &'static str> {
         && !scheme.contains(['/', '\\'])
     {
         if scheme.eq_ignore_ascii_case("data") {
-            return Err(text::BAD_DATA);
+            return Err(text::BAD_URI);
         }
         let resource = match rest.strip_prefix("//") {
             Some(host) => host.split_once('/').map_or("", |(_, path)| path),

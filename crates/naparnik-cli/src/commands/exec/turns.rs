@@ -106,7 +106,7 @@ impl Turns {
         leave: &Leave,
         op: Option<Op>,
     ) -> anyhow::Result<(Outcome, Option<Checked>)> {
-        let mut uploading = op.is_none();
+        let mut uploading = false;
         if let Some(op) = op
             && session.handle.ops.send(op).is_err()
         {
@@ -129,6 +129,7 @@ impl Turns {
                     started |= matches!(event, Event::TurnStarted);
                     let outcome = self.note(&event);
                     if let Some(line) = progress.update(&event) {
+                        uploading = true;
                         writeln!(std::io::stderr(), "{line}")?;
                     }
                     if uploading && matches!(out, Output::Json)
@@ -142,6 +143,10 @@ impl Turns {
                     let checked = self.structured.as_mut().and_then(|s| s.observe(&event));
                     show(out, &event, checked.as_ref())?;
                     if let Some(outcome) = outcome {
+                        // The budget gate and the message itself still use exit code 3.
+                        if uploading && outcome == Outcome::Budget && incomplete_upload(session) {
+                            return Ok((Outcome::Failed, None));
+                        }
                         return Ok((outcome, checked));
                     }
                 }
@@ -259,6 +264,15 @@ impl Turns {
         }
         Next::Repair(message)
     }
+}
+
+fn incomplete_upload(session: &Session) -> bool {
+    session.handle.take_attachment_draft().is_some_and(|draft| {
+        draft.files.iter().any(|file| {
+            file.uploaded()
+                .is_none_or(|f| f.status != naparnik_api::AttachmentStatus::Ready)
+        })
+    })
 }
 
 /// An event on the screen; the last one of a turn whose answer fits carries the answer.

@@ -154,6 +154,23 @@ fn exec_rejects_empty_text_outside_paths_bad_content_and_too_many_before_upload(
 }
 
 #[test]
+fn upload_refusal_is_exit_one_even_when_the_server_returns_402() {
+    let (sb, server) = setup();
+    grant(&sb, &server);
+    expect_budget(&server);
+    server.expect_request(Expectation::post(&p("/attachments?wait=false")).respond(
+        MockResponse::api_error(402, "budget_exceeded", json!("Budget exceeded")),
+    ));
+    expect_budget(&server);
+    let mut args = INPUT.to_vec();
+    args.push("Сверь");
+    let r = run(sb.command(Some(&server.url()), true), &args);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("page 1.png"));
+    server.verify();
+}
+
+#[test]
 fn a_failed_upload_even_on_http_200_never_sends_text_alone() {
     let (sb, server) = setup();
     grant(&sb, &server);

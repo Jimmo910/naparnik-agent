@@ -40,6 +40,7 @@ pub(super) const BAD_CONTENT: &str =
     "Нужен текст, ссылка, изображение или ресурс с текстом либо файлом.";
 pub(super) const TOO_MANY: &str = "К вопросу можно прикрепить до 10 файлов.";
 pub(super) const BAD_DATA: &str = "Не удалось прочитать вложение. Проверьте данные base64.";
+pub(super) const BAD_URI: &str = "Проверьте адрес вложения. Укажите имя файла или локальный путь.";
 pub(super) const BAD_TYPE: &str =
     "Проверьте тип и расширение вложения. Подходят PNG, JPEG, WebP, GIF, PDF, DOCX и XLSX.";
 pub(super) const UPLOAD: &str = "Разрешить загрузку файлов для этого ключа API?";

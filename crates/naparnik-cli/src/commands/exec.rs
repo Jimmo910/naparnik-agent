@@ -15,7 +15,7 @@
 //! Exit codes: 0 the turn completed; 1 an error; 2 the turn completed but at least one call was
 //! refused ([`EXIT_DENIED`]; refusals of the repair turns do not count); 3 the key's budget
 //! ([`EXIT_BUDGET`]: the engine's stop at `budget.stop_percent`, checked before the turn since the
-//! budget is fetched first, unless `--ignore-budget`; or the server's 402 `budget_exceeded`); 130
+//! budget is fetched first, unless `--ignore-budget`; or a 402 `budget_exceeded` outside uploads); 130
 //! interrupted. After a 402/429 from the server the reset time is fetched from `/budget` and printed
 //! (best effort). The first Ctrl+C interrupts the turn, the second stops the engine and exits.
 //! On Unix SIGTERM and SIGHUP do the latter with codes 143 and 129. 4: the answer does
