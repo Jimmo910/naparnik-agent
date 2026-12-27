@@ -496,7 +496,22 @@ impl Catalog {
         if skill.source.is_open() {
             return Ok(agent_skills::expand(skill, &call.args));
         }
-        let (params, rest) = parse_params(&call.args).map_err(|piece| ExpandError::BadParams {
+        self.expand_workmate_skill(skill, &call.args, None)
+    }
+
+    /// A user invocation of a Workmate skill. With explicit `--params`, `args` is the task
+    /// alone and any ` -- ` in a value is literal. Slash commands supply a single argument line.
+    pub fn expand_workmate_skill(
+        &self,
+        skill: &Skill,
+        args: &str,
+        params: Option<&str>,
+    ) -> Result<Expansion, ExpandError> {
+        let (params, rest) = match params {
+            Some(text) => skills::pairs(text).map(|pairs| (pairs, args.to_owned())),
+            None => parse_params(args),
+        }
+        .map_err(|piece| ExpandError::BadParams {
             skill: skill.id.clone(),
             piece,
         })?;
