@@ -300,6 +300,24 @@ fn the_end_of_the_runtime_ends_the_tree() {
     runtime.block_on(wait_until_gone(pid)).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_stopping_after_timeout_cannot_move_to_the_background() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let session = Session::new();
+    let command = "trap '' TERM; while :; do sleep 0.1; done";
+    let args = json!({"command": command, "timeout_sec": 1});
+    let (out, moved) = tokio::join!(session.run(args), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        session.background.move_current()
+    });
+    assert_eq!(moved, Moved::Asked);
+    assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert!(session.background.get(1).is_none());
+}
+
 /// Ctrl+B: the call answers at once, the command goes on past the timeout and the turn.
 #[tokio::test]
 async fn a_running_command_moves_to_the_background() {

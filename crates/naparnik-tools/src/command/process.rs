@@ -36,6 +36,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::output::OutputBuffer;
+#[cfg(windows)]
+pub(super) use super::powershell::powershell_args;
 use super::{git_env, go_env};
 
 /// After the shell exits: how long to wait for processes it left in the background to close the
@@ -321,7 +323,7 @@ fn spawn_argv(
 /// The tree of a command (and of the program's own git, [`super::git_output`]): a job, and a console
 /// apart from ours. In a shared one a command could type into our input, and what it does to the
 /// console stays after it: Windows PowerShell started where the code page is 65001 is known to leave
-/// a raster font (<https://github.com/microsoft/terminal/issues/280>), and [`POWERSHELL_PRELUDE`]
+/// a raster font (<https://github.com/microsoft/terminal/issues/280>), and the PowerShell prelude
 /// changes the code page. The output goes through the pipe either way.
 #[cfg(windows)]
 pub(super) fn own_console_and_job(wrap: &mut CommandWrap) {
@@ -444,96 +446,51 @@ fn spawn_shell(
     }
 }
 
-/// Before the model's command: no progress records ("Preparing modules for first use.", the bars
-/// of `Invoke-WebRequest`): with stderr redirected, Windows PowerShell may write them there as
-/// CLIXML (`#< CLIXML <Objs …>`), which would reach the screen and the model. Then PowerShell's
-/// own output in UTF-8 (native programs keep their code page; see `output::decode`); that part
-/// fails quietly where there is no console.
-#[cfg(any(windows, test))]
-const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
-     try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-     $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n";
-
-/// After the model's command: `-Command` turns a failing last statement into exit code 1, also
-/// when it is a program that exited with its own code (`git` with 128); that code is passed
-/// through instead. A failing cmdlet stays 1, a successful end 0, an `exit N` of the command wins.
-#[cfg(any(windows, test))]
-const POWERSHELL_EPILOGUE: &str =
-    "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n";
-
-/// The arguments of `powershell` for a model command: no profile, no prompts, plain text on the
-/// redirected streams, and the script (prelude, command, epilogue) as `-Command`.
-///
-/// Not `-EncodedCommand`: Windows PowerShell 5.1 started with an encoded command, not interactive
-/// and with stderr redirected assumes a PowerShell parent and writes its error stream as CLIXML,
-/// `-OutputFormat Text` notwithstanding (a real Windows 11 run showed `#< CLIXML` errors with
-/// it). The script is one argument; the standard library quotes it by the rules powershell.exe
-/// parses its command line with, so it arrives unchanged (UTF-16, no code page).
-#[cfg(any(windows, test))]
-pub(crate) fn powershell_args(command: &str) -> [String; 6] {
-    [
-        "-NoProfile",
-        "-NonInteractive",
-        "-OutputFormat",
-        "Text",
-        "-Command",
-        &powershell_script(command),
-    ]
-    .map(str::to_owned)
-}
-
-/// The script `powershell` runs for `command`.
-#[cfg(any(windows, test))]
-fn powershell_script(command: &str) -> String {
-    format!("{POWERSHELL_PRELUDE}{command}{POWERSHELL_EPILOGUE}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Real Windows runs: `dir` printed `#< CLIXML` and the progress record "Preparing modules
-    /// for first use."; with `-EncodedCommand` (and `-OutputFormat Text`) `Get-Item nope` still
-    /// came as CLIXML. The command goes as plain `-Command` text after a prelude that switches
-    /// progress records off, and an epilogue passes a failing program's exit code through.
-    #[test]
-    fn powershell_runs_the_command_as_text_without_progress_records() {
-        let args = powershell_args("git status; dir \"C:\\Program Files\\\"");
-        assert_eq!(
-            args[..5],
-            [
-                "-NoProfile",
-                "-NonInteractive",
-                "-OutputFormat",
-                "Text",
-                "-Command"
-            ]
-        );
-        assert!(
-            !args
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case("-EncodedCommand"))
-        );
-        let script = &args[5];
-        assert!(
-            script.starts_with("$ProgressPreference = 'SilentlyContinue'\n"),
-            "{script}"
-        );
-        assert!(script.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
-        assert!(
-            script.contains("} catch {}\ngit status; dir \"C:\\Program Files\\\"\nif (-not $?)"),
-            "{script}"
-        );
-        assert!(
-            script.ends_with(
-                "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n"
-            ),
-            "{script}"
-        );
-        assert_eq!(
-            *script,
-            powershell_script("git status; dir \"C:\\Program Files\\\"")
-        );
+    fn request(program: Program<'_>) -> Request<'_> {
+        Request {
+            program,
+            cwd: Path::new("."),
+            timeout: Duration::from_secs(1),
+            max_chars: 1000,
+            scrub_env: SCRUBBED_ENV,
+            launcher_env: &[],
+            session_dir: None,
+            job: None,
+            streams: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_spawn_returns_empty_output() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let argv = ["no-such-program".to_owned()];
+        let req = request(Program::Argv(&argv));
+        let result = run(req, &cancel, &mut |_| unreachable!()).await.unwrap();
+        assert!(matches!(result.ending, Ending::Cancelled));
+        assert_eq!(result.output.render(1000, super::super::output::decode), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exit_during_a_slow_output_callback_wins_over_the_deadline() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            return;
+        }
+        let req = request(Program::Shell("echo x; exit 7"));
+        let result = run(req, &CancellationToken::new(), &mut |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result.ending, Ending::Exited(s) if s.code() == Some(7)));
     }
 
     /// A fake `PATH` / `PATHEXT` and file system; paths compared as Windows does (case and
@@ -589,6 +546,19 @@ mod tests {
         assert_eq!(
             argv_program("eslint", cwd, false, &lookup),
             PathBuf::from("eslint")
+        );
+    }
+
+    #[test]
+    fn relative_path_entries_start_in_the_check_directory() {
+        let lookup = FakeLookup {
+            path: r"node_modules\.bin;C:\npm",
+            files: vec!["C:/proj/node_modules/.bin/eslint.cmd", r"C:\npm\eslint.cmd"],
+        };
+        let found = argv_program("eslint", Path::new("C:/proj"), true, &lookup);
+        assert_eq!(
+            norm(&found.to_string_lossy()),
+            "c:/proj/node_modules/.bin/eslint.cmd"
         );
     }
 

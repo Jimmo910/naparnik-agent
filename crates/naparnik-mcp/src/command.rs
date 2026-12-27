@@ -50,6 +50,22 @@ fn has_directory(command: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn relative_path_entries_start_in_the_server_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let local = cwd.join("node_modules").join(".bin");
+        let other = cwd.join("other");
+        for bin in [&local, &other] {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(bin.join("example-server.cmd"), "").unwrap();
+        }
+        let path = format!(r"node_modules\.bin;{}", other.display());
+        let found = program("example-server", Some(&path), cwd);
+        assert_eq!(found.parent(), Some(local.as_path()));
+    }
+
     #[test]
     fn elsewhere_the_command_is_started_as_written() {
         let cwd = std::env::temp_dir().join("project");

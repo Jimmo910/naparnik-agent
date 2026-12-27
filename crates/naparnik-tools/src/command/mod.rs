@@ -36,6 +36,8 @@ pub mod landlock;
 mod live;
 pub(crate) mod model_text;
 mod output;
+#[cfg(any(windows, test))]
+mod powershell;
 mod probe;
 mod process;
 mod program_git;
