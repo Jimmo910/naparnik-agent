@@ -8,6 +8,7 @@
 )]
 
 mod agents;
+pub mod attachments;
 mod browser;
 mod cli;
 mod clipboard;

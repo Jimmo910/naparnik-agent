@@ -20,6 +20,7 @@ impl App {
                 fx.push(AppEffect::Host(HostRequest::McpLogin(server)));
             }
             Some(McpCommand::Logout(server)) => {
+                self.signing_out.push(server.clone());
                 fx.push(AppEffect::Host(HostRequest::McpLogout(server)));
             }
             Some(McpCommand::Resources(server)) => {
@@ -40,11 +41,30 @@ impl App {
 
     pub(super) fn sign_in_ended(&mut self, end: &Result<String, String>, fx: &mut Vec<AppEffect>) {
         self.signing_in = false;
+        self.show_sign_in_result(end, fx);
+    }
+
+    pub(super) fn show_sign_in_result(
+        &mut self,
+        end: &Result<String, String>,
+        fx: &mut Vec<AppEffect>,
+    ) {
         self.refresh_offers();
         match end {
             Ok(done) => self.note_text(done, fx),
             Err(why) => self.note(&format!("{}: {why}", text::ERROR), self.theme.error(), fx),
         }
+    }
+
+    pub(super) fn signed_out(&mut self, server: &str) {
+        if let Some(index) = self.signing_out.iter().position(|name| name == server) {
+            self.signing_out.remove(index);
+        }
+    }
+
+    /// Logouts still due when the screen closes or switches sessions.
+    pub fn take_logouts(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.signing_out)
     }
 
     /// The host is another one now (`/resume`): a sign-in it had is gone.
@@ -82,6 +102,30 @@ mod tests {
         let mut fx = Vec::new();
         app.submit(text.to_owned(), &mut fx);
         requests(fx)
+    }
+
+    #[test]
+    fn logout_results_identify_each_pending_request() {
+        let mut app = App::new(AppOptions {
+            width: 80,
+            height: 20,
+            no_color: true,
+            mode: PermissionMode::Ask,
+            trusted: true,
+        });
+        for server in ["one", "one", "two"] {
+            typed(&mut app, &format!("/mcp logout {server}"));
+        }
+        app.handle(AppInput::Host(HostReply::SignOutEnded {
+            server: "one".into(),
+            end: Ok("Done".into()),
+        }));
+        app.removal_answered(HostReply::SignOutEnded {
+            server: "two".into(),
+            end: Err("Busy".into()),
+        });
+        assert_eq!(app.take_logouts(), ["one"]);
+        assert!(app.take_logouts().is_empty());
     }
 
     #[test]

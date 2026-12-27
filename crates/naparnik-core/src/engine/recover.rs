@@ -327,7 +327,7 @@ impl State {
         let mut answered = false;
         for event in events {
             sent.note_echo(&event, &mut self.steer.refused);
-            match self.tools.with_real_names(event) {
+            match self.tools.with_real_names(event, &self.offered) {
                 StreamEvent::AssistantMessage(answer) => {
                     answered = true;
                     self.show_rest(&std::mem::take(&mut sent.shown), &answer.text);

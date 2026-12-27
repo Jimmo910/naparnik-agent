@@ -99,7 +99,7 @@ use crate::refusal::Note;
 use crate::rules::Rules;
 use crate::sandbox::CommandSandbox;
 use crate::session::{JournalSink, PendingCall, SessionState};
-use crate::tool::{ReadTracker, Tool, ToolLimits, ToolRegistry};
+use crate::tool::{OfferedTools, ReadTracker, Tool, ToolLimits, ToolRegistry};
 use crate::{server_tools, text};
 
 mod skill_tools;
@@ -335,6 +335,7 @@ impl Engine {
         let state = State {
             backend,
             tools,
+            offered: OfferedTools::default(),
             host,
             policy,
             config,
@@ -474,6 +475,7 @@ struct Run {
 struct State {
     backend: Arc<dyn Backend>,
     tools: ToolRegistry,
+    offered: OfferedTools,
     /// What running tools ask for ([`tool_host`]).
     host: tool_host::HostSide,
     policy: PermissionPolicy,
@@ -961,7 +963,7 @@ impl State {
                 Some(Ok(event)) => {
                     self.commit_message(sent);
                     sent.note(&event, &mut self.steer.refused);
-                    self.on_stream_event(self.tools.with_real_names(event));
+                    self.on_stream_event(self.tools.with_real_names(event, &self.offered));
                 }
                 Some(Err(ApiError::Decode { message })) => self.warn(message),
                 Some(Err(e)) => return self.after_cut(conversation, sent, e, interruptible).await,
@@ -1079,12 +1081,9 @@ impl State {
         ctx.read_tracker = self.config.read_tracker.for_answer();
         let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
-            match self.tools.get(&call.name) {
-                Some(tool) => match self.plan_client(call, tool, &ctx, stats).await? {
-                    Some(Planned::Allowed(run)) if run.concurrent => parallel.push(run),
-                    planned => in_order.extend(planned),
-                },
-                None => self.decide_server(call, stats).await?,
+            match self.plan_call(call, &ctx, stats).await? {
+                Some(Planned::Allowed(run)) if run.concurrent => parallel.push(run),
+                planned => in_order.extend(planned),
             }
         }
 

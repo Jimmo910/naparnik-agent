@@ -390,15 +390,18 @@ fn permission_policy(
     confirmations: Confirmations,
 ) -> anyhow::Result<PermissionPolicy> {
     let home = sandbox::home_dir();
-    let mut policy = PermissionPolicy::new(
-        mode,
-        &ctx.config.settings.permissions,
-        &ctx.config.project_root,
-        guarded_paths(ctx),
-    )
-    .context(text::BAD_RULES)?
-    .with_confirmations(confirmations)
-    .with_agents(consent::saved(ctx));
+    let root = &ctx.config.project_root;
+    let mut rules = ctx.config.settings.permissions.clone();
+    // Sessions opened by `/resume` and `/fork` share the original settings.
+    for rule in naparnik_core::config::project_allow_rules(&ctx.dirs, root).unwrap_or_default() {
+        if !rules.allow.contains(&rule) {
+            rules.allow.push(rule);
+        }
+    }
+    let mut policy = PermissionPolicy::new(mode, &rules, root, guarded_paths(ctx))
+        .context(text::BAD_RULES)?
+        .with_confirmations(confirmations)
+        .with_agents(consent::saved(ctx));
     for dir in &ctx.add_dirs {
         match policy.add_root(dir, home.as_deref(), std::slice::from_ref(&ctx.dirs.data)) {
             Ok(_) | Err(RootRefusal::Already) => {}
@@ -584,6 +587,24 @@ mod tests {
 
     use super::mode::effective_mode;
     use super::*;
+
+    #[test]
+    fn the_next_session_reads_rules_saved_since_startup() -> anyhow::Result<()> {
+        use naparnik_core::permissions::PolicyDecision;
+        use naparnik_core::protocol::Risk;
+
+        let tmp = tempfile::tempdir()?;
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake")?;
+        let root = &ctx.config.project_root;
+        let decide = || -> anyhow::Result<_> {
+            let policy = permission_policy(&ctx, PermissionMode::Ask, Confirmations::Normal)?;
+            Ok(policy.decide("run_command", Risk::Execute, "echo hello", &[], root))
+        };
+        assert!(matches!(decide()?, PolicyDecision::Ask { .. }));
+        add_project_allow_rule(&ctx.dirs, root, "run_command(echo hello)")?;
+        assert_eq!(decide()?, PolicyDecision::Allow);
+        Ok(())
+    }
 
     #[test]
     fn a_held_lock_prevents_even_the_header_of_a_new_journal() {
