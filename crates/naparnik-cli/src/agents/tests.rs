@@ -86,6 +86,8 @@ struct Fake {
     used_percent: f64,
     create_delay: Duration,
     stalled_close: Option<Arc<tokio::sync::Notify>>,
+    /// Hold the budget request after this many messages have gone to the server.
+    stall_budget_after: Option<(usize, Arc<tokio::sync::Notify>)>,
     /// End this send (counting from 1) without an event or a stream error.
     empty_reply: Option<usize>,
     delete_fails: bool,
@@ -107,6 +109,7 @@ impl Fake {
             used_percent: 1.0,
             create_delay: Duration::ZERO,
             stalled_close: None,
+            stall_budget_after: None,
             empty_reply: None,
             delete_fails: false,
             open: Arc::new(()),
@@ -254,6 +257,13 @@ impl Backend for Fake {
     }
 
     async fn budget(&self) -> Result<Budget, ApiError> {
+        let sent = self.server().sent.len();
+        if let Some((after, started)) = &self.stall_budget_after
+            && sent == *after
+        {
+            started.notify_one();
+            return std::future::pending().await;
+        }
         Ok(Budget {
             limits: BudgetLimits {
                 sliding_5h: Some(BudgetLimit {
