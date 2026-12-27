@@ -31,7 +31,7 @@ pub enum HostRequest {
     McpLogin(String),
     /// Give the running sign-in up.
     McpLoginStop,
-    /// `/mcp logout <server>`: forget the sign-in; answered with a text.
+    /// `/mcp logout <server>`: forget the sign-in. Answered with [`HostReply::SignOutEnded`].
     McpLogout(String),
     /// `/mcp resources [server]`; answered with a text.
     McpResources(Option<String>),
@@ -138,6 +138,11 @@ pub enum HostReply {
     Error(String),
     /// The end of a [`HostRequest::McpLogin`]: what to say about it.
     SignInEnded(Result<String, String>),
+    /// The end of one [`HostRequest::McpLogout`].
+    SignOutEnded {
+        server: String,
+        end: Result<String, String>,
+    },
     /// The MCP servers have sent the rest of their lists, which nobody waited for: the completions follow.
     /// The host sends it unasked.
     OffersChanged,

@@ -226,6 +226,7 @@ pub struct App {
     resume_pick: Option<String>,
     /// `/mcp login` waits for the browser.
     signing_in: bool,
+    signing_out: Vec<String>,
     /// The server conversation (for `/status`).
     conversation: Option<String>,
     pub status: StatusInfo,
@@ -285,6 +286,7 @@ impl App {
             trust: None,
             resume_pick: None,
             signing_in: false,
+            signing_out: Vec::new(),
             conversation: None,
             status: StatusInfo {
                 mode: options.mode,
