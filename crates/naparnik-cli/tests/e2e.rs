@@ -28,6 +28,8 @@ mod cut_stream;
 mod offers;
 #[path = "e2e/output_schema.rs"]
 mod output_schema;
+#[path = "e2e/saved_plan.rs"]
+mod saved_plan;
 #[path = "e2e/sign_in.rs"]
 mod sign_in;
 

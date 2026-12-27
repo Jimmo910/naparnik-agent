@@ -20,6 +20,8 @@ pub(super) const LOAD_CANCELLED: &str = "сессию закрыли во вре
 pub(super) const BAD_CURSOR: &str =
     "cursor: список сессий отдаётся целиком, продолжения у него нет";
 pub(super) const HISTORY_CUT: &str = "Беседа длинная, её начало здесь не показано.";
+pub(super) const RESUMED_PLAN: &str =
+    "Сессия продолжается в режиме plan. Для выхода выберите режим ask в редакторе.";
 pub(super) const NEW_CONVERSATION: &str = "Начат новый диалог.";
 /// Behind a turn the user stopped or an answer that was cut, in the history.
 pub(super) const STOPPED: &str = "Прервано.";

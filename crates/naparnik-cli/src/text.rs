@@ -387,6 +387,7 @@ pub const JOURNAL_OFF: &str = "журнал сессии не ведётся";
 pub const SESSION_NOT_FOUND: &str = "сессия не найдена:";
 /// "режим сеанса <saved> шире разрешённого настройками, используется <mode>".
 pub const SESSION_MODE_WIDER: &str = "режим сеанса";
+pub const RESUMED_PLAN: &str = "Сессия продолжается в режиме plan. Для выхода введите /mode ask.";
 pub const SESSION_OTHER_SERVER: &str = "сессия записана для другого сервера:";
 pub const SESSION_OTHER_SERVER_NOW: &str = "текущий сервер";
 pub const SESSION_OTHER_SERVER_HINT: &str = "чтобы продолжить её, укажите --base-url";
