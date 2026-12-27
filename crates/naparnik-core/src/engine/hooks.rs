@@ -13,7 +13,7 @@ use super::{State, Stop, ToolQuestion};
 use crate::config::HookEvent;
 use crate::hooks::{HookAnswer, HookCall, HookRunner};
 use crate::permissions::PolicyDecision;
-use crate::protocol::{Event, Risk};
+use crate::protocol::{Event, Op, Risk};
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolSpec};
 use crate::{model_text, text};
 
@@ -51,7 +51,18 @@ impl State {
 
     /// What was typed meanwhile waits for the hooks; an interrupt gives them up.
     pub(super) async fn session_started(&mut self) {
-        let _ = self.run_hooks(HookCall::session_start()).await;
+        if let Err(Stop::Interrupted) = self.run_hooks(HookCall::session_start()).await {
+            self.cancel_queued_compactions();
+        }
+    }
+
+    /// Each compaction needs its own completion event, even before it starts.
+    fn cancel_queued_compactions(&mut self) {
+        let before = self.queued.len();
+        self.queued.retain(|op| !matches!(op, Op::Compact { .. }));
+        for _ in self.queued.len()..before {
+            self.warn(text::COMPACT_INTERRUPTED.to_owned());
+        }
     }
 
     /// What the hooks add to the user's message `input`; empty: nothing. They run once for a
