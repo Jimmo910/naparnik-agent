@@ -565,7 +565,7 @@ pub(crate) fn batch_cut(chars: usize) -> String {
 
 pub(crate) fn picture(what: &str) -> String {
     format!(
-        "read_file cannot read pictures ({what}). Only the user can attach an image to a question. \
+        "{what} is a picture. This tool cannot read pictures. Only the user can attach an image. \
          Ask the user to attach it or describe it."
     )
 }
