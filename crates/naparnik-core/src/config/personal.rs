@@ -6,7 +6,7 @@ use serde::Deserialize as _;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, value};
 
-use super::persist::{PersistError, io_error, lock, write_document};
+use super::persist::{PersistError, io_error, write_document};
 use super::{Dirs, Settings, trust};
 use crate::text;
 
@@ -127,7 +127,6 @@ pub fn save_agent_consent(
     consent: AgentConsent,
 ) -> Result<PathBuf, PersistError> {
     let path = file(dirs, root)?;
-    let _lock = lock(&path)?;
     let mut rules = read(&path)?;
     if rules.agents < Some(consent) {
         rules.agents = Some(consent);
@@ -139,14 +138,6 @@ pub fn save_agent_consent(
 /// Removes the saved consent, if any; the rules stay.
 pub fn withdraw_agent_consent(dirs: &Dirs, root: &Path) -> Result<(), PersistError> {
     let path = file(dirs, root)?;
-    if !dirs
-        .config
-        .try_exists()
-        .map_err(|e| io_error(&dirs.config, &e))?
-    {
-        return Ok(());
-    }
-    let _lock = lock(&path)?;
     let mut rules = read(&path)?;
     if rules.agents.take().is_some() {
         write(&path, rules)?;
@@ -170,7 +161,6 @@ pub fn add_project_allow_rule(
     rule: &str,
 ) -> Result<PathBuf, PersistError> {
     let path = file(dirs, root)?;
-    let _lock = lock(&path)?;
     let mut rules = read(&path)?;
     let allow = rules.allow.get_or_insert_default();
     if !allow.iter().any(|item| item == rule) {

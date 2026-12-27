@@ -381,10 +381,8 @@ impl SettingsLayer {
                 compact.auto = None;
                 dropped.push("compact.auto");
             }
-            if compact
-                .auto_threshold
-                .is_some_and(|v| v < current.compact.auto_threshold)
-            {
+            let min = current.compact.auto_threshold;
+            if compact.auto_threshold.is_some_and(|v| v < min) {
                 compact.auto_threshold = None;
                 dropped.push("compact.auto_threshold");
             }

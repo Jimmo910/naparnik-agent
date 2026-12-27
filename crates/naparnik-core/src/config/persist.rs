@@ -159,7 +159,7 @@ fn link_target(path: &Path) -> Result<PathBuf, PersistError> {
 
 /// The data file is replaced on each save. Its neighbour stays in place so all writers lock
 /// the same file from the initial read through the rename.
-pub(super) fn lock(path: &Path) -> Result<File, PersistError> {
+fn lock(path: &Path) -> Result<File, PersistError> {
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(".lock");
@@ -245,6 +245,7 @@ pub(super) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), Persi
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
+    std::fs::create_dir_all(dir).map_err(io)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".config.toml.")
         .suffix(".tmp")
