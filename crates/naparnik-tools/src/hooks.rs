@@ -185,7 +185,9 @@ impl Hooks {
         let timeout = Duration::from_secs(hook.timeout_sec);
         let run = hook::run(&hook.command, &ctx.project_root, timeout, input, ctx).await;
         let why = match run {
-            Ok(run) if run.code == Some(0) => return Verdict::GoOn(added_text(hook, &run)),
+            Ok(run) if run.code == Some(0) => {
+                return Verdict::GoOn(added_text(hook.event, &run, &command, ctx));
+            }
             Ok(run) if run.code == Some(REFUSED) && hook.event == HookEvent::BeforeTool => {
                 return Verdict::Refused(reason(&run));
             }
@@ -270,11 +272,18 @@ fn reason(run: &HookRun) -> Refusal {
 }
 
 /// `text` of the JSON object on stdout; any other output says nothing.
-fn added_text(hook: &Hook, run: &HookRun) -> Option<String> {
-    if !matches!(hook.event, HookEvent::UserMessage | HookEvent::AfterTool) {
+fn added_text(event: HookEvent, run: &HookRun, command: &str, ctx: &ToolContext) -> Option<String> {
+    if !matches!(event, HookEvent::UserMessage | HookEvent::AfterTool) {
         return None;
     }
-    let said: Value = serde_json::from_str(run.stdout.trim()).ok()?;
+    let stdout = match &run.stdout {
+        Ok(stdout) => stdout,
+        Err(limit) => {
+            warn(ctx, text::hook_output_too_long(command, *limit));
+            return None;
+        }
+    };
+    let said: Value = serde_json::from_str(stdout.trim()).ok()?;
     let text = said.get("text")?.as_str()?.trim();
     (!text.is_empty()).then(|| truncate_middle(text, DEFAULT_CHECK_MAX_OUTPUT))
 }

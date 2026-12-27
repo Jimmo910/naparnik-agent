@@ -13,7 +13,7 @@ use super::process::{Ending, Finished, RunError, Streams};
 use super::{output, status_line};
 use crate::text;
 
-/// The most characters of stdout looked at.
+/// The stdout buffer holds four bytes per character on each side (512,000 bytes in all).
 const STDOUT_CHARS: usize = 64_000;
 /// The most bytes of stderr looked at.
 const STDERR_BYTES: u64 = 16_000;
@@ -25,7 +25,8 @@ pub(crate) struct HookRun {
     pub(crate) code: Option<i32>,
     /// `exit code: 1`.
     pub(crate) status: String,
-    pub(crate) stdout: String,
+    /// Complete output for JSON parsing, or the byte limit it exceeded.
+    pub(crate) stdout: Result<String, usize>,
     pub(crate) stderr: String,
 }
 
@@ -57,7 +58,7 @@ pub(crate) async fn run(
     Ok(HookRun {
         code: status.code(),
         status: status_line(status),
-        stdout: finished.output.render(STDOUT_CHARS, output::decode),
+        stdout: finished.output.whole(output::decode),
         stderr: read_start(&mut stderr).unwrap_or_default(),
     })
 }

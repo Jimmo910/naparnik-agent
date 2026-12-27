@@ -242,9 +242,13 @@ pub(crate) async fn delete_unshared(ctx: &Context, session: &Session, conversati
         Ok(false) => {
             session::delete_conversation(&session.client, conversation, DELETE_TIMEOUT).await;
         }
-        Ok(true) => eprintln!("{} {conversation}", text::EXEC_KEPT_SHARED),
-        Err(_) => eprintln!("{} {conversation}", text::EXEC_KEPT_UNCHECKED),
+        Ok(true) => eprintln!("{}", kept_message(text::EXEC_KEPT_SHARED, conversation)),
+        Err(_) => eprintln!("{}", kept_message(text::EXEC_KEPT_UNCHECKED, conversation)),
     }
+}
+
+fn kept_message(reason: &str, conversation: &str) -> String {
+    format!("{reason} {}", sanitize(conversation))
 }
 
 #[cfg(test)]
@@ -253,6 +257,16 @@ mod tests {
     use naparnik_core::session::{JournalWriter, SessionMeta};
 
     use super::*;
+
+    #[test]
+    fn kept_conversation_messages_use_the_same_id_format() {
+        for reason in [text::EXEC_KEPT_SHARED, text::EXEC_KEPT_UNCHECKED] {
+            assert_eq!(
+                kept_message(reason, "first\rsecond\x1b"),
+                format!(r"{reason} first\x0dsecond\x1b")
+            );
+        }
+    }
 
     struct FailsAt {
         call: usize,
