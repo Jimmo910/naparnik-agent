@@ -1,0 +1,160 @@
+//! The part of the approval dialog above the choices.
+
+use naparnik_core::display::sanitize;
+use naparnik_core::protocol::{ApprovalKind, Risk};
+use ratatui::text::{Line, Span};
+
+use super::{ApprovalPrompt, diff};
+use crate::app::lines::{truncate, wrap};
+use crate::text;
+use crate::theme::Theme;
+
+/// A task row, the scroll marker, up to five rows of choices and the keys.
+pub(super) const TASK_DIALOG_ROWS: u16 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewKind {
+    AgentTask,
+    FileEdit,
+    Other,
+}
+
+/// The title, reason and task belong to one prompt. Only the layout changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct TaskRows {
+    width: u16,
+    theme: Theme,
+    lines: Vec<Line<'static>>,
+}
+
+impl TaskRows {
+    pub(super) fn get(
+        &mut self,
+        width: u16,
+        theme: Theme,
+        build: impl FnOnce() -> Vec<Line<'static>>,
+    ) -> &[Line<'static>] {
+        if self.width != width || self.theme != theme || self.lines.is_empty() {
+            self.lines = build();
+            self.width = width;
+            self.theme = theme;
+        }
+        &self.lines
+    }
+}
+
+impl PreviewKind {
+    pub(super) fn of(kind: ApprovalKind, risk: Option<Risk>, tool: Option<&str>) -> Self {
+        // A running agent forwards the edit under its own call.
+        if risk == Some(Risk::Edit) && tool != Some("apply_agent_patch") {
+            Self::FileEdit
+        } else if kind == ApprovalKind::Tool && tool == Some("run_agent") {
+            Self::AgentTask
+        } else {
+            Self::Other
+        }
+    }
+}
+
+impl ApprovalPrompt {
+    /// On short screens the input field makes room for the task.
+    pub(in crate::app) fn dialog_room(&self, room: u16, height: u16) -> usize {
+        let rows = if self.preview_kind == PreviewKind::AgentTask {
+            room.max(height.saturating_sub(1).min(TASK_DIALOG_ROWS))
+        } else {
+            room
+        };
+        usize::from(rows)
+    }
+
+    pub(super) fn can_approve(&self) -> bool {
+        self.preview_kind != PreviewKind::AgentTask || self.scroll.complete()
+    }
+
+    /// Refusal is available even on a short screen. A queued approval needs a complete page.
+    pub(super) fn task_input(&self, whole: bool) -> bool {
+        if !whole || self.scroll.window.get().1 == 0 {
+            self.scroll.first.set(0);
+            self.scroll.seen.set(0);
+        }
+        let approving = self.pending.as_ref().is_some_and(|(d, _)| d.allows());
+        !approving || self.can_approve()
+    }
+
+    pub(super) fn head(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {
+        if self.preview_kind == PreviewKind::AgentTask {
+            return self.task_page(width, room, theme);
+        }
+        let reason = self.reason_lines(width, theme);
+        let mut head = self.scroll.within(
+            self.kind == ApprovalKind::Unsandboxed,
+            self.title(width, theme),
+            room.saturating_sub(reason.len()),
+            theme,
+        );
+        head.extend(reason);
+        if let Some(diff) = self.preview.as_deref() {
+            let remaining = room.saturating_sub(head.len());
+            let file = self.preview_kind == PreviewKind::FileEdit;
+            head.extend(diff::preview(diff, file, theme, remaining, width));
+        }
+        head
+    }
+
+    fn task_page(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {
+        let mut cache = self.task_rows.borrow_mut();
+        if cache.width != width {
+            self.scroll.first.set(0);
+            self.scroll.seen.set(0);
+        }
+        let lines = cache.get(width, theme, || self.wrap_task(width, theme));
+        let total = lines.len();
+        if room < 2 {
+            // A layout pass may be retried with room for both rows. Reset the
+            // reading position only when the height notice is actually drawn.
+            self.scroll.window.set((0, 0, total));
+            let notice = Span::styled(text::TASK_TOO_LOW, theme.warning());
+            return vec![Line::from(notice), Line::default()];
+        }
+        let range = self.scroll.page(total, room);
+        let mut page = lines[range.clone()].to_vec();
+        if range.len() < total {
+            let marker = if self.text_refused && self.show_task_hint() {
+                text::TASK_SCROLL_HINT.to_owned()
+            } else {
+                text::task_scroll(range.start + 1, range.end, total)
+            };
+            let line = Line::from(Span::styled(marker, theme.dim()));
+            page.push(truncate(line, width));
+        }
+        page
+    }
+
+    fn wrap_task(&self, width: u16, theme: Theme) -> Vec<Line<'static>> {
+        let mut question = self.title(width, theme);
+        question.extend(self.reason_lines(width, theme));
+        let task = self.preview.as_deref().unwrap_or_default();
+        for line in task.lines() {
+            let span = Span::styled(sanitize(line).replace('\t', "⇥"), theme.dim());
+            question.extend(wrap(Line::from(span), width));
+        }
+        question
+    }
+
+    /// The frame being prepared counts towards the hint, but only a drawn frame
+    /// counts towards approval.
+    fn show_task_hint(&self) -> bool {
+        let (first, end, total) = self.scroll.window.get();
+        let last_page = first <= self.scroll.seen.get() && end == total;
+        end > 0 && !last_page && !self.scroll.complete() && self.comment.is_none()
+    }
+
+    pub(super) fn task_hint(&self, tail: &mut [Line<'static>], theme: Theme) {
+        if !self.text_refused
+            && self.show_task_hint()
+            && let Some(keys) = tail.last_mut()
+        {
+            *keys = Line::from(Span::styled(text::TASK_APPROVAL_HINT, theme.warning()));
+        }
+    }
+}

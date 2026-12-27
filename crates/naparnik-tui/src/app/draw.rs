@@ -73,7 +73,7 @@ pub fn dialog_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
     // Reserve the status line, the input field and its separator.
     let room = height.saturating_sub(app.input.desired_height(width).saturating_add(2));
     if let Some(approval) = &app.approval {
-        return approval.window(width, theme, usize::from(room));
+        return approval.window(width, theme, approval.dialog_room(room, height));
     }
     if let Some(trust) = &app.trust {
         // On a low screen the input field makes room (only the status line stays).
