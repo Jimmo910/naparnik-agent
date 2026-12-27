@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::client_call::parse_arguments;
+use super::closing::Started;
 use super::{State, Stop, ToolQuestion};
 use crate::config::HookEvent;
 use crate::hooks::{HookAnswer, HookCall, HookRunner};
@@ -147,19 +148,27 @@ impl State {
                 inner: tool,
                 name: name.to_owned(),
                 hooks: Arc::clone(hooks),
+                started: self.started.clone(),
             }),
             None => tool,
         }
     }
 
-    /// The turn ended with `result`. The user who interrupted it does not wait for hooks.
-    pub(super) async fn turn_ended(&mut self, result: &Result<(), Stop>) {
+    /// Returns whether the user interrupted the hook. An already interrupted turn
+    /// does not wait for hooks.
+    pub(super) async fn turn_ended(&mut self, result: &Result<(), Stop>) -> bool {
         let status = match result {
             Ok(()) | Err(Stop::Declined(_)) => "completed",
-            Err(Stop::Interrupted) => return self.inform(HookCall::turn_end("interrupted")),
+            Err(Stop::Interrupted) => {
+                self.inform(HookCall::turn_end("interrupted"));
+                return false;
+            }
             Err(Stop::Api(_)) => "error",
         };
-        let _ = self.run_hooks(HookCall::turn_end(status)).await;
+        matches!(
+            self.run_hooks(HookCall::turn_end(status)).await,
+            Err(Stop::Interrupted)
+        )
     }
 
     /// `question` is about to be shown.
@@ -186,6 +195,7 @@ struct Hooked {
     inner: Arc<dyn Tool>,
     name: String,
     hooks: Arc<dyn HookRunner>,
+    started: Started,
 }
 
 #[async_trait]
@@ -210,7 +220,12 @@ impl Tool for Hooked {
             unsandboxed: false,
             ..ctx.clone()
         };
-        let texts = self.hooks.run(call, &ctx).await.texts;
+        let hook = self.hooks.run(call, &ctx);
+        let answer = self
+            .started
+            .during_hook(ctx.call_id.as_deref(), &output, hook)
+            .await;
+        let texts = answer.texts;
         if !texts.is_empty() {
             let text = texts.join("\n");
             let display = output.display.get_or_insert_with(|| output.text.clone());

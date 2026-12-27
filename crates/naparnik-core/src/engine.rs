@@ -4,8 +4,8 @@
 //! A front end calls [`Engine::spawn`], sends ops through [`EngineHandle::ops`] and reads events
 //! from [`EngineHandle::events`]. Every turn (an [`Op::UserInput`]) ends with exactly one of
 //! [`Event::TurnCompleted`], [`Event::TurnInterrupted`] or [`Event::Error`]; a completed turn is
-//! preceded by [`Event::Budget`] when the budget could be fetched within [`BUDGET_TIMEOUT`] (an
-//! interrupt gives the fetch up; the turn still ends with `TurnCompleted`). [`Op::Compact`] ends
+//! preceded by [`Event::Budget`] when the budget could be fetched within [`BUDGET_TIMEOUT`].
+//! An interrupt during the final hook or budget fetch still interrupts the turn. [`Op::Compact`] ends
 //! with [`Event::Compacted`], [`Event::Error`] or, when interrupted, [`Event::Warning`].
 //!
 //! State: the conversation uuid (created on the first input), the leaf (uuid of the last message
@@ -766,21 +766,15 @@ impl State {
         cancel.cancel();
         self.server.reset();
         self.steer.put_back();
-        self.turn_ended(&result).await;
+        let interrupted = self.turn_ended(&result).await;
         match result {
             Ok(()) | Err(Stop::Declined(_)) => {
-                self.emit_budget().await;
-                self.emit_status();
-                self.emit(Event::TurnCompleted {
-                    last_message_uuid: self.leaf.clone(),
-                    denied_calls: stats.denied,
-                    executed_calls: stats.executed,
-                    stopped_by_user: stats.stopped,
-                });
+                self.complete_turn(&stats, interrupted).await;
             }
             Err(Stop::Interrupted) => {
                 // Dropping a call can produce a notice. Show it before the server round trip.
                 self.forward_tool_events();
+                self.finish_interrupted_hooks(&mut stats);
                 // The stream can fail after the server has taken the results.
                 if let Err(Stop::Api(e)) = self.close_pending(Note::Interrupted).await {
                     self.warn(text::close_failed(&e.to_string(), self.pending.is_some()));
@@ -1164,11 +1158,12 @@ impl State {
         self.finish(call_id, ToolStatus::Rejected, Some(model), screen);
     }
 
-    /// Fetches the budget for [`Event::Budget`]; a failure, a timeout or an interrupt is silent.
-    async fn emit_budget(&mut self) {
-        if let Ok(Some(budget)) = self.fetch_budget().await {
+    /// A failure or timeout is silent. An interrupt ends the turn.
+    async fn emit_budget(&mut self) -> Result<(), Stop> {
+        if let Some(budget) = self.fetch_budget().await? {
             self.on_budget(budget);
         }
+        Ok(())
     }
 
     /// The budget within [`BUDGET_TIMEOUT`]; `None` if it failed or timed out.
