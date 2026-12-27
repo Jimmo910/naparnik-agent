@@ -75,6 +75,7 @@ pub struct ToolHost {
     /// `None`: nobody can answer ([`super::EngineConfig::non_interactive`]).
     questions: Option<mpsc::UnboundedSender<Asked>>,
     policy: watch::Receiver<PermissionPolicy>,
+    only_reads: bool,
     finish: CancellationToken,
 }
 
@@ -87,6 +88,11 @@ impl ToolHost {
     /// the session, the confirmations switch.
     pub fn policy(&self) -> PermissionPolicy {
         self.policy.borrow().clone()
+    }
+
+    /// Whether the current turn is a `/review`.
+    pub fn only_reads(&self) -> bool {
+        self.only_reads
     }
 
     /// Reports every change of the policy (a new mode or rule); a change made shortly before the
@@ -253,6 +259,7 @@ impl State {
         ToolHost {
             questions: (!self.config.non_interactive).then(|| self.host.asked_tx.clone()),
             policy: self.host.policy_changes(),
+            only_reads: self.host.only_reads,
             finish: self.host.finish.clone(),
         }
     }
