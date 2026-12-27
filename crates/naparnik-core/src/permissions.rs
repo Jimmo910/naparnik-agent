@@ -93,6 +93,7 @@
 //! when it leads elsewhere ([`protected`]).
 
 mod always;
+pub mod attachments;
 mod call;
 mod confirmations;
 mod metadata;
@@ -647,7 +648,6 @@ impl PermissionPolicy {
             Ok(call) => call,
             Err(reason) => return PolicyDecision::Deny { reason },
         };
-        let risk = call.risk;
         let restricts = |rule: &&Rule| call.restricted_by(rule);
         let allows = |rule: &Rule| call.allowed_by(rule);
         if let Some(rule) = self.deny.iter().find(restricts) {
@@ -665,7 +665,7 @@ impl PermissionPolicy {
                 }
             };
         }
-        if self.mode == PermissionMode::Plan && risk != Risk::ReadOnly {
+        if self.mode == PermissionMode::Plan && call.risk != Risk::ReadOnly {
             return PolicyDecision::Deny {
                 reason: DenyReason::PlanReadOnly,
             };
