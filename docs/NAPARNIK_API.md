@@ -33,16 +33,16 @@
 | `POST /conversations/{uuid}/title` | пустое | `{"title"}`; 424 `insufficient_context`, если данных мало |
 | `PUT /conversations/{uuid}/title` | `{"title":"…"}` | |
 | `POST /conversations/{uuid}/compact` | `{"instruction":""}` | `{"success":true,"result":{"status":"compact_finished" \| "compact_limited"}}`, синхронно |
-| `GET /conversations/{uuid}/context_tokens` | для последней ветки параметр `branch` пропускают, для конкретной указывают uuid сообщения | `{"token_count","max_context_length"}`; для пустого диалога 404 **[факт]** |
+| `GET /conversations/{uuid}/context_tokens` | `branch` можно пропустить или указать uuid сообщения | `{"token_count","max_context_length"}`. Для пустого диалога сервис вернул 404 с `branch=latest` **[факт]**. Без параметра пустой диалог не проверяли |
 | `GET /budget` | - | `{"limits":{"sliding_5h":{"used_percent","resets_at"},"weekly":{…}}}`; `resets_at` может быть `null` |
 | `POST /conversations/{uuid}/messages` | см. §3 | поток SSE |
 
 Время приходит как `2026-12-01T19:21:27.252105+00:00` (микросекунды, смещение).
 
 **Размер контекста.** По описанию API значение `branch` по умолчанию — `latest`.
-2026-12-27 в диалоге с ответами сервис вернул 200 и число токенов без параметра `branch`,
-а с `?branch=latest` вернул 404. В диалоге с двумя ветками результат был тем же.
-С uuid сообщения ассистента в `branch` сервис вернул 200 **[факт]**.
+2026-12-27 в одном диалоге сравнили коды HTTP после первого ответа модели и после появления второй ветки.
+В обоих случаях без параметра `branch` сервис вернул HTTP 200, а с `?branch=latest` — HTTP 404 **[факт]**.
+Какую из двух веток сервис учитывает без `branch`, не проверяли.
 
 ## 3. Отправка сообщения
 
