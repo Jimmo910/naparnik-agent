@@ -154,7 +154,7 @@ enum Expected {
     Send(Result<ScriptedStream, ApiError>),
     Budget(Result<Budget, ApiError>),
     Compact(Result<CompactStatus, ApiError>),
-    ContextTokens(Result<ContextTokens, ApiError>),
+    ContextTokens(Result<Option<ContextTokens>, ApiError>),
     Delete(Result<(), ApiError>),
     Get(saved::Saved),
 }
@@ -271,7 +271,7 @@ impl ScriptedBackend {
     }
 
     /// The next call is `context_tokens`.
-    pub fn expect_context_tokens(&self, answer: Result<ContextTokens, ApiError>) -> &Self {
+    pub fn expect_context_tokens(&self, answer: Result<Option<ContextTokens>, ApiError>) -> &Self {
         self.push(Expected::ContextTokens(answer))
     }
 
@@ -471,7 +471,7 @@ impl Backend for ScriptedBackend {
         }
     }
 
-    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError> {
+    async fn context_tokens(&self, conversation: &str) -> Result<Option<ContextTokens>, ApiError> {
         let call = BackendCall::ContextTokens {
             conversation: conversation.to_owned(),
         };
@@ -653,10 +653,10 @@ mod tests {
             .expect_budget(Err(ApiError::Network {
                 message: "down".into(),
             }))
-            .expect_context_tokens(Ok(ContextTokens {
+            .expect_context_tokens(Ok(Some(ContextTokens {
                 token_count: 10,
                 max_context_length: 100,
-            }))
+            })))
             .expect_compact(Ok(CompactStatus::Finished))
             .expect_delete(Ok(()));
         let b = backend.shared();
@@ -670,7 +670,8 @@ mod tests {
             "{last:?}"
         );
         assert_eq!(b.budget().await.unwrap_err().kind(), ErrorKind::Network);
-        assert_eq!(b.context_tokens("conv-1").await.unwrap().token_count, 10);
+        let count = b.context_tokens("conv-1").await.unwrap().unwrap();
+        assert_eq!(count.token_count, 10);
         assert_eq!(
             b.compact("conv-1", "сожми").await.unwrap(),
             CompactStatus::Finished

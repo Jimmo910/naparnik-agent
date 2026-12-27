@@ -435,7 +435,12 @@ async fn a_plan_that_was_left_is_shown_whole_and_not_as_interrupted() {
         let done = client.updates("tool_call_update").pop().unwrap().clone();
 
         let history = client.reopened(&server, &session).await;
-        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(history.len(), 3, "{history:?}");
+        assert_eq!(history[2]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(
+            text_of(&history[2]),
+            format!("\n\n> {}", text::RESUMED_PLAN)
+        );
         assert_eq!(history[1]["title"], "План от модели");
         for call in [&done, &history[1]] {
             assert_eq!(call["status"], "failed");

@@ -74,6 +74,10 @@ pub(crate) fn hook_failed(command: &str, why: &str) -> String {
     format!("хук \"{command}\": {why}")
 }
 
+pub(crate) fn hook_output_too_long(command: &str, limit: usize) -> String {
+    format!("хук \"{command}\" вывел больше {limit} байт. Напарник не передал ответ модели")
+}
+
 pub(crate) const HOOK_NO_REASON: &str = "причина не названа";
 pub(crate) const HOOK_NOT_STARTED: &str = "не удалось запустить";
 pub(crate) const HOOK_CANCELLED: &str = "прерван";
@@ -120,6 +124,9 @@ pub(crate) fn pdf_no_text(path: &str, from: usize, to: usize, total: usize) -> S
     };
     format!("{pages} из {total} нет текста (похоже на скан), картинки не распознаются: {path}")
 }
+
+pub(crate) const CHILDREN_RUNNING: &str = "Время ожидания истекло. Оболочка завершилась, \
+    запущенные ею программы ещё работают. При выходе из Напарника они остановятся.";
 
 // ---- Background commands ------------------------------------------------------------------------
 

@@ -24,6 +24,81 @@ fn setup(non_interactive: bool) -> Setup {
     }
 }
 
+#[test]
+fn only_a_saved_plan_takes_priority_over_the_skip_setting() -> anyhow::Result<()> {
+    use naparnik_core::config::PermissionMode::{Ask, AutoEdit, FullAuto, Plan};
+    use naparnik_core::permissions::Confirmations::SkipAll;
+
+    let dir = tempfile::tempdir()?;
+    let mut ctx = Context::fixture(dir.path(), "https://example.invalid", KEY)?;
+    ctx.config.settings.skip_all_confirmations = true;
+    let mut run = setup(false);
+    run.mode = None;
+    for (saved_mode, yolo, expected) in [
+        (Some(Plan), false, Plan),
+        (Some(Plan), true, FullAuto),
+        (Some(Ask), false, FullAuto),
+        (Some(AutoEdit), false, FullAuto),
+        (Some(FullAuto), false, FullAuto),
+        (None, false, FullAuto),
+    ] {
+        run.yolo = yolo;
+        let mut opened = super::Opened {
+            saved_mode,
+            ..Default::default()
+        };
+        let result = super::session_mode(&ctx, run, &mut opened);
+        assert_eq!(result.0, expected);
+        assert_eq!(result.1, SkipAll);
+        assert_eq!(opened.warnings.is_empty(), expected == Plan);
+    }
+    Ok(())
+}
+
+#[test]
+fn naparnik_mode_limits_resume_and_yields_to_yolo() -> anyhow::Result<()> {
+    use std::collections::HashMap;
+
+    use naparnik_core::config::PermissionMode::{FullAuto, Plan};
+    use naparnik_core::config::{self, LoadOptions, SettingsLayer};
+    use naparnik_core::permissions::Confirmations::{Normal, SkipAll};
+
+    let dir = tempfile::tempdir()?;
+    let mut ctx = Context::fixture(dir.path(), "https://example.invalid", KEY)?;
+    let mut run = setup(false);
+    run.mode = None;
+    for limit in PermissionMode::ALL {
+        let env = HashMap::from([("NAPARNIK_MODE".to_owned(), limit.to_string())]);
+        ctx.config = config::load(LoadOptions {
+            dirs: &ctx.dirs,
+            cwd: &ctx.cwd,
+            env: &env,
+            args: &SettingsLayer::default(),
+            trust_project: false,
+        })?;
+        for saved in PermissionMode::ALL {
+            let skipped = if saved == Plan { Plan } else { FullAuto };
+            for (skip, yolo, expected, confirmations, warn) in [
+                (false, false, saved.min(limit), Normal, saved > limit),
+                (true, false, skipped, SkipAll, saved != Plan),
+                (false, true, FullAuto, SkipAll, true),
+            ] {
+                ctx.config.settings.skip_all_confirmations = skip;
+                run.yolo = yolo;
+                let mut opened = super::Opened {
+                    saved_mode: Some(saved),
+                    ..Default::default()
+                };
+                let (mode, switch, _) = super::session_mode(&ctx, run, &mut opened);
+                let case = format!("{saved}, NAPARNIK_MODE={limit}, skip={skip}, yolo={yolo}");
+                assert_eq!((mode, switch), (expected, confirmations), "{case}");
+                assert_eq!(opened.warnings.len(), usize::from(warn), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn ready(session: &mut Session) -> anyhow::Result<()> {
     tokio::time::timeout(WAIT, async {
         while let Some(event) = session.handle.events.recv().await {

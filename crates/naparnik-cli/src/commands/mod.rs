@@ -53,10 +53,23 @@ pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result
         _ => String::new(),
     };
     let copy = SessionCopy::enter(&mut cli).await?;
+    let mut termination = exec::Termination::default();
     // On the heap: the main thread has only 1 MB of stack on Windows.
-    let ended = Box::pin(run_command(cli, task)).await;
+    let ended = Box::pin(run_command(cli, task, &mut termination)).await;
+    let mut report = None;
     if let Some(copy) = copy {
-        copy.leave(since.insert(Interrupts::new()?).next()).await;
+        let interrupts = since.insert(Interrupts::new()?);
+        let interrupted = async {
+            tokio::select! {
+                () = interrupts.next() => {}
+                _ = termination.wait() => {}
+            }
+        };
+        report = Some(copy.leave(interrupted).await);
+    }
+    termination.finish().await;
+    if let Some(report) = report {
+        eprintln!("{report}");
     }
     ended
 }
@@ -103,7 +116,11 @@ async fn until_interrupted(
 }
 
 /// `task`: the prompt of `exec`.
-async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
+async fn run_command(
+    cli: Cli,
+    task: String,
+    termination: &mut exec::Termination,
+) -> anyhow::Result<u8> {
     match &cli.command {
         None if cli.continue_session => dialogue(&cli, &cli.session, repl::Start::Continue).await,
         None => dialogue(&cli, &cli.session, repl::Start::New).await,
@@ -134,7 +151,7 @@ async fn run_command(cli: Cli, task: String) -> anyhow::Result<u8> {
         }
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
         Some(Command::Doctor { offline: false }) => Box::pin(doctor(&cli)).await,
-        Some(Command::Exec(args)) => exec::run(&cli, args, task).await,
+        Some(Command::Exec(args)) => exec::run(&cli, args, task, termination).await,
         Some(Command::Mcp(command)) => Box::pin(mcp(&cli, command)).await,
         Some(Command::Sandbox(SandboxCommand::Clean { path })) => {
             sandbox::clean(&cli, path.as_deref())

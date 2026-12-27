@@ -159,6 +159,35 @@ async fn timeout_kills_the_whole_tree() {
 }
 
 #[tokio::test]
+async fn a_term_handler_can_flush_a_large_report_before_cleanup() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let command = "trap 'dd if=/dev/zero bs=65536 count=128 2>/dev/null && \
+                   echo flushed && touch cleaned; exit' TERM; while :; do sleep 0.1; done";
+    let args = json!({"command": command, "timeout_sec": 1});
+    let out = run(&ctx(dir.path()), args).await;
+    assert_eq!(out.status, ToolOutcome::Timeout);
+    assert!(dir.path().join("cleaned").is_file());
+    assert!(out.text.ends_with("flushed\n"));
+}
+
+#[tokio::test]
+async fn redirecting_output_does_not_shorten_the_term_grace_period() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let command = "exec >log 2>&1; trap 'sleep 0.5; touch cleaned; exit' TERM; \
+                   while :; do sleep 0.1; done";
+    let args = json!({"command": command, "timeout_sec": 1});
+    let out = run(&ctx(dir.path()), args).await;
+    assert_eq!(out.status, ToolOutcome::Timeout);
+    assert!(dir.path().join("cleaned").is_file());
+}
+
+#[tokio::test]
 async fn timeout_kills_a_tree_that_ignores_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");

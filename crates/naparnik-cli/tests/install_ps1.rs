@@ -3,7 +3,7 @@
 //! written ("Running" is the installed `naparnik login` waiting for a key on a piped stdin); and
 //! the PATH entry, written to a registry key of the test's own (`-EnvironmentKey`), never to the
 //! user's PATH. Every scenario runs under Windows PowerShell and, where installed, `PowerShell` 7.
-//! The registry tests request UTF-8 for the Russian messages. Elsewhere only ASCII is checked.
+//! Tests that check Russian messages request UTF-8.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -490,6 +490,26 @@ fn run_with_hooks(setup: &Setup, binary: &Path, hooks: &str) -> Output {
     let code =
         format!("{hooks}\n& $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_BINARY");
     shell_output(&setup.shell, &envs, &code)
+}
+
+#[test]
+fn the_sandbox_hint_names_the_default_and_the_status_command() {
+    // With a key set, the login instructions cannot supply the mention of doctor.
+    let hooks = format!(
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+         $env:NAPARNIK_API_KEY = '{FAKE_KEY}'"
+    );
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let out = run_with_hooks(&setup, &setup.build("v1"), &hooks);
+        assert!(out.status.success(), "{}", show(&out));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("По умолчанию песочница команд в Windows выключена"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("naparnik doctor"), "{stdout}");
+    }
 }
 
 #[test]

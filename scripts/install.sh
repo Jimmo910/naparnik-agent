@@ -311,8 +311,8 @@ userns_restricted() {
 if [ "$(uname -s)" = "Linux" ]; then
     if ! command -v bwrap > /dev/null 2>&1; then
         echo 'Для песочницы команд нужен bubblewrap: sudo apt install bubblewrap (или sudo dnf install bubblewrap).'
-    fi
-    if userns_restricted; then
+        echo 'После установки bubblewrap выполните naparnik doctor и проверьте строку "Песочница команд".'
+    elif userns_restricted; then
         echo 'AppArmor на этом компьютере не даёт bubblewrap запуститься: команды модели пойдут без изоляции.'
         echo 'Снять запрет (для всей системы, до перезагрузки):'
         echo '    sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'

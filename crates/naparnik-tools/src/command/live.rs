@@ -166,26 +166,39 @@ fn tail_start(bytes: &[u8], keep: usize) -> usize {
             .count()
 }
 
-/// The length of `bytes` without an incomplete UTF-8 character at its end.
+/// Bytes ready to decode now, leaving an unfinished character for the next read.
 fn complete_len(bytes: &[u8]) -> usize {
-    for back in 1..=bytes.len().min(3) {
-        let byte = bytes[bytes.len() - back];
-        if byte & 0xC0 == 0x80 {
-            continue;
-        }
-        let need = match byte {
-            0xF0.. => 4,
-            0xE0.. => 3,
-            0xC0.. => 2,
-            _ => 1,
-        };
-        return if need > back {
-            bytes.len() - back
-        } else {
-            bytes.len()
-        };
+    complete_len_for(bytes, cfg!(windows))
+}
+
+fn complete_len_for(bytes: &[u8], windows: bool) -> usize {
+    // An unfinished UTF-8 character takes at most three bytes. Check it independently
+    // of any earlier decoding errors, starting at its lead byte.
+    let tail = &bytes[bytes.len().saturating_sub(3)..];
+    let Some(start) = tail.iter().rposition(|&byte| byte & 0xC0 != 0x80) else {
+        return bytes.len();
+    };
+    let last = &tail[start..];
+    if output::complete_len(last) == last.len() {
+        return bytes.len();
     }
-    bytes.len()
+    let end = bytes.len() - last.len();
+    if windows && looks_legacy(&bytes[..end]) {
+        return bytes.len();
+    }
+    end
+}
+
+/// Keep a legacy word together unless a complete multi-byte character signals mixed output.
+fn looks_legacy(prefix: &[u8]) -> bool {
+    let mut invalid = false;
+    for chunk in prefix.utf8_chunks() {
+        if !chunk.valid().is_ascii() {
+            return false;
+        }
+        invalid |= !chunk.invalid().is_empty();
+    }
+    invalid
 }
 
 #[cfg(test)]
@@ -202,6 +215,61 @@ mod tests {
         assert_eq!(complete_len(&euro[..2]), 0);
         assert_eq!(complete_len(euro), 3);
         assert_eq!(complete_len(b""), 0);
+    }
+
+    const FILE_1251: &[u8] = &[0xD4, 0xE0, 0xE9, 0xEB];
+
+    #[test]
+    fn unix_keeps_an_unfinished_letter_after_an_invalid_byte() {
+        assert_eq!(complete_len_for(b"\xffa\xd1", false), 2);
+        assert_eq!(complete_len_for(b"\xffa\xe2\x82", false), 2);
+        assert_eq!(complete_len_for(b"\xffa\xf0\x9f\x8c", false), 2);
+    }
+
+    #[test]
+    fn windows_keeps_an_unfinished_letter_in_mixed_output() {
+        let mut bytes = FILE_1251.to_vec();
+        bytes.extend_from_slice("\nя".as_bytes());
+        bytes.push(0xD1);
+        assert_eq!(complete_len_for(&bytes, true), bytes.len() - 1);
+        assert_eq!(complete_len_for(b"\xd1\x8f\xff\xd1", true), 3);
+    }
+
+    #[test]
+    fn a_job_joins_a_split_letter_after_mixed_output() {
+        let job = Job::new("example", now());
+        let mut output = JobOutput::default();
+        let next = "я читаю\n";
+        let mut first = vec![0xFF];
+        first.extend_from_slice("я\n".as_bytes());
+        let expected = output::decode(&first);
+        first.push(next.as_bytes()[0]);
+        output.push(&first, &job);
+        assert_eq!(job.take_output().text, expected);
+        output.push(&next.as_bytes()[1..], &job);
+        output.finish(&job);
+        assert_eq!(job.take_output().text, next);
+    }
+
+    #[test]
+    fn a_legacy_chunk_keeps_its_last_letter() {
+        assert_eq!(complete_len_for(b"a\xd1", true), 1);
+        assert_eq!(complete_len_for(b"\xffa\xd1", true), 3);
+        let end = complete_len_for(FILE_1251, true);
+        let pieces = [&FILE_1251[..end], &FILE_1251[end..]];
+        assert_eq!(pieces.map(output::decode_legacy).concat(), "Файл");
+        assert_eq!(end, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_saves_the_same_last_letter_as_the_command_result() {
+        let job = Job::new("example", now());
+        let mut output = JobOutput::default();
+        output.push(FILE_1251, &job);
+        output.finish(&job);
+        assert_eq!(output::decode(FILE_1251), "Файл");
+        assert_eq!(job.take_output().text, "Файл");
     }
 
     #[test]
