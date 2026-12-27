@@ -120,6 +120,8 @@ async fn serve(
 struct Slot {
     /// The id; empty until the session has started.
     name: Rc<RefCell<String>>,
+    /// Only a close may address a load by its requested id before it starts.
+    loading: Option<String>,
     commands: UnboundedSender<Command>,
     /// Answers when the session has ended.
     ended: oneshot::Receiver<()>,
@@ -141,6 +143,7 @@ impl Server {
     }
 
     fn line(&mut self, line: Line) {
+        while self.tasks.try_join_next().is_some() {}
         let Line::Text(line) = line else {
             return self.refuse(rpc::INVALID_REQUEST, text::TOO_LONG);
         };
@@ -249,7 +252,15 @@ impl Server {
 
     /// Ends the session and answers when its lock is free: the client may load it again at once.
     fn close_session(&mut self, request: Value, params: &Value) {
-        let at = self.sessions.iter().position(|slot| slot.is(params));
+        let active = self.sessions.iter().position(|slot| slot.is(params));
+        let at = active.or_else(|| {
+            let id = params["sessionId"].as_str()?;
+            self.sessions.iter().position(|slot| {
+                slot.loading.as_deref() == Some(id)
+                    && slot.name.borrow().is_empty()
+                    && !slot.commands.is_closed()
+            })
+        });
         let ended = at.map(|at| self.sessions.remove(at).ended);
         let peer = Rc::clone(&self.peer);
         self.tasks.spawn_local(async move {
@@ -298,6 +309,7 @@ impl Server {
         self.sessions.retain(|slot| !slot.commands.is_closed());
         self.sessions.push(Slot {
             name: Rc::clone(&name),
+            loading: past.clone(),
             commands: tx,
             ended,
         });

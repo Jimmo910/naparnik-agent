@@ -211,9 +211,9 @@ impl SessionCopy {
         })
     }
 
-    /// The end of the session: says what became of the copy.
-    pub async fn leave(mut self, interrupted: impl Future<Output = ()>) {
-        eprintln!("{}", self.end(interrupted).await);
+    /// Return the report so the caller can resume handling signals before printing it.
+    pub async fn leave(mut self, interrupted: impl Future<Output = ()>) -> String {
+        self.end(interrupted).await
     }
 
     /// Removes the copy if there is no work of its own and no ignored file in it, and no patch of an

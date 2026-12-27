@@ -60,6 +60,9 @@ pub const CMD_RESUME: &str =
     "Продолжить сохранённую сессию (без идентификатора - последнюю в этом проекте)";
 pub const ARG_SESSION_ID: &str = "Идентификатор сессии (см. naparnik sessions)";
 pub const ARG_CONTINUE: &str = "Продолжить последнюю сессию этого проекта";
+pub const CONTINUE_ONLY_DIALOGUE: &str = "--continue действует только без подкоманды. Чтобы продолжить \
+    последнюю сессию, запустите naparnik --continue. Для одной задачи укажите сессию в команде \
+    naparnik exec --resume ИД \"задача\" (ИД покажет naparnik sessions)";
 pub const ARG_EXEC_RESUME: &str = "Продолжить сохранённую сессию (см. naparnik sessions)";
 pub const ARG_NO_SESSION: &str = "Не писать журнал сессии. При выходе Напарник просит сервер удалить \
     диалог, если им не пользуется другая сессия. Удаление не гарантировано";
@@ -156,9 +159,6 @@ pub const DOCTOR_OFFLINE_SERVER: &str = "Связь с сервером и ли�
 pub const DOCTOR_OFFLINE_MCP: &str = "MCP: пропущено (--offline)";
 pub const DOCTOR_OFFLINE_SANDBOX: &str = "Песочница команд: пропущено (--offline)";
 
-pub const EXEC_STDIN_NOT_UTF8: &str = "текст задачи из stdin не в UTF-8; передайте его в UTF-8 (в PowerShell: $OutputEncoding = [Text.Encoding]::UTF8)";
-pub const EXEC_EMPTY_PROMPT: &str = "пустой текст задачи";
-pub const EXEC_KEPT: &str = "Диалог сохранён:";
 pub const EXEC_DELETE_FAILED: &str = "не удалось удалить диалог";
 pub const EXEC_DELETE_TIMEOUT: &str = "сервер не ответил за отведённое время";
 pub const ENGINE_GONE: &str = "движок агента завершился раньше времени";
@@ -383,8 +383,6 @@ pub const EDITOR_FILE_FAILED: &str = "не удалось создать или 
 pub const EDITOR_EMPTY: &str = "в $VISUAL или $EDITOR не указана программа";
 pub const EDITOR_NOT_STARTED: &str = "не удалось запустить редактор";
 pub const EDITOR_FAILED: &str = "редактор завершился с ошибкой, текст не изменён";
-pub const EXEC_RESUME_FAILED: &str = "не удалось продолжить сессию";
-pub const EXEC_CONVERSATION_DELETED: &str = "диалог удалён на сервере";
 pub const JOURNAL_OFF: &str = "журнал сессии не ведётся";
 pub const SESSION_NOT_FOUND: &str = "сессия не найдена:";
 /// "режим сеанса <saved> шире разрешённого настройками, используется <mode>".

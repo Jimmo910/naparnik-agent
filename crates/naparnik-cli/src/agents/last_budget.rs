@@ -102,7 +102,7 @@ impl Backend for LastBudget {
         self.inner.compact(conversation, instruction).await
     }
 
-    async fn context_tokens(&self, conversation: &str) -> Result<ContextTokens, ApiError> {
+    async fn context_tokens(&self, conversation: &str) -> Result<Option<ContextTokens>, ApiError> {
         self.inner.context_tokens(conversation).await
     }
 

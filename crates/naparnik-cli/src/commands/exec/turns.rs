@@ -1,20 +1,25 @@
 //! The turns of one run: the task, and with `--output-schema` the requests to repair the answer.
 //! A repair is a turn without tools ([`Op::Conclude`]).
 
+use std::io::Write as _;
+use std::time::Duration;
+
 use anyhow::bail;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::{Event, Op};
+use tokio::time::timeout;
 
 use super::structured::{self, Checked, Structured};
-use super::{Leave, Outcome, Output, exit_now};
+use super::{Leave, Outcome, Output, exit_now, text};
 use crate::commands::budget;
 use crate::session::Session;
-use crate::signals::Interrupts;
-use crate::text;
+use crate::signals::{Interrupts, STOP_TIMEOUT};
+use crate::text as common;
 
 /// What the turns showed so far.
 pub(super) struct Turns {
     pub(super) conversation: Option<String>,
+    creation: Creation,
     /// After a 402/429 or a stop for the budget: print when the limits are reset.
     pub(super) reset_time_wanted: bool,
     interrupted: bool,
@@ -27,6 +32,12 @@ pub(super) struct Turns {
     /// without tools for the budget, so it is done here.
     budget_stop: Option<f64>,
     structured: Option<Structured>,
+}
+
+enum Creation {
+    Idle,
+    Pending,
+    Unconfirmed,
 }
 
 enum Next {
@@ -42,6 +53,7 @@ impl Turns {
     ) -> Self {
         Self {
             conversation,
+            creation: Creation::Idle,
             reset_time_wanted: false,
             interrupted: false,
             denied: None,
@@ -84,18 +96,26 @@ impl Turns {
         op: Op,
     ) -> anyhow::Result<(Outcome, Option<Checked>)> {
         if session.handle.ops.send(op).is_err() {
-            bail!(text::ENGINE_GONE);
+            bail!(common::ENGINE_GONE);
         }
+        let mut started = false;
         loop {
             tokio::select! {
                 event = session.handle.events.recv() => {
                     let Some(event) = event else {
-                        out.error(text::ENGINE_GONE);
+                        // Shutdown during session_start ends the engine without a turn event.
+                        if self.interrupted && !started {
+                            let _ = writeln!(std::io::stderr(), "{}", common::INTERRUPTED);
+                            return Ok((Outcome::Interrupted, None));
+                        }
+                        out.error(common::ENGINE_GONE);
                         return Ok((Outcome::Failed, None));
                     };
+                    started |= matches!(event, Event::TurnStarted);
+                    let outcome = self.note(&event);
                     let checked = self.structured.as_mut().and_then(|s| s.observe(&event));
                     show(out, &event, checked.as_ref())?;
-                    if let Some(outcome) = self.note(event) {
+                    if let Some(outcome) = outcome {
                         return Ok((outcome, checked));
                     }
                 }
@@ -103,33 +123,79 @@ impl Turns {
                     if self.interrupted {
                         exit_now(leave, interrupts).await;
                     }
-                    self.interrupted = true;
-                    let _ = session.handle.ops.send(Op::Interrupt);
+                    // An interrupt can end just the session_start hook. Shutdown also
+                    // prevents the engine taking the queued task. Keep draining events
+                    // in case the turn has already started and created a conversation.
+                    let op = if started { Op::Interrupt } else { Op::Shutdown };
+                    self.interrupted = session.handle.ops.send(op).is_ok();
                 }
             }
         }
     }
 
+    /// Stop writing, but keep listening for the id needed by --no-session and --ephemeral.
+    pub(super) async fn close_after_error(&mut self, session: &mut Session) {
+        let engine = &mut session.handle;
+        let _ = timeout(Duration::from_secs(2), async {
+            // A failed turn_started line can leave both user_message and the id queued.
+            for _ in 0..engine.events.len() {
+                let Ok(event) = engine.events.try_recv() else {
+                    break;
+                };
+                self.note(&event);
+            }
+            while matches!(self.creation, Creation::Pending)
+                && let Some(event) = engine.events.recv().await
+            {
+                self.note(&event);
+            }
+        })
+        .await;
+        let _ = engine.ops.send(Op::Shutdown);
+        let drain = async {
+            while let Some(event) = engine.events.recv().await {
+                self.note(&event);
+            }
+        };
+        if timeout(STOP_TIMEOUT, drain).await.is_err() {
+            engine.task.abort();
+            // Do not race a final POST with DELETE.
+            self.conversation = None;
+            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_DELETE_SKIPPED);
+        } else if !matches!(self.creation, Creation::Idle) {
+            let _ = writeln!(std::io::stderr(), "{}", text::EXEC_NO_CONVERSATION_ID);
+        }
+    }
+
     /// What `event` says about the run; `Some`: the turn ended this way.
-    fn note(&mut self, event: Event) -> Option<Outcome> {
+    fn note(&mut self, event: &Event) -> Option<Outcome> {
+        if matches!(self.creation, Creation::Pending)
+            && matches!(event, Event::Error { .. } | Event::TurnInterrupted)
+        {
+            self.creation = Creation::Unconfirmed;
+        }
         match event {
+            Event::UserMessage { .. } if self.conversation.is_none() => {
+                self.creation = Creation::Pending;
+            }
             Event::ConversationStarted { conversation_uuid } => {
-                self.conversation = Some(conversation_uuid);
+                self.creation = Creation::Idle;
+                self.conversation = Some(conversation_uuid.clone());
             }
             Event::Budget {
                 sliding_5h_percent,
                 weekly_percent,
                 ..
-            } => self.budget_used = sliding_5h_percent.max(weekly_percent),
+            } => self.budget_used = sliding_5h_percent.max(*weekly_percent),
             Event::TurnCompleted { denied_calls, .. } => {
                 return Some(Outcome::Completed {
-                    denied: *self.denied.get_or_insert(denied_calls),
+                    denied: *self.denied.get_or_insert(*denied_calls),
                 });
             }
             Event::TurnInterrupted => return Some(Outcome::Interrupted),
             Event::Error { kind, message } => {
-                self.reset_time_wanted = budget::wants_reset_time(kind, &message);
-                return Some(if kind == naparnik_api::ErrorKind::BudgetExceeded {
+                self.reset_time_wanted = budget::wants_reset_time(*kind, message);
+                return Some(if *kind == naparnik_api::ErrorKind::BudgetExceeded {
                     Outcome::Budget
                 } else {
                     Outcome::Failed
@@ -197,8 +263,8 @@ mod tests {
         for (task, repair) in [(0, 2), (1, 0)] {
             let mut turns = Turns::new(None, None, None);
             let end = Some(Outcome::Completed { denied: task });
-            assert_eq!(turns.note(done(task)), end);
-            assert_eq!(turns.note(done(repair)), end);
+            assert_eq!(turns.note(&done(task)), end);
+            assert_eq!(turns.note(&done(repair)), end);
         }
     }
 }
