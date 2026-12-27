@@ -26,6 +26,8 @@ use crate::types::{
     CreatedConversation, OutgoingMessage,
 };
 
+pub(crate) mod attachments;
+
 /// The production server.
 pub const DEFAULT_BASE_URL: &str = "https://code.1c.ai";
 
@@ -44,7 +46,7 @@ pub type SleepFn = Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Sen
 /// The proxy for an address, asked for every connection; `None`: directly.
 pub type ProxyFn = Arc<dyn Fn(&Url) -> Option<String> + Send + Sync>;
 
-/// When and how often to repeat a request.
+/// When and how often to repeat a request. Single-use attachment uploads are never replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Extra attempts after a network failure or a timeout. A connection that was never
@@ -136,7 +138,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Whole-request timeout of ordinary requests.
+    /// Whole-request timeout of ordinary requests. During an attachment upload this limits
+    /// each pause in body progress and the wait for the response after the last chunk.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -556,7 +559,7 @@ impl Client {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(body.clone());
             }
-            tracing::debug!(%method, url = %url, attempt, "request");
+            tracing::debug!(%method, url = %url.as_str().replace(self.key.expose_secret(), "***"), attempt, "request");
             let (status, retry_after, bytes) = match read_response(request.timeout(timeout)).await {
                 Ok(parts) => parts,
                 Err(e) => {
@@ -676,10 +679,12 @@ impl<S> StreamState<S> {
                             message,
                         } = event
                         {
-                            self.pending.push_back(Err(ApiError::Stream {
+                            let error = ApiError::Stream {
                                 error_type,
                                 message,
-                            }));
+                            }
+                            .with_attachment(packet.error.as_ref());
+                            self.pending.push_back(Err(error));
                             self.done = true;
                             return;
                         }
