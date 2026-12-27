@@ -65,6 +65,10 @@ pub enum ApiError {
     Cancelled,
     #[error("{}", text::INVALID_FILENAME)]
     InvalidFilename,
+    #[error("{}", text::FILE_TOO_LARGE)]
+    FileTooLarge,
+    #[error("{}", text::FILE_SIZE_MISMATCH)]
+    FileSizeMismatch,
 }
 
 /// The structured part of the two object-valued attachment errors.
@@ -210,7 +214,9 @@ impl ApiError {
             Self::Timeout { .. } => ErrorKind::Timeout,
             Self::Attachment { source, .. } => source.kind(),
             Self::Cancelled => ErrorKind::Other,
-            Self::InvalidFilename => ErrorKind::Validation,
+            Self::InvalidFilename | Self::FileTooLarge | Self::FileSizeMismatch => {
+                ErrorKind::Validation
+            }
         }
     }
 
@@ -235,6 +241,9 @@ impl ApiError {
     }
 
     pub fn attachment_code(&self) -> Option<AttachmentErrorCode> {
+        if matches!(self, Self::FileTooLarge) {
+            return Some(AttachmentErrorCode::FileTooLarge);
+        }
         AttachmentErrorCode::parse(self.error_type()?)
     }
 
@@ -261,24 +270,23 @@ impl ApiError {
     }
 
     /// Builds an [`ApiError::Http`] from a status and an error body
-    /// `{"error": string | object | list, "error_type": "..."}`; a non-JSON body is kept as text.
+    /// `{"error": string | object | list, "error_type": "..."}`. Never echo a raw 422 body.
     pub fn from_http_body(status: u16, body: &[u8]) -> Self {
         Self::http_body(status, body, None)
     }
 
     pub(crate) fn http_body(status: u16, body: &[u8], key: Option<&ApiKey>) -> Self {
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body)
-            && (map.contains_key("error") || map.contains_key("error_type"))
-        {
+        let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let detail = parsed.get("error").or_else(|| parsed.get("detail"));
+        let code = parsed.get("error_type").and_then(Value::as_str);
+        if status == 422 || detail.is_some() || code.is_some() {
+            let value = detail.or_else(|| parsed.is_array().then_some(&parsed));
             let error = Self::Http {
                 status,
-                error_type: map
-                    .get("error_type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                message: render_error_value(map.get("error").unwrap_or(&Value::Null)),
+                error_type: code.map(str::to_owned),
+                message: render_detail(value.unwrap_or(&Value::Null), status == 422),
             }
-            .with_attachment(map.get("error"));
+            .with_attachment(value);
             return match key {
                 Some(key) => error.redact(key),
                 None => error,
@@ -332,7 +340,11 @@ impl ApiError {
                     hide(value);
                 }
             }
-            Self::Timeout { .. } | Self::Cancelled | Self::InvalidFilename => {}
+            Self::Timeout { .. }
+            | Self::Cancelled
+            | Self::InvalidFilename
+            | Self::FileTooLarge
+            | Self::FileSizeMismatch => {}
         }
     }
 
@@ -350,8 +362,12 @@ impl ApiError {
 ///
 /// A string stays as is. A 422 list of `{type, loc, msg, input}` becomes
 /// `"body.tools.0.name: String should match ..."` items joined with `"; "`.
-/// An object uses its `message`/`msg`/`detail` string if present, else compact JSON.
+/// Validation items never include the request body (`input`) or the validator's context (`ctx`).
 pub fn render_error_value(error: &Value) -> String {
+    render_detail(error, false)
+}
+
+fn render_detail(error: &Value, validation: bool) -> String {
     match error {
         Value::Null => text::NO_DETAILS.to_owned(),
         Value::String(s) => s.clone(),
@@ -363,11 +379,20 @@ pub fn render_error_value(error: &Value) -> String {
                 parts.join("; ")
             }
         }
-        Value::Object(map) => ["message", "msg", "detail"]
-            .iter()
-            .find_map(|k| map.get(*k).and_then(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| error.to_string()),
+        Value::Object(map) => {
+            if let Some(message) = ["message", "msg"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str))
+            {
+                message.to_owned()
+            } else if let Some(detail) = map.get("detail") {
+                render_detail(detail, true)
+            } else if validation || map.contains_key("input") || map.contains_key("ctx") {
+                text::NO_DETAILS.to_owned()
+            } else {
+                error.to_string()
+            }
+        }
         other => other.to_string(),
     }
 }
@@ -377,9 +402,10 @@ fn render_validation_item(item: &Value) -> String {
     let loc = item.get("loc").and_then(Value::as_array).map(|parts| {
         parts
             .iter()
-            .map(|p| match p {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
+            .filter_map(|p| match p {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
             })
             .collect::<Vec<_>>()
             .join(".")
@@ -387,10 +413,7 @@ fn render_validation_item(item: &Value) -> String {
     match (loc, msg) {
         (Some(loc), Some(msg)) if !loc.is_empty() => format!("{loc}: {msg}"),
         (_, Some(msg)) => msg.to_owned(),
-        _ => match item {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        },
+        _ => render_detail(item, true),
     }
 }
 

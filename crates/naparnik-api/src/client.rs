@@ -138,7 +138,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Whole-request timeout of ordinary requests.
+    /// Whole-request timeout of ordinary requests. During an attachment upload this limits
+    /// each pause in body progress and the wait for the response after the last chunk.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self

@@ -1,6 +1,6 @@
 //! Request and response bodies of the REST endpoints (`docs/NAPARNIK_API.md` §2-3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,26 @@ struct History {
 struct HistoryMessage {
     #[serde(flatten)]
     message: ConversationMessage,
+    #[serde(default, deserialize_with = "attachments_or_none")]
     attachments: Option<Vec<AttachmentRef>>,
+}
+
+// Never drop a message or return a partial set of references for an unfamiliar wire shape.
+pub(crate) fn attachments_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<AttachmentRef>>, D::Error> {
+    let Value::Array(items) = Value::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    Ok(items
+        .iter()
+        .map(|item| {
+            let uuid = item.get("uuid")?.as_str()?;
+            (!uuid.trim().is_empty()).then(|| AttachmentRef {
+                uuid: uuid.to_owned(),
+            })
+        })
+        .collect())
 }
 
 impl From<History> for Conversation {
@@ -329,8 +348,11 @@ impl OutgoingMessage {
     }
 
     /// Attach already uploaded files to a question. Tool messages never carry references.
-    pub fn with_attachments(mut self, files: Vec<AttachmentRef>) -> Self {
+    pub fn with_attachments(mut self, mut files: Vec<AttachmentRef>) -> Self {
         if self.role == Role::User {
+            // Two uploads of identical bytes can return the same UUID.
+            let mut seen = HashSet::new();
+            files.retain(|file| seen.insert(file.uuid.clone()));
             self.attachments = files;
         }
         self

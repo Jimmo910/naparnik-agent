@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::AttachmentRef;
 use crate::diagnostics::{Diagnostics, diagnostics_or_none};
+use crate::types::attachments_or_none;
 
 /// A packet as it comes from the server. Every field is optional; unknown fields are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -16,8 +17,8 @@ pub struct Packet {
     pub parent_uuid: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
-    /// UUIDs returned on a user echo, in message order.
-    #[serde(default)]
+    /// UUIDs returned on a user echo or a tool result, in message order.
+    #[serde(default, deserialize_with = "attachments_or_none")]
     pub attachments: Option<Vec<AttachmentRef>>,
     /// `"chat_assistant"`, `"tool"`, `"chat_skill_user"`, `null` in deltas.
     #[serde(default, rename = "type")]

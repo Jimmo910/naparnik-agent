@@ -16,12 +16,18 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use super::{C, FAKE_KEY, builder, client, path};
 
+#[path = "attachments/packets.rs"]
+mod packets;
+#[path = "attachments/upload.rs"]
+mod upload;
+
 const FILE: &str = "00000000-0000-4000-8000-000000000090";
 const MSG: &str = "00000000-0000-4000-8000-000000000091";
 const UPLOAD: &str = "/public/v1/attachments?wait=false";
 const LOCAL: &str = r"private-folder\subdir/план.pdf";
 const NAME: &str = "план.pdf";
 const DATA: &[u8] = b"\0\xff\r\n";
+const SIZE: u64 = DATA.len() as u64;
 const LIMIT: Duration = Duration::from_secs(5);
 
 fn metadata(status: &str) -> Value {
@@ -61,7 +67,7 @@ async fn multipart_has_one_binary_part_and_counts_only_file_bytes() {
     reply["filename"] = json!("original.pdf");
     server.expect_request(Expectation::post(UPLOAD).respond(MockResponse::json(200, &reply)));
     let file = api
-        .upload_attachment(LOCAL, DATA, |_| {}, pending())
+        .upload_attachment(LOCAL, SIZE, DATA, |_| {}, pending())
         .await
         .unwrap();
     assert_eq!(file.uuid, FILE);
@@ -73,6 +79,7 @@ async fn multipart_has_one_binary_part_and_counts_only_file_bytes() {
     let second = api
         .upload_attachment(
             r"private-folder\subdir\copy.pdf",
+            data.len() as u64,
             io::Cursor::new(data),
             move |n| progress.lock().unwrap().push(n),
             pending(),
@@ -104,6 +111,11 @@ async fn multipart_has_one_binary_part_and_counts_only_file_bytes() {
     body.extend_from_slice(DATA);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     assert_eq!(req.body, body);
+    assert_eq!(
+        req.header("content-length"),
+        Some(body.len().to_string().as_str())
+    );
+    assert_eq!(req.header("transfer-encoding"), None);
     let second_body = received[1].body_text();
     assert!(second_body.contains("filename=\"copy.pdf\""));
     assert!(!second_body.contains("subdir"));
@@ -189,7 +201,11 @@ async fn attachment_refs_round_trip_in_user_echo_and_history() {
     let server = MockServer::start();
     let (api, _) = client(&server);
     let refs = json!([{"uuid":FILE}]);
-    let echo = json!({"uuid":MSG, "role":"user", "finished":true, "attachments":refs});
+    let echo = json!({
+        "uuid":MSG, "parent_uuid":null, "role":"user", "type":"chat_skill_user",
+        "content":null, "content_delta":null, "finished":true,
+        "details":{"max_context_length":null}, "usage":null, "attachments":refs
+    });
     let messages = path(&format!("/conversations/{C}/messages"));
     let query = OutgoingMessage::user(None, "sum", vec![]).with_attachments(vec![reference()]);
     assert_eq!(query.attachments(), &[reference()]);
@@ -306,7 +322,7 @@ async fn upload_errors_keep_the_name_and_code_but_hide_the_directory_and_key() {
             .header("Retry-After", "7");
         server.expect_request(Expectation::post(UPLOAD).respond(reply));
         let err = api
-            .upload_attachment(LOCAL, DATA, |_| {}, pending())
+            .upload_attachment(LOCAL, SIZE, DATA, |_| {}, pending())
             .await
             .unwrap_err();
         assert_private(&err.to_string());
@@ -343,7 +359,7 @@ async fn object_errors_retain_the_file_and_status_before_and_during_streams() {
         let packet = json!({"error":object, "error_type":code});
         server.expect_request(Expectation::post(UPLOAD).respond(MockResponse::json(http, &packet)));
         let upload = api
-            .upload_attachment(LOCAL, DATA, |_| {}, pending())
+            .upload_attachment(LOCAL, SIZE, DATA, |_| {}, pending())
             .await
             .unwrap_err();
         assert_private(&upload.to_string());
@@ -424,7 +440,7 @@ async fn upload_redirect_decode_disconnect_and_timeout_never_expose_the_path() {
             &api
         };
         let err = client
-            .upload_attachment(LOCAL, DATA, |_| {}, pending())
+            .upload_attachment(LOCAL, SIZE, DATA, |_| {}, pending())
             .await
             .unwrap_err();
         assert_eq!(err.error.kind(), kind);
@@ -480,6 +496,7 @@ async fn interrupted_reader_neither_finishes_upload_nor_leaks_its_error() {
         };
         let request = api.upload_attachment(
             LOCAL,
+            SIZE,
             reader,
             move |n| {
                 assert_eq!(n, DATA.len() as u64);
@@ -498,21 +515,25 @@ async fn interrupted_reader_neither_finishes_upload_nor_leaks_its_error() {
         } else {
             assert_eq!(err.error, ApiError::Cancelled);
         }
-        // Hyper can abort before flushing headers. The mock records an incomplete body as empty.
-        if let Err(reason) = server.try_verify() {
-            assert!(
-                reason.contains("expected request was not received"),
-                "{reason}"
-            );
-        }
-        let received = server.received();
-        assert!(received.len() <= 1);
+        assert_interrupted(&server);
+    }
+}
+
+fn assert_interrupted(server: &MockServer) {
+    // Hyper can abort before flushing headers. The mock records an incomplete body as empty.
+    if let Err(reason) = server.try_verify() {
         assert!(
-            received
-                .iter()
-                .all(|r| r.path == UPLOAD && r.body.is_empty())
+            reason.contains("expected request was not received"),
+            "{reason}"
         );
     }
+    let received = server.received();
+    assert!(received.len() <= 1);
+    assert!(
+        received
+            .iter()
+            .all(|r| r.path == UPLOAD && r.body.is_empty())
+    );
 }
 
 #[tokio::test]
@@ -520,14 +541,14 @@ async fn cancelled_and_invalid_names_send_nothing() {
     let server = MockServer::start();
     let (api, _) = client(&server);
     let err = api
-        .upload_attachment(LOCAL, DATA, |_| {}, ready(()))
+        .upload_attachment(LOCAL, SIZE, DATA, |_| {}, ready(()))
         .await
         .unwrap_err();
     assert_eq!(err.error, ApiError::Cancelled);
     assert_private(&err.to_string());
     for invalid in ["private-folder/", ".", "..", "bad\r\ninjected.pdf"] {
         let err = api
-            .upload_attachment(invalid, DATA, |_| {}, pending())
+            .upload_attachment(invalid, SIZE, DATA, |_| {}, pending())
             .await
             .unwrap_err();
         assert!(!err.to_string().contains("private-folder"));
@@ -544,7 +565,7 @@ async fn quoted_filename_cannot_add_another_part_or_echo_a_key() {
     server.expect_request(Expectation::post(UPLOAD).respond(reply));
     let name = format!("private-folder/{FAKE_KEY}\"{NAME}");
     let err = api
-        .upload_attachment(&name, DATA, |_| {}, pending())
+        .upload_attachment(&name, SIZE, DATA, |_| {}, pending())
         .await
         .unwrap_err();
     assert_private(&err.to_string());
@@ -552,5 +573,10 @@ async fn quoted_filename_cannot_add_another_part_or_echo_a_key() {
     let body = server.received()[0].body_text();
     assert_private(&body);
     assert!(body.contains(&format!("filename=\"***%22{NAME}\"")));
+    let req = &server.received()[0];
+    assert_eq!(
+        req.header("content-length"),
+        Some(req.body.len().to_string().as_str())
+    );
     server.verify();
 }

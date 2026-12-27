@@ -13,6 +13,9 @@ pub(crate) const NO_DETAILS: &str = "без подробностей";
 pub(crate) const CANCELLED: &str = "операция отменена";
 pub(crate) const FILE: &str = "файл";
 pub(crate) const INVALID_FILENAME: &str = "неверное имя файла";
+pub(crate) const FILE_TOO_LARGE: &str =
+    "размер файла вместе с заголовками и разделителями превышает 25 МиБ";
+pub(crate) const FILE_SIZE_MISMATCH: &str = "размер файла при чтении не совпал с указанным";
 pub(crate) const ATTACHMENT_NEEDS_TEXT: &str = "к вложению нужен текст сообщения";
 
 pub(crate) const TIMEOUT_CONNECT: &str = "подключение к серверу (DNS, TCP, TLS)";
