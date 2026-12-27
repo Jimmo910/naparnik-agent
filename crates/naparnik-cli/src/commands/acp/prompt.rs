@@ -10,6 +10,7 @@ use super::{model_text, text};
 /// A content block of the prompt.
 pub(super) enum Block {
     Text(String),
+    Binary(super::files::Binary),
     /// A link as the text the model reads.
     Link(String),
     /// The text of an embedded resource; `file` is its path, for a `file:` address.
@@ -32,6 +33,23 @@ pub(super) fn blocks(prompt: &Value) -> Result<Vec<Block>, Failure> {
     let items = prompt.as_array().map(Vec::as_slice).unwrap_or_default();
     let blocks: Option<Vec<Block>> = items.iter().map(block).collect();
     let blocks = blocks.ok_or_else(|| Failure::new(INVALID_PARAMS, text::BAD_CONTENT))?;
+    let files = blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Binary(_)))
+        .count();
+    if files > crate::attachments::MAX_FILES {
+        return Err(Failure::new(INVALID_PARAMS, text::TOO_MANY));
+    }
+    if files > 0
+        && !blocks
+            .iter()
+            .any(|b| matches!(b, Block::Text(s) if !s.trim().is_empty()))
+    {
+        return Err(Failure::new(
+            INVALID_PARAMS,
+            naparnik_core::slash::files::text::QUESTION,
+        ));
+    }
     if blocks.iter().all(Block::is_blank) {
         return Err(Failure::new(INVALID_PARAMS, text::EMPTY_PROMPT));
     }
@@ -45,6 +63,7 @@ pub(super) fn message(blocks: Vec<Block>, closed: impl Fn(&Path) -> bool) -> (St
     let mut refused = Vec::new();
     for block in blocks {
         match block {
+            Block::Binary(_) => continue,
             Block::Text(text) | Block::Link(text) => out.push_str(&text),
             Block::Resource {
                 name,
@@ -65,10 +84,14 @@ pub(super) fn message(blocks: Vec<Block>, closed: impl Fn(&Path) -> bool) -> (St
 fn block(block: &Value) -> Option<Block> {
     match block["type"].as_str()? {
         "text" => Some(Block::Text(block["text"].as_str()?.to_owned())),
+        "image" => super::files::Binary::image(block).map(Block::Binary),
         "resource_link" => Some(Block::Link(linked(block["uri"].as_str()?))),
         "resource" => {
             let resource = &block["resource"];
             let uri = resource["uri"].as_str()?;
+            if resource.get("blob").is_some() {
+                return super::files::Binary::resource(resource, uri).map(Block::Binary);
+            }
             Some(Block::Resource {
                 name: readable(uri),
                 file: file_path(uri),
@@ -97,7 +120,7 @@ fn linked(uri: &str) -> String {
 }
 
 /// The path of a `file:` address, without its query and fragment; `None` for any other address.
-fn file_path(uri: &str) -> Option<String> {
+pub(super) fn file_path(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
         return None;
@@ -118,7 +141,7 @@ fn file_path(uri: &str) -> Option<String> {
     Some(path.to_owned())
 }
 
-fn percent_decoded(text: &str) -> String {
+pub(super) fn percent_decoded(text: &str) -> String {
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {

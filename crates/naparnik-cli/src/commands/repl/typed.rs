@@ -69,6 +69,10 @@ impl Lines {
         self.failed.take().map_or(Ok(()), Err)
     }
 
+    pub(super) fn buffered(&self) -> bool {
+        self.drop_typeahead && !self.rx.is_empty()
+    }
+
     /// Takes the lines that were read but not consumed yet: they were typed before the question
     /// was printed and meant for something else, so they must not answer it.
     /// The end of input is kept.
@@ -360,6 +364,10 @@ mod tests {
     }
 
     async fn dialogue(root: &std::path::Path) -> anyhow::Result<Repl> {
+        dialogue_at(root, "https://example.invalid").await
+    }
+
+    async fn dialogue_at(root: &std::path::Path, base: &str) -> anyhow::Result<Repl> {
         use naparnik_tui::notify::LineSignals;
 
         use crate::commands::repl::{background, loops};
@@ -368,7 +376,7 @@ mod tests {
         use crate::render::Renderer;
         use crate::session::{self, Mcp, Setup, Source};
 
-        let ctx = Context::fixture(root, "https://example.invalid", "fake-key-repl")?;
+        let ctx = Context::fixture(root, base, "fake-key-repl")?;
         let setup = Setup {
             mode: Some(PermissionMode::Ask),
             max_rounds: None,
@@ -399,6 +407,42 @@ mod tests {
             eof: false,
             git: None,
         })
+    }
+
+    #[tokio::test]
+    async fn buffered_lines_cannot_send_the_first_line_with_saved_consent() -> anyhow::Result<()> {
+        use crate::attachments::client_with_consent;
+        use naparnik_core::config::attachment_consent::Choice;
+        use naparnik_core::permissions::attachments::CheckedAttachment;
+        use naparnik_core::slash::FileCommand;
+
+        let tmp = tempfile::tempdir()?;
+        let server = naparnik_testkit::MockServer::start();
+        let mut repl = dialogue_at(&tmp.path().canonicalize()?, &server.url()).await?;
+        let bytes = b"GIF89a\x02\0\x03\0\0\0\0";
+        std::fs::write(repl.ctx.cwd.join("map.gif"), bytes)?;
+        let file = CheckedAttachment::picture("map.gif", bytes.to_vec())?;
+        let (_, consent) = client_with_consent(&repl.ctx, repl.ctx.key()?)?;
+        consent
+            .question(&[std::sync::Arc::new(file)])
+            .unwrap()
+            .answer(Choice::Allow)?;
+        repl.term.lines.drop_typeahead = false;
+        repl.file_command(FileCommand::Add("map.gif".into()))
+            .await?;
+        assert!(!repl.session.uploads.lock().await.is_empty());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        repl.term.lines = Lines::new(rx, true);
+        tx.send(Ok("second line".to_owned()))?;
+        tx.send(Ok("yes".to_owned()))?;
+        drop(tx);
+        assert!(repl.file_input("first line").await?);
+        assert!(server.received().is_empty());
+        assert!(!repl.session.uploads.lock().await.is_empty());
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
     }
 
     #[tokio::test]

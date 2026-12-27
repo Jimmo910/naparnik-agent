@@ -92,10 +92,19 @@ impl Consent {
 
     pub fn question(&self, files: &[Arc<CheckedAttachment>]) -> Option<Question<'_>> {
         files.first()?;
-        Some(Question {
+        Some(self.storage_question(files))
+    }
+
+    /// Only the explicit terminal command can ask before files have been selected.
+    pub fn advance_question(&self) -> Question<'_> {
+        self.storage_question(&[])
+    }
+
+    fn storage_question(&self, files: &[Arc<CheckedAttachment>]) -> Question<'_> {
+        Question {
             consent: self,
             text: text::question(files),
-        })
+        }
     }
 
     /// Withdraw for this address and key, including answers to older warnings.

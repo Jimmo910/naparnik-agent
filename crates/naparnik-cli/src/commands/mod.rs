@@ -162,6 +162,9 @@ async fn run_command(
         Some(Command::Doctor { offline: true }) => Ok(doctor::run_offline(&Context::load(&cli)?)),
         Some(Command::Doctor { offline: false }) => Box::pin(doctor(&cli)).await,
         Some(Command::Exec(args)) => exec::run(&cli, args, task, termination).await,
+        Some(Command::Attachments(action)) => {
+            repl::attachments(&Context::load(&cli)?, *action).await
+        }
         Some(Command::Mcp(command)) => Box::pin(mcp(&cli, command)).await,
         Some(Command::Sandbox(SandboxCommand::Clean { path })) => {
             sandbox::clean(&cli, path.as_deref())

@@ -40,6 +40,12 @@ fn the_question_names_the_file_and_cancel_is_the_default() {
     assert!(!question.answer(Choice::default()).unwrap());
     assert!(!consent.is_granted().unwrap());
     assert!(!dirs.config.exists());
+    let advance = consent.advance_question();
+    assert_eq!(advance.text(), text::question(&[]));
+    assert!(!advance.answer(Choice::default()).unwrap());
+    assert!(!consent.is_granted().unwrap());
+    assert!(consent.advance_question().answer(Choice::Allow).unwrap());
+    assert!(consent.is_granted().unwrap());
 }
 
 #[test]

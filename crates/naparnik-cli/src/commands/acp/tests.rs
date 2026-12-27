@@ -1,5 +1,6 @@
 //! A client on pipes against the server, whose engine talks to the mock API.
 
+mod attachments;
 mod past;
 mod slash;
 mod start;
@@ -280,7 +281,7 @@ async fn a_prompt_streams_thoughts_and_text() {
         let capabilities = &hello["agentCapabilities"];
         assert_eq!(capabilities["loadSession"], true);
         assert_eq!(capabilities["sessionCapabilities"]["list"], json!({}));
-        assert_eq!(capabilities["promptCapabilities"]["image"], false);
+        assert_eq!(capabilities["promptCapabilities"]["image"], true);
 
         let session = client.session().await;
         client.prompt(3, &session);

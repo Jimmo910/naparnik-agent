@@ -16,11 +16,13 @@ use naparnik_core::config::FoundKey;
 use naparnik_core::config::attachment_consent::Consent;
 use naparnik_core::permissions::attachments::{CheckedAttachment, ReadAnswer, ReadPrompt, Refusal};
 use naparnik_core::permissions::{PermissionPolicy, RuleError};
+use naparnik_core::protocol::Event;
+use naparnik_core::slash::files;
 
 use crate::context::Context;
 use crate::session::guarded_paths;
 
-const MAX_FILES: usize = 10;
+pub(crate) const MAX_FILES: usize = 10;
 
 /// Use the same effective settings and protected places as file tools, without modifying the
 /// session's permissions. Additional tool directories are still outside the project for uploads.
@@ -82,6 +84,11 @@ impl Draft {
         self.add(name, || CheckedAttachment::picture(name, bytes))
     }
 
+    pub(crate) fn add_checked(&mut self, file: CheckedAttachment) -> Result<(), Refusal> {
+        let name = file.filename().to_owned();
+        self.add(&name, || Ok(file))
+    }
+
     fn add(
         &mut self,
         input: &str,
@@ -112,6 +119,37 @@ impl Draft {
             file.recheck(policy)?;
         }
         Ok(())
+    }
+}
+
+/// Uploads in a turn are sequential. The index distinguishes equal file names.
+#[derive(Default)]
+pub(crate) struct Progress {
+    last: Option<(usize, u64, bool)>,
+}
+
+impl Progress {
+    pub(crate) fn update(&mut self, event: &Event) -> Option<String> {
+        let Event::AttachmentProgress {
+            index,
+            sent,
+            size_bytes,
+            processing,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let tenth = sent
+            .saturating_mul(10)
+            .checked_div(*size_bytes)
+            .unwrap_or(0)
+            .min(10);
+        let current = (*index, tenth, *processing);
+        if self.last.replace(current) == Some(current) {
+            return None;
+        }
+        files::text::progress(event)
     }
 }
 

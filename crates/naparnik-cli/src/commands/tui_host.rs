@@ -596,6 +596,8 @@ mod tests {
             FileReply::Draft { report: Ok(None), marks }
         )) if marks.len() == 1));
 
+        // Neither a blocked draft operation nor an inspection may wait for the other.
+        let draft = session.uploads.lock().await;
         for (name, exists) in [("local.png", true), ("absent.png", false)] {
             let path = format!("'{}'", ctx.cwd.join(name).display());
             channel.request(FileRequest::Inspect(path.clone()));
@@ -604,7 +606,8 @@ mod tests {
                 FileReply::Inspected { paste, name: found }
             )) if paste == path && found.as_deref() == exists.then_some(name)));
         }
-        assert_eq!(session.uploads.lock().await.marks().len(), 1);
+        assert_eq!(draft.marks().len(), 1);
+        drop(draft);
         assert!(server.received().is_empty());
         drop(channel);
         session.close().await;

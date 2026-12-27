@@ -3,13 +3,51 @@
 
 use std::io::{self, IsTerminal as _, Write as _};
 
+use naparnik_core::config::attachment_consent::Choice;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::session::new_session_id;
 use naparnik_core::slash::{Command, FileCommand, files, parse_with};
 use tokio::sync::Mutex;
 
 use super::{Read, Repl, Terminal};
-use crate::attachments::text;
+use crate::attachments::{Progress, client_with_consent, text};
+use crate::cli::AttachmentsCommand;
+use crate::context::Context;
+use crate::errors::{EXIT_ERROR, EXIT_OK};
+
+pub(in crate::commands) async fn attachments(
+    ctx: &Context,
+    action: AttachmentsCommand,
+) -> anyhow::Result<u8> {
+    let (_, consent) = client_with_consent(ctx, ctx.key()?)?;
+    let message = match action {
+        AttachmentsCommand::Status if consent.is_granted()? => text::GRANTED,
+        AttachmentsCommand::Status => text::NOT_GRANTED,
+        AttachmentsCommand::Forget => {
+            consent.withdraw()?;
+            text::FORGOTTEN
+        }
+        AttachmentsCommand::Consent => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                anyhow::bail!(text::TERMINAL);
+            }
+            let question = consent.advance_question();
+            let mut term = Terminal::new()?;
+            let mut eof = false;
+            let mut prompts = FilePrompts::new(&mut term, &mut eof);
+            let allowed = prompts.choice(question.text(), false).await?;
+            term.lines.check()?;
+            if !allowed {
+                eprintln!("{}", text::UNCHANGED);
+                return Ok(EXIT_ERROR);
+            }
+            question.answer(Choice::Allow)?;
+            text::GRANTED
+        }
+    };
+    println!("{message}");
+    Ok(EXIT_OK)
+}
 
 struct PasteGuard;
 
@@ -17,37 +55,6 @@ impl Drop for PasteGuard {
     fn drop(&mut self) {
         let _ = std::io::stdout().write_all(b"\x1b[?2004l");
         let _ = std::io::stdout().flush();
-    }
-}
-
-/// Uploads in a turn are sequential. The index distinguishes equal file names.
-#[derive(Default)]
-pub(super) struct Progress {
-    last: Option<(usize, u64, bool)>,
-}
-
-impl Progress {
-    fn update(&mut self, event: &Event) -> Option<String> {
-        let Event::AttachmentProgress {
-            index,
-            sent,
-            size_bytes,
-            processing,
-            ..
-        } = event
-        else {
-            return None;
-        };
-        let tenth = sent
-            .saturating_mul(10)
-            .checked_div(*size_bytes)
-            .unwrap_or(0)
-            .min(10);
-        let current = (*index, tenth, *processing);
-        if self.last.replace(current) == Some(current) {
-            return None;
-        }
-        files::text::progress(event)
     }
 }
 
@@ -213,7 +220,20 @@ impl Repl {
                 answers.lock().await.confirm(&body, false).await
             })
             .await;
-        prompts.into_inner().status?;
+        let prompts = prompts.into_inner();
+        prompts.status?;
+        if prepared.is_ok() && prompts.term.lines.buffered() {
+            let count = prompts.term.lines.typeahead().len();
+            let question = text::buffered(&uploads.summary(), count);
+            let mut prompts = FilePrompts::new(prompts.term, prompts.eof);
+            if !prompts.choice(&question, false).await? {
+                eprintln!("{}", text::CANCELLED);
+                if let Ok(draft) = prepared {
+                    uploads.defer(draft);
+                }
+                return Ok(());
+            }
+        }
         let sender = self.session.handle.attachment_sender();
         let result = prepared.and_then(|draft| uploads.send(&sender, draft, None));
         if let Err(error) = result {

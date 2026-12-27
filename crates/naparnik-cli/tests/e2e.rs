@@ -1687,7 +1687,7 @@ mod interrupt {
     use std::process::Child;
     use std::time::Instant;
 
-    fn spawn(cmd: &mut Command, args: &[&str]) -> Child {
+    pub(super) fn spawn(cmd: &mut Command, args: &[&str]) -> Child {
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1696,7 +1696,7 @@ mod interrupt {
     }
 
     /// Waits until the server got `count` requests.
-    fn wait_for_requests(server: &MockServer, count: usize) {
+    pub(super) fn wait_for_requests(server: &MockServer, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while server.received().len() < count {
             assert!(Instant::now() < deadline, "{:?}", server.received().len());

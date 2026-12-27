@@ -166,7 +166,7 @@ async fn drive(
     let retention = session::start_retention(ctx, session);
     let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
     let started = tokio::select! {
-        started = startup(session, &mut out, &mut prompt) => started,
+        started = startup(session, &mut out, &mut prompt, ctx, opts) => started,
         () = interrupts.next() => exit_now(leave, interrupts).await,
     };
     if let Err(message) = started.inspect_err(|_| {
@@ -185,7 +185,7 @@ async fn drive(
     let conversation = session.resumed_conversation.clone();
     let mut turns = Turns::new(conversation, structured, budget_stop);
     let outcome = turns
-        .run(session, &mut out, interrupts, leave, prompt.text)
+        .run(session, &mut out, interrupts, leave, prompt)
         .await;
     // The reader can close the pipe after the server has created the conversation.
     // Keep the original error but still honor --no-session and --ephemeral.
@@ -259,6 +259,7 @@ async fn wind_down(
 struct Prompt {
     text: String,
     skill: Option<(String, Option<String>)>,
+    draft: Option<naparnik_core::engine::AttachmentDraft>,
 }
 
 impl Prompt {
@@ -267,6 +268,7 @@ impl Prompt {
         Self {
             text,
             skill: opts.skill.clone().map(|id| (id, opts.params.clone())),
+            draft: None,
         }
     }
 }
@@ -278,6 +280,8 @@ async fn startup(
     session: &mut Session,
     out: &mut Output,
     prompt: &mut Prompt,
+    ctx: &Context,
+    opts: &ExecArgs,
 ) -> anyhow::Result<Result<(), String>> {
     if let Err(message) = wait_started(session, out).await? {
         return Ok(Err(message));
@@ -304,6 +308,18 @@ async fn startup(
                 out.event(&Event::Warning { message })?;
             }
             prompt.text = text;
+            if !opts.attach.is_empty() {
+                let policy = session.handle.policy.borrow().clone();
+                let mut uploads = session.uploads.lock().await;
+                let task = std::mem::take(&mut prompt.text);
+                match uploads
+                    .prepare_exec(&ctx.cwd, &opts.attach, task, &policy)
+                    .await
+                {
+                    Ok(draft) => prompt.draft = Some(draft),
+                    Err(message) => return Ok(Err(message)),
+                }
+            }
             Ok(Ok(()))
         }
         Err(message) => Ok(Err(message)),

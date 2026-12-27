@@ -8,6 +8,7 @@ use naparnik_core::config::PermissionMode;
 use naparnik_core::proxy::ProxyChoice;
 use naparnik_tools::worktree::named::is_name;
 
+use crate::attachments::text as files;
 use crate::text;
 
 mod help;
@@ -149,6 +150,7 @@ impl Cli {
             self.command,
             Some(
                 Command::Logout
+                    | Command::Attachments(_)
                     | Command::Doctor { offline: true }
                     | Command::Sessions { action: None, .. }
                     | Command::Sandbox(_)
@@ -213,6 +215,8 @@ pub enum Command {
     },
     #[command(about = text::CMD_EXEC)]
     Exec(ExecArgs),
+    #[command(about = files::COMMAND, subcommand)]
+    Attachments(AttachmentsCommand),
     #[command(about = text::CMD_MCP, subcommand)]
     Mcp(McpCommand),
     #[command(about = text::CMD_SANDBOX, subcommand)]
@@ -289,12 +293,26 @@ pub enum SandboxCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum AttachmentsCommand {
+    #[command(about = files::CONSENT)]
+    Consent,
+    #[command(about = files::STATUS)]
+    Status,
+    #[command(about = files::FORGET)]
+    Forget,
+}
+
 // Options of `exec`.
 #[derive(Debug, Clone, Args)]
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender
 pub struct ExecArgs {
-    #[arg(value_name = "ЗАДАЧА", help = text::ARG_PROMPT)]
+    #[arg(value_name = "ЗАДАЧА", help = text::ARG_PROMPT,
+          required = false, required_unless_present = "attach",
+          default_value_if("attach", clap::builder::ArgPredicate::IsPresent, ""))]
     pub prompt: String,
+    #[arg(long, value_name = text::VALUE_FILE, help = files::ATTACH)]
+    pub attach: Vec<PathBuf>,
     // The conversation is kept by default; `--keep` stays as a no-op alias.
     #[arg(long, hide = true, conflicts_with_all = ["no_session", "ephemeral"])]
     pub keep: bool,
