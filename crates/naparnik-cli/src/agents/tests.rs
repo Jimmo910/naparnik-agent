@@ -637,6 +637,27 @@ async fn an_agent_is_asked_about_and_answers_with_checked_references() {
     session.cleaned_up(&["conv-2"]).await;
 }
 
+#[tokio::test]
+async fn three_agents_run_at_once_and_the_fourth_waits() {
+    let (mut session, gate) = three_running_agents().await;
+    gate.add_permits(1);
+    let events = session.turn().await;
+    let end = events.last();
+    assert!(matches!(end, Some(Event::TurnCompleted { .. })), "{end:?}");
+    // Each answer went to its own call, whatever conversation it came from.
+    for (n, result) in session.fake.results(PARENT, 0).iter().enumerate() {
+        let n = n + 1;
+        assert_eq!(result.tool_call_id, format!("c{n}"));
+        assert!(
+            text_of(result).ends_with(&format!("answer-{n}")),
+            "{result:?}"
+        );
+    }
+    session
+        .cleaned_up(&["conv-2", "conv-3", "conv-4", "conv-5"])
+        .await;
+}
+
 async fn three_running_agents() -> (Session, Arc<Semaphore>) {
     let gate = Arc::new(Semaphore::new(0));
     let held = |text: &str| vec![Reply::Held(Arc::clone(&gate), text.to_owned())];
@@ -687,27 +708,6 @@ async fn agents_use_the_current_mode() {
         naparnik_core::refusal::DenyReason::PlanReadOnly.model()
     );
     session.cleaned_up(&["conv-2", "conv-3", "conv-4"]).await;
-}
-
-#[tokio::test]
-async fn three_agents_run_at_once_and_the_fourth_waits() {
-    let (mut session, gate) = three_running_agents().await;
-    gate.add_permits(1);
-    let events = session.turn().await;
-    let end = events.last();
-    assert!(matches!(end, Some(Event::TurnCompleted { .. })), "{end:?}");
-    // Each answer went to its own call, whatever conversation it came from.
-    for (n, result) in session.fake.results(PARENT, 0).iter().enumerate() {
-        let n = n + 1;
-        assert_eq!(result.tool_call_id, format!("c{n}"));
-        assert!(
-            text_of(result).ends_with(&format!("answer-{n}")),
-            "{result:?}"
-        );
-    }
-    session
-        .cleaned_up(&["conv-2", "conv-3", "conv-4", "conv-5"])
-        .await;
 }
 
 #[tokio::test]

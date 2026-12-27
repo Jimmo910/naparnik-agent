@@ -18,7 +18,7 @@ use crate::protocol::{AgentQuestion, ApprovalKind, Decision, Event, Risk, ToolKi
 use crate::refusal::Note;
 use crate::tool::{PathAccess, Tool, ToolContext};
 use crate::{danger, model_text, text};
-pub(super) use in_order::{CheckedCall, Planned};
+pub(super) use in_order::{CheckedCall, Edit, Planned};
 use vendor_lock::{Seen, refused_texts};
 
 /// The call being decided, with what the tool said about it.
@@ -171,7 +171,10 @@ impl State {
                 call: call.clone(),
                 tool: Arc::clone(&tool),
                 mode,
-                targets: (risk == Risk::Edit).then_some(targets),
+            }),
+            edit: (risk == Risk::Edit).then_some(Edit {
+                targets,
+                atomic: matches!(call.name.as_str(), "edit_file" | "write_file"),
             }),
             unsandboxed,
             changes,

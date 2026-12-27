@@ -27,8 +27,12 @@ pub(in crate::engine) struct CheckedCall {
     /// Without the hooks.
     pub(super) tool: Arc<dyn Tool>,
     pub(super) mode: PermissionMode,
-    /// For edits, the files to change with links followed.
-    pub(super) targets: Option<Vec<PathBuf>>,
+}
+
+pub(in crate::engine) struct Edit {
+    /// The files to change with links followed.
+    pub(super) targets: Vec<PathBuf>,
+    pub(super) atomic: bool,
 }
 
 impl State {
@@ -103,14 +107,11 @@ impl State {
         let Some(output) = output else {
             return Ok(false);
         };
-        if let Some(edit) = &run.ordered
-            && let Some(targets) = &edit.targets
-        {
-            self.config.support.written(targets);
+        if let Some(edit) = &run.edit {
+            self.config.support.written(&edit.targets);
             // A competing write can itself cause an atomic edit to fail. A patch,
             // on the other hand, may have changed some of its files before failing.
-            let atomic = matches!(edit.call.name.as_str(), "edit_file" | "write_file");
-            if output.status == ToolOutcome::Ok || !atomic {
+            if output.status == ToolOutcome::Ok || !edit.atomic {
                 self.note_after(&before, output.status).await;
             }
         }
@@ -122,10 +123,10 @@ impl State {
         let Some(checked) = &run.ordered else {
             return Ok(true);
         };
-        if let Some(targets) = &checked.targets {
+        if let Some(edit) = &run.edit {
             let files = written_files(Risk::Edit, checked.tool.paths(&run.args, ctx));
             let now = self.look_at(files).await?;
-            if !now.locked.is_empty() || now.targets != *targets {
+            if !now.locked.is_empty() || now.targets != edit.targets {
                 return Ok(false);
             }
         }

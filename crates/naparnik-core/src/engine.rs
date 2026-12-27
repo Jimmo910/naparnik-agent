@@ -105,7 +105,7 @@ mod skill_tools;
 mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
-use client_call::{CheckedCall, Planned};
+use client_call::{Edit, Planned};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
 pub use tool_host::{ToolHost, ToolQuestion};
@@ -452,11 +452,13 @@ struct Run {
     tool: Arc<dyn Tool>,
     args: Value,
     /// None for the concurrent batch (read-only or [`Tool::parallel`]).
-    ordered: Option<CheckedCall>,
+    ordered: Option<client_call::CheckedCall>,
     /// The user approved running it without the sandbox ([`Tool::escalation`]).
     unsandboxed: bool,
     /// The files an edit writes, for `/rewind`.
     changes: Vec<PathBuf>,
+    /// For the second look at an edit.
+    edit: Option<Edit>,
 }
 
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender

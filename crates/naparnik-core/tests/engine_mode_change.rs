@@ -106,14 +106,13 @@ async fn change(
         ("first", first, Some(Arc::clone(&gate))),
         (name, second, None),
     ] {
-        tools
-            .register(Arc::new(Step {
-                name,
-                risk,
-                log: log.clone(),
-                gate,
-            }))
-            .unwrap();
+        let step = Step {
+            name,
+            risk,
+            log: log.clone(),
+            gate,
+        };
+        assert!(tools.register(Arc::new(step)).is_ok());
     }
     let mut config = config();
     if hooks {
