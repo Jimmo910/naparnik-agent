@@ -3,8 +3,8 @@
 //! settings file has a key for that consent.
 
 use serde::Deserialize as _;
-use std::fs::File;
-use std::io::{self, TryLockError};
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use toml_edit::{Array, DocumentMut, value};
