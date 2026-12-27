@@ -20,7 +20,7 @@ use super::alt_codes::AltCodes;
 pub(super) use super::console_events::Events;
 use super::now;
 use super::signals::note_focus;
-use crate::app::AppInput;
+use crate::app::{App, AppInput, PassContext};
 use crate::input::normalize_control;
 
 /// An input without events for this long is empty ([`discard_waiting`]).
@@ -107,9 +107,13 @@ impl Reader {
     }
 
     /// Only after the pass has won select: cancelling a wait must not drop Enter.
-    pub(super) async fn prepare_pass(&mut self, pass: &mut Pass, draft: bool) -> Option<Instant> {
+    pub(super) async fn prepare_pass(
+        &mut self,
+        pass: &mut Pass,
+        may_submit: bool,
+    ) -> Option<Instant> {
         let events = &mut self.events;
-        pass.prepare(&mut self.alt_codes, draft, async || {
+        pass.prepare(&mut self.alt_codes, may_submit, async || {
             next_record(events).await
         })
         .await
@@ -130,7 +134,7 @@ impl Reader {
 /// All keys have one time. Knowing there is text also protects a leading newline.
 pub(super) struct Pass {
     pub(super) at: Instant,
-    pub(super) text_at: Option<Instant>,
+    pub(super) context: PassContext,
     records: usize,
     inputs: VecDeque<(Option<bool>, AppInput)>,
     focus: Option<bool>,
@@ -154,9 +158,13 @@ impl Pass {
             TermEvent::Key(key) => key_input(codes, key, self.at),
             other => app_input(other, self.at),
         };
+        // Alt codes have already become presses. An ordinary release needs no frame.
+        if matches!(&input, Some(AppInput::Key(k, _)) if k.kind == KeyEventKind::Release) {
+            return;
+        }
         if let Some(input) = input {
-            if self.text_at.is_none() && self.carries_text(&input) {
-                self.text_at = Some(self.at);
+            if self.context.text_at.is_none() && self.carries_text(&input) {
+                self.context.text_at = Some(self.at);
             }
             self.inputs.push_back((self.focus.take(), input));
         }
@@ -172,12 +180,31 @@ impl Pass {
         self.error.is_none() && self.records < PASS_LIMIT
     }
 
+    pub(super) fn may_submit(&self, app: &App) -> bool {
+        !app.dialog_open() && (!app.input.is_empty() || self.edit_then_enter())
+    }
+
+    /// Tab and Enter can be an entire unmarked paste. A marked paste contains its own
+    /// line breaks. Any additional input keeps the usual protection.
+    fn edit_then_enter(&self) -> bool {
+        if self.inputs.len() != 2 {
+            return false;
+        }
+        let plain = |key: &KeyEvent| key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        let edit = match &self.inputs[0].1 {
+            AppInput::Paste(text) => !text.is_empty(),
+            AppInput::Key(k, _) => plain(k) && matches!(k.code, KeyCode::Up | KeyCode::Backspace),
+            _ => false,
+        };
+        edit && matches!(&self.inputs[1].1, AppInput::Key(k, _) if plain(k) && k.code == KeyCode::Enter)
+    }
+
     /// Start the work clock only for keyboard input. Keep the original key
-    /// time and budget even if a lone Enter waits for a continuation.
+    /// time and budget even if Enter waits for a continuation.
     async fn prepare(
         &mut self,
         codes: &mut AltCodes,
-        draft: bool,
+        may_submit: bool,
         mut next: impl AsyncFnMut() -> Option<Record>,
     ) -> Option<Instant> {
         let lone_enter = {
@@ -190,23 +217,25 @@ impl Pass {
                 if k.code == KeyCode::Enter && k.modifiers.is_empty())
                 && keys.next().is_none()
         };
-        if !draft || !lone_enter {
+        let after_edit = self.edit_then_enter();
+        if !(may_submit && (lone_enter || after_edit)) {
             return Some(self.at);
         }
-        // Expiry leaves the Enter decision to the field's ordinary time rules.
+        // A continuation makes even a leading Enter part of the pasted text.
         let _ = tokio::time::timeout(ENTER_WAIT, async {
             while self.has_room() {
                 let Some(record) = next().await else { break };
                 let index = self.inputs.len();
                 self.push(codes, record);
                 if self.inputs.get(index).is_some_and(|(_, i)| Self::is_key(i)) {
-                    self.text_at = Some(self.at);
+                    self.context.text_at = Some(self.at);
                     self.drain_ready(codes, &mut next).await;
                     break;
                 }
             }
         })
         .await;
+        self.context.enter_after_edit = after_edit && self.has_room() && self.inputs.len() == 2;
         Some(now())
     }
 
@@ -282,7 +311,7 @@ pub(super) async fn read_pass(
     };
     let mut pass = Pass {
         at,
-        text_at: None,
+        context: PassContext::default(),
         records: 0,
         inputs: VecDeque::new(),
         focus: None,

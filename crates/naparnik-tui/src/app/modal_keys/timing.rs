@@ -1,5 +1,5 @@
 //! A clock tick cannot turn an isolated answer into a burst of input.
-use crate::app::{ANSWER_DELAY, BURST_GAP};
+use crate::app::{ANSWER_DELAY, ANSWER_GAP};
 use crate::{App, AppEffect, AppInput, AppOptions, draw};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::config::PermissionMode;
@@ -49,7 +49,7 @@ fn parent(tui: &mut App) {
         preview: None,
         agent: None,
         reads_outside: Vec::new(),
-        always: None,
+        always: Some("edit_file".into()),
     };
     assert!(tui.handle(AppInput::Engine(request)).is_empty());
     let screen = draw_screen(tui);
@@ -90,17 +90,33 @@ fn early_tick_preserves_one_parent_deny() {
 }
 
 #[test]
+fn a_paste_typed_one_key_at_a_time_cannot_answer_a_question() {
+    for ms in [8, 10, 25] {
+        let gap = Duration::from_millis(ms);
+        for (first, second) in [('y', 'n'), ('н', 'ф'), ('a', 'y'), ('ф', 'н'), ('x', 'y')] {
+            let mut tui = app();
+            parent(&mut tui);
+            let at = press(&mut tui, Instant::now(), KeyCode::Char(first));
+            assert!(tui.handle(AppInput::Tick(at + gap)).is_empty());
+            send(&mut tui, at + gap, KeyCode::Char(second));
+            assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+            assert!(draw_screen(&tui).contains("parent-question"));
+        }
+    }
+}
+
+#[test]
 fn a_new_key_at_the_exact_gap_delivers_before_handling_the_key() {
     let mut tui = app();
     parent(&mut tui);
     let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
     assert!(
-        tui.handle(AppInput::Tick(at + BURST_GAP - EARLY))
+        tui.handle(AppInput::Tick(at + ANSWER_GAP - EARLY))
             .is_empty()
     );
     let fx = tui.handle(AppInput::Key(
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-        at + BURST_GAP,
+        at + ANSWER_GAP,
     ));
     assert_eq!(
         fx,

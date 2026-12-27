@@ -5,7 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::*;
-use crate::app::{ANSWER_DELAY, AppInput, AppOptions, BURST_GAP, draw};
+use crate::app::{ANSWER_DELAY, ANSWER_GAP, AppInput, AppOptions, draw};
 
 const WIDTH: u16 = 70;
 
@@ -59,11 +59,11 @@ impl Ui {
 
     /// A key, a frame and the tick that sends an answer.
     fn press(&mut self, code: KeyCode) -> Vec<AppEffect> {
-        self.at += BURST_GAP * 2;
+        self.at += ANSWER_GAP;
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         let mut fx = self.app.handle(AppInput::Key(key, self.at));
         self.screen();
-        self.at += BURST_GAP * 2;
+        self.at += ANSWER_GAP;
         fx.extend(self.app.handle(AppInput::Tick(self.at)));
         fx
     }
@@ -185,7 +185,7 @@ fn esc_and_ctrl_c_stop_the_turn_in_plan() {
 
     let mut ui = Ui::settled(plan("1. x"), 24);
     let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    let fx = ui.app.handle(AppInput::Key(key, ui.at + BURST_GAP * 2));
+    let fx = ui.app.handle(AppInput::Key(key, ui.at + ANSWER_GAP));
     assert_eq!(fx.last(), Some(&stop));
     assert!(ui.app.approval.is_none());
 }

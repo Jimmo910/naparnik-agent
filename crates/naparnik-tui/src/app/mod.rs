@@ -19,7 +19,7 @@
 //! where Enter in the input field is a line break and nothing answers a dialog; the approval
 //! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
 //! after it was first seen, so keys in flight when it opened are dropped (not given to the input
-//! field either); an answer is sent once no key follows it within [`BURST_GAP`], and so are the
+//! field either). An answer is sent once no key follows it within [`ANSWER_GAP`], and so are the
 //! answers to the deletion question of `/resume`, to `/trust` and to `/rewind`.
 
 mod appearance;
@@ -65,6 +65,7 @@ use ratatui::text::Line;
 pub use approval::{ApprovalPrompt, Choice, approval_diff};
 pub use commands::next_mode;
 pub use draw::{Areas, dialog_lines, draw, layout, wanted_rows};
+pub(crate) use field::PassContext;
 pub use history::LayoutHistoryLine;
 pub(crate) use keys::relabel;
 pub use naparnik_core::slash::{COMMANDS, Command};
@@ -156,6 +157,9 @@ pub const ANSWER_DELAY: Duration = Duration::from_millis(500);
 /// terminal that types it as keys, or separate keystrokes read together after a delay.
 pub const BURST_GAP: Duration = Duration::from_millis(8);
 
+/// A dialog waits on both sides of an answer for keys of a paste, even at 25 ms per character.
+pub(crate) const ANSWER_GAP: Duration = Duration::from_millis(32);
+
 /// Data for the status line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusInfo {
@@ -244,7 +248,7 @@ pub struct App {
     /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
     typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
-    /// once no key follows it within [`BURST_GAP`].
+    /// once no key follows it within [`ANSWER_GAP`].
     held: Option<(KeyEvent, Instant)>,
     loops: loops::Loops,
     queue: queue::Queue,
@@ -341,15 +345,10 @@ impl App {
     }
 
     pub fn handle(&mut self, input: AppInput) -> Vec<AppEffect> {
-        self.handle_in_pass(input, None)
+        self.handle_in_pass(input, PassContext::default())
     }
 
-    /// The pass carries text at `text_at`, possibly *after* this input.
-    pub(crate) fn handle_in_pass(
-        &mut self,
-        input: AppInput,
-        text_at: Option<Instant>,
-    ) -> Vec<AppEffect> {
+    pub(crate) fn handle_in_pass(&mut self, input: AppInput, pass: PassContext) -> Vec<AppEffect> {
         let mut fx = Vec::new();
         // The time of this input: a key's own, else the app's clock (after a tick, the tick's).
         let at = match &input {
@@ -366,11 +365,11 @@ impl App {
                 self.queue_event(&event, &mut fx);
             }
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
-                self.key_pressed(key, at, text_at.is_some(), &mut fx);
+                self.key_pressed(key, at, pass, &mut fx);
             }
             AppInput::LostKey(at) if self.dialog_open() => _ = self.key_read(at, &mut fx),
             AppInput::Key(..) | AppInput::LostKey(_) => {}
-            AppInput::Paste(text) => self.marked_paste(&text, text_at, &mut fx),
+            AppInput::Paste(text) => self.marked_paste(&text, pass.text_at, &mut fx),
             AppInput::PasteFailed(problem) => self.paste_failed(problem, &mut fx),
             AppInput::Mouse(event, at) => self.mouse_event(event, at, &mut fx),
             AppInput::Host(reply) => {

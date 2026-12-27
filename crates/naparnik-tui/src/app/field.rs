@@ -7,12 +7,21 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::Op;
 use ratatui::text::Line;
 
-use super::{App, AppEffect, BURST_GAP, DOUBLE_PRESS};
+use super::{ANSWER_GAP, App, AppEffect, BURST_GAP, DOUBLE_PRESS};
 use crate::input::MIN_BURST_CHARS;
 use crate::text;
 
 const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
 const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
+
+/// What the reader knows about the other inputs read together with this one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PassContext {
+    /// The pass contains text, possibly after the current key.
+    pub text_at: Option<Instant>,
+    /// Only an edit and a separate Enter, with no continuation.
+    pub enter_after_edit: bool,
+}
 
 impl App {
     /// Move only the burst and pending-answer clocks forward by the loop's own work.
@@ -45,9 +54,14 @@ impl App {
 
     /// A second key in the burst cancels a pending answer.
     pub(super) fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
+        let gap = if self.dialog_open() {
+            ANSWER_GAP
+        } else {
+            BURST_GAP
+        };
         let burst = self
             .last_key
-            .is_some_and(|prev| at.saturating_duration_since(prev) < BURST_GAP);
+            .is_some_and(|prev| at.saturating_duration_since(prev) < gap);
         self.last_key = Some(at);
         self.input.burst_key(burst);
         self.send_pending(at, burst, fx);
@@ -58,19 +72,20 @@ impl App {
         &mut self,
         key: KeyEvent,
         at: Instant,
-        with_text: bool,
+        pass: PassContext,
         fx: &mut Vec<AppEffect>,
     ) {
         let gap = self.last_key.map_or(Duration::MAX, |previous| {
             at.saturating_duration_since(previous)
         });
         let continuing = self.fast_text >= MIN_BURST_CHARS && gap < PASTE_ENTER_GAP;
-        let protect = match key.code {
-            KeyCode::Tab => with_text,
-            KeyCode::Enter => with_text || continuing,
-            _ => false,
+        let burst = self.key_read(at, fx);
+        let burst = match key.code {
+            KeyCode::Tab => burst || pass.text_at.is_some(),
+            KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
+            KeyCode::Enter => burst || pass.text_at.is_some() || continuing,
+            _ => burst,
         };
-        let burst = self.key_read(at, fx) || protect;
         let before = self.input.text().len();
         if burst && key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.dialog_open() {
             self.quit_armed = None;

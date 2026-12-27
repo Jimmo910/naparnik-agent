@@ -49,7 +49,7 @@ fn pass(at: Instant, events: impl IntoIterator<Item = TermEvent>) -> Pass {
 fn apply(app: &mut App, mut pass: Pass) -> Vec<AppEffect> {
     let mut effects = Vec::new();
     while let Some(input) = pass.next_input(&mut None).unwrap() {
-        effects.extend(app.handle_in_pass(input, pass.text_at));
+        effects.extend(app.handle_in_pass(input, pass.context));
     }
     effects
 }
@@ -211,14 +211,103 @@ fn a_paste_split_after_the_first_newline_keeps_all_three_lines() {
     }
 }
 
-#[test]
-fn a_marked_paste_and_a_history_recall_stay_in_the_field() {
+#[tokio::test]
+async fn enter_after_an_edit_submits_once_when_no_text_follows() {
+    let at = Instant::now();
+    for (draft, edit, expected) in [
+        ("", key(KeyCode::Up), "again"),
+        ("text!", key(KeyCode::Backspace), "text"),
+        ("", TermEvent::Paste("one\r\ntwo\n".into()), "one\ntwo\n"),
+    ] {
+        let mut app = app();
+        app.input.set_history(vec!["again".into()]);
+        app.input.set_text(draft);
+        let mut codes = AltCodes::of_this_system();
+        let mut pair = pass(at, [edit, key(KeyCode::Enter), enter_release()]);
+        let mut release = Some(enter_release());
+        let may_submit = pair.may_submit(&app);
+        pair.prepare(&mut codes, may_submit, async || {
+            release.take().map(|e| Record::Event(Ok(e)))
+        })
+        .await;
+        assert!(release.is_none());
+        let fx = apply(&mut app, pair);
+        let sends: Vec<_> = fx
+            .iter()
+            .filter_map(|effect| match effect {
+                AppEffect::SendOp(Op::UserInput { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends, [expected]);
+        assert!(app.input.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_continuation_after_an_edit_keeps_the_leading_newline() {
+    let at = Instant::now();
+    for edit in [
+        key(KeyCode::Up),
+        key(KeyCode::Backspace),
+        TermEvent::Paste("x".into()),
+    ] {
+        let mut app = app();
+        app.input.set_text("draft");
+        let mut codes = AltCodes::of_this_system();
+        let mut pair = pass(at, [edit, key(KeyCode::Enter)]);
+        let mut rest = keys("more\n");
+        pair.prepare(&mut codes, true, async || {
+            rest.next().map(|e| Record::Event(Ok(e)))
+        })
+        .await;
+        assert!(apply(&mut app, pair).is_empty());
+        assert!(app.input.text().contains("\nmore\n"));
+    }
+}
+
+#[tokio::test]
+async fn a_pasted_tab_and_newline_stay_even_with_a_completion() {
+    let mut app = app();
+    app.input.set_files(vec!["example.txt".into()]);
+    app.input.set_text("@exa");
+    let mut codes = AltCodes::of_this_system();
+    let mut pair = pass(Instant::now(), keys("\t\n"));
+    pair.prepare(&mut codes, true, async || panic!("unexpected wait"))
+        .await;
+    assert!(apply(&mut app, pair).is_empty());
+    assert_eq!(app.input.text(), "@exa    \n");
+}
+
+#[tokio::test]
+async fn an_edit_inside_a_fast_paste_keeps_the_final_newline() {
+    let at = Instant::now();
+    let mut app = app();
+    assert!(apply(&mut app, pass(at, keys("first\ntext!"))).is_empty());
+    let mut pair = pass(
+        at + Duration::from_millis(20),
+        [key(KeyCode::Backspace), key(KeyCode::Enter)],
+    );
+    let mut codes = AltCodes::of_this_system();
+    pair.prepare(&mut codes, true, async || None).await;
+    assert!(apply(&mut app, pair).is_empty());
+    assert_eq!(app.input.text(), "first\ntext\n");
+}
+
+#[tokio::test]
+async fn a_full_pass_and_an_enter_before_a_marked_paste_stay_in_the_field() {
     let at = Instant::now();
     let enter = key(KeyCode::Enter);
     let mut app = app();
     app.input.set_history(vec!["again".into()]);
-    let recall = [key(KeyCode::Up), enter.clone()];
-    assert!(apply(&mut app, pass(at, recall)).is_empty());
+    let recall = [key(KeyCode::Up), enter.clone()]
+        .into_iter()
+        .chain(std::iter::repeat_n(enter_release(), PASS_LIMIT - 2));
+    let mut full = pass(at, recall);
+    let mut codes = AltCodes::of_this_system();
+    full.prepare(&mut codes, true, async || panic!("unexpected wait"))
+        .await;
+    assert!(apply(&mut app, full).is_empty());
     assert_eq!(app.input.text(), "again\n");
     let marked = TermEvent::Paste("one\r\ntwo\n".into());
     let later = at + Duration::from_secs(1);
@@ -314,8 +403,17 @@ fn enter_release() -> TermEvent {
     ))
 }
 
+#[test]
+fn a_release_alone_needs_no_frame_and_keeps_the_focus_change() {
+    let mut pass = pass(Instant::now(), [TermEvent::FocusLost, enter_release()]);
+    let mut focus = Some(true);
+    assert!(pass.next_input(&mut focus).unwrap().is_none());
+    assert_eq!(focus, Some(false));
+    assert_eq!(pass.records, 2);
+}
+
 #[tokio::test]
-async fn only_a_lone_enter_in_a_draft_waits_for_input() {
+async fn ordinary_input_and_enter_on_an_empty_field_need_no_wait() {
     let at = Instant::now();
     let mut codes = AltCodes::of_this_system();
     for (text, draft) in [("\n", false), ("x\n", true), ("\n\n", true), ("\t", true)] {
