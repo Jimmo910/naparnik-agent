@@ -149,6 +149,95 @@ pub(super) fn uncertain(events: &[Event]) -> bool {
     })
 }
 
+fn ignored() -> SseBuilder {
+    SseBuilder::new()
+        .diagnostics(json!({"ignored_tool_call_ids":[CALL]}))
+        .tool_message("t", "earlier", CALL, "ReadResource", "ignored", None)
+}
+
+async fn confirm_after_ignored(
+    server: &MockServer,
+    engine: &mut EngineHandle,
+    draft: AttachmentDraft,
+) {
+    let stream = ignored().raw(&echo(FILE, Some("t")).build());
+    send(server, answer(stream, "u"));
+    budget(server);
+    plain(server, Some("a"));
+    engine.submit_attachments(draft).unwrap();
+    let events = turn(engine).await;
+    assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::UserMessage { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AssistantMessage { text, .. } if text == "ok"))
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Warning { .. })));
+    assert!(engine.take_attachment_draft().is_none());
+    input(engine);
+    turn(engine).await;
+    let requests = server.received();
+    let next_post = requests
+        .iter()
+        .rfind(|r| r.path.ends_with("/messages"))
+        .unwrap();
+    assert_eq!(next_post.json()["parent_uuid"], "a");
+    server.verify();
+}
+
+#[tokio::test]
+async fn an_ignored_call_and_its_diagnostics_can_precede_the_question_echo() {
+    let server = MockServer::start();
+    upload(&server, "ready");
+    create(&server);
+    let mut engine = start(&server, common::config());
+    confirm_after_ignored(&server, &mut engine, draft(ASK, &[NAME])).await;
+}
+
+#[tokio::test]
+async fn a_cut_after_an_ignored_call_leaves_the_draft_and_parent_intact() {
+    let server = MockServer::start();
+    create(&server);
+    plain(&server, None);
+    upload(&server, "ready");
+    send(&server, MockResponse::sse(ignored().into_bytes()));
+    // Treating the tool echo as ours would pick up an unrelated answer.
+    history(
+        &server,
+        MockResponse::json(
+            200,
+            &json!({"uuid":CHAT,"messages":[
+                {"uuid":"t","role":"tool","parent_uuid":"earlier",
+                 "content":{"status":"ignored","tool_call_id":CALL}},
+                {"uuid":"other","role":"assistant","parent_uuid":"t","content":{"content":"unrelated"}}
+            ]}),
+        ),
+    );
+    plain(&server, Some("a"));
+    let mut engine = start(&server, common::config());
+    input(&engine);
+    turn(&mut engine).await;
+    engine.submit_attachments(draft(ASK, &[NAME])).unwrap();
+    let events = turn(&mut engine).await;
+    assert!(uncertain(&events));
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::UserMessage { .. } | Event::AssistantMessage { .. }
+    )));
+    assert_eq!(engine.take_attachment_draft().unwrap().text, ASK);
+    input(&engine);
+    turn(&mut engine).await;
+    assert_eq!(server.received()[6].json()["parent_uuid"], "a");
+    server.verify();
+}
+
 #[tokio::test]
 async fn interrupt_after_post_warns_of_possible_delivery_without_a_resend() {
     let server = MockServer::start();
@@ -171,8 +260,24 @@ async fn interrupt_after_post_warns_of_possible_delivery_without_a_resend() {
     let events = turn(&mut engine).await;
     assert_eq!(events.last(), Some(&Event::TurnInterrupted));
     assert!(uncertain(&events));
-    assert_eq!(engine.take_attachment_draft().unwrap().text, ASK);
+    let returned = engine.take_attachment_draft().unwrap();
+    assert_eq!(returned.text, ASK);
     assert_eq!(server.received().len(), 3);
+    confirm_after_ignored(&server, &mut engine, returned).await;
+}
+
+#[tokio::test]
+async fn a_gateway_timeout_on_post_warns_of_possible_delivery_without_a_resend() {
+    let server = MockServer::start();
+    upload(&server, "ready");
+    create(&server);
+    send(&server, MockResponse::empty(504));
+    let mut engine = start(&server, common::config());
+    engine.submit_attachments(draft(ASK, &[NAME])).unwrap();
+    let events = turn(&mut engine).await;
+    assert!(matches!(events.last(), Some(Event::Error { .. })));
+    assert!(uncertain(&events));
+    assert_eq!(engine.take_attachment_draft().unwrap().text, ASK);
     server.verify();
 }
 

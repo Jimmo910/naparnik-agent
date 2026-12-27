@@ -33,8 +33,8 @@ use crate::session::StoppedAt;
 /// A report names a message by the first characters of its uuid, so many of them.
 const SHORT_UUID: usize = 8;
 
-/// The caller may drop the future on Esc. Mark a POST only when polled, and
-/// clear the mark on HTTP refusal, including during the conflict retry delay.
+/// The caller may drop the future on Esc. Mark a POST only when polled.
+/// A 4xx refusal clears the mark. A 5xx can follow a stored message.
 pub(super) async fn send_with_retry(
     backend: Arc<dyn Backend>,
     sleep: SleepFn,
@@ -47,7 +47,7 @@ pub(super) async fn send_with_retry(
         posting(true);
         let result = backend.send(&conversation, message).await;
         if let Err(error) = &result {
-            if error.status().is_some() {
+            if matches!(error.status(), Some(400..=499)) {
                 posting(false);
             }
             if retry && error.kind() == ErrorKind::Conflict {

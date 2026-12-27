@@ -939,6 +939,7 @@ impl State {
         if !interruptible || sent.accepts_calls() {
             self.commit_message(sent);
         }
+        let mut after_ignored = false;
         loop {
             let item = if interruptible {
                 self.after_headers(stream.next(), sent).await?
@@ -946,6 +947,9 @@ impl State {
                 self.while_closing(stream.next()).await
             };
             if sent.needs_echo() && !sent.confirmed_by(&item) {
+                if recover::Sent::skip_ignored(&item, &mut after_ignored) {
+                    continue;
+                }
                 return self.unconfirmed(conversation, sent, item).await;
             }
             match item {
