@@ -293,7 +293,7 @@ impl Repl {
         self.keep_typeahead()?;
         // Set again with every prompt, so that of lines pasted together no later one answers.
         let mut asked = now();
-        let mut read = self.term.read_line(prompt).await;
+        let mut read = self.term.read_line(prompt).await?;
         let decision = loop {
             let line = match read {
                 Read::Line(line) => line,
@@ -310,40 +310,40 @@ impl Repl {
                 Reply::Again => {}
             }
             asked = now();
-            read = self.term.read_line(prompt).await;
+            read = self.term.read_line(prompt).await?;
         };
         // The limit question has no comment.
         if matches!(decision, Decision::Deny { .. }) && kind != ApprovalKind::ServerToolLimit {
-            return Ok(self.denial_with_comment().await);
+            return self.denial_with_comment().await;
         }
         Ok(Answered::Decided(decision))
     }
 
-    async fn denial_with_comment(&mut self) -> Answered {
-        let comment = match self.term.read_approval_comment().await {
+    async fn denial_with_comment(&mut self) -> anyhow::Result<Answered> {
+        let comment = match self.term.read_approval_comment().await? {
             Read::Line(comment) => Some(comment.trim().to_owned()).filter(|c| !c.is_empty()),
             Read::Eof => {
                 self.eof = true;
                 None
             }
-            Read::Interrupted | Read::Due => return Answered::Interrupted,
+            Read::Interrupted | Read::Due => return Ok(Answered::Interrupted),
         };
-        Answered::Decided(Decision::Deny { comment })
+        Ok(Answered::Decided(Decision::Deny { comment }))
     }
 }
 
 impl Terminal {
-    pub(super) async fn read_approval_comment(&mut self) -> Read {
+    pub(super) async fn read_approval_comment(&mut self) -> std::io::Result<Read> {
         self.read_comment(text::APPROVAL_COMMENT).await
     }
 
     /// A line of free text that answers a question; `/research` is not one.
-    async fn read_comment(&mut self, prompt: &str) -> Read {
+    async fn read_comment(&mut self, prompt: &str) -> std::io::Result<Read> {
         loop {
-            let read = self.read_line(prompt).await;
+            let read = self.read_line(prompt).await?;
             if !matches!(&read, Read::Line(line) if matches!(naparnik_core::slash::parse(line), Some(naparnik_core::slash::Command::Research(_))))
             {
-                return read;
+                return Ok(read);
             }
             eprintln!("{}", text::RESEARCH_MODAL);
         }

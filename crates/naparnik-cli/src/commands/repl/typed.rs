@@ -3,6 +3,7 @@
 //! after it, and nothing typed for the model answers a question. Piped input is a script: its
 //! lines are read in order, by the questions too.
 
+use std::io;
 use std::time::Duration;
 
 use naparnik_core::config::PermissionMode;
@@ -36,7 +37,7 @@ pub(super) enum Typed {
 
 /// Lines of stdin, read on a thread ahead of the questions that consume them.
 pub(super) struct Lines {
-    pub(super) rx: UnboundedReceiver<String>,
+    pub(super) rx: UnboundedReceiver<io::Result<String>>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
     /// is a script whose lines are meant in order, so it is kept.
     pub(super) drop_typeahead: bool,
@@ -46,18 +47,18 @@ impl Lines {
     /// Takes the lines that were read but not consumed yet: they were typed before the question
     /// was printed and meant for something else, so they must not answer it.
     /// The end of input is kept.
-    pub(super) fn typeahead(&mut self) -> Vec<String> {
+    pub(super) fn typeahead(&mut self) -> io::Result<Vec<String>> {
         let mut lines = Vec::new();
         while self.drop_typeahead
             && let Ok(line) = self.rx.try_recv()
         {
-            lines.push(line);
+            lines.push(line?);
         }
-        lines
+        Ok(lines)
     }
 
     /// The next line; `None` at the end of input.
-    pub(super) async fn recv(&mut self) -> Option<String> {
+    pub(super) async fn recv(&mut self) -> Option<io::Result<String>> {
         self.rx.recv().await
     }
 }
@@ -65,21 +66,21 @@ impl Lines {
 impl Terminal {
     /// A question outside a turn: lines typed before it are dropped first. Returns a line that may
     /// be an answer ([`Self::reply`]) or an empty one.
-    pub(super) async fn ask(&mut self, prompt: &str) -> Read {
-        let dropped = self.lines.typeahead().len();
+    pub(super) async fn ask(&mut self, prompt: &str) -> io::Result<Read> {
+        let dropped = self.lines.typeahead()?.len();
         if dropped > 0 {
             eprintln!("{} {dropped}", text::TYPEAHEAD_DROPPED);
             self.paste_open = true;
         }
         loop {
             let asked = now();
-            let read = self.read_line(prompt).await;
+            let read = self.read_line(prompt).await?;
             let Read::Line(line) = &read else {
-                return read;
+                return Ok(read);
             };
             match self.refusal(line, now().saturating_duration_since(asked)) {
                 Some(why) => eprintln!("{why}"),
-                None => return read,
+                None => return Ok(read),
             }
         }
     }
@@ -153,7 +154,7 @@ pub(super) fn reply<A>(
 impl Repl {
     /// Lines typed before a question of a turn go where they were meant to.
     pub(super) fn keep_typeahead(&mut self) -> anyhow::Result<()> {
-        for line in self.term.lines.typeahead() {
+        for line in self.term.lines.typeahead()? {
             self.typed_in_turn(&line)?;
         }
         Ok(())

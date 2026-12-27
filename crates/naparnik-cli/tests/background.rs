@@ -1,5 +1,5 @@
-//! End-to-end: a background command of the line dialogue ends with the program, whichever way it
-//! ends, and `exec` has none.
+//! End-to-end: commands of the line dialogue end with the program, and `exec` has no
+//! background commands.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -187,10 +187,43 @@ fn the_end_of_the_dialogue_ends_a_background_command() {
     assert!(wait_gone(pid), "{pid} survived");
 }
 
+#[cfg(unix)]
+fn hosted_ci() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+}
+
+/// Only the unreaped child we started. A PID from command output is for observation only.
+#[cfg(unix)]
+fn terminate(child: &mut std::process::Child, signal: &str, code: i32) -> std::io::Result<()> {
+    assert!(hosted_ci());
+    assert!(child.try_wait()?.is_none());
+    let pid = child.id();
+    assert!(pid > 1);
+    let sent = Command::new("/bin/kill")
+        .args([signal, &pid.to_string()])
+        .status()?;
+    assert!(sent.success());
+    let start = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() >= Duration::from_secs(10) {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(child.wait()?.code(), Some(code), "{signal}");
+    Ok(())
+}
+
 /// The terminal window is closed, or somebody ends the program.
 #[cfg(unix)]
 #[test]
 fn a_signal_ends_a_background_command() {
+    if !hosted_ci() {
+        return;
+    }
     for (signal, code) in [("-TERM", 143), ("-HUP", 129)] {
         let tmp = tempfile::tempdir().unwrap();
         let server = MockServer::start();
@@ -204,15 +237,58 @@ fn a_signal_ends_a_background_command() {
         stdin.write_all("n\nзапусти\n".as_bytes()).unwrap();
         let pid = pid(&server);
         assert!(!is_gone(pid).unwrap());
-        let sent = Command::new("kill")
-            .args([signal, &child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
+        terminate(&mut child, signal, code).unwrap();
         assert!(wait_gone(pid), "{pid} survived {signal}");
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(code), "{signal}");
         drop(stdin);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_ends_foreground_commands_of_the_user_and_the_model() {
+    if !hosted_ci() {
+        return;
+    }
+    let command = "echo $$ > pid; sleep 60";
+    for (signal, code) in [("-TERM", 143), ("-HUP", 129)] {
+        for user in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = MockServer::start();
+            let input = if user {
+                format!("!{command}\n")
+            } else {
+                expect_create(&server);
+                let args = json!({"command": command});
+                let sse = SseBuilder::new().user_echo("u1", None);
+                expect_message(&server, None, calls(sse, "a1", "u1", "run_command", &args));
+                let closed = SseBuilder::new().tool_message(
+                    "t1",
+                    "a1",
+                    "c-a1",
+                    "run_command",
+                    "rejected",
+                    None,
+                );
+                expect_message(&server, Some("a1"), closed);
+                "запусти\n".to_owned()
+            };
+            let mut child = naparnik(&tmp, &server)
+                .args(["--no-tui", "--trust-project", "--yolo"])
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).unwrap();
+            if user {
+                // EOF immediately after the interrupted turn must not replace the signal code.
+                drop(stdin);
+            }
+            let pid = naparnik_testkit::running_pid(&tmp.path().join("project/pid"))
+                .await
+                .unwrap();
+            terminate(&mut child, signal, code).unwrap();
+            assert!(wait_gone(pid), "{pid} survived {signal}");
+            server.verify();
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Background commands in the line dialogue ([`naparnik_core::background`]).
 
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::Repl;
@@ -7,31 +8,45 @@ use crate::context::Context;
 use crate::session::Session;
 use crate::signals;
 
-/// Ends the program after its background commands on SIGTERM and SIGHUP, whose default action would
-/// leave them running (Unix). Watches over one session, as long as it lives.
-pub(super) struct Watch(JoinHandle<()>);
+/// Watches one session for SIGTERM and SIGHUP. Replacing it on a session switch drops `cancel`.
+pub(super) struct Watch {
+    cancel: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
 
 impl Watch {
     pub(super) fn over(session: &Session, ctx: &Context) -> Self {
+        let signal = signals::terminated();
+        let (cancel, done) = oneshot::channel();
+        let ops = session.handle.ops.clone();
         let background = session.background.clone();
         let servers = std::sync::Arc::downgrade(&session.mcp);
+        let sandbox = session.sandbox.clone();
         let renewals = ctx.renewals.clone();
-        Self(tokio::spawn(async move {
-            let code = signals::terminated().await;
-            background.close().await;
+        let task = tokio::spawn(async move {
+            let code = tokio::select! {
+                biased;
+                code = signal => code,
+                _ = done => return,
+            };
+            // The engine owns the foreground command. Both waits are bounded.
+            tokio::join!(signals::stop_engine(&ops), background.close());
             // `process::exit` runs no destructors.
             if let Some(servers) = servers.upgrade() {
                 servers.kill_now();
             }
+            sandbox.close();
             crate::mcp::last_renewals(&renewals, signals::pressed(None)).await;
             std::process::exit(code);
-        }))
+        });
+        Self { cancel, task }
     }
-}
 
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.0.abort();
+    /// EOF or an engine error can follow the signal. Let a shutdown already under way
+    /// finish cleanup and set the exit code even when the prompt has returned.
+    pub(super) async fn finish(self) {
+        drop(self.cancel);
+        let _ = self.task.await;
     }
 }
 
