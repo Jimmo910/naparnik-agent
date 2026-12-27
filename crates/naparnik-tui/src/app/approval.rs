@@ -22,13 +22,15 @@
 //! In a question about an agent ([`AgentQuestion`]) "всегда" may mean that all agents of the project
 //! work without questions, and a running agent has one more choice, "Закончить и отдать найденное"
 //! (`o`, щ).
+//! At agent startup the title, reason and task scroll together. The user can decline on
+//! any page and approve once the whole task has been shown.
 //!
 //! The question shows the command line by line: each further line of a command of several lines
 //! starts with a continuation mark ([`text::APPROVAL_CONTINUATION`]), so `git status #\nrm -rf x`
 //! never reads as one commented-out line. A question taller than the room left for it shows its
 //! first lines, "… ещё N строк" and its last lines; the choices (one line each; "всегда"
 //! about agents or a file is never cut but wrapped) always come first. A dialog that still does not
-//! fit is not on screen as a whole, and the app takes no answer for it until a frame shows it whole.
+//! fit waits for a frame with all choices, except for declining an agent's task.
 //!
 //! The question about a run without the sandbox never hides a line of its command: when the
 //! command does not fit, the dialog shows a window of it with a line "строки a-b из N" and
@@ -46,7 +48,10 @@ mod agent;
 mod always;
 mod asked;
 mod diff;
+mod preview;
 mod refused;
+#[cfg(test)]
+mod task_tests;
 
 pub use diff::approval_diff;
 
@@ -63,6 +68,7 @@ use ratatui::text::{Line, Span};
 use super::lines::{truncate, wrap_all};
 use crate::text;
 use crate::theme::Theme;
+use preview::PreviewKind;
 
 /// The marker, the number and a space before the text of a choice.
 const CHOICE_INDENT: u16 = 5;
@@ -85,9 +91,9 @@ pub struct ApprovalPrompt {
     pub kind: ApprovalKind,
     pub summary: String,
     pub reason: Option<String>,
-    /// What the call would change (the diff of an edit), from the engine.
+    /// The agent's task or a preview of the change, from the engine.
     pub preview: Option<String>,
-    file_edit: bool,
+    preview_kind: PreviewKind,
     /// What "всегда" allows (a permission rule, or a server tool for this session); `None` when
     /// there is no such choice.
     pub always: Option<String>,
@@ -105,19 +111,18 @@ pub struct ApprovalPrompt {
     slash_input: bool,
     /// Text was pasted or typed in a burst and not taken ([`refused`]).
     text_refused: bool,
-    /// The last frame showed the whole dialog, choices included (set by [`draw`](super::draw)).
+    /// The dialog can take input after the last frame (set by [`draw`](super::draw)).
     pub(crate) on_screen: Cell<bool>,
     /// When the dialog was first seen on screen: the time of the first key or tick after a frame
     /// that showed it (reset when a frame cannot show it).
     pub(crate) shown_at: Cell<Option<Instant>>,
     /// An answer and the time of its key, sent once no key follows within the burst gap.
     pub pending: Option<(Decision, Instant)>,
-    /// The scrolled window of a command that does not fit ([`ApprovalPrompt::scroll_key`]).
+    /// The scrolled window of the question ([`ApprovalPrompt::scroll_key`]).
     pub(crate) scroll: Scroll,
 }
 
-/// The window of the question's lines a run without the sandbox shows, and how far it has been
-/// seen (set while drawing, so in cells).
+/// The window of the question's lines and how far it has been seen (set while drawing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Scroll {
     /// The first line of the window.
@@ -126,6 +131,8 @@ pub(crate) struct Scroll {
     window: Cell<(usize, usize, usize)>,
     /// Every line before this one has been drawn (the window grows it only from where it was).
     seen: Cell<usize>,
+    /// Width at which the rows of an agent's task were counted.
+    task_width: Cell<u16>,
 }
 
 impl Scroll {
@@ -255,8 +262,7 @@ impl ApprovalPrompt {
             summary,
             reason,
             preview,
-            // A running agent forwards the edit under its own call.
-            file_edit: risk == Some(Risk::Edit) && tool != Some("apply_agent_patch"),
+            preview_kind: PreviewKind::of(kind, risk, tool),
             always: None,
             danger,
             risk,
@@ -320,6 +326,7 @@ impl ApprovalPrompt {
     /// Takes `choice`: a decision, or the comment field for "Нет, с пояснением".
     fn take(&mut self, choice: Choice) -> Outcome {
         match choice {
+            Choice::Allow | Choice::Always if !self.can_approve() => Outcome::Open,
             Choice::Allow => Outcome::Decided(Decision::Allow),
             Choice::Always => Outcome::Decided(Decision::AllowAlways),
             Choice::FinishAgent => Outcome::Decided(Decision::FinishAgent),
@@ -337,9 +344,13 @@ impl ApprovalPrompt {
         if whole {
             self.scroll.drawn();
         }
-        let whole = whole && (self.asked.is_some() || self.scroll.complete());
-        self.on_screen.set(whole);
-        if !whole {
+        let active = if self.preview_kind == PreviewKind::AgentTask {
+            self.task_input(whole)
+        } else {
+            whole && (self.asked.is_some() || self.scroll.complete())
+        };
+        self.on_screen.set(active);
+        if !active {
             self.shown_at.set(None);
         }
     }
@@ -453,9 +464,7 @@ impl ApprovalPrompt {
         });
     }
 
-    /// The dialog's lines at `width` in at most `rows` lines: the choices whole, the question
-    /// cut in the middle and the preview cut to the room left. Only when `rows` cannot hold the
-    /// choices, the reason and two lines of the question does the dialog take more.
+    /// Reserve the choices and keys first, then fit the question and preview above them.
     pub(crate) fn lines(&self, width: u16, theme: Theme, rows: usize) -> Vec<Line<'static>> {
         let summary = sanitize(&self.summary);
         let lead = match self.kind {
@@ -484,7 +493,6 @@ impl ApprovalPrompt {
             })
             .collect();
         let question = wrap_all(question, width);
-        let reason = self.reason_lines(width, theme);
         let mut lines = Vec::new();
         for (n, choice) in self.choices().into_iter().enumerate() {
             lines.extend(self.choice_lines(n, choice, width, theme));
@@ -506,20 +514,9 @@ impl ApprovalPrompt {
             }
         }
         let tail = wrap_all(lines, width);
-        let question = self.scroll.within(
-            self.kind == ApprovalKind::Unsandboxed,
-            question,
-            rows.saturating_sub(tail.len() + reason.len()),
-            theme,
-        );
-        let head: Vec<Line<'static>> = question.into_iter().chain(reason).collect();
-        let room = rows.saturating_sub(head.len() + tail.len());
-        let preview = self
-            .preview
-            .as_deref()
-            .map(|diff| diff::preview(diff, self.file_edit, theme, room, width))
-            .unwrap_or_default();
-        head.into_iter().chain(preview).chain(tail).collect()
+        let mut head = self.head(question, width, rows.saturating_sub(tail.len()), theme);
+        head.extend(tail);
+        head
     }
 
     /// The choice with index `n`: one line, cut to the width; what "всегда" means for agents or
