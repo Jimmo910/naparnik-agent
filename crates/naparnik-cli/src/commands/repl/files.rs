@@ -98,11 +98,11 @@ impl Repl {
     async fn apply_file_command(&mut self, command: FileCommand) {
         let mut uploads = self.session.uploads.lock().await;
         let policy = self.session.handle.policy.borrow().clone();
-        let term = &mut self.term;
+        let term = &tokio::sync::Mutex::new(&mut self.term);
         let list = command == FileCommand::List;
         let result = uploads
-            .command(command, &self.ctx.cwd, &policy, async |body: String| {
-                term.file_answer(&body, true).await
+            .command(command, &self.ctx.cwd, &policy, |body: String| async move {
+                term.lock().await.file_answer(&body, true).await
             })
             .await;
         match result {
@@ -157,13 +157,15 @@ impl Repl {
     async fn send_files(&mut self, input: &str) -> anyhow::Result<()> {
         let mut uploads = self.session.uploads.lock().await;
         let policy = self.session.handle.policy.borrow().clone();
-        let term = &mut self.term;
         uploads.keep_question(input);
-        let prepared = uploads
-            .prepare(input.to_owned(), &policy, async |body: String| {
-                term.file_answer(&body, false).await
-            })
-            .await;
+        let prepared = {
+            let term = &tokio::sync::Mutex::new(&mut self.term);
+            uploads
+                .prepare(input.to_owned(), &policy, |body: String| async move {
+                    term.lock().await.file_answer(&body, false).await
+                })
+                .await
+        };
         let sender = self.session.handle.attachment_sender();
         let result = prepared.and_then(|draft| uploads.send(&sender, draft, None));
         if let Err(error) = result {

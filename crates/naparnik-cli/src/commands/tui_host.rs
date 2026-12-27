@@ -569,6 +569,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_earlier_answer_cannot_grant_consent_to_the_next_question() {
+        use naparnik_core::slash::FileCommand;
+        use naparnik_tui::host::{FileReply, FileRequest};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = naparnik_testkit::MockServer::start();
+        let ctx = Context::fixture(tmp.path(), &server.url(), "fake-key").unwrap();
+        let mut session = session_of(&ctx).await.unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03\x08\x02\0\0\0";
+        std::fs::write(ctx.cwd.join("local.png"), png).unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let channel = files::Worker::new(&ctx, &session).start(&tx);
+        let add = FileCommand::Add("local.png".to_owned());
+        channel.request(FileRequest::Command(add));
+        assert!(matches!(rx.recv().await, Some(HostReply::FilesForMessage(
+            FileReply::Draft { report: Ok(None), marks }
+        )) if marks.len() == 1));
+        channel.request(FileRequest::Answer(true));
+        channel.request(FileRequest::Send {
+            message: "check".into(),
+            typed: None,
+        });
+        assert!(matches!(rx.recv().await, Some(HostReply::FilesForMessage(
+            FileReply::Question(body)
+        )) if body.contains("бессрочно")));
+        channel.request(FileRequest::Answer(false));
+        let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(reply, Some(HostReply::FilesForMessage(
+            FileReply::Draft { report: Err(_), marks }
+        )) if marks.len() == 1));
+        assert!(server.received().is_empty());
+        drop(channel);
+        session.close().await;
+    }
+
+    #[tokio::test]
     async fn status_observes_a_late_journal_failure_and_sends_only_successful_readings() {
         use std::sync::atomic::Ordering;
 

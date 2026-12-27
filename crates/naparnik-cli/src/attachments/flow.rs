@@ -143,12 +143,12 @@ impl Uploads {
 
     /// The caller supplies a fresh answer for each question. A caller without a
     /// terminal can always decline, including when consent is already saved.
-    pub async fn command(
+    pub async fn command<F: Future<Output = bool>>(
         &mut self,
         command: FileCommand,
         cwd: &Path,
         policy: &PermissionPolicy,
-        ask: impl AsyncFnMut(String) -> bool,
+        ask: impl FnMut(String) -> F,
     ) -> Result<Option<String>, String> {
         match command {
             FileCommand::Add(input) => self.add_path(cwd, &input, policy, ask).await?,
@@ -183,12 +183,12 @@ impl Uploads {
         Ok(None)
     }
 
-    async fn add_path(
+    async fn add_path<F: Future<Output = bool>>(
         &mut self,
         cwd: &Path,
         input: &str,
         policy: &PermissionPolicy,
-        mut ask: impl AsyncFnMut(String) -> bool,
+        mut ask: impl FnMut(String) -> F,
     ) -> Result<(), String> {
         let mut draft = self.draft.clone();
         let (cwd, policy, input) = (cwd.to_owned(), policy.clone(), input.to_owned());
@@ -216,11 +216,11 @@ impl Uploads {
         Ok(())
     }
 
-    pub async fn prepare(
+    pub async fn prepare<F: Future<Output = bool>>(
         &mut self,
         message: String,
         policy: &PermissionPolicy,
-        mut ask: impl AsyncFnMut(String) -> bool,
+        mut ask: impl FnMut(String) -> F,
     ) -> Result<AttachmentDraft, String> {
         if message.trim().is_empty() || self.draft.files().is_empty() {
             return Err(files::text::QUESTION.to_owned());

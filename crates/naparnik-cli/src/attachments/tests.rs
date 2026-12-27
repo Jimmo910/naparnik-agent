@@ -177,9 +177,9 @@ async fn a_read_answer_does_not_answer_the_storage_question() {
     let add = || FileCommand::Add(path.to_string_lossy().into_owned());
     let mut prompts = Vec::new();
     let error = uploads
-        .command(add(), &ctx.cwd, &policy, async |screen: String| {
+        .command(add(), &ctx.cwd, &policy, |screen: String| {
             prompts.push(screen);
-            false
+            std::future::ready(false)
         })
         .await
         .unwrap_err();
@@ -188,7 +188,7 @@ async fn a_read_answer_does_not_answer_the_storage_question() {
     assert!(prompts[0].contains("вне проекта"));
     assert!(uploads.marks().is_empty());
     uploads
-        .command(add(), &ctx.cwd, &policy, async |_| true)
+        .command(add(), &ctx.cwd, &policy, |_| std::future::ready(true))
         .await
         .unwrap();
     let mut image = PNG.to_vec();
@@ -199,14 +199,14 @@ async fn a_read_answer_does_not_answer_the_storage_question() {
             FileCommand::Add("local.png".into()),
             &ctx.cwd,
             &policy,
-            async |_| panic!(),
+            |_| std::future::ready(false),
         )
         .await
         .unwrap();
     let result = uploads
-        .prepare("check".into(), &policy, async |screen: String| {
+        .prepare("check".into(), &policy, |screen: String| {
             prompts.push(screen);
-            false
+            std::future::ready(false)
         })
         .await;
     assert!(result.is_err());
@@ -218,13 +218,15 @@ async fn a_read_answer_does_not_answer_the_storage_question() {
     assert!(!consent.is_granted().unwrap());
     assert_eq!(uploads.marks().len(), 2);
     let draft = uploads
-        .prepare("check".into(), &policy, async |_| true)
+        .prepare("check".into(), &policy, |_| std::future::ready(true))
         .await
         .unwrap();
     assert_eq!(draft.files.len(), 2);
     assert!(consent.is_granted().unwrap());
     uploads
-        .command(FileCommand::Forget, &ctx.cwd, &policy, async |_| true)
+        .command(FileCommand::Forget, &ctx.cwd, &policy, |_| {
+            std::future::ready(true)
+        })
         .await
         .unwrap();
     assert!(!consent.is_granted().unwrap());

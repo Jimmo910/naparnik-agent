@@ -7,7 +7,7 @@ use std::sync::Arc;
 use naparnik_core::engine::AttachmentSender;
 use naparnik_core::permissions::PermissionPolicy;
 use naparnik_tui::host::{FileReply, FileRequest, HostReply};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
 
 use super::{Context, Session};
@@ -23,7 +23,7 @@ pub(super) struct Worker {
 
 pub(super) struct Channel {
     requests: UnboundedSender<(FileRequest, watch::Receiver<()>)>,
-    answers: UnboundedSender<bool>,
+    answers: watch::Sender<bool>,
     cancel: watch::Sender<()>,
 }
 
@@ -55,7 +55,7 @@ impl Worker {
 
     pub(super) fn start(&self, replies: &UnboundedSender<HostReply>) -> Channel {
         let (requests, mut actions) = unbounded_channel::<(FileRequest, watch::Receiver<()>)>();
-        let (answers, mut choices) = unbounded_channel::<bool>();
+        let (answers, choices) = watch::channel(false);
         let worker = self.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
@@ -65,7 +65,7 @@ impl Worker {
                     biased;
                     () = replies.closed() => return,
                     _ = cancel.changed(), if matches!(action, FileRequest::Command(_) | FileRequest::Send { .. }) => Err(text::CANCELLED.to_owned()),
-                    result = worker.perform(action, &mut uploads, &replies, &mut choices) => {
+                    result = worker.perform(action, &mut uploads, &replies, &choices) => {
                         let Some(report) = result else { continue };
                         report
                     }
@@ -93,13 +93,16 @@ impl Worker {
         action: FileRequest,
         uploads: &mut Uploads,
         replies: &UnboundedSender<HostReply>,
-        choices: &mut UnboundedReceiver<bool>,
+        choices: &watch::Receiver<bool>,
     ) -> Option<Result<Option<String>, String>> {
-        let ask = async |body: String| {
-            // A cancellation can win the race with the previous answer.
-            while choices.try_recv().is_ok() {}
+        let ask = |body: String| {
+            // Each prompt gets its own cursor. An earlier answer cannot carry over
+            // when cancellation and confirmation arrived together.
+            let mut choice = choices.clone();
+            choice.mark_unchanged();
             let question = HostReply::FilesForMessage(FileReply::Question(body));
-            replies.send(question).is_ok() && choices.recv().await == Some(true)
+            let shown = replies.send(question).is_ok();
+            async move { shown && choice.changed().await.is_ok() && *choice.borrow() }
         };
         let policy = self.policy.borrow().clone();
         match action {
