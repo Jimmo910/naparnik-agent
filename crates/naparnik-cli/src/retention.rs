@@ -795,7 +795,7 @@ mod tests {
         async fn context_tokens(
             &self,
             conversation: &str,
-        ) -> Result<naparnik_api::ContextTokens, ApiError> {
+        ) -> Result<Option<naparnik_api::ContextTokens>, ApiError> {
             self.inner.context_tokens(conversation).await
         }
         async fn delete_conversation(&self, conversation: &str) -> Result<(), ApiError> {

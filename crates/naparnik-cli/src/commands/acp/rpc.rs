@@ -162,7 +162,9 @@ impl Peer {
         let id = self.last_id.get() + 1;
         self.last_id.set(id);
         let (tx, rx) = oneshot::channel();
-        self.waiting.borrow_mut().insert(id, tx);
+        let mut waiting = self.waiting.borrow_mut();
+        waiting.retain(|_, sender| !sender.is_closed());
+        waiting.insert(id, tx);
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         rx
     }
@@ -180,6 +182,18 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_question_forgets_abandoned_receivers() {
+        let (out, _lines) = unbounded_channel();
+        let peer = Peer::new(out);
+        drop(peer.request("first", &Value::Null));
+        let mut second = peer.request("second", &Value::Null);
+        assert_eq!(peer.waiting.borrow().len(), 1);
+        peer.answered(&json!({"id": 1, "result": "late"}));
+        peer.answered(&json!({"id": 2, "result": "current"}));
+        assert_eq!(second.try_recv().unwrap(), "current");
+    }
 
     #[tokio::test]
     async fn everything_queued_is_written_in_order() {
