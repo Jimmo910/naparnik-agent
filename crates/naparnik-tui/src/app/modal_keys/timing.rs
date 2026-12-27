@@ -80,6 +80,21 @@ fn parent_choice(key: char, decision: Decision) {
 }
 
 #[test]
+fn holding_backspace_in_a_comment_deletes_one_character_per_press() {
+    let mut tui = app();
+    parent(&mut tui);
+    let mut at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+    assert!(tui.handle(AppInput::Paste("abc".into())).is_empty());
+    for expected in ["ab", "a", ""] {
+        send(&mut tui, at, KeyCode::Backspace);
+        let prompt = tui.approval.as_ref().unwrap();
+        assert_eq!(prompt.comment.as_deref(), Some(expected));
+        at += Duration::from_millis(30);
+    }
+    assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+}
+
+#[test]
 fn early_tick_preserves_one_parent_allow() {
     parent_choice('y', Decision::Allow);
 }

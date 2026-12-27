@@ -181,18 +181,23 @@ impl Pass {
     }
 
     pub(super) fn may_submit(&self, app: &App) -> bool {
-        !app.dialog_open() && (!app.input.is_empty() || self.edit_then_enter())
+        if app.dialog_open() {
+            return false;
+        }
+        if self.edit_then_enter() {
+            return !app.in_key_burst(self.at);
+        }
+        !app.input.is_empty()
     }
 
-    /// Tab and Enter can be an entire unmarked paste. A marked paste contains its own
-    /// line breaks. Any additional input keeps the usual protection.
+    /// Only plain Up or Backspace can precede a separate Enter. After a marked
+    /// paste or Tab in the same pass, Enter stays in the field as a line break.
     fn edit_then_enter(&self) -> bool {
         if self.inputs.len() != 2 {
             return false;
         }
         let plain = |key: &KeyEvent| key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         let edit = match &self.inputs[0].1 {
-            AppInput::Paste(text) => !text.is_empty(),
             AppInput::Key(k, _) => plain(k) && matches!(k.code, KeyCode::Up | KeyCode::Backspace),
             _ => false,
         };

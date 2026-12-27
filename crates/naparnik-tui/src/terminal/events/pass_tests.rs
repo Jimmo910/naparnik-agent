@@ -217,7 +217,6 @@ async fn enter_after_an_edit_submits_once_when_no_text_follows() {
     for (draft, edit, expected) in [
         ("", key(KeyCode::Up), "again"),
         ("text!", key(KeyCode::Backspace), "text"),
-        ("", TermEvent::Paste("one\r\ntwo\n".into()), "one\ntwo\n"),
     ] {
         let mut app = app();
         app.input.set_history(vec!["again".into()]);
@@ -247,11 +246,7 @@ async fn enter_after_an_edit_submits_once_when_no_text_follows() {
 #[tokio::test]
 async fn a_continuation_after_an_edit_keeps_the_leading_newline() {
     let at = Instant::now();
-    for edit in [
-        key(KeyCode::Up),
-        key(KeyCode::Backspace),
-        TermEvent::Paste("x".into()),
-    ] {
+    for edit in [key(KeyCode::Up), key(KeyCode::Backspace)] {
         let mut app = app();
         app.input.set_text("draft");
         let mut codes = AltCodes::of_this_system();
@@ -282,16 +277,19 @@ async fn a_pasted_tab_and_newline_stay_even_with_a_completion() {
 #[tokio::test]
 async fn an_edit_inside_a_fast_paste_keeps_the_final_newline() {
     let at = Instant::now();
-    let mut app = app();
-    assert!(apply(&mut app, pass(at, keys("first\ntext!"))).is_empty());
-    let mut pair = pass(
-        at + Duration::from_millis(20),
-        [key(KeyCode::Backspace), key(KeyCode::Enter)],
-    );
-    let mut codes = AltCodes::of_this_system();
-    pair.prepare(&mut codes, true, async || None).await;
-    assert!(apply(&mut app, pair).is_empty());
-    assert_eq!(app.input.text(), "first\ntext\n");
+    for (text, delay, expected) in [
+        ("ab", BURST_GAP / 2, "a\n"),
+        ("first\ntext!", Duration::from_millis(20), "first\ntext\n"),
+    ] {
+        let mut app = app();
+        assert!(apply(&mut app, pass(at, keys(text))).is_empty());
+        let mut pair = pass(at + delay, [key(KeyCode::Backspace), key(KeyCode::Enter)]);
+        let mut codes = AltCodes::of_this_system();
+        let may_submit = pair.may_submit(&app);
+        pair.prepare(&mut codes, may_submit, async || None).await;
+        assert!(apply(&mut app, pair).is_empty());
+        assert_eq!(app.input.text(), expected);
+    }
 }
 
 #[tokio::test]
@@ -313,6 +311,25 @@ async fn a_full_pass_and_an_enter_before_a_marked_paste_stay_in_the_field() {
     let later = at + Duration::from_secs(1);
     assert!(apply(&mut app, pass(later, [enter, marked])).is_empty());
     assert_eq!(app.input.text(), "again\n\none\ntwo\n");
+}
+
+#[tokio::test]
+async fn a_marked_paste_and_enter_in_one_pass_stay_in_the_field() {
+    for (text, expected) in [
+        ("!echo x", "!echo x\n"),
+        ("/exit", "/exit\n"),
+        ("one\r\ntwo\n", "one\ntwo\n\n"),
+    ] {
+        let mut app = app();
+        let mut codes = AltCodes::of_this_system();
+        // Events from crossterm for the text followed by an end marker and a carriage return.
+        let marked = TermEvent::Paste(text.into());
+        let mut pair = pass(Instant::now(), [marked, key(KeyCode::Enter)]);
+        let may_submit = pair.may_submit(&app);
+        pair.prepare(&mut codes, may_submit, async || None).await;
+        assert!(apply(&mut app, pair).is_empty());
+        assert_eq!(app.input.text(), expected);
+    }
 }
 
 #[test]

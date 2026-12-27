@@ -52,16 +52,19 @@ impl App {
         self.paste_noted(text, fx);
     }
 
-    /// A second key in the burst cancels a pending answer.
-    pub(super) fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
+    pub(crate) fn in_key_burst(&self, at: Instant) -> bool {
         let gap = if self.dialog_open() {
             ANSWER_GAP
         } else {
             BURST_GAP
         };
-        let burst = self
-            .last_key
-            .is_some_and(|prev| at.saturating_duration_since(prev) < gap);
+        self.last_key
+            .is_some_and(|prev| at.saturating_duration_since(prev) < gap)
+    }
+
+    /// A second key in the burst cancels a pending answer.
+    pub(super) fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
+        let burst = self.in_key_burst(at);
         self.last_key = Some(at);
         self.input.burst_key(burst);
         self.send_pending(at, burst, fx);

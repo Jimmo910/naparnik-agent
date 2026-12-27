@@ -23,6 +23,9 @@ impl ApprovalPrompt {
             match key.code {
                 KeyCode::Char(c) if plain => comment.push(c),
                 KeyCode::Enter => comment.push('\n'),
+                KeyCode::Backspace => {
+                    comment.pop();
+                }
                 _ => {}
             }
         } else if plain && matches!(key.code, KeyCode::Char(_)) {
