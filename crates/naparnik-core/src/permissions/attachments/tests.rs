@@ -47,6 +47,31 @@ impl Project {
 }
 
 #[test]
+fn pdf_padding_short_trailers_and_header_variants_are_accepted() {
+    let project = Project::new();
+    let path = project.root.join("list.pdf");
+    for extra in [b"\0\0".as_slice(), &[0; 5000], b"\0 \t\r\n", b"short tail"] {
+        fs::write(&path, [PDF, extra].concat()).unwrap();
+        assert_eq!(
+            project.check(&path).unwrap().kind(),
+            AttachmentKind::Document
+        );
+    }
+    for separator in [b"%note\n".as_slice(), b"\t", b""] {
+        fs::write(&path, [&PDF[..8], separator, &PDF[9..]].concat()).unwrap();
+        assert!(project.check(&path).is_ok());
+    }
+    for broken in [
+        b"%PDF-1.7 is a header".as_slice(),
+        b"%PDF-1.6\nstartxref\n%%EOF",
+        b"%PDF-1.6\nstartxref\n41\n%%EOF\nstartxref\noops\n%%EOF",
+    ] {
+        fs::write(&path, broken).unwrap();
+        assert!(project.check(&path).is_err());
+    }
+}
+
+#[test]
 fn an_extension_and_matching_content_are_both_required() {
     let project = Project::new();
     let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0";
@@ -72,28 +97,61 @@ fn an_extension_and_matching_content_are_both_required() {
         };
         assert_eq!(file.kind(), kind);
         fs::write(&path, b"just a caption").unwrap();
-        assert!(matches!(project.check(&path), Err(Refusal::Format)));
+        let err = project.check(&path).unwrap_err();
+        assert_eq!(err.reason, Reason::Mismatch);
+        assert!(err.to_string().contains(name));
     }
-    for (name, bad) in [
-        ("x.png", GIF),
-        ("x.png", b""),
-        ("x.gif", b"GIF89a a description"),
-        ("x.webp", b"RIFF1234WAVE"),
-        ("x.jpg", PNG),
-        ("x.pdf", b"%PDF-1.7 is a header"),
-        ("x.txt", PDF),
-        ("x.bmp", PNG),
-        ("x", PNG),
+    for (name, bad, reason) in [
+        ("x.png", GIF, Reason::Mismatch),
+        ("x.png", jpeg, Reason::Mismatch),
+        ("x.png", b"", Reason::Empty),
+        ("x.gif", b"GIF89a a description", Reason::Damaged),
+        ("x.webp", b"RIFF1234WAVE", Reason::Mismatch),
+        ("x.jpg", PNG, Reason::Mismatch),
+        ("x.pdf", b"%PDF-1.7 is a header", Reason::Damaged),
+        ("x.txt", PDF, Reason::Unsupported),
+        ("x.bmp", PNG, Reason::Unsupported),
+        ("x", PNG, Reason::Unsupported),
     ] {
         fs::write(project.root.join(name), bad).unwrap();
         let err = project.check(Path::new(name)).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Формат файла не поддерживается. Выберите картинку, PDF, DOCX или XLSX."
-        );
+        assert_eq!(err.reason, reason);
+        assert!(err.to_string().contains(name));
+        assert!(!format!("{err:?} {err}").contains("project"));
     }
-    assert!(CheckedAttachment::picture("book.pdf", PDF.to_vec()).is_err());
+    let err = CheckedAttachment::picture("book.pdf", PDF.to_vec()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Файл book.pdf — документ. Выберите PNG, JPEG, WebP или GIF."
+    );
     assert!(CheckedAttachment::picture("scan.png", b"words".to_vec()).is_err());
+}
+
+#[test]
+fn format_refusals_explain_what_was_wrong() {
+    for (name, data, message) in [
+        (
+            "sheet.png",
+            GIF,
+            "Содержимое файла sheet.png не соответствует расширению .png.",
+        ),
+        ("sheet.gif", b"", "Файл sheet.gif пуст."),
+        (
+            "sheet.png",
+            &PNG[..10],
+            "Файл sheet.png повреждён или записан не полностью.",
+        ),
+        (
+            "sheet.bmp",
+            PNG,
+            "Формат файла sheet.bmp не поддерживается. Выберите картинку, PDF, DOCX или XLSX.",
+        ),
+    ] {
+        let err = CheckedAttachment::picture(&format!(r"private-area\{name}"), data.to_vec())
+            .unwrap_err();
+        assert_eq!(err.to_string(), message);
+        assert!(!format!("{err:?}").contains("private-area"));
+    }
 }
 
 #[test]
@@ -113,18 +171,17 @@ fn only_the_file_name_survives_in_metadata_and_diagnostics() {
     }
     for path in ["private-area/x.png", r"private-area\x.png"] {
         let err = project.check(Path::new(path)).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Не удалось прочитать x.png. Проверьте путь и права доступа."
-        );
+        assert_eq!(err.to_string(), "Файл x.png не найден. Проверьте путь.");
         assert!(!format!("{err:?}").contains("private-area"));
     }
-    assert!(CheckedAttachment::picture("x\ny.png", PNG.to_vec()).is_err());
+    let err = CheckedAttachment::picture("hidden/x\ny.png", PNG.to_vec()).unwrap_err();
+    assert_eq!(err.reason, Reason::InvalidName);
+    assert!(err.to_string().contains("x_y.png"));
+    assert!(!format!("{err:?} {err}").contains("hidden"));
     assert!(CheckedAttachment::picture("x\u{202e}y.png", PNG.to_vec()).is_err());
-    assert!(matches!(
-        CheckedAttachment::picture(r"folder\.env.png", PNG.to_vec()),
-        Err(Refusal::Secret)
-    ));
+    let err = CheckedAttachment::picture(r"folder\.env.png", PNG.to_vec()).unwrap_err();
+    assert_eq!(err.reason, Reason::Secret);
+    assert!(err.to_string().contains(".env.png"));
 }
 
 #[test]
@@ -139,7 +196,7 @@ fn questions_bind_to_the_selected_file_and_not_a_replacement() {
         ReadAnswer::AllowOnce
     })
     .unwrap_err();
-    assert_eq!(err, Refusal::Changed("drawing.png".into()));
+    assert_eq!(err, Refusal::new("drawing.png", Reason::Changed));
     assert!(!format!("{err:?} {err}").contains(&project.tmp.path().display().to_string()));
 }
 
@@ -159,7 +216,7 @@ fn the_same_length_and_timestamp_do_not_hide_changed_bytes() {
     let policy = project.policy(&PermissionRules::default());
     assert_eq!(
         checked.recheck(&policy),
-        Err(Refusal::Changed("original.gif".into()))
+        Err(Refusal::new("original.gif", Reason::Changed))
     );
 }
 
@@ -182,7 +239,7 @@ fn windows_absolute_verbatim_and_relative_names_share_the_read_rule() {
         assert_eq!(project.check(&named).unwrap().filename(), "bird.gif");
         let err =
             CheckedAttachment::from_path(&policy, &project.root, &named, |_| panic!()).unwrap_err();
-        assert_eq!(err, Refusal::Denied);
+        assert_eq!(err, Refusal::new("bird.gif", Reason::Denied));
     }
 }
 
@@ -196,12 +253,44 @@ fn recheck_rejects_new_rules_and_a_missing_file() {
         ask: vec!["read_file(paper.pdf)".into()],
         ..PermissionRules::default()
     });
-    assert!(file.recheck(&policy).is_err());
-    fs::rename(&path, project.root.join("moved.pdf")).unwrap();
-    assert!(
-        file.recheck(&project.policy(&PermissionRules::default()))
-            .is_err()
+    let err = file.recheck(&policy).unwrap_err();
+    assert_eq!(err.reason, Reason::NeedsApproval);
+    assert!(err.to_string().contains("paper.pdf"));
+    let deny = project.policy(&PermissionRules {
+        deny: vec!["read_file(paper.pdf)".into()],
+        ..PermissionRules::default()
+    });
+    let err = file.recheck(&deny).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Настройки проекта запрещают чтение файла paper.pdf."
     );
+    fs::rename(&path, project.root.join("moved.pdf")).unwrap();
+    let err = file
+        .recheck(&project.policy(&PermissionRules::default()))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Файл paper.pdf не найден. Проверьте путь.");
+}
+
+#[cfg(unix)]
+#[test]
+fn lost_read_access_does_not_report_a_changed_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    let path = project.root.join("sketch.gif");
+    fs::write(&path, GIF).unwrap();
+    let file = project.check(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::File::open(&path).is_err();
+    let result = file.recheck(&project.policy(&PermissionRules::default()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    if denied {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Нет прав на чтение файла sketch.gif."
+        );
+    }
 }
 
 #[test]
@@ -209,9 +298,13 @@ fn directories_and_missing_files_are_unreadable() {
     let project = Project::new();
     let path = project.root.join("folder.pdf");
     fs::create_dir(&path).unwrap();
-    for file in [&path, &project.root.join("missing.pdf")] {
-        let err = project.check(file).unwrap_err();
-        assert!(err.to_string().contains("Проверьте путь и права доступа."));
+    for (name, reason) in [
+        ("folder.pdf", Reason::NotFile),
+        ("missing.pdf", Reason::Missing),
+    ] {
+        let err = project.check(Path::new(name)).unwrap_err();
+        assert_eq!(err.reason, reason);
+        assert!(err.to_string().contains(name));
         assert!(!format!("{err:?}").contains("project"));
     }
 }
@@ -219,12 +312,12 @@ fn directories_and_missing_files_are_unreadable() {
 #[test]
 fn missing_clipboard_and_an_oversized_picture_are_refused() {
     assert_eq!(
-        Refusal::Clipboard.to_string(),
-        "Не удалось получить картинку из буфера. Сохраните её в файл и выполните /attach."
+        Refusal::clipboard("private-area/image.png").to_string(),
+        "Не удалось получить картинку image.png из буфера. Сохраните её в файл и выполните /attach."
     );
     let size = naparnik_api::attachment_size_limit("large.gif") + 1;
     let err = CheckedAttachment::picture("large.gif", vec![0; size as usize]).unwrap_err();
-    assert!(matches!(err, Refusal::TooLarge { .. }));
+    assert_eq!(err.reason, Reason::TooLarge(size));
     assert!(err.to_string().contains("Вместе с заголовками"));
 }
 
@@ -242,10 +335,10 @@ fn the_limit_includes_the_actual_utf8_multipart_envelope() {
     assert_eq!(project.check(&path).unwrap().size_bytes(), max);
     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(max + 1).unwrap();
-    assert!(matches!(
-        project.check(&path),
-        Err(Refusal::TooLarge { .. })
-    ));
+    assert_eq!(
+        project.check(&path).unwrap_err().reason,
+        Reason::TooLarge(max + 1)
+    );
     file.set_len(28 * 1024 * 1024).unwrap();
     let err = project.check(&path).unwrap_err();
     assert_eq!(
@@ -278,22 +371,23 @@ fn secrets_protected_files_and_denied_reads_cannot_be_approved() {
         let err = project.check(&path).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Файл похож на секретный. Напарник не будет его загружать."
+            format!("Файл {name} похож на секретный. Напарник не будет его загружать.")
         );
     }
     for (path, expected) in [
-        (project.protected.join("closed.pdf"), Refusal::Secret),
-        (project.root.join("folder/x.pdf"), Refusal::Denied),
+        (project.protected.join("closed.pdf"), Reason::Protected),
+        (project.root.join("folder/x.pdf"), Reason::Denied),
     ] {
         fs::write(&path, PDF).unwrap();
         let err =
             CheckedAttachment::from_path(&policy, &project.root, &path, |_| panic!()).unwrap_err();
-        assert_eq!(err, expected);
+        assert_eq!(err.reason, expected);
+        assert!(
+            err.to_string()
+                .contains(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert!(!format!("{err:?} {err}").contains(&project.tmp.path().display().to_string()));
     }
-    assert_eq!(
-        Refusal::Denied.to_string(),
-        "Настройки проекта запрещают чтение этого файла."
-    );
 }
 
 #[test]
@@ -336,7 +430,46 @@ fn read_rules_and_outside_are_independent_one_time_questions_even_with_yolo() {
         ReadAnswer::Cancel
     })
     .unwrap_err();
-    assert_eq!(err, Refusal::Cancelled);
+    assert_eq!(err, Refusal::new("inside.gif", Reason::Cancelled));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_is_rejected_without_a_question() {
+    let project = Project::new();
+    let policy = project.policy(&PermissionRules::default());
+    let err =
+        CheckedAttachment::from_path(&policy, &project.root, Path::new("/dev/null"), |_| panic!())
+            .unwrap_err();
+    assert_eq!(err, Refusal::new("null", Reason::NotFile));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_working_directory_preserves_rules_on_the_alias() {
+    use std::os::unix::fs::symlink;
+    let project = Project::new();
+    let cwd = project.tmp.path().join("work-link");
+    symlink(&project.root, &cwd).unwrap();
+    let target = project.root.join("real.pdf");
+    fs::write(&target, PDF).unwrap();
+    for name in ["ask.pdf", "deny.pdf"] {
+        symlink(&target, project.root.join(name)).unwrap();
+    }
+    let policy = project.policy(&PermissionRules {
+        deny: vec!["read_file(deny.pdf)".into()],
+        ask: vec!["read_file(ask.pdf)".into()],
+        ..PermissionRules::default()
+    });
+    let err = CheckedAttachment::from_path(&policy, &cwd, Path::new("deny.pdf"), |_| panic!())
+        .unwrap_err();
+    assert_eq!(err.reason, Reason::Denied);
+    let err = CheckedAttachment::from_path(&policy, &cwd, Path::new("ask.pdf"), |q| {
+        assert_eq!(q.for_screen(), "Прочитать и отправить файл ask.pdf?");
+        ReadAnswer::Cancel
+    })
+    .unwrap_err();
+    assert_eq!(err.reason, Reason::Cancelled);
 }
 
 #[cfg(unix)]
@@ -350,9 +483,9 @@ fn a_link_never_bypasses_protection_rules_or_the_outside_question() {
         ..PermissionRules::default()
     });
     for (i, (target, error)) in [
-        (project.root.join(".env"), Refusal::Secret),
-        (project.protected.join("z.pdf"), Refusal::Secret),
-        (project.root.join("hidden.pdf"), Refusal::Denied),
+        (project.root.join(".env"), Reason::Secret),
+        (project.protected.join("z.pdf"), Reason::Protected),
+        (project.root.join("hidden.pdf"), Reason::Denied),
     ]
     .into_iter()
     .enumerate()
@@ -362,7 +495,7 @@ fn a_link_never_bypasses_protection_rules_or_the_outside_question() {
         symlink(&target, &link).unwrap();
         let err =
             CheckedAttachment::from_path(&policy, &project.root, &link, |_| panic!()).unwrap_err();
-        assert_eq!(err, error);
+        assert_eq!(err, Refusal::new(&format!("link{i}.pdf"), error));
     }
     let original = project.tmp.path().join("elsewhere.pdf");
     fs::write(&original, PDF).unwrap();

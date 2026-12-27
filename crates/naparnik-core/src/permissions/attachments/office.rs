@@ -13,13 +13,16 @@ pub(super) fn kind(bytes: &[u8]) -> Option<Format> {
     for _ in 0..count {
         let (name, rest) = entry(directory, data)?;
         directory = rest;
-        match name {
-            b"[Content_Types].xml" => types = true,
-            b"word/document.xml" if main.is_none() => main = Some(Format::Docx),
-            b"xl/workbook.xml" if main.is_none() => main = Some(Format::Xlsx),
-            b"word/document.xml" | b"xl/workbook.xml" => return None,
-            _ if name.ends_with(b"/vbaProject.bin") => return None,
-            _ => {}
+        let part = name.to_ascii_lowercase();
+        if part.as_slice() == b"[content_types].xml" {
+            types = true;
+        } else if part.as_slice() == b"vbaproject.bin" || part.ends_with(b"/vbaproject.bin") {
+            return None;
+        }
+        if let Some(format) = main_part(&part)
+            && main.replace(format).is_some()
+        {
+            return None;
         }
     }
     if types && directory.is_empty() {
@@ -27,6 +30,16 @@ pub(super) fn kind(bytes: &[u8]) -> Option<Format> {
     } else {
         None
     }
+}
+
+// Some editors number the main part, including the first one in a package.
+fn main_part(name: &[u8]) -> Option<Format> {
+    let stem = name.strip_suffix(b".xml")?;
+    let (format, number) = match stem.strip_prefix(b"word/document") {
+        Some(number) => (Format::Docx, number),
+        None => (Format::Xlsx, stem.strip_prefix(b"xl/workbook")?),
+    };
+    number.iter().all(u8::is_ascii_digit).then_some(format)
 }
 
 // Ordinary single-disk ZIP. The last record is 22 bytes followed by at most 65535 comment bytes.
@@ -56,7 +69,7 @@ fn entry<'a>(index: &'a [u8], data: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     let local = data.get(long(index, 42)?..)?;
     if !local.starts_with(b"PK\x03\x04")
         || short(local, 26)? != length
-        || local.get(30..30 + length)? != name
+        || !local.get(30..30 + length)?.eq_ignore_ascii_case(name)
     {
         return None;
     }

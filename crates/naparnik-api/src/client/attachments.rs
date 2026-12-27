@@ -84,6 +84,11 @@ pub struct UploadError {
 }
 
 impl Client {
+    /// Check the identity used for upload consent without exposing the client's key.
+    pub fn uses_key(&self, key: &crate::ApiKey) -> bool {
+        &self.key == key
+    }
+
     /// Pass a bare name, the exact file size in bytes and a reader. The 25 MiB limit includes
     /// the multipart envelope. Check status even on HTTP 200: both Ready and Failed are terminal.
     /// Progress is cumulative file bytes read by the HTTP stack, not server acknowledgement.

@@ -20,32 +20,72 @@ mod text;
 use access::Selected;
 use format::Format;
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Refusal {
-    #[error("{}", text::FORMAT)]
-    Format,
-    #[error("{}", text::too_large(filename, *size))]
-    TooLarge { filename: String, size: u64 },
-    #[error("{}", text::COUNT)]
+/// A refusal always identifies the selected file, never its directory or a link target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    filename: String,
+    reason: Reason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reason {
+    Unsupported,
+    Empty,
+    Damaged,
+    Mismatch,
+    NotPicture,
+    TooLarge(u64),
     Count,
-    #[error("{}", text::unreadable(.0))]
-    Unreadable(String),
-    #[error("{}", text::duplicate(.0))]
+    InvalidName,
+    NotFile,
+    Missing,
+    NoAccess,
+    Unreadable,
     Duplicate(String),
-    #[error("{}", text::SECRET)]
     Secret,
-    #[error("{}", text::DENIED)]
+    Protected,
     Denied,
-    #[error("{}", text::CLIPBOARD)]
+    NeedsApproval,
     Clipboard,
-    #[error("{}", text::changed(.0))]
-    Changed(String),
-    #[error("{}", text::CANCELLED)]
+    Changed,
     Cancelled,
-    #[error("{}", text::NO_CONSENT)]
     NoConsent,
-    #[error("{}", text::CONSENT_ERROR)]
-    ConsentUnavailable,
+    ConsentUnavailable(ConsentError),
+}
+
+impl std::error::Error for Refusal {}
+
+impl Refusal {
+    // Internal callers already have the checked basename.
+    fn new(filename: &str, reason: Reason) -> Self {
+        Self {
+            filename: filename.to_owned(),
+            reason,
+        }
+    }
+
+    fn for_input(input: &str, reason: Reason) -> Self {
+        let name = attachment_filename(input);
+        let shown = crate::display::sanitize(name).replace(['\n', '\t'], "_");
+        let filename = if shown.trim().is_empty() {
+            text::FILE
+        } else {
+            &shown
+        };
+        Self::new(filename, reason)
+    }
+
+    pub fn count(input: &str) -> Self {
+        Self::for_input(input, Reason::Count)
+    }
+
+    pub fn clipboard(name: &str) -> Self {
+        Self::for_input(name, Reason::Clipboard)
+    }
+
+    pub fn duplicate(file: &CheckedAttachment, first: &CheckedAttachment) -> Self {
+        Self::new(file.filename(), Reason::Duplicate(first.filename.clone()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,7 +172,7 @@ impl CheckedAttachment {
     ) -> Result<Self, Refusal> {
         let kind = Format::detect(&filename, &bytes)?.kind();
         if source.is_none() && kind != AttachmentKind::Image {
-            return Err(Refusal::Format);
+            return Err(Refusal::new(&filename, Reason::NotPicture));
         }
         Ok(Self {
             filename,
@@ -161,12 +201,18 @@ impl CheckedAttachment {
 
     /// Check the entire draft before the first upload.
     pub fn recheck(&self, policy: &PermissionPolicy) -> Result<(), Refusal> {
-        if let Some(source) = &self.source
-            && !source.matches(policy, &self.bytes)
-        {
-            return Err(Refusal::Changed(self.filename.clone()));
+        if let Some(source) = &self.source {
+            source.recheck(policy, &self.filename, &self.bytes)?;
         }
         Ok(())
+    }
+
+    pub fn require_consent(&self, consent: &Consent) -> Result<(), Refusal> {
+        match consent.is_granted() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Refusal::new(&self.filename, Reason::NoConsent)),
+            Err(e) => Err(Refusal::new(&self.filename, Reason::ConsentUnavailable(e))),
+        }
     }
 
     /// Call immediately before each upload, including a retry. Only the original bytes leave.
@@ -176,39 +222,28 @@ impl CheckedAttachment {
         consent: &Consent,
     ) -> Result<Cursor<Arc<[u8]>>, Refusal> {
         self.recheck(policy)?;
-        require_consent(consent)?;
+        self.require_consent(consent)?;
         Ok(Cursor::new(Arc::clone(&self.bytes)))
-    }
-}
-
-pub fn require_consent(consent: &Consent) -> Result<(), Refusal> {
-    match consent.is_granted() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Refusal::NoConsent),
-        Err(ConsentError) => Err(Refusal::ConsentUnavailable),
     }
 }
 
 fn checked_name(path: &str) -> Result<String, Refusal> {
     let name = attachment_filename(path);
-    if is_secret_name(name) {
-        return Err(Refusal::Secret);
-    }
     if matches!(name.trim(), "" | "." | "..")
         || name.chars().any(char::is_control)
         || crate::display::hides(name)
     {
-        return Err(Refusal::Unreadable(text::FILE.to_owned()));
+        return Err(Refusal::for_input(path, Reason::InvalidName));
+    }
+    if is_secret_name(name) {
+        return Err(Refusal::new(name, Reason::Secret));
     }
     Ok(name.to_owned())
 }
 
 fn check_size(filename: &str, size: u64) -> Result<(), Refusal> {
     if size > attachment_size_limit(filename) {
-        return Err(Refusal::TooLarge {
-            filename: filename.to_owned(),
-            size,
-        });
+        return Err(Refusal::new(filename, Reason::TooLarge(size)));
     }
     Ok(())
 }

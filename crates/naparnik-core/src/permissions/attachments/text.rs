@@ -1,20 +1,75 @@
-pub(super) const FILE: &str = "файл";
-pub(super) const FORMAT: &str =
-    "Формат файла не поддерживается. Выберите картинку, PDF, DOCX или XLSX.";
-pub(super) const COUNT: &str = "К сообщению можно прикрепить до 10 файлов.";
-pub(super) const SECRET: &str = "Файл похож на секретный. Напарник не будет его загружать.";
-pub(super) const DENIED: &str = "Настройки проекта запрещают чтение этого файла.";
-pub(super) const CLIPBOARD: &str =
-    "Не удалось получить картинку из буфера. Сохраните её в файл и выполните /attach.";
-pub(super) const CANCELLED: &str = "Выбор файла отменён.";
-pub(super) const NO_CONSENT: &str = "Для загрузки файлов нужно ваше согласие.";
-pub(super) const CONSENT_ERROR: &str = "Не удалось проверить согласие на загрузку файлов.";
+use super::{Reason, Refusal};
+use std::fmt;
 
-pub(super) fn unreadable(filename: &str) -> String {
-    format!("Не удалось прочитать {filename}. Проверьте путь и права доступа.")
+pub(super) const FILE: &str = "(без имени)";
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = &self.filename;
+        match &self.reason {
+            Reason::Unsupported => write!(
+                f,
+                "Формат файла {name} не поддерживается. Выберите картинку, PDF, DOCX или XLSX."
+            ),
+            Reason::Empty => write!(f, "Файл {name} пуст."),
+            Reason::Damaged => write!(f, "Файл {name} повреждён или записан не полностью."),
+            Reason::Mismatch => {
+                let ext = name.rsplit('.').next().unwrap_or_default();
+                write!(
+                    f,
+                    "Содержимое файла {name} не соответствует расширению .{ext}."
+                )
+            }
+            Reason::NotPicture => write!(
+                f,
+                "Файл {name} — документ. Выберите PNG, JPEG, WebP или GIF."
+            ),
+            Reason::TooLarge(size) => f.write_str(&too_large(name, *size)),
+            Reason::Count => write!(
+                f,
+                "Не удалось прикрепить {name}. К сообщению можно прикрепить до 10 файлов."
+            ),
+            Reason::InvalidName => write!(
+                f,
+                "Недопустимое имя файла {name}. Переименуйте файл и выберите его заново."
+            ),
+            Reason::NotFile => write!(f, "{name} не является обычным файлом. Выберите файл."),
+            Reason::Missing => write!(f, "Файл {name} не найден. Проверьте путь."),
+            Reason::NoAccess => write!(f, "Нет прав на чтение файла {name}."),
+            Reason::Unreadable => write!(f, "Не удалось прочитать файл {name}."),
+            Reason::Duplicate(first) => write!(
+                f,
+                "У файла {name} то же содержимое, что у вложения {first}."
+            ),
+            Reason::Secret => write!(
+                f,
+                "Файл {name} похож на секретный. Напарник не будет его загружать."
+            ),
+            Reason::Protected => write!(
+                f,
+                "Файл {name} защищён от чтения. Напарник не будет его загружать."
+            ),
+            Reason::Denied => write!(f, "Настройки проекта запрещают чтение файла {name}."),
+            Reason::NeedsApproval => write!(
+                f,
+                "Теперь для чтения файла {name} нужно разрешение. Выберите его заново."
+            ),
+            Reason::Clipboard => write!(
+                f,
+                "Не удалось получить картинку {name} из буфера. Сохраните её в файл и выполните /attach."
+            ),
+            Reason::Changed => write!(f, "Файл {name} изменился. Выберите его заново."),
+            Reason::Cancelled => write!(f, "Выбор файла {name} отменён."),
+            Reason::NoConsent => write!(f, "Для загрузки файла {name} нужно ваше согласие."),
+            Reason::ConsentUnavailable(error) => write!(
+                f,
+                "Не удалось проверить согласие на загрузку файла {name}. {error}"
+            ),
+        }
+    }
 }
 
-pub(super) fn too_large(filename: &str, size: u64) -> String {
+fn too_large(filename: &str, size: u64) -> String {
     const MB: u64 = 1024 * 1024;
     if size <= 25 * MB {
         return format!(
@@ -23,14 +78,6 @@ pub(super) fn too_large(filename: &str, size: u64) -> String {
     }
     let mb = size.div_ceil(MB);
     format!("Файл {filename} занимает {mb} МБ. Можно прикрепить до 25 МБ.")
-}
-
-pub(super) fn duplicate(filename: &str) -> String {
-    format!("Этот файл уже прикреплён под именем {filename}.")
-}
-
-pub(super) fn changed(filename: &str) -> String {
-    format!("Файл {filename} изменился. Выберите его заново.")
 }
 
 pub(super) fn ask(filename: &str) -> String {

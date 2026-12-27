@@ -1,6 +1,6 @@
 //! Identify a format by its header and structure. The server still has to decode the file.
 
-use super::{AttachmentKind, Refusal, office};
+use super::{AttachmentKind, Reason, Refusal, office};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -15,16 +15,40 @@ pub(super) enum Format {
 
 impl Format {
     pub(super) fn detect(filename: &str, bytes: &[u8]) -> Result<Self, Refusal> {
-        let (_, suffix) = filename.rsplit_once('.').ok_or(Refusal::Format)?;
-        match suffix.to_ascii_lowercase().as_str() {
-            "png" if png(bytes) => Ok(Self::Png),
-            "jpg" | "jpeg" if jpeg(bytes) => Ok(Self::Jpeg),
-            "webp" if webp(bytes) => Ok(Self::Webp),
-            "gif" if gif(bytes) => Ok(Self::Gif),
-            "pdf" if pdf(bytes) => Ok(Self::Pdf),
-            "docx" if office::kind(bytes) == Some(Self::Docx) => Ok(Self::Docx),
-            "xlsx" if office::kind(bytes) == Some(Self::Xlsx) => Ok(Self::Xlsx),
-            _ => Err(Refusal::Format),
+        if bytes.is_empty() {
+            return Err(Refusal::new(filename, Reason::Empty));
+        }
+        let suffix = filename.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let expected = match suffix.to_ascii_lowercase().as_str() {
+            "png" => Self::Png,
+            "jpg" | "jpeg" => Self::Jpeg,
+            "webp" => Self::Webp,
+            "gif" => Self::Gif,
+            "pdf" => Self::Pdf,
+            "docx" => Self::Docx,
+            "xlsx" => Self::Xlsx,
+            _ => return Err(Refusal::new(filename, Reason::Unsupported)),
+        };
+        let (valid, signature) = match expected {
+            Self::Png => (png(bytes), bytes.starts_with(b"\x89PNG")),
+            Self::Jpeg => (jpeg(bytes), bytes.starts_with(b"\xff\xd8")),
+            Self::Gif => (gif(bytes), bytes.starts_with(b"GIF8")),
+            Self::Webp => (webp(bytes), bytes.get(8..12) == Some(b"WEBP".as_slice())),
+            Self::Pdf => (pdf(bytes), pdf_start(bytes).starts_with(b"%PDF-")),
+            Self::Docx | Self::Xlsx => {
+                let package = office::kind(bytes);
+                (
+                    package == Some(expected),
+                    package.is_none() && bytes.starts_with(b"PK\x03\x04"),
+                )
+            }
+        };
+        if valid {
+            Ok(expected)
+        } else if signature {
+            Err(Refusal::new(filename, Reason::Damaged))
+        } else {
+            Err(Refusal::new(filename, Reason::Mismatch))
         }
     }
 
@@ -67,24 +91,33 @@ fn gif(bytes: &[u8]) -> bool {
         && bytes[6..13].contains(&0)
 }
 
-fn pdf(bytes: &[u8]) -> bool {
-    let start = bytes
+fn pdf_start(bytes: &[u8]) -> &[u8] {
+    bytes
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(bytes)
-        .trim_ascii_start();
-    let Some(header) = start.strip_prefix(b"%PDF-") else {
+        .trim_ascii_start()
+}
+
+fn pdf(bytes: &[u8]) -> bool {
+    let Some(header) = pdf_start(bytes).strip_prefix(b"%PDF-") else {
         return false;
     };
-    if !matches!(
-        header,
-        [b'1' | b'2', b'.', b'0'..=b'9', b'\r' | b'\n' | b' ', ..]
-    ) {
+    if !matches!(header, [b'1' | b'2', b'.', b'0'..=b'9', ..]) {
         return false;
     }
-    let tail = &bytes[bytes.len().saturating_sub(2048)..];
-    let Some(end) = tail.trim_ascii_end().strip_suffix(b"%%EOF") else {
+    // Generators can pad a report well beyond the tail window. A short trailer can
+    // also follow the last revision, whose own cross-reference offset must be valid.
+    let Some(last) = bytes
+        .iter()
+        .rposition(|b| *b != 0 && !b.is_ascii_whitespace())
+    else {
         return false;
     };
+    let tail = &bytes[(last + 1).saturating_sub(2048)..=last];
+    let Some(marker) = tail.windows(5).rposition(|s| s == b"%%EOF") else {
+        return false;
+    };
+    let end = &tail[..marker];
     let Some(at) = end.windows(9).rposition(|s| s == b"startxref") else {
         return false;
     };

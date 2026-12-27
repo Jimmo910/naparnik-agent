@@ -65,6 +65,33 @@ fn the_package_parts_distinguish_word_and_excel() {
 }
 
 #[test]
+fn numbered_main_parts_and_ascii_case_are_accepted_only_once() {
+    let types = "[content_TYPES].XML";
+    for (part, name, expected) in [
+        ("word/document2.xml", "invoice.docx", Format::Docx),
+        ("Word/DOCUMENT27.Xml", "invoice.docx", Format::Docx),
+        ("XL/WorkBook109.XML", "total.xlsx", Format::Xlsx),
+    ] {
+        let bytes = archive(&[types, part]);
+        assert_eq!(Format::detect(name, &bytes), Ok(expected));
+        for extra in [
+            "word/document.xml",
+            "xl/workbook.xml",
+            "WORD/VBAPROJECT.BIN",
+        ] {
+            assert!(kind(&archive(&[types, part, extra])).is_none());
+        }
+    }
+    for bad in [
+        "word/document2.xml.bak",
+        "word/documentA.xml",
+        "xl/workbook-4.xml",
+    ] {
+        assert!(kind(&archive(&["[Content_Types].xml", bad])).is_none());
+    }
+}
+
+#[test]
 fn forged_sizes_offsets_and_an_inconsistent_local_name_are_refused() {
     let bytes = archive(&["[Content_Types].xml", "xl/workbook.xml"]);
     for index in [30, bytes.len() - 3, bytes.len() - 9, bytes.len() - 11] {

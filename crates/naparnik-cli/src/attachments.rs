@@ -1,12 +1,14 @@
 //! A private draft for one message. Call only in response to an explicit user action.
 //! No command or model tool constructs it.
 
+use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
+use naparnik_api::Client;
+use naparnik_core::config::FoundKey;
 use naparnik_core::config::attachment_consent::Consent;
-use naparnik_core::permissions::attachments::{
-    CheckedAttachment, ReadAnswer, ReadPrompt, Refusal, require_consent,
-};
+use naparnik_core::permissions::attachments::{CheckedAttachment, ReadAnswer, ReadPrompt, Refusal};
 use naparnik_core::permissions::{PermissionPolicy, RuleError};
 
 use crate::context::Context;
@@ -26,13 +28,29 @@ pub fn file_policy(ctx: &Context) -> Result<PermissionPolicy, RuleError> {
     )
 }
 
+/// Use one key lookup for both the session client and its upload consent.
+pub fn client_with_consent(ctx: &Context, found: FoundKey) -> anyhow::Result<(Client, Consent)> {
+    let key = found.key.clone();
+    let client = ctx.client_with(found)?;
+    let consent = Consent::new(&ctx.dirs, &client, &key)?;
+    Ok((client, consent))
+}
+
+/// The engine supplies its current session policy at each upload attempt.
+pub fn upload_reader(
+    file: Arc<CheckedAttachment>,
+    consent: Consent,
+) -> impl Fn(&PermissionPolicy) -> Result<Cursor<Arc<[u8]>>, String> + Send + Sync + 'static {
+    move |policy| file.reader(policy, &consent).map_err(|e| e.to_string())
+}
+
 #[derive(Default)]
 pub struct Draft {
-    files: Vec<CheckedAttachment>,
+    files: Vec<Arc<CheckedAttachment>>,
 }
 
 impl Draft {
-    pub fn files(&self) -> &[CheckedAttachment] {
+    pub fn files(&self) -> &[Arc<CheckedAttachment>] {
         &self.files
     }
 
@@ -49,19 +67,22 @@ impl Draft {
         path: &Path,
         ask: impl FnMut(&ReadPrompt) -> ReadAnswer,
     ) -> Result<(), Refusal> {
-        self.add(|| CheckedAttachment::from_path(policy, cwd, path, ask))
+        self.add(&path.to_string_lossy(), || {
+            CheckedAttachment::from_path(policy, cwd, path, ask)
+        })
     }
 
     pub fn add_picture(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), Refusal> {
-        self.add(|| CheckedAttachment::picture(name, bytes))
+        self.add(name, || CheckedAttachment::picture(name, bytes))
     }
 
     fn add(
         &mut self,
+        input: &str,
         check: impl FnOnce() -> Result<CheckedAttachment, Refusal>,
     ) -> Result<(), Refusal> {
         if self.files.len() >= MAX_FILES {
-            return Err(Refusal::Count);
+            return Err(Refusal::count(input));
         }
         let file = check()?;
         if let Some(first) = self
@@ -69,17 +90,17 @@ impl Draft {
             .iter()
             .find(|other| other.sha256() == file.sha256())
         {
-            return Err(Refusal::Duplicate(first.filename().to_owned()));
+            return Err(Refusal::duplicate(&file, first));
         }
-        self.files.push(file);
+        self.files.push(Arc::new(file));
         Ok(())
     }
 
     /// Before sending any bytes, check the whole batch without disturbing the draft.
     /// Then use CheckedAttachment::reader immediately before each individual upload.
     pub fn preflight(&self, policy: &PermissionPolicy, consent: &Consent) -> Result<(), Refusal> {
-        if !self.files.is_empty() {
-            require_consent(consent)?;
+        if let Some(first) = self.files.first() {
+            first.require_consent(consent)?;
         }
         for file in &self.files {
             file.recheck(policy)?;
