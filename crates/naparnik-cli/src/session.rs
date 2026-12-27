@@ -2,6 +2,7 @@
 
 pub(crate) mod consent;
 mod isolation;
+mod mode;
 pub(crate) mod shutdown;
 mod tools;
 
@@ -44,6 +45,8 @@ use crate::text;
 pub(crate) use isolation::{
     close_original, command_sandbox, protected_files, sandbox_policy, server_sandbox,
 };
+pub(crate) use mode::confirmations;
+use mode::session_mode;
 use tools::{background_of, builtin_tools, dialog_tools, loop_tools};
 
 /// How long `exec` waits for the conversation to be deleted on exit.
@@ -223,39 +226,6 @@ pub fn onec_status(report: &DetectionReport) -> Vec<String> {
         .into_iter()
         .map(|line| format!("{} {line}", text::ONEC_STATUS))
         .collect()
-}
-
-/// Without an override, keep the saved mode up to the limit set by the configuration.
-/// The second value is the warning to print when the saved mode was narrowed.
-pub fn effective_mode(
-    explicit: Option<PermissionMode>,
-    saved: Option<PermissionMode>,
-    configured: PermissionMode,
-) -> (PermissionMode, Option<String>) {
-    match (explicit, saved) {
-        (Some(mode), _) => (mode, None),
-        (None, Some(saved)) if saved.is_wider_than(configured) => (
-            configured,
-            Some(format!(
-                "{} {saved} {} {configured}",
-                text::SESSION_MODE_WIDER,
-                text::SESSION_MODE_WIDER_USED
-            )),
-        ),
-        (None, Some(saved)) => (saved, None),
-        (None, None) => (configured, None),
-    }
-}
-
-/// The confirmations switch: off by `--yolo`, `[permissions] skip_all_confirmations` of the user
-/// file or `NAPARNIK_YOLO` (never by the project file, see `naparnik_core::config`). The switch
-/// has effect only while the mode is `full-auto`, including after a later `/mode full-auto`.
-pub fn confirmations(yolo: bool, skip_all_setting: bool) -> Confirmations {
-    if yolo || skip_all_setting {
-        Confirmations::SkipAll
-    } else {
-        Confirmations::Normal
-    }
 }
 
 /// The journal side of a session start.
@@ -452,32 +422,6 @@ fn add_workmate(
     Ok((catalog, Arc::new(rules)))
 }
 
-/// A saved plan survives the skip setting. Only command-line flags can override it.
-/// `NAPARNIK_MODE` is part of the configured limit in [`effective_mode`].
-fn mode_override(ctx: &Context, setup: Setup, opened: &Opened) -> Option<PermissionMode> {
-    let plan = opened.saved_mode == Some(PermissionMode::Plan);
-    let full_auto = setup.yolo || (ctx.config.settings.skip_all_confirmations && !plan);
-    setup.mode.or(full_auto.then_some(PermissionMode::FullAuto))
-}
-
-/// The starting mode, its confirmations switch and whether to show the saved plan hint.
-fn session_mode(
-    ctx: &Context,
-    setup: Setup,
-    opened: &mut Opened,
-) -> (PermissionMode, Confirmations, bool) {
-    let settings = &ctx.config.settings;
-    let confirmations = confirmations(setup.yolo, settings.skip_all_confirmations);
-    let explicit = mode_override(ctx, setup, opened);
-    let (mode, narrowed) = effective_mode(explicit, opened.saved_mode, settings.mode);
-    opened.warnings.extend(narrowed);
-    if confirmations == Confirmations::SkipAll && mode == PermissionMode::FullAuto {
-        opened.warnings.insert(0, text::YOLO_WARNING.to_owned());
-    }
-    let resumed_plan = mode == PermissionMode::Plan && opened.saved_mode == Some(mode);
-    (mode, confirmations, resumed_plan)
-}
-
 /// Builds and spawns the engine (on the current tokio runtime) for `source`. Waits for the MCP
 /// servers to start (at most the longest `startup_timeout`): their tools are offered from the
 /// first message; a server that failed gives a start warning.
@@ -635,6 +579,7 @@ mod startup;
 mod tests {
     use std::sync::atomic::Ordering;
 
+    use super::mode::effective_mode;
     use super::*;
 
     #[test]
