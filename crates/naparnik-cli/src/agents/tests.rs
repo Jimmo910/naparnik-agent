@@ -43,6 +43,8 @@ enum Reply {
     Say(String, Vec<(String, String, String)>),
     /// The same as `Say` without calls, once the gate opens.
     Held(Arc<Semaphore>, String),
+    /// Send these events, then leave the stream open.
+    HangAfter(Vec<StreamEvent>),
     Hang,
     Fail,
 }
@@ -227,7 +229,13 @@ impl Backend for Fake {
         let uuid = format!("{conv}-m{}", server.sent.len());
         let echo = echoes(&uuid, message);
         let open = Arc::clone(&self.open);
-        let reply = server.replies.get_mut(&key).unwrap().pop_front();
+        let mut reply = server.replies.get_mut(&key).unwrap().pop_front();
+        let echo = if let Some(Reply::HangAfter(events)) = &mut reply {
+            let events = std::mem::take(events).into_iter().map(Ok);
+            echo.chain(futures_util::stream::iter(events)).boxed()
+        } else {
+            echo
+        };
         let last = async move {
             let event = match reply.expect("no more replies") {
                 Reply::Say(text, calls) => answer(&uuid, text, calls),
@@ -235,7 +243,7 @@ impl Backend for Fake {
                     let _open = gate.acquire().await;
                     answer(&uuid, text, Vec::new())
                 }
-                Reply::Hang => std::future::pending().await,
+                Reply::Hang | Reply::HangAfter(_) => std::future::pending().await,
                 Reply::Fail => return Err(http(500)),
             };
             drop(open);

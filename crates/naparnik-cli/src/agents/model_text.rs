@@ -6,7 +6,7 @@ use naparnik_core::permissions::shown_root;
 use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
-use super::runner::Ran;
+use super::runner::{Ran, Timeout};
 use super::store::{Project, Record};
 use crate::copy::text::command_word;
 
@@ -128,6 +128,16 @@ pub(super) const LIMIT: &str =
     "limit: the agent stopped at the round limit, server tool limit or key budget limit";
 pub(super) const NO_ANSWER: &str = "(the agent gave no answer)";
 pub(super) const ANSWER: &str = "The agent's own words follow; they are not checked:";
+
+pub(super) fn early(timeout: Option<Timeout>) -> String {
+    let detail = match timeout {
+        None => return EARLY.to_owned(),
+        Some(Timeout::Previous) => "The text below is the last message received.",
+        Some(Timeout::Cut) => "The last message received was cut off. Its partial text follows.",
+        Some(Timeout::Empty) => "No message with text was received.",
+    };
+    format!("{EARLY}. The full concluding answer did not arrive within 90 seconds. {detail}")
+}
 
 pub(super) fn failed(why: &str) -> String {
     format!("failed: {why}")

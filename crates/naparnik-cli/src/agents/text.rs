@@ -6,7 +6,7 @@ use naparnik_core::permissions::shown_root;
 use naparnik_tools::worktree::{Error, Litter};
 
 use super::list;
-use super::runner::Ran;
+use super::runner::{Ran, Timeout};
 use super::store::{Project, Record};
 use crate::copy::text::{Argument, directory_argument, no_worktree};
 
@@ -32,6 +32,22 @@ pub(super) fn unknown_agent(name: &str) -> String {
 pub(super) const DELETE_TIMEOUT: &str = "сервер не ответил вовремя";
 
 pub(super) const FAILURE: &str = "сбой";
+
+pub(super) fn early(timeout: Option<Timeout>) -> String {
+    let detail = match timeout {
+        None => return EARLY.to_owned(),
+        Some(Timeout::Previous) => {
+            "Заключительный ответ не пришёл за 90 секунд. В отчёте — последнее полученное сообщение"
+        }
+        Some(Timeout::Cut) => {
+            "За 90 секунд пришла только часть заключительного ответа. В отчёте — последнее полученное сообщение (ответ оборван)"
+        }
+        Some(Timeout::Empty) => {
+            "Заключительный ответ не пришёл за 90 секунд. У агента нет сообщений с текстом"
+        }
+    };
+    format!("{EARLY}. {detail}")
+}
 
 pub(super) fn failed(why: &str) -> String {
     format!("{FAILURE}: {why}")

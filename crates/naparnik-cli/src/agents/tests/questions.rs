@@ -380,6 +380,22 @@ async fn asked_of_two(tmp: tempfile::TempDir, role: Start, commands: [&str; 2]) 
 type Start = fn(&str, &str) -> (String, String, String);
 
 #[tokio::test]
+async fn an_agent_question_names_its_own_directory_for_a_command() {
+    let replies = vec![echo(1), say("Готово.")];
+    let mut session = Session::start_configured(project(), one_runner(replies), &asking(), |cfg| {
+        cfg.cwd = cfg.cwd.canonicalize().unwrap();
+    });
+    assert_eq!(session.asked(Decision::Allow).await.agent, START);
+    let asked = session.asked(no()).await;
+    assert_eq!(asked.agent, CALL);
+    let path = session.root().canonicalize().unwrap();
+    let shown = naparnik_core::permissions::shown_root(&path);
+    assert!(asked.reason.contains(&shown), "{}", asked.reason);
+    session.turn().await;
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
 async fn an_agent_question_names_the_command_directory() {
     let tmp = project();
     std::fs::create_dir(tmp.path().join("proj/other")).unwrap();
@@ -531,10 +547,9 @@ async fn an_agent_asked_to_finish_returns_what_it_has() {
     session.cleaned_up(&["conv-2"]).await;
 }
 
-#[tokio::test]
-async fn finish_returns_the_last_message_when_the_concluding_answer_times_out() {
-    let first = Reply::Say("Нашёл половину.".into(), vec![command("x1", "echo 1")]);
-    let mut session = Session::start(one_runner(vec![first, Reply::Hang]), &asking());
+async fn finish_with_open_stream(earlier: &str, last: Reply) -> (ToolContent, Vec<Event>) {
+    let first = Reply::Say(earlier.into(), vec![command("x1", "echo 1")]);
+    let mut session = Session::start(one_runner(vec![first, last]), &asking());
     assert_eq!(session.asked(Decision::Allow).await.agent, START);
     session
         .until(|e| matches!(e, Event::ApprovalRequested { .. }))
@@ -547,8 +562,83 @@ async fn finish_returns_the_last_message_when_the_concluding_answer_times_out() 
     let text = text_of(&result);
     assert_eq!(result.status, ToolStatus::Ok);
     assert!(text.contains("Status: finished early: "), "{text}");
-    assert!(text.ends_with("Нашёл половину."), "{text}");
     session.cleaned_up(&["conv-2"]).await;
+    (result, events)
+}
+
+fn check_timeout_on_screen(events: &[Event], detail: &str, answer: &str) {
+    let progress = progress_of(events, "c1");
+    let line = progress.last().unwrap();
+    assert!(line.contains("90 секунд"), "{line}");
+    assert!(line.contains(detail), "{line}");
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCallFinished {
+        call_id, output_preview, ..
+    } if call_id == "c1" && output_preview.starts_with(line.as_str()) && output_preview.ends_with(answer))));
+}
+
+#[tokio::test]
+async fn finish_returns_the_last_message_when_the_concluding_answer_times_out() {
+    let (result, events) = finish_with_open_stream("Нашёл половину.", Reply::Hang).await;
+    let text = text_of(&result);
+    assert!(
+        text.contains("concluding answer did not arrive within 90 seconds"),
+        "{text}"
+    );
+    assert!(text.contains("last message received"), "{text}");
+    assert!(text.ends_with("Нашёл половину."), "{text}");
+    check_timeout_on_screen(&events, "последнее полученное сообщение", "Нашёл половину.");
+}
+
+fn delta(text: &str) -> StreamEvent {
+    StreamEvent::TextDelta {
+        uuid: "last".into(),
+        text: text.into(),
+    }
+}
+
+#[tokio::test]
+async fn finish_marks_the_streamed_part_of_the_concluding_answer_as_cut() {
+    let last = Reply::HangAfter(vec![delta("Нашёл "), delta("две строки и")]);
+    let (result, events) = finish_with_open_stream("Смотрю файл.", last).await;
+    let text = text_of(&result);
+    assert!(
+        text.contains("concluding answer did not arrive within 90 seconds"),
+        "{text}"
+    );
+    assert!(text.contains("last message received was cut off"), "{text}");
+    assert!(text.ends_with("Нашёл две строки и"), "{text}");
+    assert!(!text.contains("Смотрю файл."), "{text}");
+    check_timeout_on_screen(
+        &events,
+        "последнее полученное сообщение (ответ оборван)",
+        "Нашёл две строки и",
+    );
+}
+
+#[tokio::test]
+async fn finish_keeps_a_complete_message_while_the_stream_is_still_open() {
+    let last = Reply::HangAfter(vec![
+        delta("Начало"),
+        answer("last", "Нашёл две строки.".into(), Vec::new()),
+    ]);
+    let (result, events) = finish_with_open_stream("Смотрю файл.", last).await;
+    let text = text_of(&result);
+    assert!(text.ends_with("Нашёл две строки."), "{text}");
+    assert!(!text.contains("90 seconds"), "{text}");
+    let progress = progress_of(&events, "c1");
+    assert!(progress.last().unwrap().starts_with(text::EARLY));
+}
+
+#[tokio::test]
+async fn finish_reports_an_empty_history_when_no_text_arrived() {
+    let (result, events) = finish_with_open_stream("", Reply::Hang).await;
+    let text = text_of(&result);
+    assert!(
+        text.contains("concluding answer did not arrive within 90 seconds"),
+        "{text}"
+    );
+    assert!(text.ends_with(model_text::NO_ANSWER), "{text}");
+    check_timeout_on_screen(&events, "нет сообщений с текстом", "\n");
 }
 
 /// A model that goes on calling tools in its last turn is stopped; what it said before stays.

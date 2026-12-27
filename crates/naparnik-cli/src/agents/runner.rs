@@ -33,7 +33,7 @@ use super::role::Role;
 use super::workspace::{Work, Workspace};
 use super::{model_text, text};
 use commands::Commands;
-use stage::Stage;
+use stage::{Conclusion, Stage};
 
 /// The longest wait for each step of stopping a child.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -54,9 +54,18 @@ pub(super) enum Status {
     Limit,
 }
 
+/// What the report can show when the concluding answer misses its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Timeout {
+    Previous,
+    Cut,
+    Empty,
+}
+
 #[derive(Debug)]
 pub(super) struct Finished {
     pub(super) status: Status,
+    pub(super) timeout: Option<Timeout>,
     /// The agent's last message.
     pub(super) text: String,
     /// The commands it called, with their exit codes.
@@ -69,6 +78,7 @@ impl Finished {
     pub(super) fn failed(why: impl Into<String>) -> Self {
         Self {
             status: Status::Failed(why.into()),
+            timeout: None,
             text: String::new(),
             commands: Vec::new(),
             work: None,
@@ -127,6 +137,7 @@ async fn run(mut child: Child, host: &AgentHost, ctx: &ToolContext) -> Finished 
     child.close(host.backend.as_ref()).await;
     Finished {
         status,
+        timeout: child.conclusion.outcome(&mut child.text),
         text: child.text,
         commands: child.commands.ran,
         work: None,
@@ -154,6 +165,7 @@ struct Child {
     sandbox: Arc<CommandSandbox>,
     cwd: PathBuf,
     stage: Stage,
+    conclusion: Conclusion,
     /// The tool the child called last: its question is about that call.
     tool: String,
     /// The conversation is being created on the server.
@@ -231,6 +243,7 @@ impl Child {
             sandbox,
             cwd,
             stage: Stage::Silent,
+            conclusion: Conclusion::default(),
             tool: String::new(),
             creating: false,
             conversation: None,
@@ -246,7 +259,10 @@ impl Child {
         loop {
             tokio::select! {
                 biased;
-                () = self.stage.last_answer_timeout() => return Status::Early,
+                () = self.stage.last_answer_timeout() => {
+                    self.conclusion.expired = true;
+                    return Status::Early;
+                }
                 Ok(()) = self.policy.changed() => self.follow_mode(),
                 () = self.ctx.finish_asked(), if !self.stage.finishing() => {
                     question = None;
@@ -411,8 +427,7 @@ impl Child {
         let cwd = call_id
             .as_deref()
             .and_then(|id| self.commands.directory(id, &summary, &self.cwd));
-        let shown = cwd.as_deref().filter(|dir| *dir != self.cwd.as_path());
-        let why = text::question_reason(&self.title, tool, shown, reason.as_deref());
+        let why = text::question_reason(&self.title, tool, cwd.as_deref(), reason.as_deref());
         let key = if reads_outside.is_empty() {
             cwd.and_then(|dir| self.key(kind, risk, reason.as_deref(), &summary, dir))
         } else {
@@ -478,6 +493,9 @@ impl Child {
     /// exit codes.
     fn track(&mut self, event: &Event) {
         self.commands.track(event);
+        if matches!(self.stage, Stage::LastAnswer(_)) {
+            self.conclusion.track(event);
+        }
         match event {
             Event::AssistantMessage { text, .. } => {
                 if self.stage == Stage::Silent {

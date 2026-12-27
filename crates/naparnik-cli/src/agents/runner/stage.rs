@@ -3,11 +3,11 @@
 
 use std::time::Duration;
 
-use naparnik_core::protocol::Op;
+use naparnik_core::protocol::{Event, Op};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::super::{model_text, text};
-use super::{Child, Status, progress};
+use super::{Child, Status, Timeout, progress};
 
 /// One deadline for the entire concluding turn.
 const LAST_ANSWER_TIMEOUT: Duration = if cfg!(test) {
@@ -37,6 +37,53 @@ impl Stage {
         match self {
             Self::LastAnswer(deadline) => sleep_until(deadline).await,
             _ => std::future::pending().await,
+        }
+    }
+}
+
+/// The concluding turn can span several messages if the model keeps calling tools.
+#[derive(Default)]
+pub(super) struct Conclusion {
+    pub(super) expired: bool,
+    complete: bool,
+    streamed: String,
+}
+
+impl Conclusion {
+    pub(super) fn track(&mut self, event: &Event) {
+        match event {
+            Event::TextDelta { text } => {
+                self.complete = false;
+                self.streamed.push_str(text);
+            }
+            Event::AssistantMessage {
+                text,
+                tool_calls,
+                perhaps_cut,
+                ..
+            } => {
+                self.complete = tool_calls.is_empty() && !*perhaps_cut && !text.trim().is_empty();
+                self.streamed.clear();
+                if *perhaps_cut {
+                    self.streamed.push_str(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Called after shutdown so a final message already in the queue takes precedence.
+    pub(super) fn outcome(self, last: &mut String) -> Option<Timeout> {
+        if !self.expired || self.complete {
+            return None;
+        }
+        if !self.streamed.trim().is_empty() {
+            *last = self.streamed;
+            Some(Timeout::Cut)
+        } else if last.is_empty() {
+            Some(Timeout::Empty)
+        } else {
+            Some(Timeout::Previous)
         }
     }
 }
