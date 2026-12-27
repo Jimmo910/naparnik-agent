@@ -261,6 +261,27 @@ async fn a_stop_ends_the_whole_tree() {
     assert!(session.notices().is_empty(), "the model stopped it itself");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn the_background_job_outlives_the_shell_until_command_stop() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let session = Session::new();
+    let command = "$p = Start-Process powershell -NoNewWindow -PassThru \
+        -ArgumentList '-NoProfile','-Command','Start-Sleep 60'; $p.Id; exit 0";
+    session
+        .run(json!({"command": command, "background": true, "timeout_sec": 1}))
+        .await;
+    let pid = session.pid(1).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(session.background.status().is_some());
+    assert!(!is_gone(pid).unwrap());
+    let text = session.stop(1).await;
+    assert!(text.starts_with("exit code: none - stopped\n"), "{text}");
+    wait_until_gone(pid).await.unwrap();
+}
+
 /// Neither the timeout nor the end or the interrupt of the turn ends the command; the end of the
 /// session does.
 #[tokio::test]
@@ -298,6 +319,24 @@ fn the_end_of_the_runtime_ends_the_tree() {
         .build()
         .unwrap();
     runtime.block_on(wait_until_gone(pid)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_stopping_after_timeout_cannot_move_to_the_background() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let session = Session::new();
+    let command = "trap '' TERM; while :; do sleep 0.1; done";
+    let args = json!({"command": command, "timeout_sec": 1});
+    let (out, moved) = tokio::join!(session.run(args), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        session.background.move_current()
+    });
+    assert_eq!(moved, Moved::Asked);
+    assert_eq!(out.status, ToolOutcome::Timeout, "{}", out.text);
+    assert!(session.background.get(1).is_none());
 }
 
 /// Ctrl+B: the call answers at once, the command goes on past the timeout and the turn.

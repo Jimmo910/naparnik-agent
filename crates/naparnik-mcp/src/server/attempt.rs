@@ -1,8 +1,6 @@
 //! One attempt to connect: it has the startup timeout, and whoever gives it up earlier (a request whose
 //! own time is over, a user who stops it) leaves neither a child process nor a restart that did not count.
 
-use std::pin::pin;
-
 use rmcp::model::Tool;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, timeout_at};
@@ -44,7 +42,9 @@ impl Server {
         };
         let limit = self.config.startup_timeout;
         let over = sleep(limit).deadline();
-        let mut connect = pin!(self.connect(over));
+        // Keep the large connection future out of every caller up to the line dialogue.
+        // In a Windows debug build, reconnecting after `/mcp login` exhausted the main stack.
+        let mut connect = Box::pin(self.connect(over));
         let end = timeout_at(over, &mut connect).await;
         attempt.ended = true;
         // Asked while `connect` is still there: a request of the sign-in is no longer under way without it.

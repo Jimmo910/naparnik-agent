@@ -14,6 +14,9 @@ use naparnik_testkit::fixtures::{steer, typo_fix};
 use naparnik_testkit::{Expectation, MockResponse, MockServer, SseBuilder, split_every};
 use serde_json::json;
 
+#[path = "client/attachments.rs"]
+mod attachments;
+
 const FAKE_KEY: &str = "test-key-6d1f0c";
 const C: &str = "00000000-0000-4000-8000-000000000a01";
 

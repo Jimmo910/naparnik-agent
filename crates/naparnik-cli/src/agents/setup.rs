@@ -13,6 +13,7 @@ use naparnik_core::workmate::Catalog;
 
 use super::Agents;
 use super::host::{AgentHost, SandboxFor};
+use super::last_budget::LastBudget;
 use super::store::Store;
 use crate::context::Context;
 use crate::session::{self, Setup};
@@ -32,7 +33,7 @@ pub(crate) fn setup(
     if !options.non_interactive {
         let settings = &ctx.config.settings;
         let host = AgentHost {
-            backend: backend.clone(),
+            backend: Arc::new(LastBudget::new(backend.clone())),
             conversation: session::conversation_params(ctx, onec),
             onec_roots: onec.detection.roots().to_vec(),
             rules: Arc::clone(rules),

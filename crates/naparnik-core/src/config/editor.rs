@@ -10,7 +10,7 @@ use toml_edit::{Array, Value};
 
 use super::{
     DEFAULT_REPLY_LANGUAGE, Notify, ReplyLanguage, Settings, SettingsLayer, StatusPart,
-    StatusParts, ThemeName, project, save_setting,
+    StatusParts, ThemeName, persist, project,
 };
 
 mod text;
@@ -179,9 +179,8 @@ impl Setting {
         choices.into_iter().nth(next)
     }
 
-    /// The TOML value of `value`; `None`: not a value of this setting. `parts`: the status parts
-    /// in force, for a switch of one of them.
-    fn value(self, value: &str, mut parts: Vec<StatusPart>) -> Option<Value> {
+    /// A validated value for the setting or the individual status switch.
+    fn value(self, value: &str) -> Option<Value> {
         match self.kind {
             Kind::Theme => ThemeName::parse(value).map(|t| t.name().into()),
             Kind::Notify => self
@@ -189,15 +188,7 @@ impl Setting {
                 .iter()
                 .any(|c| c == value)
                 .then(|| value.into()),
-            Kind::Bool => value.parse::<bool>().ok().map(Value::from),
-            Kind::Part(part) => {
-                parts.retain(|&p| p != part);
-                if value.parse::<bool>().ok()? {
-                    parts.push(part);
-                }
-                let names = StatusPart::ALL.into_iter().filter(|p| parts.contains(p));
-                Some(Value::Array(names.map(StatusPart::name).collect::<Array>()))
-            }
+            Kind::Bool | Kind::Part(_) => value.parse::<bool>().ok().map(Value::from),
             Kind::Language => {
                 let language = ReplyLanguage::parse(value).ok()?;
                 Some(language_name(&language).into())
@@ -262,14 +253,81 @@ impl Layers {
             (setting.default_value(), text::DEFAULT)
         }
     }
+}
 
-    /// The status parts of the user's file.
-    fn parts(&self) -> Vec<StatusPart> {
-        let on = |part| {
-            let one = setting("tui", "status", Kind::Part(part), false);
-            one.read(&self.user).is_none_or(|v| v == "true")
-        };
-        StatusPart::ALL.into_iter().filter(|&p| on(p)).collect()
+/// As in the loader, a missing or invalid list means all parts.
+fn switch_part(old: Option<&mut Value>, part: StatusPart, on: bool) -> Option<Value> {
+    let names = StatusPart::ALL.map(StatusPart::name);
+    let name = part.name();
+    let Some(parts) = old.and_then(Value::as_array_mut) else {
+        let defaults = names.into_iter().filter(|&n| on || n != name);
+        return Some(Value::Array(defaults.collect()));
+    };
+    let mut restore_defaults = false;
+    for i in (0..parts.len()).rev() {
+        let item = parts.get(i).and_then(Value::as_str);
+        let unknown = item.is_none_or(|n| !names.contains(&n));
+        if unknown || (!on && item == Some(name)) {
+            restore_defaults |= unknown;
+            remove_part(parts, i);
+        }
+    }
+    for n in names {
+        let add = if n == name { on } else { restore_defaults };
+        if add && !parts.iter().any(|item| item.as_str() == Some(n)) {
+            append_part(parts, n);
+        }
+    }
+    None
+}
+
+fn append_part(parts: &mut Array, name: &str) {
+    let last = parts.get(parts.len().saturating_sub(1));
+    let indent = last.and_then(|item| item.decor().prefix()?.as_str()?.rsplit_once('\n'));
+    let Some((_, indent)) = indent else {
+        parts.push(name);
+        return;
+    };
+    let mut entry = Value::from(name);
+    let tail = parts.trailing().as_str().unwrap_or_default();
+    if let Some((line, rest)) = tail.split_once('\n') {
+        entry.decor_mut().set_prefix(format!("{line}\n{indent}"));
+        parts.set_trailing(format!("\n{rest}"));
+    } else {
+        entry.decor_mut().set_prefix(format!("\n{indent}"));
+    }
+    parts.push_formatted(entry);
+}
+
+/// A comment after a comma belongs to the following value in toml_edit.
+fn remove_part(parts: &mut Array, index: usize) {
+    let item = parts.remove(index);
+    if parts.is_empty() {
+        parts.set_trailing_comma(false);
+    }
+    let decor = item.decor();
+    let mut comments = String::new();
+    for raw in [decor.prefix(), decor.suffix()].into_iter().flatten() {
+        if let Some(s) = raw.as_str().filter(|s| s.contains('#')) {
+            comments.push_str(s.trim_end());
+            comments.push('\n');
+        }
+    }
+    if comments.is_empty() {
+        return;
+    }
+    if let Some(next) = parts.get_mut(index) {
+        let prefix = next
+            .decor()
+            .prefix()
+            .and_then(|p| p.as_str())
+            .unwrap_or_default();
+        comments.push_str(prefix.strip_prefix('\n').unwrap_or(prefix));
+        next.decor_mut().set_prefix(comments);
+    } else {
+        let tail = parts.trailing().as_str().unwrap_or_default();
+        comments.push_str(tail.strip_prefix('\n').unwrap_or(tail));
+        parts.set_trailing(comments);
     }
 }
 
@@ -304,10 +362,15 @@ pub fn config_set(files: ConfigFiles<'_>, name: &str, value: &str) -> Result<Str
         });
     };
     let new = setting
-        .value(value, Layers::read(files).parts())
+        .value(value)
         .ok_or_else(|| format!("{} {name}. {}", text::BAD_VALUE, setting.expected()))?;
-    save_setting(files.user, setting.table, setting.key, new)
-        .map_err(|e| format!("{} {e}", text::NOT_SAVED))?;
+    persist::edit_setting(files.user, setting.table, setting.key, |old| {
+        match (setting.kind, new.as_bool()) {
+            (Kind::Part(part), Some(on)) => switch_part(old, part, on),
+            _ => Some(new),
+        }
+    })
+    .map_err(|e| format!("{} {e}", text::NOT_SAVED))?;
     let mut line = format!(
         "{} {name} = {value} ({})",
         text::SAVED,

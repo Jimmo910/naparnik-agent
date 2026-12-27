@@ -117,6 +117,57 @@ fn a_change_keeps_the_comments() {
 }
 
 #[test]
+fn a_status_switch_keeps_the_other_lines_and_comments() {
+    let original = "[tui]\nstatus = [\n    # first\n    \"mode\", # keep\n    \"week\",\n    'loops',\n] # parts\n";
+    let dir = Dir::new(original);
+    config_set(dir.files(), "tui.status.week", "false").unwrap();
+    assert_eq!(dir.text(), original.replace("    \"week\",\n", ""));
+    config_set(dir.files(), "tui.status.week", "true").unwrap();
+    let saved = dir.text();
+    assert!(saved.contains("    # first\n    \"mode\", # keep\n    'loops',\n"));
+    assert!(saved.ends_with("] # parts\n"));
+    assert_eq!(
+        dir.line("tui.status.week"),
+        "tui.status.week = true (файл пользователя)"
+    );
+    config_set(dir.files(), "tui.status.week", "true").unwrap();
+    assert_eq!(dir.text(), saved);
+}
+
+#[test]
+fn a_status_switch_keeps_the_last_comment_and_an_empty_list_is_valid() {
+    let dir = Dir::new("[tui]\nstatus = [\n    \"mode\", # mode\n]\n");
+    config_set(dir.files(), "tui.status.week", "true").unwrap();
+    assert_eq!(
+        dir.text(),
+        "[tui]\nstatus = [\n    \"mode\", # mode\n    \"week\",\n]\n"
+    );
+    for name in ["tui.status.week", "tui.status.mode"] {
+        config_set(dir.files(), name, "false").unwrap();
+    }
+    let layer = SettingsLayer::from_file(&dir.user).unwrap().unwrap();
+    assert!(layer.tui.unwrap().status.unwrap().is_empty());
+    assert!(dir.text().contains("# mode"));
+}
+
+#[test]
+fn concurrent_status_switches_edit_the_same_list() {
+    let dir = Dir::new("[tui]\nstatus = [\"mode\", \"week\", \"context\"]\n");
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let (start, dir) = (&start, &dir);
+        for name in ["tui.status.week", "tui.status.context"] {
+            scope.spawn(move || {
+                start.wait();
+                config_set(dir.files(), name, "false").unwrap();
+            });
+        }
+    });
+    let layer = SettingsLayer::from_file(&dir.user).unwrap().unwrap();
+    assert_eq!(layer.tui.unwrap().status.unwrap(), ["mode"]);
+}
+
+#[test]
 fn a_forbidden_or_wrong_change_writes_nothing() {
     let dir = Dir::new("# mine\n");
     for (name, value) in [
@@ -205,9 +256,7 @@ fn the_defaults_are_those_of_the_settings() {
     let dir = Dir::new("");
     for setting in all() {
         let value = setting.default_value();
-        let parts = StatusPart::ALL.to_vec();
-        let new = setting.value(&value, parts).unwrap();
-        save_setting(&dir.user, setting.table, setting.key, new).unwrap();
+        config_set(dir.files(), &setting.name(), &value).unwrap();
     }
     let layer = SettingsLayer::from_file(&dir.user).unwrap().unwrap();
     layer.apply_to(&mut settings);

@@ -3,7 +3,7 @@
 
 use naparnik_core::protocol::{AgentQuestion, ApprovalKind};
 
-use super::{ApprovalPrompt, Choice};
+use super::{ApprovalPrompt, Choice, PreviewKind};
 use crate::text;
 
 impl Choice {
@@ -23,6 +23,9 @@ impl ApprovalPrompt {
     /// The same dialog with the choices of a question about an agent.
     #[must_use]
     pub fn about_agent(mut self, agent: Option<AgentQuestion>) -> Self {
+        if matches!(agent, Some(AgentQuestion::Start { .. })) {
+            self.preview_kind = PreviewKind::AgentTask;
+        }
         self.agent = agent;
         self
     }

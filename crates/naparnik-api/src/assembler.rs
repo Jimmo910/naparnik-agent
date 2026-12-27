@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::AttachmentRef;
 use crate::diagnostics::Diagnostics;
 use crate::error::{ApiError, render_error_value};
 use crate::packet::{Packet, PacketContent, PacketView, ToolCallChunk, Usage};
@@ -58,10 +59,14 @@ pub struct AssistantMessage {
 }
 
 /// Who sent the echoed message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
 pub enum EchoRole {
     User,
+    #[serde(rename = "user")]
+    UserWithAttachments {
+        attachments: Vec<AttachmentRef>,
+    },
     Tool,
 }
 
@@ -74,6 +79,7 @@ pub enum StreamEvent {
     Echo {
         uuid: String,
         parent_uuid: Option<String>,
+        #[serde(flatten)]
         role: EchoRole,
         tool_call_id: Option<String>,
         status: Option<String>,
@@ -124,6 +130,19 @@ pub enum StreamEvent {
         error_type: Option<String>,
         message: String,
     },
+}
+
+impl StreamEvent {
+    /// Only the references confirmed by the service in a user echo.
+    pub fn attachments(&self) -> Option<&[AttachmentRef]> {
+        match self {
+            Self::Echo {
+                role: EchoRole::UserWithAttachments { attachments },
+                ..
+            } => Some(attachments),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -226,6 +245,28 @@ impl MessageAssembler {
         events
     }
 
+    fn user_echo(
+        &mut self,
+        uuid: &str,
+        parent_uuid: Option<&str>,
+        attachments: Option<&[AttachmentRef]>,
+    ) -> StreamEvent {
+        self.last_echo_uuid = Some(uuid.to_owned());
+        self.last_saved_uuid = Some(uuid.to_owned());
+        StreamEvent::Echo {
+            uuid: uuid.to_owned(),
+            parent_uuid: parent_uuid.map(str::to_owned),
+            role: match attachments {
+                Some(files) => EchoRole::UserWithAttachments {
+                    attachments: files.to_vec(),
+                },
+                None => EchoRole::User,
+            },
+            tool_call_id: None,
+            status: None,
+        }
+    }
+
     fn message_events(&mut self, packet: &Packet) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         match packet.view() {
@@ -239,17 +280,11 @@ impl MessageAssembler {
                     name: name.map(str::to_owned),
                 });
             }
-            PacketView::UserEcho { uuid, parent_uuid } => {
-                self.last_echo_uuid = Some(uuid.to_owned());
-                self.last_saved_uuid = Some(uuid.to_owned());
-                events.push(StreamEvent::Echo {
-                    uuid: uuid.to_owned(),
-                    parent_uuid: parent_uuid.map(str::to_owned),
-                    role: EchoRole::User,
-                    tool_call_id: None,
-                    status: None,
-                });
-            }
+            PacketView::UserEcho {
+                uuid,
+                parent_uuid,
+                attachments,
+            } => events.push(self.user_echo(uuid, parent_uuid, attachments)),
             PacketView::Tool {
                 uuid,
                 parent_uuid,
