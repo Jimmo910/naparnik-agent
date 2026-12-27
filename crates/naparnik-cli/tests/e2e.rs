@@ -20,6 +20,8 @@ const CONV: &str = "11111111-2222-3333-4444-555555555555";
 const TZ_PLUS7: &str = "<+07>-7";
 const VALIDATE: &str = "mcp__syntax-checker__validate";
 
+#[path = "e2e/attachments.rs"]
+mod attachments;
 #[path = "e2e/cut_output.rs"]
 mod cut_output;
 #[path = "e2e/cut_stream.rs"]

@@ -100,15 +100,15 @@ fn a_paste_names_nothing_and_what_is_typed_beside_it_does() {
         ops(&fx),
         ["typed: why? \n", &format!("message: why? {LOG}")]
     );
-    let about_pictures = |e: &AppEffect| matches!(e, AppEffect::Host(HostRequest::Pictures(_)));
+    let about_pictures =
+        |e: &AppEffect| matches!(e, AppEffect::Host(HostRequest::FilesForMessage(_)));
     assert!(!fx.iter().any(about_pictures), "{fx:?}");
 
     paste(&mut app, LOG);
     write(&mut app, " @srv:memo://a @shot.png");
     let fx = enter(&mut app);
     assert_eq!(ops(&fx)[0], "typed: \n @srv:memo://a @shot.png");
-    let shot = HostRequest::Pictures(vec!["shot.png".into()]);
-    assert!(fx.contains(&AppEffect::Host(shot)), "{fx:?}");
+    assert!(!fx.iter().any(about_pictures), "{fx:?}");
 
     // Without a paste, and with one that names nothing, there is nothing to tell.
     write(&mut app, "see @srv:memo://a ");

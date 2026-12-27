@@ -82,6 +82,7 @@ pub enum Source {
 pub struct Session {
     pub handle: EngineHandle,
     pub client: Arc<Client>,
+    pub uploads: Arc<tokio::sync::Mutex<crate::attachments::Uploads>>,
     /// Names of the client tools offered to the model from the start.
     pub tools: Vec<String>,
     pub session_id: String,
@@ -443,7 +444,7 @@ pub async fn start(
     let starting = mcp.begin(ctx, setup.non_interactive);
     let settings = &ctx.config.settings;
     let root = ctx.config.project_root.clone();
-    let (client, key_warnings) = session_client(ctx, starting.is_ok())?;
+    let (client, consent, key_warnings) = session_client(ctx, starting.is_ok())?;
     let background = background_of(&source);
     let mut opened = open_journal(ctx, source);
     opened.warnings.extend(key_warnings);
@@ -503,6 +504,7 @@ pub async fn start(
     config.budget = settings.budget;
     config.ignore_budget = setup.ignore_budget;
     config.prefetch_budget = setup.prefetch_budget;
+    let uploads = crate::attachments::Uploads::new(consent, opened.resume.as_ref());
     let resumed_conversation = opened.install_journal(&mut config);
     config.start_warnings = opened.warnings;
     config.sandbox = Arc::clone(&sandbox);
@@ -519,6 +521,7 @@ pub async fn start(
         consent: consent::ConsentStatus::new(&handle, ctx, sandbox.is_isolating()),
         handle,
         client,
+        uploads: Arc::new(tokio::sync::Mutex::new(uploads)),
         tools,
         session_id: opened.session_id,
         journal_path: opened.path,
@@ -544,13 +547,23 @@ pub async fn start(
 }
 
 /// Resuming may keep the TUI active; send key-file warnings through the engine, not stderr.
-fn session_client(ctx: &Context, reusing: bool) -> anyhow::Result<(Arc<Client>, Vec<String>)> {
-    if !reusing {
-        return Ok((Arc::new(ctx.client()?), Vec::new()));
-    }
-    let mut found = find_key(&ctx.config.settings, &ctx.dirs, &ctx.env())?;
-    let warnings = std::mem::take(&mut found.warnings);
-    Ok((Arc::new(ctx.client_with(found)?), warnings))
+fn session_client(
+    ctx: &Context,
+    reusing: bool,
+) -> anyhow::Result<(
+    Arc<Client>,
+    naparnik_core::config::attachment_consent::Consent,
+    Vec<String>,
+)> {
+    let (found, warnings) = if reusing {
+        let mut found = find_key(&ctx.config.settings, &ctx.dirs, &ctx.env())?;
+        let warnings = std::mem::take(&mut found.warnings);
+        (found, warnings)
+    } else {
+        (ctx.key()?, Vec::new())
+    };
+    let (client, consent) = crate::attachments::client_with_consent(ctx, found)?;
+    Ok((Arc::new(client), consent, warnings))
 }
 
 /// Return a short, single-line notice, even for a multiline command.

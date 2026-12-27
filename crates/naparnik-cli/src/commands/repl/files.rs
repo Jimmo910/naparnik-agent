@@ -1,0 +1,346 @@
+//! The line dialog has no key events. Require a fresh code on a terminal:
+//! neither a pipe, typeahead, a marked paste nor a generic "yes" is an answer.
+
+use std::io::{self, IsTerminal as _, Write as _};
+
+use naparnik_core::protocol::{Event, Op};
+use naparnik_core::session::new_session_id;
+use naparnik_core::slash::{Command, FileCommand, files, parse_with};
+use tokio::sync::Mutex;
+
+use super::{Read, Repl, Terminal};
+use crate::attachments::text;
+
+struct PasteGuard;
+
+impl Drop for PasteGuard {
+    fn drop(&mut self) {
+        let _ = std::io::stdout().write_all(b"\x1b[?2004l");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Uploads in a turn are sequential. The index distinguishes equal file names.
+#[derive(Default)]
+pub(super) struct Progress {
+    last: Option<(usize, u64, bool)>,
+}
+
+impl Progress {
+    fn update(&mut self, event: &Event) -> Option<String> {
+        let Event::AttachmentProgress {
+            index,
+            sent,
+            size_bytes,
+            processing,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let tenth = sent
+            .saturating_mul(10)
+            .checked_div(*size_bytes)
+            .unwrap_or(0)
+            .min(10);
+        let current = (*index, tenth, *processing);
+        if self.last.replace(current) == Some(current) {
+            return None;
+        }
+        files::text::progress(event)
+    }
+}
+
+struct FilePrompts<'a> {
+    term: &'a mut Terminal,
+    eof: &'a mut bool,
+    status: io::Result<()>,
+    interactive: bool,
+}
+
+impl<'a> FilePrompts<'a> {
+    fn new(term: &'a mut Terminal, eof: &'a mut bool) -> Self {
+        Self {
+            interactive: term.lines.drop_typeahead && io::stdout().is_terminal(),
+            term,
+            eof,
+            status: Ok(()),
+        }
+    }
+
+    // The dialogue checks for a saved stdin error on exit, just as for /rewind.
+    fn line(&mut self, read: Read) -> Option<String> {
+        match read {
+            Read::Line(line) => Some(line),
+            Read::Eof => {
+                *self.eof = true;
+                None
+            }
+            Read::Interrupted | Read::Due => {
+                println!();
+                None
+            }
+        }
+    }
+
+    // The shared callback takes only a yes or no. Refuse first, then propagate
+    // the original prompt error as soon as the operation returns.
+    async fn confirm(&mut self, question: &str, read: bool) -> bool {
+        if self.status.is_err() || *self.eof {
+            return false;
+        }
+        match self.choice(question, read).await {
+            Ok(allow) => allow,
+            Err(error) => {
+                self.status = Err(error);
+                false
+            }
+        }
+    }
+
+    async fn choice(&mut self, question: &str, read: bool) -> io::Result<bool> {
+        if !self.interactive {
+            if !read {
+                writeln!(io::stdout(), "{question}")?;
+            }
+            eprintln!("{}", text::TERMINAL);
+            return Ok(false);
+        }
+        let id = new_session_id();
+        let code = &id[id.len() - 4..];
+        let prompt = text::confirm(question, code);
+        let _paste = PasteGuard;
+        let read = self.term.ask(&prompt).await?;
+        Ok(self.line(read).as_deref() == Some(code))
+    }
+}
+
+impl Repl {
+    pub(super) async fn send_message(&mut self, text: String) -> anyhow::Result<()> {
+        self.send(Op::UserInput { text })?;
+        self.wait_for_answer().await
+    }
+
+    async fn wait_for_answer(&mut self) -> anyhow::Result<()> {
+        self.wait(|e| {
+            matches!(
+                e,
+                Event::TurnCompleted { .. } | Event::TurnInterrupted | Event::Error { .. }
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    pub(super) async fn file_command(&mut self, mut command: FileCommand) -> io::Result<()> {
+        let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
+        if command == FileCommand::Pick {
+            let prompt = format!("{} > ", files::text::ASK_PATH);
+            let read = prompts.term.read_line(&prompt).await?;
+            let Some(path) = prompts.line(read) else {
+                return Ok(());
+            };
+            command = FileCommand::attach(&path);
+        }
+        // A line terminal cannot distinguish a typed /attach from a multiline paste.
+        // Confirm the selection before opening the file, even with saved storage consent.
+        if prompts.term.lines.drop_typeahead {
+            let question = match &command {
+                FileCommand::Add(path) => Some(files::text::offer(
+                    &crate::attachments::path::display_name(path),
+                )),
+                FileCommand::Clipboard => Some(text::CLIPBOARD.to_owned()),
+                _ => None,
+            };
+            if let Some(body) = question
+                && !prompts.choice(&body, true).await?
+            {
+                println!("{}", self.session.uploads.lock().await.summary());
+                return Ok(());
+            }
+        }
+        self.apply_file_command(command).await
+    }
+
+    async fn apply_file_command(&mut self, command: FileCommand) -> io::Result<()> {
+        let mut uploads = self.session.uploads.lock().await;
+        let policy = self.session.handle.policy.borrow().clone();
+        let prompts = Mutex::new(FilePrompts::new(&mut self.term, &mut self.eof));
+        let answers = &prompts;
+        let list = command == FileCommand::List;
+        let result = uploads
+            .command(command, &self.ctx.cwd, &policy, |body: String| async move {
+                answers.lock().await.confirm(&body, true).await
+            })
+            .await;
+        prompts.into_inner().status?;
+        match result {
+            Ok(Some(report)) => println!("{report}"),
+            Ok(None) => {}
+            Err(error) => eprintln!("{error}"),
+        }
+        if !list {
+            println!("{}", uploads.summary());
+        }
+        Ok(())
+    }
+
+    /// Only an input from the main prompt takes the current draft, never loop
+    /// tasks, queued messages or a slash command's expansion.
+    pub(super) async fn file_input(&mut self, input: &str) -> anyhow::Result<bool> {
+        let command = parse_with(input, &self.session.workmate);
+        if matches!(command, Some(Command::New)) {
+            self.session.uploads.lock().await.clear();
+        }
+        if input.starts_with('!')
+            || command.is_some()
+            || self.session.uploads.lock().await.is_empty()
+        {
+            return Ok(false);
+        }
+        self.send_files(input.trim()).await?;
+        Ok(true)
+    }
+
+    async fn send_files(&mut self, input: &str) -> anyhow::Result<()> {
+        let mut uploads = self.session.uploads.lock().await;
+        let policy = self.session.handle.policy.borrow().clone();
+        uploads.keep_question(input);
+        let prompts = Mutex::new(FilePrompts::new(&mut self.term, &mut self.eof));
+        let answers = &prompts;
+        let prepared = uploads
+            .prepare(input.to_owned(), &policy, |body: String| async move {
+                answers.lock().await.confirm(&body, false).await
+            })
+            .await;
+        prompts.into_inner().status?;
+        let sender = self.session.handle.attachment_sender();
+        let result = prepared.and_then(|draft| uploads.send(&sender, draft, None));
+        if let Err(error) = result {
+            eprintln!("{error}");
+            println!("{}", uploads.summary());
+            return Ok(());
+        }
+        drop(uploads);
+        self.wait_for_answer().await
+    }
+
+    pub(super) fn file_in_turn(&mut self, input: &str) -> bool {
+        if input == "\x1b" {
+            let _ = self.session.handle.ops.send(Op::Interrupt);
+            return true;
+        }
+        let command = parse_with(input, &self.session.workmate);
+        if matches!(command, Some(Command::Files(_))) {
+            eprintln!("{}", files::text::BUSY);
+            return true;
+        }
+        if command.is_none()
+            && !input.starts_with('!')
+            && let Ok(mut uploads) = self.session.uploads.try_lock()
+            && !uploads.is_empty()
+        {
+            uploads.keep_question(input);
+            eprintln!("{}", files::text::BUSY);
+            println!("{}", uploads.summary());
+            return true;
+        }
+        false
+    }
+
+    pub(super) async fn file_event(
+        &mut self,
+        event: &Event,
+        progress: &mut Progress,
+    ) -> anyhow::Result<()> {
+        if let Some(progress) = progress.update(event) {
+            self.renderer.close_line()?;
+            eprintln!("{progress}");
+        }
+        match event {
+            Event::UserMessage { attachments, .. } if !attachments.is_empty() => {
+                self.renderer.close_line()?;
+                let mut uploads = self.session.uploads.lock().await;
+                uploads.delivered(attachments);
+                for (i, file) in attachments.iter().enumerate() {
+                    println!("{}", files::text::mark(i, &file.filename, file.size_bytes));
+                }
+            }
+            Event::TurnCompleted { .. } | Event::TurnInterrupted | Event::Error { .. } => {
+                let mut uploads = self.session.uploads.lock().await;
+                if let Some(question) = uploads.recover(&self.session.handle.attachment_sender()) {
+                    uploads.keep_question(&question);
+                    self.renderer.close_line()?;
+                    println!("{}", uploads.summary());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{IdlePresses, Lines};
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_reads_decline_both_file_questions_and_preserve_the_error() -> io::Result<()> {
+        for outside in [false, true] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut term = Terminal {
+                lines: Lines::new(rx, true),
+                interrupts: crate::signals::Interrupts::new()?,
+                presses: IdlePresses::new(),
+                typed: String::new(),
+                paste_open: false,
+            };
+            tx.send(Err(io::ErrorKind::ConnectionReset.into())).unwrap();
+            tx.send(Ok("yes".into())).unwrap();
+            let mut eof = false;
+            let mut prompts = FilePrompts::new(&mut term, &mut eof);
+            prompts.interactive = true;
+            assert!(!prompts.confirm("question", outside).await);
+            assert!(*prompts.eof);
+            assert_eq!(
+                prompts.term.lines.check().unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_reports_each_tenth_and_processing_once_per_file() {
+        let mut progress = Progress::default();
+        for index in 1..=2 {
+            for sent in 0..=100 {
+                for repeat in [false, true] {
+                    let event = Event::AttachmentProgress {
+                        filename: "a.pdf".into(),
+                        index,
+                        total: 2,
+                        sent,
+                        size_bytes: 100,
+                        processing: false,
+                    };
+                    assert_eq!(
+                        progress.update(&event).is_some(),
+                        sent.is_multiple_of(10) && !repeat
+                    );
+                }
+            }
+            let event = Event::AttachmentProgress {
+                filename: "a.pdf".into(),
+                index,
+                total: 2,
+                sent: 100,
+                size_bytes: 100,
+                processing: true,
+            };
+            assert!(progress.update(&event).is_some());
+            assert!(progress.update(&event).is_none());
+        }
+    }
+}

@@ -110,6 +110,10 @@ impl App {
         self.loops.scheduler.status_text(self.loops.now?)
     }
 
+    pub(super) fn between_turns(&self) -> bool {
+        !self.is_occupied() && !self.loops.awaiting && !self.loops.compacting
+    }
+
     pub(super) fn has_goal(&self) -> bool {
         self.loops.scheduler.has_goal()
     }

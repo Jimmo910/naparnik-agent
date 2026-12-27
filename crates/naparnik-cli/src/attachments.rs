@@ -1,5 +1,11 @@
 //! A private draft for one message. Call only in response to an explicit user action.
-//! No command or model tool constructs it.
+//! No model tool constructs it.
+
+mod flow;
+pub(crate) mod path;
+pub(crate) mod text;
+
+pub use flow::Uploads;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -44,7 +50,7 @@ pub fn upload_reader(
     move |policy| file.reader(policy, &consent).map_err(|e| e.to_string())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Draft {
     files: Vec<Arc<CheckedAttachment>>,
 }
