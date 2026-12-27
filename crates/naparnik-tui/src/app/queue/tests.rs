@@ -131,19 +131,36 @@ fn up_brings_back_the_newest_message_only_into_an_empty_field() {
 }
 
 #[test]
+fn mode_changes_during_the_turn_without_entering_the_queue() {
+    let (mut app, queue) = busy();
+    let mode = PermissionMode::Plan;
+    assert_eq!(ops(&enter(&mut app, "/mode plan")), [Op::SetMode { mode }]);
+    assert_eq!(app.status.mode, mode);
+    assert!(queue.snapshot().is_empty());
+
+    assert!(ops(&enter(&mut app, "/mode")).is_empty());
+    assert!(queue.snapshot().is_empty());
+    enter(&mut app, "/status");
+    let mode = PermissionMode::FullAuto;
+    let sent = ops(&enter(&mut app, "/mode full-auto"));
+    assert_eq!(sent, [Op::SetMode { mode }]);
+    assert_eq!(queue.snapshot(), [Queued::Command("/status".into())]);
+}
+
+#[test]
 fn what_is_left_goes_after_the_turn_in_order() {
     let (mut app, queue) = busy();
-    for text in ["раз", "два", "/mode plan", "три"] {
+    for text in ["раз", "два", "/compact", "три"] {
         assert!(ops(&enter(&mut app, text)).is_empty(), "{text}");
     }
     assert_eq!(ops(&event(&mut app, completed())), [input("раз\n\nдва")]);
     // The rest waits for that turn.
     assert_eq!(queue.snapshot().len(), 2);
     begin(&mut app, "раз\n\nдва");
-    let mode = Op::SetMode {
-        mode: PermissionMode::Plan,
+    let compact = Op::Compact {
+        instruction: String::new(),
     };
-    assert_eq!(ops(&event(&mut app, completed())), [mode, input("три")]);
+    assert_eq!(ops(&event(&mut app, completed())), [compact, input("три")]);
     assert!(queue.snapshot().is_empty());
 }
 
