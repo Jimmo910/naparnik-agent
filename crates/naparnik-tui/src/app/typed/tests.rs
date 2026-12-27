@@ -252,6 +252,60 @@ fn a_paste_trimmed_in_the_external_editor_is_still_pasted() {
 }
 
 #[test]
+fn each_loop_repeats_with_the_words_of_its_own_command() {
+    let defaults = LoopLimits::default();
+    for max_loops in [1, defaults.max_loops] {
+        let mut app = app();
+        let limits = LoopLimits {
+            max_loops,
+            ..defaults
+        };
+        app.set_loops(limits, 97, LoopPace::new());
+        write(&mut app, "/loop 1m look ");
+        paste(&mut app, "@srv:memo://a");
+        let first = ops(&enter(&mut app));
+        assert_eq!(
+            first,
+            ["typed: /loop 1m look \n", "message: look @srv:memo://a"]
+        );
+        end_of_turn(&mut app, Event::TurnStarted);
+        end_of_turn(&mut app, completed());
+
+        write(&mut app, "/loop 2m look @srv:memo://a ");
+        let second = ops(&enter(&mut app));
+        if max_loops == 1 {
+            assert!(second.is_empty());
+        } else {
+            assert_eq!(second, ["message: look @srv:memo://a"]);
+            end_of_turn(&mut app, Event::TurnStarted);
+            end_of_turn(&mut app, completed());
+        }
+        let tick = AppInput::Tick(Instant::now() + Duration::from_secs(61));
+        assert_eq!(ops(&app.handle(tick)), first);
+    }
+}
+
+#[test]
+fn a_goal_and_a_loop_keep_separate_words() {
+    let mut app = app();
+    app.set_loops(LoopLimits::default(), 97, LoopPace::new());
+    write(&mut app, "/loop 1m look @srv:memo://a ");
+    let first = ops(&enter(&mut app));
+    assert_eq!(first, ["message: look @srv:memo://a"]);
+    end_of_turn(&mut app, Event::TurnStarted);
+    end_of_turn(&mut app, completed());
+    write(&mut app, "/goal look ");
+    paste(&mut app, "@srv:memo://a");
+    assert_eq!(ops(&enter(&mut app))[0], "typed: /goal look \n");
+    end_of_turn(&mut app, Event::TurnStarted);
+    end_of_turn(&mut app, completed());
+    write(&mut app, "/goal stop");
+    enter(&mut app);
+    let tick = AppInput::Tick(Instant::now() + Duration::from_secs(61));
+    assert_eq!(ops(&app.handle(tick)), first);
+}
+
+#[test]
 fn the_text_of_a_command_and_of_a_loop_is_told_from_a_paste_too() {
     let mut app = app();
     write(&mut app, "/btw @srv:b ");
