@@ -1,5 +1,18 @@
-//! Ctrl+C as a stream: once created, every press is delivered (none is lost between two waits)
-//! and the process is no longer killed by it.
+//! Interrupts and termination of a session.
+
+use std::time::Duration;
+
+use naparnik_core::protocol::Op;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Before process exit, let the engine drop the running tool and its process guard.
+/// A slow service must not hold up exit indefinitely while the engine closes pending calls.
+pub async fn stop_engine(ops: &UnboundedSender<Op>) {
+    let _ = ops.send(Op::Shutdown);
+    let _ = tokio::time::timeout(STOP_TIMEOUT, ops.closed()).await;
+}
 
 /// Presses of Ctrl+C (SIGINT on Unix, CTRL_C_EVENT on Windows).
 pub struct Interrupts {
@@ -44,19 +57,52 @@ pub async fn pressed(since: Option<Interrupts>) {
     }
 }
 
-/// Waits for SIGTERM or SIGHUP and gives the exit code a shell shows for it; elsewhere never returns.
-pub async fn terminated() -> i32 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let kinds = [SignalKind::terminate(), SignalKind::hangup()];
-        if let [Ok(mut terminate), Ok(mut hangup)] = kinds.map(signal) {
-            let kind = tokio::select! {
-                _ = terminate.recv() => SignalKind::terminate(),
-                _ = hangup.recv() => SignalKind::hangup(),
-            };
-            return 128 + kind.as_raw_value();
+/// An ignored signal stays ignored across exec, a caught one goes back to the default.
+/// Ask a child before installing a handler: the shell signals only itself. Listen only
+/// if that signal actually ended it, so even a failed probe cannot undo `nohup`.
+#[cfg(unix)]
+fn listen(kind: tokio::signal::unix::SignalKind, probe: &str) -> impl Future<Output = i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+
+    let number = kind.as_raw_value();
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", probe])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let listener = if status.is_ok_and(|status| status.signal() == Some(number)) {
+        tokio::signal::unix::signal(kind).ok()
+    } else {
+        None
+    };
+    async move {
+        if let Some(mut signal) = listener
+            && signal.recv().await.is_some()
+        {
+            return 128 + number;
+        }
+        std::future::pending().await
+    }
+}
+
+/// Subscribe now, before the caller can block on output. Each signal is independent.
+#[cfg(unix)]
+pub fn terminated() -> impl Future<Output = i32> {
+    use tokio::signal::unix::SignalKind;
+    let term = listen(SignalKind::terminate(), "kill -TERM $$; exit 7");
+    let hup = listen(SignalKind::hangup(), "kill -HUP $$; exit 7");
+    async move {
+        tokio::select! {
+            code = term => code,
+            code = hup => code,
         }
     }
+}
+
+#[cfg(not(unix))]
+pub async fn terminated() -> i32 {
     std::future::pending().await
 }
