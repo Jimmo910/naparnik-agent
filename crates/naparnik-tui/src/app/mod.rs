@@ -209,6 +209,7 @@ pub struct App {
     tools: ToolActivity,
     plan: Option<Plan>,
     pub input: InputState,
+    files: pictures::Files,
     pub approval: Option<ApprovalPrompt>,
     /// The `/resume` list while it is open.
     pub resume: Option<ResumeList>,
@@ -277,6 +278,7 @@ impl App {
             tools: ToolActivity::default(),
             plan: None,
             input: input_field(options.width),
+            files: pictures::Files::default(),
             approval: None,
             resume: None,
             removing: Vec::new(),
@@ -361,6 +363,7 @@ impl App {
             AppInput::Engine(event) => {
                 let event = (self.reword)(event);
                 self.loops_event(&event);
+                self.file_event(&event, &mut fx);
                 naparnik_core::context_report::LastUsage::track(&mut self.context_usage, &event);
                 self.on_event(event.clone(), &mut fx);
                 self.queue_event(&event, &mut fx);
@@ -430,7 +433,7 @@ impl App {
         if self.dialog_key(key, at, burst, fx) {
             return;
         }
-        if !burst && self.handle_find_key(key) {
+        if self.file_key(key, burst, fx) || (!burst && self.handle_find_key(key)) {
             return;
         }
         if key.code != KeyCode::Esc {

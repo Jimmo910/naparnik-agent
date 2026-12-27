@@ -258,12 +258,13 @@ pub(crate) fn paste_too_large(mib: usize) -> String {
 }
 pub(crate) const PASTE_BUSY: &str =
     "Буфер обмена сейчас не читается: возможно, он занят другой программой. Вставьте ещё раз";
-/// After a picture was dropped on the window or named with `@`.
-pub(crate) const PICTURE_NOT_ACCEPTED: &str = "Сервис не принимает картинки: модель получит только \
-     путь к файлу. Опишите словами, что на картинке";
-/// After an empty paste.
-pub(crate) const PASTE_WITHOUT_TEXT: &str = "В буфере обмена нет текста. Если там картинка, \
-     вставить её нельзя: сервис картинки не принимает";
+pub(crate) const PASTE_WITHOUT_TEXT: &str =
+    "В буфере обмена нет текста. Для картинки выполните /attach --clipboard.";
+pub(crate) const FILE_KEYS: &str = "← → выбор · Enter подтвердить · Esc отмена";
+pub(crate) const FILE_MORE: &str = "PgDn далее · PgUp назад · Esc отмена";
+pub(crate) const FILE_WAIT: &str = "Проверяю вложения… Esc отменяет отправку.";
+pub(crate) const FILE_PATH: &str = "Введите путь к файлу. Tab дополнит имя, Enter прикрепит файл.";
+pub(crate) const FILE_TYPED: &str = "Наберите команду для вложений с клавиатуры.";
 
 /// "ещё N строк" with the right plural form.
 pub(crate) fn more_lines(n: usize) -> String {

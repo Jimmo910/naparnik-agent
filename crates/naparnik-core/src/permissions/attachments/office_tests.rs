@@ -35,6 +35,24 @@ fn archive(entries: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn other_packages_are_not_reported_as_damaged_documents() {
+    use super::{Reason, Refusal};
+
+    let check = |bytes: &[u8], reason| {
+        assert_eq!(
+            Format::detect("list.docx", bytes),
+            Err(Refusal::new("list.docx", reason))
+        );
+    };
+    check(&archive(&["index.xml"]), Reason::Mismatch);
+    let types = "[Content_Types].xml";
+    check(&archive(&[types, "ppt/presentation.xml"]), Reason::Mismatch);
+    let mut doc = archive(&[types, "word/document.xml"]);
+    doc.pop();
+    check(&doc, Reason::Damaged);
+}
+
+#[test]
 fn the_package_parts_distinguish_word_and_excel() {
     let types = "[Content_Types].xml";
     let word = "word/document.xml";

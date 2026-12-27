@@ -14,6 +14,9 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::text;
 
+mod picture;
+pub(crate) use picture::picture;
+
 /// A program that has not taken the text by then is killed.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Longer texts are cut or dropped by terminals (the limit of xterm and others for a sequence is

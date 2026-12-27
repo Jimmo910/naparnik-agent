@@ -576,6 +576,14 @@ async fn an_unknown_compaction_outcome_requires_a_new_read() {
         ApiError::Network {
             message: "connection lost".into(),
         },
+        ApiError::Http {
+            status: 502,
+            error_type: None,
+            message: "bad gateway".into(),
+        },
+        ApiError::Decode {
+            message: "missing result.status".into(),
+        },
     ] {
         let mut h = tracked_read(false).await;
         let expected = error.kind();
@@ -587,6 +595,32 @@ async fn an_unknown_compaction_outcome_requires_a_new_read() {
         assert!(matches!(events.last(), Some(Event::Error { kind, .. }) if *kind == expected));
         require_new_read(h, Some("a2")).await;
     }
+}
+
+#[tokio::test]
+async fn a_refused_compaction_keeps_the_read_record() {
+    let (mut h, tracker) = prepare_read().await;
+    h.script
+        .expect_send(after("a1", &[("t1", "c1", "read_file")], "a2", &[], 120))
+        .expect_compact(Err(ApiError::Http {
+            status: 409,
+            error_type: None,
+            message: "busy".into(),
+        }));
+    h.input("читай");
+    h.turn().await;
+    h.send(Op::Compact {
+        instruction: String::new(),
+    });
+    assert!(matches!(
+        h.turn().await.last(),
+        Some(Event::Error {
+            kind: ErrorKind::Conflict,
+            ..
+        })
+    ));
+    assert!(tracker.get(&Path::new(ROOT).join("a.txt")).is_some());
+    h.finish().await;
 }
 
 #[tokio::test]

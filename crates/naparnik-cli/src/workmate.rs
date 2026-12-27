@@ -156,13 +156,21 @@ pub async fn message(
         return prompt;
     }
     let expansion = catalog.expand(call).map_err(|e| e.to_string())?;
-    let (results, mut warnings) = tool_results(skill_tools, &expansion).await;
+    Ok(expanded_message(skill_tools, call, &expansion).await)
+}
+
+async fn expanded_message(
+    skill_tools: &SkillTools,
+    call: &Invocation,
+    expansion: &Expansion,
+) -> Message {
+    let (results, mut warnings) = tool_results(skill_tools, expansion).await;
     warnings.splice(0..0, expansion.warnings.iter().cloned());
-    Ok(Message {
+    Message {
         text: call.message(&expansion.render(&results)),
         first_line: expansion.first_line(),
         warnings,
-    })
+    }
 }
 
 /// `exec --skill id [--params params] task`. An open skill has no parameters.
@@ -171,17 +179,24 @@ fn skill_call(
     id: &str,
     params: Option<&str>,
     task: &str,
-) -> Result<Invocation, String> {
+) -> Result<(Invocation, Expansion), String> {
     let Some(skill) = catalog.skill(id) else {
         return Err(ExpandError::Unknown(id.to_owned()).to_string());
     };
     if skill.source.is_open() && params.is_some() {
         return Err(text::skill_takes_no_params(id));
     }
-    Ok(Invocation {
+    let call = Invocation {
         name: id.to_owned(),
         args: format!("{} -- {}", params.unwrap_or_default(), task.trim()),
-    })
+    };
+    // With --params only the transcript needs the combined line.
+    let expansion = match params {
+        Some(_) => catalog.expand_workmate_skill(skill, task, params),
+        None => catalog.expand(&call),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((call, expansion))
 }
 
 /// The task of `exec`: with `--skill ID [--params P]` the invocation `/ID P -- task`; a task
@@ -194,17 +209,21 @@ pub async fn exec_task(
     task: &str,
     skill: Option<(&str, Option<&str>)>,
 ) -> Result<(String, Vec<String>), String> {
-    let call = match skill {
-        Some((id, params)) => skill_call(catalog, id, params, task)?,
+    let message = match skill {
+        Some((id, params)) => {
+            let (call, expansion) = skill_call(catalog, id, params, task)?;
+            expanded_message(skill_tools, &call, &expansion).await
+        }
         None => match naparnik_core::slash::parse_with(task, catalog) {
-            Some(naparnik_core::slash::Command::Workmate(call)) => call,
+            Some(naparnik_core::slash::Command::Workmate(call)) => {
+                message(catalog, skill_tools, &call).await?
+            }
             Some(naparnik_core::slash::Command::Prompt(message)) => {
                 return Ok((message, Vec::new()));
             }
             _ => return Ok((task.to_owned(), Vec::new())),
         },
     };
-    let message = message(catalog, skill_tools, &call).await?;
     Ok((message.text, message.warnings))
 }
 
@@ -230,7 +249,7 @@ mod tests {
         let catalog = Catalog::load(&locations, options);
         let refused = skill_call(&catalog, "a", Some("x=1"), "task");
         assert_eq!(refused, Err(text::skill_takes_no_params("a")));
-        let sent = skill_call(&catalog, "a", None, "task").map(|call| call.args);
+        let sent = skill_call(&catalog, "a", None, "task").map(|(call, _)| call.args);
         assert_eq!(sent, Ok(" -- task".to_owned()));
     }
 }

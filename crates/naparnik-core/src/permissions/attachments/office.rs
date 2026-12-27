@@ -3,6 +3,10 @@
 
 use super::Format;
 
+pub(super) fn has_directory(bytes: &[u8]) -> bool {
+    directory(bytes).is_some()
+}
+
 pub(super) fn kind(bytes: &[u8]) -> Option<Format> {
     if !bytes.starts_with(b"PK\x03\x04") {
         return None;

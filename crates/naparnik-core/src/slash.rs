@@ -11,6 +11,8 @@ use crate::session::text as sessions;
 use crate::text;
 use crate::workmate::{Catalog, Invocation};
 
+pub mod files;
+pub use files::FileCommand;
 mod mcp;
 pub use mcp::McpCommand;
 
@@ -27,6 +29,7 @@ pub enum Input {
 /// A `/command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Files(FileCommand),
     Help,
     New,
     /// `None`: missing or unknown mode name.
@@ -99,6 +102,7 @@ impl Command {
     /// The command name as typed, for messages (`/quit`); `None` for [`Command::Unknown`].
     pub fn name(&self) -> Option<&'static str> {
         Some(match self {
+            Self::Files(command) => command.name(),
             Self::Help => "/help",
             Self::New => "/new",
             Self::Mode(_) => "/mode",
@@ -293,7 +297,7 @@ const fn help(name: &'static str, args: &'static str, about: &'static str) -> Co
 }
 
 /// Every command, in the order of `/help` and of the TUI's completion list.
-pub const COMMANDS: [CommandHelp; 37] = [
+pub const COMMANDS: [CommandHelp; 40] = [
     help("/help", "", text::CMD_HELP),
     help("/new", "", text::CMD_NEW),
     help("/resume", text::CMD_RESUME_ARGS, text::CMD_RESUME),
@@ -338,6 +342,9 @@ pub const COMMANDS: [CommandHelp; 37] = [
     help("/quit", "", text::CMD_QUIT),
     // After `/exit`: `/ex` + Enter keeps leaving the program.
     help("/export", sessions::CMD_EXPORT_ARGS, sessions::CMD_EXPORT),
+    help("/attach", files::text::PATH, files::text::ATTACH),
+    help("/detach", "N | all", files::text::DETACH),
+    help("/attachments", "[forget]", files::text::LIST),
 ];
 
 /// Text, a command or nothing (without `.workmate` commands).
@@ -406,6 +413,9 @@ fn unquoted(arg: &str) -> &str {
 fn builtin(name: &str, arg: &str, workmate: &Catalog) -> Option<Command> {
     Some(match name {
         "help" | "?" => Command::Help,
+        "attach" => Command::Files(FileCommand::attach(arg)),
+        "detach" => Command::Files(FileCommand::detach(arg)),
+        "attachments" => Command::Files(FileCommand::list(arg)),
         "new" => Command::New,
         "mode" => Command::Mode(PermissionMode::parse(arg)),
         "budget" => Command::Budget,
@@ -491,6 +501,31 @@ mod tests {
 
     /// Moved from the line dialogue (`repl.rs`) and the TUI (`app/commands.rs`): both parsed
     /// the same way, so one table covers them.
+    #[test]
+    fn the_attachment_commands_are_explicit_and_cannot_run_in_a_loop() {
+        use FileCommand::*;
+
+        for (line, request) in [
+            ("/attach", Pick),
+            ("/attach --clipboard", Clipboard),
+            (r#"/attach "one two/a.PDF""#, Add("one two/a.PDF".into())),
+            (r"/attach 'C:\a b\file.JPG'", Add(r"C:\a b\file.JPG".into())),
+            ("/attach ~/a b.xlsx", Add("~/a b.xlsx".into())),
+            ("/detach 2", Remove(1)),
+            ("/detach 0", BadNumber),
+            ("/detach all", Clear),
+            ("/attachments", List),
+            ("/attachments forget", Forget),
+            ("/attachments delete", BadList),
+        ] {
+            assert_eq!(cmd(line), Command::Files(request));
+            assert!(matches!(
+                loops::parse_command(&format!("1m {line}")),
+                LoopCommand::Invalid(loops::LoopError::Forbidden(_))
+            ));
+        }
+    }
+
     #[test]
     fn commands_are_parsed() {
         assert_eq!(cmd("/find   a b"), Command::Find("a b".into()));

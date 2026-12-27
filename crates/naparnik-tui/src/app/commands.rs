@@ -61,11 +61,13 @@ impl App {
 
     pub(super) fn command(&mut self, command: Command, fx: &mut Vec<AppEffect>) {
         match command {
+            Command::Files(command) => self.file_command(command, fx),
             Command::Help => {
                 let help = text::help(&self.workmate.catalog);
                 self.note_text(&relabel(&self.keys, &help), fx);
             }
             Command::New => {
+                self.clear_files(fx);
                 self.reset_transcript_search_scope();
                 self.conversation = None;
                 self.context_usage = None;

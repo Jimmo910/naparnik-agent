@@ -318,12 +318,11 @@ impl<'a> Git<'a> {
         if output.status.success() {
             return Ok(());
         }
-        let cause = if output.stderr.is_empty() {
-            Error::Git(output.status.to_string())
-        } else {
-            self.failure(&output.stderr)
-        };
-        // Only exit code 1 from a check says that the patch does not fit.
+        // On Windows an external stop can also give exit code 1. A mismatch has a diagnostic.
+        if output.stderr.is_empty() {
+            return Err(Error::Git(output.status.to_string()));
+        }
+        let cause = self.failure(&output.stderr);
         Err(match (output.status.code(), step, cause) {
             (Some(1), Step::Check, Error::Git(message)) => Error::Conflict(message),
             (Some(1), Step::Verify, Error::Git(message)) => Error::Partial(message),
