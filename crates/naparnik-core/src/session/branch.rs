@@ -83,7 +83,7 @@ impl Journal {
             .into_iter()
             .filter_map(|r| match r {
                 JournalRecord::Event {
-                    event: Event::UserMessage { text },
+                    event: Event::UserMessage { text, .. },
                     ..
                 } => Some(shown(text)),
                 _ => None,
@@ -116,14 +116,49 @@ impl Journal {
 
 /// The last user messages and the last assistant text, for the recap printed on resume.
 pub fn recap(journal: &Journal) -> Recap {
-    let users = journal.user_messages();
-    let skip = users.len().saturating_sub(RECAP_USER_MESSAGES);
-    let answer = journal.branch().into_iter().rev().find_map(answer);
+    let branch = journal.branch();
+    let mut users: Vec<String> = branch
+        .iter()
+        .rev()
+        .filter_map(|record| {
+            let JournalRecord::Event {
+                event: Event::UserMessage { text, attachments },
+                ..
+            } = record
+            else {
+                return None;
+            };
+            Some(with_attachments(shown(text), attachments))
+        })
+        .take(RECAP_USER_MESSAGES)
+        .collect();
+    if users.is_empty() {
+        users.extend(
+            journal
+                .user_messages()
+                .into_iter()
+                .rev()
+                .take(RECAP_USER_MESSAGES)
+                .map(str::to_owned),
+        );
+    }
+    users.reverse();
+    let answer = branch.into_iter().rev().find_map(answer);
     Recap {
-        user_messages: users[skip..].iter().map(|s| (*s).to_owned()).collect(),
+        user_messages: users,
         assistant_text: answer.map(|(text, _)| text.to_owned()),
         answer_end: answer.map(|(_, end)| end).unwrap_or_default(),
     }
+}
+
+/// Display only. Input history and rewind use the original question.
+pub fn with_attachments(question: &str, files: &[crate::protocol::AttachmentMeta]) -> String {
+    let mut out = String::new();
+    for file in files {
+        out.push_str(&text::attachment_label(&file.filename, file.size_bytes));
+    }
+    out.push_str(question);
+    out
 }
 
 /// The text of an answer of the model, if the record has one, and how it ended.

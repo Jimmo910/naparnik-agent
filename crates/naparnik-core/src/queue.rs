@@ -161,7 +161,7 @@ impl Deliveries {
     pub fn track<'a>(&mut self, event: &'a Event) -> Option<&'a str> {
         match event {
             Event::TurnStarted => self.started = false,
-            Event::UserMessage { text } => {
+            Event::UserMessage { text, .. } => {
                 return std::mem::replace(&mut self.started, true).then(|| shown(text));
             }
             _ => {}
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn only_the_later_messages_of_a_turn_are_deliveries() {
-        let user = |text: &str| Event::UserMessage { text: text.into() };
+        let user = |text: &str| Event::user(text.into());
         let mut deliveries = Deliveries::default();
         for _ in 0..2 {
             assert_eq!(deliveries.track(&Event::TurnStarted), None);

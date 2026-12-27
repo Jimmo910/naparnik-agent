@@ -18,9 +18,7 @@ use naparnik_core::background::Background;
 use naparnik_core::config::{CheckOrigin, Dirs, PermissionMode, add_project_allow_rule, find_key};
 use naparnik_core::context_report::ContextSources;
 use naparnik_core::display::sanitize;
-use naparnik_core::engine::{
-    Engine, EngineConfig, EngineHandle, PersistRuleFn, PreambleSource, ResumeState,
-};
+use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PersistRuleFn, PreambleSource};
 use naparnik_core::loops::LoopPace;
 use naparnik_core::onec::{self, DetectionReport};
 use naparnik_core::permissions::{Confirmations, PermissionPolicy, RootRefusal};
@@ -29,7 +27,7 @@ use naparnik_core::rewind::Backups;
 use naparnik_core::rules::Rules;
 use naparnik_core::sandbox::{self, CommandSandbox};
 use naparnik_core::session::{
-    JournalSink, JournalWriter, LockError, SessionLock, SessionMeta, create_private_dir,
+    Journal, JournalSink, JournalWriter, LockError, SessionLock, SessionMeta, create_private_dir,
     journal_path, new_session_id,
 };
 use naparnik_core::tool::ToolRegistry;
@@ -235,7 +233,7 @@ struct Opened {
     failed: Arc<AtomicBool>,
     path: Option<PathBuf>,
     session_id: String,
-    resume: Option<ResumeState>,
+    resume: Option<Journal>,
     saved_mode: Option<PermissionMode>,
     lock: Option<SessionLock>,
     /// For [`EngineConfig::start_warnings`].
@@ -243,6 +241,13 @@ struct Opened {
 }
 
 impl Opened {
+    fn install_journal(&mut self, config: &mut EngineConfig) -> Option<String> {
+        config.journal = self.sink.take();
+        config.backups = self.path.as_deref().map(Backups::beside).map(Arc::new);
+        config.resume_journal(&self.resume.take()?);
+        config.resume.as_ref().map(|r| r.conversation_uuid.clone())
+    }
+
     fn attach(mut self, writer: io::Result<JournalWriter>) -> Self {
         match writer {
             Ok(inner) => {
@@ -299,15 +304,16 @@ fn open_journal(ctx: &Context, source: Source) -> Opened {
         }
         Source::Resume(locked) => {
             let Locked { journal, lock } = *locked;
-            let state = journal.last_state.as_ref();
+            let saved_mode = journal.last_state.as_ref().map(|s| s.mode);
+            let writer = JournalWriter::append(&journal.path);
             Opened {
                 session_id: journal.meta.session_id.clone(),
-                resume: ResumeState::from_journal(&journal),
-                saved_mode: state.map(|s| s.mode),
+                resume: Some(journal),
+                saved_mode,
                 lock: Some(lock),
                 ..Opened::default()
             }
-            .attach(JournalWriter::append(&journal.path))
+            .attach(writer)
         }
     }
 }
@@ -497,10 +503,7 @@ pub async fn start(
     config.budget = settings.budget;
     config.ignore_budget = setup.ignore_budget;
     config.prefetch_budget = setup.prefetch_budget;
-    let resumed_conversation = opened.resume.as_ref().map(|r| r.conversation_uuid.clone());
-    config.resume = opened.resume;
-    config.journal = opened.sink;
-    config.backups = opened.path.as_deref().map(Backups::beside).map(Arc::new);
+    let resumed_conversation = opened.install_journal(&mut config);
     config.start_warnings = opened.warnings;
     config.sandbox = Arc::clone(&sandbox);
     config.background = background.clone();

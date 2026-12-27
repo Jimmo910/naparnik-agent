@@ -137,6 +137,7 @@ impl State {
         self.config.sandbox.files_changed();
         let conversation = request.to.is_some();
         if let Some(place) = request.to {
+            self.files.history.rewind(request.message);
             self.go_to(place);
         }
         if self.leaf.is_some() {

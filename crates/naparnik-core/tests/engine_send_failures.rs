@@ -267,12 +267,7 @@ async fn failed_close_after_an_interrupt_is_a_warning_and_one_turn_interrupted()
     let events = h.turn().await;
     assert_eq!(
         events[..2],
-        [
-            Event::TurnStarted,
-            Event::UserMessage {
-                text: "дальше".into()
-            }
-        ],
+        [Event::TurnStarted, Event::user("дальше".into())],
         "{events:?}"
     );
     assert!(
