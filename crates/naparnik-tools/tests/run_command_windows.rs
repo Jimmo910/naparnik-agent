@@ -5,10 +5,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use naparnik_core::config::{Check, CheckOrigin};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutcome, ToolRegistry};
-use naparnik_testkit::check_console_is_left_alone;
+use naparnik_testkit::{check_console_is_left_alone, wait_until_gone};
 use naparnik_tools::{Checks, RunCommand};
 use serde_json::json;
 
@@ -16,6 +17,28 @@ use serde_json::json;
 fn a_command_leaves_the_console_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     check_console_is_left_alone(dir.path(), "commands_in_this_console").unwrap();
+}
+
+#[tokio::test]
+async fn shell_exit_ends_the_command_even_if_a_helper_keeps_the_pipe_open() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let command = "$p = Start-Process powershell -NoNewWindow -PassThru \
+        -ArgumentList '-NoProfile','-Command','Start-Sleep 60'; $p.Id; exit 0";
+    let args = json!({"command": command, "timeout_sec": 20});
+    let start = Instant::now();
+    let out = RunCommand.run(args, &ctx).await;
+    let elapsed = start.elapsed();
+    assert_eq!(out.status, ToolOutcome::Ok, "{elapsed:?}: {}", out.text);
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    let mut lines = out.text.lines();
+    assert_eq!(lines.next(), Some("exit code: 0"), "{}", out.text);
+    let helper = lines.next().unwrap().trim().parse::<u32>().unwrap();
+    assert!(helper > 1);
+    wait_until_gone(helper).await.unwrap();
 }
 
 /// The output of `command` run by `run_command`.
