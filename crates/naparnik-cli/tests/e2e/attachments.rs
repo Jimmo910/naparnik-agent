@@ -76,7 +76,13 @@ fn piped_messages_that_end_in_file_names_reach_the_model_verbatim() {
         );
         assert_eq!(run.code, Some(0), "{}", run.stderr);
         server.verify();
-        assert_user_message(&server, message);
+        // The engine appends its usual language note to the English path.
+        let expected = if message.is_ascii() {
+            format!("{message}\n\n(Reply in English.)")
+        } else {
+            message.to_owned()
+        };
+        assert_user_message(&server, &expected);
     }
 }
 
