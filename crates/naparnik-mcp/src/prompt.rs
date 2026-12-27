@@ -9,7 +9,6 @@ use naparnik_core::tool::truncate_middle;
 use naparnik_core::workmate::Invocation;
 use rmcp::model::{ContentBlock, GetPromptRequestParams, PromptMessage, ResourceContents, Role};
 use serde_json::{Map, Value};
-use tokio::time::Instant;
 
 use crate::line::line;
 use crate::offers::{Offered, Offers, Prompt};
@@ -105,18 +104,8 @@ fn body(server: &str, messages: Vec<PromptMessage>) -> Result<String, Failure> {
 }
 
 impl Server {
-    /// Look up the prompt and bind its arguments on the connection that gets the request.
-    async fn prompt_once(
-        self: &Arc<Self>,
-        typed: &str,
-        args: &str,
-        over: Instant,
-    ) -> Result<Option<(String, Vec<PromptMessage>)>, String> {
-        let connection = self
-            .connected_by(over, |now| now.prompts.reading)
-            .await
-            .map_err(|_| self.state_line())?;
-        let offered = &connection.offered;
+    /// Only a list that has arrived on this connection can supply a prompt.
+    fn prompt_named<'a>(&self, typed: &str, offered: &'a Offered) -> Result<&'a Prompt, String> {
         if offered.prompts.reading {
             return Err(text::prompts_not_in_time(
                 self.name(),
@@ -124,20 +113,39 @@ impl Server {
             ));
         }
         let wanted = key(typed);
-        let prompt = offered
+        offered
             .prompts
             .items
             .iter()
             .find(|prompt| key(&prompt.typed) == wanted)
-            .ok_or_else(|| self.why_no_prompt(offered))?;
-        let arguments = prompt.arguments(args).ok_or_else(|| {
-            let usage = format!("/{}:{} {}", self.name(), prompt.typed, prompt.usage());
-            text::prompt_usage(usage.trim_end(), prompt.is_in_order())
-        })?;
-        let params = GetPromptRequestParams::new(&prompt.name).with_arguments(arguments);
-        let answer = connection.peer.get_prompt(params).await;
-        let answer = self.received(connection.id, answer).await?;
-        Ok(answer.map(|answer| (prompt.typed.clone(), answer.messages)))
+            .ok_or_else(|| self.why_no_prompt(offered))
+    }
+
+    /// Bind arguments again on a retry with a new sign-in. Even their order may have changed.
+    async fn prompt_messages(
+        self: &Arc<Self>,
+        typed: &str,
+        args: &str,
+    ) -> Result<(String, Vec<PromptMessage>), String> {
+        let over = self.call_deadline();
+        for _ in 0..2 {
+            let connection = self
+                .connected_by(over, |now| now.prompts.reading)
+                .await
+                .map_err(|_| self.state_line())?;
+            let prompt = self.prompt_named(typed, &connection.offered)?;
+            let arguments = prompt.arguments(args).ok_or_else(|| {
+                let usage = format!("/{}:{} {}", self.name(), prompt.typed, prompt.usage());
+                text::prompt_usage(usage.trim_end(), prompt.is_in_order())
+            })?;
+            let params = GetPromptRequestParams::new(&prompt.name).with_arguments(arguments);
+            let request = connection.peer.get_prompt(params);
+            let answer = self.answer_by(over, connection.id, request).await;
+            if let Some(answer) = answer.map_err(|why| why.screen)? {
+                return Ok((prompt.typed.clone(), answer.messages));
+            }
+        }
+        Err(self.down_texts().1)
     }
 
     /// Why a prompt is not in the list `offered`.
@@ -165,10 +173,8 @@ impl Offers {
         let (name, typed) = call.name.split_once(':').ok_or_else(unknown)?;
         // Names of servers are in lower case.
         let server = self.server(&name.to_lowercase()).ok_or_else(unknown)?;
-        let (prompt, messages) = server
-            .request(async |over| server.prompt_once(typed, &call.args, over).await)
-            .await?;
-        let whole = body(server.name(), messages)?;
+        let (prompt, messages) = server.prompt_messages(typed, &call.args).await?;
+        let whole = body(server.name(), messages).map_err(|why| why.screen)?;
         if whole.trim().is_empty() {
             return Err(text::EMPTY_PROMPT.to_owned());
         }

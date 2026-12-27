@@ -353,7 +353,8 @@ impl<'a> Named<'a> {
     /// Resolve punctuation before counting distinct addresses, then again on the connection
     /// that reads the resource. A sign-in or a restart can change the list in between.
     async fn resolve(&mut self, over: Instant) -> Result<Connection, Failure> {
-        let reading = |now: &Offered| self.word.is_some() && now.resources.reading;
+        let ambiguous = self.word.is_some();
+        let reading = |now: &Offered| ambiguous && now.resources.reading;
         let connection = self.server.connected_by(over, reading).await?;
         let Some(word) = self.word else {
             return Ok(connection);
@@ -369,15 +370,16 @@ impl<'a> Named<'a> {
 
     async fn read(&mut self) -> Result<String, Failure> {
         let server = self.server;
-        let answer = server
-            .request(async |over| {
-                let connection = self.resolve(over).await?;
-                let params = ReadResourceRequestParams::new(self.address);
-                let answer = connection.peer.read_resource(params).await;
-                server.received(connection.id, answer).await
-            })
-            .await?;
-        text_of(&shown(server.name(), self.address), answer.contents)
+        let over = server.call_deadline();
+        for _ in 0..2 {
+            let connection = self.resolve(over).await?;
+            let params = ReadResourceRequestParams::new(self.address);
+            let request = connection.peer.read_resource(params);
+            if let Some(answer) = server.answer_by(over, connection.id, request).await? {
+                return text_of(&shown(server.name(), self.address), answer.contents);
+            }
+        }
+        Err(server.down_texts().into())
     }
 }
 

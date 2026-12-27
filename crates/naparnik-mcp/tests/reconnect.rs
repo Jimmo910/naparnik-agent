@@ -1,7 +1,6 @@
 //! A server whose tools, prompts and resources change when the client connects again.
 
-#![cfg(test)]
-
+#[cfg(test)]
 mod sign_in;
 
 use std::path::Path;
@@ -31,6 +30,7 @@ fn command() -> Invocation {
 
 /// The lists are public. A call picks up the sign-in made in another session and opens a new
 /// connection. Its lists arrive late, with the arguments reversed and the marked address gone.
+#[cfg(test)]
 async fn changed(dir: &Path) -> (OAuthMcpServer, McpManager) {
     let script = OAuthScript {
         protected: &["tools/call", "prompts/get", "resources/read"],

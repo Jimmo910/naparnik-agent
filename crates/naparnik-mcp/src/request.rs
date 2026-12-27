@@ -40,13 +40,6 @@ impl From<Failure> for ToolOutput {
     }
 }
 
-/// A prompt command reports errors to the user only.
-impl From<Failure> for String {
-    fn from(why: Failure) -> Self {
-        why.screen
-    }
-}
-
 /// A request must use the lists of the connection it goes to.
 pub(crate) struct Connection {
     pub(crate) peer: Peer<RoleClient>,
@@ -60,24 +53,18 @@ impl Server {
         sleep(self.config.tool_timeout).deadline()
     }
 
-    /// One deadline for connecting, reading the list and sending the request. After a sign-in
-    /// refusal prepare the request anew, since even the order of arguments may have changed.
-    pub(crate) async fn request<T, E: From<Failure>>(
+    /// The request and any check of a sign-in share the deadline used for the connection
+    /// and its list. On `None` the caller can prepare a new request on the next connection.
+    pub(crate) async fn answer_by<T: Send>(
         &self,
-        mut attempt: impl AsyncFnMut(Instant) -> Result<Option<T>, E>,
-    ) -> Result<T, E> {
-        let over = self.call_deadline();
-        let send = async {
-            for _ in 0..2 {
-                if let Some(answer) = attempt(over).await? {
-                    return Ok(answer);
-                }
-            }
-            Err(Failure::from(self.down_texts()).into())
-        };
-        timeout_at(over, send)
+        over: Instant,
+        connection: usize,
+        request: impl Future<Output = Result<T, ServiceError>> + Send,
+    ) -> Result<Option<T>, Failure> {
+        let answer = async { self.received(connection, request.await).await };
+        timeout_at(over, answer)
             .await
-            .unwrap_or_else(|_| Err(self.not_in_time().into()))
+            .unwrap_or_else(|_| Err(self.not_in_time()))
     }
 
     /// The time of a call is over.
@@ -95,7 +82,7 @@ impl Server {
     pub(crate) async fn connected_by(
         self: &Arc<Self>,
         over: Instant,
-        reading: impl Fn(&Offered) -> bool + Sync,
+        reading: impl Fn(&Offered) -> bool + Send + Sync,
     ) -> Result<Connection, Failure> {
         loop {
             let peer = timeout_at(over, self.peer()).await;
@@ -111,7 +98,7 @@ impl Server {
     }
 
     /// `None`: the server wants a sign-in, it did not take the request.
-    pub(crate) async fn received<T>(
+    async fn received<T>(
         &self,
         connection: usize,
         answer: Result<T, ServiceError>,
