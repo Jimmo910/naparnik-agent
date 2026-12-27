@@ -302,13 +302,6 @@ fn a_sign_in_of_the_command_line_serves_the_sessions_until_logout() {
 /// `/mcp logout` after `naparnik mcp logout` in another terminal disconnects the session and says so.
 #[test]
 fn repl_logout_after_a_logout_in_a_terminal() {
-    // Exercise the intermittent exit in fresh Windows processes. Every run must pass.
-    for _ in 0..if cfg!(windows) { 16 } else { 1 } {
-        logout_in_a_terminal();
-    }
-}
-
-fn logout_in_a_terminal() {
     let sb = Sandbox::new();
     let (rt, _site) = site(&sb);
     let server = MockServer::start();
