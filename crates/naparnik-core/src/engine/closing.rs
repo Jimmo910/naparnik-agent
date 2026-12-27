@@ -14,7 +14,7 @@ use crate::model_text;
 use crate::preamble::compose_user_message;
 use crate::protocol::{CallStatus, Event, ToolKind};
 use crate::refusal::Note;
-use crate::tool::ToolOutput;
+use crate::tool::{ToolOutput, belongs_to_mcp};
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
@@ -155,7 +155,7 @@ impl State {
     /// Refuses every call, server tools included, without a question.
     pub(super) fn refuse_calls(&mut self, calls: &[ToolCall], stats: &mut TurnStats) {
         for call in calls {
-            let kind = if self.tools.belongs_to_mcp(&call.name)
+            let kind = if belongs_to_mcp(&call.name)
                 || self.tools.get(&call.name).is_some()
                 || self.offered.get(&call.name).is_some()
             {
