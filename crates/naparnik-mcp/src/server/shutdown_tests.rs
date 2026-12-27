@@ -25,8 +25,9 @@ impl ChildWrapper for Probe {
     }
 
     fn start_kill(&mut self) -> std::io::Result<()> {
-        self.stops.send(self.launcher.id()).unwrap();
-        Ok(())
+        self.stops
+            .send(self.launcher.id())
+            .map_err(std::io::Error::other)
     }
 }
 

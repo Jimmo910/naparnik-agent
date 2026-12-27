@@ -646,7 +646,7 @@ fn git_scan_visits_each_explicit_directory_once() {
     let nested = s.base.join("other/project");
     fs::create_dir_all(nested.join(".git")).unwrap();
     std::os::unix::fs::symlink(nested.parent().unwrap(), &link).unwrap();
-    let roots = [s.project.clone(), link.join("project")];
+    let roots = [s.project, link.join("project")];
     let repos = git::git_entries(&roots, ScanLimits::default()).unwrap();
     assert!(repos.contains(&nested.join(".git")));
 }
