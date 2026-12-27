@@ -16,6 +16,7 @@ pub(super) const NO_AUTH_METHODS: &str =
     "вход через редактор не поддерживается: выполните naparnik login в терминале";
 pub(super) const UNKNOWN_SESSION: &str = "такой сессии нет";
 pub(super) const NO_PAST_SESSION: &str = "в этом каталоге нет такой сессии";
+pub(super) const LOAD_CANCELLED: &str = "сессию закрыли во время загрузки";
 pub(super) const BAD_CURSOR: &str =
     "cursor: список сессий отдаётся целиком, продолжения у него нет";
 pub(super) const HISTORY_CUT: &str = "Беседа длинная, её начало здесь не показано.";
@@ -24,6 +25,7 @@ pub(super) const RESUMED_PLAN: &str =
 pub(super) const NEW_CONVERSATION: &str = "Начат новый диалог.";
 /// Behind a turn the user stopped or an answer that was cut, in the history.
 pub(super) const STOPPED: &str = "Прервано.";
+pub(super) const CALL_UNKNOWN: &str = "Результат вызова неизвестен.";
 /// Behind an answer taken from the saved conversation after a cut, in the history.
 pub(super) const PERHAPS_CUT: &str = "Связь оборвалась, ответ может быть неполным.";
 /// The title of a call that presents a plan.

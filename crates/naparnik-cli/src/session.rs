@@ -16,6 +16,7 @@ use naparnik_api::{Client, ConversationParams};
 use naparnik_core::background::Background;
 use naparnik_core::config::{CheckOrigin, Dirs, PermissionMode, add_project_allow_rule, find_key};
 use naparnik_core::context_report::ContextSources;
+use naparnik_core::display::sanitize;
 use naparnik_core::engine::{
     Engine, EngineConfig, EngineHandle, PersistRuleFn, PreambleSource, ResumeState,
 };
@@ -619,9 +620,11 @@ pub async fn delete_conversation(client: &Client, conversation: &str, timeout: D
             Err(_) => text::EXEC_DELETE_TIMEOUT.to_owned(),
         };
     eprintln!(
-        "{}: {} {conversation}: {problem}",
+        "{}: {} {}: {}",
         text::WARNING,
-        text::EXEC_DELETE_FAILED
+        text::EXEC_DELETE_FAILED,
+        sanitize(conversation),
+        crate::errors::display_message(&problem)
     );
 }
 

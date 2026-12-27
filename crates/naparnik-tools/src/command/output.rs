@@ -54,6 +54,18 @@ impl OutputBuffer {
         }
     }
 
+    /// Decode the whole stream, or return the buffer's byte limit if the middle was lost.
+    pub(super) fn whole(&self, decode: impl FnOnce(&[u8]) -> String) -> Result<String, usize> {
+        if self.dropped_bytes != 0 {
+            return Err(self.cap * 2);
+        }
+        if self.tail.is_empty() {
+            return Ok(decode(&self.head));
+        }
+        let all: Vec<_> = self.head.iter().chain(&self.tail).copied().collect();
+        Ok(decode(&all))
+    }
+
     /// The output decoded with `decode` and capped at `max_chars` characters (head and tail kept,
     /// the cut marked with the number of omitted characters).
     pub(crate) fn render(&self, max_chars: usize, decode: impl Fn(&[u8]) -> String) -> String {
@@ -68,22 +80,30 @@ impl OutputBuffer {
         decode: impl Fn(&[u8]) -> String,
         marker: impl FnOnce(usize) -> String,
     ) -> String {
-        let tail: Vec<u8> = self.tail.iter().copied().collect();
-        if self.dropped_bytes == 0 {
-            let mut all = self.head.clone();
-            all.extend_from_slice(&tail);
-            return truncate_middle_with(&decode(&all), max_chars, marker);
+        if let Ok(text) = self.whole(&decode) {
+            return truncate_middle_with(&text, max_chars, marker);
         }
-        // Continuation bytes at the start of the tail belong to a character already counted as
-        // dropped. A character cut at the end of the head shows as one U+FFFD.
+        // Only lead bytes in the gap were counted. A letter split at the head starts before it.
+        let end = complete_len(&self.head);
+        let split = usize::from(end < self.head.len());
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
         let skip = tail.iter().take_while(|b| is_continuation(**b)).count();
         compose(
-            &decode(&self.head),
+            &decode(&self.head[..end]),
             &decode(&tail[skip..]),
-            self.dropped_chars,
+            self.dropped_chars + split,
             max_chars,
             marker,
         )
+    }
+}
+
+/// Hold back an incomplete final character only when the rest is valid UTF-8.
+/// A legacy code page needs the entire chunk to choose the encoding.
+pub(super) fn complete_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        _ => bytes.len(),
     }
 }
 
@@ -184,6 +204,27 @@ mod tests {
         let mut buf = OutputBuffer::with_cap(10_000);
         buf.push(text.as_bytes());
         assert_eq!(buf.render(200, lossy), truncate_middle(&text, 200));
+    }
+
+    fn check_split_head(decode: impl Fn(&[u8]) -> String) {
+        // Byte 400 cuts a two-byte letter in half. Compare both ends and the omitted count.
+        let text = format!("!{}", "я".repeat(401));
+        let mut buf = OutputBuffer::for_chars(100);
+        buf.push(text.as_bytes());
+        assert_eq!(buf.render(100, decode), truncate_middle(&text, 100));
+    }
+
+    #[test]
+    fn a_split_letter_keeps_the_head_in_utf8() {
+        check_split_head(|bytes| {
+            std::str::from_utf8(bytes).map_or_else(|_| decode_legacy(bytes), str::to_owned)
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_decodes_a_head_ending_inside_a_letter() {
+        check_split_head(decode);
     }
 
     #[test]

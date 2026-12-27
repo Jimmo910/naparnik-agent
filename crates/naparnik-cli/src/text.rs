@@ -60,6 +60,9 @@ pub const CMD_RESUME: &str =
     "Продолжить сохранённую сессию (без идентификатора - последнюю в этом проекте)";
 pub const ARG_SESSION_ID: &str = "Идентификатор сессии (см. naparnik sessions)";
 pub const ARG_CONTINUE: &str = "Продолжить последнюю сессию этого проекта";
+pub const CONTINUE_ONLY_DIALOGUE: &str = "--continue действует только без подкоманды. Чтобы продолжить \
+    последнюю сессию, запустите naparnik --continue. Для одной задачи укажите сессию в команде \
+    naparnik exec --resume ИД \"задача\" (ИД покажет naparnik sessions)";
 pub const ARG_EXEC_RESUME: &str = "Продолжить сохранённую сессию (см. naparnik sessions)";
 pub const ARG_NO_SESSION: &str = "Не писать журнал сессии. При выходе Напарник просит сервер удалить \
     диалог, если им не пользуется другая сессия. Удаление не гарантировано";
