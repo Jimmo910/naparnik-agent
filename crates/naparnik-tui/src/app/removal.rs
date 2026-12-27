@@ -50,6 +50,12 @@ impl App {
         let (path, said) = match reply {
             HostReply::SessionGone { path, note } => (path, note),
             HostReply::SessionKept { path, why } => (path, format!("{}: {why}", text::ERROR)),
+            HostReply::SignOutEnded { server, end } => {
+                self.signed_out(&server);
+                let said = end.unwrap_or_else(|why| format!("{}: {why}", text::ERROR));
+                self.append_transcript_text(&said);
+                return;
+            }
             _ => return,
         };
         self.removing.retain(|p| *p != path);

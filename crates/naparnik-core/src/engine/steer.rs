@@ -2,9 +2,9 @@
 
 use naparnik_api::{OutgoingMessage, ToolCall, ToolContent, ToolStatus};
 
-use super::{Planned, State, Stop, TurnStats};
+use super::{Planned, State, Stop, TurnStats, server_summary};
 use crate::prompts::typed_words;
-use crate::protocol::Event;
+use crate::protocol::{Event, ToolKind};
 use crate::queue::{self, Message, MessageQueue};
 use crate::session::UnconfirmedCall;
 use crate::tool::ToolContext;
@@ -125,23 +125,26 @@ impl State {
         if let Some(tool) = self.tools.get(&call.name) {
             return self.plan_client(call, tool, ctx, stats).await;
         }
-        let Some(tool) = self.offered.get(&call.name) else {
+        if let Some(tool) = self.offered.get(&call.name) {
+            if !tool.offered() {
+                return self.plan_client(call, tool, ctx, stats).await;
+            }
+        } else if !self.tools.belongs_to_mcp(&call.name) {
             self.decide_server(call, stats).await?;
             return Ok(None);
-        };
-        if !tool.offered() {
-            return self.plan_client(call, tool, ctx, stats).await;
         }
-        // The server replaced its list. Apply the call's usual rules and question,
-        // then report that this definition is no longer available.
-        if self.decide_client(call, tool, ctx, stats).await?.is_some() {
-            self.finish(
-                &call.id,
-                ToolStatus::Error,
-                Some(model_text::TOOL_GONE.to_owned()),
-                (Some(text::TOOL_GONE.to_owned()), false),
-            );
-        }
+        self.emit(Event::ToolCallStarted {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            summary: server_summary(call),
+            kind: ToolKind::Client,
+        });
+        self.finish(
+            &call.id,
+            ToolStatus::Error,
+            Some(model_text::TOOL_GONE.to_owned()),
+            (Some(text::TOOL_GONE.to_owned()), false),
+        );
         Ok(None)
     }
 

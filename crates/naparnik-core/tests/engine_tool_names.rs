@@ -13,8 +13,10 @@ use common::{FakeTool, Harness, Log, ROOT, budget, config, policy_with};
 use naparnik_api::{OutgoingContent, OutgoingMessage, ToolStatus};
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::context_report::ContextSources;
+use naparnik_core::permissions::Confirmations;
 use naparnik_core::preamble::{PreambleFacts, build_preamble};
 use naparnik_core::protocol::{ApprovalKind, Decision, Event, Op, Risk, ToolKind};
+use naparnik_core::queue::Queued;
 use naparnik_core::tool::{SharedTools, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use serde_json::Value;
@@ -185,7 +187,7 @@ fn two_messages() -> ScriptedBackend {
 /// A server publishes a new list between two rounds. The names sent with the user message
 /// still identify the client calls and their rules. A replacement is used right away.
 #[tokio::test]
-async fn the_tools_of_a_message_keep_their_names_and_rules_until_the_next_message() {
+async fn the_tools_of_a_message_keep_their_names_and_rules() {
     let shared = SharedTools::default();
     let old = Log::default();
     let tool = |name| Arc::new(FakeTool::new(name, Risk::Network, &old));
@@ -206,30 +208,25 @@ async fn the_tools_of_a_message_keep_their_names_and_rules_until_the_next_messag
     let new = Log::default();
     shared.replace(
         "demo",
-        vec![Arc::new(FakeTool::new(FITS, Risk::Network, &new))],
+        vec![
+            tool(MONTH),
+            Arc::new(FakeTool::new(FITS, Risk::Network, &new)),
+        ],
     );
     h.send(Op::Approval {
         request_id: Harness::request_id(&first),
         decision: Decision::Allow,
     });
-    let asked = question(&mut h).await;
-    assert_eq!(called(&asked), [DAY, MONTH, FITS]);
-    assert!(asked.iter().any(|e| matches!(e, Event::ToolCallStarted {
+    let events = h.turn().await;
+    assert_eq!(called(&events), [DAY, MONTH, FITS]);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCallStarted {
         name, kind: ToolKind::Client, ..
     } if name == DAY)));
-    assert!(matches!(
-        asked.last(),
-        Some(Event::ApprovalRequested {
-            kind: ApprovalKind::Tool,
-            risk: Some(Risk::Network),
-            ..
-        })
-    ));
-    h.send(Op::Approval {
-        request_id: Harness::request_id(&asked),
-        decision: Decision::Allow,
-    });
-    h.turn().await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ApprovalRequested { .. }))
+    );
     let sent = h.sent();
     let OutgoingContent::ToolResults(results) = &sent[2].content else {
         unreachable!()
@@ -257,6 +254,95 @@ async fn the_tools_of_a_message_keep_their_names_and_rules_until_the_next_messag
     assert_eq!(called(&events), [DAY_SHORT]);
     assert_eq!(new.lines().len(), 4);
     h.finish().await;
+}
+
+fn repeated_call(queued: bool) -> ScriptedBackend {
+    let script = ScriptedBackend::new();
+    let first = [("start", FITS, "{}")];
+    script.expect_create("conv-1").expect_send(
+        SseBuilder::new()
+            .user_echo("u1", None)
+            .assistant_start("a1", "u1")
+            .assistant_final("a1", "u1", "", &first, "tool_calls", None),
+    );
+    let echo = SseBuilder::new().tool_message("t1", "a1", "start", FITS, "ok", None);
+    let parent = if queued {
+        script.expect_send(echo);
+        "t1"
+    } else {
+        script.expect_send(echo.assistant_final("a2", "t1", "Done", &[], "stop", None));
+        "a2"
+    };
+    let calls = [
+        ("again", FITS, "{}"),
+        ("resource", "read_mcp_resource", "{}"),
+    ];
+    script
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("u2", Some(parent))
+                .assistant_start("a3", "u2")
+                .assistant_final("a3", "u2", "", &calls, "tool_calls", None),
+        )
+        .expect_send(SseBuilder::new().assistant_final("a4", "a3", "Done", &[], "stop", None))
+        .always_budget(Ok(budget()));
+    script
+}
+
+#[tokio::test]
+async fn repeated_mcp_calls_report_an_empty_list_to_the_model() {
+    for queued in [false, true] {
+        let shared = SharedTools::default();
+        let log = Log::default();
+        shared.replace(
+            "warehouse-reports",
+            vec![Arc::new(FakeTool::new(FITS, Risk::Network, &log))],
+        );
+        let mut registry = ToolRegistry::new();
+        registry.share(shared.clone());
+        let policy = if queued {
+            common::policy(PermissionMode::Ask)
+        } else {
+            common::policy(PermissionMode::FullAuto).with_confirmations(Confirmations::SkipAll)
+        };
+        let mut h = Harness::start(repeated_call(queued), registry, policy, config()).await;
+        h.input("go");
+        if queued {
+            let first = question(&mut h).await;
+            h.engine.queue.push(Queued::Message("again".into()));
+            shared.replace("warehouse-reports", vec![]);
+            h.send(Op::Approval {
+                request_id: Harness::request_id(&first),
+                decision: Decision::Allow,
+            });
+        } else {
+            h.turn().await;
+            shared.replace("warehouse-reports", vec![]);
+            h.input("again");
+        }
+        let events = h.turn().await;
+        let sent = h.sent();
+        assert!(offered(&sent[2]).is_empty());
+        let OutgoingContent::ToolResults(results) = &sent[3].content else {
+            unreachable!()
+        };
+        assert_eq!(results.len(), 2);
+        for result in results {
+            assert!(events.iter().any(|e| matches!(e, Event::ToolCallStarted {
+                call_id, kind: ToolKind::Client, ..
+            } if call_id == &result.tool_call_id)));
+            assert_eq!(result.status, ToolStatus::Error);
+            assert!(
+                result
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("no longer available")
+            );
+        }
+        assert_eq!(log.lines().len(), 2);
+        h.finish().await;
+    }
 }
 
 struct SignedIn(AtomicBool);
@@ -293,15 +379,20 @@ impl Tool for SignedIn {
 async fn a_tool_waiting_for_sign_in_gives_its_own_answer() {
     let shared = SharedTools::default();
     let tool = Arc::new(SignedIn(AtomicBool::new(true)));
-    shared.replace("demo", vec![tool.clone()]);
+    shared.replace("warehouse-reports", vec![tool.clone()]);
     let mut registry = ToolRegistry::new();
     registry.share(shared);
-    let script = two_rounds(&[("s", "service_search", "{}")], &[("d", DAY_SHORT, "{}")]);
+    let script = two_rounds(
+        &[("s", "mcp__knowledge-hub__Search_ITS", "{}")],
+        &[("d", DAY_SHORT, "{}")],
+    );
+    let mut settings = config();
+    settings.server_tools.auto_accept.clear();
     let mut h = Harness::start(
         script,
         registry,
         common::policy(PermissionMode::Ask),
-        config(),
+        settings,
     )
     .await;
     h.input("go");

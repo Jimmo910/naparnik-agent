@@ -454,6 +454,7 @@ fn not_started(
     });
     let server = |(config, held): (&McpServerConfig, Option<McpServerState>)| {
         let server = Server::new(config.clone(), Arc::clone(&context));
+        tools.replace(server.name(), Vec::new());
         if let Some(state) = held {
             server.set_state(state);
         }

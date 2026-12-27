@@ -31,6 +31,7 @@ pub use offers::resources_text;
 #[cfg(test)]
 pub(crate) use offers::stub;
 pub use sign_in::{Way, login, logout, run_login, run_logout};
+pub(crate) use text::{LOGOUT_WAITING, logout_unconfirmed};
 
 /// The user is told after this time what the start of the servers waits for.
 const SLOW: Duration = Duration::from_secs(1);

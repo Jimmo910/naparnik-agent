@@ -162,8 +162,8 @@ fn finish_with_replay(
     result
 }
 
-/// How long leaving the screen waits for a deletion asked for from `/resume`.
-const REMOVAL_WAIT: Duration = Duration::from_secs(10);
+/// How long leaving the screen waits for a batch of deletions or logouts.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// A confirmed deletion is not dropped with the host: quitting and switching wait for its end,
 /// and say which one is not confirmed in time.
@@ -178,19 +178,85 @@ async fn finish_removals(
     app.append_transcript_text(text::REMOVAL_WAITING);
     // Only a notice: a screen that cannot be drawn does not stop the waiting.
     let _ = terminal.redraw(app);
-    let unconfirmed = await_removals(app, replies, REMOVAL_WAIT).await;
+    let unconfirmed = await_removals(app, replies, EXIT_WAIT).await;
     for journal in unconfirmed {
         let id = journal.file_stem().unwrap_or_default().to_string_lossy();
         app.append_transcript_text(&format!("{} {id}", text::REMOVAL_UNCONFIRMED));
     }
 }
 
-/// End ordinary requests with the screen. The host drains pending logouts before the
-/// session can reuse the servers or shut them down.
+/// Leave the screen as soon as all requested logouts have answered.
+pub(super) async fn wait_logouts(
+    mut pending: Vec<String>,
+    requests: UnboundedSender<HostRequest>,
+    mut replies: UnboundedReceiver<HostReply>,
+    host: &mut JoinHandle<()>,
+    limit: Duration,
+    interrupt: impl Future<Output = ()>,
+) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let collect = async {
+        while !pending.is_empty() {
+            let Some(reply) = replies.recv().await else {
+                break;
+            };
+            if let HostReply::SignOutEnded { server, end } = reply
+                && let Some(index) = pending.iter().position(|name| name == &server)
+            {
+                pending.remove(index);
+                lines.push(end.unwrap_or_else(|why| format!("{}: {why}", text::ERROR)));
+            }
+        }
+        finish_host(requests, replies, host).await;
+    };
+    let interrupted = tokio::select! {
+        biased;
+        _ = tokio::time::timeout(limit, collect) => false,
+        () = interrupt => true,
+    };
+    lines.extend(
+        pending
+            .iter()
+            .map(|server| crate::mcp::logout_unconfirmed(server)),
+    );
+    (lines, interrupted)
+}
+
+async fn finish_logouts(
+    terminal: &mut AdaptiveTerminal,
+    app: &mut App,
+    requests: UnboundedSender<HostRequest>,
+    replies: UnboundedReceiver<HostReply>,
+    mut host: JoinHandle<()>,
+) -> bool {
+    let pending = app.take_logouts();
+    if pending.is_empty() {
+        return false;
+    }
+    app.append_transcript_text(crate::mcp::LOGOUT_WAITING);
+    app.follow_transcript_tail();
+    let _ = terminal.redraw(app);
+    let (lines, interrupted) = wait_logouts(
+        pending,
+        requests,
+        replies,
+        &mut host,
+        EXIT_WAIT,
+        terminal.wait_for_interrupt(),
+    )
+    .await;
+    for line in lines {
+        app.append_transcript_text(&line);
+    }
+    let _ = terminal.redraw(app);
+    interrupted
+}
+
+/// Close the channels and join the host, including queued logouts.
 pub(super) async fn finish_host(
     requests: UnboundedSender<HostRequest>,
     replies: UnboundedReceiver<HostReply>,
-    host: JoinHandle<()>,
+    host: impl Future<Output = Result<(), tokio::task::JoinError>>,
 ) {
     drop(replies);
     drop(requests);
@@ -215,13 +281,17 @@ async fn run_terminal(
         let policy = session.handle.policy.clone();
         let files = send_files(ctx.config.project_root.clone(), policy, reply_tx.clone());
         let host = Host::new(ctx, session);
+        let closing = host.closing.clone();
         // What has changed since the app was made; the host tells of the changes from here on.
         let _ = reply_tx.send(HostReply::OffersChanged);
         let host = tokio::spawn(host.serve(request_rx, reply_tx));
         let exit = run_screen(&mut terminal, session, &requests, &mut replies, app, log).await;
         files.abort();
         finish_removals(&mut terminal, app, &mut replies).await;
-        finish_host(requests, replies, host).await;
+        closing.send_replace(true);
+        if finish_logouts(&mut terminal, app, requests, replies, host).await {
+            break Ok(EXIT_INTERRUPTED);
+        }
         match exit {
             Ok(Exit::Resume(entry)) => {
                 // A `/fork` goes on in the mode it was made in.
@@ -436,6 +506,31 @@ mod tests {
     use naparnik_core::protocol::{Event, Op};
     use naparnik_core::session::{JournalRecord, SessionMeta};
     use naparnik_tui::AppInput;
+
+    #[tokio::test]
+    async fn an_interrupt_keeps_logout_results_and_names_the_remaining_server() {
+        let (tx, replies) = unbounded_channel();
+        let (requests, _rx) = unbounded_channel();
+        let mut host = tokio::spawn(async {});
+        tx.send(HostReply::SignOutEnded {
+            server: "one".into(),
+            end: Err("Busy".into()),
+        })
+        .unwrap();
+        let (lines, interrupted) = wait_logouts(
+            vec!["one".into(), "two".into()],
+            requests,
+            replies,
+            &mut host,
+            Duration::from_secs(10),
+            std::future::ready(()),
+        )
+        .await;
+        assert!(interrupted);
+        assert!(lines[0].contains("Busy"));
+        assert!(lines[1].contains("naparnik mcp logout two"));
+        assert_eq!(lines.len(), 2);
+    }
 
     #[test]
     fn a_switch_keeps_pending_notices_and_warnings_in_the_transcript() {
