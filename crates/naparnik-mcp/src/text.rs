@@ -94,11 +94,11 @@ pub(crate) fn address_guessed(address: &str) -> String {
     )
 }
 pub(crate) const EMPTY_PROMPT: &str = "сервер вернул пустой запрос, отправлять нечего";
-/// The list of prompts is still being read, and the one the user calls is not in it yet.
+/// The current list is still being read. A previous list may still show the prompt.
 pub(crate) fn prompts_not_in_time(server: &str, secs: u64) -> String {
     format!(
-        "список запросов ещё читается: {SERVER} {server} за {secs} с не передал его целиком, а такого \
-         запроса в нём пока нет. Повторите команду позже"
+        "список запросов ещё читается. За {secs} с {SERVER} {server} не передал его целиком. \
+         Повторите команду позже"
     )
 }
 

@@ -14,7 +14,8 @@ use naparnik_core::user_question::{BAR, Pick, QuestionOption, UserQuestion};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::{ApprovalPrompt, CHOICE_INDENT, Outcome, local_only_comment};
+use super::preview::TASK_DIALOG_ROWS;
+use super::{ApprovalPrompt, CHOICE_INDENT, Outcome, PreviewKind, local_only_comment};
 use crate::app::lines::{truncate, wrap_all, wrap_words};
 use crate::app::{App, AppEffect};
 use crate::input::answer_key;
@@ -262,14 +263,17 @@ impl App {
         }
     }
 
-    /// The most rows the live parts take of a screen of `rows`: a question of the model needs room
-    /// for the text it is about.
+    /// Model questions and agent tasks use up to four fifths of the screen. On a short
+    /// screen keep space for the two-line "always" option and one row of history.
     pub(in crate::app) fn live_cap(&self, rows: u16) -> u16 {
         let usual = viewport_rows(rows);
-        if self.approval.as_ref().is_some_and(|a| a.asked.is_some()) {
-            usual.max(rows - rows / 5)
-        } else {
-            usual
+        let expanded = usual.max(rows - rows / 5);
+        match &self.approval {
+            Some(a) if a.preview_kind == PreviewKind::AgentTask => {
+                expanded.max(rows.saturating_sub(1).min(TASK_DIALOG_ROWS + 1))
+            }
+            Some(a) if a.asked.is_some() => expanded,
+            _ => usual,
         }
     }
 

@@ -54,11 +54,6 @@ pub fn cut_description(description: &str) -> String {
     cut
 }
 
-/// Characters of a tool's schema JSON (a tool above [`crate::MAX_SCHEMA_CHARS`] is dropped).
-pub fn schema_chars(spec: &ToolSpec) -> usize {
-    spec.parameters.to_string().chars().count()
-}
-
 /// The schema of `tool` is within [`crate::MAX_SCHEMA_CHARS`].
 pub(crate) fn has_usable_schema(tool: &rmcp::model::Tool) -> bool {
     let schema = serde_json::to_string(tool.input_schema.as_ref()).unwrap_or_default();

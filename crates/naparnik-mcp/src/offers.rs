@@ -113,11 +113,19 @@ pub(crate) struct Offered {
     /// With the templates, which come last.
     pub(crate) resources: Taken<Resource>,
     pub(crate) prompts: Taken<Prompt>,
-    /// What the user should know about the list of tools.
+    /// Problems reading the list of tools.
     pub(crate) tool_notes: Vec<String>,
+    /// Tools left out by `offer`, which returns these warnings itself at startup.
+    pub(crate) tool_warnings: Vec<String>,
 }
 
 impl Offered {
+    pub(crate) fn status_notes(&self) -> Vec<String> {
+        let mut notes = self.notes();
+        notes.extend_from_slice(&self.tool_warnings);
+        notes
+    }
+
     /// What the user should know about the lists.
     pub(crate) fn notes(&self) -> Vec<String> {
         [&self.tool_notes, &self.resources.notes, &self.prompts.notes]
@@ -152,6 +160,7 @@ impl Server {
             now.resources.begin(resources);
             now.prompts.begin(prompts);
             now.tool_notes = tools;
+            now.tool_warnings.clear();
         });
         self.offers_changed();
     }
