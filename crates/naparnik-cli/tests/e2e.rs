@@ -1565,7 +1565,7 @@ fn exec_runs_hooks_without_the_api_key() {
     std::fs::write(
         sb.config_dir().join("config.toml"),
         "mode = \"full-auto\"\n[[hooks]]\nevent = \"before_tool\"\ntool = \"edit_file\"\n\
-         command = ['sh', '-c', 'printenv NAPARNIK_API_KEY && exit 0; echo no >&2; exit 2']\n",
+         command = ['sh', '-c', 'printenv NAPARNIK_API_KEY && exit 0; printenv NAPARNIK_CHILD_COMMAND || exit 0; echo no >&2; exit 2']\n",
     )
     .unwrap();
     exec_edit(&sb, false, false);
@@ -1687,7 +1687,7 @@ mod interrupt {
     use std::process::Child;
     use std::time::Instant;
 
-    fn spawn(cmd: &mut Command, args: &[&str]) -> Child {
+    pub(super) fn spawn(cmd: &mut Command, args: &[&str]) -> Child {
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1696,7 +1696,7 @@ mod interrupt {
     }
 
     /// Waits until the server got `count` requests.
-    fn wait_for_requests(server: &MockServer, count: usize) {
+    pub(super) fn wait_for_requests(server: &MockServer, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while server.received().len() < count {
             assert!(Instant::now() < deadline, "{:?}", server.received().len());
@@ -2136,6 +2136,7 @@ fn run_command_does_not_pass_the_api_key_to_commands() {
     assert_eq!(result.len(), 1);
     assert_eq!((result[0].0.as_str(), result[0].1.as_str()), ("c1", "ok"));
     let listing = text_of(&result[0].2);
+    assert!(listing.contains("NAPARNIK_CHILD_COMMAND=1"), "{listing}");
     assert!(
         listing.contains("NAPARNIK_E2E_MARKER=visible-7c1d"),
         "{listing}"

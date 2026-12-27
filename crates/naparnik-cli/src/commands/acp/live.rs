@@ -3,6 +3,7 @@
 mod slash;
 #[cfg(test)]
 mod tests;
+mod upload;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -202,6 +203,11 @@ struct Turn {
     compacting: bool,
 }
 
+enum Pending {
+    Op(Op),
+    Files(naparnik_core::engine::AttachmentDraft),
+}
+
 struct Live {
     peer: Rc<Peer>,
     id: String,
@@ -216,7 +222,8 @@ struct Live {
     open_calls: BTreeSet<String>,
     turn: Option<Turn>,
     /// The op of the turn while the engine is starting, so that a cancel can take it back.
-    held: Option<Op>,
+    held: Option<Pending>,
+    progress: crate::attachments::Progress,
     /// The question of the engine; its next events wait for the answer, as in the terminal.
     asked: Option<(Asked, oneshot::Receiver<Value>)>,
     /// What to tell the user in the next turn.
@@ -248,6 +255,7 @@ impl Live {
             told: None,
             turn: None,
             held: None,
+            progress: Default::default(),
             asked: None,
             notes: notes.into_iter().collect(),
         }
@@ -314,10 +322,21 @@ impl Live {
 
     /// Gives the engine the work of the turn, once it has started.
     fn start_turn(&mut self, op: Op) {
-        if self.known.started {
-            self.op(op);
-        } else {
-            self.held = Some(op);
+        self.submit(Pending::Op(op));
+    }
+
+    fn submit(&mut self, pending: Pending) {
+        if !self.known.started {
+            self.held = Some(pending);
+            return;
+        }
+        match pending {
+            Pending::Op(op) => self.op(op),
+            Pending::Files(draft) => {
+                if self.session.handle.submit_attachments(draft).is_err() {
+                    self.finish_command(naparnik_core::slash::files::text::BUSY);
+                }
+            }
         }
     }
 
@@ -411,10 +430,19 @@ impl Live {
         let update = self.view.update(&event);
         self.known.observe(&event);
         let compacted = self.compacting() && event.ends_compact();
+        if matches!(event, Event::TurnInterrupted | Event::Error { .. }) {
+            // A new prompt always supplies its own files, never a retry of a previous one.
+            drop(self.session.handle.take_attachment_draft());
+        }
         match event {
             Event::SessionStarted { .. } => {
                 if let Some(op) = self.held.take() {
-                    self.op(op);
+                    self.submit(op);
+                }
+            }
+            Event::AttachmentProgress { .. } => {
+                if let Some(line) = self.progress.update(&event) {
+                    self.note(line);
                 }
             }
             // The cancel came while the hooks of the start ran: it stopped only them.

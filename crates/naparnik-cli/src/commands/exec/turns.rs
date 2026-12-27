@@ -10,7 +10,8 @@ use naparnik_core::protocol::{Event, Op};
 use tokio::time::timeout;
 
 use super::structured::{self, Checked, Structured};
-use super::{Leave, Outcome, Output, exit_now, text};
+use super::{Leave, Outcome, Output, Prompt, exit_now, text};
+use crate::attachments::Progress;
 use crate::commands::budget;
 use crate::session::Session;
 use crate::signals::{Interrupts, STOP_TIMEOUT};
@@ -70,17 +71,27 @@ impl Turns {
         out: &mut Output,
         interrupts: &mut Interrupts,
         leave: &Leave,
-        task: String,
+        prompt: Prompt,
     ) -> anyhow::Result<Outcome> {
-        let text = match &self.structured {
+        let format = |task: String| match &self.structured {
             Some(structured) => structured.task(&task),
             None => task,
         };
-        let mut op = Op::UserInput { text };
+        let mut op = if let Some(mut draft) = prompt.draft {
+            draft.text = format(draft.text);
+            if session.handle.submit_attachments(draft).is_err() {
+                bail!(common::ENGINE_GONE);
+            }
+            None
+        } else {
+            Some(Op::UserInput {
+                text: format(prompt.text),
+            })
+        };
         loop {
             let (outcome, checked) = self.turn(session, out, interrupts, leave, op).await?;
             match self.after_turn(outcome, checked) {
-                Next::Repair(text) => op = Op::Conclude { text },
+                Next::Repair(text) => op = Some(Op::Conclude { text }),
                 Next::End(outcome) => return Ok(outcome),
             }
         }
@@ -93,11 +104,15 @@ impl Turns {
         out: &mut Output,
         interrupts: &mut Interrupts,
         leave: &Leave,
-        op: Op,
+        op: Option<Op>,
     ) -> anyhow::Result<(Outcome, Option<Checked>)> {
-        if session.handle.ops.send(op).is_err() {
+        let mut uploading = false;
+        if let Some(op) = op
+            && session.handle.ops.send(op).is_err()
+        {
             bail!(common::ENGINE_GONE);
         }
+        let mut progress = Progress::default();
         let mut started = false;
         loop {
             tokio::select! {
@@ -113,9 +128,25 @@ impl Turns {
                     };
                     started |= matches!(event, Event::TurnStarted);
                     let outcome = self.note(&event);
+                    if let Some(line) = progress.update(&event) {
+                        uploading = true;
+                        writeln!(std::io::stderr(), "{line}")?;
+                    }
+                    if uploading && matches!(out, Output::Json)
+                        && let Event::Notice { message } = &event
+                    {
+                        writeln!(std::io::stderr(), "{}", sanitize(message))?;
+                    }
+                    if matches!(event, Event::UserMessage { .. }) {
+                        uploading = false;
+                    }
                     let checked = self.structured.as_mut().and_then(|s| s.observe(&event));
                     show(out, &event, checked.as_ref())?;
                     if let Some(outcome) = outcome {
+                        // The budget gate and the message itself still use exit code 3.
+                        if uploading && outcome == Outcome::Budget && incomplete_upload(session) {
+                            return Ok((Outcome::Failed, None));
+                        }
                         return Ok((outcome, checked));
                     }
                 }
@@ -233,6 +264,15 @@ impl Turns {
         }
         Next::Repair(message)
     }
+}
+
+fn incomplete_upload(session: &Session) -> bool {
+    session.handle.take_attachment_draft().is_some_and(|draft| {
+        draft.files.iter().any(|file| {
+            file.uploaded()
+                .is_none_or(|f| f.status != naparnik_api::AttachmentStatus::Ready)
+        })
+    })
 }
 
 /// An event on the screen; the last one of a turn whose answer fits carries the answer.

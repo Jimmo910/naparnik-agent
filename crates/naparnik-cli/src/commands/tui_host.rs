@@ -569,6 +569,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_terminal_cannot_select_local_files_or_the_clipboard() -> anyhow::Result<()> {
+        use naparnik_core::slash::FileCommand;
+        use naparnik_tui::host::{FileReply, FileRequest};
+
+        let tmp = tempfile::tempdir()?;
+        let server = naparnik_testkit::MockServer::start();
+        let mut ctx = Context::fixture(tmp.path(), &server.url(), "fake-key")?;
+        ctx.child_command = true;
+        let mut session = session_of(&ctx).await?;
+        let (tx, mut rx) = unbounded_channel();
+        let channel = files::Worker::new(&ctx, &session).start(&tx);
+        for cmd in [FileCommand::Add("map.png".into()), FileCommand::Clipboard] {
+            channel.request(FileRequest::Command(cmd));
+            assert!(matches!(rx.recv().await, Some(HostReply::FilesForMessage(
+                FileReply::Draft { report: Err(reason), marks }
+            )) if marks.is_empty() && reason.contains("дочерней команде")));
+        }
+        drop(channel);
+        session.close().await;
+        assert!(server.received().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn checking_a_paste_never_submits_a_draft_with_saved_consent() -> anyhow::Result<()> {
         use naparnik_core::config::attachment_consent::Choice;
         use naparnik_core::permissions::attachments::CheckedAttachment;
@@ -596,6 +620,8 @@ mod tests {
             FileReply::Draft { report: Ok(None), marks }
         )) if marks.len() == 1));
 
+        // Neither a blocked draft operation nor an inspection may wait for the other.
+        let draft = session.uploads.lock().await;
         for (name, exists) in [("local.png", true), ("absent.png", false)] {
             let path = format!("'{}'", ctx.cwd.join(name).display());
             channel.request(FileRequest::Inspect(path.clone()));
@@ -604,7 +630,8 @@ mod tests {
                 FileReply::Inspected { paste, name: found }
             )) if paste == path && found.as_deref() == exists.then_some(name)));
         }
-        assert_eq!(session.uploads.lock().await.marks().len(), 1);
+        assert_eq!(draft.marks().len(), 1);
+        drop(draft);
         assert!(server.received().is_empty());
         drop(channel);
         session.close().await;

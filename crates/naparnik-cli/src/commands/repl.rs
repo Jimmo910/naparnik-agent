@@ -55,6 +55,7 @@ mod background;
 mod changes;
 mod context;
 mod files;
+pub(super) use files::attachments;
 mod loops;
 mod mcp;
 mod memory;
@@ -655,7 +656,7 @@ impl Repl {
 
     /// Prints events until `done` matches one (returned); answers approval requests on the way.
     async fn wait(&mut self, done: impl Fn(&Event) -> bool) -> anyhow::Result<Event> {
-        let mut progress = files::Progress::default();
+        let mut progress = crate::attachments::Progress::default();
         loop {
             tokio::select! {
                 event = self.session.handle.events.recv() => {

@@ -1,3 +1,6 @@
+#[path = "attachments/exec.rs"]
+mod exec;
+
 use super::*;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03\x08\x02\0\0\0";

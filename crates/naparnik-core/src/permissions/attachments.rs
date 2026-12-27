@@ -160,9 +160,62 @@ impl CheckedAttachment {
 
     /// An explicitly supplied image, e.g. the PNG encoded from a clipboard selection.
     pub fn picture(name: &str, bytes: Vec<u8>) -> Result<Self, Refusal> {
+        let file = Self::embedded(name, bytes)?;
+        if file.kind != AttachmentKind::Image {
+            return Err(Refusal::new(&file.filename, Reason::NotPicture));
+        }
+        Ok(file)
+    }
+
+    /// The editor supplied these bytes. Never open a path to replace them.
+    pub fn embedded(name: &str, bytes: Vec<u8>) -> Result<Self, Refusal> {
         let name = checked_name(name)?;
         check_size(&name, bytes.len() as u64)?;
         Self::checked(name, bytes, None)
+    }
+
+    /// Check the original name and location before changing a re-encoded image's
+    /// extension. Editor buffers need not have a file on disk.
+    pub fn embedded_access(
+        original: &str,
+        policy: &PermissionPolicy,
+        cwd: &Path,
+        path: Option<&Path>,
+    ) -> Result<Vec<ReadReason>, Refusal> {
+        use super::{PATHS_CASE_INSENSITIVE, PathVerdict, Rule, components_under, shown_root};
+
+        let name = if original.is_empty() {
+            text::FILE.to_owned()
+        } else {
+            checked_name(original)?
+        };
+        let Some(path) = path else {
+            return Ok(Vec::new());
+        };
+        let guard = policy.guard();
+        let root = guard.root();
+        let (verdict, resolved) = guard.for_root(root).locate(path, cwd, false);
+        if verdict == PathVerdict::Secret {
+            return Err(Refusal::new(&name, Reason::Secret));
+        }
+        let named = cwd.join(path);
+        let alias = components_under(&named, root).map(|parts| parts.join("/"));
+        let absolute = shown_root(&named);
+        let matches = |rule: &Rule| {
+            let test = |name: &str| rule.matches_path("read_file", name, PATHS_CASE_INSENSITIVE);
+            test(&resolved) || test(&absolute) || alias.as_deref().is_some_and(test)
+        };
+        if policy.deny.iter().any(matches) {
+            return Err(Refusal::new(&name, Reason::Denied));
+        }
+        let mut reasons = Vec::new();
+        if policy.ask.iter().any(matches) {
+            reasons.push(ReadReason::Rule);
+        }
+        if verdict == PathVerdict::Outside || alias.is_none() {
+            reasons.push(ReadReason::Outside);
+        }
+        Ok(reasons)
     }
 
     fn checked(
@@ -171,9 +224,6 @@ impl CheckedAttachment {
         source: Option<Selected>,
     ) -> Result<Self, Refusal> {
         let kind = Format::detect(&filename, &bytes)?.kind();
-        if source.is_none() && kind != AttachmentKind::Image {
-            return Err(Refusal::new(&filename, Reason::NotPicture));
-        }
         Ok(Self {
             filename,
             kind,

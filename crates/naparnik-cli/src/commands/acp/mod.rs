@@ -6,6 +6,7 @@
 //! (a [`LocalSet`]), each as a task of its own ([`live`]); only their start has another thread.
 
 mod ask;
+mod files;
 mod live;
 mod model_text;
 mod prompt;
@@ -237,7 +238,7 @@ impl Server {
             "protocolVersion": 1,
             "agentCapabilities": {
                 "loadSession": true,
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
+                "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
                 "mcpCapabilities": {"http": false, "sse": false},
                 "sessionCapabilities": {"close": {}, "list": {}},
             },
