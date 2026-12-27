@@ -46,6 +46,7 @@ mod stderr;
 mod text;
 mod tool;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -66,6 +67,7 @@ use server::{Server, StartContext};
 use sign_in::Turns;
 pub use sign_in::{SignInError, SignedIn, SignedOut};
 use tokio::sync::watch;
+use tool::has_usable_schema;
 pub use tool::{
     MAX_DESCRIPTION_CHARS, McpTool, TOOL_PREFIX, cut_description, definition_chars, schema_chars,
     tool_name,
@@ -208,6 +210,7 @@ fn offer(
     remote_tools: &[rmcp::model::Tool],
 ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut accepted = HashSet::new();
     let mut warnings = Vec::new();
     let mut over_limits = 0;
     let mut duplicates: Vec<&str> = Vec::new();
@@ -215,23 +218,21 @@ fn offer(
         .iter()
         .filter(|t| server.config.tool_enabled(&t.name))
     {
-        let tool = McpTool::new(Arc::clone(server), remote);
-        let spec = tool.spec();
-        if schema_chars(&spec) > MAX_SCHEMA_CHARS {
+        let name = tool_name(server.name(), &remote.name);
+        if !has_usable_schema(remote) {
             over_limits += 1;
-        } else if tools.iter().any(|t| t.spec().name == spec.name) {
+        } else if accepted.contains(&name) {
             duplicates.push(&remote.name);
         } else if tools.len() >= MAX_TOOLS_PER_SERVER {
             over_limits += 1;
         } else {
-            tools.push(Arc::new(tool));
+            accepted.insert(name);
+            tools.push(Arc::new(McpTool::new(Arc::clone(server), remote)));
         }
     }
     if over_limits > 0 {
         warnings.push(format!(
-            "{} {}: {} {over_limits} ({} {MAX_TOOLS_PER_SERVER} {} {MAX_SCHEMA_CHARS} {})",
-            text::SERVER,
-            server.name(),
+            "{} {over_limits} ({} {MAX_TOOLS_PER_SERVER} {} {MAX_SCHEMA_CHARS} {})",
             text::TOOLS_DROPPED,
             text::TOOLS_LIMIT,
             text::TOOLS_LIMIT_AND,
@@ -239,15 +240,20 @@ fn offer(
         ));
     }
     if !duplicates.is_empty() {
-        warnings.push(format!(
-            "{} {}: {}: {}",
-            text::SERVER,
-            server.name(),
+        warnings.push(server.clean(&format!(
+            "{}: {}",
             text::DUPLICATES_DROPPED,
             names_list(&duplicates)
-        ));
+        )));
     }
-    (tools, warnings)
+    let at_start = warnings
+        .iter()
+        .map(|note| format!("{} {}: {note}", text::SERVER, server.name()))
+        .collect();
+    server.offered.send_modify(|now| {
+        Arc::make_mut(now).tool_warnings = warnings;
+    });
+    (tools, at_start)
 }
 
 impl McpManager {
@@ -367,7 +373,7 @@ impl McpManager {
                         resources: offered.resources.reading,
                         prompts: offered.prompts.reading,
                     },
-                    notes: offered.notes(),
+                    notes: offered.status_notes(),
                     name: server.name().to_owned(),
                     source: server.config.source,
                     transport: server.config.transport.kind(),

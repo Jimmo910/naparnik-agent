@@ -105,33 +105,45 @@ fn body(server: &str, messages: Vec<PromptMessage>) -> Result<String, Failure> {
 }
 
 impl Server {
-    /// The prompt the user calls `typed`. For one that is not known the server is connected, if it is not,
-    /// and the end of a list that is still being read is waited for, all until `over`.
-    async fn prompt_named(self: &Arc<Self>, typed: &str, over: Instant) -> Result<Prompt, String> {
+    /// Look up the prompt and bind its arguments on the connection that gets the request.
+    async fn prompt_once(
+        self: &Arc<Self>,
+        typed: &str,
+        args: &str,
+        over: Instant,
+    ) -> Result<Option<(String, Vec<PromptMessage>)>, String> {
+        let connection = self
+            .connected_by(over, |now| now.prompts.reading)
+            .await
+            .map_err(|_| self.state_line())?;
+        let offered = &connection.offered;
+        if offered.prompts.reading {
+            return Err(text::prompts_not_in_time(
+                self.name(),
+                self.config.tool_timeout.as_secs(),
+            ));
+        }
         let wanted = key(typed);
-        let find = |offered: &Offered| {
-            let mut prompts = offered.prompts.items.iter();
-            prompts.find(|prompt| key(&prompt.typed) == wanted).cloned()
-        };
-        if let Some(prompt) = find(&self.offered()) {
-            return Ok(prompt);
-        }
-        if self.connected_by(over).await.is_err() {
-            return Err(self.state_line());
-        }
-        let enough = |now: &Offered| !now.prompts.reading || find(now).is_some();
-        let in_time = self.lists_until(enough, over).await;
-        let offered = self.offered();
-        find(&offered).ok_or_else(|| self.why_no_prompt(&offered, in_time))
+        let prompt = offered
+            .prompts
+            .items
+            .iter()
+            .find(|prompt| key(&prompt.typed) == wanted)
+            .ok_or_else(|| self.why_no_prompt(offered))?;
+        let arguments = prompt.arguments(args).ok_or_else(|| {
+            let usage = format!("/{}:{} {}", self.name(), prompt.typed, prompt.usage());
+            text::prompt_usage(usage.trim_end(), prompt.is_in_order())
+        })?;
+        let params = GetPromptRequestParams::new(&prompt.name).with_arguments(arguments);
+        let answer = connection.peer.get_prompt(params).await;
+        let answer = self.received(connection.id, answer).await?;
+        Ok(answer.map(|answer| (prompt.typed.clone(), answer.messages)))
     }
 
-    /// Why a prompt is not in the list `offered`; `in_time`: the list was read to its end, wherever that is.
-    fn why_no_prompt(&self, offered: &Offered, in_time: bool) -> String {
+    /// Why a prompt is not in the list `offered`.
+    fn why_no_prompt(&self, offered: &Offered) -> String {
         if self.wants_sign_in() {
             return self.state_line();
-        }
-        if !in_time {
-            return text::prompts_not_in_time(self.name(), self.config.tool_timeout.as_secs());
         }
         let why = offered.prompts.notes.first();
         match why.filter(|_| offered.prompts.is_part()) {
@@ -153,20 +165,10 @@ impl Offers {
         let (name, typed) = call.name.split_once(':').ok_or_else(unknown)?;
         // Names of servers are in lower case.
         let server = self.server(&name.to_lowercase()).ok_or_else(unknown)?;
-        // One for the list and the request.
-        let over = server.call_deadline();
-        let prompt = server.prompt_named(typed, over).await?;
-        let arguments = prompt.arguments(&call.args).ok_or_else(|| {
-            let usage = format!("/{}:{} {}", server.name(), prompt.typed, prompt.usage());
-            text::prompt_usage(usage.trim_end(), prompt.is_in_order())
-        })?;
-        let params = GetPromptRequestParams::new(&prompt.name).with_arguments(arguments);
-        let answer = server.request_by(over, |peer| {
-            let params = params.clone();
-            async move { peer.get_prompt(params).await }
-        });
-        let answer = answer.await.map_err(|why| why.screen)?;
-        let whole = body(server.name(), answer.messages).map_err(|why| why.screen)?;
+        let (prompt, messages) = server
+            .request(async |over| server.prompt_once(typed, &call.args, over).await)
+            .await?;
+        let whole = body(server.name(), messages)?;
         if whole.trim().is_empty() {
             return Err(text::EMPTY_PROMPT.to_owned());
         }
@@ -178,7 +180,7 @@ impl Offers {
                 given.trim_start().lines().next().unwrap_or_default(),
                 MAX_FIRST_LINE_CHARS,
             ),
-            text: model_text::prompt(server.name(), &prompt.typed, &given),
+            text: model_text::prompt(server.name(), &prompt, &given),
             warnings: cut.into_iter().chain(notice).collect(),
         })
     }

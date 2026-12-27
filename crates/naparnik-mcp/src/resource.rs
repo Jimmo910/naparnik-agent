@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::line::line;
 use crate::lists::{MAX_ADDRESS_CHARS, is_address};
 use crate::offers::{Offered, Offers};
-use crate::request::Failure;
+use crate::request::{Connection, Failure};
 use crate::server::Server;
 use crate::{model_text, text};
 
@@ -69,18 +69,6 @@ fn text_of(what: &str, contents: Vec<ResourceContents>) -> Result<String, Failur
     match refused {
         Some(refused) if !has_text => Err(refused),
         _ => Ok(parts.join("\n")),
-    }
-}
-
-impl Server {
-    /// The text of the resource at `address`.
-    async fn read_resource(self: &Arc<Self>, address: &str) -> Result<String, Failure> {
-        let params = ReadResourceRequestParams::new(address);
-        let answer = self.request(|peer| {
-            let params = params.clone();
-            async move { peer.read_resource(params).await }
-        });
-        text_of(&shown(self.name(), address), answer.await?.contents)
     }
 }
 
@@ -173,12 +161,13 @@ impl ResourceTool {
             let list = list_for_model(server.name(), &server.offered());
             return ToolOutput::ok(truncate_middle(&list, max));
         };
+        let mut resource = Named::new(server, address);
         let read = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => {
                 return ToolOutput::error(model_text::CALL_CANCELLED);
             }
-            read = server.read_resource(address) => read,
+            read = resource.read() => read,
         };
         let mut output = match read {
             Ok(text) => {
@@ -324,36 +313,71 @@ fn mentions(text: &str, is_server: impl Fn(&str) -> bool) -> Vec<Mention<'_>> {
     found
 }
 
-/// A resource the user names, with the reason not to ask for it, if there is one already.
+/// A resource named by the user or the model.
 struct Named<'a> {
     server: &'a Arc<Server>,
     address: &'a str,
+    /// An unquoted word whose final punctuation depends on the list.
+    word: Option<&'a str>,
     refused: Option<Failure>,
     /// A punctuation mark behind it was left out, though the list did not come that says whether it is a
     /// part of the address.
     guessed: bool,
 }
 
-impl Server {
-    /// The address that `word`, which stood without quotes, names ([`meant`]). Only the list says whether a
-    /// punctuation mark at its end is a part of it, so the server is connected for that, if it is not, and
-    /// a list that is still being read is waited for until `over`.
-    async fn address_in<'a>(
-        self: &Arc<Self>,
-        word: &'a str,
-        over: Instant,
-    ) -> Result<&'a str, Failure> {
-        let may_list = self.wants_sign_in() || self.offered().has_resources;
-        if trimmed(word) == word || trimmed(word).is_empty() || !may_list {
-            return Ok(trimmed(word));
+impl<'a> Named<'a> {
+    fn new(server: &'a Arc<Server>, address: &'a str) -> Self {
+        Self {
+            server,
+            address,
+            word: None,
+            refused: None,
+            guessed: false,
         }
-        self.connected_by(over).await?;
-        let known = |now: &Offered| !now.resources.reading || lists(now, word);
-        if !self.lists_until(known, over).await {
+    }
+
+    async fn unquoted(server: &'a Arc<Server>, word: &'a str, over: Instant) -> Self {
+        let address = trimmed(word);
+        if address == word || address.is_empty() {
+            return Self::new(server, address);
+        }
+        if !server.wants_sign_in() && !server.offered().has_resources {
+            return Self::new(server, address);
+        }
+        let mut resource = Self::new(server, word);
+        resource.word = Some(word);
+        resource.refused = resource.resolve(over).await.err();
+        resource
+    }
+
+    /// Resolve punctuation before counting distinct addresses, then again on the connection
+    /// that reads the resource. A sign-in or a restart can change the list in between.
+    async fn resolve(&mut self, over: Instant) -> Result<Connection, Failure> {
+        let reading = |now: &Offered| self.word.is_some() && now.resources.reading;
+        let connection = self.server.connected_by(over, reading).await?;
+        let Some(word) = self.word else {
+            return Ok(connection);
+        };
+        if connection.offered.resources.reading {
             let screen = text::ADDRESS_UNCLEAR.to_owned();
             return Err((model_text::ADDRESS_UNCLEAR.to_owned(), screen).into());
         }
-        Ok(meant(&self.offered(), word))
+        self.address = meant(&connection.offered, word);
+        self.guessed = self.address != word && connection.offered.resources.unread;
+        Ok(connection)
+    }
+
+    async fn read(&mut self) -> Result<String, Failure> {
+        let server = self.server;
+        let answer = server
+            .request(async |over| {
+                let connection = self.resolve(over).await?;
+                let params = ReadResourceRequestParams::new(self.address);
+                let answer = connection.peer.read_resource(params).await;
+                server.received(connection.id, answer).await
+            })
+            .await?;
+        text_of(&shown(server.name(), self.address), answer.contents)
     }
 }
 
@@ -370,23 +394,15 @@ impl Offers {
         let mentions: Vec<_> = mentions.into_iter().filter_map(of_server).collect();
         for (mention, server, over) in mentions {
             let word = mention.address;
-            let address = if mention.exact {
-                Ok(word)
+            let resource = if mention.exact {
+                Named::new(server, word)
             } else {
-                server.address_in(word, over).await
+                Named::unquoted(server, word, over).await
             };
-            let (address, refused) = match address {
-                Ok(address) => (address, None),
-                Err(why) => (word, Some(why)),
-            };
+            let address = resource.address;
             let there = |n: &Named<'_>| n.address == address && Arc::ptr_eq(n.server, server);
             if !address.trim().is_empty() && !found.iter().any(there) {
-                found.push(Named {
-                    server,
-                    address,
-                    refused,
-                    guessed: address != word && server.offered().resources.unread,
-                });
+                found.push(resource);
             }
         }
         found
@@ -409,20 +425,21 @@ impl Offers {
 
 /// Reads the resource the user names; one that cannot be read is said to both.
 async fn attach(resource: &mut Named<'_>, max_chars: usize, out: &mut Attached) {
-    let (server, address) = (resource.server, resource.address);
-    let what = shown(server.name(), address);
+    let server = resource.server;
     let refused = |model: &str, screen: String| Err((model.to_owned(), screen).into());
     // One that waits for a sign-in is asked: the request takes a new sign-in or says that there is none.
     let read = if let Some(why) = resource.refused.take() {
         Err(why)
     } else if !server.wants_sign_in() && !server.offered().has_resources {
         refused(model_text::NO_RESOURCES, text::NO_RESOURCES.to_owned())
-    } else if address.chars().count() > MAX_ADDRESS_CHARS {
+    } else if resource.address.chars().count() > MAX_ADDRESS_CHARS {
         let screen = text::address_too_long(MAX_ADDRESS_CHARS);
         refused(model_text::ADDRESS_TOO_LONG, screen)
     } else {
-        server.read_resource(address).await
+        resource.read().await
     };
+    let address = resource.address;
+    let what = shown(server.name(), address);
     let (text, event) = match read {
         Ok(text) => {
             let (all, given) = (text.chars().count(), truncate_middle(&text, max_chars));

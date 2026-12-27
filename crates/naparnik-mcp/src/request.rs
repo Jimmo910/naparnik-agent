@@ -7,8 +7,9 @@ use naparnik_core::tool::ToolOutput;
 use rmcp::service::{Peer, RoleClient, ServiceError};
 use tokio::time::{Instant, sleep, timeout_at};
 
+use crate::offers::Offered;
 use crate::server::Server;
-use crate::{McpServerState, model_text, text};
+use crate::{model_text, text};
 
 /// Why there is no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,38 +40,44 @@ impl From<Failure> for ToolOutput {
     }
 }
 
-impl Server {
-    /// The answer to the request `make` sends. There is one deadline for all of it: the wait for a
-    /// connection, a restart, the request and the one after a refused sign-in. Dropped, it cancels the
-    /// request.
-    pub(crate) async fn request<T, F>(
-        self: &Arc<Self>,
-        make: impl Fn(Peer<RoleClient>) -> F + Send + Sync,
-    ) -> Result<T, Failure>
-    where
-        T: Send,
-        F: Future<Output = Result<T, ServiceError>> + Send,
-    {
-        self.request_by(self.call_deadline(), make).await
+/// A prompt command reports errors to the user only.
+impl From<Failure> for String {
+    fn from(why: Failure) -> Self {
+        why.screen
     }
+}
 
+/// A request must use the lists of the connection it goes to.
+pub(crate) struct Connection {
+    pub(crate) peer: Peer<RoleClient>,
+    pub(crate) id: usize,
+    pub(crate) offered: Arc<Offered>,
+}
+
+impl Server {
     /// When a call that begins now is over.
     pub(crate) fn call_deadline(&self) -> Instant {
         sleep(self.config.tool_timeout).deadline()
     }
 
-    /// [`Self::request`] as a part of a call that is over at `over`.
-    pub(crate) async fn request_by<T, F>(
-        self: &Arc<Self>,
-        over: Instant,
-        make: impl Fn(Peer<RoleClient>) -> F + Send + Sync,
-    ) -> Result<T, Failure>
-    where
-        T: Send,
-        F: Future<Output = Result<T, ServiceError>> + Send,
-    {
-        let answer = timeout_at(over, self.request_signed_in(&make)).await;
-        answer.unwrap_or_else(|_| Err(self.not_in_time()))
+    /// One deadline for connecting, reading the list and sending the request. After a sign-in
+    /// refusal prepare the request anew, since even the order of arguments may have changed.
+    pub(crate) async fn request<T, E: From<Failure>>(
+        &self,
+        mut attempt: impl AsyncFnMut(Instant) -> Result<Option<T>, E>,
+    ) -> Result<T, E> {
+        let over = self.call_deadline();
+        let send = async {
+            for _ in 0..2 {
+                if let Some(answer) = attempt(over).await? {
+                    return Ok(answer);
+                }
+            }
+            Err(Failure::from(self.down_texts()).into())
+        };
+        timeout_at(over, send)
+            .await
+            .unwrap_or_else(|_| Err(self.not_in_time().into()))
     }
 
     /// The time of a call is over.
@@ -83,45 +90,33 @@ impl Server {
         }
     }
 
-    /// Connects a server that is not connected, as a call that is over at `over` does: what it offers is to
-    /// be known before anything is asked of it.
-    pub(crate) async fn connected_by(self: &Arc<Self>, over: Instant) -> Result<(), Failure> {
-        if self.state() == McpServerState::Running {
-            return Ok(());
-        }
-        let peer = timeout_at(over, self.peer()).await;
-        peer.map_err(|_| self.not_in_time())??;
-        Ok(())
-    }
-
-    async fn request_signed_in<T, F>(
+    /// Check the transport even if the server still looks running. While a list is being
+    /// read its items belong to the previous connection, for display and completion only.
+    pub(crate) async fn connected_by(
         self: &Arc<Self>,
-        make: &(impl Fn(Peer<RoleClient>) -> F + Send + Sync),
-    ) -> Result<T, Failure>
-    where
-        T: Send,
-        F: Future<Output = Result<T, ServiceError>> + Send,
-    {
-        // The second time with the sign-in stored now, if the server refused the one before.
-        for _ in 0..2 {
-            if let Some(answer) = self.request_once(make).await? {
-                return Ok(answer);
+        over: Instant,
+        reading: impl Fn(&Offered) -> bool + Sync,
+    ) -> Result<Connection, Failure> {
+        loop {
+            let peer = timeout_at(over, self.peer()).await;
+            let (peer, id) = peer.map_err(|_| self.not_in_time())??;
+            let ready = |now: &Offered| now.connection != Some(id) || !reading(now);
+            self.lists_until(ready, over).await;
+            let offered = self.offered();
+            if offered.connection == Some(id) {
+                return Ok(Connection { peer, id, offered });
             }
+            // Another connection took its place while the list was being read.
         }
-        Err(self.down_texts().into())
     }
 
     /// `None`: the server wants a sign-in, it did not take the request.
-    async fn request_once<T, F>(
-        self: &Arc<Self>,
-        make: &(impl Fn(Peer<RoleClient>) -> F + Send + Sync),
-    ) -> Result<Option<T>, Failure>
-    where
-        T: Send,
-        F: Future<Output = Result<T, ServiceError>> + Send,
-    {
-        let (peer, connection) = self.peer().await?;
-        let error = match make(peer).await {
+    pub(crate) async fn received<T>(
+        &self,
+        connection: usize,
+        answer: Result<T, ServiceError>,
+    ) -> Result<Option<T>, Failure> {
+        let error = match answer {
             Ok(answer) => return Ok(Some(answer)),
             Err(error) => error,
         };
