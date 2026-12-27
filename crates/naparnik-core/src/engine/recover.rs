@@ -128,6 +128,10 @@ impl Sent {
         }
     }
 
+    fn saved_attachments(&self, uuid: &str) -> &[AttachmentRef] {
+        self.saved_files.get(uuid).map_or(&[], Vec::as_slice)
+    }
+
     /// `saved` is the message we sent (or the first of the results we sent, or the result of the
     /// server tool we accepted): nothing of it has arrived, so only its place and content tell.
     fn is_saved_as(&self, saved: &ConversationMessage) -> bool {
@@ -136,11 +140,7 @@ impl Sent {
                 saved.role == "user"
                     && saved.user_text() == Some(text.as_str())
                     && saved.parent_uuid == self.message.parent_uuid
-                    && self
-                        .saved_files
-                        .get(&saved.uuid)
-                        .map_or(&[][..], Vec::as_slice)
-                        == self.message.attachments()
+                    && self.saved_attachments(&saved.uuid) == self.message.attachments()
             }
             OutgoingContent::ToolResults(results) => {
                 is_result(saved) && results.iter().any(|sent| answers_same_call(saved, sent))
@@ -190,7 +190,11 @@ impl Sent {
         let mut missed = Vec::new();
         let mut last = if let Some(uuid) = &self.arrived {
             let saved = saved.iter().find(|m| &m.uuid == uuid)?;
-            if saved.role == "user" && !self.is_saved_as(saved) {
+            // A plain echo already identifies the question even when history omits
+            // its full text. If either side has files, check all three fields.
+            let files =
+                !self.message.attachments().is_empty() || !self.saved_attachments(uuid).is_empty();
+            if saved.role == "user" && files && !self.is_saved_as(saved) {
                 return None;
             }
             saved
@@ -527,6 +531,27 @@ mod tests {
         let list = [result("error"), answer("a1", "t1")];
         let accepted = sent_result(ToolStatus::Accepted);
         assert_eq!(uuids(&accepted, &list), found(&["t1", "a1"]));
+    }
+
+    #[test]
+    fn an_echo_identifies_a_plain_question_but_files_still_require_a_full_match() {
+        let mut list = [question("u1"), answer("a1", "u1")];
+        list[0].content = Value::Null;
+        let mut sent = sent_question(Some("u1"));
+        assert_eq!(uuids(&sent, &list), found(&["a1"]));
+        assert_eq!(uuids(&sent_question(None), &list), None);
+
+        let files = vec![AttachmentRef {
+            uuid: "00000000-0000-4000-8000-000000000001".to_owned(),
+        }];
+        sent.saved_files.insert("u1".to_owned(), files.clone());
+        assert_eq!(uuids(&sent, &list), None);
+        sent.message = sent.message.with_attachments(files);
+        assert_eq!(uuids(&sent, &list), None);
+        list[0] = question("u1");
+        assert_eq!(uuids(&sent, &list), found(&["a1"]));
+        sent.saved_files.clear();
+        assert_eq!(uuids(&sent, &list), None);
     }
 
     #[test]
