@@ -820,6 +820,46 @@ fn the_path_hint_for_fish_is_fish_add_path() {
     assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_apparmor_hint_requires_an_installed_bwrap_that_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = new_home(tmp.path());
+    let src = fake_binary(tmp.path(), "v1");
+    // Keep the host's bwrap out of PATH even when it is installed for the sandbox tests.
+    let tools = tmp.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    for name in [
+        "id", "ls", "awk", "mkdir", "mktemp", "cp", "chmod", "uname", "mv", "rm", "cmp",
+    ] {
+        std::os::unix::fs::symlink(find_program(name).unwrap(), tools.join(name)).unwrap();
+    }
+    write_executable(&tools.join("cat"), "#!/bin/sh\necho 1\n").unwrap();
+    // A saved key keeps the login instructions from mentioning doctor separately.
+    let envs = [
+        ("PATH", tools.to_str().unwrap()),
+        ("NAPARNIK_API_KEY", FAKE_KEY),
+    ];
+    let shell = &shells()[0];
+    let run = || install_with_env(shell, &home, &envs, &src);
+
+    let missing = run();
+    assert!(!missing.contains("AppArmor"), "{missing}");
+    assert!(!missing.contains("sysctl"), "{missing}");
+    assert!(missing.contains("install bubblewrap"), "{missing}");
+    assert!(missing.contains("naparnik doctor"), "{missing}");
+
+    let bwrap = tools.join("bwrap");
+    write_executable(&bwrap, "#!/bin/sh\nexit 1\n").unwrap();
+    let failed = run();
+    assert!(failed.contains("AppArmor"), "{failed}");
+    assert!(!failed.contains("install bubblewrap"), "{failed}");
+
+    write_executable(&bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+    let working = run();
+    assert!(!working.contains("AppArmor"), "{working}");
+}
+
 /// Run as root (an `id` that says uid 0) with a home of another user: a warning, the install
 /// still goes on.
 #[test]
