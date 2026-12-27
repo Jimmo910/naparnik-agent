@@ -262,7 +262,7 @@ impl ToolActivity {
     pub(crate) fn asker(&self, call_id: Option<&str>, summary: &str) -> Option<&str> {
         self.entries
             .iter()
-            .find(|e| Some(e.call_id.as_str()) == call_id)
+            .rfind(|e| Some(e.call_id.as_str()) == call_id)
             .filter(|e| e.name != AGENT_TOOL || e.label == label(AGENT_TOOL, summary))
             .map(|e| e.name.as_str())
     }

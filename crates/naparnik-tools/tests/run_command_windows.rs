@@ -7,10 +7,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use naparnik_core::config::{Check, CheckOrigin};
+use naparnik_core::config::{Check, CheckOrigin, SandboxMode};
 use naparnik_core::protocol::Event;
+use naparnik_core::sandbox::bwrap::repo_watch::{self, RepoWatch};
+use naparnik_core::sandbox::{
+    Availability, CommandSandbox, ProbeRunner, SandboxBackend, SandboxError, SandboxNotice,
+    SandboxPolicy, ScanLimits,
+};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutcome, ToolRegistry};
 use naparnik_testkit::{check_console_is_left_alone, is_gone, wait_until_gone};
+use naparnik_tools::command::SystemProbeRunner;
 use naparnik_tools::{Checks, RunCommand};
 use serde_json::json;
 
@@ -20,25 +26,80 @@ fn a_command_leaves_the_console_as_it_was() {
     check_console_is_left_alone(dir.path(), "commands_in_this_console").unwrap();
 }
 
+/// Use the real repository watch around the test command, without changing file permissions.
+#[derive(Debug, Default)]
+struct Watched(RepoWatch);
+
+impl SandboxBackend for Watched {
+    fn name(&self) -> &'static str {
+        "watched"
+    }
+
+    fn probe(&self, _runner: &dyn ProbeRunner) -> Availability {
+        Availability::Available
+    }
+
+    fn wrap(&self, _: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
+        Ok(argv.to_vec())
+    }
+
+    fn background(&self, starts: bool) {
+        self.0.background(starts);
+    }
+
+    fn command_starts(&self, policy: &SandboxPolicy) {
+        self.0.command_starts(policy, ScanLimits::default());
+    }
+
+    fn command_ended(&self, policy: &SandboxPolicy) -> Option<SandboxNotice> {
+        repo_watch::notice(&self.0.command_ended(policy, ScanLimits::default()))
+    }
+}
+
+fn watched_project(root: &Path) -> ToolContext {
+    let git = root.join(".git");
+    for dir in ["objects", "refs/heads", "hooks"] {
+        std::fs::create_dir_all(git.join(dir)).unwrap();
+    }
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(git.join("config"), "[core]\nbare = false\n").unwrap();
+    std::fs::write(root.join("sample"), "[core]\nfsmonitor = example\n").unwrap();
+    let mut ctx = ToolContext::new(root.to_path_buf(), root.to_path_buf());
+    let policy = SandboxPolicy {
+        project_root: root.to_path_buf(),
+        git_roots: vec![root.to_path_buf()],
+        ..SandboxPolicy::default()
+    };
+    ctx.sandbox = Arc::new(CommandSandbox::new(
+        SandboxMode::Required,
+        policy,
+        Arc::new(Watched::default()),
+        &SystemProbeRunner,
+    ));
+    ctx
+}
+
 #[tokio::test]
 async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut ctx = ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let mut ctx = watched_project(dir.path());
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     ctx.events = Some(tx);
     // Only this helper checks the stop file. It also exits on its own if the test fails.
     let command = "$p = Start-Process powershell -NoNewWindow -PassThru \
         -ArgumentList '-NoProfile','-Command','Start-Sleep 5; Set-Content ready yes; \
         for ($i=0; $i -lt 600 -and !(Test-Path stop); $i++) { Start-Sleep -Milliseconds 100 }; \
-        if (Test-Path stop) { Set-Content stopped yes }'; \
+        if (Test-Path stop) { Copy-Item sample .git/config.worktree; Set-Content stopped yes }'; \
         $p.Id; exit 7";
     let args = json!({"command": command, "timeout_sec": 15});
     let start = Instant::now();
     let out = RunCommand.run(args, &ctx).await;
     let elapsed = start.elapsed();
+    // Give the task holding the job time to run before checking the helper.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let helper = out.text.lines().find_map(|s| s.trim().parse::<u32>().ok());
     let gone = helper.map(is_gone).transpose();
     std::fs::write(dir.path().join("stop"), b"stop").unwrap();
@@ -60,6 +121,18 @@ async fn the_deadline_reports_the_shell_code_and_leaves_its_helper_running() {
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(
         |event| matches!(event, Event::Warning { message } if message.contains("ещё работают"))
     ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, Event::Warning { message } if message.contains("фоновая команда"))
+            {
+                return;
+            }
+        }
+        panic!("missing repository notice");
+    })
+    .await
+    .unwrap();
+    assert!(dir.path().join(".git/config.worktree").is_file());
 }
 
 #[tokio::test]

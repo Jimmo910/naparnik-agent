@@ -156,7 +156,12 @@ mod tests {
         assert!(e401.contains("portal.1c.ru"), "{e401}");
         assert!(e401.contains("naparnik login"), "{e401}");
         let tariff = shown(402, br#"{"error":"x","error_type":"no_active_tariff"}"#);
-        assert!(tariff.contains("нет активной подписки"), "{tariff}");
+        assert!(tariff.contains("нет активной опции"), "{tariff}");
+        assert!(
+            tariff.contains("Привяжите ключ API к опции тарифа"),
+            "{tariff}"
+        );
+        assert!(tariff.contains("1С:Напарник"), "{tariff}");
         assert!(tariff.contains("code.1c.ai/tokens"), "{tariff}");
         let slow = shown(429, br#"{"error":"x","error_type":"rate_limit_exceeded"}"#);
         assert!(slow.contains("HTTP 429"), "{slow}");
@@ -178,6 +183,7 @@ mod tests {
     fn budget_and_network_hints() {
         let e = ApiError::from_http_body(402, br#"{"error":"x","error_type":"budget_exceeded"}"#);
         assert!(describe_api_error(&e).contains("naparnik budget"));
+        assert!(!describe_api_error(&e).contains(text::NO_TARIFF_HINT));
         let e = ApiError::Network {
             message: "refused".into(),
         };

@@ -35,6 +35,30 @@ fn resolve(path: &Path, name: &str) -> Result<PathBuf, Refusal> {
     path.canonicalize().map_err(|e| read_error(name, &e))
 }
 
+/// Keep the spelling below each link to the project, including any inner folder links.
+fn project_aliases(named: &Path, root: &Path, name: &str) -> Result<Vec<String>, Refusal> {
+    let mut aliases = Vec::new();
+    let mut add = |path: &Path, base: &Path| {
+        if let Some(parts) = components_under(path, base) {
+            aliases.push(parts.join("/"));
+        }
+    };
+    add(named, root);
+    if let (Some(parent), Some(leaf)) = (named.parent(), named.file_name()) {
+        add(&resolve(parent, name)?.join(leaf), root);
+    }
+    // The parent above already covers a link directly to the file.
+    for prefix in named.ancestors().skip(2) {
+        if prefix == root || prefix.parent().is_none() {
+            break;
+        }
+        if components_under(&resolve(prefix, name)?, root).is_some_and(|rest| rest.is_empty()) {
+            add(named, prefix);
+        }
+    }
+    Ok(aliases)
+}
+
 impl Access {
     fn inspect(policy: &PermissionPolicy, named: &Path, name: &str) -> Result<Self, Refusal> {
         let guard = policy.guard();
@@ -59,25 +83,14 @@ impl Access {
         if resolved != rule_path || actual != verdict {
             return Err(Refusal::new(name, Reason::Changed));
         }
-        // Restrictive rules see the resolved path and the spelling of an alias in the project.
-        let alias = components_under(named, root).map(|parts| parts.join("/"));
-        // A linked working directory can hide the project prefix. Resolve just the
-        // parent so the last link still has its own name when matching rules.
-        let parent_alias = match (named.parent(), named.file_name()) {
-            (Some(parent), Some(leaf)) => {
-                let path = resolve(parent, name)?.join(leaf);
-                components_under(&path, root).map(|parts| parts.join("/"))
-            }
-            _ => None,
-        };
+        let aliases = project_aliases(named, root, name)?;
         let original = shown_root(named);
         let matches = |rule: &Rule| {
             let matches_path =
                 |path: &str| rule.matches_path("read_file", path, PATHS_CASE_INSENSITIVE);
             matches_path(&rule_path)
                 || matches_path(&original)
-                || alias.as_deref().is_some_and(matches_path)
-                || parent_alias.as_deref().is_some_and(matches_path)
+                || aliases.iter().any(|path| matches_path(path))
         };
         if policy.deny.iter().any(matches) {
             return Err(Refusal::new(name, Reason::Denied));
