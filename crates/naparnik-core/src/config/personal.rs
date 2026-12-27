@@ -3,18 +3,13 @@
 //! settings file has a key for that consent.
 
 use serde::Deserialize as _;
-use std::fs::{File, TryLockError};
-use std::io;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use toml_edit::{Array, DocumentMut, value};
 
-use super::persist::{PersistError, io_error, write_document};
+use super::persist::{PersistError, io_error, lock_companion, write_document};
 use super::{Dirs, Settings, trust};
 use crate::text;
-
-/// Allow time for a batch of synced writes on Windows.
-const LOCK_TRIES: usize = if cfg!(windows) { 500 } else { 100 };
 
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,25 +118,8 @@ fn lock_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{stem}.lock"))
 }
 
-/// Hold the sibling lock through the atomic replacement of the document.
-fn lock(dirs: &Dirs, path: &Path) -> Result<File, PersistError> {
-    let lock_path = lock_path(path);
-    std::fs::create_dir_all(&dirs.config).map_err(|e| io_error(&dirs.config, &e))?;
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| io_error(&lock_path, &e))?;
-    for _ in 0..LOCK_TRIES {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(e)) => return Err(io_error(&lock_path, &e)),
-        }
-    }
-    Err(io_error(&lock_path, &io::ErrorKind::WouldBlock.into()))
+fn lock(path: &Path) -> Result<File, PersistError> {
+    lock_companion(path, &lock_path(path))
 }
 
 /// The personal rules saved for this project at the start of a session.
@@ -164,7 +142,7 @@ pub fn save_agent_consent(
     consent: AgentConsent,
 ) -> Result<PathBuf, PersistError> {
     let path = file(dirs, root)?;
-    let _lock = lock(dirs, &path)?;
+    let _lock = lock(&path)?;
     let mut rules = read(&path)?;
     if rules.agents < Some(consent) {
         rules.agents = Some(consent);
@@ -180,7 +158,7 @@ pub fn withdraw_agent_consent(dirs: &Dirs, root: &Path) -> Result<(), PersistErr
     if !dir.try_exists().map_err(|e| io_error(dir, &e))? {
         return Ok(());
     }
-    let _lock = lock(dirs, &path)?;
+    let _lock = lock(&path)?;
     let mut rules = read(&path)?;
     if rules.agents.take().is_some() {
         write(&path, rules)?;
@@ -201,7 +179,7 @@ pub fn add_project_allow_rule(
     rule: &str,
 ) -> Result<PathBuf, PersistError> {
     let path = file(dirs, root)?;
-    let _lock = lock(dirs, &path)?;
+    let _lock = lock(&path)?;
     let mut rules = read(&path)?;
     let allow = rules.allow.get_or_insert_default();
     if !allow.iter().any(|item| item == rule) {
@@ -268,6 +246,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn the_personal_lock_is_private_and_requires_a_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dirs = Dirs::from_bases(root, root);
+        let saved = add_project_allow_rule(&dirs, root, "edit_file").unwrap();
+        let companion = lock_path(&saved);
+        let mode = companion.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let path = file(&dirs, &other).unwrap();
+        symlink(companion, lock_path(&path)).unwrap();
+        let error = add_project_allow_rule(&dirs, &other, "edit_file").unwrap_err();
+        assert!(error.to_string().contains(text::PERSIST_NOT_REGULAR));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn personal_updates_require_the_project_lock() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -276,7 +275,8 @@ mod tests {
         std::fs::create_dir_all(lock_path(&path)).unwrap();
         let original = "allow = []\nagents = \"in_sandbox\"\n";
         std::fs::write(&path, original).unwrap();
-        assert!(add_project_allow_rule(dirs, root, "edit_file").is_err());
+        let error = add_project_allow_rule(dirs, root, "edit_file").unwrap_err();
+        assert!(error.to_string().contains(text::PERSIST_NOT_REGULAR));
         assert!(withdraw_agent_consent(dirs, root).is_err());
         assert!(save_agent_consent(dirs, root, AgentConsent::WithoutSandbox).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);

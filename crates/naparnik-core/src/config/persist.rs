@@ -9,6 +9,10 @@ use std::time::Duration;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, TableLike, Value, value};
 
 use super::trust::{ProjectPin, canonical};
+use crate::text;
+
+/// Allow time for a batch of synced writes on Windows.
+const LOCK_TRIES: usize = if cfg!(windows) { 500 } else { 100 };
 
 /// Why the rule could not be saved.
 #[derive(Debug, thiserror::Error)]
@@ -21,7 +25,7 @@ pub enum PersistError {
     Shape { path: PathBuf, key: &'static str },
     #[error("{path}: {key} is not a table")]
     NotATable { path: PathBuf, key: &'static str },
-    /// A personal rules file is not a regular file.
+    /// A personal rules file or lock file is not a regular file.
     #[error("{path}: {message}")]
     Unsafe { path: PathBuf, message: String },
 }
@@ -163,12 +167,22 @@ fn lock(path: &Path) -> Result<File, PersistError> {
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(".lock");
-    let companion = path.with_file_name(name);
+    lock_companion(path, &path.with_file_name(name))
+}
+
+pub(super) fn lock_companion(path: &Path, companion: &Path) -> Result<File, PersistError> {
     if let Some(dir) = companion.parent() {
         std::fs::create_dir_all(dir).map_err(|e| io_error(path, &e))?;
     }
-    if companion.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-        return Err(io_error(&companion, &io::ErrorKind::InvalidInput.into()));
+    match companion.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => {
+            return Err(PersistError::Unsafe {
+                path: companion.to_owned(),
+                message: text::PERSIST_NOT_REGULAR.into(),
+            });
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_error(companion, &e)),
+        _ => {}
     }
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
@@ -178,16 +192,28 @@ fn lock(path: &Path) -> Result<File, PersistError> {
         options.mode(0o600);
     }
     let file = options
-        .open(&companion)
-        .map_err(|e| io_error(&companion, &e))?;
-    for _ in 0..100 {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
+        .open(companion)
+        .map_err(|e| io_error(companion, &e))?;
+    wait_for_lock(path, || file.try_lock())?;
+    Ok(file)
+}
+
+fn wait_for_lock(
+    path: &Path,
+    mut attempt: impl FnMut() -> Result<(), TryLockError>,
+) -> Result<(), PersistError> {
+    for _ in 0..LOCK_TRIES {
+        match attempt() {
+            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(e)) => return Err(io_error(&companion, &e)),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => return Ok(()),
+            Err(TryLockError::Error(e)) => return Err(io_error(path, &e)),
         }
     }
-    Err(io_error(&companion, &io::ErrorKind::WouldBlock.into()))
+    Err(PersistError::Io {
+        path: path.to_owned(),
+        message: text::PERSIST_BUSY.into(),
+    })
 }
 
 /// `{ path = "<root>", config_sha256 = "<hex>", sections = { <key> = "<hex>", ... } }`, with
@@ -372,6 +398,32 @@ mod tests {
     }
 
     #[test]
+    fn only_unsupported_locks_allow_an_unlocked_save() {
+        let path = Path::new("config.toml");
+        let failed =
+            |kind: io::ErrorKind| wait_for_lock(path, || Err(TryLockError::Error(kind.into())));
+        assert!(failed(io::ErrorKind::Unsupported).is_ok());
+        assert!(failed(io::ErrorKind::PermissionDenied).is_err());
+        assert!(failed(io::ErrorKind::Other).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_batch_of_writes_can_hold_the_lock_for_over_a_second() {
+        let mut attempts = 0;
+        wait_for_lock(Path::new("config.toml"), || {
+            attempts += 1;
+            if attempts <= 100 {
+                Err(TryLockError::WouldBlock)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 101);
+    }
+
+    #[test]
     fn concurrent_saves_keep_each_setting() {
         let tmp = tempfile::tempdir().unwrap();
         let user = tmp.path().join("config.toml");
@@ -408,7 +460,10 @@ mod tests {
         };
         #[cfg(not(unix))]
         let user = target.clone();
-        assert!(save_setting(&user, "tui", "theme", "dark").is_err());
+        let error = save_setting(&user, "tui", "theme", "dark").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("файл занят"), "{message}");
+        assert!(message.contains("повторите"), "{message}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
         drop(lock);
         save_setting(&user, "tui", "theme", "dark").unwrap();

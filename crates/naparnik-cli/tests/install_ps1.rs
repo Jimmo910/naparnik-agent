@@ -19,6 +19,15 @@ use std::time::{Duration, Instant};
 const SHARE_READ: u32 = 1;
 const SHARING_VIOLATION: i32 = 32;
 
+#[test]
+fn the_quick_start_and_installer_describe_the_same_sandbox_default() {
+    let quick_start = include_str!("../../../scripts/quickstart/windows.txt");
+    let installer = include_str!("../../../scripts/install.ps1");
+    let default = "По умолчанию песочница команд в Windows выключена";
+    assert!(quick_start.contains(default));
+    assert!(installer.contains(default));
+}
+
 /// A rename needs DELETE access. Probe it without moving the file or stopping the running copy.
 fn rename_access(path: &Path) -> std::io::Result<()> {
     const DELETE: u32 = 0x0001_0000;
