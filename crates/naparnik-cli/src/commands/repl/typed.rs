@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
+use naparnik_core::config::PermissionMode;
 use naparnik_core::display::sanitize;
+use naparnik_core::permissions::mode_label;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::queue::{MessageQueue, Queued, join};
 use naparnik_core::slash::{AgentsCommand, Command, Input, parse_input_with};
@@ -197,6 +199,7 @@ impl Repl {
             }
             Command::Agents(Some(AgentsCommand::NoAgent(why))) => why,
             Command::Trust(arg) => self.trust.run(&arg),
+            Command::Mode(mode) => self.mode_in_turn(mode)?,
             Command::Ps(command) => self.session.background.command(command),
             Command::Goal(command) if command.at_once() => {
                 sanitize(&self.loops.goal_command(command, super::now())).into_owned()
@@ -207,6 +210,16 @@ impl Repl {
         self.renderer.close_line()?;
         println!("{answer}");
         Ok(true)
+    }
+
+    fn mode_in_turn(&mut self, mode: Option<PermissionMode>) -> anyhow::Result<String> {
+        let Some(mode) = mode else {
+            return Ok(text::REPL_MODE_USAGE.to_owned());
+        };
+        self.send(Op::SetMode { mode })?;
+        self.mode = mode;
+        let label = mode_label(mode, self.session.confirmations);
+        Ok(format!("{} {label}", text::REPL_MODE_SET))
     }
 
     /// Follows the queue through the events of a turn: says what the model got, and after a turn
@@ -305,6 +318,83 @@ mod tests {
             typed: String::new(),
             paste_open: false,
         }
+    }
+
+    async fn dialogue(root: &std::path::Path) -> anyhow::Result<Repl> {
+        use naparnik_tui::notify::LineSignals;
+
+        use crate::commands::repl::{background, loops};
+        use crate::commands::trust::TrustCommand;
+        use crate::context::Context;
+        use crate::render::Renderer;
+        use crate::session::{self, Mcp, Setup, Source};
+
+        let ctx = Context::fixture(root, "https://example.invalid", "fake-key-repl")?;
+        let setup = Setup {
+            mode: Some(PermissionMode::Ask),
+            max_rounds: None,
+            non_interactive: false,
+            persist_rules: false,
+            ignore_budget: false,
+            prefetch_budget: false,
+            yolo: false,
+        };
+        let source = Source::New { journal: false };
+        let session = session::start(&ctx, setup, source, Mcp::Start).await?;
+        Ok(Repl {
+            trust: TrustCommand::new(&ctx),
+            loops: loops::scheduler(&ctx, &session),
+            retention: session::start_retention(&ctx, &session),
+            _watch: background::Watch::over(&session, &ctx),
+            mode: session.mode,
+            ctx,
+            setup,
+            session,
+            term: terminal(true),
+            renderer: Renderer::new(std::io::stdout(), std::io::stderr()),
+            signals: LineSignals::stdout(None),
+            deliveries: Default::default(),
+            conversation: None,
+            status: None,
+            usage: None,
+            eof: false,
+            git: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn mode_changes_during_the_turn_without_entering_the_queue() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let queue = repl.session.handle.queue.clone();
+        // Capture the operations before the engine can take them.
+        let (ops, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
+        repl.observe(&Event::TurnStarted);
+
+        repl.typed_in_turn("/mode plan")?;
+        let mode = PermissionMode::Plan;
+        assert_eq!(sent.try_recv()?, Op::SetMode { mode });
+        assert_eq!(repl.mode, mode);
+        assert!(queue.snapshot().is_empty());
+
+        repl.typed_in_turn("/mode")?;
+        assert!(sent.is_empty());
+        assert_eq!(repl.mode, mode);
+        assert!(queue.snapshot().is_empty());
+
+        repl.typed_in_turn("/status")?;
+        repl.typed_in_turn("/mode full-auto")?;
+        let mode = PermissionMode::FullAuto;
+        assert_eq!(sent.try_recv()?, Op::SetMode { mode });
+        assert!(sent.is_empty());
+        assert_eq!(repl.mode, mode);
+        assert_eq!(queue.snapshot(), [Queued::Command("/status".into())]);
+
+        repl.session.handle.ops = engine;
+        repl.session.close().await;
+        repl.retention.finish().await;
+        Ok(())
     }
 
     /// The terminal hands over the last line of a paste with the next Enter, long after the rest.

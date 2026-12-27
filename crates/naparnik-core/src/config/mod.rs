@@ -12,7 +12,8 @@
 //! warning.
 //!
 //! An untrusted project file may only narrow: fewer permissions, fewer automatic server requests,
-//! earlier budget stops. For compaction and budget that means: `compact.auto` may be switched
+//! earlier budget stops. The `[loop]` limits follow the same rule as the budget thresholds.
+//! For compaction and budget that means: `compact.auto` may be switched
 //! off but not on, `compact.auto_threshold` may only be raised (compact later, i.e. less often),
 //! `budget.warn_percent` and `budget.stop_percent` may only be lowered (warn and stop earlier).
 
@@ -279,6 +280,10 @@ impl PermissionsLayer {
     }
 }
 
+fn drop_above<T: Ord + Copy>(limit: &mut Option<T>, max: T) -> bool {
+    limit.take_if(|v| *v > max).is_some()
+}
+
 impl SettingsLayer {
     /// The address, the key file and the languages.
     fn apply_service(&self, settings: &mut Settings) {
@@ -353,11 +358,8 @@ impl SettingsLayer {
             if tools.auto_accept.take().is_some() {
                 dropped.push("server_tools.auto_accept");
             }
-            if tools
-                .max_auto_accept_in_row
-                .is_some_and(|v| v > current.server_tools.max_auto_accept_in_row)
-            {
-                tools.max_auto_accept_in_row = None;
+            let max = current.server_tools.max_auto_accept_in_row;
+            if drop_above(&mut tools.max_auto_accept_in_row, max) {
                 dropped.push("server_tools.max_auto_accept_in_row");
             }
         }
@@ -379,28 +381,29 @@ impl SettingsLayer {
                 compact.auto = None;
                 dropped.push("compact.auto");
             }
-            if compact
-                .auto_threshold
-                .is_some_and(|v| v < current.compact.auto_threshold)
-            {
+            let min = current.compact.auto_threshold;
+            if compact.auto_threshold.is_some_and(|v| v < min) {
                 compact.auto_threshold = None;
                 dropped.push("compact.auto_threshold");
             }
         }
         if let Some(budget) = &mut self.budget {
-            if budget
-                .warn_percent
-                .is_some_and(|v| v > current.budget.warn_percent)
-            {
-                budget.warn_percent = None;
+            if drop_above(&mut budget.warn_percent, current.budget.warn_percent) {
                 dropped.push("budget.warn_percent");
             }
-            if budget
-                .stop_percent
-                .is_some_and(|v| v > current.budget.stop_percent)
-            {
-                budget.stop_percent = None;
+            if drop_above(&mut budget.stop_percent, current.budget.stop_percent) {
                 dropped.push("budget.stop_percent");
+            }
+        }
+        if let Some(loops) = &mut self.loops {
+            if drop_above(&mut loops.max_loops, current.loops.max_loops) {
+                dropped.push("loop.max_loops");
+            }
+            if drop_above(&mut loops.max_runs, current.loops.max_runs) {
+                dropped.push("loop.max_runs");
+            }
+            if drop_above(&mut loops.max_age_hours, current.loops.max_age_hours) {
+                dropped.push("loop.max_age_hours");
             }
         }
         if let Some(sandbox) = &mut self.sandbox {
@@ -1383,6 +1386,55 @@ mod tests {
         assert_eq!(s.budget.warn_percent.get(), 50);
         assert_eq!(s.budget.stop_percent.get(), 60);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn project_loop_limits_follow_the_settings_layers() {
+        let f = fixture();
+        write(&f.dirs.user_config_file(), "[loop]\nmax_runs = 1\n");
+        let project = project_config_file(&f.project);
+        write(
+            &project,
+            "[loop]\nmax_loops = 6\nmax_runs = 50\nmax_age_hours = 25\n",
+        );
+        let read = |trust_project| {
+            load(LoadOptions {
+                dirs: &f.dirs,
+                cwd: &f.project,
+                env: &HashMap::new(),
+                args: &SettingsLayer::default(),
+                trust_project,
+            })
+            .unwrap()
+        };
+        let loaded = read(false);
+        assert_eq!(
+            loaded.settings.loops,
+            LoopSettings {
+                max_runs: 1,
+                ..LoopSettings::default()
+            }
+        );
+        assert_eq!(
+            loaded.untrusted_ignored,
+            ["loop.max_loops", "loop.max_runs", "loop.max_age_hours"]
+        );
+        assert_eq!(read(true).settings.loops.max_runs, 50);
+
+        write(
+            &project,
+            "[loop]\nmax_loops = 2\nmax_runs = 0\nmax_age_hours = 24\n",
+        );
+        let loaded = read(false);
+        assert_eq!(
+            loaded.settings.loops,
+            LoopSettings {
+                max_loops: 2,
+                max_runs: 0,
+                max_age_hours: 24,
+            }
+        );
+        assert!(loaded.untrusted_ignored.is_empty());
     }
 
     #[test]
