@@ -55,6 +55,17 @@ pub(crate) async fn finish_on_exit<T>(
     finish(handle, agents, background, show, replay).await
 }
 
+async fn stop_engine(handle: &mut EngineHandle) {
+    let _ = handle.ops.send(Op::Shutdown);
+    if tokio::time::timeout(Duration::from_secs(5), &mut handle.task)
+        .await
+        .is_err()
+    {
+        handle.task.abort();
+        let _ = (&mut handle.task).await;
+    }
+}
+
 /// Wait for both routes of a patch result. The engine forwards accepted events before
 /// stopping. Once closing starts the patch task hands its result back here directly.
 pub(crate) async fn finish<T>(
@@ -64,15 +75,11 @@ pub(crate) async fn finish<T>(
     mut show: impl FnMut(&Event),
     replay: impl FnOnce() -> T,
 ) -> T {
-    let stop = async {
-        let _ = handle.ops.send(Op::Shutdown);
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut handle.task).await;
-    };
     // Close admission to new patches before asking the engine and background jobs to stop.
     let (late, (), ()) = tokio::join!(
         biased;
         agents.settled(&mut show),
-        stop,
+        stop_engine(handle),
         background.close(),
     );
     let result = replay();
@@ -89,4 +96,76 @@ pub(crate) async fn finish<T>(
         show(&event);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use naparnik_testkit::{Expectation, MockResponse, MockServer, SseBuilder};
+    use serde_json::json;
+
+    use super::*;
+    use crate::context::Context;
+    use crate::session::{self, Mcp, Setup, Source};
+
+    #[tokio::test]
+    async fn leaving_at_a_permission_question_waits_for_the_engine_to_finish() {
+        let server = MockServer::start();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let created = json!({"uuid": id, "create_time": "2026-01-01T00:00:00Z"});
+        server.expect_request(
+            Expectation::post("/public/v1/conversations")
+                .respond(MockResponse::json(200, &created)),
+        );
+        let messages = format!("/public/v1/conversations/{id}/messages");
+        let args = json!({"path": "new.txt", "content": "line"}).to_string();
+        let calls = [("c1", "write_file", args.as_str())];
+        let reply = SseBuilder::new()
+            .user_echo("u1", None)
+            .assistant_start("a1", "u1")
+            .assistant_final("a1", "u1", "", &calls, "tool_calls", None);
+        server.expect_request(
+            Expectation::post(&messages).respond(MockResponse::sse(reply.into_bytes())),
+        );
+        let echo = SseBuilder::new().tool_message("t1", "a1", "c1", "write_file", "rejected", None);
+        server.expect_request(
+            Expectation::post(&messages)
+                .json_body_contains(json!({"role": "tool", "no_generate": true}))
+                .respond(MockResponse::sse(echo.into_bytes()).delay(Duration::from_secs(30))),
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ctx = Context::fixture(&root, &server.url(), "fake-key-test").unwrap();
+        let setup = Setup {
+            mode: None,
+            max_rounds: None,
+            non_interactive: false,
+            persist_rules: true,
+            ignore_budget: false,
+            prefetch_budget: false,
+            yolo: false,
+        };
+        let source = Source::New { journal: true };
+        let mut session = session::start(&ctx, setup, source, Mcp::Start)
+            .await
+            .unwrap();
+        let input = Op::UserInput { text: "go".into() };
+        session.handle.ops.send(input).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let event = session.handle.events.recv().await.unwrap();
+                if matches!(event, Event::ApprovalRequested { .. }) {
+                    break;
+                }
+                assert!(!matches!(event, Event::Error { .. }), "{event:?}");
+            }
+        })
+        .await
+        .unwrap();
+
+        session.leave(|_| {}).await;
+        assert!(session.handle.task.is_finished());
+        session.mcp.shutdown().await;
+        server.verify();
+    }
 }
