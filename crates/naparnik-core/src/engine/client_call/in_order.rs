@@ -10,6 +10,7 @@ use std::sync::Arc;
 use naparnik_api::ToolCall;
 
 use super::{Run, State, Stop, TurnStats, parse_arguments, written_files};
+use crate::config::PermissionMode;
 use crate::protocol::Risk;
 use crate::tool::{Tool, ToolContext, ToolOutcome};
 
@@ -20,13 +21,18 @@ pub(in crate::engine) enum Planned {
     Later(ToolCall, Arc<dyn Tool>),
 }
 
-/// An edit as it was decided.
-pub(in crate::engine) struct Edit {
+/// The inputs to the permission decision.
+pub(in crate::engine) struct CheckedCall {
     pub(super) call: ToolCall,
     /// Without the hooks.
     pub(super) tool: Arc<dyn Tool>,
-    /// The files it was to change, with the links followed.
+    pub(super) mode: PermissionMode,
+}
+
+pub(in crate::engine) struct Edit {
+    /// The files to change with links followed.
     pub(super) targets: Vec<PathBuf>,
+    pub(super) atomic: bool,
 }
 
 impl State {
@@ -53,61 +59,77 @@ impl State {
         stats: &mut TurnStats,
     ) -> Result<(), Stop> {
         for planned in calls {
-            let run = match planned {
+            let mut next = match planned {
                 Planned::Allowed(run) => Some(run),
                 Planned::Later(call, tool) => self.decide_client(&call, tool, ctx, stats).await?,
             };
-            let Some(run) = run else {
-                continue;
-            };
-            let Some(run) = self.still_allowed(run, ctx, stats).await? else {
-                continue;
-            };
-            let before = self.keep_before(&run.changes).await;
-            let mut ctx = ctx.for_call(&run.call_id);
-            ctx.unsandboxed = run.unsandboxed;
-            let started = self.started.clone();
-            let output = self
-                .race(async {
-                    started.record(&run.call_id);
-                    run.tool.run(run.args, &ctx).await
-                })
-                .await?;
-            if let Some(edit) = &run.edit {
-                self.config.support.written(&edit.targets);
-                // A competing write can itself cause an atomic edit to fail. A patch,
-                // on the other hand, may have changed some of its files before failing.
-                let atomic = matches!(edit.call.name.as_str(), "edit_file" | "write_file");
-                if output.status == ToolOutcome::Ok || !atomic {
-                    self.note_after(&before, output.status).await;
+            while let Some(mut run) = next {
+                if self.still_allowed(&run, ctx).await?
+                    && self.try_run(&mut run, ctx, stats).await?
+                {
+                    break;
                 }
+                let Some(CheckedCall { call, tool, .. }) = run.ordered else {
+                    break;
+                };
+                next = self
+                    .decide_effect(&call, tool, run.args, ctx, stats)
+                    .await?;
             }
-            self.finish_run(&run.call_id, output, stats);
         }
         Ok(())
     }
 
-    /// `run` once its decision is about what it would change now.
-    async fn still_allowed(
+    /// Check the live mode on the first poll, after `race` has served any new ops.
+    async fn try_run(
         &mut self,
-        mut run: Run,
+        run: &mut Run,
         ctx: &ToolContext,
         stats: &mut TurnStats,
-    ) -> Result<Option<Run>, Stop> {
-        // The answer to a question may take long: after it, once more.
-        while let Some(edit) = &run.edit {
-            let files = written_files(Risk::Edit, edit.tool.paths(&run.args, ctx));
-            let now = self.look_at(files).await?;
-            if now.locked.is_empty() && now.targets == edit.targets {
-                break;
-            }
-            let (call, tool) = (edit.call.clone(), Arc::clone(&edit.tool));
-            let again = self.decide_effect(&call, tool, run.args, ctx, stats);
-            match again.await? {
-                Some(again) => run = again,
-                None => return Ok(None),
+    ) -> Result<bool, Stop> {
+        let before = self.keep_before(&run.changes).await;
+        let mut ctx = ctx.for_call(&run.call_id);
+        ctx.unsandboxed = run.unsandboxed;
+        ctx.unsandboxed_asks = !self.policy.skips_confirmations();
+        let started = self.started.clone();
+        let policy = self.host.policy_changes();
+        let output = self
+            .race(async {
+                if let Some(call) = &run.ordered
+                    && call.mode != policy.borrow().mode()
+                {
+                    return None;
+                }
+                started.record(&run.call_id);
+                Some(run.tool.run(std::mem::take(&mut run.args), &ctx).await)
+            })
+            .await?;
+        let Some(output) = output else {
+            return Ok(false);
+        };
+        if let Some(edit) = &run.edit {
+            self.config.support.written(&edit.targets);
+            // A competing write can itself cause an atomic edit to fail. A patch,
+            // on the other hand, may have changed some of its files before failing.
+            if output.status == ToolOutcome::Ok || !edit.atomic {
+                self.note_after(&before, output.status).await;
             }
         }
-        Ok(Some(run))
+        self.finish_run(&run.call_id, output, stats);
+        Ok(true)
+    }
+
+    async fn still_allowed(&mut self, run: &Run, ctx: &ToolContext) -> Result<bool, Stop> {
+        let Some(checked) = &run.ordered else {
+            return Ok(true);
+        };
+        if let Some(edit) = &run.edit {
+            let files = written_files(Risk::Edit, checked.tool.paths(&run.args, ctx));
+            let now = self.look_at(files).await?;
+            if !now.locked.is_empty() || now.targets != edit.targets {
+                return Ok(false);
+            }
+        }
+        Ok(self.policy.mode() == checked.mode)
     }
 }

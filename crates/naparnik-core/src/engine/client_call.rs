@@ -18,7 +18,7 @@ use crate::protocol::{AgentQuestion, ApprovalKind, Decision, Event, Risk, ToolKi
 use crate::refusal::Note;
 use crate::tool::{PathAccess, Tool, ToolContext};
 use crate::{danger, model_text, text};
-pub(super) use in_order::{Edit, Planned};
+pub(super) use in_order::{CheckedCall, Edit, Planned};
 use vendor_lock::{Seen, refused_texts};
 
 /// The call being decided, with what the tool said about it.
@@ -114,6 +114,7 @@ impl State {
         let changes = written_files(risk, paths.clone());
         let Seen { targets, locked } = self.look_at(changes.clone()).await?;
         // After what was waited for: the mode may have changed meanwhile.
+        let mode = self.policy.mode();
         let decision = self.decide_call(name, risk, &summary, &paths);
         let own_question = tool.must_ask(&args, ctx);
         let must_ask = own_question.is_some();
@@ -162,18 +163,21 @@ impl State {
                 None,
             ) => self.ask_tool(&asked, reason, reads_outside, stats).await?,
         };
-        let edit = (risk == Risk::Edit).then(|| Edit {
-            call: call.clone(),
-            tool: Arc::clone(&tool),
-            targets,
-        });
+        let concurrent = (risk == Risk::ReadOnly && !writes) || tool.parallel();
         Ok(allowed.then(|| Run {
             call_id: call.id.clone(),
             args,
-            concurrent: (risk == Risk::ReadOnly && !writes) || tool.parallel(),
+            ordered: (!concurrent).then(|| CheckedCall {
+                call: call.clone(),
+                tool: Arc::clone(&tool),
+                mode,
+            }),
+            edit: (risk == Risk::Edit).then_some(Edit {
+                targets,
+                atomic: matches!(call.name.as_str(), "edit_file" | "write_file"),
+            }),
             unsandboxed,
             changes,
-            edit,
             tool: self.hooked(name, tool),
         }))
     }
