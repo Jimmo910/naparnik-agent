@@ -1,7 +1,10 @@
 //! Atomic user settings updates, preserving comments and formatting.
 
-use std::io::Write as _;
+use std::ffi::OsString;
+use std::fs::{File, TryLockError};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use toml_edit::{Array, DocumentMut, InlineTable, Item, TableLike, Value, value};
 
@@ -38,7 +41,8 @@ pub fn save_trust(
     pin: &ProjectPin,
     trusted: bool,
 ) -> Result<PathBuf, PersistError> {
-    let path = user_file.to_path_buf();
+    let path = link_target(user_file)?;
+    let _lock = lock(&path)?;
     let mut doc = read_document(&path)?;
     let root = canonical(project_root);
     let same_root = |listed: Option<&str>| {
@@ -68,8 +72,8 @@ pub fn save_trust(
         list.set_trailing("\n");
         list.set_trailing_comma(true);
     }
-    write_document(&link_target(&path)?, &doc)?;
-    Ok(path)
+    write_document(&path, &doc)?;
+    Ok(user_file.to_path_buf())
 }
 
 /// Sets `[table] key` of the user settings file and nothing else: comments, order and the other
@@ -81,7 +85,19 @@ pub fn save_setting(
     key: &str,
     new: impl Into<Value>,
 ) -> Result<(), PersistError> {
-    let mut doc = read_document(user_file)?;
+    edit_setting(user_file, table, key, |_| Some(new.into()))
+}
+
+/// Edit the current value in place or return a replacement, including for a missing key.
+pub(super) fn edit_setting(
+    user_file: &Path,
+    table: &'static str,
+    key: &str,
+    edit: impl FnOnce(Option<&mut Value>) -> Option<Value>,
+) -> Result<(), PersistError> {
+    let path = link_target(user_file)?;
+    let _lock = lock(&path)?;
+    let mut doc = read_document(&path)?;
     if !doc.contains_key(table) {
         add_table(&mut doc, table);
     }
@@ -92,8 +108,10 @@ pub fn save_setting(
             path: user_file.to_path_buf(),
             key: table,
         })?;
-    set_value(section, key, new.into());
-    write_document(&link_target(user_file)?, &doc)
+    if let Some(new) = edit(section.get_mut(key).and_then(Item::as_value_mut)) {
+        set_value(section, key, new);
+    }
+    write_document(&path, &doc)
 }
 
 /// A new `[table]` at the end of the file. The comments the file ends with stay above it: left as
@@ -134,8 +152,42 @@ fn link_target(path: &Path) -> Result<PathBuf, PersistError> {
         Ok(meta) if meta.file_type().is_symlink() => {
             std::fs::canonicalize(path).map_err(|e| io_error(path, &e))
         }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(path, &e)),
         _ => Ok(path.to_path_buf()),
     }
+}
+
+/// The data file is replaced on each save. Its neighbour stays in place so all writers lock
+/// the same file from the initial read through the rename.
+pub(super) fn lock(path: &Path) -> Result<File, PersistError> {
+    let mut name = OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(".lock");
+    let companion = path.with_file_name(name);
+    if let Some(dir) = companion.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
+    }
+    if companion.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return Err(io_error(&companion, &io::ErrorKind::InvalidInput.into()));
+    }
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&companion)
+        .map_err(|e| io_error(&companion, &e))?;
+    for _ in 0..100 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(e)) => return Err(io_error(&companion, &e)),
+        }
+    }
+    Err(io_error(&companion, &io::ErrorKind::WouldBlock.into()))
 }
 
 /// `{ path = "<root>", config_sha256 = "<hex>", sections = { <key> = "<hex>", ... } }`, with
@@ -193,7 +245,6 @@ pub(super) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), Persi
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    std::fs::create_dir_all(dir).map_err(io)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".config.toml.")
         .suffix(".tmp")
@@ -317,6 +368,53 @@ mod tests {
         assert_eq!(text.matches("[[trusted_projects]]").count(), 1, "{text}");
         let layer = SettingsLayer::from_file(&user).unwrap().unwrap();
         assert_eq!(layer.trusted_projects.unwrap(), [pinned(&canon, &pin)]);
+    }
+
+    #[test]
+    fn concurrent_saves_keep_each_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("config.toml");
+        let keys = ["one", "two", "three", "four", "five", "six"];
+        let start = std::sync::Barrier::new(keys.len());
+        std::thread::scope(|scope| {
+            let (start, user) = (&start, &user);
+            for key in keys {
+                scope.spawn(move || {
+                    start.wait();
+                    save_setting(user, "options", key, true).unwrap();
+                });
+            }
+        });
+        let doc = read_document(&user).unwrap();
+        for key in keys {
+            assert_eq!(doc["options"][key].as_bool(), Some(true));
+        }
+    }
+
+    #[test]
+    fn a_busy_settings_file_reports_an_error_and_keeps_its_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("config.toml");
+        let original = "[tui]\ntheme = \"light\"\n";
+        std::fs::write(&target, original).unwrap();
+        let lock = std::fs::File::create(tmp.path().join(".config.toml.lock")).unwrap();
+        lock.try_lock().unwrap();
+        #[cfg(unix)]
+        let user = {
+            let link = tmp.path().join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let user = target.clone();
+        assert!(save_setting(&user, "tui", "theme", "dark").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        drop(lock);
+        save_setting(&user, "tui", "theme", "dark").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            original.replace("light", "dark")
+        );
     }
 
     #[test]
