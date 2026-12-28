@@ -223,8 +223,8 @@ impl TerminalModes {
 }
 
 /// `stty` on the program's terminal; `None` when it fails (no terminal).
-fn stty(args: &[&str]) -> Option<String> {
-    let output = Command::new("stty")
+pub(crate) fn stty(args: &[&str]) -> Option<String> {
+    let output = Command::new("/bin/stty")
         .args(args)
         .stdin(Stdio::inherit())
         .output()

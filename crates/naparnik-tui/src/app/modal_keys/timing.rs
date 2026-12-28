@@ -121,6 +121,35 @@ fn a_paste_typed_one_key_at_a_time_cannot_answer_a_question() {
 }
 
 #[test]
+fn a_marked_paste_cancels_an_answer_even_without_a_pass_timestamp() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
+    assert!(tui.handle(AppInput::Paste("es\n".into())).is_empty());
+    assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+    assert!(tui.approval.is_some());
+}
+
+#[test]
+fn a_stalled_tail_of_a_burst_does_not_answer() {
+    for ms in [60, 500, 600] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), KeyCode::Char('x'));
+        send(&mut tui, at + EARLY, KeyCode::Char('x'));
+        let tail = at + Duration::from_millis(ms);
+        send(&mut tui, tail, KeyCode::Char('y'));
+        assert!(tui.handle(AppInput::Tick(tail + LATE)).is_empty());
+        assert!(tui.approval.is_some());
+        send(&mut tui, tail + ANSWER_DELAY, KeyCode::Char('y'));
+        assert!(
+            !tui.handle(AppInput::Tick(tail + ANSWER_DELAY + LATE))
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn a_new_key_at_the_exact_gap_delivers_before_handling_the_key() {
     let mut tui = app();
     parent(&mut tui);

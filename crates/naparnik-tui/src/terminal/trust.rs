@@ -14,6 +14,7 @@ use std::time::Instant;
 struct Asked {
     dialog: TrustDialog,
     last_key: Option<Instant>,
+    burst: bool,
     /// Enter that waits for [`ANSWER_GAP`].
     enter: Option<KeyEvent>,
 }
@@ -23,6 +24,7 @@ impl Asked {
         Self {
             dialog: TrustDialog::first_start(question),
             last_key: None,
+            burst: false,
             enter: None,
         }
     }
@@ -50,12 +52,14 @@ impl Asked {
 
     fn key(&mut self, key: KeyEvent, at: Instant) -> Answer {
         let before = self.last_key.replace(at);
+        let tail = self.burst;
+        self.burst = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
+            && before.is_some_and(|before| at.saturating_duration_since(before) < ANSWER_GAP);
         self.enter = None;
         if key.code != KeyCode::Enter {
             return self.dialog.key(key);
         }
-        let burst = before.is_some_and(|before| at.saturating_duration_since(before) < ANSWER_GAP);
-        self.enter = (!burst).then_some(key);
+        self.enter = (!tail && !self.burst).then_some(key);
         Answer::Open
     }
 
@@ -188,6 +192,22 @@ mod tests {
             }
             assert_eq!(asked.quiet(), Answer::Open);
         }
+    }
+
+    #[test]
+    fn trust_ignores_the_first_isolated_enter_after_a_burst() {
+        let mut asked = Asked::new("Доверять?");
+        asked.dialog.rows(40, 10);
+        let at = Instant::now();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for c in "abc".chars() {
+            asked.key(key(KeyCode::Char(c)), at);
+        }
+        let tail = at + Duration::from_millis(600);
+        asked.key(key(KeyCode::Enter), tail);
+        assert_eq!(asked.quiet(), Answer::Open);
+        asked.key(key(KeyCode::Enter), tail + Duration::from_millis(500));
+        assert_eq!(asked.quiet(), Answer::Given(false));
     }
 
     #[test]

@@ -33,7 +33,8 @@ use naparnik_core::protocol::{Decision, Event, Op};
 use naparnik_core::session::{LockError, list_sessions};
 use naparnik_core::slash::{Command, DiffShow, Input, parse_input_with};
 use naparnik_tui::notify::LineSignals;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use naparnik_tui::terminal::line::Submission;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cli::{Cli, SessionArgs};
 use crate::commands::budget;
@@ -172,13 +173,10 @@ struct Terminal {
 }
 
 /// Only EOF closes the channel without an error. Never send a partial line on failure.
-fn read_lines(input: impl io::BufRead, tx: &UnboundedSender<io::Result<String>>) {
+fn read_lines(input: impl io::BufRead, tx: &UnboundedSender<io::Result<Submission>>) {
     for bytes in input.split(b'\n') {
-        let line = bytes.map(|buf| {
-            String::from_utf8_lossy(&buf)
-                .trim_end_matches('\r')
-                .to_owned()
-        });
+        let line =
+            bytes.map(|buf| Submission::from(String::from_utf8_lossy(&buf).trim_end_matches('\r')));
         let failed = line.is_err();
         if tx.send(line).is_err() || failed {
             break;
@@ -188,13 +186,10 @@ fn read_lines(input: impl io::BufRead, tx: &UnboundedSender<io::Result<String>>)
 
 impl Terminal {
     fn new() -> anyhow::Result<Self> {
-        let (tx, lines) = unbounded_channel();
-        // Before the thread reads: on Windows a question about a pipe waits for a read of it.
-        let drop_typeahead = std::io::stdin().is_terminal();
-        std::thread::spawn(move || read_lines(io::stdin().lock(), &tx));
+        let mut interrupts = Interrupts::new()?;
         Ok(Self {
-            lines: Lines::new(lines, drop_typeahead),
-            interrupts: Interrupts::new()?,
+            lines: Lines::open(&mut interrupts)?,
+            interrupts,
             presses: IdlePresses::new(),
             typed: String::new(),
             paste_open: false,
@@ -335,8 +330,13 @@ pub(super) async fn run(
     if !super::onboarding::permit_session(&ctx).await? {
         return Ok(EXIT_OK);
     }
+    termination.listen(&ctx.renewals);
     let mut term = Terminal::new()?;
-    if !ask_trust(&mut ctx, &mut term).await? {
+    let trusted = tokio::select! {
+        result = ask_trust(&mut ctx, &mut term) => result?,
+        _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
+    };
+    if !trusted {
         return Ok(EXIT_OK);
     }
     ctx.print_warnings();
@@ -357,12 +357,12 @@ pub(super) async fn run(
     // Ctrl+C while the MCP servers start: as in `exec`.
     let session = tokio::select! {
         session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
+        _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
         () = term.interrupts.next() => {
             eprintln!("\n{}", text::INTERRUPTED);
             return Ok(EXIT_INTERRUPTED);
         }
     };
-    termination.listen(&ctx.renewals);
     let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);
     let (mode, confirmations) = (session.mode, session.confirmations);
@@ -698,6 +698,7 @@ mod tests {
     };
     use super::*;
     use naparnik_core::protocol::{ApprovalKind, Risk};
+    use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
     fn the_reader_reports_a_failure_after_the_last_complete_line() {
@@ -714,7 +715,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         read_lines(input, &tx);
         drop(tx);
-        assert_eq!(rx.try_recv().unwrap().unwrap(), "first");
+        assert_eq!(rx.try_recv().unwrap().unwrap().text, "first");
         let error = rx.try_recv().unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert!(rx.is_closed() && rx.is_empty());
@@ -724,7 +725,7 @@ mod tests {
     fn typeahead_does_not_discard_a_read_error() {
         let (tx, rx) = unbounded_channel();
         let mut lines = Lines::new(rx, true);
-        tx.send(Ok("first".to_owned())).unwrap();
+        tx.send(Ok("first".into())).unwrap();
         tx.send(Err(std::io::ErrorKind::ConnectionReset.into()))
             .unwrap();
         assert_eq!(lines.typeahead(), ["first"]);
@@ -738,7 +739,7 @@ mod tests {
         let comment = "Поручи агенту в src/main.rs проверить это";
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         for line in ["/research", "/research пример", comment] {
-            tx.send(Ok(line.to_owned()))?;
+            tx.send(Ok(line.into()))?;
         }
         drop(tx);
         let mut term = Terminal {
@@ -960,15 +961,15 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         let mut lines = Lines::new(rx, true);
         // Typed during the turn, before the approval question appeared.
-        tx.send(Ok("y".to_owned())).unwrap();
-        tx.send(Ok("a".to_owned())).unwrap();
+        tx.send(Ok("y".into())).unwrap();
+        tx.send(Ok("a".into())).unwrap();
         assert_eq!(lines.typeahead(), ["y", "a"]);
         // Typed after the question: this is the answer.
-        tx.send(Ok("n".to_owned())).unwrap();
+        tx.send(Ok("n".into())).unwrap();
         assert_eq!(lines.recv().await.as_deref(), Some("n"));
         assert!(lines.typeahead().is_empty());
         // The end of input survives the drop.
-        tx.send(Ok("y".to_owned())).unwrap();
+        tx.send(Ok("y".into())).unwrap();
         drop(tx);
         assert_eq!(lines.typeahead(), ["y"]);
         assert!(lines.recv().await.is_none());
@@ -978,7 +979,7 @@ mod tests {
     async fn piped_lines_answer_questions_in_order() {
         let (tx, rx) = unbounded_channel();
         let mut lines = Lines::new(rx, false);
-        tx.send(Ok("y".to_owned())).unwrap();
+        tx.send(Ok("y".into())).unwrap();
         assert!(lines.typeahead().is_empty());
         assert_eq!(lines.recv().await.as_deref(), Some("y"));
     }

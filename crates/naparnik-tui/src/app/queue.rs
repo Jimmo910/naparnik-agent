@@ -47,6 +47,25 @@ impl App {
         self.queue.shared.push_typed(entry, self.typed.clone());
     }
 
+    /// An explicitly kept path is text even if its first character is a slash.
+    pub(super) fn submit_path_text(
+        &mut self,
+        message: String,
+        typed: Option<String>,
+        fx: &mut Vec<AppEffect>,
+    ) {
+        if self.is_occupied() {
+            self.queue
+                .shared
+                .push_typed(Queued::Message(message), typed);
+        } else {
+            self.with_typed(typed, fx, |app, fx| {
+                app.echo(&message, fx);
+                app.send_at_transcript_tail(message, fx);
+            });
+        }
+    }
+
     /// Up on an empty field: the newest entry comes back to be edited.
     pub(super) fn edit_queued(&mut self) -> bool {
         // The search of the history has the arrows.

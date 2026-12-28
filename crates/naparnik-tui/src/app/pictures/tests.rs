@@ -54,6 +54,9 @@ fn accept(app: &mut App) -> Vec<AppEffect> {
 #[test]
 fn paste_and_drop_offer_only_a_checked_file_and_never_record_an_attachment() {
     for path in [
+        "/folder/a.pdf",
+        r"/folder/a\ b.pdf ",
+        "/folder/a b.pdf",
         "'/folder/a.pdf'",
         r"C:\folder\a.xlsx",
         "'file:///folder/a%20b.jpg' ",
@@ -139,12 +142,138 @@ fn a_path_after_a_command_stays_its_argument_even_with_a_draft() {
 }
 
 #[test]
+fn unmarked_absolute_path_is_checked_only_from_the_users_field() {
+    let path = "/folder/photo.png";
+    let mut app = app();
+    let now = Instant::now();
+    for c in path.chars() {
+        press(&mut app, KeyCode::Char(c), now);
+    }
+    let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY);
+    assert_eq!(fx, [request(FileRequest::Inspect(path.into()))]);
+    assert!(app.input.history().is_empty());
+    reply(
+        &mut app,
+        FileReply::Inspected {
+            paste: path.into(),
+            name: None,
+        },
+    );
+    assert_eq!(app.input.expanded_text(), path);
+    let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY * 2);
+    assert!(format!("{fx:?}").contains("/attach"));
+    assert!(!format!("{fx:?}").contains("folder"));
+    let mut app = self::app();
+    app.input.bring_back(&[path.into()]);
+    let fx = press(&mut app, KeyCode::Enter, now);
+    assert!(!fx.iter().any(|effect| matches!(effect, AppEffect::Host(_))));
+}
+
+#[test]
+fn keep_only_applies_to_the_exact_unquoted_path() {
+    for edit in [false, true] {
+        let mut app = app();
+        let path = "/folder/a.pdf";
+        inspect(&mut app, path);
+        let at = show(&mut app);
+        press(&mut app, KeyCode::Enter, at);
+        app.handle(AppInput::Tick(at + ANSWER_GAP));
+        assert_eq!(app.input.expanded_text(), path);
+        assert!(app.input.history().is_empty());
+        if edit {
+            app.input.set_text("/exit");
+        }
+        let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+        assert_eq!(fx.contains(&AppEffect::Quit), edit);
+        assert_eq!(
+            fx.contains(&AppEffect::SendOp(Op::UserInput { text: path.into() })),
+            !edit
+        );
+    }
+}
+
+#[test]
+fn kept_paths_wait_in_the_message_queue_and_commands_never_take_the_draft() {
+    use naparnik_core::queue::{MessageQueue, Queued};
+
+    let path = "/folder/image.pdf";
+    for command in [None, Some("!echo ok"), Some("/exit")] {
+        let mut app = app();
+        let queue = MessageQueue::default();
+        app.set_queue(queue.clone());
+        inspect(&mut app, path);
+        let at = show(&mut app);
+        press(&mut app, KeyCode::Enter, at);
+        assert!(app.handle(AppInput::Tick(at + ANSWER_GAP)).is_empty());
+        if let Some(line) = command {
+            mark(&mut app);
+            app.input.set_text(line);
+            let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+            assert!(fx.iter().any(|action| matches!(
+                action,
+                AppEffect::Quit | AppEffect::SendOp(Op::UserCommand { .. })
+            )));
+            assert!(!fx.iter().any(|action| matches!(
+                action,
+                AppEffect::Host(_) | AppEffect::SendOp(Op::UserInput { .. })
+            )));
+            assert_eq!(app.files.marks.len(), 1);
+        } else {
+            app.handle(AppInput::Engine(Event::TurnStarted));
+            press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+            assert_eq!(queue.snapshot(), [Queued::Message(path.into())]);
+        }
+    }
+}
+
+#[test]
+fn a_fast_message_and_a_stalled_enter_cannot_take_draft_files() {
+    let at = Instant::now();
+    for line in ["check", "/exit", "!x"] {
+        let mut app = app();
+        mark(&mut app);
+        for ch in line.chars() {
+            press(&mut app, KeyCode::Char(ch), at);
+        }
+        let hint = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+        assert_eq!(app.input.text(), line);
+        assert!(!hint.iter().any(|e| matches!(
+            e,
+            AppEffect::Host(_) | AppEffect::Quit | AppEffect::SendOp(_)
+        )));
+        assert_eq!(app.files.marks.len(), 1);
+        assert!(!app.files.busy());
+    }
+}
+
+#[test]
+fn commands_prefixes_and_sentences_are_not_file_offers() {
+    for value in [
+        "/help",
+        "/ex",
+        "/attach",
+        "/review /file.pdf",
+        "/a.pdf /b.pdf",
+        "/a.pdf\n",
+        "/what docs/file.pdf",
+        "/folder/in.csv сделай out.xlsx",
+        "!open /file.pdf",
+    ] {
+        let mut app = app();
+        assert!(
+            app.handle(AppInput::Paste(value.to_owned())).is_empty(),
+            "{value}"
+        );
+        assert_eq!(app.input.expanded_text(), value);
+    }
+}
+
+#[test]
 fn ordinary_text_and_commands_remain_in_history_with_no_offer_on_enter() {
     for line in [
         "~/in.csv сделай out.xlsx",
         r"C:\data\in.csv преобразуй в out.xlsx",
         "/my-command docs/spec.pdf",
-        "/dir/file.pdf",
         "~/one.pdf ~/two.pdf",
         "~/a.bmp",
         "~/a.pdf",

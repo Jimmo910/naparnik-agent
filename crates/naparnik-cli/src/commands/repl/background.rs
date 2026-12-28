@@ -34,6 +34,9 @@ impl Watch {
             };
             // Dropping run_agent tells the agent to stop. Its task still owns a
             // place until it finishes cleanup. All three waits share the same limit.
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                naparnik_tui::terminal::line::Mode::restore();
+            }
             let _ = tokio::join!(
                 signals::stop_engine(&ops),
                 background.close(),

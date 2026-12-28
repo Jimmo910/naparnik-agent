@@ -100,6 +100,8 @@ mod tests {
             );
         }
         for paste in [
+            file.display().to_string(),
+            file.display().to_string().replace(' ', r"\ "),
             format!("'{}'", file.display()),
             format!("file://{}", file.display().to_string().replace(' ', "%20")),
             format!("'{}'", file.display().to_string().replace(' ', r"\ ")),

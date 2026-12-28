@@ -1256,6 +1256,9 @@ fn one_unmarked_line_with_a_newline_stays_until_another_enter() {
     advance(Duration::from_secs(1));
     assert!(tick_now(&mut app).is_empty());
     assert_eq!(app.input.text(), "ab\n");
+    let hint = key(&mut app, KeyCode::Enter);
+    assert!(hint.join(" ").contains("Enter"));
+    advance(Duration::from_millis(500));
     let fx = key(&mut app, KeyCode::Enter);
     assert_eq!(
         fx.last().unwrap(),
@@ -1274,8 +1277,7 @@ fn a_later_key_continues_the_draft_even_without_a_tick() {
     assert_eq!(app.input.text(), "a\nb");
 }
 
-/// At the limit an isolated newline looks just like a deliberate Enter.
-/// Pin that boundary even after a tick has marked the paste.
+/// At the limit an isolated newline can show a hint, even after a tick folded the paste.
 #[test]
 fn enter_in_the_next_pass_depends_on_the_run_and_the_gap() {
     for ms in [0, 7, 8, 20, 49, 50, 200] {
@@ -1293,7 +1295,7 @@ fn enter_in_the_next_pass_depends_on_the_run_and_the_gap() {
             assert!(tick_now(&mut app).is_empty());
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             let fx = app.handle(AppInput::Key(enter, now()));
-            let limit = if line == "абв" { 8 } else { 50 };
+            let limit = if line == "абв" { 26 } else { 50 };
             if ms < limit {
                 assert!(fx.is_empty(), "{line:?}, {ms} ms: {fx:?}");
                 advance(Duration::from_secs(1));
@@ -1301,14 +1303,9 @@ fn enter_in_the_next_pass_depends_on_the_run_and_the_gap() {
                 assert_eq!(app.input.text(), format!("{line}\n"));
                 continue;
             }
-            let expected = match line {
-                "/exit" => AppEffect::Quit,
-                "!echo x" => AppEffect::SendOp(Op::UserCommand {
-                    command: "echo x".into(),
-                }),
-                _ => AppEffect::SendOp(Op::UserInput { text: line.into() }),
-            };
-            assert!(fx.contains(&expected), "{line:?}, {ms} ms: {fx:?}");
+            assert_eq!(app.input.text(), line);
+            assert!(format!("{fx:?}").contains("Enter"));
+            assert!(app.input.history().is_empty());
         }
     }
 }
@@ -1347,8 +1344,8 @@ fn short_fragments_keep_the_longer_enter_window_until_a_pause() {
         advance(Duration::from_millis(50));
         paste_keys(&mut app, "x");
         let fx = burst(&mut app, &[KeyCode::Enter], BURST_GAP);
-        assert!(!fx.is_empty());
-        assert!(app.input.is_empty());
+        assert!(fx.is_empty());
+        assert_eq!(app.input.text(), format!("Текст{part}\nx\n"));
     }
 }
 
@@ -1529,8 +1526,9 @@ fn a_burst_with_y_and_enter_neither_answers_nor_submits() {
     fx.extend(show(&tick_now(&mut app)));
     assert!(fx.is_empty(), "{fx:?}");
     assert!(app.approval.is_some());
-    // Typed at a human pace the same key answers.
-    advance(Duration::from_millis(100));
+    // A single stalled continuation is still part of the burst.
+    advance(Duration::from_millis(500));
+    assert!(answer(&mut app, KeyCode::Char('y')).is_empty());
     assert_eq!(
         answer(&mut app, KeyCode::Char('y')),
         [approval_op(13, r#"{"type":"allow"}"#)]
@@ -1549,11 +1547,11 @@ fn a_burst_with_y_and_enter_neither_answers_nor_submits() {
     advance(BURST_GAP);
     assert!(tick_now(&mut app).is_empty());
     assert_eq!(app.input.text(), "ab\ny\n");
-    // The threshold: keys BURST_GAP apart are typing, and Enter sends.
+    // Even a short line and Enter can come together.
     let mut app = self::app(80);
     let fx = burst(&mut app, &[KeyCode::Char('a'), KeyCode::Enter], BURST_GAP);
-    assert_eq!(fx.len(), 2, "{fx:?}");
-    assert_eq!(fx[1], r#"op {"type":"user_input","text":"a"}"#);
+    assert!(fx.is_empty());
+    assert_eq!(app.input.text(), "a\n");
 }
 
 /// The Enter that was to send a text the question did not take allows nothing, also when a
@@ -2360,11 +2358,14 @@ fn a_paste_does_not_answer_the_question_about_a_deletion() {
             } else {
                 show(&app.handle(AppInput::Paste(text.into())))
             };
-            advance(TYPING);
+            advance(Duration::from_millis(500));
             fx.extend(show(&tick_now(&mut app)));
             assert!(fx.is_empty(), "{text:?}: {fx:?}");
             let shown = screen(&app, 60, 12);
             assert!(shown.contains("Удалить сессию 1?"), "{text:?}: {shown}");
+            if gap.is_some() {
+                assert!(answer(&mut app, KeyCode::Char('y')).is_empty());
+            }
             assert_eq!(
                 answer(&mut app, KeyCode::Char('y')),
                 ["host DeleteSession(\"/data/s1.jsonl\")"]
@@ -2912,6 +2913,8 @@ fn workmate_commands_and_skills_are_expanded_and_sent() {
     let wm = home.join(".workmate");
     std::fs::create_dir_all(wm.join("commands")).unwrap();
     std::fs::create_dir_all(wm.join("skills/s/tools")).unwrap();
+    std::fs::write(wm.join("commands/map.pdf.md"), "map").unwrap();
+    std::fs::write(wm.join("commands/scan.pdf-print.md"), "print").unwrap();
     std::fs::write(
         wm.join("commands/план.md"),
         "План: {{ARGUMENTS}}\nвторая строка",
@@ -2943,6 +2946,11 @@ fn workmate_commands_and_skills_are_expanded_and_sent() {
     );
     let mut app = app(80);
     app.set_workmate(std::sync::Arc::new(catalog));
+    for input in ["/map.pdf", "/scan.pdf", "/SCAN.pdf"] {
+        assert!(app.handle(AppInput::Paste(input.into())).is_empty());
+        assert_eq!(app.input.text(), input);
+        app.input.clear();
+    }
     let fx = submit(&mut app, "/план сделать X");
     assert_eq!(
         fx,

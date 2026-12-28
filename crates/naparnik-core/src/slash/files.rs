@@ -1,6 +1,7 @@
 //! Attachment commands are for the user's terminal only. A pasted path is a candidate,
 //! never an instruction to read or upload anything.
-use super::unquoted;
+use super::{COMMANDS, Catalog, Command, parse_with, unquoted};
+use crate::names::key;
 
 pub mod text;
 
@@ -71,9 +72,53 @@ fn absolute(path: &str) -> bool {
         || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
 }
 
+/// Only a standalone Unix path. A space after a command name starts its arguments.
+/// A file manager may escape spaces, or paste the name with literal spaces.
+fn unix_path(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let path = rest.replace(r"\ ", "");
+    let mut parts = path.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if path.starts_with(char::is_whitespace)
+        || parts.any(absolute)
+        || text.contains('"')
+        || text.chars().any(char::is_control)
+    {
+        return false;
+    }
+    // Do not combine an input filename and a request mentioning another file.
+    let name = first.rsplit('/').next().unwrap_or_default();
+    if name.contains('.') && path[first.len()..].contains('.') {
+        return false;
+    }
+    first.contains(['/', '.'])
+}
+
+/// Use the active command catalog, including project commands, skills and server prompts.
+/// The caller must be handling the user's field. This function never touches the disk.
+pub fn bare_path(text: &str, catalog: &Catalog) -> bool {
+    if !unix_path(text) || !matches!(parse_with(text, catalog), Some(Command::Unknown(_))) {
+        return false;
+    }
+    let word = text.split_whitespace().next().unwrap_or_default();
+    let prefix = key(word.trim_start_matches('/'));
+    let matches = |name: &str| key(name).starts_with(&prefix);
+    !COMMANDS.iter().any(|c| c.name.starts_with(word))
+        && !catalog.commands().any(|c| matches(&c.name))
+        && !catalog.skills().any(|s| matches(&s.id))
+        && !catalog.prompts().iter().any(|p| matches(&p.name))
+}
+
 pub fn dropped(text: &str) -> Option<&str> {
     let raw = text.trim();
-    if raw.starts_with(['/', '!']) || text.chars().any(char::is_control) {
+    if raw.starts_with('/') {
+        return (unix_path(text) && supported(raw)).then_some(raw);
+    }
+    if raw.starts_with('!') || text.chars().any(char::is_control) {
         return None;
     }
     let path = unquoted(raw);
@@ -109,12 +154,16 @@ mod tests {
         }
         let escaped = r"~/my\ shot.png";
         assert_eq!(dropped(escaped), Some(escaped));
+        for file in ["/d/a.png", "/d/a b.png", r"/d/a\ b.png", "/a.xlsx"] {
+            assert!(bare_path(file, &Catalog::default()));
+            assert_eq!(dropped(file), Some(file));
+        }
         for text in [
             "",
             "see /d/a.png",
-            "/d/a.png",
             "!open ~/a.png",
             "/my-command docs/spec.pdf",
+            "/d/in.csv сделай out.xlsx",
             "~/in.csv сделай out.xlsx",
             r"C:\data\in.csv преобразуй в out.xlsx",
             "~/one.png ~/two.png",

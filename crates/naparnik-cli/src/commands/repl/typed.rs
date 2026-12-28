@@ -12,7 +12,8 @@ use naparnik_core::permissions::mode_label;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::queue::{MessageQueue, Queued, join};
 use naparnik_core::slash::{AgentsCommand, Command, Input, parse_input_with};
-use tokio::sync::mpsc::UnboundedReceiver;
+use naparnik_tui::terminal::line::{self, Submission};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::{Read, Repl, Terminal, continue_line, now};
 use crate::status::StatusFacts;
@@ -37,7 +38,9 @@ pub(super) enum Typed {
 
 /// Lines of stdin, read on a thread ahead of the questions that consume them.
 pub(super) struct Lines {
-    rx: UnboundedReceiver<io::Result<String>>,
+    rx: UnboundedReceiver<io::Result<Submission>>,
+    mode: Option<line::Mode>,
+    pasted: bool,
     failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
     /// is a script whose lines are meant in order, so it is kept.
@@ -45,19 +48,61 @@ pub(super) struct Lines {
 }
 
 impl Lines {
-    pub(super) fn new(rx: UnboundedReceiver<io::Result<String>>, drop_typeahead: bool) -> Self {
+    pub(super) fn new(rx: UnboundedReceiver<io::Result<Submission>>, drop_typeahead: bool) -> Self {
         Self {
             rx,
+            mode: None,
+            pasted: false,
             failed: None,
             drop_typeahead,
         }
     }
 
+    pub(super) fn open(interrupts: &mut crate::signals::Interrupts) -> io::Result<Self> {
+        use std::io::IsTerminal as _;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // On Windows check before the thread starts reading the pipe.
+        let mut lines = Self::new(rx, io::stdin().is_terminal());
+        if lines.drop_typeahead {
+            lines.interactive(tx, interrupts)?;
+        } else {
+            std::thread::spawn(move || super::read_lines(io::stdin().lock(), &tx));
+        }
+        Ok(lines)
+    }
+
+    fn interactive(
+        &mut self,
+        tx: UnboundedSender<io::Result<Submission>>,
+        interrupts: &mut crate::signals::Interrupts,
+    ) -> io::Result<()> {
+        self.mode = Some(line::Mode::start()?);
+        // Raw input must not change how the terminal displays the renderer's newlines.
+        #[cfg(unix)]
+        crate::field::stty(&["opost", "onlcr"]).ok_or_else(|| io::Error::other("stty"))?;
+        let keys = interrupts.keyboard();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tx.closed() => {}
+                result = line::read(&tx, &keys) => {
+                    if let Err(error) = result {
+                        let _ = tx.send(Err(error));
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// A failed read acts like EOF, including while the engine is still answering.
     /// Report the error only when the dialogue ends.
-    fn line(&mut self, read: io::Result<String>) -> Option<String> {
+    fn line(&mut self, read: io::Result<Submission>) -> Option<String> {
         match read {
-            Ok(line) => Some(line),
+            Ok(line) => {
+                self.pasted = line.pasted;
+                Some(line.text)
+            }
             Err(error) => {
                 self.failed = Some(error);
                 None
@@ -100,7 +145,14 @@ impl Lines {
 
 impl Terminal {
     pub(super) async fn read_line(&mut self, prompt: &str) -> io::Result<Read> {
-        self.read_until(prompt, None).await
+        loop {
+            let read = self.read_until(prompt, None).await?;
+            if !self.lines.pasted || !matches!(read, Read::Line(_)) {
+                return Ok(read);
+            }
+            self.paste_open = false;
+            eprintln!("{}", text::ANSWER_AFTER_TEXT);
+        }
     }
 
     /// A question outside a turn: lines typed before it are dropped first. Returns a line that may
@@ -160,9 +212,8 @@ impl Terminal {
 
     /// [`reply`] at a terminal; a line of piped input either answers or does not.
     ///
-    /// The terminal gives no sign of a paste, and it hands over the last line of one only with the
-    /// next Enter. So the answer right after a line that was none may be the end of the same paste:
-    /// it is asked for once more. That Enter has emptied the terminal, the next line is typed.
+    /// Even unmarked text can be a paste. Ask again if a possible answer
+    /// follows a line which did not answer the question.
     pub(super) fn reply<A>(&mut self, line: &str, answer: Option<A>, after: Duration) -> Reply<A> {
         if !self.lines.drop_typeahead {
             return answer.map_or(Reply::Again, Reply::Answer);
@@ -455,8 +506,8 @@ mod tests {
         assert!(!repl.session.uploads.lock().await.is_empty());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         repl.term.lines = Lines::new(rx, true);
-        tx.send(Ok("second line".to_owned()))?;
-        tx.send(Ok("yes".to_owned()))?;
+        tx.send(Ok("second line".into()))?;
+        tx.send(Ok("yes".into()))?;
         drop(tx);
         assert!(repl.file_input("first line").await?);
         assert!(repl.term.paste_open);
@@ -502,6 +553,10 @@ mod tests {
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
         let message = "~/in.csv сделай out.xlsx";
         let command = "/my-command docs/spec.pdf";
+        for path in ["/folder/a.pdf", "/folder/image.bmp"] {
+            assert!(repl.file_input(path).await?);
+            repl.typed_in_turn(path)?;
+        }
         for line in [message, command, "~/one.pdf"] {
             assert!(!repl.file_input(line).await?);
             repl.typed_in_turn(line)?;
@@ -526,7 +581,7 @@ mod tests {
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
         let (input, lines) = tokio::sync::mpsc::unbounded_channel();
         repl.term.lines = Lines::new(lines, false);
-        input.send(Ok("/attach".to_owned()))?;
+        input.send(Ok("/attach".into()))?;
         input.send(Err(io::ErrorKind::ConnectionReset.into()))?;
         drop(input);
         let error = repl.run().await.unwrap_err();
@@ -665,6 +720,24 @@ mod tests {
             Some(text::ANSWER_AFTER_TEXT)
         );
         assert_eq!(term.refusal_for("1234", ANSWER_DELAY, Some("1234")), None);
+    }
+
+    #[tokio::test]
+    async fn even_a_confirmed_paste_is_not_a_dialog_answer() -> io::Result<()> {
+        let mut term = terminal(true);
+        let (tx, lines) = tokio::sync::mpsc::unbounded_channel();
+        term.lines = Lines::new(lines, true);
+        for line in ["y", "a", "/quit", "1234", ""] {
+            tx.send(Ok(naparnik_tui::terminal::line::Submission {
+                text: line.to_owned(),
+                pasted: true,
+            }))
+            .unwrap();
+        }
+        tx.send(Ok("n".into())).unwrap();
+        drop(tx);
+        assert!(matches!(term.read_line("").await?, Read::Line(s) if s == "n"));
+        Ok(())
     }
 
     #[tokio::test]

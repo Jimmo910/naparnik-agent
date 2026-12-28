@@ -29,9 +29,8 @@ Scenarios:
   the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and
   on, the second time typed while the program is stopped for 0.5 s, as on a loaded machine; Ctrl+D or
   SIGTERM ends with the mouse reporting off before the main screen is back.
-- line-queue: the line dialogue (`TERM=dumb`): a line typed while the answer streams and one pasted at
-  the approval question wait for the model; the `y` that ends the paste and is sent with the next
-  Enter does not answer the question, a typed one does.
+- line-queue: lines typed while the answer streams and at the approval question wait for
+  the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
@@ -65,10 +64,10 @@ ALT_ENTER = b"\x1b[?1049h"
 ALT_LEAVE = b"\x1b[?1049l"
 INPUT_HINT = "Сообщение (/ команды, @ файлы)"
 STATUS_BAR_MARKS = ("✓ доверенный", "✗ недоверенный")
-# Gap between typed keys: well above the paste-burst threshold of the input (8 ms).
+# Gap for special keys and for pieces of one marked paste.
 KEY_GAP = 0.03
-# A command typed during a stall can be read in one pass. Give Enter more than 50 ms
-# once the field shows the whole command, even with another redraw in between.
+# Ordinary typing at 60 ms per character must not need a second Enter.
+TYPING_GAP = 0.06
 SUBMIT_GAP = 0.1
 # The tool line of the approval in the `turn` scenario and its spinner (braille frames).
 APPROVAL_TOOL_LINE = "run_command echo smoke-ok"
@@ -290,7 +289,8 @@ class Tui:
 
     def type(self, text):
         for ch in text:
-            self.keys(ch.encode())
+            os.write(self.master, ch.encode())
+            self.pump(TYPING_GAP)
 
     def enter(self, gap=KEY_GAP):
         """Enter after the caller has seen on screen what the preceding key did."""
@@ -634,6 +634,10 @@ def scroll(cfg):
         tui.wait_field(INPUT_HINT)
         tui.stall(0.5)
         command(tui, "/mouse")
+        tui.wait_for("Проверьте команду", 5)
+        check(not mouse_on(tui), "a burst ran /mouse")
+        tui.pump(0.8)
+        tui.enter()
         check(tui.wait_until(lambda: "1000" in mouse_on(tui), 10),
               f"/mouse did not switch the reporting on: {modes(tui)}")
         if cfg["scenario"] == "scroll-sigterm":
@@ -669,14 +673,15 @@ def mouse_off(cfg):
         raise
 
 
-def paste_with_y(tui, line, taken):
-    """Pastes `line` and `y` without a line break after it at an open question of the line dialogue,
-    then presses Enter: the `y` must not answer. `taken`: what shows that `line` was read."""
+def paste_with_y(tui):
+    """The whole paste stays in the field. Even a confirmed paste cannot answer."""
     # An answer right after the question would not count anyway.
     tui.pump(0.8)
-    tui.keys(f"{line}\ry".encode())
-    if taken:
-        tui.wait_for(taken, 5)
+    tui.keys(b"pasted line\ry")
+    tui.pump(0.8)
+    tui.enter()
+    tui.wait_for("Проверьте текст", 5)
+    check("в очереди: pasted line" not in tui.text(), "pasted message entered the queue")
     tui.pump(0.8)
     tui.enter()
     tui.wait_for("мог быть концом вставки", 5)
@@ -688,10 +693,15 @@ def line_trust(cfg):
     tui = Tui(cfg, 100, 40)
     try:
         tui.wait_for("[q] Выйти", 20)
-        paste_with_y(tui, "первая строка", None)
+        paste_with_y(tui)
         tui.type("n\r")
         tui.wait_for("/help", 20)
-        tui.type("/quit\r")
+        tui.keys(b"/quit")
+        tui.pump(0.6)
+        tui.enter()
+        tui.pump(0.8)
+        check(tui.status is None, "the first Enter ran /quit")
+        tui.enter()
         code = tui.wait_exit(10)
         check(code == 0, f"exit code {code}, expected 0")
         return {"screen": tui.text(), "exit_code": code}
@@ -714,7 +724,9 @@ def line_queue(cfg):
         tui.type("только без тестов\r")
         tui.wait_for("в очереди: только без тестов", 5)
         tui.wait_for("Разрешить?", 20)
-        paste_with_y(tui, "и коротко ответь", "в очереди: и коротко ответь")
+        tui.type("и коротко ответь\r")
+        tui.wait_for("в очереди: и коротко ответь", 5)
+        paste_with_y(tui)
         tui.type("y\r")
         tui.wait_for("передано модели: и коротко ответь", 20)
         tui.wait_for("Учтено.", 20)
