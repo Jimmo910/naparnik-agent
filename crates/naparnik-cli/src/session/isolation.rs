@@ -147,6 +147,7 @@ mod tests {
         for command in [
             "echo text > attachment-consent.toml",
             "Set-Content $path/ATTACHMENT-CONSENT.toml text",
+            "git grep attachment-consent.toml",
         ] {
             let decision = policy.decide("run_command", Risk::Execute, command, &[], &ctx.cwd);
             assert!(matches!(decision, PolicyDecision::Deny { .. }));
@@ -181,7 +182,11 @@ mod tests {
                 let policy = permission_policy(&ctx, mode, prompts).unwrap();
                 let agent = policy.clone().for_copy(&copy, &copy);
                 for (policy, cwd) in [(&policy, root), (&agent, &copy)] {
-                    for name in ["attachment-consent.toml", "attachment-consent.toml.lock"] {
+                    for name in [
+                        "attachment-consent.toml",
+                        "attachment-consent.toml.lock",
+                        "attachment-consent.toml.withdraw",
+                    ] {
                         let write = [PathAccess::Write(config.join(name))];
                         let decision = policy.decide("write_file", Risk::Edit, name, &write, cwd);
                         assert!(matches!(

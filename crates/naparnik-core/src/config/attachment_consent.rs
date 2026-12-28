@@ -212,6 +212,11 @@ fn regular_or_missing(path: &Path, name: &'static str) -> Result<bool, ConsentEr
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Ok(m) if m.is_file() => {
+            // Windows requires a writable destination for the atomic replacement.
+            #[cfg(windows)]
+            if name == FILE && m.permissions().readonly() {
+                return Err(ConsentError::Access(FILE));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};

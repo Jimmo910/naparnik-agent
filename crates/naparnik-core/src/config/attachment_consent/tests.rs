@@ -219,6 +219,26 @@ fn an_unavailable_lock_suspends_saved_consent() {
     assert!(consent.is_granted().unwrap());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_read_only_consent_file_suspends_uploads() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    let path = dirs.config.join(FILE);
+    let original = path.metadata().unwrap().permissions();
+    let mut restricted = original.clone();
+    restricted.set_readonly(true);
+    fs::set_permissions(&path, restricted).unwrap();
+    assert_eq!(consent.is_granted(), Err(ConsentError::Access(FILE)));
+    assert_eq!(consent.withdraw(), Err(ConsentError::Access(FILE)));
+    fs::set_permissions(&path, original).unwrap();
+    assert!(!consent.is_granted().unwrap());
+    consent.withdraw().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_cannot_supply_or_capture_consent() {
