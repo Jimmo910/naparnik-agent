@@ -126,7 +126,7 @@ impl Consent {
             return Ok(false);
         }
         let dir = self.path.parent().ok_or(ConsentError::Io(FILE))?;
-        let _lock = lock(&dir.join(LOCK))?;
+        let _lock = update_lock(dir, true)?;
         // Withdrawal replaces the file through a temporary file in the same directory.
         let _staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(FILE, &e))?;
         Ok(self.saved()?.grants.contains(&self.entry) && !self.withdrawing.load(Ordering::Acquire))
@@ -245,13 +245,15 @@ fn load(path: &Path) -> Result<Saved, ConsentError> {
     toml::from_str(&raw).map_err(|_| ConsentError::Damaged)
 }
 
-fn update_lock(dir: &Path, grant: bool) -> Result<File, ConsentError> {
-    match lock(&dir.join(LOCK)) {
-        // Only withdrawals use the alternate lock. Never compete with a live writer.
-        Err(ConsentError::Locked) => Err(ConsentError::Locked),
-        Err(_) if !grant => lock_file(&dir.join(RECOVERY), RECOVERY),
-        result => result,
-    }
+/// Take the locks in the same order for readers and writers. A withdrawal
+/// can proceed with the shared withdrawal lock alone if the first path is unusable.
+fn update_lock(dir: &Path, require_primary: bool) -> Result<(Option<File>, File), ConsentError> {
+    let primary = match lock(&dir.join(LOCK)) {
+        Ok(file) => Some(file),
+        Err(error) if require_primary || error == ConsentError::Locked => return Err(error),
+        Err(_) => None,
+    };
+    Ok((primary, lock_file(&dir.join(RECOVERY), RECOVERY)?))
 }
 
 fn lock(path: &Path) -> Result<File, ConsentError> {

@@ -18,6 +18,7 @@ use crate::{proxy, text};
 pub struct Context {
     /// The startup decision, independent of all configuration layers.
     pub(crate) child_command: bool,
+    pub(crate) marker_warning: Arc<std::sync::Once>,
     pub dirs: Dirs,
     pub config: LoadedConfig,
     /// The working directory of the run (`--cwd` or the current one), absolute.
@@ -69,6 +70,7 @@ impl Context {
             _copy: None,
             copy_roots: None,
             child_command: false,
+            marker_warning: Arc::new(std::sync::Once::new()),
             key_reads: Default::default(),
         })
     }
@@ -101,6 +103,7 @@ impl Context {
         };
         let ctx = Self {
             child_command: cli.child_command,
+            marker_warning: Arc::clone(&cli.marker_warning),
             config,
             _copy: copy,
             copy_roots: cli.copy_roots.clone(),

@@ -3,18 +3,68 @@
 
 use std::io;
 
+use naparnik_core::protocol::Event;
+use naparnik_core::tool::ToolContext;
+
 /// Start before spawn and hold through the wait, including background work.
 /// Each command also receives the environment marker at spawn.
 #[must_use]
 pub struct Activity {
     marker: io::Result<platform::Marker>,
+    #[cfg(target_os = "macos")]
+    report: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Activity {
     pub fn start() -> Self {
         Self {
             marker: platform::mark(std::process::id()),
+            #[cfg(target_os = "macos")]
+            report: None,
         }
+    }
+
+    pub(super) fn command(ctx: &ToolContext) -> Self {
+        Self::for_command(platform::mark(std::process::id()), ctx)
+    }
+
+    /// Keep the host's notification with the marker through the wait.
+    pub fn with_report(report: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::watch(platform::mark(std::process::id()), report)
+    }
+
+    fn for_command(marker: io::Result<platform::Marker>, ctx: &ToolContext) -> Self {
+        let once = ctx.sandbox.marker_warning.clone();
+        let events = ctx.events.clone();
+        Self::watch(marker, move || {
+            if let Some(tx) = &events {
+                once.call_once(|| {
+                    let _ = tx.send(Event::Warning {
+                        message: crate::text::COMMAND_MARKER.to_owned(),
+                    });
+                });
+            }
+        })
+    }
+
+    fn watch(
+        marker: io::Result<platform::Marker>,
+        report: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        if marker.is_err() {
+            report();
+        }
+        Self {
+            marker,
+            #[cfg(target_os = "macos")]
+            report: Some(Box::new(report)),
+        }
+    }
+
+    /// Included in the session's protected paths.
+    #[cfg(target_os = "macos")]
+    pub fn directory() -> std::path::PathBuf {
+        platform::directory()
     }
 
     pub fn error(&self) -> Option<&io::Error> {
@@ -27,7 +77,22 @@ impl Activity {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let (Ok(marker), Some(report)) = (&self.marker, &self.report)
+            && !marker.intact()
+        {
+            report();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "activity/macos.rs"]
+mod platform;
+
+#[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
     #[cfg(target_os = "linux")]
     use std::os::linux::net::SocketAddrExt;
@@ -92,4 +157,46 @@ mod platform {
 mod platform {
     pub(super) use naparnik_winsandbox::ancestry::{active, mark};
     pub(super) type Marker = std::os::windows::io::OwnedHandle;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_commands_share_one_marker_warning() {
+        let mut ctx = ToolContext::new(".".into(), ".".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.events = Some(tx);
+        for id in ["first", "second"] {
+            let error = io::ErrorKind::AddrInUse.into();
+            let _guard = Activity::for_command(Err(error), &ctx.for_call(id));
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Warning { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_socket_lifetime_and_identity() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut ctx = ToolContext::new(".".into(), ".".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.events = Some(tx);
+        let marker = platform::mark(std::process::id()).unwrap();
+        let path = marker.path.clone();
+        let dir = path.parent().unwrap().symlink_metadata().unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(dir.uid(), rustix::process::geteuid().as_raw());
+        assert_eq!(dir.permissions().mode() & 0o777, 0o700);
+        let guard = Activity::for_command(Ok(marker), &ctx);
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::write(&path, "other").unwrap();
+        drop(guard);
+        assert!(matches!(rx.try_recv(), Ok(Event::Warning { .. })));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(saved).unwrap();
+    }
 }

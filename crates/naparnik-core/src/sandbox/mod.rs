@@ -492,6 +492,8 @@ pub struct CommandSandbox {
     changes: RwLock<()>,
     /// The "unavailable, running without isolation" warning was given.
     warned: AtomicBool,
+    /// Shared by all command launches in the session, including background tasks.
+    pub marker_warning: Arc<std::sync::Once>,
     /// [`CommandSandbox::close`] was called.
     closed: AtomicBool,
 }
@@ -517,6 +519,7 @@ impl CommandSandbox {
             policy: RwLock::new(Arc::new(policy)),
             changes: RwLock::new(()),
             warned: AtomicBool::new(false),
+            marker_warning: Arc::new(std::sync::Once::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -713,40 +716,6 @@ impl CommandSandbox {
     /// command approved to run without the sandbox): see [`SandboxBackend::files_changed`].
     pub fn files_changed(&self) {
         self.backend.files_changed();
-    }
-
-    /// The refusal a trial start of the session left behind: it did not end in time, or bwrap does
-    /// not start with its view or its socket filter, or has no filter for this processor. A
-    /// [`Self::writes_only`] sandbox has no such start, and its preflight walks the project.
-    fn trial_refusal(&self) -> Option<SandboxError> {
-        if self.writes_only() {
-            return None;
-        }
-        let err = self.backend.preflight(&self.policy()).err()?;
-        let trial = matches!(
-            err,
-            SandboxError::StartHangs(_)
-                | SandboxError::ViewFails(_)
-                | SandboxError::SocketFilterFails(_)
-                | SandboxError::NoSocketFilter(_)
-        );
-        trial.then_some(err)
-    }
-
-    /// Warnings for the start of a session: the `writable` directories that are not opened
-    /// ([`SandboxPolicy::led_out`]), the backend's own ([`SandboxBackend::start_warning`]) and a
-    /// trial start that left every command refused.
-    pub fn start_warnings(&self) -> Vec<String> {
-        if !self.is_active() {
-            return Vec::new();
-        }
-        let (policy, trial) = (self.policy(), self.trial_refusal());
-        let led_out = policy.led_out.iter();
-        led_out
-            .map(|(path, target)| windows::led_out(path, target))
-            .chain(self.backend.start_warning())
-            .chain(trial.as_ref().map(SandboxError::refuses_line))
-            .collect()
     }
 
     /// What to tell the user when [`Self::prepare`] takes long; `None`: nothing useful to say.

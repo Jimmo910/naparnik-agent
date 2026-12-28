@@ -79,12 +79,14 @@ fn main() -> ExitCode {
     fds::close_inherited();
     cli.child_command = ancestry::child_command();
     if let Some(error) = naparnik_tools::command::Activity::start().error() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "{}: {} ({error})",
-            text::WARNING,
-            text::COMMAND_MARKER
-        );
+        cli.marker_warning.call_once(|| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}: {} ({error})",
+                text::WARNING,
+                text::COMMAND_MARKER
+            );
+        });
     }
     cli.proxy = std::sync::Arc::new(proxy::choose(&cli));
     let renewals = cli.renewals.clone();

@@ -132,6 +132,7 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     };
     let waited_for = Arc::clone(&sandbox);
     let options = start_options(ctx, sandbox);
+    let mark = marker(ctx);
     async move {
         let start = async {
             let mut manager =
@@ -149,8 +150,22 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     }
 }
 
-fn mark() -> Box<dyn Send + Sync> {
-    Box::new(naparnik_tools::command::Activity::start())
+fn marker(ctx: &Context) -> impl Fn() -> Box<dyn Send + Sync> + use<> {
+    let warning = Arc::clone(&ctx.marker_warning);
+    move || {
+        let warning = Arc::clone(&warning);
+        Box::new(naparnik_tools::command::Activity::with_report(move || {
+            warning.call_once(|| {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{}: {}",
+                    common::WARNING,
+                    common::COMMAND_MARKER
+                );
+            });
+        }))
+    }
 }
 
 fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions {
