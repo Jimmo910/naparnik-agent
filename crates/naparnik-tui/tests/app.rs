@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::protocol::{
-    ApprovalKind, CallStatus, Event, Op, PlanItem, PlanStatus, Risk, ToolCallInfo, ToolKind,
+    ApprovalKind, CallStatus, Event, PlanItem, PlanStatus, Risk, ToolCallInfo, ToolKind,
 };
 use naparnik_tui::app::{ANSWER_DELAY, BURST_GAP, COMMAND_TAIL, MAX_DIFF_LINES};
 use naparnik_tui::host::{Copied, HostReply, ResumeEntry};

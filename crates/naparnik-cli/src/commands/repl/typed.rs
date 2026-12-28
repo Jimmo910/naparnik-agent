@@ -82,15 +82,20 @@ impl Lines {
         #[cfg(unix)]
         crate::field::stty(&["opost", "onlcr"]).ok_or_else(|| io::Error::other("stty"))?;
         let keys = interrupts.keyboard();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = tx.closed() => {}
-                result = line::read(&tx, &keys) => {
-                    if let Err(error) = result {
-                        let _ = tx.send(Err(error));
+        // The event reader borrows its stream across awaits. Keep it on one
+        // thread and wake it on shutdown even when no more keys arrive.
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    () = tx.closed() => {}
+                    result = line::read(&tx, &keys) => {
+                        if let Err(error) = result {
+                            let _ = tx.send(Err(error));
+                        }
                     }
                 }
-            }
+            });
         });
         Ok(())
     }
