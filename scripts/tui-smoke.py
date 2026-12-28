@@ -28,8 +28,8 @@ Scenarios:
   (the Rust test checks the bytes the server got).
 - scroll, scroll-sigterm: `/help` fills a small screen; the wheel and the keys scroll it and leave
   the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and
-  on, the second time typed while the program is stopped for 0.5 s, as on a loaded machine; Ctrl+D or
-  SIGTERM ends with the mouse reporting off before the main screen is back.
+  on. After a 0.5 s stop the command waits in the field for confirmation. Ctrl+D or SIGTERM
+  ends with the mouse reporting off before the main screen is back.
 - line-queue: lines typed while the answer streams and at the approval question wait for
   the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
@@ -599,6 +599,7 @@ def check_trust_mouse(tui):
 
 
 def scroll(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     tui = Tui(cfg, 80, 16)
     try:
         tui.wait_for("Продолжить без доверия", 12)
@@ -636,12 +637,19 @@ def scroll(cfg):
         command(tui, "/mouse")
         check(tui.wait_until(lambda: not mouse_on(tui), 10),
               f"/mouse left the reporting on: {modes(tui)}")
-        # Stopped with an empty field, for longer than the whole command takes to type.
         tui.wait_field(INPUT_HINT)
+        before = modes(tui)
         tui.stall(0.5)
         command(tui, "/mouse")
+        tui.wait_for("Проверьте команду", 5)
+        tui.pump(0.65)
+        check(tui.field() == "/mouse", "expected /mouse to stay in the field")
+        check(modes(tui) == before, "mouse reporting changed before confirmation")
+        tui.enter()
         check(tui.wait_until(lambda: "1000" in mouse_on(tui), 10),
               f"/mouse did not switch the reporting on: {modes(tui)}")
+        tui.wait_field(INPUT_HINT)
+        tui.log(f"{cfg['scenario']}: /mouse confirmed, reporting on")
         if cfg["scenario"] == "scroll-sigterm":
             os.kill(tui.pid, signal.SIGTERM)
         else:

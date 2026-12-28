@@ -47,29 +47,42 @@ fn live_response_reflows_and_normal_exit_restores_the_console() {
 #[test]
 #[ignore = "timing measurement, run separately in Windows CI"]
 fn fast_typing_during_a_light_answer() {
-    measure_typing(false);
+    measure_typing(false, "ок", 30);
 }
 
 #[test]
 #[ignore = "timing measurement, run separately in Windows CI"]
 fn fast_typing_during_a_heavy_answer() {
-    measure_typing(true);
+    measure_typing(true, "ок", 30);
 }
 
-/// Each idle trial starts a stream. Both words and both delays are measured
-/// in it, taking queued messages back before the model can receive them.
-fn measure_typing(heavy: bool) {
+#[test]
+#[ignore = "timing measurement, run separately in Windows CI"]
+fn fast_typing_during_a_light_answer_long_word() {
+    measure_typing(false, "привет", 30);
+}
+
+#[test]
+#[ignore = "timing measurement, run separately in Windows CI"]
+fn fast_typing_during_a_heavy_answer_long_word() {
+    measure_typing(true, "привет", 30);
+}
+
+#[test]
+#[ignore = "timing measurement, run separately in Windows CI"]
+fn fast_typing_during_burst_confirmation() {
+    // A short response keeps the confirmation prompts on screen throughout the turn.
+    measure_typing(false, "привет", 10);
+}
+
+/// Each idle trial starts a stream. Measure both Enter delays in it and
+/// take queued messages back before the model can receive them.
+fn measure_typing(heavy: bool, word: &str, step_ms: u32) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     const TURNS: usize = 20;
-    const SHORT: &str = "ок";
-    const LONG: &str = "привет";
-    let (load, idle) = if heavy {
-        ("heavy", LONG)
-    } else {
-        ("light", SHORT)
-    };
+    let load = if heavy { "heavy" } else { "light" };
     let tmp = tempfile::tempdir().expect("temporary ConPTY test root");
     let server = MockServer::start();
     expect_conversation(&server);
@@ -78,28 +91,28 @@ fn measure_typing(heavy: bool) {
         expect_budget(&server);
     }
     let scenario = json!({
-        "typing": TURNS, "load": load, "idleWord": idle, "shortWord": SHORT, "longWord": LONG,
+        "typing": TURNS, "load": load, "word": word, "stepMs": step_ms,
         "queue": "В очереди: ",
         "retry": "Проверьте сообщение.",
         "title": TITLE, "working": "project - Напарник (работает)"
     });
-    let log = passes(tmp.path(), &server.url(), &Notify::new(), &scenario);
+    passes(tmp.path(), &server.url(), &Notify::new(), &scenario);
     server.verify();
 
-    // Exactly one POST per turn, including explicit confirmation when
-    // the first Enter left a newline in the idle field.
+    // Exactly one POST per turn, with the complete idle word.
     let requests = server.received();
-    let messages = requests.iter().filter(|r| r.path.ends_with("/messages"));
-    for (index, request) in messages.enumerate() {
-        let marker = format!("Idle line break on turn {}", index + 1);
-        let newline = log.lines().any(|line| line == marker);
-        let expected = format!("{idle}{}", if newline { "\n" } else { "" });
+    let messages = requests
+        .iter()
+        .filter(|r| r.path.ends_with("/messages"))
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), TURNS);
+    for (index, request) in messages.into_iter().enumerate() {
         let body = request.json();
         let content = body["content"].as_str().expect("user text");
         let text = content
             .rsplit_once("</naparnik_env>\n\n")
             .map_or(content, |(_, s)| s);
-        assert_eq!(text, expected, "turn {}", index + 1);
+        assert_eq!(text, word, "turn {}", index + 1);
     }
 }
 

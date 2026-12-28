@@ -323,8 +323,11 @@ fn phrases_about_agents_reach_the_server_typed_pasted_and_recalled() {
 /// The wheel and the keys scroll the dialogue, not the input history, and the mouse reporting is
 /// switched off again on a normal exit and on SIGTERM. Nothing of it needs the server.
 #[test]
-#[ignore = "needs python3 with pyte (NAPARNIK_PTY_PYTHON); run by scripts/pty-smoke.sh"]
+#[ignore = "CI only, needs python3 with pyte"]
 fn the_wheel_scrolls_and_the_mouse_reporting_ends_with_the_program() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
     for scenario in ["scroll", "scroll-sigterm"] {
         let sb = Sandbox::new();
         let server = MockServer::start();
