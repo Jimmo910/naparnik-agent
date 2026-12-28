@@ -380,12 +380,20 @@ fn line_feeds_at_a_question_a_message_and_a_command() {
         .assistant_final("a1", "u1", "Строка принята.", &[], "stop", None);
     server.expect_request(
         Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
-            .json_body_contains(json!({"role": "user", "content": "Пример"}))
+            .json_body_contains(json!({"role": "user", "parent_uuid": null}))
             .respond(MockResponse::sse(reply.into_bytes())),
     );
     expect_status_budget(&server, 1);
     sb.drive(&server, "line-lf");
     server.verify();
+    let requests = server.received();
+    let message = requests
+        .iter()
+        .find(|r| r.path.ends_with("/messages"))
+        .unwrap()
+        .json();
+    let content = message["content"].as_str().unwrap();
+    assert!(content.ends_with("</naparnik_env>\n\nПример"));
 }
 
 #[test]
