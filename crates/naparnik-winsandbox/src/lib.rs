@@ -44,7 +44,7 @@ pub use console::{clipboard_text, console_input_waiting, in_console_window, in_p
 #[cfg(windows)]
 pub use files::{
     Volume, apply, can_change, close_if_open, hold, is_about_label, is_open, is_set, names, remove,
-    sddl, volume,
+    same_file, sddl, volume,
 };
 #[cfg(windows)]
 pub use keyboard::plain_characters;

@@ -110,6 +110,9 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     let stall_log = stall_log_path();
     let log = stall_log.as_deref();
     let result = run_terminal(&ctx, setup, &retention, &mut session, &mut app, log).await;
+    if let Some(warning) = app.input.finish_history() {
+        app.append_transcript_text(warning);
+    }
     let saved = result.is_err() && session.journal_path.is_some();
     let result = session
         .close_with_replay(|| {

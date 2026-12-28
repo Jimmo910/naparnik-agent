@@ -2,19 +2,25 @@
 /// of `Invoke-WebRequest`): with stderr redirected, Windows PowerShell may write them there as
 /// CLIXML (`#< CLIXML <Objs …>`), which would reach the screen and the model. Then PowerShell's
 /// own output in UTF-8 (native programs keep their code page; see `output::decode`); that part
-/// fails quietly where there is no console.
+/// fails quietly where there is no console. Remember the command type without
+/// changing the value of `$LASTEXITCODE` visible to the script.
 #[cfg(any(windows, test))]
 const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
      try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-     $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n";
+     $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n\
+     $ExecutionContext.InvokeCommand.PostCommandLookupAction = {\n\
+         param($sender, $lookup)\n\
+         $global:__naparnikNative = $lookup.Command.CommandType -eq 'Application'\n\
+     }\n";
 
 /// After the model's command: `-Command` turns a failing last statement into exit code 1, also
 /// when it is a program that exited with its own code (`git` with 128); that code is passed
-/// through instead. A failing cmdlet can inherit a previous program's nonzero `$LASTEXITCODE`,
-/// otherwise it gives 1. A successful end gives 0 and an explicit `exit N` wins.
+/// through only for a native command. A failing cmdlet gives 1. A successful end
+/// gives 0 and an explicit `exit N` wins.
 #[cfg(any(windows, test))]
-const POWERSHELL_EPILOGUE: &str =
-    "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n";
+const POWERSHELL_EPILOGUE: &str = "\nif (-not $?) {\n\
+     if ($global:__naparnikNative -and $LASTEXITCODE) { exit $LASTEXITCODE }\n\
+     exit 1\n}\n";
 
 /// The arguments of `powershell` for a model command: no profile, no prompts, plain text on the
 /// redirected streams, and the script (prelude, command, epilogue) as `-Command`.
@@ -76,15 +82,11 @@ mod tests {
         );
         assert!(script.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
         assert!(
-            script.contains("} catch {}\ngit status; dir \"C:\\Program Files\\\"\nif (-not $?)"),
+            script.contains("}\ngit status; dir \"C:\\Program Files\\\"\nif (-not $?)"),
             "{script}"
         );
-        assert!(
-            script.ends_with(
-                "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n"
-            ),
-            "{script}"
-        );
+        assert!(script.contains("PostCommandLookupAction"), "{script}");
+        assert!(script.ends_with(POWERSHELL_EPILOGUE), "{script}");
         assert_eq!(
             *script,
             powershell_script("git status; dir \"C:\\Program Files\\\"")

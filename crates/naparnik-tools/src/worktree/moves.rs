@@ -18,7 +18,7 @@ pub struct Ignored {
     pub moves: Vec<(String, String)>,
     /// Top directories and single files. A dot stands for the whole copy.
     pub unchecked: Vec<String>,
-    /// Kept for inspection if the check was incomplete or found a possible move.
+    /// Kept for inspection on an incomplete check or a deletion alongside ignored files.
     pub kept: Option<PathBuf>,
 }
 
@@ -38,7 +38,7 @@ impl Ignored {
 
 pub(super) async fn check(mut git: Git<'_>, wt: &Worktree, scope: &[String]) -> Result<Ignored> {
     let mut report = Ignored::default();
-    match inspect(&mut git, &wt.base, scope, &mut report).await {
+    match inspect(&mut git, wt, scope, &mut report).await {
         Ok(()) => {}
         Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(_) => report.missed("."),
@@ -51,7 +51,7 @@ pub(super) async fn check(mut git: Git<'_>, wt: &Worktree, scope: &[String]) -> 
 
 async fn inspect(
     git: &mut Git<'_>,
-    base: &str,
+    wt: &Worktree,
     scope: &[String],
     report: &mut Ignored,
 ) -> Result<()> {
@@ -74,10 +74,17 @@ async fn inspect(
         return Ok(());
     }
 
+    let base = &wt.base;
     let deleted = deletions(git, base, scope).await?;
+    // Similarity can identify a move, but cannot rule out a rewrite. A rename
+    // wholly inside the patch does not by itself require keeping the checkout.
+    let warn = !deleted.unpaired.is_empty();
+    if warn {
+        report.kept = Some(wt.root.clone());
+    }
     let sizes = deleted.sizes(git).await?;
     let (root, raw) = (git.root.clone(), listing.stdout);
-    let candidates = tokio::task::spawn_blocking(move || candidates(&root, &raw, &sizes))
+    let candidates = tokio::task::spawn_blocking(move || candidates(&root, &raw, &sizes, warn))
         .await
         .map_err(std::io::Error::other)?;
     for place in candidates.report.unchecked {
@@ -111,7 +118,7 @@ struct Candidates {
     report: Ignored,
 }
 
-fn candidates(root: &Path, raw: &[u8], sizes: &BTreeSet<u64>) -> Candidates {
+fn candidates(root: &Path, raw: &[u8], sizes: &BTreeSet<u64>, warn: bool) -> Candidates {
     let mut found = Candidates::default();
     let mut remaining = MAX_BYTES;
     let mut by_product = litter::ignored_by_product(root);
@@ -121,6 +128,9 @@ fn candidates(root: &Path, raw: &[u8], sizes: &BTreeSet<u64>) -> Candidates {
             continue;
         };
         if by_product(path) {
+            if warn {
+                found.report.missed(path);
+            }
             continue;
         }
         let Some(size) = file_size(root, path) else {
@@ -130,6 +140,9 @@ fn candidates(root: &Path, raw: &[u8], sizes: &BTreeSet<u64>) -> Candidates {
         // At Git's default similarity threshold the smaller file needs at least half the bytes.
         let possible = size.div_ceil(2)..=size.saturating_mul(2);
         if sizes.range(possible).next().is_none() {
+            if warn {
+                found.report.missed(path);
+            }
             continue;
         }
         if found.paths.len() >= MAX_FILES || size > remaining {
@@ -274,6 +287,13 @@ async fn compare(
         let to = utf8(records.next().ok_or_else(invalid)?)?;
         if deleted.unpaired.contains(from) && paths.iter().any(|p| p == to) {
             report.moves.push((from.to_owned(), to.to_owned()));
+        }
+    }
+    if !deleted.unpaired.is_empty() {
+        for path in paths {
+            if !report.copies.contains(path) && !report.moves.iter().any(|(_, to)| to == path) {
+                report.missed(path);
+            }
         }
     }
     Ok(())

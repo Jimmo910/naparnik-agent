@@ -1,10 +1,9 @@
 //! Screen texts about the proxy (Russian).
 
-pub(super) const PROXY_NONE: &str = "Прокси не задан (переменные HTTPS_PROXY и ALL_PROXY)";
+pub(super) const PROXY_NONE: &str = "Для этого адреса прокси в переменных среды не задан";
 pub(super) const PROXY_NONE_IN_SYSTEM: &str =
     "Прокси не задан: его адреса нет ни в переменных среды, ни в системных настройках";
-pub(super) const SEE_DOCTOR: &str = "Прокси в переменных HTTPS_PROXY и ALL_PROXY не задан; прокси из \
-     системных настроек показывает naparnik doctor";
+pub(super) const SEE_DOCTOR: &str = "Проверить настройки прокси можно командой naparnik doctor";
 pub(super) const SCRIPT_NOT_USED: &str = "В системе настроен сценарий автонастройки прокси (PAC). naparnik \
      его не выполняет: если без прокси сервер недоступен, задайте адрес прокси в переменной HTTPS_PROXY";
 pub(super) const DETECTION_NOT_USED: &str = "В системе включено автоматическое определение прокси (WPAD). \

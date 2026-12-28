@@ -34,7 +34,7 @@ impl Repo {
         find(project, &self.root, &self.parent, name).await
     }
 
-    async fn named(&self, project: &Path) -> Named {
+    pub(in crate::worktree) async fn named(&self, project: &Path) -> Named {
         let copy = self.look(project, "fix").await.unwrap();
         copy.make(pending()).await.unwrap();
         copy

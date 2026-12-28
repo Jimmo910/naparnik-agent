@@ -45,8 +45,12 @@ pub fn load_history(ctx: &Context, app: &mut App) {
         history = history.with_secret(found.key.expose_secret());
     }
     app.input.set_history(entries);
-    match history_sink(history) {
-        Ok(save) => app.input.set_history_sink(Box::new(save)),
+    let (warn, warnings) = mpsc::sync_channel(1);
+    match history_sink(history, warn) {
+        Ok(save) => {
+            app.input.set_history_sink(Box::new(save));
+            app.input.set_history_warnings(warnings);
+        }
         Err(e) => app.append_transcript_text(&format!("{}: {e}", text::HISTORY_FAILED)),
     }
 }
@@ -54,6 +58,7 @@ pub fn load_history(ctx: &Context, app: &mut App) {
 struct HistoryWriter {
     input: Option<mpsc::SyncSender<String>>,
     done: mpsc::Receiver<()>,
+    warn: mpsc::SyncSender<&'static str>,
 }
 
 impl HistoryWriter {
@@ -61,8 +66,9 @@ impl HistoryWriter {
         // A slow disk or a full queue leaves the line in this run's history.
         if line.len() <= MAX_ENTRY_BYTES
             && let Some(input) = &self.input
+            && input.try_send(line.to_owned()).is_err()
         {
-            let _ = input.try_send(line.to_owned());
+            let _ = self.warn.try_send(text::HISTORY_NOT_SAVED);
         }
     }
 }
@@ -70,22 +76,31 @@ impl HistoryWriter {
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
         self.input.take();
-        let _ = self.done.recv_timeout(Duration::from_secs(1));
+        if self.done.recv_timeout(Duration::from_secs(1)).is_err() {
+            let _ = self.warn.try_send(text::HISTORY_NOT_SAVED);
+        }
     }
 }
 
-fn history_sink(history: InputHistory) -> io::Result<impl FnMut(&str) + Send> {
+fn history_sink(
+    history: InputHistory,
+    warn: mpsc::SyncSender<&'static str>,
+) -> io::Result<impl FnMut(&str) + Send> {
     let (input, lines) = mpsc::sync_channel::<String>(64);
     let (finished, done) = mpsc::channel();
+    let on_error = warn.clone();
     std::thread::Builder::new().spawn(move || {
         for line in lines {
-            let _ = history.add(&line);
+            if history.add(&line).is_err() {
+                let _ = on_error.try_send(text::HISTORY_NOT_SAVED);
+            }
         }
         let _ = finished.send(());
     })?;
     let writer = HistoryWriter {
         input: Some(input),
         done,
+        warn,
     };
     Ok(move |line: &str| writer.enqueue(line))
 }
@@ -278,7 +293,8 @@ mod tests {
         let history = open();
         let lock = std::fs::File::create(history.file().with_extension("lock")).unwrap();
         lock.lock().unwrap();
-        let mut save = history_sink(open()).unwrap();
+        let (warn, warnings) = mpsc::sync_channel(1);
+        let mut save = history_sink(open(), warn).unwrap();
         // The lock is released only after both calls return. Inline writes would time out.
         save("first");
         save("second");
@@ -286,6 +302,39 @@ mod tests {
         drop(lock);
         drop(save);
         assert_eq!(history.load().unwrap(), ["first", "second"]);
+        assert!(warnings.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_history_write_warns_without_echoing_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history =
+            InputHistory::new(tmp.path(), tmp.path(), 0, crate::retention::wall_clock).unwrap();
+        std::fs::create_dir(history.file().with_extension("lock")).unwrap();
+        let (warn, warnings) = mpsc::sync_channel(1);
+        let mut save = history_sink(history, warn).unwrap();
+        save("first");
+        save("second");
+        drop(save);
+        assert_eq!(warnings.try_recv().unwrap(), text::HISTORY_NOT_SAVED);
+        assert!(warnings.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_history_queue_warns_without_blocking() {
+        let (warn, warnings) = mpsc::sync_channel(1);
+        let (input, _lines) = mpsc::sync_channel(1);
+        let (finished, done) = mpsc::channel();
+        let writer = HistoryWriter {
+            input: Some(input),
+            done,
+            warn,
+        };
+        writer.enqueue("first");
+        assert!(warnings.try_recv().is_err());
+        writer.enqueue("second");
+        assert_eq!(warnings.try_recv().unwrap(), text::HISTORY_NOT_SAVED);
+        finished.send(()).unwrap();
     }
 
     #[test]

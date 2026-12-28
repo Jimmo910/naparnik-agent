@@ -314,8 +314,12 @@ impl App {
         }
     }
 
-    /// No key followed the last one at once: a paste typed as keys has ended.
-    pub(super) fn end_burst(&mut self, now: Instant) {
+    pub(super) fn tick_field(&mut self, now: Instant, fx: &mut Vec<AppEffect>) {
+        self.send_pending(now, false, fx);
+        if let Some(warning) = self.input.history_warning() {
+            self.note(warning, self.theme.warning(), fx);
+        }
+        // No key followed the last one at once: a paste typed as keys has ended.
         let quiet = |key| now.saturating_duration_since(key) >= BURST_GAP;
         if self.last_key.is_some_and(quiet) {
             self.input.burst_over();

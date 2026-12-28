@@ -123,6 +123,33 @@ async fn agent_permissions_do_not_include_the_upload_consent_file() {
 }
 
 #[tokio::test]
+async fn commands_sharing_an_id_have_their_own_exit_codes() {
+    let commands = calls(vec![
+        command("x1", "exit 3"),
+        command("x1", "echo no"),
+        command("x1", "exit 7"),
+    ]);
+    let agent = vec![commands, say("Готово.")];
+    let options = Options {
+        rules: PermissionRules {
+            deny: vec!["run_command(echo *)".into()],
+            ..PermissionRules::default()
+        },
+        ..Options::default()
+    };
+    let mut session = Session::start(one_runner(agent), &options);
+    session.turn().await;
+    let result = result(&session);
+    let report = text_of(&result);
+    let expected = "Command: exit 3 -> exit code: 3\nCommand: echo no -> no exit code: refused";
+    assert!(report.contains(expected), "{report}");
+    assert!(
+        report.contains("Command: exit 7 -> exit code: 7"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
 async fn the_report_has_the_exit_codes_and_deny_rules_hold() {
     let agent = vec![
         calls(vec![command("x1", "exit 3"), command("x2", "echo no")]),

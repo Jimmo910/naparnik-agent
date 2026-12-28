@@ -452,12 +452,25 @@ pub fn names(path: &Path) -> io::Result<u32> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    Ok(information(&file)?.nNumberOfLinks)
+}
+
+/// Whether two open handles refer to the same file on the same volume.
+pub fn same_file(first: &File, second: &File) -> io::Result<bool> {
+    let a = information(first)?;
+    let b = information(second)?;
+    Ok(a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+        && a.nFileIndexHigh == b.nFileIndexHigh
+        && a.nFileIndexLow == b.nFileIndexLow)
+}
+
+fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut about = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open while `file` lives; `about` is valid.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut about) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(about.nNumberOfLinks)
+    Ok(about)
 }
 
 /// The access list of `path` as text (SDDL), and after it each integrity label.

@@ -2,6 +2,7 @@
 
 mod create;
 mod diff;
+mod replace;
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -40,13 +41,9 @@ fn fresh_record(
 }
 
 /// Replace by rename or publish a new file without clobbering another writer.
-/// `planned` is the metadata from the read, or `None` for a new file.
+/// `planned` is the file from the read, or `None` for a new file.
 /// `false` means the existing file no longer matches the plan.
-fn atomic_write(
-    target: &Path,
-    bytes: &[u8],
-    planned: Option<&fs::Metadata>,
-) -> std::io::Result<bool> {
+fn atomic_write(target: &Path, bytes: &[u8], planned: Option<&Existing>) -> std::io::Result<bool> {
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -64,19 +61,7 @@ fn atomic_write(
     let Some(old) = planned else {
         return create::persist(tmp, target, bytes);
     };
-    tmp.as_file().set_permissions(old.permissions())?;
-    if !still_current(target, old) {
-        return Ok(false);
-    }
-    tmp.persist(target).map_err(|e| e.error)?;
-    Ok(true)
-}
-
-fn still_current(target: &Path, old: &fs::Metadata) -> bool {
-    let (Ok(now), Ok(time)) = (fs::symlink_metadata(target), old.modified()) else {
-        return false;
-    };
-    now.is_file() && now.len() == old.len() && now.modified().ok() == Some(time)
+    replace::persist(tmp, old)
 }
 
 /// The temporary file of a file that does not exist yet, opened the way any program creates a
@@ -142,10 +127,9 @@ fn write_and_track(
     canonical: &Path,
     new_text: &str,
     form: (TextEncoding, bool, LineEnding),
-    planned: Option<&fs::Metadata>,
-    old: Option<&Decoded>,
+    planned: Option<&Existing>,
 ) -> Result<(), String> {
-    let bytes = encode_for(new_text, form, old)?;
+    let bytes = encode_for(new_text, form, planned.map(|file| &file.old))?;
     let saved =
         atomic_write(canonical, &bytes, planned).map_err(|e| model_text::write_failed(path, &e))?;
     if !saved {
@@ -291,15 +275,7 @@ impl Existing {
     }
 
     fn write(&self, ctx: &ToolContext, path: &str, content: &str) -> Result<(), String> {
-        write_and_track(
-            ctx,
-            path,
-            &self.canonical,
-            content,
-            self.form(),
-            Some(&self.meta),
-            Some(&self.old),
-        )
+        write_and_track(ctx, path, &self.canonical, content, self.form(), Some(self))
     }
 
     fn form(&self) -> (TextEncoding, bool, LineEnding) {
@@ -542,7 +518,6 @@ fn apply_write(
                 content,
                 (TextEncoding::Utf8, bom, LineEnding::Lf),
                 None,
-                None,
             )?;
             Ok((
                 model_text::created(path),
@@ -591,6 +566,32 @@ mod tests {
         let error = apply_write(&ctx, "f.txt", "new", plan).unwrap_err();
         assert_eq!(error, model_text::STALE);
         assert_eq!(fs::read_to_string(path).unwrap(), "mine");
+    }
+
+    #[test]
+    fn competing_replacements_cannot_both_publish_the_same_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        write_file(&ctx, "f.txt", "one").unwrap();
+        let path = root.join("f.txt");
+        let plan = plan_write(&ctx, "f.txt").unwrap();
+        let held = fs::File::open(&path).unwrap();
+        held.try_lock().unwrap();
+        let result = apply_write(&ctx, "f.txt", "two", plan);
+        drop(held);
+        assert_eq!(result.unwrap_err(), model_text::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+
+        let other = plan_write(&ctx, "f.txt").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        write_file(&ctx, "f.txt", "two").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let result = apply_write(&ctx, "f.txt", "new", other);
+        assert_eq!(result.unwrap_err(), model_text::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"two");
     }
 
     #[test]

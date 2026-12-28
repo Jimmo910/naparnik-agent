@@ -26,7 +26,7 @@ mod files;
 use crate::clipboard;
 use crate::commands::{budget, diff, session_admin};
 use crate::context::Context;
-use crate::errors::describe_api_error;
+use crate::errors::describe_api_error_at;
 use crate::history;
 use crate::journal_commands::{self, Export};
 use crate::rewind;
@@ -439,7 +439,7 @@ impl Host {
                 let _ = self.ops.send(Op::BudgetRead(b));
                 HostReply::Text(text)
             }
-            Err(e) => HostReply::Error(describe_api_error(&e)),
+            Err(e) => HostReply::Error(describe_api_error_at(&e, self.client.base_url())),
         }
     }
 

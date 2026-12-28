@@ -393,8 +393,7 @@ impl App {
                 self.last_tick = Some(now);
                 self.mouse_tick();
                 self.tick_startup(now);
-                self.send_pending(now, false, &mut fx);
-                self.end_burst(now);
+                self.tick_field(now, &mut fx);
                 if let Some(approval) = &self.approval
                     && approval.on_screen.get()
                     && approval.shown_at.get().is_none()

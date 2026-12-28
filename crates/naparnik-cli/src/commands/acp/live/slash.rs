@@ -14,7 +14,7 @@ use super::{Commands, Live};
 use crate::commands::acp::prompt::Block;
 use crate::commands::acp::{text, view};
 use crate::commands::{budget, tui_host};
-use crate::errors::describe_api_error;
+use crate::errors::describe_api_error_at;
 use crate::journal_commands::{self, Export};
 use crate::status::StatusFacts;
 
@@ -217,7 +217,7 @@ impl Live {
                     self.op(Op::BudgetRead(limits));
                     text
                 }
-                Err(e) => describe_api_error(&e),
+                Err(e) => describe_api_error_at(&e, session.client.base_url()),
             },
             Command::Memory(words) if words.is_empty() => session.rules.files().report,
             Command::Memory(words) => session.rules.remember(words).unwrap_or_else(|why| why),

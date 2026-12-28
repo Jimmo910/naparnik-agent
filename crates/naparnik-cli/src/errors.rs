@@ -45,9 +45,17 @@ pub fn describe_api_error(e: &ApiError) -> String {
     display_message(&describe_error(e.kind(), &e.to_string()))
 }
 
+pub fn describe_api_error_at(e: &ApiError, server: &str) -> String {
+    display_message(&describe_at(e.kind(), &e.to_string(), Some(server)))
+}
+
 /// An error of `kind` with the text `e` and what to do about it (also for the engine's
 /// `Event::Error`, which carries the kind and the text).
 pub fn describe_error(kind: ErrorKind, e: &str) -> String {
+    describe_at(kind, e, None)
+}
+
+fn describe_at(kind: ErrorKind, e: &str, server: Option<&str>) -> String {
     match kind {
         ErrorKind::Unauthorized => format!("{} ({e}). {}", text::KEY_REJECTED, text::LOGIN_HINT),
         ErrorKind::BudgetExceeded => format!("{e}. {}", text::BUDGET_EXCEEDED_HINT),
@@ -58,7 +66,7 @@ pub fn describe_error(kind: ErrorKind, e: &str) -> String {
         ErrorKind::NotFound => format!("{} ({e})", text::NOT_FOUND_HINT),
         ErrorKind::Conflict => format!("{} ({e})", text::CONFLICT_HINT),
         ErrorKind::Network | ErrorKind::Timeout => {
-            let proxy = proxy::advice(&SystemEnv);
+            let proxy = proxy::advice(&SystemEnv, server);
             format!("{e}. {}. {proxy}", text::NETWORK_HINT)
         }
         _ => e.to_owned(),

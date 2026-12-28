@@ -39,7 +39,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::cli::{Cli, SessionArgs};
 use crate::commands::budget;
 use crate::context::Context;
-use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error};
+use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error_at};
 use crate::history;
 use crate::render::Renderer;
 use crate::retention::Retention;
@@ -523,7 +523,10 @@ impl Repl {
                     self.send(Op::BudgetRead(b))?;
                     self.wait(|e| matches!(e, Event::Status { .. })).await?;
                 }
-                Err(e) => eprintln!("{}: {}", text::ERROR, describe_api_error(&e)),
+                Err(e) => {
+                    let reason = describe_api_error_at(&e, self.session.client.base_url());
+                    eprintln!("{}: {reason}", text::ERROR);
+                }
             },
             Command::Compact(instruction) => {
                 self.send(Op::Compact { instruction })?;
