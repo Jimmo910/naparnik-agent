@@ -139,6 +139,10 @@ impl State {
         for warning in below.warnings {
             self.warn(warning);
         }
+        let (content, screen) = match below.repeated_read {
+            Some(reference) => (reference, screen.or(Some(content))),
+            None => (content, screen),
+        };
         let Some(text) = below.text else {
             return (content, screen);
         };

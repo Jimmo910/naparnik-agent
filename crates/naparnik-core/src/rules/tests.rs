@@ -337,8 +337,55 @@ fn only_the_visible_prefix_and_the_cut_matter() {
 
     write(&path, &prefix);
     let update = rules.refresh(false).update.unwrap();
-    assert!(update.contains(&prefix));
+    assert!(!update.contains(&prefix));
+    assert!(update.contains("now complete"));
     assert!(!update.contains("instructions cut"));
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+
+    write(&path, &format!("{prefix} extra"));
+    let update = rules.refresh(false).update.unwrap();
+    assert!(!update.contains(&prefix));
+    assert!(update.contains("instructions cut"));
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+}
+
+#[test]
+fn a_file_that_returns_without_room_gets_one_notice_then_its_text() {
+    let project = project();
+    let root = project.path("AGENTS.md");
+    let below = project.path("sub/AGENTS.md");
+    let memory = project.memory();
+    write(&memory, "own rules");
+    let rules = project.started();
+    call(&rules, project.path("sub/deep/a.rs"));
+    for file in [&memory, &below] {
+        fs::remove_file(file).unwrap();
+    }
+    assert_eq!(
+        rules.refresh(false).changed,
+        [memory.clone(), below.clone()]
+    );
+    rules.taken();
+    write(&root, &"x".repeat(INSTRUCTIONS_MAX_CHARS));
+    rules.refresh(false);
+    rules.taken();
+    for file in [&memory, &below] {
+        write(file, "restored text");
+    }
+    for _ in 0..2 {
+        let fresh = rules.refresh(false);
+        assert_eq!(fresh.changed, [memory.clone(), below.clone()]);
+        let update = fresh.update.unwrap();
+        assert_eq!(update.matches("no room").count(), 2);
+        assert!(!update.contains("restored text"));
+    }
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+    write(&root, "short");
+    let update = rules.refresh(false).update.unwrap();
+    assert_eq!(update.matches("restored text").count(), 2);
 }
 
 #[test]

@@ -139,3 +139,22 @@ fn a_support_file_that_was_written_is_read_again() {
     lock.written(&[support]);
     assert_eq!(locked(&lock, &root, CATALOG_MODULE), ["Catalogs/Товары"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn support_uses_the_current_contents_of_its_source() {
+    let (_tmp, root) = place_with(&[(1, CATALOG)]);
+    let path = root.join("Ext/ParentConfigurations.bin");
+    let source = root.join("state.bin");
+    fs::rename(&path, &source).unwrap();
+    std::os::unix::fs::symlink("../state.bin", path).unwrap();
+    let lock = SupportLock::default();
+    assert!(locked(&lock, &root, CATALOG_MODULE).is_empty());
+    let before = fs::metadata(&source).unwrap();
+    fs::write(&source, file(&[vendor(1, &[(0, CATALOG)])])).unwrap();
+    let opened = fs::File::options().write(true).open(&source).unwrap();
+    opened.set_modified(before.modified().unwrap()).unwrap();
+    drop(opened);
+    lock.written(&[source]);
+    assert_eq!(locked(&lock, &root, CATALOG_MODULE), ["Catalogs/Товары"]);
+}

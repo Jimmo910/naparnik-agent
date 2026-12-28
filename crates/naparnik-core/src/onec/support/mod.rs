@@ -14,6 +14,7 @@
 
 mod distr;
 mod edt;
+mod inputs;
 mod owners;
 mod parse;
 mod parts;
@@ -130,7 +131,7 @@ enum ObjectId {
     Named(PathBuf),
 }
 
-/// What [`SupportLock::check`] found.
+/// What [`SupportLock::check_in`] found.
 #[derive(Debug, Default)]
 pub(crate) struct Checked {
     pub(crate) locked: Vec<LockedObject>,
@@ -148,15 +149,18 @@ pub struct SupportLock {
 #[derive(Debug, Default)]
 struct Memory {
     /// By the support file.
-    files: HashMap<PathBuf, (Stamp, Arc<Support>)>,
+    files: HashMap<PathBuf, Cached>,
     /// The objects the user let change.
     agreed: HashSet<ObjectKey>,
     warned: bool,
     warned_of_two: bool,
 }
 
-/// The size and the time of a support file.
-type Stamp = (u64, Option<SystemTime>);
+struct Cached {
+    source: PathBuf,
+    stamp: (u64, Option<SystemTime>),
+    support: Arc<Support>,
+}
 
 #[derive(Clone, Copy)]
 enum Lookup {
@@ -189,13 +193,19 @@ impl SupportLock {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
+    fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
+        self.check_in(project, files, &[])
+    }
+
     /// The locked objects along the paths in `files`, without those the user agreed to. Reads files.
-    pub(crate) fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
+    pub(crate) fn check_in(&self, project: &Path, files: &[PathBuf], roots: &[PathBuf]) -> Checked {
         let mut out = Checked::default();
         if self.mode == SupportMode::Off {
             return out;
         }
-        for file in files {
+        let inputs = self.linked_inputs(project, files, roots);
+        for file in files.iter().chain(&inputs) {
             let object = support_input(file, project)
                 .or_else(|| self.guarded_object(file, files, project, &mut out.warnings));
             let Some(object) = object else {
@@ -243,9 +253,16 @@ impl SupportLock {
     /// `files` (resolved paths) have just been written. A support file among them is read again even
     /// if it has kept its size and time.
     pub(crate) fn written(&self, files: &[PathBuf]) {
-        let is_input = |file: &PathBuf| support_input(file, Path::new("")).is_some();
-        if files.iter().any(is_input) {
-            self.memory().files.clear();
+        let mut memory = self.memory();
+        if files
+            .iter()
+            .any(|file| support_input(file, Path::new("")).is_some())
+        {
+            memory.files.clear();
+        } else {
+            memory
+                .files
+                .retain(|_, entry| !files.contains(&entry.source));
         }
     }
 
@@ -291,7 +308,7 @@ impl SupportLock {
             .iter()
             .map(|root| {
                 let path = support_file(&project.join(root.source_dir()), root.format);
-                let support = self.support(&path, &path);
+                let support = self.support(&path);
                 let mut line = describe(&support);
                 if self.mode == SupportMode::Off && *support != Support::Absent {
                     line.push_str(text::SUPPORT_NOT_CHECKED);
@@ -314,7 +331,7 @@ impl SupportLock {
             let here = dumps_at(root).map(|dump| {
                 let path = support_file(dump.root, dump.format);
                 let support = match lookup {
-                    Lookup::Edit => self.support(&path, &path),
+                    Lookup::Edit => self.support(&path),
                     Lookup::Metadata => self.support_for_metadata(dump.root, &path),
                 };
                 (dump, support)
@@ -334,24 +351,13 @@ impl SupportLock {
         found
     }
 
-    /// Metadata queries use a support file within its own dump, also for a cached answer.
-    fn support_for_metadata(&self, root: &Path, path: &Path) -> Arc<Support> {
-        let source = match fs::canonicalize(path) {
-            Ok(source) => source,
-            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(path) => {
-                return Arc::new(Support::Absent);
-            }
-            Err(_) => return Arc::new(Support::Unknown),
-        };
-        if fs::canonicalize(root).is_ok_and(|dir| source.starts_with(dir)) {
-            self.support(path, &source)
-        } else {
-            Arc::new(Support::Unknown)
-        }
+    fn support(&self, path: &Path) -> Arc<Support> {
+        let resolved = path.canonicalize();
+        self.support_at(path, resolved.as_deref().unwrap_or(path))
     }
 
-    /// The name in the dump selects the format. Read `source` again if its size or time changed.
-    fn support(&self, path: &Path, source: &Path) -> Arc<Support> {
+    /// The name in the dump selects the format. Cache by source, size and modification time.
+    fn support_at(&self, path: &Path, source: &Path) -> Arc<Support> {
         let stamp = match fs::metadata(source) {
             Ok(meta) if meta.is_file() => (meta.len(), meta.modified().ok()),
             Err(e) if e.kind() == ErrorKind::NotFound && !occupied(path) => {
@@ -360,13 +366,18 @@ impl SupportLock {
             _ => return Arc::new(Support::Unknown),
         };
         let mut memory = self.memory();
-        if let Some((known, support)) = memory.files.get(path)
-            && *known == stamp
+        if let Some(known) = memory.files.get(path)
+            && known.source == source
+            && known.stamp == stamp
         {
-            return Arc::clone(support);
+            return Arc::clone(&known.support);
         }
         let support = Arc::new(read(source, path.ends_with(edt::DISTR)));
-        let entry = (stamp, Arc::clone(&support));
+        let entry = Cached {
+            source: source.to_owned(),
+            stamp,
+            support: Arc::clone(&support),
+        };
         memory.files.insert(path.to_owned(), entry);
         support
     }

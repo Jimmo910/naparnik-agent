@@ -226,6 +226,36 @@ async fn reading_nested_rules_in_full_and_in_part() {
 }
 
 #[tokio::test]
+async fn a_later_complete_read_refers_to_the_subdirectory_rules() {
+    let script = ScriptedBackend::new();
+    script.expect_create("conv-1");
+    calls(&script, 1, "read_file", &json!({"path": "sub/a.txt"}));
+    let args = json!({"path": "sub/AGENTS.md"});
+    calls(&script, 2, "read_file", &args);
+    calls(
+        &script,
+        3,
+        "read_file",
+        &json!({"path": "sub/AGENTS.md", "limit": 1}),
+    );
+    let mut session = Session::start(script, None, false);
+    write(
+        &session.base.join("proj/sub/AGENTS.md"),
+        "SUB-RULES\nline 2",
+    );
+    session.turn("read a").await;
+    session.turn("read rules").await;
+    session.turn("read first line").await;
+    assert!(session.result(1).1.contains("SUB-RULES"));
+    let (status, content) = session.result(3);
+    assert_eq!(status, ToolStatus::Ok);
+    assert!(!content.contains("SUB-RULES"), "{content}");
+    assert!(content.contains("AGENTS.md") && content.contains("already supplied"));
+    assert!(session.result(5).1.starts_with("1\tSUB-RULES"));
+    session.stop().await;
+}
+
+#[tokio::test]
 async fn a_batch_cut_keeps_nested_rules_and_every_line_they_refer_to() {
     for path in ["sub/a.txt", "sub/AGENTS.md"] {
         let ids: Vec<_> = (0..12).map(|i| format!("read-{i}")).collect();

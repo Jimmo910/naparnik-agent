@@ -227,6 +227,38 @@ async fn edt_languages_are_listed_and_opened_from_the_configuration() {
 }
 
 #[tokio::test]
+async fn language_results_include_the_other_edt_roots_and_descriptor_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["First", "Second"] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root).unwrap();
+        write_edt(
+            &root,
+            "<Configuration><languages><name>Demo</name></languages></Configuration>",
+        );
+    }
+    let (ctx, roots) = project(dir.path());
+    assert_eq!(roots.len(), 2);
+    let broken = "First/src/Configuration/Configuration.mdo";
+    fs::write(dir.path().join(broken), "<Configuration><languages>").unwrap();
+    let object = MetadataObject::new(roots.clone());
+    let list = MetadataList::new(roots);
+    for text in [
+        ok(&object, &ctx, json!({"name": "Language.Demo"})).await,
+        ok(&list, &ctx, json!({"kind": "Language"})).await,
+    ] {
+        assert!(text.contains("Язык.Demo"), "{text}");
+        assert!(
+            text.contains(broken) && text.contains("XML parse error"),
+            "{text}"
+        );
+    }
+    let missing = run(&object, &ctx, json!({"name": "Language.Absent"})).await;
+    assert_eq!(missing.status, ToolOutcome::Error);
+    assert!(missing.text.contains(broken));
+}
+
+#[tokio::test]
 async fn metadata_object_is_the_same_in_both_formats() {
     let (cctx, croots) = configurator();
     let (ectx, eroots) = edt();

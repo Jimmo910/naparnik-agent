@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Delivered, Rules, model_text, real_paths};
+use super::{Delivered, Extent, Rules, model_text, real_paths};
 use crate::permissions::{components_under, resolve_path};
 use crate::preamble::{
     AGENTS_FILE, INSTRUCTIONS_MAX_CHARS, InstructionFile, InstructionFiles, InstructionKind,
@@ -16,6 +16,7 @@ use crate::workmate::{self, Level};
 pub(crate) struct Below {
     /// For the result of the call; `None`: nothing new.
     pub(crate) text: Option<String>,
+    pub(crate) repeated_read: Option<String>,
     pub(crate) references_output: bool,
     pub(crate) files: Vec<PathBuf>,
     pub(crate) warnings: Vec<String>,
@@ -56,8 +57,10 @@ impl Rules {
             }
         }
         let warnings = sent.news(found.warnings);
+        let repeated_read = repeated_read(&sent.below, &paths, read);
         if found.files.is_empty() {
             return Below {
+                repeated_read,
                 warnings,
                 ..Below::default()
             };
@@ -76,6 +79,7 @@ impl Rules {
         let files = found.files.iter().map(|file| file.path.clone()).collect();
         Below {
             text: Some(text),
+            repeated_read,
             references_output: reference.is_some(),
             files,
             warnings,
@@ -103,6 +107,18 @@ impl Rules {
     }
 }
 
+fn repeated_read(known: &[Delivered], paths: &[PathBuf], read: Option<&str>) -> Option<String> {
+    let ([path], Some(output)) = (paths, read) else {
+        return None;
+    };
+    let file = known.iter().find(|file| {
+        file.extent == Extent::Whole
+            && same_file(&file.path, path)
+            && complete_read(output, &file.prefix)
+    })?;
+    Some(model_text::already_read(&file.path))
+}
+
 /// A complete numbered read can stand in for the same file under its instruction header.
 /// Charge the original text against the budget even when the reference is shorter.
 fn reference_read(
@@ -116,7 +132,10 @@ fn reference_read(
         return None;
     };
     for (file, visible) in files.iter_mut().zip(delivered) {
-        if !visible.cut && same_file(&file.path, path) && complete_read(output, &file.text) {
+        if visible.extent == Extent::Whole
+            && same_file(&file.path, path)
+            && complete_read(output, &file.text)
+        {
             file.text = model_text::read_reference(output.lines().count());
             return Some(budget - visible.chars + file.text.chars().count());
         }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::{State, Stop};
 use crate::config::SupportMode;
+use crate::engine::PreambleSource;
 use crate::onec::support::LockedObject;
 use crate::onec::support::text::vendor_lock;
 use crate::permissions::protected::{opened, resolve_links};
@@ -21,69 +22,92 @@ pub(super) struct Seen {
     pub(super) locked: Vec<LockedObject>,
 }
 
-/// Follow links up to the project root, keeping the names of the directories in the dump.
-fn as_written(file: &Path, project: &Path, root: &Path) -> PathBuf {
-    let (mut path, rest) = match file.strip_prefix(project) {
-        Ok(rest) => (root.to_owned(), rest),
-        Err(_) => (PathBuf::new(), file),
-    };
+/// Name in the dump at this link. A parent step across a link belongs to the destination.
+fn owner_path(link: &Path, rest: &Path) -> Option<PathBuf> {
+    let mut path = link.to_owned();
     for part in rest.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
+                if path == link || path.is_symlink() {
+                    return None;
+                }
                 path.pop();
             }
-            _ => path.push(part),
+            Component::Normal(name) => {
+                path.push(name);
+                if !path.is_symlink()
+                    && let Ok(real) = path.canonicalize()
+                    && let Some(actual) = real.file_name()
+                {
+                    path.set_file_name(actual);
+                }
+            }
+            _ => return None,
         }
     }
-    path
+    Some(path)
 }
 
-/// The file to compare before writing, and its other paths for looking up owners in dumps.
-fn edit_target(
-    file: &Path,
-    cwd: &Path,
-    project: &Path,
-    root: &Path,
-    other: &mut Vec<PathBuf>,
-) -> PathBuf {
-    let file = opened(file, cfg!(windows));
-    let mut names = vec![as_written(&cwd.join(&file), project, root)];
-    let target = resolve_links(&file, cwd, |link, rest| {
-        let mut prefix = link.to_owned();
-        // Follow a chain one link at a time, bounding the work if the links change during the walk.
-        for _ in 0..40 {
-            let name = as_written(&prefix.join(rest), project, root);
-            if !names.contains(&name) {
-                names.push(name);
+/// Expand one link per pass, including links in the path it names. Ordinary name
+/// normalization (case, Windows short names) already gives the object's spelling.
+fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> PathBuf {
+    let mut path = opened(file, cfg!(windows));
+    for _ in 0..40 {
+        let mut next = None;
+        let target = resolve_links(&path, cwd, |link, rest| {
+            if next.is_none()
+                && let Ok(to) = link.read_link()
+                && let Some(dir) = link.parent()
+            {
+                if let Some(name) = owner_path(link, rest)
+                    && !other.contains(&name)
+                {
+                    other.push(name);
+                }
+                next = Some(dir.join(to).join(rest));
             }
-            let Ok(next) = prefix.read_link() else {
-                break;
-            };
-            prefix.pop();
-            prefix.push(next);
-        }
-    });
-    other.extend(names.into_iter().filter(|name| *name != target));
-    target
+        });
+        let Some(expanded) = next else {
+            return target;
+        };
+        path = expanded;
+    }
+    resolve_path(&path, cwd)
 }
 
 impl State {
+    fn dump_dirs(&self, project: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let PreambleSource::Build { facts, .. } = &self.config.preamble {
+            dirs.extend(
+                facts
+                    .onec_roots
+                    .iter()
+                    .map(|root| project.join(root.source_dir())),
+            );
+        }
+        for extra in self.policy.guard().extra_roots() {
+            dirs.push(extra.clone());
+            dirs.push(extra.join("src"));
+        }
+        dirs
+    }
+
     pub(super) async fn look_at(&mut self, files: Vec<PathBuf>) -> Result<Seen, Stop> {
         if files.is_empty() {
             return Ok(Seen::default());
         }
         let (support, cwd) = (Arc::clone(&self.config.support), self.config.cwd.clone());
         let project = cwd.join(&self.config.project_root);
+        let dirs = self.dump_dirs(&project);
         let check = tokio::task::spawn_blocking(move || {
             let root = resolve_path(&project, &cwd);
             let mut other = Vec::new();
-            let targets = files
-                .iter()
-                .map(|file| edit_target(file, &cwd, &project, &root, &mut other));
+            let targets = files.iter().map(|file| edit_target(file, &cwd, &mut other));
             let mut paths: Vec<_> = targets.collect();
             paths.extend(other);
-            let checked = support.check(&root, &paths);
+            let checked = support.check_in(&root, &paths, &dirs);
             // Only the resolved targets take part in the comparison before writing.
             paths.truncate(files.len());
             (paths, checked)
@@ -132,5 +156,23 @@ pub(super) fn refused_texts(comment: Option<String>, locked: &[LockedObject]) ->
     match comment.filter(|c| !c.trim().is_empty()) {
         Some(comment) => (format!("{comment}\n{model}"), comment),
         None => (model, vendor_lock(locked)),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizing_a_directory_name_produces_one_owner_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("Catalogs/StockLocations");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut other = Vec::new();
+        let path = Path::new("Catalogs/stocklocations/file");
+        let target = edit_target(path, &root, &mut other);
+        assert_eq!(target, dir.join("file"));
+        assert!(other.is_empty(), "{other:?}");
     }
 }

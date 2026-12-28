@@ -638,6 +638,53 @@ async fn each_link_to_the_modules_identifies_the_catalog() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn support_sources_are_named_by_their_place_in_the_dump() {
+    for ((_tmp, root), name) in [
+        (dump(), SUPPORT_FILE),
+        (edt_project(), "src/Configuration/Configuration.distr"),
+    ] {
+        let path = root.join(name);
+        let source = root.join("state.bin");
+        fs::rename(&path, &source).unwrap();
+        std::os::unix::fs::symlink(source, path).unwrap();
+        let setup = Setup::new(PermissionMode::FullAuto);
+        let mut patch = Patch::ready("state.bin", |_| {});
+        patch.stored = name;
+        let (questions, _) = turn(&root, &setup, Some(patch), &[PATCH], &Decision::Allow).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].0.contains(name), "{questions:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_catalog_owns_its_shared_form_directory() {
+    let (_tmp, root) = dump();
+    let shared = link_modules(&root);
+    fs::create_dir(shared.join("Form")).unwrap();
+    std::os::unix::fs::symlink("Catalogs/Товары/Ext/Form", root.join("form")).unwrap();
+    let setup = Setup::new(PermissionMode::AutoEdit);
+    let (questions, _) = write(&root, &setup, &["form/Module.bsl"], &Decision::Allow).await;
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert!(questions[0].0.contains("Catalogs/Товары"), "{questions:?}");
+    assert!(shared.join("Form/Module.bsl").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_parent_of_a_linked_directory_is_the_parent_at_its_destination() {
+    let (_tmp, root) = dump();
+    let shared = root.join("shared/sub");
+    fs::create_dir_all(&shared).unwrap();
+    std::os::unix::fs::symlink(shared, root.join("Catalogs/Товары/Ext/data")).unwrap();
+    let path = "Catalogs/Товары/Ext/data/../note.txt";
+    let (_, results) = write(&root, &exec(), &[path], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+    assert!(root.join("shared/note.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn approval_for_linked_modules_also_applies_in_the_agent_copy() {
     let (_tmp, root) = dump();
     let (_other, copy) = dump();
@@ -764,6 +811,30 @@ async fn the_support_state_is_read_again_right_before_an_edit() {
     let locked = "на замке: Catalogs/Склады.";
     assert!(of_module.contains(locked), "{of_module}");
     assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_short_directory_name_identifies_the_editable_catalog() {
+    let (_tmp, root) = dump();
+    let dir = root.join("Catalogs/StockLocations");
+    fs::create_dir_all(dir.join("Ext")).unwrap();
+    let xml = fs::read_to_string(root.join("Catalogs/Склады.xml")).unwrap();
+    fs::write(
+        dir.with_extension("xml"),
+        xml.replace("Склады", "StockLocations"),
+    )
+    .unwrap();
+    let short = root.join("Catalogs/STOCKL~1");
+    let name = if short.canonicalize().ok().as_ref() == Some(&dir) {
+        "STOCKL~1"
+    } else {
+        "stocklocations"
+    };
+    let module = format!("Catalogs/{name}/Ext/Module.bsl");
+    let (_, results) = write(&root, &exec(), &[&module], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+    assert!(dir.join("Ext/Module.bsl").is_file());
 }
 
 #[cfg(windows)]
