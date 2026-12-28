@@ -72,6 +72,13 @@ pub struct RunCommand;
 
 impl RunCommand {
     pub const NAME: &str = "run_command";
+
+    /// Commands that need a separate attachment confirmation for each invocation.
+    pub fn mentions_attachments(command: &str) -> bool {
+        let command = command.to_ascii_lowercase();
+        let marker = naparnik_core::tool::CHILD_COMMAND_VAR.to_ascii_lowercase();
+        command.contains(&marker) || (command.contains("naparnik") && command.contains("attach"))
+    }
 }
 
 /// Validated arguments.
@@ -194,9 +201,7 @@ impl Tool for RunCommand {
     }
 
     fn must_ask(&self, args: &Value, _ctx: &ToolContext) -> Option<String> {
-        let command = args.get("command")?.as_str()?.to_ascii_lowercase();
-        let marker = naparnik_core::tool::CHILD_COMMAND_VAR.to_ascii_lowercase();
-        (command.contains(&marker) || (command.contains("naparnik") && command.contains("attach")))
+        Self::mentions_attachments(args.get("command")?.as_str()?)
             .then(|| crate::text::ATTACHMENT_COMMAND.to_owned())
     }
 

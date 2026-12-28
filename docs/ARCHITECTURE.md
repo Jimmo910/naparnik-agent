@@ -1631,7 +1631,8 @@ CLI проверяет наличие переменной в окружении
 Для команд модели `RunCommand::must_ask` и `SessionCommand::must_ask` требуют разового
 подтверждения, если в тексте есть `NAPARNIK_CHILD_COMMAND` или обе подстроки `naparnik`
 и `attach` без учёта регистра ASCII. Движок сохраняет запреты политики и задаёт вопрос
-даже при `allow`, `--yolo` и `unsandboxed: true`. В `exec` вызов отклоняется.
+даже при `allow`, `--yolo` и `unsandboxed: true`. Агенты спрашивают о каждом таком запуске
+отдельно (`RunCommand::mentions_attachments` исключает общий `QuestionKey`). В `exec` вызов отклоняется.
 
 В обоих терминальных диалогах черновиком сессии управляет `naparnik-cli::attachments::Uploads`.
 Клиент и согласие создаются вместе по одному ключу и адресу. При выборе файла `command`

@@ -349,8 +349,8 @@ impl Child {
         }
     }
 
-    /// The same command of another agent in the same directory is the same question, unless it is
-    /// dangerous.
+    /// Agents can share answers in the same directory. Dangerous commands and attachment
+    /// confirmations each need their own answer.
     fn key(
         &self,
         kind: ApprovalKind,
@@ -361,6 +361,7 @@ impl Child {
     ) -> Option<QuestionKey> {
         let ordinary = kind == ApprovalKind::Tool
             && risk == Some(Risk::Execute)
+            && !naparnik_tools::RunCommand::mentions_attachments(command)
             && danger::classify(command).is_none();
         ordinary.then(|| QuestionKey {
             tool: self.tool.clone(),
