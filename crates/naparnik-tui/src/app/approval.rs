@@ -9,7 +9,7 @@
 //! It opens with nothing highlighted: Enter does nothing until a choice is highlighted. When keys
 //! count as an answer at all (on screen, after [`ANSWER_DELAY`](super::ANSWER_DELAY), not in a
 //! burst) is the app's decision ([`App`](super::App)); an answer is held in
-//! [`ApprovalPrompt::pending`] until no key follows it within [`BURST_GAP`](super::BURST_GAP).
+//! [`ApprovalPrompt::pending`] until no key follows it within [`ANSWER_GAP`](super::ANSWER_GAP).
 //! The keys count, not the letters: with the Russian layout on, the keys y / a / n / j / k type
 //! н / ф / т / о / л, and they answer and move the same ([`crate::input::answer_key`], so `н` is
 //! "yes", the key of `y`, never "нет"); the comment field keeps them as text. "Всегда" is not

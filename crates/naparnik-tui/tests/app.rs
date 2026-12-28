@@ -2344,19 +2344,19 @@ fn a_session_is_deleted_or_archived_from_the_resume_list() {
 #[test]
 fn a_paste_does_not_answer_the_question_about_a_deletion() {
     for text in ["yes", "y\n", "начни", "\ny", "next", "тесты"] {
-        for typed in [true, false] {
+        for gap in [Some(BURST_GAP / 4), Some(Duration::from_millis(25)), None] {
             let mut app = app(60);
             submit(&mut app, "/resume");
             reply(&mut app, HostReply::ResumeList(entries(3)));
             key(&mut app, KeyCode::Delete);
-            let mut fx = if typed {
+            let mut fx = if let Some(gap) = gap {
                 let code = |c| match c {
                     '\n' => KeyCode::Enter,
                     c => KeyCode::Char(c),
                 };
                 let codes: Vec<KeyCode> = text.chars().map(code).collect();
                 advance(TYPING);
-                burst(&mut app, &codes, BURST_GAP / 4)
+                burst(&mut app, &codes, gap)
             } else {
                 show(&app.handle(AppInput::Paste(text.into())))
             };

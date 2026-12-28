@@ -4,7 +4,7 @@ use naparnik_core::protocol::{Event, Op, ToolKind};
 use ratatui::{Terminal, backend::TestBackend};
 
 use super::*;
-use crate::app::{ANSWER_DELAY, App, AppEffect, AppInput, AppOptions, BURST_GAP, draw};
+use crate::app::{ANSWER_DELAY, ANSWER_GAP, App, AppEffect, AppInput, AppOptions, BURST_GAP, draw};
 
 fn open(width: u16, task: &str, agent: Option<AgentQuestion>) -> App {
     open_with_tools(width, task, agent, &["run_agent"])
@@ -61,7 +61,7 @@ fn press(app: &mut App, at: &mut Instant, code: KeyCode) -> Vec<AppEffect> {
     let key = KeyEvent::new(code, KeyModifiers::NONE);
     let mut effects = app.handle(AppInput::Key(key, *at));
     screen(app);
-    *at += BURST_GAP;
+    *at += ANSWER_GAP;
     effects.extend(app.handle(AppInput::Tick(*at)));
     effects
 }

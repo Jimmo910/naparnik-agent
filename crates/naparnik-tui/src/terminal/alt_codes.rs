@@ -101,7 +101,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::{App, AppEffect, AppInput, AppOptions, BURST_GAP, draw};
+    use crate::app::{ANSWER_GAP, App, AppEffect, AppInput, AppOptions, draw};
     use crate::terminal::TuiOptions;
     use crate::terminal::events::key_input;
 
@@ -356,7 +356,7 @@ mod tests {
             at += *gap;
             effects.extend(app.handle(key_input(codes, *key, at).unwrap()));
         }
-        effects.extend(app.handle(AppInput::Tick(at + BURST_GAP)));
+        effects.extend(app.handle(AppInput::Tick(at + ANSWER_GAP)));
         let allow = |effect: &AppEffect| {
             matches!(
                 effect,
@@ -394,10 +394,10 @@ mod tests {
             (
                 "at once after Shift",
                 vec![],
-                shift_first(BURST_GAP - MS),
+                shift_first(ANSWER_GAP - MS),
                 false,
             ),
-            ("later than Shift", vec![], shift_first(BURST_GAP), true),
+            ("later than Shift", vec![], shift_first(ANSWER_GAP), true),
         ];
         for (name, before, keys, expected) in cases {
             let mut codes = codes("1234567890 ABCY§");

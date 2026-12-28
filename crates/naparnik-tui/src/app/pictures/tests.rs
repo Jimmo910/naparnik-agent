@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{ANSWER_DELAY, AppInput, AppOptions, BURST_GAP, dialog_lines};
+use crate::app::{ANSWER_DELAY, ANSWER_GAP, AppInput, AppOptions, BURST_GAP, dialog_lines};
 use crate::host::HostReply;
 use naparnik_core::config::PermissionMode;
 
@@ -47,8 +47,8 @@ fn show(app: &mut App) -> Instant {
 fn accept(app: &mut App) -> Vec<AppEffect> {
     let now = show(app);
     press(app, KeyCode::Left, now);
-    press(app, KeyCode::Enter, now + BURST_GAP);
-    app.handle(AppInput::Tick(now + BURST_GAP * 2))
+    press(app, KeyCode::Enter, now + ANSWER_GAP);
+    app.handle(AppInput::Tick(now + ANSWER_GAP * 2))
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn keep_and_escape_only_paste_even_with_a_draft_ready_for_upload() {
         inspect(&mut app, path);
         let at = show(&mut app);
         assert!(press(&mut app, key, at).is_empty());
-        assert!(app.handle(AppInput::Tick(at + BURST_GAP)).is_empty());
+        assert!(app.handle(AppInput::Tick(at + ANSWER_GAP)).is_empty());
         assert_eq!(app.input.expanded_text(), path);
         assert_eq!(app.files.marks.len(), 1);
         assert!(app.input.history().is_empty());
@@ -281,7 +281,7 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         assert!(ui.handle(AppInput::Paste("да\ny\n".into())).is_empty());
         let now = show(&mut ui);
         press(&mut ui, KeyCode::Left, now);
-        press(&mut ui, KeyCode::Enter, now + BURST_GAP);
+        press(&mut ui, KeyCode::Enter, now + ANSWER_GAP);
         ui.handle(AppInput::Paste("\ny".into()));
         let fx = ui.handle(AppInput::Tick(now + ANSWER_DELAY));
         assert!(!fx.contains(&request(FileRequest::Answer(true))));
