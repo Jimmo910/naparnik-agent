@@ -28,6 +28,8 @@ pub(super) struct Files {
     submitted: Option<String>,
     progress: Option<String>,
     pending_paste: Option<String>,
+    adding_paste: Option<String>,
+    retry_command: Option<String>,
 }
 
 impl std::fmt::Debug for Files {
@@ -89,15 +91,14 @@ impl App {
     }
 
     pub(super) fn paste_noted(&mut self, pasted: &str, fx: &mut Vec<AppEffect>) {
+        self.files.retry_command = None;
         self.flush_paste();
         if let Some(question) = &mut self.files.question {
             self.held = None;
             question.allow = false;
-            let Some(first) = question.paste.take() else {
+            if !self.keep_offer() {
                 return;
-            };
-            self.files.question = None;
-            self.input.paste(&first);
+            }
         }
         if self.dialog_open() {
             self.paste(pasted);
@@ -128,6 +129,26 @@ impl App {
         if let Some(paste) = self.files.pending_paste.take() {
             self.input.paste(&paste);
         }
+    }
+
+    /// Continue editing an offered path. Permission questions have no paste.
+    pub(super) fn keep_offer(&mut self) -> bool {
+        let Some(paste) = self.files.question.as_mut().and_then(|q| q.paste.take()) else {
+            return false;
+        };
+        self.files.question = None;
+        self.held = None;
+        self.input.paste(&paste);
+        true
+    }
+
+    pub(super) fn reset_files(&mut self) {
+        self.flush_paste();
+        self.keep_offer();
+        if let Some(paste) = self.files.adding_paste.take() {
+            self.input.paste(&paste);
+        }
+        self.files = Files::default();
     }
 
     /// Only a submission from the field can take this draft. Commands, scheduled
@@ -167,7 +188,7 @@ impl App {
 
     pub(super) fn clear_files(&mut self, fx: &mut Vec<AppEffect>) {
         if !self.files.marks.is_empty() {
-            self.files = Files::default();
+            self.reset_files();
             self.file_command(FileCommand::Clear, fx);
         }
     }
@@ -197,6 +218,11 @@ impl App {
                 self.files.progress = None;
                 if let Some(message) = self.files.submitted.take() {
                     self.input.bring_back(&[message]);
+                }
+                if let Some(paste) = self.files.adding_paste.take()
+                    && report.is_err()
+                {
+                    self.input.paste(&paste);
                 }
                 match report {
                     Ok(Some(body)) => self.note_text(&body, fx),
@@ -236,7 +262,8 @@ impl App {
     }
 
     pub(super) fn file_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) -> bool {
-        if !burst && self.pasted_file_command(key, fx) {
+        let previous = self.files.retry_command.take();
+        if !burst && self.pasted_file_command(key, previous.as_deref(), fx) {
             return true;
         }
         if !key.modifiers.is_empty() || burst || self.input.is_popup_open() {

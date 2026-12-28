@@ -105,6 +105,14 @@ fn approved(mode: PermissionMode) -> AppEffect {
 }
 
 #[test]
+fn a_question_wraps_after_the_last_whole_word_beside_the_bar() {
+    let width = 12 + u16::try_from(Span::raw(BAR).width()).unwrap();
+    let rows = body_lines(&choice(), width, Theme::default());
+    assert_eq!(rows[0].to_string(), format!("{BAR}Какую базу"));
+    assert_eq!(rows[1].to_string(), format!("{BAR}взять?"));
+}
+
+#[test]
 fn a_plan_is_approved_with_a_digit_or_enter_and_the_mode_follows() {
     let down = [KeyCode::Down, KeyCode::Down, KeyCode::Enter];
     // The key of `j` with the Russian layout.

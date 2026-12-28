@@ -265,6 +265,8 @@ pub(crate) const FILE_MORE: &str = "PgDn далее · PgUp назад · Esc о
 pub(crate) const FILE_WAIT: &str = "Проверяю вложения… Esc отменяет отправку.";
 pub(crate) const FILE_PATH: &str = "Введите путь к файлу. Tab дополнит имя, Enter прикрепит файл.";
 pub(crate) const FILE_TYPED: &str = "Наберите команду для вложений с клавиатуры.";
+pub(crate) const FILE_RETRY: &str =
+    "Проверьте команду для вложений. Чтобы выполнить её, нажмите Enter ещё раз.";
 
 /// "ещё N строк" with the right plural form.
 pub(crate) fn more_lines(n: usize) -> String {

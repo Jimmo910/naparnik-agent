@@ -24,7 +24,8 @@ pub(crate) const MODE_AUTO_EDIT: &str =
     "project files are edited without asking, commands run after the user confirms them";
 pub(crate) const MODE_FULL_AUTO: &str = "edits and commands run without asking; dangerous commands \
      (deleting files, irreversible git operations, privilege escalation, etc.) and actions outside \
-     the project directory need the user's confirmation";
+     the project directory need the user's confirmation. Naparnik attachment commands require \
+     separate approval";
 /// The mode label while confirmations are off: `full-auto, without confirmations`.
 pub(crate) const MODE_LABEL_NO_CONFIRMATIONS: &str = "without confirmations";
 /// `full-auto` with confirmations off (`--yolo`, `skip_all_confirmations` or `NAPARNIK_YOLO`:
@@ -33,8 +34,8 @@ pub(crate) const MODE_LABEL_NO_CONFIRMATIONS: &str = "without confirmations";
 pub(crate) const MODE_FULL_AUTO_NO_CONFIRMATIONS: &str = "confirmations are off: edits, any \
      commands including dangerous ones (deleting files, irreversible git operations, privilege \
      escalation, etc.), actions outside the project directory and runs without the sandbox go \
-     ahead without a question, except calls that match the user's ask rules: those are still put \
-     to the user. So do dangerous and irreversible actions only when the user explicitly asks";
+     ahead without a question. The user's ask rules and separate approval for Naparnik attachment \
+     commands still apply. Do dangerous and irreversible actions only when the user explicitly asks";
 
 /// The mark left where project instructions were cut.
 pub(crate) fn instructions_cut(dropped_chars: usize) -> String {
@@ -149,7 +150,7 @@ pub(crate) fn preamble_sandbox(sandbox: PreambleSandbox, asks: bool) -> String {
         "the user decides whether to run it without isolation"
     } else {
         "confirmations are off, so it runs without isolation at once unless it matches an ask \
-         rule of the user - ask for this only when really necessary"
+         rule of the user or requires separate approval for Naparnik attachments"
     };
     format!(
         "Command sandbox: run_command and the checks after edits run isolated by the OS. Hidden \
@@ -194,15 +195,16 @@ const HINT_ASKS: &str = "If it really needs this, call run_command again with un
      and a short reason - the user decides whether to run it without isolation.";
 const HINT_NO_CONFIRMATIONS: &str = "If it really needs this, call run_command again with \
      unsandboxed: true and a short reason. Confirmations are off: it then runs without isolation \
-     at once, nobody is asked unless the call matches an ask rule of the user (then the user \
-     decides). Do it only when really necessary.";
+     at once unless the call matches an ask rule of the user or requires separate approval for \
+     Naparnik attachments. Do it only when really necessary.";
 const HINT_GIT: &str = "[sandbox] The command ran isolated, and on this system the whole .git \
      directory is read-only inside the sandbox: git commands that write the repository (git add, \
      git commit, git checkout, git stash, git merge and the like) cannot work there. To run such \
      a git command, call run_command again with unsandboxed: true and a short reason.";
 const HINT_GIT_ASKS: &str = "The user decides whether to run it without isolation.";
 const HINT_GIT_NO_CONFIRMATIONS: &str = "Confirmations are off: it then runs without isolation \
-     at once unless the call matches an ask rule of the user (then the user decides).";
+     at once unless the call matches an ask rule of the user or requires separate approval for \
+     Naparnik attachments.";
 
 const HINT_GIT_HEAD: &str = "[sandbox] The command ran isolated, and on this system part of \
      the git metadata is read-only inside the sandbox: HEAD (no file named HEAD can be written) \

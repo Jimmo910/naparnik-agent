@@ -2303,8 +2303,9 @@ fn exec_yolo_runs_a_dangerous_command() {
         );
         assert!(
             r.stderr.contains(
-                "Предупреждение: Подтверждения отключены (--yolo): программа выполняет любые \
-                 действия без вопросов, кроме запрещённых правилами deny\n"
+                "Предупреждение: Подтверждения отключены (--yolo). Программа может выполнить \
+                 опасную команду без вопроса. Правила deny и ask действуют. Команды модели, \
+                 которые упоминают вложения Напарника, требуют подтверждения.\n"
             ),
             "{}",
             r.stderr
@@ -2889,6 +2890,16 @@ fn exec_explains_why_it_kept_an_unchecked_conversation() {
 }
 
 #[test]
+fn retention_removes_an_empty_journal_without_a_delete() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    let empty = old_journal(&sb, &server.url(), "20261003T100000Z-cccccc", 40, None);
+    exec_once(&sb, &server, &[], false);
+    assert!(!empty.exists());
+    assert_eq!(journals(&sb).len(), 1);
+}
+
+#[test]
 fn old_sessions_are_removed_in_the_background_without_delaying_the_run() {
     const GONE: &str = "aaaaaaaa-0000-0000-0000-000000000001";
     const HANGS: &str = "aaaaaaaa-0000-0000-0000-000000000002";
@@ -2898,19 +2909,23 @@ fn old_sessions_are_removed_in_the_background_without_delaying_the_run() {
     let url = server.url();
     let gone = old_journal(&sb, &url, "20261001T100000Z-aaaaaa", 40, Some(GONE));
     let hangs = old_journal(&sb, &url, "20261002T100000Z-bbbbbb", 40, Some(HANGS));
-    let empty = old_journal(&sb, &url, "20261003T100000Z-cccccc", 40, None);
     let recent = old_journal(&sb, &url, "20261204T100000Z-dddddd", 2, Some(RECENT));
     // Recorded against another server: never touched.
     let foreign = old_journal(&sb, "http://old", "20261005T100000Z-eeeeee", 40, Some(GONE));
 
+    // Both workers must finish checking the other journals before either journal
+    // can disappear. An empty journal needs no server reply, so test it separately.
+    let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let missing = MockResponse::api_error(404, "not_found", json!("Conversation not found"));
     server.expect_any_order(
-        Expectation::delete(&p(&format!("/conversations/{GONE}"))).respond(
-            MockResponse::api_error(404, "not_found", json!("Conversation not found")),
-        ),
+        Expectation::delete(&p(&format!("/conversations/{GONE}"))).respond(missing.together(&both)),
     );
     server.expect_any_order(
-        Expectation::delete(&p(&format!("/conversations/{HANGS}")))
-            .respond(MockResponse::empty(204).delay(Duration::from_secs(60))),
+        Expectation::delete(&p(&format!("/conversations/{HANGS}"))).respond(
+            MockResponse::empty(204)
+                .together(&both)
+                .delay(Duration::from_secs(60)),
+        ),
     );
     expect_budget(&server);
     expect_create(&server);
@@ -2927,9 +2942,9 @@ fn old_sessions_are_removed_in_the_background_without_delaying_the_run() {
     // The hanging DELETE costs at most the 10 s cap, not its 60 s.
     assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
     server.verify();
-    assert!(!gone.exists() && !empty.exists());
+    assert!(!gone.exists());
     assert!(hangs.exists() && recent.exists() && foreign.exists());
-    // The old ones that are gone, the kept ones and the new session of this run.
+    // The three kept journals and the new session of this run.
     assert_eq!(journals(&sb).len(), 4);
 }
 

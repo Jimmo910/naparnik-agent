@@ -474,6 +474,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn escape_interrupts_only_while_sending_files() -> anyhow::Result<()> {
+        use naparnik_core::engine::AttachmentDraft;
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let (ops, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
+        repl.typed_in_turn("\x1b")?;
+        assert!(received.is_empty());
+        assert!(repl.session.handle.queue.snapshot().is_empty());
+        let draft = AttachmentDraft::new("question".into(), Vec::new());
+        repl.session.handle.submit_attachments(draft).unwrap();
+        assert_eq!(received.try_recv()?, Op::SubmitAttachments);
+        repl.typed_in_turn("\x1b")?;
+        assert_eq!(received.try_recv()?, Op::Interrupt);
+        repl.session.handle.ops = engine;
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn path_like_lines_keep_their_normal_place_in_the_queue() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;

@@ -193,6 +193,13 @@ impl Tool for RunCommand {
             .to_owned()
     }
 
+    fn must_ask(&self, args: &Value, _ctx: &ToolContext) -> Option<String> {
+        let command = args.get("command")?.as_str()?.to_ascii_lowercase();
+        let marker = naparnik_core::tool::CHILD_COMMAND_VAR.to_ascii_lowercase();
+        (command.contains(&marker) || (command.contains("naparnik") && command.contains("attach")))
+            .then(|| crate::text::ATTACHMENT_COMMAND.to_owned())
+    }
+
     /// `unsandboxed: true` with a non-empty `reason`. Without a reason it is not an escalation:
     /// the call fails in [`RunCommand::run`] before anything starts.
     fn escalation(&self, args: &Value) -> Option<String> {
@@ -309,6 +316,26 @@ mod tests {
         assert_eq!(tool.risk(&args, &ctx()), Risk::Execute);
         assert_eq!(tool.summary(&args, &ctx()), "cargo test -p x");
         assert!(tool.paths(&args, &ctx()).is_empty());
+    }
+
+    #[test]
+    fn attachment_commands_need_a_one_time_decision() {
+        let session = SessionCommand::new(Default::default());
+        let foreground = SessionCommand::foreground_only(Default::default());
+        let tools: [&dyn Tool; 3] = [&RunCommand, &session, &foreground];
+        for (command, asks) in [
+            ("echo NAPARNIK_CHILD_COMMAND", true),
+            ("echo naparnik_child_command", true),
+            ("naparnik.exe exec --ATTACH page.pdf", true),
+            ("NAPARNIK attachments consent", true),
+            ("naparnik --version", false),
+            ("git show attachments", false),
+        ] {
+            let args = json!({"command": command});
+            for tool in tools {
+                assert_eq!(tool.must_ask(&args, &ctx()).is_some(), asks, "{command}");
+            }
+        }
     }
 
     #[test]

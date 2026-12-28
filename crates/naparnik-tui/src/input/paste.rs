@@ -7,7 +7,7 @@ use naparnik_core::queue::BETWEEN;
 
 use super::complete::{Kind, Popup};
 use super::editor::clean;
-use super::{Editor, InputState};
+use super::{Editor, InputState, PasteKind};
 use crate::text;
 
 /// A paste of more lines than this is folded.
@@ -81,8 +81,8 @@ impl InputState {
     }
 
     /// `start..end` was just pasted. Folds it if it is big.
-    pub(super) fn pasted(&mut self, start: usize, end: usize) {
-        self.editor.mark_pasted(start, end);
+    pub(super) fn pasted(&mut self, start: usize, end: usize, kind: PasteKind) {
+        self.editor.mark(start, end, kind);
         let pasted = self.editor.expanded_range(start, end);
         if let Some(label) = paste_label(&pasted, &mut self.pastes) {
             self.editor.fold(start, end, &label);
@@ -130,7 +130,7 @@ impl InputState {
         if let Some((start, _)) = self.burst.take()
             && pasted
         {
-            self.pasted(start, self.editor.cursor());
+            self.pasted(start, self.editor.cursor(), PasteKind::Burst);
             self.refresh_popup();
         }
     }

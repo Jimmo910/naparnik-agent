@@ -154,6 +154,7 @@ pub struct MockResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: ResponseBody,
+    barrier: Option<Arc<tokio::sync::Barrier>>,
     delay: Duration,
     abort: bool,
     disconnect: bool,
@@ -165,6 +166,7 @@ impl MockResponse {
             status,
             headers: vec![("content-type".to_owned(), content_type.to_owned())],
             body,
+            barrier: None,
             delay: Duration::ZERO,
             abort: false,
             disconnect: false,
@@ -223,12 +225,6 @@ impl MockResponse {
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers
             .push((name.to_ascii_lowercase(), value.to_owned()));
-        self
-    }
-
-    /// Waits before sending the status line and headers.
-    pub fn delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
         self
     }
 
@@ -556,9 +552,7 @@ fn plain_response(status: u16, body: &str) -> Response<Body> {
 }
 
 async fn respond(r: MockResponse) -> Result<Response<Body>, Disconnect> {
-    if !r.delay.is_zero() {
-        tokio::time::sleep(r.delay).await;
-    }
+    r.wait_to_respond().await;
     if r.disconnect {
         return Err(Disconnect);
     }

@@ -259,7 +259,9 @@ impl Repl {
 
     pub(super) fn file_in_turn(&mut self, input: &str) -> bool {
         if input == "\x1b" {
-            let _ = self.session.handle.ops.send(Op::Interrupt);
+            if self.session.handle.sending_attachments() {
+                let _ = self.session.handle.ops.send(Op::Interrupt);
+            }
             return true;
         }
         let command = parse_with(input, &self.session.workmate);

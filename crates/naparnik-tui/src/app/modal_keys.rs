@@ -137,6 +137,14 @@ impl App {
         fx: &mut Vec<AppEffect>,
     ) -> bool {
         if self.files.busy() {
+            let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+            let chord = key.modifiers & alt_gr;
+            if matches!(key.code, KeyCode::Char(c) if !c.is_control())
+                && (chord.is_empty() || chord == alt_gr)
+                && self.keep_offer()
+            {
+                return false;
+            }
             self.file_window(key, at, burst, fx);
         } else if self.trust.is_some() {
             self.trust_key(key, burst, fx);

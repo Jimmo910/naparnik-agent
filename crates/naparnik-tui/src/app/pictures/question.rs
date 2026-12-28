@@ -4,7 +4,9 @@ use naparnik_core::config::attachment_consent::Choice;
 use ratatui::style::Style;
 
 use super::super::ANSWER_DELAY;
+use super::super::lines::question_lines;
 use super::*;
+use crate::input::PasteKind;
 
 pub(super) struct Question {
     body: String,
@@ -33,11 +35,7 @@ impl Question {
         height: u16,
         now: Option<Instant>,
     ) -> Vec<Line<'static>> {
-        let rows: Vec<_> = self
-            .body
-            .lines()
-            .flat_map(|s| wrap(Line::from(s.to_owned()), width))
-            .collect();
+        let rows = question_lines(&self.body, width);
         let room = usize::from(height.saturating_sub(2));
         self.last.set(rows.len().saturating_sub(room));
         let offset = self.offset.get().min(self.last.get());
@@ -102,20 +100,33 @@ impl App {
     pub(in crate::app) fn pasted_file_command(
         &mut self,
         key: KeyEvent,
+        previous: Option<&str>,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
-            && self.input.pasted_command()
-            && matches!(
-                self.parse(&self.input.expanded_text()),
-                Some(Command::Files(_))
-            )
-        {
-            self.input.clear();
-            self.note(text::FILE_TYPED, self.theme.warning(), fx);
-            return true;
+        if !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+            return false;
         }
-        false
+        let Some(kind) = self.input.pasted_command() else {
+            return false;
+        };
+        let line = self.input.expanded_text();
+        let selected = self.input.command_completion().unwrap_or(&line);
+        if !matches!(self.parse(selected), Some(Command::Files(_))) {
+            return false;
+        }
+        let hint = if kind == PasteKind::Burst && !line.contains('\n') {
+            if key.code == KeyCode::Enter && previous == Some(line.as_str()) {
+                return false;
+            }
+            if key.code == KeyCode::Enter {
+                self.files.retry_command = Some(line);
+            }
+            text::FILE_RETRY
+        } else {
+            text::FILE_TYPED
+        };
+        self.note(hint, self.theme.warning(), fx);
+        true
     }
 
     /// Enter reaches here only after the same quiet interval as the trust dialog.
@@ -154,6 +165,7 @@ impl App {
         };
         if allow {
             self.file_command(FileCommand::attach(&pasted), fx);
+            self.files.adding_paste = Some(pasted);
         } else {
             self.input.paste(&pasted);
         }
