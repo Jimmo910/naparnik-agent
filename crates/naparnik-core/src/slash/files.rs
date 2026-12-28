@@ -110,6 +110,42 @@ pub fn path_in_draft<'a>(text: &'a str, catalog: &Catalog) -> Option<&'a str> {
     (!path.starts_with('/') || bare_path(path, catalog)).then_some(path)
 }
 
+/// A single word can be quoted or include spaces escaped by the file manager.
+pub fn path_token(text: &str) -> bool {
+    let raw = text.trim();
+    unquoted(raw) != raw || !raw.replace(r"\ ", "").contains(char::is_whitespace)
+}
+
+/// A sentence beginning with an absolute path is text even on a command line.
+pub fn slash_message(text: &str, catalog: &Catalog) -> bool {
+    let line = text.trim();
+    line.starts_with('/')
+        && !path_token(line)
+        && line
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| bare_path(first, catalog))
+}
+
+/// Only local names are eligible for immediate inspection on a marked paste.
+pub fn check_on_paste(text: &str) -> bool {
+    let path = unquoted(text.trim());
+    if let Some(url) = path.strip_prefix("file://") {
+        let address = url.strip_prefix("localhost").unwrap_or(url);
+        return address
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.starts_with(['/', '\\', '%']));
+    }
+    !matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
+pub fn device_path(path: &str) -> bool {
+    matches!(
+        path.as_bytes(),
+        [b'/' | b'\\', b'/' | b'\\', b'.', b'/' | b'\\', ..]
+    )
+}
+
 /// Use the active command catalog, including project commands, skills and server prompts.
 /// The caller must be handling the user's field. This function never touches the disk.
 pub fn bare_path(text: &str, catalog: &Catalog) -> bool {
@@ -127,6 +163,9 @@ pub fn bare_path(text: &str, catalog: &Catalog) -> bool {
 
 pub fn dropped(text: &str) -> Option<&str> {
     let raw = text.trim();
+    if device_path(unquoted(raw)) {
+        return None;
+    }
     if raw.starts_with('/') {
         return (unix_path(text) && supported(raw)).then_some(raw);
     }
@@ -149,6 +188,32 @@ pub fn dropped(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_token_can_include_quoted_and_escaped_spaces() {
+        for path in [
+            r"C:\docs\one.pdf",
+            r#""C:\my docs\a.pdf""#,
+            "'/docs/a b.png'",
+            r"/a\ b.png ",
+        ] {
+            assert!(path_token(path));
+        }
+        for line in [
+            "/docs/project найди отчёт.docx",
+            r"C:\docs\my scan.pdf",
+            "~/a.pdf b",
+        ] {
+            assert!(!path_token(line));
+        }
+        for path in [
+            r"\\.\pipe\name.png",
+            r#""\\.\pipe\name.png""#,
+            "//./pipe/name.png",
+        ] {
+            assert_eq!(dropped(path), None);
+        }
+    }
 
     #[test]
     fn a_single_full_path_is_a_candidate() {

@@ -11,7 +11,7 @@ use naparnik_core::display::sanitize;
 use naparnik_core::permissions::mode_label;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::queue::{MessageQueue, Queued, join};
-use naparnik_core::slash::{AgentsCommand, Command, Input, parse_input_with};
+use naparnik_core::slash::{AgentsCommand, Command, Input};
 use naparnik_tui::terminal::line::{self, Submission};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
@@ -314,7 +314,7 @@ impl Repl {
         if self.file_in_turn(&input) {
             return Ok(());
         }
-        let entry = match parse_input_with(&input, &self.session.workmate) {
+        let entry = match self.parse_line(&input) {
             Input::Empty => return Ok(()),
             // Before the parser's trim: only a `!` typed first is a command.
             _ if input.starts_with('!') => Queued::Command(input),
@@ -593,9 +593,13 @@ mod tests {
             r"C:\Базы\Торговля выгрузи остатки в отчёт.xlsx",
             "~/project найди отчёт.docx",
             r"C:\data\in.csv преобразуй в out\b.xlsx",
+            "/Users/example/project найди отчёт.docx",
+            "/docs/in.csv сделай out.xlsx",
             "see ~/one.pdf",
-            "~/one.pdf",
         ];
+        for line in messages {
+            assert_eq!(repl.parse_line(line), Input::Text(line.into()));
+        }
         for line in messages.into_iter().chain([command]) {
             assert!(!repl.file_input(line).await?);
             repl.typed_in_turn(line)?;
@@ -609,9 +613,11 @@ mod tests {
         let file = tmp.path().join("v1.2 final.report.pdf");
         std::fs::write(&file, b"sample")?;
         let draft = format!("\"{}\"\n", file.display());
-        assert!(repl.file_input(&draft).await?);
+        use std::io::IsTerminal as _;
+        assert_eq!(repl.file_input(&draft).await?, io::stdout().is_terminal());
         assert!(repl.session.uploads.lock().await.is_empty());
         repl.term = terminal(false);
+        assert!(repl.file_input("/docs/project найди отчёт.docx").await?);
         assert!(!repl.file_input(draft.trim()).await?);
         for path in [r"C:\docs\my scan.pdf", "'/docs/my scan.pdf'", "~/one.pdf"] {
             assert!(!repl.file_input(path).await?);
@@ -850,7 +856,9 @@ mod tests {
     #[test]
     fn a_queued_message_never_becomes_a_command() {
         for line in [" !git status", " не команда"] {
-            let Input::Text(text) = parse_input_with(line, &Default::default()) else {
+            let Input::Text(text) =
+                naparnik_core::slash::parse_input_with(line, &Default::default())
+            else {
                 panic!("{line:?} is not a text");
             };
             let typed = input_of(Queued::Message(text));

@@ -9,7 +9,7 @@ use super::*;
 
 pub(super) struct Question {
     body: String,
-    pub(super) paste: Option<String>,
+    pub(super) paste: Option<Editor>,
     pub(super) allow: bool,
     pub(super) refused: bool,
     offset: Cell<usize>,
@@ -18,7 +18,7 @@ pub(super) struct Question {
 }
 
 impl Question {
-    pub(super) fn new(body: String, paste: Option<String>) -> Self {
+    pub(super) fn new(body: String, paste: Option<Editor>) -> Self {
         Self {
             body,
             paste,
@@ -138,11 +138,11 @@ impl App {
             return;
         };
         if allow {
-            self.file_command(FileCommand::attach(&pasted), fx);
+            self.file_command(FileCommand::attach(&pasted.expanded()), fx);
             self.files.adding_paste = Some(pasted);
         } else {
-            self.input.paste(&pasted);
-            self.files.kept_path = Some(pasted);
+            self.files.kept_path = Some(pasted.expanded());
+            self.input.restore_path(pasted, true);
         }
     }
 }

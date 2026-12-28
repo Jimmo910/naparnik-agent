@@ -267,7 +267,6 @@ pub(crate) const FILE_PATH: &str = "Введите путь к файлу. Tab �
 pub(crate) const FILE_TYPED: &str = "Наберите команду для вложений с клавиатуры.";
 pub(crate) const JOINED_ENTER: &str =
     "Enter добавил строку. Проверьте текст и нажмите Enter ещё раз.";
-pub(crate) const PATH_UNAVAILABLE: &str = "Файл не найден или недоступен. Проверьте путь.";
 pub(crate) const PATH_RETRY: &str =
     "Чтобы отправить текст, подождите полсекунды и нажмите Enter ещё раз.";
 pub(crate) const COMMAND_RETRY: &str =

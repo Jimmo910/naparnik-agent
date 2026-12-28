@@ -31,7 +31,7 @@ use naparnik_core::display::sanitize;
 use naparnik_core::permissions::mode_label;
 use naparnik_core::protocol::{Decision, Event, Op};
 use naparnik_core::session::{LockError, list_sessions};
-use naparnik_core::slash::{Command, DiffShow, Input, parse_input_with};
+use naparnik_core::slash::{Command, DiffShow, Input};
 use naparnik_tui::notify::LineSignals;
 use naparnik_tui::terminal::line::Submission;
 use tokio::sync::mpsc::UnboundedSender;
@@ -486,7 +486,7 @@ impl Repl {
                 self.show_notices()?;
                 continue;
             }
-            match parse_input_with(&input, &self.session.workmate) {
+            match self.parse_line(&input) {
                 // Before the parser's trim: only a `!` typed first is a command.
                 _ if input.starts_with('!') => self.shell(&input).await?,
                 Input::Empty => {}

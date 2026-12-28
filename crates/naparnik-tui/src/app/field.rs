@@ -119,7 +119,7 @@ impl App {
         }
         self.files.stop_inspection();
         if self.last_key.is_none() {
-            self.input.pace.break_run();
+            self.input.pace().break_run();
         }
         if key.code != KeyCode::Enter || !key.modifiers.is_empty() || self.dialog_open() {
             self.paste_guard.retry = None;
@@ -127,7 +127,7 @@ impl App {
         let gap = self.last_key.map_or(Duration::MAX, |previous| {
             at.saturating_duration_since(previous)
         });
-        let continuing = self.input.pace.continuing(at);
+        let continuing = self.input.pace().continuing(at);
         let burst = self.key_read(at, fx);
         let comment = self.approval.as_ref().is_some_and(|a| a.comment.is_some());
         let comment_tail = comment && self.paste_guard.comment_tail;
@@ -141,7 +141,7 @@ impl App {
             KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
             KeyCode::Enter => {
-                burst || comment_tail || pass.text_at.is_some() || self.input.pace.together(at)
+                burst || comment_tail || pass.text_at.is_some() || self.input.pace().together(at)
             }
             _ => burst,
         };
@@ -181,10 +181,10 @@ impl App {
                 1
             };
             for _ in 0..count {
-                self.input.pace.insert(at, key.code == KeyCode::Enter);
+                self.input.pace().insert(at, key.code == KeyCode::Enter);
             }
         } else if !continuing || (key.code == KeyCode::Tab && !burst) {
-            self.input.pace.break_run();
+            self.input.pace().break_run();
         }
     }
 
@@ -220,10 +220,12 @@ impl App {
             self.note(text::FILE_TYPED, self.theme.warning(), fx);
             return true;
         }
-        let command = line.trim_start().starts_with('/') || line.starts_with('!');
+        let command = line.starts_with('!')
+            || (line.trim_start().starts_with('/')
+                && !naparnik_core::slash::files::slash_message(&line, &self.workmate.catalog));
         if key.code == KeyCode::Tab
             || line.trim().is_empty()
-            || !self.input.pace.needs_confirmation(command)
+            || !self.input.pace().needs_confirmation(command)
         {
             return false;
         }

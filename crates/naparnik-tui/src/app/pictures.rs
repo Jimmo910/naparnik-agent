@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use super::lines::wrap;
 use super::{App, AppEffect};
 use crate::host::{FileReply, FileRequest, HostRequest};
+use crate::input::{Editor, InputAction};
 use crate::text;
 
 mod question;
@@ -28,11 +29,12 @@ pub(super) struct Files {
     submitted: Option<String>,
     progress: Option<String>,
     inspection: Option<Inspection>,
-    adding_paste: Option<String>,
+    adding_paste: Option<Editor>,
     kept_path: Option<String>,
 }
 
 struct Inspection {
+    id: u64,
     path: String,
     enter: Option<Instant>,
 }
@@ -130,7 +132,7 @@ impl App {
             self.paste(pasted);
             if empty && let Some(path) = files::path_in_draft(pasted, &self.workmate.catalog) {
                 self.input.direct_path = true;
-                if path == pasted {
+                if path == pasted && files::check_on_paste(path) {
                     self.inspect_paste(path, None, fx);
                 }
             }
@@ -139,11 +141,17 @@ impl App {
 
     fn inspect_paste(&mut self, path: &str, enter: Option<Instant>, fx: &mut Vec<AppEffect>) {
         self.rewind.disarm();
+        self.next_inspection = self.next_inspection.wrapping_add(1);
+        let id = self.next_inspection;
         self.files.inspection = Some(Inspection {
+            id,
             path: path.to_owned(),
             enter,
         });
-        fx.push(request(FileRequest::Inspect(path.to_owned())));
+        fx.push(request(FileRequest::Inspect {
+            id,
+            path: path.to_owned(),
+        }));
     }
 
     /// Keep the editor intact while the host checks the complete path.
@@ -158,7 +166,7 @@ impl App {
             self.inspect_paste(path, Some(at), fx);
             return true;
         }
-        if files::bare_path(line, &self.workmate.catalog) {
+        if files::bare_path(line, &self.workmate.catalog) && files::path_token(line) {
             self.note(files::text::PATH_HINT, self.theme.warning(), fx);
             return true;
         }
@@ -174,32 +182,49 @@ impl App {
 
     fn inspected(
         &mut self,
-        path: &str,
-        name: Option<&str>,
-        failure: &str,
+        id: u64,
+        result: Result<String, &'static str>,
         fx: &mut Vec<AppEffect>,
     ) {
-        let Some(check) = self.files.inspection.take_if(|check| check.path == path) else {
+        let Some(check) = self.files.inspection.take_if(|check| check.id == id) else {
             return;
         };
+        if !self.between_turns() || self.dialog_open() {
+            return;
+        }
         let draft = self.input.expanded_text();
-        if files::path_in_draft(&draft, &self.workmate.catalog) != Some(path) {
+        if files::path_in_draft(&draft, &self.workmate.catalog) != Some(check.path.as_str()) {
             return;
         }
-        if let Some(name) = name
-            && self.between_turns()
-            && !self.dialog_open()
-        {
-            self.input.clear();
-            self.files.question = Some(Question::new(files::text::offer(name), Some(draft)));
-            return;
-        }
+        let failure = match result {
+            Ok(name) => {
+                let path = self.input.take_path();
+                self.files.question = Some(Question::new(files::text::offer(&name), Some(path)));
+                return;
+            }
+            Err(reason) => reason,
+        };
         self.files.kept_path = Some(draft.clone());
-        self.input.pace.require_confirmation();
+        if !files::path_token(&draft) {
+            if let Some(at) = check.enter {
+                self.resume_message(draft, at, fx);
+            }
+            return;
+        }
+        self.input.pace().require_confirmation();
         if let Some(at) = check.enter {
             self.confirm_input(draft, at, &format!("{failure}\n{}", text::PATH_RETRY), fx);
         } else {
             self.note(failure, self.theme.warning(), fx);
+        }
+    }
+
+    /// Complete the user's separate Enter on the unchanged text.
+    fn resume_message(&mut self, draft: String, at: Instant, fx: &mut Vec<AppEffect>) {
+        if self.input.pace().needs_confirmation(false) {
+            self.confirm_input(draft, at, text::MESSAGE_RETRY, fx);
+        } else if let InputAction::Submit(message) = self.input.submit() {
+            self.submit_noted(message, fx);
         }
     }
 
@@ -210,7 +235,7 @@ impl App {
         };
         self.files.question = None;
         self.held = None;
-        self.input.paste(&paste);
+        self.input.restore_path(paste, false);
         true
     }
 
@@ -218,7 +243,7 @@ impl App {
         self.paste_guard.retry = None;
         self.keep_offer();
         if let Some(paste) = self.files.adding_paste.take() {
-            self.input.paste(&paste);
+            self.input.restore_path(paste, false);
         }
         self.files = Files::default();
     }
@@ -228,8 +253,10 @@ impl App {
     pub(super) fn submit_noted(&mut self, message: String, fx: &mut Vec<AppEffect>) {
         let typed = self.input.take_typed();
         let command = self.parse(&message);
-        let kept = self.files.kept_path.take().as_ref() == Some(&message)
-            && matches!(command, Some(Command::Unknown(_)));
+        let kept_path = self.files.kept_path.take();
+        let kept = matches!(command, Some(Command::Unknown(_)))
+            && (kept_path.as_ref() == Some(&message)
+                || files::slash_message(&message, &self.workmate.catalog));
         if let Some(Command::Files(command)) = command {
             self.file_command(command, fx);
             return;
@@ -276,12 +303,8 @@ impl App {
 
     pub(super) fn file_reply(&mut self, reply: FileReply, fx: &mut Vec<AppEffect>) {
         match reply {
-            FileReply::Inspected { paste, name } => {
-                self.inspected(&paste, name.as_deref(), text::PATH_UNAVAILABLE, fx);
-                return;
-            }
-            FileReply::InspectionTimeout(paste) => {
-                self.inspected(&paste, None, files::text::PATH_TIMEOUT, fx);
+            FileReply::Inspected { id, result } => {
+                self.inspected(id, result, fx);
                 return;
             }
             FileReply::Question(body) => self.files.question = Some(Question::new(body, None)),
@@ -296,7 +319,7 @@ impl App {
                 if let Some(paste) = self.files.adding_paste.take()
                     && report.is_err()
                 {
-                    self.input.paste(&paste);
+                    self.input.restore_path(paste, false);
                 }
                 match report {
                     Ok(Some(body)) => self.note_text(&body, fx),

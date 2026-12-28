@@ -309,7 +309,13 @@ function Confirm-PastedPath {
     [IO.File]::WriteAllText($file, 'sample', $utf8)
     $quoted = '"' + $file + '"'
     $esc = [string][char]27
-    $pty.Send($esc + '[200~' + $quoted + $esc + '[201~')
+    $marked = $esc + '[200~' + $quoted + $esc + '[201~'
+    Confirm-PathOffer $marked $quoted
+    Confirm-PathOffer $quoted $quoted
+}
+
+function Confirm-PathOffer($inputPath, $quoted) {
+    $pty.Send($inputPath)
     [void](Await-Screen 'pasted file name' {
         param($s)
         ($s.Rows -join '').Contains('my scan.pdf')

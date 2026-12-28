@@ -10,6 +10,8 @@ pub const BUSY: &str = "Дождитесь конца ответа и отпра
 pub const ASK_PATH: &str = "Введите путь к файлу";
 pub const CHECKING_PATH: &str = "Проверяю файл…";
 pub const PATH_TIMEOUT: &str = "Не удалось проверить файл за 3 секунды.";
+pub const PATH_UNAVAILABLE: &str = "Файл не найден или недоступен. Проверьте путь.";
+pub const NOT_REGULAR: &str = "Это не обычный файл. Проверьте путь.";
 pub const PATH_HINT: &str =
     "Файл не прикреплён. Проверьте путь и формат файла. Для выбора файла введите /attach.";
 pub const KEEP: &str = "Оставить текстом";

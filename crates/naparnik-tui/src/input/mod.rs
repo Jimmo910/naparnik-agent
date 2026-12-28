@@ -65,11 +65,10 @@ use std::ops::Range;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use complete::{Files, Kind, Popup};
-use editor::Editor;
 use history::History;
 use search::Search;
 
-pub(crate) use editor::{PasteKind, clean};
+pub(crate) use editor::{Editor, PasteKind, clean};
 pub(crate) use pace::Pace;
 
 pub use complete::CommandInfo;
@@ -132,7 +131,6 @@ pub struct InputState {
     search: Option<Search>,
     /// The cursor and the length of the text where the typing not yet checked for a paste began.
     burst: Option<(usize, usize)>,
-    pub(crate) pace: Pace,
     /// Started with a key or a single pasted path in an empty field. History, the editor,
     /// restored messages and model events do not start file inspections.
     pub(crate) direct_path: bool,
@@ -151,6 +149,10 @@ impl InputState {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn pace(&mut self) -> &mut Pace {
+        &mut self.editor.pace
     }
 
     /// The text in the field, as shown: a big paste is its placeholder.
@@ -196,7 +198,6 @@ impl InputState {
     /// Empties the field (e.g. Ctrl+C on an idle app with text); history browsing stops.
     pub fn clear(&mut self) {
         self.direct_path = false;
-        self.pace = Pace::default();
         self.search = None;
         self.burst = None;
         self.editor.clear();
@@ -221,7 +222,6 @@ impl InputState {
 
     fn change_text(&mut self, change: impl FnOnce(&mut Editor)) {
         self.direct_path = false;
-        self.pace = Pace::default();
         self.search = None;
         self.burst = None;
         change(&mut self.editor);
@@ -300,7 +300,7 @@ impl InputState {
 
     /// Inserts pasted text at the cursor. A paste never sends, whatever it contains.
     pub fn paste(&mut self, text: &str) {
-        self.pace.break_run();
+        self.editor.pace.break_run();
         self.direct_path = false;
         if self.search.is_some() {
             return self.extend_query(text);
@@ -457,7 +457,7 @@ impl InputState {
     fn insert(&mut self, text: &str) {
         if self.is_empty() {
             self.direct_path = true;
-            self.pace = Pace::default();
+            self.editor.pace = Pace::default();
         }
         self.burst
             .get_or_insert((self.editor.cursor(), self.editor.text().len()));
@@ -476,7 +476,7 @@ impl InputState {
         self.dismissed = false;
     }
 
-    fn submit(&mut self) -> InputAction {
+    pub(crate) fn submit(&mut self) -> InputAction {
         if self.editor.text().trim().is_empty() {
             return InputAction::Handled;
         }
@@ -522,7 +522,6 @@ impl InputState {
         };
         if let Some(field) = recalled {
             self.direct_path = false;
-            self.pace = Pace::default();
             self.editor = field;
             self.burst = None;
             self.preferred_col = None;
