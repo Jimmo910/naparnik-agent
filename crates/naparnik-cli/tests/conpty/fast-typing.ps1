@@ -10,11 +10,12 @@ function New-Series($Phase, $Word, $Delay) {
     }
 }
 
-# Measure fast human typing for both words. A 10 ms interval is a paste.
+# Aim below the 25 ms fast-character threshold for the longer word.
 # Time the writes themselves, with no screen read before Enter.
 function Send-TimedWord($Series) {
     $word = $Series.Word
-    $pause = 60
+    $pause = if ($word.Length -ge 6) { 10 } else { 30 }
+    $start = [Diagnostics.Stopwatch]::GetTimestamp()
     for ($i = 0; $i -lt ($word.Length - 1); $i++) {
         $pty.Send([string]$word[$i])
         [Threading.Thread]::Sleep($pause)
@@ -27,6 +28,9 @@ function Send-TimedWord($Series) {
     $pty.Send([string][char]13)
     $Series.Gaps += ($enter - $from)
     $Series.Entered = $enter
+    $ms = 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    Write-Output ('{0}, keys {1} ms, mean gap {2:F1} ms, before Enter {3:F1} ms' -f
+        $Series.Name, $pause, (($from - $start) * $ms / ($word.Length - 1)), (($enter - $from) * $ms))
 }
 
 function Format-Times($Ticks) {

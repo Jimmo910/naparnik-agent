@@ -200,10 +200,10 @@ function Confirm-Draft($Screen) {
     Assert-Scenario (($Screen.CursorY -eq $row) -and ($Screen.CursorX -eq ($col + $draft.Length - 2))) 'editor caret moved'
 }
 
-function Type-Keys([string]$Keys, [int]$Gap = 30) {
+function Type-Keys([string]$Keys) {
     foreach ($key in $Keys.ToCharArray()) {
         $pty.Send([string]$key)
-        Start-Sleep -Milliseconds $Gap
+        Start-Sleep -Milliseconds 30
     }
 }
 
@@ -216,7 +216,7 @@ function Send-Key($VirtualKey, $ScanCode, $Character, $Down, $State) {
 # Even spaced writes can arrive in one pass. Wait past the 50 ms Enter window
 # after the whole line and caret appear, allowing time for another redraw.
 function Submit-Line([string]$Line) {
-    Type-Keys $Line 60
+    Type-Keys $Line
     $expected = [string][char]0x203A + ' ' + $Line
     $quiet = [Diagnostics.Stopwatch]::new()
     [void](Await-Screen "input before Enter: $Line" {

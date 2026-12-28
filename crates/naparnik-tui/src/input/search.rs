@@ -95,7 +95,7 @@ impl InputState {
         if let Some(index) = found {
             search.found = found;
             self.direct_path = false;
-            self.fast_input = false;
+            self.pace = Default::default();
             self.editor = self.history.field(index);
         }
     }

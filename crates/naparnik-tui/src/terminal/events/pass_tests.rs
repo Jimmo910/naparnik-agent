@@ -7,6 +7,8 @@ use super::*;
 use crate::app::{App, AppEffect, AppOptions, BURST_GAP};
 use crate::terminal::InputWork;
 
+mod pace;
+
 fn app() -> App {
     App::new(AppOptions {
         width: 80,
@@ -204,7 +206,7 @@ fn line_dialog_keeps_a_paste_together_until_a_separate_enter() {
     use crate::terminal::line::{Editor, Input};
 
     let at = Instant::now();
-    for line in ["/exit", "!x", "/mode plan", "message", "yes"] {
+    for line in ["/exit", "!x", "/mode plan", "message", "four"] {
         for ms in [0, 10, 60, 500, 600] {
             for breaks in ["\n", "\n\n"] {
                 let mut field = Editor::default();
@@ -265,8 +267,6 @@ fn line_dialog_distinguishes_fast_typing_and_a_marked_paste() {
         at += gap;
         assert!(press(TermEvent::Paste(format!("{line}\r\n")), at).is_none());
         at += gap;
-        assert!(press(key(KeyCode::Enter), at).is_none());
-        at += crate::app::ANSWER_DELAY;
         assert!(matches!(press(key(KeyCode::Enter), at),
             Some(Input::Submit(value)) if value.pasted && value.text.trim_end() == line));
     }
@@ -292,7 +292,7 @@ fn a_stall_inside_a_command_does_not_erase_the_first_fast_pair() {
 }
 
 #[test]
-fn the_line_dialog_restarts_the_delay_and_clears_on_interrupt() {
+fn the_line_dialog_counts_from_the_first_hint_and_clears_on_interrupt() {
     use crate::terminal::line::{Editor, Input};
 
     let mut time = Instant::now();
@@ -306,10 +306,10 @@ fn the_line_dialog_restarts_the_delay_and_clears_on_interrupt() {
     for event in keys("!x") {
         assert!(read(event, 10).is_none());
     }
-    for ms in [600, 10, 60, 499] {
+    for ms in [600, 10, 60, 389] {
         assert!(read(key(KeyCode::Enter), ms).is_none());
     }
-    assert!(matches!(read(key(KeyCode::Enter), 500),
+    assert!(matches!(read(key(KeyCode::Enter), 41),
         Some(Input::Submit(value)) if value.text == "!x" && value.pasted));
     assert!(read(TermEvent::Paste("/exit".into()), 600).is_none());
     let cancel = TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -356,7 +356,7 @@ fn an_enter_in_the_same_read_as_text_never_arms_the_next_one() {
 }
 
 #[test]
-fn a_split_command_requires_quiet_after_the_last_hint() {
+fn a_split_command_waits_from_the_first_hint() {
     let at = Instant::now();
     let delay = crate::app::ANSWER_DELAY;
     for (line, effect) in [
@@ -383,10 +383,11 @@ fn a_split_command_requires_quiet_after_the_last_hint() {
                 continue;
             }
             assert!(format!("{fx:?}").contains("Enter"));
-            app.exclude_input_work(Duration::from_millis(200));
-            for gap in [600, 10, 60, 499] {
-                time += Duration::from_millis(gap);
-                let fx = apply(&mut app, pass(time, keys("\n")));
+            InputWork::default().finish_frame(&mut app, Some(time), time, time);
+            for gap in [1, 10, 60, 450, 499] {
+                let early = time + Duration::from_millis(gap);
+                let fx = apply(&mut app, pass(early, keys("\n")));
+                InputWork::default().finish_frame(&mut app, Some(early), early, early);
                 assert_eq!(app.input.text(), line, "{gap}: {fx:?}");
             }
             let fx = apply(&mut app, pass(time + delay, keys("\n")));

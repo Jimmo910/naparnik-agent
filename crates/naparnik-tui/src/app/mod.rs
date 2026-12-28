@@ -65,7 +65,7 @@ use ratatui::text::Line;
 pub use approval::{ApprovalPrompt, Choice, approval_diff};
 pub use commands::next_mode;
 pub use draw::{Areas, dialog_lines, draw, layout, wanted_rows};
-pub(crate) use field::{FAST_CHAR_GAP, PassContext};
+pub(crate) use field::PassContext;
 pub use history::LayoutHistoryLine;
 pub(crate) use keys::relabel;
 pub use naparnik_core::slash::{COMMANDS, Command};

@@ -12,7 +12,8 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::events::Reader;
-use crate::app::{ANSWER_DELAY, AppInput, FAST_CHAR_GAP, PassContext};
+use crate::app::{ANSWER_DELAY, AppInput, PassContext};
+use crate::input::Pace;
 use crate::text;
 
 /// Keep the origin until the consumer knows whether this line would answer a question.
@@ -40,8 +41,8 @@ pub(super) enum Input {
 #[derive(Default)]
 pub(super) struct Editor {
     text: String,
-    last: Option<Instant>,
-    pasted: bool,
+    pace: Pace,
+    marked: bool,
     hint: Option<Instant>,
 }
 
@@ -54,9 +55,9 @@ impl Editor {
     ) -> io::Result<Option<Input>> {
         let (key, at) = match input {
             AppInput::Paste(value) => {
-                self.pasted = true;
+                self.marked = true;
                 self.hint = None;
-                self.last = pass.text_at;
+                self.pace.after_paste(pass.text_at);
                 let clean = crate::input::clean(&value);
                 self.text.push_str(&clean);
                 write!(out, "{clean}")?;
@@ -67,11 +68,8 @@ impl Editor {
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
-        let fast = self
-            .last
-            .is_some_and(|last| at.saturating_duration_since(last) <= FAST_CHAR_GAP);
         if key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('j')) {
-            return self.enter(at, fast || pass.text_at.is_some(), out);
+            return self.enter(at, self.pace.together(at) || pass.text_at.is_some(), out);
         }
         self.hint = None;
         match key.code {
@@ -86,6 +84,7 @@ impl Editor {
                 writeln!(out)?;
             }
             KeyCode::Backspace => {
+                self.pace.break_run();
                 if self.text.pop().is_some() {
                     write!(out, "\x08 \x08")?;
                 }
@@ -94,16 +93,15 @@ impl Editor {
                 }
             }
             KeyCode::Esc if self.text.is_empty() => self.text.push('\x1b'),
-            KeyCode::Tab => self.insert('\t', at, fast, out)?,
-            KeyCode::Char(c) if !ctrl && !c.is_control() => self.insert(c, at, fast, out)?,
+            KeyCode::Tab => self.insert('\t', at, out)?,
+            KeyCode::Char(c) if !ctrl && !c.is_control() => self.insert(c, at, out)?,
             _ => {}
         }
         Ok(None)
     }
 
-    fn insert(&mut self, c: char, at: Instant, fast: bool, out: &mut impl Write) -> io::Result<()> {
-        self.last = Some(at);
-        self.pasted |= fast;
+    fn insert(&mut self, c: char, at: Instant, out: &mut impl Write) -> io::Result<()> {
+        self.pace.insert(at, false);
         self.text.push(c);
         write!(out, "{c}")
     }
@@ -116,30 +114,24 @@ impl Editor {
     ) -> io::Result<Option<Input>> {
         writeln!(out)?;
         if together {
-            self.pasted = true;
-            self.last = Some(at);
+            self.pace.insert(at, true);
             self.hint = None;
             self.text.push('\n');
             return Ok(None);
         }
         let command = self.text.trim_start().starts_with('/') || self.text.starts_with('!');
-        if self.pasted && command && self.text.trim_end().contains('\n') {
-            writeln!(out, "{}", text::COMMAND_LINE)?;
-            return Ok(None);
-        }
-        if self.pasted
-            && self
-                .hint
-                .is_none_or(|t| at.saturating_duration_since(t) < ANSWER_DELAY)
+        if self.pace.needs_confirmation(command)
+            && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
-            self.hint = Some(at);
             writeln!(out, "{}", text::PASTE_RETRY)?;
+            write!(out, "{}{}", text::LINE_PROMPT, self.text)?;
             return Ok(None);
         }
         let field = std::mem::take(self);
         Ok(Some(Input::Submit(Submission {
             text: field.text,
-            pasted: field.pasted,
+            // A short answer or a code follows the same rules as a command.
+            pasted: field.marked || field.pace.needs_confirmation(true),
         })))
     }
 }

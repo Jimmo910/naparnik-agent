@@ -64,10 +64,8 @@ ALT_ENTER = b"\x1b[?1049h"
 ALT_LEAVE = b"\x1b[?1049l"
 INPUT_HINT = "Сообщение (/ команды, @ файлы)"
 STATUS_BAR_MARKS = ("✓ доверенный", "✗ недоверенный")
-# Gap for special keys and for pieces of one marked paste.
+# Gap between typed keys.
 KEY_GAP = 0.03
-# Ordinary typing at 60 ms per character must not need a second Enter.
-TYPING_GAP = 0.06
 SUBMIT_GAP = 0.1
 # The tool line of the approval in the `turn` scenario and its spinner (braille frames).
 APPROVAL_TOOL_LINE = "run_command echo smoke-ok"
@@ -289,13 +287,14 @@ class Tui:
 
     def type(self, text):
         for ch in text:
-            os.write(self.master, ch.encode())
-            self.pump(TYPING_GAP)
+            self.keys(ch.encode())
 
     def enter(self, gap=KEY_GAP):
         """Enter after the caller has seen on screen what the preceding key did."""
         self.pump(gap)
+        entered = time.monotonic()
         self.keys(b"\r")
+        return entered
 
     def resize(self, rows, cols):
         self.screen.resize(rows, cols)
@@ -579,9 +578,12 @@ def select_a_row(tui):
 def command(tui, text):
     """Types `text` into the empty input field and sends it once the field shows all of it."""
     tui.wait_field(INPUT_HINT)
+    started = time.monotonic()
     tui.type(text)
+    typed = time.monotonic()
     tui.wait_field(text)
-    tui.enter(SUBMIT_GAP)
+    entered = tui.enter(SUBMIT_GAP)
+    tui.log(f"{len(text)} keys in {typed - started:.3f}s, one Enter at {entered - started:.3f}s")
 
 
 def check_trust_mouse(tui):
@@ -634,10 +636,6 @@ def scroll(cfg):
         tui.wait_field(INPUT_HINT)
         tui.stall(0.5)
         command(tui, "/mouse")
-        tui.wait_for("Проверьте команду", 5)
-        check(not mouse_on(tui), "a burst ran /mouse")
-        tui.pump(0.8)
-        tui.enter()
         check(tui.wait_until(lambda: "1000" in mouse_on(tui), 10),
               f"/mouse did not switch the reporting on: {modes(tui)}")
         if cfg["scenario"] == "scroll-sigterm":

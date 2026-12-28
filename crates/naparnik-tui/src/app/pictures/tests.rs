@@ -471,7 +471,7 @@ fn a_fast_file_command_waits_for_another_separate_enter() {
 }
 
 #[test]
-fn a_fast_file_command_waits_for_the_delay_from_the_latest_hint() {
+fn a_fast_file_command_waits_for_the_delay_from_the_first_hint() {
     use std::time::Duration;
 
     let mut app = app();
@@ -484,12 +484,14 @@ fn a_fast_file_command_waits_for_the_delay_from_the_latest_hint() {
     let second = first + Duration::from_millis(10);
     for when in [first, second] {
         let fx = press(&mut app, KeyCode::Enter, when);
-        assert!(format!("{fx:?}").contains("Enter"));
+        if when == first {
+            assert!(format!("{fx:?}").contains("Enter"));
+        }
         assert!(!fx.iter().any(|e| matches!(e, AppEffect::Host(_))));
         assert_eq!(app.input.expanded_text(), line);
         assert!(!app.files.busy());
     }
-    let fx = press(&mut app, KeyCode::Enter, second + ANSWER_DELAY);
+    let fx = press(&mut app, KeyCode::Enter, first + ANSWER_DELAY);
     assert_eq!(
         fx,
         [request(FileRequest::Command(FileCommand::Add(
@@ -512,10 +514,9 @@ fn editing_a_fast_command_requires_a_new_confirmation() {
     assert!(!app.files.busy());
     let early = at + ANSWER_DELAY * 3 - BURST_GAP;
     press(&mut app, KeyCode::Enter, early);
-    press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 3);
     assert_eq!(app.input.expanded_text(), "/attach a.pdf");
     assert!(!app.files.busy());
-    let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 4);
+    let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 3);
     assert_eq!(
         fx,
         [request(FileRequest::Command(FileCommand::Add(
