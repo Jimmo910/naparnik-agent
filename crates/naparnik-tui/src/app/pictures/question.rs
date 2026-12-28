@@ -119,7 +119,7 @@ impl App {
             }
             return;
         };
-        if burst && !cancel {
+        if !cancel && (burst || matches!(key.code, KeyCode::Char(_))) {
             question.allow = false;
             question.refused |= matches!(key.code, KeyCode::Char(_))
                 || (key.code == KeyCode::Enter && self.paste_guard.dialog_char.is_some());

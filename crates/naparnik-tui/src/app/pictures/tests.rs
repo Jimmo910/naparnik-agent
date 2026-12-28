@@ -332,7 +332,7 @@ fn missing_files_and_late_replies_never_eat_text() {
 }
 
 #[test]
-fn a_key_before_the_reply_or_another_paste_in_the_offer_keeps_both_parts() {
+fn a_key_before_the_reply_keeps_both_parts() {
     let mut app = app();
     let path = "~/one.pdf";
     app.handle(AppInput::Paste(path.into()));
@@ -346,12 +346,58 @@ fn a_key_before_the_reply_or_another_paste_in_the_offer_keeps_both_parts() {
     );
     assert!(!app.files.asking());
     assert_eq!(app.input.expanded_text(), "~/one.pdf!");
+}
 
-    app.input.clear();
-    inspect(&mut app, path);
-    assert!(app.handle(AppInput::Paste(" ~/two.pdf".into())).is_empty());
-    assert!(!app.files.asking());
-    assert_eq!(app.input.expanded_text(), "~/one.pdf ~/two.pdf");
+#[test]
+fn a_draft_path_is_checked_again_after_browsing_or_cancelling_search() {
+    let path = "/folder/a.pdf";
+    for search in [false, true] {
+        let mut ui = app();
+        ui.input.set_history(vec!["old".into()]);
+        ui.handle(AppInput::Paste(path.into()));
+        let at = Instant::now();
+        if search {
+            let key = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+            ui.handle(AppInput::Key(key, at));
+            press(&mut ui, KeyCode::Char('o'), at + ANSWER_DELAY);
+        } else {
+            press(&mut ui, KeyCode::Up, at);
+        }
+        assert_eq!(ui.input.expanded_text(), "old");
+        let back = if search { KeyCode::Esc } else { KeyCode::Down };
+        press(&mut ui, back, at + ANSWER_DELAY * 2);
+        assert_eq!(ui.input.expanded_text(), path);
+        let fx = press(&mut ui, KeyCode::Enter, at + ANSWER_DELAY * 3);
+        assert_eq!(
+            fx,
+            [request(FileRequest::Inspect {
+                id: 2,
+                path: path.into(),
+            })]
+        );
+        reply(
+            &mut ui,
+            FileReply::Inspected {
+                id: 2,
+                result: Ok("a.pdf".into()),
+            },
+        );
+        assert!(ui.files.asking());
+    }
+}
+
+#[test]
+fn a_sent_path_is_recalled_as_message_text() {
+    let mut ui = app();
+    let path = "~/one.pdf";
+    inspect(&mut ui, path);
+    let at = show(&mut ui);
+    press(&mut ui, KeyCode::Esc, at);
+    assert_eq!(ui.input.submit(), InputAction::Submit(path.into()));
+    press(&mut ui, KeyCode::Up, at + ANSWER_DELAY * 2);
+    assert_eq!(ui.input.expanded_text(), path);
+    let fx = press(&mut ui, KeyCode::Enter, at + ANSWER_DELAY * 3);
+    assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: path.into() })));
 }
 
 #[test]
@@ -482,20 +528,23 @@ fn returning_from_an_offer_or_a_consent_prompt_keeps_fast_input() {
 }
 
 #[test]
-fn typing_in_an_offer_continues_the_original_text_even_in_a_burst() {
+fn an_offer_refuses_pasted_text_and_clears_the_selection_and_pending_answer() {
     let mut app = app();
     mark(&mut app);
     let path = "~/one.pdf";
     inspect(&mut app, path);
     let at = show(&mut app);
     press(&mut app, KeyCode::Left, at);
-    for c in " ещё".chars() {
-        assert!(press(&mut app, KeyCode::Char(c), at).is_empty());
-    }
-    assert!(!app.files.busy());
-    assert_eq!(app.input.expanded_text(), "~/one.pdf ещё");
-    assert_eq!(app.files.marks.len(), 1);
+    press(&mut app, KeyCode::Enter, at + ANSWER_GAP);
+    assert!(app.handle(AppInput::Paste("y\r\n".into())).is_empty());
     assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+    assert!(app.files.asking());
+    assert!(!app.files.question.as_ref().unwrap().allow);
+    assert!(format!("{:?}", dialog_lines(&app, 80, 20)).contains(text::TEXT_REFUSED));
+    press(&mut app, KeyCode::Esc, at + ANSWER_DELAY * 2);
+    assert_eq!(app.input.expanded_text(), path);
+    assert_eq!(app.files.marks.len(), 1);
+    assert!(app.input.history().is_empty());
 }
 
 #[test]
@@ -765,7 +814,12 @@ fn interrupt_and_a_returned_draft_restore_the_question_and_marks() {
     assert!(fx.contains(&AppEffect::SendOp(Op::Interrupt)));
     let fx = app.handle(AppInput::Engine(Event::TurnInterrupted));
     assert!(fx.contains(&request(FileRequest::Recover)));
-    mark(&mut app);
+    let draft = FileReply::Draft {
+        marks: vec!["[1. a.pdf · 90 Б]".into()],
+        report: Ok(None),
+    };
+    let fx = app.handle(AppInput::Host(HostReply::FilesForMessage(draft)));
+    assert!(format!("{fx:?}").contains("Черновик сохранён"));
     assert_eq!(app.input.expanded_text(), "check");
     assert_eq!(app.files.marks.len(), 1);
 }

@@ -31,9 +31,22 @@ async fn with_deadline(
     }
 }
 
-/// Check only metadata here. Reading the file still requires the user's selection
-/// and the normal permission checks, including the separate outside-project question.
 fn offered_name(paste: &str) -> Result<String, &'static str> {
+    #[cfg(windows)]
+    let local_drive = naparnik_winsandbox::local_drive;
+    #[cfg(not(windows))]
+    let local_drive = |_| false;
+    offer_with(paste, local_drive, |path| {
+        path.symlink_metadata().map(|metadata| metadata.is_file())
+    })
+}
+
+/// A network file is offered by name. Selection starts the regular file checks.
+fn offer_with(
+    paste: &str,
+    local_drive: impl FnOnce(u8) -> bool,
+    regular: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> Result<String, &'static str> {
     let missing = files::text::PATH_UNAVAILABLE;
     let input = files::dropped(paste).ok_or(missing)?;
     let path = resolve(input).map_err(|_| missing)?;
@@ -49,10 +62,18 @@ fn offered_name(paste: &str) -> Result<String, &'static str> {
     {
         return Err(files::text::NOT_REGULAR);
     }
-    if !path.symlink_metadata().map_err(|_| missing)?.is_file() {
+    if local_path(name, local_drive) && !regular(&path).map_err(|_| missing)? {
         return Err(files::text::NOT_REGULAR);
     }
     Ok(naparnik_api::attachment_filename(name).to_owned())
+}
+
+fn local_path(name: &str, local_drive: impl FnOnce(u8) -> bool) -> bool {
+    let plain = name.strip_prefix(r"\\?\").unwrap_or(name);
+    match plain.as_bytes() {
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => local_drive(*letter),
+        _ => !cfg!(windows) && !name.starts_with("//"),
+    }
 }
 
 fn device_name(name: &str) -> bool {
@@ -144,6 +165,40 @@ mod tests {
             with_deadline(waiting, Duration::ZERO).await,
             Err(files::text::PATH_TIMEOUT)
         );
+    }
+
+    #[test]
+    fn a_share_is_offered_by_name_for_the_user_to_choose() {
+        for input in [
+            "//disk.invalid/docs/scan.pdf",
+            "file:////disk.invalid/docs/scan.pdf",
+            "file://localhost/%2Fdisk.invalid/docs/scan.pdf",
+        ] {
+            let name = offer_with(input, |_| panic!(), |_| panic!());
+            assert_eq!(name.as_deref(), Ok("scan.pdf"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_selection_uses_the_resolved_drive_and_display_name() {
+        for input in [
+            r"Z:\docs\my scan.pdf",
+            r#""Z:\docs\my scan.pdf""#,
+            "file:///Z:/docs/my%20scan.pdf",
+        ] {
+            let name = offer_with(
+                input,
+                |letter| {
+                    assert_eq!(letter, b'Z');
+                    false
+                },
+                |_| panic!(),
+            );
+            assert_eq!(name.as_deref(), Ok("my scan.pdf"));
+        }
+        let name = offer_with(r"\\disk.invalid\docs\scan.pdf", |_| panic!(), |_| panic!());
+        assert_eq!(name.as_deref(), Ok("scan.pdf"));
     }
 
     #[test]

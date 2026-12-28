@@ -22,8 +22,17 @@ pub(in crate::commands) async fn attachments(
 ) -> anyhow::Result<u8> {
     let (_, consent) = client_with_consent(ctx, ctx.key()?)?;
     let message = match action {
-        AttachmentsCommand::Status if consent.is_granted()? => text::GRANTED,
-        AttachmentsCommand::Status => text::NOT_GRANTED,
+        AttachmentsCommand::Status => {
+            let status = consent.status()?;
+            if let Some(error) = status.unavailable {
+                eprintln!("{} {error}", text::UPLOAD_UNAVAILABLE);
+            }
+            if status.saved {
+                text::GRANTED
+            } else {
+                text::NOT_GRANTED
+            }
+        }
         AttachmentsCommand::Forget => {
             consent.withdraw()?;
             text::FORGOTTEN
@@ -364,6 +373,7 @@ impl Repl {
                 if let Some(question) = uploads.recover(&self.session.handle.attachment_sender()) {
                     uploads.keep_question(&question);
                     self.renderer.close_line()?;
+                    println!("{}", files::text::DRAFT_SAVED);
                     println!("{}", uploads.summary());
                 }
             }

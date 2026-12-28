@@ -73,8 +73,9 @@ pub const ARG_EPHEMERAL: &str = "Сохранить журнал сессии. �
 
 pub const ERROR: &str = "Ошибка";
 pub const WARNING: &str = "Предупреждение";
-pub const COMMAND_MARKER: &str =
-    "Для проверки запуска дочерних команд доступна только метка в окружении.";
+pub const COMMAND_MARKER: &str = "Дочерним командам нельзя загружать вложения. Сейчас Напарник распознаёт их только по метке в окружении. \
+    Если вы не прикрепляете файлы, ничего делать не нужно. \
+    Если прикрепляете, включите песочницу и проверяйте запросы на запуск команд.";
 
 pub const KEY_REJECTED: &str = "Сервер не принял ключ API";
 pub const LOGIN_HINT: &str = "Проверьте ключ (portal.1c.ru, раздел \"Ключи доступа\") и \
@@ -262,6 +263,14 @@ pub fn repl_help(workmate: &naparnik_core::workmate::Catalog) -> String {
     }
     out.push_str(REPL_HELP_TAIL);
     out
+}
+
+#[cfg(test)]
+#[test]
+fn the_command_marker_warning_explains_when_to_act() {
+    assert!(COMMAND_MARKER.contains("вложени"));
+    assert!(COMMAND_MARKER.contains("ничего делать не нужно"));
+    assert!(COMMAND_MARKER.contains("песочниц"));
 }
 
 #[cfg(test)]

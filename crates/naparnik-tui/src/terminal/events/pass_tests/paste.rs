@@ -308,7 +308,7 @@ fn an_unavailable_drive_keeps_the_draft_editable() {
 }
 
 #[test]
-fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
+fn text_with_a_line_break_is_refused_in_the_open_file_offer() {
     for path in [
         r"C:\docs\a.png",
         r#""C:\docs\my scan.pdf""#,
@@ -324,15 +324,17 @@ fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
                 assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
                 let enter = check_fast_path(&mut ui, path, at + Duration::from_millis(50));
                 show_offer(&mut ui, enter);
-                assert!(apply(&mut ui, pass(enter + gap, keys(tail))).is_empty());
-                let fx = apply(&mut ui, pass(enter + gap * 2, keys("\n")));
-                assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]), "{fx:?}");
-                assert!(format!("{fx:?}").contains("полсекунды"));
+                let text = format!("{tail}\n");
+                assert!(apply(&mut ui, pass(enter + gap, keys(&text))).is_empty());
                 assert!(
                     ui.handle(AppInput::Tick(enter + gap * 2 + ANSWER_DELAY))
                         .is_empty()
                 );
-                assert_eq!(ui.input.expanded_text(), format!("{path}{tail}"));
+                assert!(ui.dialog_open());
+                assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+                let back = enter + gap * 2 + ANSWER_DELAY * 2;
+                assert!(apply(&mut ui, pass(back, [key(KeyCode::Esc)])).is_empty());
+                assert_eq!(ui.input.expanded_text(), path);
                 assert!(ui.input.history().is_empty());
             }
         }
@@ -340,7 +342,7 @@ fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
 }
 
 #[test]
-fn resuming_the_offer_keeps_marked_and_hand_typed_input_distinct() {
+fn the_file_offer_refuses_text_for_marked_and_hand_typed_paths() {
     let path = "~/docs/a.png";
     for marked in [false, true] {
         let mut ui = app();
@@ -358,15 +360,10 @@ fn resuming_the_offer_keeps_marked_and_hand_typed_input_distinct() {
         assert_eq!(check, [inspection(path)]);
         show_offer(&mut ui, at);
         assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("y"))).is_empty());
-        let fx = apply(&mut ui, pass(at + ANSWER_DELAY * 2, keys("\n")));
-        if marked {
-            assert!(format!("{fx:?}").contains("полсекунды"));
-            assert_eq!(ui.input.expanded_text(), "~/docs/a.pngy");
-        } else {
-            assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
-                text: "~/docs/a.pngy".into()
-            })));
-        }
+        assert!(ui.dialog_open());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+        assert!(apply(&mut ui, pass(at + ANSWER_DELAY * 2, [key(KeyCode::Esc)])).is_empty());
+        assert_eq!(ui.input.expanded_text(), path);
     }
 }
 
