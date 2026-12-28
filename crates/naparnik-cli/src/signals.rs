@@ -20,6 +20,7 @@ pub struct Interrupts {
     inner: tokio::signal::unix::Signal,
     #[cfg(windows)]
     inner: tokio::signal::windows::CtrlC,
+    keyboard: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     presses: u32,
 }
 
@@ -30,7 +31,18 @@ impl Interrupts {
         let inner = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         #[cfg(windows)]
         let inner = tokio::signal::windows::ctrl_c()?;
-        Ok(Self { inner, presses: 0 })
+        Ok(Self {
+            inner,
+            keyboard: None,
+            presses: 0,
+        })
+    }
+
+    /// In raw input mode Ctrl+C is a key. External signals still arrive independently.
+    pub fn keyboard(&mut self) -> UnboundedSender<()> {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        self.keyboard = Some(receive);
+        send
     }
 
     /// How many presses [`Self::next`] has given.
@@ -40,8 +52,16 @@ impl Interrupts {
 
     /// Waits for the next press. Never returns if the handler went away.
     pub async fn next(&mut self) {
-        if self.inner.recv().await.is_none() {
-            std::future::pending::<()>().await;
+        let key = async {
+            if let Some(keys) = &mut self.keyboard {
+                return keys.recv().await;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            Some(()) = self.inner.recv() => {}
+            Some(()) = key => {}
+            else => std::future::pending::<()>().await,
         }
         self.presses += 1;
     }

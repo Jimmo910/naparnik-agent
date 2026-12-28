@@ -244,8 +244,7 @@ pub struct App {
     quit_armed: Option<Option<Instant>>,
     /// When the last key was read, adjusted for time spent processing and drawing.
     last_key: Option<Instant>,
-    /// Consecutive fast insertions for Enter, independent of folding on ticks.
-    fast_text: usize,
+    paste_guard: field::PasteGuard,
     /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
     typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
@@ -310,7 +309,7 @@ impl App {
             last_tick: None,
             quit_armed: None,
             last_key: None,
-            fast_text: 0,
+            paste_guard: field::PasteGuard::default(),
             typed: None,
             held: None,
             loops: loops::Loops::default(),
@@ -432,7 +431,10 @@ impl App {
         if self.dialog_key(key, at, burst, fx) {
             return;
         }
-        if self.file_key(key, at, burst, fx) || (!burst && self.handle_find_key(key)) {
+        if self.field_guard(key, at, burst, fx)
+            || self.file_key(key, burst, fx)
+            || (!burst && self.handle_find_key(key))
+        {
             return;
         }
         if key.code != KeyCode::Esc {

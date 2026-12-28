@@ -106,6 +106,11 @@ impl Reader {
         read_pass(&mut self.alt_codes, now, async || next_record(events).await).await
     }
 
+    pub(super) async fn next_line_pass(&mut self) -> Option<Pass> {
+        let events = &mut self.events;
+        read_line_pass(&mut self.alt_codes, now, async || next_record(events).await).await
+    }
+
     /// Only after the pass has won select: cancelling a wait must not drop Enter.
     pub(super) async fn prepare_pass(
         &mut self,
@@ -296,6 +301,18 @@ impl Pass {
         *focused = self.focus.take().or(*focused);
         self.error.take().map_or(Ok(None), Err)
     }
+}
+
+/// Line mode waits for a continuation on every separate Enter.
+async fn read_line_pass(
+    codes: &mut AltCodes,
+    clock: impl Fn() -> Instant,
+    mut next: impl AsyncFnMut() -> Option<Record>,
+) -> Option<Pass> {
+    let mut records = async || next().await.map(super::line::line_ending);
+    let mut pass = read_pass(codes, clock, &mut records).await?;
+    pass.prepare(codes, true, records).await;
+    Some(pass)
 }
 
 /// Only the first event can suspend the task. Poll the rest with this task's waker:

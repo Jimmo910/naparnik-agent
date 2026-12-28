@@ -5,7 +5,8 @@ the `pyte` terminal emulator (which answers cursor position queries, `ESC[6n`, a
 Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which starts the scripted
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
-     "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" | "field"}
+     "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
+     "line-lf" | "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -27,12 +28,13 @@ Scenarios:
   (the Rust test checks the bytes the server got).
 - scroll, scroll-sigterm: `/help` fills a small screen; the wheel and the keys scroll it and leave
   the input field alone; a drag over a row copies it; `/mouse` switches the mouse reporting off and
-  on, the second time typed while the program is stopped for 0.5 s, as on a loaded machine; Ctrl+D or
-  SIGTERM ends with the mouse reporting off before the main screen is back.
-- line-queue: the line dialogue (`TERM=dumb`): a line typed while the answer streams and one pasted at
-  the approval question wait for the model; the `y` that ends the paste and is sent with the next
-  Enter does not answer the question, a typed one does.
+  on. After a 0.5 s stop the command waits in the field for confirmation. Ctrl+D or SIGTERM
+  ends with the mouse reporting off before the main screen is back.
+- line-queue: lines typed while the answer streams and at the approval question wait for
+  the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
+- line-lf: sendline-style writes and separate line feeds in the line dialogue.
+- line-interrupt: Ctrl+D ends input, then Ctrl+C interrupts the active turn.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
   terminal in raw mode, the screen is drawn again with its text and the terminal is in cooked mode
@@ -65,10 +67,8 @@ ALT_ENTER = b"\x1b[?1049h"
 ALT_LEAVE = b"\x1b[?1049l"
 INPUT_HINT = "Сообщение (/ команды, @ файлы)"
 STATUS_BAR_MARKS = ("✓ доверенный", "✗ недоверенный")
-# Gap between typed keys: well above the paste-burst threshold of the input (8 ms).
+# Gap between typed keys.
 KEY_GAP = 0.03
-# A command typed during a stall can be read in one pass. Give Enter more than 50 ms
-# once the field shows the whole command, even with another redraw in between.
 SUBMIT_GAP = 0.1
 # The tool line of the approval in the `turn` scenario and its spinner (braille frames).
 APPROVAL_TOOL_LINE = "run_command echo smoke-ok"
@@ -295,7 +295,9 @@ class Tui:
     def enter(self, gap=KEY_GAP):
         """Enter after the caller has seen on screen what the preceding key did."""
         self.pump(gap)
+        entered = time.monotonic()
         self.keys(b"\r")
+        return entered
 
     def resize(self, rows, cols):
         self.screen.resize(rows, cols)
@@ -368,6 +370,8 @@ class Tui:
     def kill(self):
         if self.status is None:
             os.kill(self.pid, 9)
+            # Release the terminal before waiting for the child to finish closing its end.
+            os.close(self.master)
             os.waitpid(self.pid, 0)
 
 
@@ -579,9 +583,12 @@ def select_a_row(tui):
 def command(tui, text):
     """Types `text` into the empty input field and sends it once the field shows all of it."""
     tui.wait_field(INPUT_HINT)
+    started = time.monotonic()
     tui.type(text)
+    typed = time.monotonic()
     tui.wait_field(text)
-    tui.enter(SUBMIT_GAP)
+    entered = tui.enter(SUBMIT_GAP)
+    tui.log(f"{len(text)} keys in {typed - started:.3f}s, one Enter at {entered - started:.3f}s")
 
 
 def check_trust_mouse(tui):
@@ -593,6 +600,7 @@ def check_trust_mouse(tui):
 
 
 def scroll(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     tui = Tui(cfg, 80, 16)
     try:
         tui.wait_for("Продолжить без доверия", 12)
@@ -630,12 +638,19 @@ def scroll(cfg):
         command(tui, "/mouse")
         check(tui.wait_until(lambda: not mouse_on(tui), 10),
               f"/mouse left the reporting on: {modes(tui)}")
-        # Stopped with an empty field, for longer than the whole command takes to type.
         tui.wait_field(INPUT_HINT)
+        before = modes(tui)
         tui.stall(0.5)
         command(tui, "/mouse")
+        tui.wait_for("Проверьте команду", 5)
+        tui.pump(0.65)
+        check(tui.field() == "/mouse", "expected /mouse to stay in the field")
+        check(modes(tui) == before, "mouse reporting changed before confirmation")
+        tui.enter()
         check(tui.wait_until(lambda: "1000" in mouse_on(tui), 10),
               f"/mouse did not switch the reporting on: {modes(tui)}")
+        tui.wait_field(INPUT_HINT)
+        tui.log(f"{cfg['scenario']}: /mouse confirmed, reporting on")
         if cfg["scenario"] == "scroll-sigterm":
             os.kill(tui.pid, signal.SIGTERM)
         else:
@@ -669,17 +684,18 @@ def mouse_off(cfg):
         raise
 
 
-def paste_with_y(tui, line, taken):
-    """Pastes `line` and `y` without a line break after it at an open question of the line dialogue,
-    then presses Enter: the `y` must not answer. `taken`: what shows that `line` was read."""
+def paste_with_y(tui):
+    """The whole paste stays in the field. Even a confirmed paste cannot answer."""
     # An answer right after the question would not count anyway.
     tui.pump(0.8)
-    tui.keys(f"{line}\ry".encode())
-    if taken:
-        tui.wait_for(taken, 5)
+    tui.keys(b"pasted line\ry")
     tui.pump(0.8)
     tui.enter()
-    tui.wait_for("мог быть концом вставки", 5)
+    tui.wait_for("Проверьте текст", 5)
+    check("в очереди: pasted line" not in tui.text(), "pasted message entered the queue")
+    tui.pump(0.8)
+    tui.enter()
+    tui.wait_for("Наберите ответ вручную", 5)
     tui.pump(0.8)
 
 
@@ -688,11 +704,83 @@ def line_trust(cfg):
     tui = Tui(cfg, 100, 40)
     try:
         tui.wait_for("[q] Выйти", 20)
-        paste_with_y(tui, "первая строка", None)
+        paste_with_y(tui)
         tui.type("n\r")
         tui.wait_for("/help", 20)
-        tui.type("/quit\r")
+        tui.keys(b"/quit")
+        tui.pump(0.6)
+        tui.enter()
+        tui.pump(0.8)
+        check(tui.status is None, "the first Enter ran /quit")
+        tui.enter()
         code = tui.wait_exit(10)
+        check(code == 0, f"exit code {code}, expected 0")
+        return {"screen": tui.text(), "exit_code": code}
+    except Failure:
+        tui.show("failure")
+        tui.kill()
+        raise
+
+
+def line_lf(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["env"]["TERM"] = "dumb"
+    tui = Tui(cfg, 120, 80)
+
+    def sendline(text, result):
+        hint = "Проверьте текст"
+        before = tui.text().count(hint)
+        tui.keys((text + "\n").encode())
+        tui.pump(0.6)
+        check(tui.status is None and result not in tui.text(), f"early result for {text!r}")
+        check(tui.text().count(hint) == before, "expected the LF in the draft")
+        tui.keys(b"\n")
+        check(tui.wait_until(lambda: tui.text().count(hint) > before, 5), "expected a hint")
+        tui.pump(0.7)
+        check(tui.status is None and result not in tui.text(), f"awaiting confirmation of {text!r}")
+        if text == "y":
+            check(tui.text().count("[q] Выйти: y") == 2, "expected the question with the draft")
+        tui.keys(b"\n")
+
+    try:
+        tui.wait_for("[q] Выйти", 20)
+        tui.pump(0.8)
+        sendline("y", "/help")
+        tui.wait_for("Наберите ответ вручную", 5)
+        tui.pump(0.8)
+        tui.type("n\n")
+        tui.wait_for("/help", 20)
+        sendline("Пример", "Строка принята.")
+        tui.wait_for("Строка принята.", 20)
+        tui.pump(1.0)
+        sendline("/quit", "Неизвестная команда")
+        code = tui.wait_exit(10)
+        check(code == 0, f"exit code {code}, expected 0")
+        check(not tui.raw_mode(), "expected cooked mode after /quit")
+        return {"exit_code": code}
+    except Failure:
+        tui.show("failure")
+        tui.kill()
+        raise
+
+
+def line_interrupt(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["env"]["TERM"] = "dumb"
+    tui = Tui(cfg, 100, 40)
+    try:
+        tui.wait_for("[q] Выйти", 20)
+        tui.pump(0.8)
+        tui.type("n\r")
+        tui.wait_for("/help", 20)
+        tui.type("Проверь сборку\r")
+        tui.wait_for("Идёт проверка.", 20)
+        check(tui.raw_mode(), "expected raw input during the turn")
+        tui.keys(b"\x04")
+        check(tui.wait_until(lambda: not tui.raw_mode(), 5), "expected cooked mode after Ctrl+D")
+        check(tui.status is None, "turn ended before Ctrl+C")
+        tui.keys(b"\x03")
+        code = tui.wait_exit(5)
         check(code == 0, f"exit code {code}, expected 0")
         return {"screen": tui.text(), "exit_code": code}
     except Failure:
@@ -714,7 +802,9 @@ def line_queue(cfg):
         tui.type("только без тестов\r")
         tui.wait_for("в очереди: только без тестов", 5)
         tui.wait_for("Разрешить?", 20)
-        paste_with_y(tui, "и коротко ответь", "в очереди: и коротко ответь")
+        tui.type("и коротко ответь\r")
+        tui.wait_for("в очереди: и коротко ответь", 5)
+        paste_with_y(tui)
         tui.type("y\r")
         tui.wait_for("передано модели: и коротко ответь", 20)
         tui.wait_for("Учтено.", 20)
@@ -798,7 +888,7 @@ def main():
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
-                 "field": field}
+                 "line-lf": line_lf, "line-interrupt": line_interrupt, "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
     except Failure as e:

@@ -6,7 +6,6 @@ use ratatui::style::Style;
 use super::super::ANSWER_DELAY;
 use super::super::lines::question_lines;
 use super::*;
-use crate::input::PasteKind;
 
 pub(super) struct Question {
     body: String,
@@ -97,41 +96,6 @@ impl Question {
 }
 
 impl App {
-    pub(in crate::app) fn pasted_file_command(
-        &mut self,
-        key: KeyEvent,
-        at: Instant,
-        previous: Option<(String, Instant)>,
-        fx: &mut Vec<AppEffect>,
-    ) -> bool {
-        if !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
-            return false;
-        }
-        let Some(kind) = self.input.pasted_command() else {
-            return false;
-        };
-        let line = self.input.expanded_text();
-        let selected = self.input.command_completion().unwrap_or(&line);
-        if !matches!(self.parse(selected), Some(Command::Files(_))) {
-            return false;
-        }
-        let hint = if kind == PasteKind::Burst && !line.contains('\n') {
-            if key.code == KeyCode::Enter {
-                if previous.is_some_and(|(command, shown)| {
-                    command == line && at.saturating_duration_since(shown) >= ANSWER_DELAY
-                }) {
-                    return false;
-                }
-                self.files.retry_command = Some((line, at));
-            }
-            text::FILE_RETRY
-        } else {
-            text::FILE_TYPED
-        };
-        self.note(hint, self.theme.warning(), fx);
-        true
-    }
-
     /// Enter reaches here only after the same quiet interval as the trust dialog.
     pub(in crate::app) fn file_window(
         &mut self,
@@ -171,6 +135,9 @@ impl App {
             self.files.adding_paste = Some(pasted);
         } else {
             self.input.paste(&pasted);
+            if files::bare_path(&pasted, &self.workmate.catalog) {
+                self.files.kept_path = Some(pasted);
+            }
         }
     }
 }

@@ -323,8 +323,11 @@ fn phrases_about_agents_reach_the_server_typed_pasted_and_recalled() {
 /// The wheel and the keys scroll the dialogue, not the input history, and the mouse reporting is
 /// switched off again on a normal exit and on SIGTERM. Nothing of it needs the server.
 #[test]
-#[ignore = "needs python3 with pyte (NAPARNIK_PTY_PYTHON); run by scripts/pty-smoke.sh"]
+#[ignore = "CI only, needs python3 with pyte"]
 fn the_wheel_scrolls_and_the_mouse_reporting_ends_with_the_program() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
     for scenario in ["scroll", "scroll-sigterm"] {
         let sb = Sandbox::new();
         let server = MockServer::start();
@@ -354,6 +357,74 @@ fn the_end_of_a_paste_does_not_trust_the_project_in_the_line_dialogue() {
     sb.drive(&server, "line-trust");
     server.verify();
     assert!(server.received().is_empty());
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn line_feeds_at_a_question_a_message_and_a_command() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&p("/conversations")).respond(MockResponse::json(
+            200,
+            &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
+        )),
+    );
+    let reply = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Строка принята.")
+        .assistant_final("a1", "u1", "Строка принята.", &[], "stop", None);
+    server.expect_request(
+        Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
+            .json_body_contains(json!({"role": "user", "parent_uuid": null}))
+            .respond(MockResponse::sse(reply.into_bytes())),
+    );
+    expect_status_budget(&server, 1);
+    sb.drive(&server, "line-lf");
+    server.verify();
+    let requests = server.received();
+    let message = requests
+        .iter()
+        .find(|r| r.path.ends_with("/messages"))
+        .unwrap()
+        .json();
+    let content = message["content"].as_str().unwrap();
+    assert!(content.ends_with("</naparnik_env>\n\nПример"));
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn ctrl_c_interrupts_a_turn_after_ctrl_d_in_the_line_dialogue() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&p("/conversations")).respond(MockResponse::json(
+            200,
+            &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
+        )),
+    );
+    let mut stream = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1");
+    let line = "Идёт проверка.\n";
+    for _ in 0..80 {
+        stream = stream.text("a1", line);
+    }
+    let reply = stream.assistant_final("a1", "u1", &line.repeat(80), &[], "stop", None);
+    server.expect_request(
+        Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
+            .respond(slow(&reply.into_bytes(), 120)),
+    );
+    let result = sb.drive(&server, "line-interrupt");
+    server.verify();
+    assert!(result["screen"].as_str().unwrap().contains("Прервано"));
 }
 
 /// The line dialogue at a terminal: what is typed or pasted during a turn reaches the model within

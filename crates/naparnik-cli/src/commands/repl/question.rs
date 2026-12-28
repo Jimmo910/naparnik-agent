@@ -340,7 +340,7 @@ impl Terminal {
     /// A line of free text that answers a question; `/research` is not one.
     async fn read_comment(&mut self, prompt: &str) -> std::io::Result<Read> {
         loop {
-            let read = self.read_line(prompt).await?;
+            let read = self.read_until(prompt, None).await?;
             if !matches!(&read, Read::Line(line) if matches!(naparnik_core::slash::parse(line), Some(naparnik_core::slash::Command::Research(_))))
             {
                 return Ok(read);

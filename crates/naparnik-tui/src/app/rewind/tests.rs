@@ -160,6 +160,8 @@ fn a_message_and_what_goes_back_are_chosen() {
         let held = s.key_after(KeyCode::Enter, Duration::from_millis(30));
         assert_eq!(sent(&held), None);
     }
+    // The last key of a burst can arrive separately.
+    assert_eq!(sent(&s.key(KeyCode::Enter)), None);
     let effects = s.key(KeyCode::Enter);
     let request = sent(&effects).unwrap();
     assert_eq!((request.message, request.files.len()), (1, 1));

@@ -8,11 +8,8 @@ use naparnik_core::protocol::Op;
 use ratatui::text::Line;
 
 use super::{ANSWER_GAP, App, AppEffect, BURST_GAP, DOUBLE_PRESS};
-use crate::input::MIN_BURST_CHARS;
+use crate::input::PasteKind;
 use crate::text;
-
-const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
-const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
 
 /// What the reader knows about the other inputs read together with this one.
 #[derive(Clone, Copy, Default)]
@@ -23,7 +20,27 @@ pub(crate) struct PassContext {
     pub enter_after_edit: bool,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct PasteGuard {
+    /// During a question the first isolated key can still be the end of a burst.
+    dialog_burst: bool,
+    /// In a comment a trailing character can have its own line break.
+    comment_tail: bool,
+    drawing_hint: bool,
+    /// Only another isolated Enter on the same line may confirm the hint.
+    pub(super) retry: Option<(String, Instant)>,
+}
+
 impl App {
+    /// Waiting for more input and drawing the hint must not eat into the delay.
+    pub(crate) fn hint_shown(&mut self, end: Instant) {
+        if std::mem::take(&mut self.paste_guard.drawing_hint)
+            && let Some((_, at)) = &mut self.paste_guard.retry
+        {
+            *at = end;
+        }
+    }
+
     /// Move only the burst and pending-answer clocks forward by the loop's own work.
     /// The next ready input then has no extra gap, even if a tick runs before it.
     pub(crate) fn exclude_input_work(&mut self, work: Duration) {
@@ -44,10 +61,13 @@ impl App {
         at: Option<Instant>,
         fx: &mut Vec<AppEffect>,
     ) {
+        self.paste_guard.retry = None;
         if let Some(at) = at {
             self.last_key = Some(at);
-            self.fast_text = 0;
-            self.send_pending(at, true, fx);
+        }
+        self.held = None;
+        if let Some(approval) = &mut self.approval {
+            approval.pending = None;
         }
         self.paste_noted(text, fx);
     }
@@ -64,7 +84,8 @@ impl App {
 
     /// A second key in the burst cancels a pending answer.
     pub(super) fn key_read(&mut self, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
-        let burst = self.in_key_burst(at);
+        let tail = std::mem::take(&mut self.paste_guard.dialog_burst) && self.dialog_open();
+        let burst = self.in_key_burst(at) || tail;
         self.last_key = Some(at);
         self.input.burst_key(burst);
         self.send_pending(at, burst, fx);
@@ -79,15 +100,31 @@ impl App {
         fx: &mut Vec<AppEffect>,
     ) {
         self.flush_paste();
+        if self.last_key.is_none() {
+            self.input.pace.break_run();
+        }
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() || self.dialog_open() {
+            self.paste_guard.retry = None;
+        }
         let gap = self.last_key.map_or(Duration::MAX, |previous| {
             at.saturating_duration_since(previous)
         });
-        let continuing = self.fast_text >= MIN_BURST_CHARS && gap < PASTE_ENTER_GAP;
+        let continuing = self.input.pace.continuing(at);
         let burst = self.key_read(at, fx);
+        let comment = self.approval.as_ref().is_some_and(|a| a.comment.is_some());
+        let comment_tail = comment && self.paste_guard.comment_tail;
+        self.paste_guard.comment_tail =
+            comment && burst && gap >= ANSWER_GAP && matches!(key.code, KeyCode::Char(_));
+        self.paste_guard.dialog_burst = gap < ANSWER_GAP
+            && self.dialog_open()
+            && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab);
         let burst = match key.code {
             KeyCode::Tab => burst || pass.text_at.is_some(),
+            KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
-            KeyCode::Enter => burst || pass.text_at.is_some() || continuing,
+            KeyCode::Enter => {
+                burst || comment_tail || pass.text_at.is_some() || self.input.pace.together(at)
+            }
             _ => burst,
         };
         let before = self.input.text().len();
@@ -98,25 +135,90 @@ impl App {
         } else {
             self.handle_key(key, at, burst, fx);
         }
-        self.fast_text = self.fast_run(key, before, gap, continuing);
+        if self.input.text().len() > before
+            && (matches!(key.code, KeyCode::Char(_))
+                || burst && matches!(key.code, KeyCode::Tab | KeyCode::Enter))
+        {
+            let count = if key.code == KeyCode::Tab {
+                self.input.text().len() - before
+            } else {
+                1
+            };
+            for _ in 0..count {
+                self.input.pace.insert(at, key.code == KeyCode::Enter);
+            }
+        } else if !continuing || (key.code == KeyCode::Tab && !burst) {
+            self.input.pace.break_run();
+        }
     }
 
-    /// Only Enter gets the wider window. After a fast line even a short
-    /// fragment or a newline on its own can continue the paste.
-    fn fast_run(&self, key: KeyEvent, before: usize, gap: Duration, continuing: bool) -> usize {
-        if self.input.looks_pasted() || (continuing && !self.input.is_empty()) {
-            return MIN_BURST_CHARS;
-        }
-        if self.input.text().len() <= before
-            || !matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::Enter)
+    /// Before completion, history, the queue, /find or any command-specific handling.
+    /// A newline read with text belongs to the field. It never arms a confirmation.
+    pub(super) fn field_guard(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        burst: bool,
+        fx: &mut Vec<AppEffect>,
+    ) -> bool {
+        use naparnik_core::slash::Command;
+
+        if burst || !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Enter | KeyCode::Tab)
         {
-            return 0;
+            self.paste_guard.retry = None;
+            return false;
         }
-        if gap <= FAST_CHAR_GAP {
-            self.fast_text + 1
+        if self.input.selecting_path() {
+            return false;
+        }
+        let line = self.input.expanded_text();
+        if key.code == KeyCode::Enter && self.path_enter(&line, fx) {
+            return true;
+        }
+        if self.input.pasted_command() == Some(PasteKind::Marked)
+            && matches!(
+                self.parse(self.input.command_completion().unwrap_or(&line)),
+                Some(Command::Files(_))
+            )
+        {
+            self.note(text::FILE_TYPED, self.theme.warning(), fx);
+            return true;
+        }
+        let command = line.trim_start().starts_with('/') || line.starts_with('!');
+        if key.code == KeyCode::Tab
+            || line.trim().is_empty()
+            || !self.input.pace.needs_confirmation(command)
+        {
+            return false;
+        }
+        let hint = if command {
+            text::COMMAND_RETRY
         } else {
-            1
+            text::MESSAGE_RETRY
+        };
+        self.confirm_input(line, at, hint, fx)
+    }
+
+    fn confirm_input(
+        &mut self,
+        line: String,
+        at: Instant,
+        hint: &str,
+        fx: &mut Vec<AppEffect>,
+    ) -> bool {
+        if let Some((old, shown)) = &self.paste_guard.retry
+            && old == &line
+        {
+            if at.saturating_duration_since(*shown) < super::ANSWER_DELAY {
+                return true;
+            }
+            self.paste_guard.retry = None;
+            return false;
         }
+        self.paste_guard.retry = Some((line, at));
+        self.paste_guard.drawing_hint = true;
+        self.note(hint, self.theme.warning(), fx);
+        true
     }
 
     /// Ctrl+C: interrupts a turn (a second press within [`DOUBLE_PRESS`] while the turn still

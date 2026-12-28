@@ -51,6 +51,7 @@ mod editor;
 mod files;
 mod history;
 mod layout;
+mod pace;
 mod paste;
 mod render;
 mod search;
@@ -69,7 +70,7 @@ use history::History;
 use search::Search;
 
 pub(crate) use editor::{PasteKind, clean};
-pub(crate) use paste::MIN_BURST_CHARS;
+pub(crate) use pace::Pace;
 
 pub use complete::CommandInfo;
 pub use control::normalize as normalize_control;
@@ -131,6 +132,10 @@ pub struct InputState {
     search: Option<Search>,
     /// The cursor and the length of the text where the typing not yet checked for a paste began.
     burst: Option<(usize, usize)>,
+    pub(crate) pace: Pace,
+    /// Started with a slash typed into an empty field. History, the editor,
+    /// restored messages and model events do not start file inspections.
+    pub(crate) direct_path: bool,
     /// Big pastes so far, for their numbers.
     pastes: u32,
     /// [`Self::take_typed`].
@@ -176,12 +181,22 @@ impl InputState {
         Some(&popup.items.get(popup.selected)?.replacement)
     }
 
+    pub(crate) fn selecting_path(&self) -> bool {
+        !self.editor.text().starts_with("/attach ")
+            && self
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.kind != Kind::Command && !p.items.is_empty())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.editor.text().is_empty()
     }
 
     /// Empties the field (e.g. Ctrl+C on an idle app with text); history browsing stops.
     pub fn clear(&mut self) {
+        self.direct_path = false;
+        self.pace = Pace::default();
         self.search = None;
         self.burst = None;
         self.editor.clear();
@@ -205,6 +220,8 @@ impl InputState {
     }
 
     fn change_text(&mut self, change: impl FnOnce(&mut Editor)) {
+        self.direct_path = false;
+        self.pace = Pace::default();
         self.search = None;
         self.burst = None;
         change(&mut self.editor);
@@ -283,6 +300,8 @@ impl InputState {
 
     /// Inserts pasted text at the cursor. A paste never sends, whatever it contains.
     pub fn paste(&mut self, text: &str) {
+        self.pace.break_run();
+        self.direct_path = false;
         if self.search.is_some() {
             return self.extend_query(text);
         }
@@ -436,6 +455,10 @@ impl InputState {
     }
 
     fn insert(&mut self, text: &str) {
+        if self.is_empty() {
+            self.direct_path = text == "/";
+            self.pace = Pace::default();
+        }
         self.burst
             .get_or_insert((self.editor.cursor(), self.editor.text().len()));
         self.editor.insert(text);
@@ -498,6 +521,8 @@ impl InputState {
             self.history.newer()
         };
         if let Some(field) = recalled {
+            self.direct_path = false;
+            self.pace = Pace::default();
             self.editor = field;
             self.burst = None;
             self.preferred_col = None;

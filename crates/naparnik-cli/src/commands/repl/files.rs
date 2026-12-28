@@ -1,4 +1,4 @@
-//! The line dialog has no key events. Require a fresh code on a terminal:
+//! Require a fresh code on a terminal:
 //! neither a pipe, typeahead, a marked paste nor a generic "yes" is an answer.
 
 use std::io::{self, IsTerminal as _, Write as _};
@@ -32,10 +32,14 @@ pub(in crate::commands) async fn attachments(
                 anyhow::bail!(text::TERMINAL);
             }
             let question = consent.advance_question();
+            let signal = crate::signals::terminated();
             let mut term = Terminal::new()?;
             let mut eof = false;
             let mut prompts = FilePrompts::new(&mut term, &mut eof);
-            let allowed = prompts.choice(question.text(), false).await?;
+            let allowed = tokio::select! {
+                result = prompts.choice(question.text(), false) => result?,
+                _ = signal => return Ok(crate::errors::EXIT_INTERRUPTED),
+            };
             term.lines.check()?;
             if !allowed {
                 eprintln!("{}", text::UNCHANGED);
@@ -47,15 +51,6 @@ pub(in crate::commands) async fn attachments(
     };
     println!("{message}");
     Ok(EXIT_OK)
-}
-
-struct PasteGuard;
-
-impl Drop for PasteGuard {
-    fn drop(&mut self) {
-        let _ = std::io::stdout().write_all(b"\x1b[?2004l");
-        let _ = std::io::stdout().flush();
-    }
 }
 
 struct FilePrompts<'a> {
@@ -120,7 +115,6 @@ impl<'a> FilePrompts<'a> {
         let id = new_session_id();
         let code = &id[id.len() - 4..];
         let prompt = text::confirm(question, code);
-        let _paste = PasteGuard;
         let read = self
             .term
             .ask_with_code(&prompt, buffered.then_some(code))
@@ -154,13 +148,12 @@ impl Repl {
         let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
         if command == FileCommand::Pick {
             let prompt = format!("{} > ", files::text::ASK_PATH);
-            let read = prompts.term.read_line(&prompt).await?;
+            let read = prompts.term.read_until(&prompt, None).await?;
             let Some(path) = prompts.line(read) else {
                 return Ok(());
             };
             command = FileCommand::attach(&path);
         }
-        // A line terminal cannot distinguish a typed /attach from a multiline paste.
         // Confirm the selection before opening the file, even with saved storage consent.
         if prompts.term.lines.drop_typeahead {
             let question = match &command {
@@ -206,6 +199,9 @@ impl Repl {
     /// Only an input from the main prompt takes the current draft, never loop
     /// tasks, queued messages or a slash command's expansion.
     pub(super) async fn file_input(&mut self, input: &str) -> anyhow::Result<bool> {
+        if self.path_hint(input) {
+            return Ok(true);
+        }
         let command = parse_with(input, &self.session.workmate);
         if matches!(command, Some(Command::New)) {
             self.session.uploads.lock().await.clear();
@@ -258,6 +254,9 @@ impl Repl {
     }
 
     pub(super) fn file_in_turn(&mut self, input: &str) -> bool {
+        if self.path_hint(input) {
+            return true;
+        }
         if input == "\x1b" {
             if self.session.handle.sending_attachments() {
                 let _ = self.session.handle.ops.send(Op::Interrupt);
@@ -280,6 +279,14 @@ impl Repl {
             return true;
         }
         false
+    }
+
+    fn path_hint(&self, input: &str) -> bool {
+        if !files::bare_path(input, &self.session.workmate) {
+            return false;
+        }
+        eprintln!("{}", files::text::PATH_HINT);
+        true
     }
 
     pub(super) async fn file_event(

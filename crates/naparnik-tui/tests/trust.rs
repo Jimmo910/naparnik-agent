@@ -125,6 +125,8 @@ fn a_paste_that_begins_with_a_line_break_does_not_trust() {
     ui.at += Duration::from_secs(1);
     let fx = ui.app.handle(AppInput::Tick(ui.at));
     assert!(requests(&fx).is_empty() && ui.sees("› Да, доверять"));
+    assert!(requests(&ui.key(KeyCode::Enter)).is_empty());
+    assert!(ui.sees("› Да, доверять"));
     assert_eq!(
         requests(&ui.key(KeyCode::Enter)),
         [&HostRequest::TrustAnswer(true)]

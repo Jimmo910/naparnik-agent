@@ -7,6 +7,8 @@ use super::*;
 use crate::app::{App, AppEffect, AppOptions, BURST_GAP};
 use crate::terminal::InputWork;
 
+mod pace;
+
 fn app() -> App {
     App::new(AppOptions {
         width: 80,
@@ -200,6 +202,224 @@ fn enter_with_text_on_either_side_never_submits_even_a_command() {
 }
 
 #[test]
+fn line_dialog_keeps_a_paste_together_until_a_separate_enter() {
+    use crate::terminal::line::{Editor, Input};
+
+    let at = Instant::now();
+    for line in ["/exit", "!x", "/mode plan", "message", "four"] {
+        for ms in [0, 10, 60, 500, 600] {
+            for breaks in ["\n", "\n\n"] {
+                let mut field = Editor::default();
+                let end = at + Duration::from_millis(ms);
+                let mut output = Vec::new();
+                let mut read = |mut batch: Pass| {
+                    let mut actions = Vec::new();
+                    while let Some(key) = batch.next_input(&mut None).unwrap() {
+                        if let Some(action) =
+                            field.handle(key, batch.context, "> ", &mut output).unwrap()
+                        {
+                            actions.push(action);
+                        }
+                    }
+                    actions
+                };
+                if ms == 0 {
+                    assert!(read(pass(at, keys(&format!("{line}{breaks}")))).is_empty());
+                } else {
+                    assert!(read(pass(at, keys(line))).is_empty());
+                    assert!(read(pass(end, keys(breaks))).is_empty());
+                }
+                let mut submitted = read(pass(end + crate::app::ANSWER_DELAY, keys("\n")));
+                if submitted.is_empty() {
+                    submitted = read(pass(end + crate::app::ANSWER_DELAY * 2, keys("\n")));
+                }
+                assert!(
+                    matches!(
+                        &submitted[..],
+                        [Input::Submit(value)] if value.pasted && value.text.trim_end() == line
+                    ),
+                    "{line}, {ms} ms"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn line_dialog_distinguishes_fast_typing_and_a_marked_paste() {
+    use crate::terminal::line::{Editor, Input};
+
+    let mut at = Instant::now();
+    for line in ["/quit", "!x", "y"] {
+        let mut field = Editor::default();
+        let mut press = |event, time| {
+            let mut batch = pass(time, [event]);
+            let input = batch.next_input(&mut None).unwrap().unwrap();
+            field
+                .handle(input, batch.context, "> ", &mut Vec::new())
+                .unwrap()
+        };
+        let gap = Duration::from_millis(60);
+        for event in keys(line) {
+            at += gap;
+            assert!(press(event, at).is_none());
+        }
+        at += gap;
+        assert!(matches!(press(key(KeyCode::Enter), at),
+            Some(Input::Submit(value)) if !value.pasted && value.text == line));
+        at += gap;
+        assert!(press(TermEvent::Paste(format!("{line}\r\n")), at).is_none());
+        at += gap;
+        assert!(matches!(press(key(KeyCode::Enter), at),
+            Some(Input::Submit(value)) if value.pasted && value.text.trim_end() == line));
+    }
+}
+
+#[test]
+fn a_stall_inside_a_command_does_not_erase_the_first_fast_pair() {
+    let at = Instant::now();
+    let delay = crate::app::ANSWER_DELAY;
+    for ms in [10, 60, 500, 600] {
+        let mut app = app();
+        let rest = at + Duration::from_millis(ms);
+        let end = rest + Duration::from_millis(60);
+        for (time, piece) in [(at, "/ex"), (rest, "i"), (end, "t")] {
+            app.handle(AppInput::Tick(time));
+            assert!(apply(&mut app, pass(time, keys(piece))).is_empty());
+        }
+        let hint = apply(&mut app, pass(end + delay, keys("\n")));
+        assert!(format!("{hint:?}").contains("Enter"));
+        assert_eq!(app.input.text(), "/exit");
+        assert!(apply(&mut app, pass(end + delay * 2, keys("\n"))).contains(&AppEffect::Quit));
+    }
+}
+
+#[test]
+fn the_line_dialog_counts_from_the_first_hint_and_clears_on_interrupt() {
+    use crate::terminal::line::{Editor, Input};
+
+    let mut time = Instant::now();
+    let mut field = Editor::default();
+    let mut read = |event, gap| {
+        time += Duration::from_millis(gap);
+        let mut batch = pass(time, [event]);
+        let input = batch.next_input(&mut None).unwrap().unwrap();
+        field
+            .handle(input, batch.context, "> ", &mut Vec::new())
+            .unwrap()
+    };
+    for event in keys("!x") {
+        assert!(read(event, 10).is_none());
+    }
+    for ms in [600, 10, 60, 389] {
+        assert!(read(key(KeyCode::Enter), ms).is_none());
+    }
+    assert!(matches!(read(key(KeyCode::Enter), 41),
+        Some(Input::Submit(value)) if value.text == "!x" && value.pasted));
+    assert!(read(TermEvent::Paste("/exit".into()), 600).is_none());
+    let cancel = TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(matches!(read(cancel, 60), Some(Input::Interrupt)));
+    assert!(matches!(read(key(KeyCode::Enter), 60),
+        Some(Input::Submit(value)) if value.text.is_empty() && !value.pasted));
+}
+
+#[test]
+fn a_stall_cannot_submit_a_command_or_choose_its_completion() {
+    let at = Instant::now();
+    for line in ["/exit", "/ex", "!x", "!echo x", " /exit", "/mode plan"] {
+        for ms in [0, 10, 60, 500, 600] {
+            for breaks in ["\n", "\n\n"] {
+                let mut app = app();
+                let end = at + Duration::from_millis(ms);
+                assert!(apply(&mut app, pass(at, keys(line))).is_empty());
+                app.handle(AppInput::Tick(end));
+                let fx = apply(&mut app, pass(end, keys(breaks)));
+                assert!(app.input.text().starts_with(line), "{line} {ms}: {fx:?}");
+                assert!(app.input.history().is_empty());
+                assert!(!fx.iter().any(|e| matches!(
+                    e,
+                    AppEffect::SendOp(_) | AppEffect::Quit | AppEffect::Host(_)
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_enter_in_the_same_read_as_text_never_arms_the_next_one() {
+    let at = Instant::now();
+    for line in ["/exit", "!x", "/"] {
+        for ms in [10, 60, 500, 600] {
+            let mut app = app();
+            assert!(apply(&mut app, pass(at, keys(&format!("{line}\n")))).is_empty());
+            let next = at + Duration::from_millis(ms);
+            let fx = apply(&mut app, pass(next, keys("\n")));
+            assert!(app.input.text().starts_with(line), "{line}: {fx:?}");
+            assert!(app.input.history().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_split_command_waits_from_the_first_hint() {
+    let at = Instant::now();
+    let delay = crate::app::ANSWER_DELAY;
+    for (line, effect) in [
+        ("/exit", AppEffect::Quit),
+        (
+            "!x",
+            AppEffect::SendOp(Op::UserCommand {
+                command: "x".into(),
+            }),
+        ),
+    ] {
+        for char_ms in [0, 10, 25, 60] {
+            let mut app = app();
+            let mut time = at;
+            for c in line.chars() {
+                time += Duration::from_millis(char_ms);
+                app.handle(AppInput::Tick(time));
+                assert!(apply(&mut app, pass(time, keys(&c.to_string()))).is_empty());
+            }
+            time += Duration::from_millis(60);
+            let fx = apply(&mut app, pass(time, keys("\n")));
+            if char_ms == 60 {
+                assert!(fx.contains(&effect), "{line}: {fx:?}");
+                continue;
+            }
+            assert!(format!("{fx:?}").contains("Enter"));
+            InputWork::default().finish_frame(&mut app, Some(time), time, time);
+            for gap in [1, 10, 60, 450, 499] {
+                let early = time + Duration::from_millis(gap);
+                let fx = apply(&mut app, pass(early, keys("\n")));
+                InputWork::default().finish_frame(&mut app, Some(early), early, early);
+                assert_eq!(app.input.text(), line, "{gap}: {fx:?}");
+            }
+            let fx = apply(&mut app, pass(time + delay, keys("\n")));
+            assert!(fx.contains(&effect), "{line}: {fx:?}");
+        }
+    }
+}
+
+#[test]
+fn confirmation_waits_for_the_hint_to_be_drawn() {
+    let at = Instant::now();
+    let mut app = app();
+    let enter = at + Duration::from_millis(60);
+    let draw = enter + Duration::from_millis(90);
+    assert!(apply(&mut app, pass(at, keys("/exit"))).is_empty());
+    assert!(format!("{:?}", apply(&mut app, pass(enter, keys("\n")))).contains("Enter"));
+    let prepared = enter + Duration::from_millis(30);
+    InputWork::default().finish_frame(&mut app, Some(prepared), enter, draw);
+    let early = draw + crate::app::ANSWER_DELAY - Duration::from_millis(1);
+    assert!(!apply(&mut app, pass(early, keys("\n"))).contains(&AppEffect::Quit));
+    assert!(
+        apply(&mut app, pass(early + crate::app::ANSWER_DELAY, keys("\n")))
+            .contains(&AppEffect::Quit)
+    );
+}
+
+#[test]
 fn a_paste_split_after_the_first_newline_keeps_all_three_lines() {
     let at = Instant::now();
     for ms in [0, 8, 20, 49, 50, 200] {
@@ -375,7 +595,13 @@ fn busy_engine_frames_cannot_hide_a_second_of_typing_pause() {
             let end = at + step * frame;
             work.finish_frame(&mut app, None, end - step, end);
         }
-        let fx = apply(&mut app, pass(at + step * 50, keys("\n")));
+        let mut end = at + step * 50;
+        if text != "x" {
+            let fx = apply(&mut app, pass(end, keys("\n")));
+            assert!(format!("{fx:?}").contains("Enter"));
+            end += crate::app::ANSWER_DELAY;
+        }
+        let fx = apply(&mut app, pass(end, keys("\n")));
         assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
     }
 }
@@ -384,7 +610,7 @@ fn busy_engine_frames_cannot_hide_a_second_of_typing_pause() {
 fn only_the_first_intervening_frame_counts_and_never_its_wait() {
     let at = Instant::now();
     let step = Duration::from_millis(20);
-    for (frames, idle, send) in [(1, 0, false), (2, 0, true), (1, 8, true)] {
+    for (frames, idle, send) in [(1, 0, false), (2, 6, true), (1, 26, true)] {
         let mut app = app();
         let mut work = InputWork::default();
         assert!(apply(&mut app, pass(at, keys("x"))).is_empty());
@@ -406,7 +632,9 @@ fn a_stalled_frame_cannot_hide_a_second_enter_after_a_line_break() {
     assert!(apply(&mut app, pass(at, keys("plain\n"))).is_empty());
     let later = at + Duration::from_secs(1);
     InputWork::default().finish_frame(&mut app, Some(at), at, later);
-    let fx = apply(&mut app, pass(later, keys("\n")));
+    let hint = apply(&mut app, pass(later, keys("\n")));
+    assert!(format!("{hint:?}").contains("Enter"));
+    let fx = apply(&mut app, pass(later + crate::app::ANSWER_DELAY, keys("\n")));
     assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
         text: "plain\n".into()
     })));
@@ -508,7 +736,12 @@ fn a_second_enter_after_a_pause_sends_the_recalled_or_pasted_line() {
             pass(at, keys(text))
         };
         assert!(apply(&mut app, first).is_empty());
-        let later = at + Duration::from_millis(ms);
+        let mut later = at + Duration::from_millis(ms);
+        if text == "plain\n" {
+            let hint = apply(&mut app, pass(later, keys("\n")));
+            assert!(format!("{hint:?}").contains("Enter"));
+            later += crate::app::ANSWER_DELAY;
+        }
         let fx = apply(&mut app, pass(later, keys("\n")));
         assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: text.into() })));
     }
@@ -519,7 +752,11 @@ async fn waiting_for_more_input_neither_sends_a_protected_enter_nor_counts_a_rel
     let at = Instant::now();
     for (text, ms, send) in [("x", 7, false), ("plain", 49, false), ("draft", 200, true)] {
         let mut app = app();
-        assert!(apply(&mut app, pass(at, keys(text))).is_empty());
+        if send {
+            app.input.set_text(text);
+        } else {
+            assert!(apply(&mut app, pass(at, keys(text))).is_empty());
+        }
         let mut codes = AltCodes::of_this_system();
         let mut first = pass(at + Duration::from_millis(ms), keys("\n"));
         let mut release = Some(enter_release());
@@ -555,7 +792,7 @@ fn human_typing_in_separate_passes_submits_on_the_first_enter() {
     }
     let fx = apply(
         &mut app,
-        pass(at + Duration::from_millis(20) + BURST_GAP, keys("\n")),
+        pass(at + Duration::from_millis(20 + 26), keys("\n")),
     );
     assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
         text: "hello".into()

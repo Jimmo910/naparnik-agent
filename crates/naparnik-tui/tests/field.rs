@@ -230,7 +230,12 @@ fn a_paste_typed_as_keys_becomes_a_placeholder_after_a_pause() {
     ui.app
         .handle(AppInput::Tick(ui.at + Duration::from_millis(100)));
     assert_eq!(ui.app.input.text(), "[вставка 1, 40 строк]");
-    let fx = ui.key(KeyCode::Enter);
+    assert!(ops(&ui.key(KeyCode::Enter)).is_empty());
+    let fx = ui.key_after(
+        Duration::from_millis(500),
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    );
     assert_eq!(ops(&fx), [Op::UserInput { text: lines }]);
 }
 

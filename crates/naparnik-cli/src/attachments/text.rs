@@ -42,7 +42,7 @@ pub(crate) const TERMINAL: &str = "Подтвердить выбор можно 
 pub(crate) const CLIPBOARD: &str = "Прикрепить картинку из буфера обмена?";
 
 pub(crate) fn confirm(question: &str, code: &str) -> String {
-    format!("\x1b[?2004h{question}\nРазрешить — наберите {code}. Отмена — Enter > ")
+    format!("{question}\nРазрешить — наберите {code}. Отмена — Enter > ")
 }
 
 pub(crate) fn shot(n: usize) -> String {

@@ -1,0 +1,57 @@
+//! Timing of inserted characters, shared by the full-screen and line editors.
+use std::time::{Duration, Instant};
+
+use super::paste::MIN_BURST_CHARS;
+
+const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
+const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Default)]
+pub(crate) struct Pace {
+    last: Option<Instant>,
+    run: usize,
+    inserted: usize,
+    fast: usize,
+    burst: bool,
+}
+
+impl Pace {
+    pub(crate) fn break_run(&mut self) {
+        self.after_paste(None);
+    }
+
+    pub(crate) fn after_paste(&mut self, at: Option<Instant>) {
+        self.last = at;
+        self.run = 0;
+    }
+
+    fn gap(&self, at: Instant) -> Duration {
+        self.last
+            .map_or(Duration::MAX, |prev| at.saturating_duration_since(prev))
+    }
+
+    pub(crate) fn continuing(&self, at: Instant) -> bool {
+        self.run >= MIN_BURST_CHARS && self.gap(at) < PASTE_ENTER_GAP
+    }
+
+    pub(crate) fn together(&self, at: Instant) -> bool {
+        self.gap(at) <= FAST_CHAR_GAP || self.continuing(at)
+    }
+
+    /// Use read times. Only the first pair in a run contributes two characters.
+    pub(crate) fn insert(&mut self, at: Instant, joined_enter: bool) {
+        self.inserted += 1;
+        if self.run > 0 && self.gap(at) <= FAST_CHAR_GAP {
+            self.fast += 1 + usize::from(self.run == 1);
+            self.run += 1;
+        } else if !self.continuing(at) {
+            self.run = 1;
+        }
+        self.last = Some(at);
+        self.burst |= joined_enter || self.run >= MIN_BURST_CHARS;
+    }
+
+    pub(crate) fn needs_confirmation(&self, command: bool) -> bool {
+        self.burst || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))
+    }
+}

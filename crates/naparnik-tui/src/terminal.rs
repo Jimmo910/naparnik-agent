@@ -152,6 +152,7 @@ mod events;
 mod geometry;
 mod guard;
 mod keyboard;
+pub mod line;
 mod mouse;
 mod signals;
 mod terminate;
@@ -526,6 +527,9 @@ impl InputWork {
                 .min(std::mem::take(&mut self.remaining))
         };
         app.exclude_input_work(work);
+        if key.is_some() {
+            app.hint_shown(end);
+        }
     }
 }
 

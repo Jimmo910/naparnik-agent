@@ -100,11 +100,27 @@ mod tests {
             );
         }
         for paste in [
+            file.display().to_string(),
+            file.display().to_string().replace(' ', r"\ "),
             format!("'{}'", file.display()),
             format!("file://{}", file.display().to_string().replace(' ', "%20")),
             format!("'{}'", file.display().to_string().replace(' ', r"\ ")),
         ] {
             assert_eq!(offered_name(&paste).as_deref(), Some("photo 1.png"));
+        }
+    }
+
+    #[test]
+    fn a_screenshot_with_a_narrow_space_is_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("v1.2 docs");
+        std::fs::create_dir(&folder).unwrap();
+        let name = "Screenshot 2026-01-01 at 10.32.17\u{202f}AM.png";
+        let file = folder.join(name);
+        std::fs::write(&file, b"").unwrap();
+        let path = file.display().to_string();
+        for paste in [path.replace(' ', r"\ "), path] {
+            assert_eq!(offered_name(&paste).as_deref(), Some(name));
         }
     }
 

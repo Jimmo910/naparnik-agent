@@ -130,7 +130,10 @@ fn a_tab_in_a_pasted_mention_never_takes_the_highlighted_resource() {
     assert!(app.handle(AppInput::Key(tab, at)).is_empty());
     assert_eq!(app.input.text(), "@s    ");
     assert!(!app.input.is_popup_open());
-    assert_eq!(ops(&enter(&mut app)), ["typed: \n", "message: @s    "]);
+    assert_eq!(
+        ops(&confirm_paste(&mut app)),
+        ["typed: \n", "message: @s    "]
+    );
 }
 
 #[test]
@@ -141,8 +144,15 @@ fn a_folded_paste_and_one_typed_as_keys_name_nothing() {
     assert!(app.input.text().starts_with("[вставка 1"));
     assert_eq!(ops(&enter(&mut app))[0], "typed: \n");
     paste_as_keys(&mut app, LOG);
-    let sent = enter(&mut app);
+    let sent = confirm_paste(&mut app);
     assert_eq!(ops(&sent), ["typed: \n", &format!("message: {LOG}")]);
+}
+
+fn confirm_paste(app: &mut App) -> Vec<AppEffect> {
+    let at = Instant::now() + Duration::from_secs(1);
+    let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(ops(&app.handle(AppInput::Key(key, at))).is_empty());
+    app.handle(AppInput::Key(key, at + crate::app::ANSWER_DELAY))
 }
 
 /// Enter after a paste that ends with an offered address sends: the list is only for an `@` the user
@@ -155,7 +165,10 @@ fn a_paste_opens_no_list_and_the_chosen_entry_is_typed() {
     paste(&mut app, text);
     assert_eq!(ops(&enter(&mut app)), ["typed: \n", message.as_str()]);
     paste_as_keys(&mut app, text);
-    assert_eq!(ops(&enter(&mut app)), ["typed: \n", message.as_str()]);
+    assert_eq!(
+        ops(&confirm_paste(&mut app)),
+        ["typed: \n", message.as_str()]
+    );
 
     write(&mut app, "see @mem");
     assert!(ops(&enter(&mut app)).is_empty(), "taken from the list");
