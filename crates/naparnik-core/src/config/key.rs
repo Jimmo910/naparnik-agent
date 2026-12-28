@@ -195,12 +195,20 @@ fn resolve_key_link(path: &Path) -> io::Result<PathBuf> {
     Err(io::ErrorKind::InvalidInput.into())
 }
 
+/// All writers of a target share this file across replacements, including through links.
+fn key_lock(target: &Path) -> io::Result<std::fs::File> {
+    let companion = target.with_added_extension("naparnik-lock");
+    let file = super::persist::open_companion(target, &companion).map_err(io::Error::other)?;
+    super::persist::require_lock(target, || file.try_lock()).map_err(io::Error::other)?;
+    Ok(file)
+}
+
 /// Publish only a complete, synced key. Unlink any leftover from an interrupted save,
 /// then create the staging file exclusively so a link there is never followed.
 pub fn write_key_file(path: &Path, key: &ApiKey) -> io::Result<()> {
     let (target, staging) = key_file_paths(path)?;
     let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    std::fs::create_dir_all(dir)?;
+    let _lock = key_lock(&target)?;
     let name = staging.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     remove_if_present(&staging)?;
     let mut staged = tempfile::Builder::new()
@@ -238,6 +246,21 @@ pub struct KeyRemoval {
 /// Report cleanup separately even if the link could not be resolved.
 pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
     let paths = key_file_paths(path);
+    let _lock = match &paths {
+        Ok((target, _)) => {
+            let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            if !dir.as_os_str().is_empty() && !dir.try_exists()? {
+                // A dangling link may be the only entry. Leave its missing directory alone.
+                return Ok(KeyRemoval {
+                    removed: path.is_symlink() && remove_if_present(path)?,
+                    link_target: (target != path).then(|| target.clone()),
+                    staged: Ok(false),
+                });
+            }
+            Some(key_lock(target)?)
+        }
+        Err(_) => None,
+    };
     // Even a loop is a link we can remove. Resolve a relative fallback from its directory.
     let link_target = std::fs::read_link(path).ok().map(|link| match &paths {
         Ok((target, _)) => target.clone(),
@@ -462,6 +485,49 @@ mod tests {
         assert!(remove_key_file(&path).unwrap());
         assert!(!path.exists());
         assert!(!remove_key_file(&path).unwrap());
+    }
+
+    #[test]
+    fn login_and_logout_wait_for_the_same_lock_before_cleaning_up() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        let staged = path.with_added_extension("naparnik-new");
+        save(&path, "fake-old");
+        save(&staged, "fake-partial");
+        let lock = std::fs::File::create(path.with_added_extension("naparnik-lock")).unwrap();
+        lock.try_lock().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| write_key_file(&path, &ApiKey::parse(KEY).unwrap()));
+            let remover = scope.spawn(|| remove_key_files(&path));
+            assert!(writer.join().unwrap().is_err());
+            assert!(remover.join().unwrap().is_err());
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fake-old");
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "fake-partial");
+        drop(lock);
+        write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
+        assert!(remove_key_file(&path).unwrap());
+    }
+
+    #[test]
+    fn concurrent_logins_each_publish_a_complete_key() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        let keys = ["fake-one", "fake-two", "fake-three", "fake-four"];
+        let start = std::sync::Barrier::new(keys.len());
+        std::thread::scope(|scope| {
+            let (start, path) = (&start, &path);
+            for key in &keys {
+                scope.spawn(move || {
+                    let value = ApiKey::parse(key).unwrap();
+                    start.wait();
+                    write_key_file(path, &value).unwrap();
+                });
+            }
+        });
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(keys.contains(&saved.trim_end()));
+        assert!(!path.with_added_extension("naparnik-new").exists());
     }
 
     #[test]

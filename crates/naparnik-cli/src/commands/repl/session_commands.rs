@@ -9,8 +9,8 @@ use naparnik_core::slash::{self, Command, CopyWhat};
 use naparnik_tui::host::Copied;
 
 use super::Repl;
+use super::switch::{open_for_switch, until_interrupt};
 use crate::clipboard;
-use crate::history;
 use crate::journal_commands::{self, Export};
 use crate::text;
 
@@ -56,7 +56,11 @@ impl Repl {
     /// Switches to a new branch of this session.
     async fn fork(&mut self) -> anyhow::Result<()> {
         let journal = self.session.journal();
-        let forked = match journal_commands::fork(&self.ctx.dirs.data, &journal).await {
+        let forking = journal_commands::fork(&self.ctx.dirs.data, &journal);
+        let Some(result) = until_interrupt(&mut self.term.interrupts, forking).await else {
+            return Ok(());
+        };
+        let forked = match result {
             Ok(forked) => forked,
             Err(e) => {
                 eprintln!("{}: {e}", text::ERROR);
@@ -64,12 +68,8 @@ impl Repl {
             }
         };
         self.retention.protect(&forked.session_id);
-        let locked = match history::open(&forked.path) {
-            Ok(locked) => locked,
-            Err(e) => {
-                eprintln!("{}: {}: {e}", text::ERROR, text::REPL_RESUME_FAILED);
-                return Ok(());
-            }
+        let Some(locked) = open_for_switch(&mut self.term.interrupts, &forked.path).await else {
+            return Ok(());
         };
         println!("{}", forked.note);
         // The branch goes on in the mode this session is in now.

@@ -93,13 +93,18 @@ pub(super) async fn run(mut opening: Opening) {
     let started = tokio::select! {
         // A close already received takes priority even if the start is ready too.
         biased;
-        _ = opening.commands.recv() => {
+        stop = opening.commands.recv() => {
             drop(stay);
             if opening.past.is_some() {
                 let failure = Failure::new(INVALID_REQUEST, text::LOAD_CANCELLED);
                 opening.peer.fail(&opening.request, &failure);
             }
-            return abandon(starting, servers, CLOSE_WAIT).await;
+            let wait = if matches!(stop, Some(Command::Cancel)) {
+                Duration::ZERO
+            } else {
+                CLOSE_WAIT
+            };
+            return abandon(starting, servers, wait).await;
         }
         started = &mut starting => started,
     };
@@ -176,7 +181,9 @@ async fn start(
     let (source, history) = match past {
         None => (Source::New { journal: true }, Vec::new()),
         Some(id) => {
+            // Check for shutdown after disk I/O, before starting any servers.
             let locked = sessions::find(&ctx, id)?;
+            tokio::task::yield_now().await;
             let history = sessions::replay(&locked.journal, &ctx.cwd, sessions::MAX_HISTORY);
             (Source::Resume(Box::new(locked)), history)
         }

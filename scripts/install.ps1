@@ -203,7 +203,11 @@ function Remove-OldCopies([string]$Skip) {
     if (-not (Test-Path -LiteralPath $dir)) { return }
     foreach ($item in Get-ChildItem -LiteralPath $dir -File -Force) {
         if ($item.FullName -ieq $Skip) { continue }
-        if (Test-OldCopy $item) { Remove-OldCopy $item.FullName }
+        if (-not (Test-OldCopy $item)) { continue }
+        if ($item.Name -match $oldPattern) {
+            Write-Host "Установщик удаляет $($item.FullName). Это имя зарезервировано для обновлений. Храните личные копии под другими именами."
+        }
+        Remove-OldCopy $item.FullName
     }
 }
 
@@ -328,21 +332,47 @@ function Show-DowngradeWarning([string]$Before, [string]$After) {
     }
 }
 
-# Serialize the rename and rollback steps for one install directory, including deferred cleanup.
-function Enter-InstallLock {
+function New-InstallMutex {
     $bytes = [Text.Encoding]::UTF8.GetBytes($dir.ToUpperInvariant())
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $id = [BitConverter]::ToString($sha.ComputeHash($bytes)) } finally { $sha.Dispose() }
-    $lock = [Threading.Mutex]::new($false, "Global\naparnik-install-$id")
+    return [Threading.Mutex]::new($false, "Global\naparnik-install-$id")
+}
+
+# Serialize the rename and rollback steps for one install directory, including deferred cleanup.
+function Enter-InstallLock {
+    $lock = $null
     try {
-        if (-not $lock.WaitOne(0)) {
-            $lock.Dispose()
-            Fail "В каталоге $dir уже идёт установка или удаление. Повторите попытку позже."
-        }
-    } catch [Threading.AbandonedMutexException] {
-        # The previous process exited. This thread now owns the mutex.
+        $lock = New-InstallMutex
+        if ($lock.WaitOne(0)) { return $lock }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Threading.AbandonedMutexException]) { return $lock }
+        if ($cause -isnot [UnauthorizedAccessException]) { throw }
     }
-    return $lock
+    if ($lock) { $lock.Dispose() }
+    Fail "В каталоге $dir уже идёт установка или удаление. Повторите попытку позже."
+}
+
+# Only a successful move gives us ownership of a newly created directory.
+function New-InstallDirectory {
+    if ([IO.Directory]::Exists($dir)) { return $false }
+    $pending = Join-Path ([IO.Path]::GetDirectoryName($dir)) ([guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($pending) | Out-Null
+    try {
+        [IO.Directory]::Move($pending, $dir)
+        return $true
+    } catch {
+        Remove-EmptyDirectory $pending
+        if ([IO.Directory]::Exists($dir)) { return $false }
+        throw
+    }
+}
+
+function Remove-EmptyDirectory([string]$Path) {
+    try { [IO.Directory]::Delete($Path, $false) } catch {
+        # Keep a directory that is now in use, along with the original installation error.
+    }
 }
 
 # Whether the program of $Process lies in $Dir itself. Never throws: some processes of the system
@@ -456,6 +486,8 @@ function New-StagedCopy([string]$Path) {
 }
 
 $lock = Enter-InstallLock
+$created = $false
+$installed = $false
 try {
     if (Test-Path -LiteralPath $dest -PathType Container) { Fail "На месте $dest находится каталог." }
     if ($Uninstall) {
@@ -474,7 +506,7 @@ try {
         Fail "не найден $Binary (запустите install.ps1 из распакованного архива или укажите -Binary ФАЙЛ)."
     }
 
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $created = New-InstallDirectory
     $was = $null
     $old = $null
     $exists = Test-Path -LiteralPath $dest
@@ -530,11 +562,13 @@ try {
         if ($old -and -not $was) { Write-Host "Не удалось определить версию naparnik. Прежний файл сохранён в $old." }
     }
     # Only now is there a working replacement for any interrupted update's recovery copy.
+    $installed = $true
     if ($was) { Remove-OldCopy $old }
     Remove-OldCopies $old
     if (-not $NoPath) { Add-ToUserPath $dir }
     if (-not $NoPath) { Show-PathWarning }
 } finally {
+    if ($created -and -not $installed) { Remove-EmptyDirectory $dir }
     $lock.ReleaseMutex()
     $lock.Dispose()
 }

@@ -44,7 +44,9 @@ use crate::signals::Interrupts;
 use crate::text;
 
 pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<u8> {
-    let (mut ctx, journal) = repl::load(cli, args, start)?;
+    let Some((mut ctx, journal)) = repl::load(cli, args, start).await? else {
+        return Ok(EXIT_INTERRUPTED);
+    };
     if !super::onboarding::permit_session(&ctx).await? {
         return Ok(EXIT_OK);
     }

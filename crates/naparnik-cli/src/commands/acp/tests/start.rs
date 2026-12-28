@@ -57,6 +57,28 @@ fn saved_session(place: &Place, load: &Load) -> String {
 }
 
 #[tokio::test]
+async fn an_interrupt_ends_the_server_while_a_load_waits_for_disk() {
+    let place = Place::new();
+    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+    let id = saved_session(&place, &load);
+    let (input, lines) = channel(2);
+    let init = json!({"method":"initialize", "id":1, "params":{"protocolVersion":1}});
+    let params = json!({"cwd":place.project(), "sessionId":id});
+    let open = json!({"method":"session/load", "id":2, "params":params});
+    for mut request in [init, open] {
+        request["jsonrpc"] = json!("2.0");
+        let line = rpc::Line::Text(serde_json::to_vec(&request).unwrap());
+        input.send(line).await.unwrap();
+    }
+    let stop = async { blocked.recv().await.unwrap() };
+    let out = Box::new(std::io::sink());
+    let serving = serve(lines, out, rpc::STALL, load, place.data(), stop);
+    let result = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    release.send(()).unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn closing_during_load_skips_history_and_allows_an_immediate_reload() {
     let place = Place::new();
     let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));

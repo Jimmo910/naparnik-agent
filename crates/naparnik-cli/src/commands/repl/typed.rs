@@ -515,6 +515,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_interrupted_switch_keeps_the_current_session() -> anyhow::Result<()> {
+        use naparnik_core::session::{JournalWriter, SessionMeta};
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(tmp.path()).await?;
+        let before = repl.session.session_id.clone();
+        let meta = SessionMeta::new(
+            repl.ctx.cwd.clone(),
+            repl.ctx.config.project_root.clone(),
+            repl.ctx.config.settings.base_url.clone(),
+        );
+        let data = &repl.ctx.dirs.data;
+        drop(JournalWriter::create(data, &meta)?);
+        let locked = crate::history::by_id(data, &meta.session_id)?;
+        repl.term.interrupts.keyboard().send(())?;
+        repl.switch(locked).await?;
+        assert_eq!(repl.session.session_id, before);
+        assert_eq!(repl.term.interrupts.presses(), 1);
+        repl.session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn buffered_lines_cannot_send_the_first_line_with_saved_consent() -> anyhow::Result<()> {
         use crate::attachments::client_with_consent;
         use naparnik_core::config::attachment_consent::Choice;

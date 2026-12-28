@@ -342,6 +342,35 @@ fn an_update_names_the_old_version_when_there_is_one() {
 }
 
 #[test]
+fn a_failed_first_install_removes_only_its_own_empty_directory() {
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let broken = setup.tmp.path().join("broken.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        let fail = || {
+            let out = setup.script(&["-Binary".as_ref(), broken.as_os_str()]);
+            assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        };
+        fail();
+        assert!(!setup.dir.exists());
+        std::fs::create_dir(&setup.dir).unwrap();
+        fail();
+        assert!(setup.dir.is_dir());
+        assert!(setup.files().is_empty());
+
+        let setup = Setup::new(&shell);
+        let hooks = r"
+function Copy-Item($LiteralPath, $Destination) {
+    [IO.File]::WriteAllText((Join-Path $env:NK_DIR 'mine'), 'keep')
+    throw 'copy interrupted'
+}";
+        let out = run_with_hooks(&setup, &broken, hooks);
+        assert!(!out.status.success(), "{}", show(&out));
+        assert_eq!(read(&setup.dir.join("mine")), b"keep");
+    }
+}
+
+#[test]
 fn a_bad_candidate_leaves_the_working_program_in_place() {
     for shell in powershells() {
         let setup = Setup::new(&shell);
@@ -499,6 +528,27 @@ fn run_with_hooks(setup: &Setup, binary: &Path, hooks: &str) -> Output {
     let code =
         format!("{hooks}\n& $env:NK_SCRIPT -NoPath -InstallDir $env:NK_DIR -Binary $env:NK_BINARY");
     shell_output(&setup.shell, &envs, &code)
+}
+
+#[test]
+fn cleanup_warns_about_copies_with_reserved_names() {
+    let utf8 = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)";
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let binary = setup.build("v1");
+        setup.install(&binary);
+        let copy = setup.dir.join("naparnik.exe.old");
+        std::fs::copy(setup.dest(), &copy).unwrap();
+        let out = run_with_hooks(&setup, &binary, utf8);
+        assert!(out.status.success(), "{}", show(&out));
+        let message = show(&out);
+        assert!(
+            message.lines().any(|line| {
+                line.contains("naparnik.exe.old") && line.contains("личные копии")
+            }),
+            "{message}"
+        );
+    }
 }
 
 #[test]
@@ -965,6 +1015,27 @@ foreach ($found in $tree.FindAll($isFunction, $true)) {
     . ([scriptblock]::Create($found.Extent.Text))
 }
 ";
+
+#[test]
+fn denied_access_to_the_install_mutex_reports_a_busy_installer() {
+    let denied = r"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$dir = $env:NK_DIR
+function New-InstallMutex { throw [UnauthorizedAccessException]::new() }
+Enter-InstallLock
+";
+    let script = script_path();
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let envs = [
+            ("NK_SCRIPT", script.as_os_str()),
+            ("NK_DIR", setup.dir.as_os_str()),
+        ];
+        let out = shell_output(&shell, &envs, &format!("{FUNCTIONS}{denied}"));
+        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+        assert!(show(&out).contains("уже идёт установка или удаление"));
+    }
+}
 
 #[test]
 fn a_version_probe_cannot_hold_up_the_installer_indefinitely() {

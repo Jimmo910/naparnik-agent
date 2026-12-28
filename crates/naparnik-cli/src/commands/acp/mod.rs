@@ -103,7 +103,15 @@ async fn serve(
                     Some(line) => server.line(line),
                     None => break false,
                 },
-                () = &mut stop => break false,
+                () = &mut stop => {
+                    // An interrupt ends the process. Only an ordinary close waits for a reload.
+                    for slot in &server.sessions {
+                        if slot.name.borrow().is_empty() {
+                            let _ = slot.commands.send(Command::Cancel);
+                        }
+                    }
+                    break false;
+                }
                 // With the server's sender alive it ends only for a client that is gone.
                 _ = &mut writing => break true,
             }
