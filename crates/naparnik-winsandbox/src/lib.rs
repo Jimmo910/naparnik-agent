@@ -19,6 +19,8 @@
 #[cfg(any(windows, test))]
 mod acl;
 #[cfg(windows)]
+pub mod ancestry;
+#[cfg(windows)]
 mod console;
 #[cfg(windows)]
 mod files;
@@ -52,6 +54,8 @@ pub use process::{is_running, run};
 pub use protect::protect_this_process;
 #[cfg(windows)]
 pub use registry::{user_bytes, user_number, user_text};
+#[cfg(windows)]
+pub use token::restricted_by;
 
 /// `text` as the zero-terminated UTF-16 the calls take; a zero inside is refused.
 #[cfg(windows)]

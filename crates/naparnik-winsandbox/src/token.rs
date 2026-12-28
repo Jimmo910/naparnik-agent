@@ -21,7 +21,7 @@ use windows_sys::Win32::Security::{
     PSID, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenGroups,
-    TokenIntegrityLevel, TokenUser, WRITE_RESTRICTED,
+    TokenIntegrityLevel, TokenRestrictedSids, TokenUser, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -39,7 +39,10 @@ fn owned(handle: HANDLE) -> OwnedHandle {
 }
 
 fn own_token() -> io::Result<OwnedHandle> {
-    let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+    open_token(TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT)
+}
+
+fn open_token(access: u32) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: the pseudo handle of this process is always valid; the out pointer is valid.
     if unsafe { OpenProcessToken(GetCurrentProcess(), access, &raw mut token) } == 0 {
@@ -98,6 +101,27 @@ fn user_of(token: &OwnedHandle) -> io::Result<Vec<u8>> {
 /// The SID of the user this process runs as.
 pub(crate) fn current_user() -> io::Result<Vec<u8>> {
     user_of(&own_token()?)
+}
+
+/// Check the restricting SIDs on this process's token, independently of group membership.
+pub fn restricted_by(matches: fn(&str) -> bool) -> io::Result<bool> {
+    let token = open_token(TOKEN_QUERY)?;
+    let buffer = information(&token, TokenRestrictedSids)?;
+    let groups = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+    // SAFETY: TokenRestrictedSids returns a TOKEN_GROUPS header even for an empty list.
+    let count = unsafe { (*groups).GroupCount } as usize;
+    if count == 0 {
+        return Ok(false);
+    }
+    // SAFETY: the OS filled the buffer with count entries followed by their SIDs.
+    // The buffer stays alive during the entire iteration.
+    let entries = unsafe {
+        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+        std::slice::from_raw_parts(first, count)
+    };
+    Ok(entries
+        .iter()
+        .any(|entry| acl::sid_text(&copy_sid(entry.Sid)).is_some_and(|sid| matches(&sid))))
 }
 
 /// The SID of the logon session; `None` for a token without one.

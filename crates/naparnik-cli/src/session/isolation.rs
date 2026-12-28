@@ -132,6 +132,74 @@ pub(crate) fn sandbox_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use naparnik_core::permissions::PolicyDecision;
+    use naparnik_core::protocol::Risk;
+    use naparnik_core::refusal::DenyReason;
+    use naparnik_core::tool::PathAccess;
+
+    #[test]
+    fn a_command_naming_the_consent_file_is_denied_even_with_an_allow_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let mut policy =
+            permission_policy(&ctx, PermissionMode::FullAuto, Confirmations::SkipAll).unwrap();
+        policy.add_allow_rule("run_command").unwrap();
+        for command in [
+            "echo text > attachment-consent.toml",
+            "Set-Content $path/ATTACHMENT-CONSENT.toml text",
+            "git grep attachment-consent.toml",
+        ] {
+            let decision = policy.decide("run_command", Risk::Execute, command, &[], &ctx.cwd);
+            assert!(matches!(decision, PolicyDecision::Deny { .. }));
+        }
+    }
+
+    #[test]
+    fn consent_in_relative_settings_stays_private_in_every_mode_and_agent_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let env = std::collections::HashMap::from([
+            (
+                "NAPARNIK_CONFIG_DIR".to_owned(),
+                "local-settings".to_owned(),
+            ),
+            ("NAPARNIK_DATA_DIR".to_owned(), "local-data".to_owned()),
+        ]);
+        ctx.dirs = Dirs::system(&env).unwrap();
+        let config = std::env::current_dir().unwrap().join("local-settings");
+        let root = &ctx.config.project_root;
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let files = protected_files(&ctx);
+        for project in [root, &copy] {
+            let sandbox = sandbox_policy(&ctx.dirs, &ctx.config.settings.sandbox, &files, project);
+            assert!(sandbox.read_deny.contains(&config));
+            assert!(sandbox.delete_deny.contains(&config));
+        }
+        use PermissionMode::{Ask, AutoEdit, FullAuto, Plan};
+        for mode in [Ask, AutoEdit, Plan, FullAuto] {
+            for prompts in [Confirmations::Normal, Confirmations::SkipAll] {
+                let policy = permission_policy(&ctx, mode, prompts).unwrap();
+                let agent = policy.clone().for_copy(&copy, &copy);
+                for (policy, cwd) in [(&policy, root), (&agent, &copy)] {
+                    for name in [
+                        "attachment-consent.toml",
+                        "attachment-consent.toml.lock",
+                        "attachment-consent.toml.withdraw",
+                    ] {
+                        let write = [PathAccess::Write(config.join(name))];
+                        let decision = policy.decide("write_file", Risk::Edit, name, &write, cwd);
+                        assert!(matches!(
+                            decision,
+                            PolicyDecision::Deny {
+                                reason: DenyReason::SecretFile(_)
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     /// `--worktree` with `--add-dir <original>/docs/api`: what the user added is open, the rest of
     /// the original is not.

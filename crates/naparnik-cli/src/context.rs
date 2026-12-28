@@ -16,7 +16,7 @@ use crate::keypipe::{PipedKey, ProgramEnv};
 use crate::{proxy, text};
 
 pub struct Context {
-    /// Inherited from the process, independent of all configuration layers.
+    /// The startup decision, independent of all configuration layers.
     pub(crate) child_command: bool,
     pub dirs: Dirs,
     pub config: LoadedConfig,
@@ -100,7 +100,7 @@ impl Context {
             None
         };
         let ctx = Self {
-            child_command: SystemEnv::is_child_command(),
+            child_command: cli.child_command,
             config,
             _copy: copy,
             copy_roots: cli.copy_roots.clone(),

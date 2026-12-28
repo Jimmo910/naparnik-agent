@@ -42,6 +42,8 @@ pub fn client_with_consent(ctx: &Context, found: FoundKey) -> anyhow::Result<(Cl
     let key = found.key.clone();
     let client = ctx.client_with(found)?;
     let consent = Consent::new(&ctx.dirs, &client, &key)?;
+    #[cfg(windows)]
+    let consent = consent.with_link_count(naparnik_winsandbox::names);
     Ok((client, consent))
 }
 
