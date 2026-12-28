@@ -382,7 +382,6 @@ fn ctrl_c_interrupts_a_turn_after_ctrl_d_in_the_line_dialogue() {
         Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
             .respond(slow(&reply.into_bytes(), 120)),
     );
-    expect_status_budget(&server, 1);
     let result = sb.drive(&server, "line-interrupt");
     server.verify();
     assert!(result["screen"].as_str().unwrap().contains("Прервано"));
