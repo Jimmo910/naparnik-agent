@@ -8,7 +8,7 @@ fn who(asks: bool) -> &'static str {
         "the user decides whether to run it without the sandbox"
     } else {
         "confirmations are off, so it runs without the sandbox at once unless it matches an ask \
-         rule of the user - ask for this only when really necessary"
+         rule of the user or requires separate approval for Naparnik attachments"
     }
 }
 

@@ -9,8 +9,8 @@
 //! stderr. `--json`: every engine event as one JSON line on stdout and nothing else there, except
 //! [`Event::ToolOutputDelta`]: the live output of a running command is untruncated and only for
 //! the TUI; the result comes in `tool_call_finished`.
-//! Anything the mode and the rules would ask about is refused (the engine runs non-interactive);
-//! with `--yolo` nothing is asked, so only `deny` and `ask` rules (and secrets) refuse.
+//! The engine runs without an interface. It rejects denied calls and any call that needs
+//! confirmation, including one-time tool approvals under `--yolo`.
 //!
 //! Exit codes: 0 the turn completed; 1 an error; 2 the turn completed but at least one call was
 //! refused ([`EXIT_DENIED`]; refusals of the repair turns do not count); 3 the key's budget

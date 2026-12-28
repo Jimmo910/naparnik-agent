@@ -623,6 +623,10 @@ async fn the_same_question_of_two_agents_is_asked_once() {
     );
     let dangerous = ["rm -rf made", "rm -rf made"];
     assert_eq!(asked_of_two(project(), runner, dangerous).await, 2);
+    let attachments = ["./bin/naparnik acp"; 2];
+    assert_eq!(asked_of_two(project(), runner, attachments).await, 2);
+    let paths = ["echo crates/naparnik-cli/attachments.rs"; 2];
+    assert_eq!(asked_of_two(project(), runner, paths).await, 1);
     // Each works in a directory of its own.
     assert_eq!(asked_of_two(repository(), coder, same).await, 2);
 }

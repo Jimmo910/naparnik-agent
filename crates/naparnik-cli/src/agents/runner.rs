@@ -3,6 +3,7 @@
 //! deletes the child's conversation.
 
 mod commands;
+mod keys;
 mod stage;
 
 use std::collections::HashMap;
@@ -17,9 +18,7 @@ use naparnik_core::backend::Backend;
 use naparnik_core::config::PermissionMode;
 use naparnik_core::danger;
 use naparnik_core::display::{paragraph, sanitize};
-use naparnik_core::engine::{
-    Engine, EngineConfig, EngineHandle, PreambleSource, QuestionKey, ToolQuestion,
-};
+use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ToolQuestion};
 use naparnik_core::permissions::PermissionPolicy;
 use naparnik_core::preamble::PreambleFacts;
 use naparnik_core::protocol::{AgentQuestion, ApprovalKind, CallStatus, Decision, Event, Op, Risk};
@@ -340,38 +339,6 @@ impl Child {
         paths.iter().all(|path| self.sandbox.commands_read(path))
     }
 
-    /// The same files outside the project are the same question of every agent, wherever it works
-    /// and however it spells the paths.
-    fn read_key(tool: &str, paths: &[PathBuf]) -> QuestionKey {
-        QuestionKey {
-            tool: tool.to_owned(),
-            what: format!("{paths:?}"),
-            cwd: PathBuf::new(),
-            reason: None,
-        }
-    }
-
-    /// The same command of another agent in the same directory is the same question, unless it is
-    /// dangerous.
-    fn key(
-        tool: &str,
-        kind: ApprovalKind,
-        risk: Option<Risk>,
-        reason: Option<&str>,
-        command: &str,
-        cwd: PathBuf,
-    ) -> Option<QuestionKey> {
-        let ordinary = kind == ApprovalKind::Tool
-            && risk == Some(Risk::Execute)
-            && danger::classify(command).is_none();
-        ordinary.then(|| QuestionKey {
-            tool: tool.to_owned(),
-            what: command.to_owned(),
-            cwd,
-            reason: reason.map(str::to_owned),
-        })
-    }
-
     fn answer(&self, request_id: u64, decision: Decision) {
         let _ = self.engine.ops.send(Op::Approval {
             request_id,
@@ -436,9 +403,9 @@ impl Child {
         let why = text::question_reason(&self.title, tool, cwd.as_deref(), reason.as_deref());
         let key = tool.and_then(|name| {
             if reads_outside.is_empty() {
-                Self::key(name, kind, risk, reason.as_deref(), &summary, cwd?)
+                keys::command(name, kind, risk, reason.as_deref(), &summary, cwd?)
             } else {
-                Some(Self::read_key(name, &reads_outside))
+                Some(keys::read(name, &reads_outside))
             }
         });
         let question = ToolQuestion {

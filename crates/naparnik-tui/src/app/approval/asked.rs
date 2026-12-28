@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 
 use super::preview::TASK_DIALOG_ROWS;
 use super::{ApprovalPrompt, CHOICE_INDENT, Outcome, PreviewKind, local_only_comment};
-use crate::app::lines::{truncate, wrap_all, wrap_words};
+use crate::app::lines::{question_lines, truncate, wrap_all, wrap_words};
 use crate::app::{App, AppEffect};
 use crate::input::answer_key;
 use crate::markdown::{RenderOptions, render_markdown};
@@ -237,11 +237,7 @@ fn body_lines(question: &UserQuestion, width: u16, theme: Theme) -> Vec<Line<'st
             let no_color = theme.no_color;
             render_markdown(plan, inner, RenderOptions { no_color })
         }
-        UserQuestion::Choice { question, .. } => {
-            let text = sanitize(question);
-            let lines = text.lines().map(|l| Line::from(l.to_owned())).collect();
-            wrap_all(lines, inner)
-        }
+        UserQuestion::Choice { question, .. } => question_lines(&sanitize(question), inner),
     };
     let behind_bar = |mut line: Line<'static>| {
         line.spans.insert(0, bar.clone());

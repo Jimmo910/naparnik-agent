@@ -52,6 +52,8 @@ fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
             "{}",
             result.stderr
         );
+        assert!(result.stderr.contains("NAPARNIK_CHILD_COMMAND"));
+        assert!(result.stderr.contains("новый терминал"));
     }
     let result = run_with_stdin(
         nested(),
@@ -70,6 +72,43 @@ fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
             .contains("Согласие сохранено")
     );
     assert!(server.received().is_empty());
+}
+
+#[test]
+fn exec_yolo_requires_confirmation_for_attachment_commands() {
+    for args in [
+        json!({"command":"echo NAPARNIK_CHILD_COMMAND"}),
+        json!({"command":"./bin/naparnik --no-tui"}),
+        json!({"command":"./bin/naparnik acp", "unsandboxed":true, "reason":"start editor session"}),
+    ] {
+        let sb = Sandbox::new();
+        let server = MockServer::start();
+        expect_budget(&server);
+        expect_create(&server);
+        expect_user_message(
+            &server,
+            first_round("u1", "a1", &[("c1", "run_command", &args.to_string())]),
+        );
+        expect_tool_message(
+            &server,
+            "a1",
+            client_round(
+                "a1",
+                &[("t1", "c1", "run_command", "rejected")],
+                "a2",
+                &[],
+                "Отменено",
+            ),
+        );
+        expect_budget(&server);
+        let result = run(
+            sb.command(Some(&server.url()), true),
+            &["exec", "--yolo", "q"],
+        );
+        assert_eq!(result.code, Some(2), "{}", result.stderr);
+        server.verify();
+        assert_eq!(tool_message(&server, 2, "a1")[0].1, "rejected");
+    }
 }
 
 #[test]

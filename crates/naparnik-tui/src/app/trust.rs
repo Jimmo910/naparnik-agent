@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
 use super::WHEEL_ROWS;
-use super::lines::{truncate, wrap};
+use super::lines::{question_lines, truncate};
 use crate::text;
 
 /// The last choice: leave without an answer.
@@ -65,10 +65,7 @@ impl TrustDialog {
     }
 
     fn body(&self, width: u16) -> Vec<Line<'static>> {
-        self.question
-            .lines()
-            .flat_map(|s| wrap(Line::from(s.to_owned()), width))
-            .collect()
+        question_lines(&self.question, width)
     }
 
     /// Only the rows the question needs, at most `height`.
@@ -163,6 +160,12 @@ mod tests {
 
     fn press(d: &mut TrustDialog, code: KeyCode) -> Answer {
         d.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn the_question_wraps_between_words() {
+        let d = TrustDialog::first_start("Доверять настройкам проекта?");
+        assert_eq!(d.body(21)[0].to_string(), "Доверять настройкам");
     }
 
     #[test]

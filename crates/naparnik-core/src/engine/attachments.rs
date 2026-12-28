@@ -152,6 +152,11 @@ impl EngineHandle {
     pub fn take_attachment_draft(&self) -> Option<AttachmentDraft> {
         self.attachment_sender().take()
     }
+
+    /// The draft was submitted and has not yet been delivered or returned.
+    pub fn sending_attachments(&self) -> bool {
+        matches!(*self.attachments.lock(), Slot::Pending(..) | Slot::Sending)
+    }
 }
 
 impl AttachmentSender {

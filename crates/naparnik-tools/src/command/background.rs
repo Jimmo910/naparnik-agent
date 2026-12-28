@@ -74,6 +74,10 @@ impl Tool for SessionCommand {
         RunCommand.escalation(args)
     }
 
+    fn must_ask(&self, args: &Value, ctx: &ToolContext) -> Option<String> {
+        RunCommand.must_ask(args, ctx)
+    }
+
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         let background = self.leaves.then_some(&self.background);
         execute::execute(&args, ctx, background, Some(&self.background)).await

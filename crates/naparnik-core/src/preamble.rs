@@ -940,7 +940,7 @@ mod tests {
     /// Confirmations off in full-auto: the mode line does not promise a question on dangerous
     /// commands, says that the user's ask rules still ask and does not name `--yolo` (the
     /// switch may come from the setting or the variable); the sandbox section says an
-    /// unsandboxed call runs at once unless an ask rule matches it. In another mode the
+    /// unsandboxed call respects ask rules and attachment checks. In another mode the
     /// switch has no effect.
     #[test]
     fn preamble_mode_text_without_confirmations() {
@@ -980,6 +980,7 @@ mod tests {
         assert!(!mode_text.contains("--yolo"), "{mode_text}");
         assert!(!mode_text.contains("nobody is asked"), "{mode_text}");
         assert!(mode_text.contains("ask rules"), "{mode_text}");
+        assert!(mode_text.contains("attachment commands"), "{mode_text}");
         assert!(!yolo.contains("need the user's confirmation"), "{yolo}");
         assert!(!yolo.contains("the user decides"), "{yolo}");
         assert!(

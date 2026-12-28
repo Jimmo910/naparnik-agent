@@ -1,4 +1,4 @@
-//! Optional bounded shutdown of the mock's admitted connection tasks.
+//! Response timing and optional bounded shutdown of the mock's admitted connection tasks.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -8,10 +8,33 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Barrier, oneshot, watch};
 use tokio::task::JoinSet;
 
-use super::{MockServer, State, handle};
+use super::{MockResponse, MockServer, State, handle};
+
+impl MockResponse {
+    /// Wait for all requests sharing this barrier before starting any response delay.
+    pub fn together(mut self, barrier: &Arc<Barrier>) -> Self {
+        self.barrier = Some(Arc::clone(barrier));
+        self
+    }
+
+    /// Waits before sending the status line and headers.
+    pub fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    pub(super) async fn wait_to_respond(&self) {
+        if let Some(barrier) = &self.barrier {
+            barrier.wait().await;
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+    }
+}
 
 type DrainResult = Result<(), &'static str>;
 

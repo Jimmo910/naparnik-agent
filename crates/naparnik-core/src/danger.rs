@@ -29,6 +29,9 @@ use std::fmt;
 
 use crate::text;
 
+mod launch;
+pub use launch::naparnik_launch;
+
 /// Nesting levels of substitutions, subshells and re-parsed scripts (`sh -c`, `eval`) that are
 /// still parsed; a deeper line is not parsed confidently.
 pub const MAX_DEPTH: usize = 3;
@@ -626,15 +629,17 @@ fn downloads(script: &Script) -> bool {
 }
 
 /// A simple command: assignments and keywords first, then the program and its arguments.
-fn simple(words: &[Word], depth: usize) -> Parsed<Verdict> {
-    let Some(start) = words
+fn program(words: &[Word]) -> Option<(&Word, &[Word])> {
+    let start = words
         .iter()
-        .position(|w| !is_assignment(&w.text) && !KEYWORDS.contains(&w.text.as_str()))
-    else {
+        .position(|w| !is_assignment(&w.text) && !KEYWORDS.contains(&w.text.as_str()))?;
+    words[start..].split_first()
+}
+
+fn simple(words: &[Word], depth: usize) -> Parsed<Verdict> {
+    let Some((program, args)) = program(words) else {
         return Ok(Verdict::default());
     };
-    let program = &words[start];
-    let args = &words[start + 1..];
     // The output of a download run as a command: `$(curl …)`.
     if program.subs.iter().any(downloads) {
         return Ok(Verdict {
@@ -685,14 +690,10 @@ fn by_name(name: &str, args: &[Word], depth: usize) -> Parsed<Verdict> {
     let skip = |n: usize| after(args, n);
     match name {
         "env" => env(args, depth),
-        "command" => {
-            let options = a.iter().take_while(|w| w.starts_with('-')).count();
-            if a[..options].iter().any(|w| w.contains(['v', 'V'])) {
-                // `command -v rm` only looks the program up.
-                return Verdict::of(name, None);
-            }
-            simple(skip(options), depth)
-        }
+        "command" => match command_args(args) {
+            Some(words) => simple(words, depth),
+            None => Verdict::of(name, None),
+        },
         "exec" => simple(skip(options_with_values(&a, &["-a"])), depth),
         "nohup" => simple(args, depth),
         "time" => simple(skip(options_with_values(&a, &[])), depth),
@@ -794,28 +795,24 @@ fn options_with_values(args: &[&str], with_value: &[&str]) -> usize {
     i.min(args.len())
 }
 
-/// `env [-i] [-u NAME] [NAME=value…] [-S "command line"] command…`.
+/// `command -v` and `command -V` only look the program up.
+fn command_args(args: &[Word]) -> Option<&[Word]> {
+    let options = args.iter().take_while(|w| w.text.starts_with('-')).count();
+    let lookup = args[..options].iter().any(|w| w.text.contains(['v', 'V']));
+    (!lookup).then_some(&args[options..])
+}
+
+enum Env<'a> {
+    Words(&'a [Word]),
+    Split(Option<&'a Word>),
+}
+
 fn env(args: &[Word], depth: usize) -> Parsed<Verdict> {
-    let mut i = 0;
-    while let Some(word) = args.get(i) {
-        let arg = word.text.as_str();
-        match arg {
-            "--" => {
-                i += 1;
-                break;
-            }
-            "-u" | "--unset" | "-C" | "--chdir" => i += 2,
-            "-S" | "--split-string" => {
-                return match args.get(i + 1) {
-                    Some(line) => reparse("env", &line.text, depth),
-                    None => Verdict::of("env", None),
-                };
-            }
-            _ if arg.starts_with('-') || is_assignment(arg) => i += 1,
-            _ => break,
-        }
+    match launch::env_args(args) {
+        Env::Words(words) => simple(words, depth),
+        Env::Split(Some(line)) => reparse("env", &line.text, depth),
+        Env::Split(None) => Verdict::of("env", None),
     }
-    simple(&args[i.min(args.len())..], depth)
 }
 
 /// `find … -delete` or `find … -exec|-execdir|-ok|-okdir CMD … ;|+` with a dangerous `CMD`.

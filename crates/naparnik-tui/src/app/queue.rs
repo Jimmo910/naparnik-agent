@@ -29,7 +29,7 @@ pub(super) struct Queue {
 impl App {
     /// The queue of the session's engine; again after a session switch.
     pub fn set_queue(&mut self, queue: MessageQueue) {
-        self.files = Default::default();
+        self.reset_files();
         self.queue = Queue {
             shared: queue,
             ..Queue::default()

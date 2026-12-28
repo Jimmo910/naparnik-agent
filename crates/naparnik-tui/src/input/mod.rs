@@ -68,7 +68,7 @@ use editor::Editor;
 use history::History;
 use search::Search;
 
-pub(crate) use editor::clean;
+pub(crate) use editor::{PasteKind, clean};
 pub(crate) use paste::MIN_BURST_CHARS;
 
 pub use complete::CommandInfo;
@@ -163,13 +163,17 @@ impl InputState {
         self.editor.cursor()
     }
 
-    pub(crate) fn pasted_command(&self) -> bool {
+    pub(crate) fn pasted_command(&self) -> Option<PasteKind> {
         let field = self.editor.text();
         let command = field.trim_start();
         let start = field.len() - command.len();
         let end = command.find(char::is_whitespace).unwrap_or(command.len());
-        self.editor.is_pasted(start)
-            || (command.starts_with('/') && (start..start + end).any(|i| self.editor.is_pasted(i)))
+        self.editor.paste_in(start..start + end)
+    }
+
+    pub(crate) fn command_completion(&self) -> Option<&str> {
+        let popup = self.popup.as_ref().filter(|p| p.kind == Kind::Command)?;
+        Some(&popup.items.get(popup.selected)?.replacement)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -285,7 +289,7 @@ impl InputState {
         let start = self.editor.cursor();
         self.editor.insert(text);
         self.burst = None;
-        self.pasted(start, self.editor.cursor());
+        self.pasted(start, self.editor.cursor(), PasteKind::Marked);
         self.edited();
         self.refresh_popup();
     }

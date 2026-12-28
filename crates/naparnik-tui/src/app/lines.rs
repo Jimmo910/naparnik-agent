@@ -88,6 +88,14 @@ pub(crate) fn wrap_words(text: &str, width: u16) -> Vec<String> {
     rows
 }
 
+/// Preserve paragraph breaks and split a word by grapheme only if it cannot fit alone.
+pub(super) fn question_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    text.lines()
+        .flat_map(|s| wrap_words(s, width))
+        .flat_map(|row| wrap(Line::from(row), width))
+        .collect()
+}
+
 /// `line` cut to `width` columns; a cut line ends with `…`.
 pub(crate) fn truncate(line: Line<'static>, width: u16) -> Line<'static> {
     let width = usize::from(width);

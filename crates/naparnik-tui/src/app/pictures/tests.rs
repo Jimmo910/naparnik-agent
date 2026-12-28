@@ -211,6 +211,93 @@ fn a_key_before_the_reply_or_another_paste_in_the_offer_keeps_both_parts() {
 }
 
 #[test]
+fn switching_sessions_preserves_both_pending_and_offered_pastes() {
+    let path = "'~/a b.pdf' ";
+    for offered in [false, true] {
+        let mut app = app();
+        mark(&mut app);
+        if offered {
+            inspect(&mut app, path);
+            let at = show(&mut app);
+            press(&mut app, KeyCode::Enter, at);
+        } else {
+            app.handle(AppInput::Paste(path.into()));
+        }
+        app.set_queue(Default::default());
+        assert_eq!(app.input.expanded_text(), path);
+        assert!(!app.files.busy());
+        assert!(app.files.marks.is_empty());
+        assert!(app.held.is_none());
+    }
+}
+
+#[test]
+fn typing_in_an_offer_continues_the_original_text_even_in_a_burst() {
+    let mut app = app();
+    mark(&mut app);
+    let path = "~/one.pdf";
+    inspect(&mut app, path);
+    let at = show(&mut app);
+    press(&mut app, KeyCode::Left, at);
+    for c in " ещё".chars() {
+        assert!(press(&mut app, KeyCode::Char(c), at).is_empty());
+    }
+    assert!(!app.files.busy());
+    assert_eq!(app.input.expanded_text(), "~/one.pdf ещё");
+    assert_eq!(app.files.marks.len(), 1);
+    assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+}
+
+#[test]
+fn a_refused_file_returns_the_original_paste_only_on_failure() {
+    let path = "'file:///folder/photo%201.jpg' ";
+    for (refusal, failed) in [(false, true), (true, true), (false, false)] {
+        let mut app = app();
+        inspect(&mut app, path);
+        assert_eq!(
+            accept(&mut app),
+            [request(FileRequest::Command(FileCommand::attach(path)))]
+        );
+        if refusal {
+            reply(&mut app, FileReply::Question("Read?".into()));
+            let at = show(&mut app);
+            assert_eq!(
+                press(&mut app, KeyCode::Esc, at),
+                [request(FileRequest::Answer(false))]
+            );
+        }
+        if failed {
+            reply(
+                &mut app,
+                FileReply::Draft {
+                    marks: Vec::new(),
+                    report: Err("cancelled".into()),
+                },
+            );
+            assert_eq!(app.input.expanded_text(), path);
+        } else {
+            mark(&mut app);
+            assert!(app.input.is_empty());
+        }
+        assert!(app.input.history().is_empty());
+    }
+}
+
+#[test]
+fn questions_keep_words_and_split_only_an_oversized_path() {
+    let mut app = app();
+    let path = "界".repeat(14);
+    let question = format!("Разрешить загрузку файлов?\n\n{path}");
+    reply(&mut app, FileReply::Question(question));
+    let rows = dialog_lines(&app, 20, 12);
+    assert_eq!(rows[0].to_string(), "Разрешить загрузку");
+    assert_eq!(rows[1].to_string(), "файлов?");
+    assert_eq!(rows[2].to_string(), "");
+    assert_eq!(format!("{}{}", rows[3], rows[4]), path);
+    assert!(rows[..5].iter().all(|line| line.width() <= 20));
+}
+
+#[test]
 fn a_paste_during_a_turn_goes_through_the_normal_queue() {
     use naparnik_core::queue::{MessageQueue, Queued};
 
@@ -230,6 +317,105 @@ fn a_paste_during_a_turn_goes_through_the_normal_queue() {
             Queued::Command("/my-command docs/spec.pdf".into()),
         ]
     );
+}
+
+#[test]
+fn a_fast_file_command_waits_for_another_separate_enter() {
+    let mut app = app();
+    let line = "/attach scan.pdf";
+    let at = Instant::now();
+    for ch in line.chars() {
+        assert!(press(&mut app, KeyCode::Char(ch), at).is_empty());
+    }
+    let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+    assert!(format!("{fx:?}").contains("Enter"));
+    assert_eq!(app.input.expanded_text(), line);
+    assert!(!app.files.busy());
+    let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 2);
+    assert_eq!(
+        fx,
+        [request(FileRequest::Command(FileCommand::Add(
+            "scan.pdf".into()
+        )))]
+    );
+    assert!(app.input.history().is_empty());
+}
+
+#[test]
+fn a_fast_file_command_waits_for_the_delay_from_the_latest_hint() {
+    use std::time::Duration;
+
+    let mut app = app();
+    let line = "/attach a.pdf";
+    let at = Instant::now();
+    for ch in line.chars() {
+        press(&mut app, KeyCode::Char(ch), at);
+    }
+    let first = at + Duration::from_millis(60);
+    let second = first + Duration::from_millis(10);
+    for when in [first, second] {
+        let fx = press(&mut app, KeyCode::Enter, when);
+        assert!(format!("{fx:?}").contains("Enter"));
+        assert!(!fx.iter().any(|e| matches!(e, AppEffect::Host(_))));
+        assert_eq!(app.input.expanded_text(), line);
+        assert!(!app.files.busy());
+    }
+    let fx = press(&mut app, KeyCode::Enter, second + ANSWER_DELAY);
+    assert_eq!(
+        fx,
+        [request(FileRequest::Command(FileCommand::Add(
+            "a.pdf".into()
+        )))]
+    );
+}
+
+#[test]
+fn editing_a_fast_command_requires_a_new_confirmation() {
+    let mut app = app();
+    let at = Instant::now();
+    for ch in "/attach a".chars() {
+        press(&mut app, KeyCode::Char(ch), at);
+    }
+    press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+    app.handle(AppInput::Paste(".pdf".into()));
+    press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 2);
+    assert_eq!(app.input.expanded_text(), "/attach a.pdf");
+    assert!(!app.files.busy());
+    let early = at + ANSWER_DELAY * 3 - BURST_GAP;
+    press(&mut app, KeyCode::Enter, early);
+    press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 3);
+    assert_eq!(app.input.expanded_text(), "/attach a.pdf");
+    assert!(!app.files.busy());
+    let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY * 4);
+    assert_eq!(
+        fx,
+        [request(FileRequest::Command(FileCommand::Add(
+            "a.pdf".into()
+        )))]
+    );
+}
+
+#[test]
+fn a_marked_paste_cannot_confirm_a_file_command_or_its_completion() {
+    for line in [
+        "/attach scan.pdf",
+        "/detach all",
+        "/attachments forget",
+        "/att",
+    ] {
+        let mut app = app();
+        app.handle(AppInput::Paste(line.into()));
+        let mut at = Instant::now();
+        for key in [KeyCode::Tab, KeyCode::Enter, KeyCode::Enter] {
+            let fx = press(&mut app, key, at);
+            assert!(
+                !fx.iter()
+                    .any(|e| matches!(e, AppEffect::Host(_) | AppEffect::SendOp(_)))
+            );
+            assert_eq!(app.input.expanded_text(), line);
+            at += ANSWER_DELAY;
+        }
+    }
 }
 
 #[test]

@@ -26,6 +26,13 @@ struct Fold {
     content: String,
 }
 
+/// Only a run of ordinary key events can also be fast typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteKind {
+    Marked,
+    Burst,
+}
+
 /// Text of the field and the cursor position.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Editor {
@@ -36,7 +43,7 @@ pub(crate) struct Editor {
     /// In the order of the text.
     folds: Vec<Fold>,
     /// The pasted parts, the placeholders among them, in the order of the text; they do not overlap.
-    pasted: Vec<Range<usize>>,
+    pasted: Vec<(Range<usize>, PasteKind)>,
 }
 
 /// The last word of `text` begins a mention: `@`, also in brackets.
@@ -155,21 +162,21 @@ impl Editor {
             found.extend(parts.map(|part| at + part.start..at + part.end));
             at += line.len() + 1;
         }
-        self.pasted = found;
+        self.pasted = found.into_iter().map(|r| (r, PasteKind::Marked)).collect();
     }
 
     /// Append the original text, giving each large pasted part a fresh placeholder.
     pub(super) fn append(&mut self, other: &Self, mut label: impl FnMut(&str) -> Option<String>) {
         self.move_to_end();
         let mut from = 0;
-        for (range, text) in other.pasted.iter().zip(other.pasted_texts()) {
+        for ((range, kind), text) in other.pasted.iter().zip(other.pasted_texts()) {
             self.insert(&other.text[from..range.start]);
             let start = self.cursor;
             self.insert(&text);
             if let Some(label) = label(&text) {
                 self.fold(start, self.cursor, &label);
             } else {
-                self.mark_pasted(start, self.cursor);
+                self.mark(start, self.cursor, *kind);
             }
             from = range.end;
         }
@@ -241,12 +248,12 @@ impl Editor {
         }
         let moved = |at: usize| at - (end - start) + with.len();
         let mut pasted = Vec::with_capacity(self.pasted.len() + 1);
-        for part in self.pasted.drain(..) {
+        for (part, kind) in self.pasted.drain(..) {
             if part.start < start {
-                pasted.push(part.start..part.end.min(start));
+                pasted.push((part.start..part.end.min(start), kind));
             }
             if part.end > end {
-                pasted.push(moved(part.start.max(end))..moved(part.end));
+                pasted.push((moved(part.start.max(end))..moved(part.end), kind));
             }
         }
         self.pasted = pasted;
@@ -256,27 +263,46 @@ impl Editor {
 
     /// `start..end`, just inserted, was pasted.
     pub(crate) fn mark_pasted(&mut self, start: usize, end: usize) {
+        self.mark(start, end, PasteKind::Marked);
+    }
+
+    pub(super) fn mark(&mut self, start: usize, end: usize, kind: PasteKind) {
         if start < end {
-            let at = self.pasted.partition_point(|p| p.start < start);
-            self.pasted.insert(at, start..end);
+            let at = self.pasted.partition_point(|(p, _)| p.start < start);
+            self.pasted.insert(at, (start..end, kind));
         }
+    }
+
+    pub(super) fn paste_in(&self, word: Range<usize>) -> Option<PasteKind> {
+        let mut found = None;
+        for (part, kind) in &self.pasted {
+            if part.start < word.end && part.end > word.start {
+                if *kind == PasteKind::Marked {
+                    return Some(*kind);
+                }
+                found = Some(*kind);
+            }
+        }
+        found
     }
 
     /// The character at `at` was pasted.
     pub(crate) fn is_pasted(&self, at: usize) -> bool {
-        self.pasted.iter().any(|part| part.contains(&at))
+        self.pasted.iter().any(|(part, _)| part.contains(&at))
     }
 
     /// Where the first pasted part that begins at `at` or behind it does.
     pub(crate) fn next_pasted(&self, at: usize) -> Option<usize> {
-        let mut starts = self.pasted.iter().map(|part| part.start);
+        let mut starts = self.pasted.iter().map(|(part, _)| part.start);
         starts.find(|start| *start >= at)
     }
 
     /// The pasted parts in full.
     fn pasted_texts(&self) -> Vec<String> {
         let parts = self.pasted.iter();
-        parts.map(|p| self.expanded_range(p.start, p.end)).collect()
+        parts
+            .map(|(p, _)| self.expanded_range(p.start, p.end))
+            .collect()
     }
 
     /// What the user typed, a line break in the place of each pasted part. `None`: no pasted part
@@ -289,7 +315,7 @@ impl Editor {
         }
         let mut out = String::new();
         let mut from = 0;
-        for (range, text) in self.pasted.iter().zip(&texts) {
+        for ((range, _), text) in self.pasted.iter().zip(&texts) {
             out.push_str(&self.text[from..range.start]);
             from = range.end;
             let of_mention = if ends_in_mention(&out) {
