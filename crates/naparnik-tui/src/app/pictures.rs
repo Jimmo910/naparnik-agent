@@ -29,7 +29,7 @@ pub(super) struct Files {
     progress: Option<String>,
     pending_paste: Option<String>,
     adding_paste: Option<String>,
-    retry_command: Option<String>,
+    retry_command: Option<(String, Instant)>,
 }
 
 impl std::fmt::Debug for Files {
@@ -261,9 +261,15 @@ impl App {
         }
     }
 
-    pub(super) fn file_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) -> bool {
+    pub(super) fn file_key(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        burst: bool,
+        fx: &mut Vec<AppEffect>,
+    ) -> bool {
         let previous = self.files.retry_command.take();
-        if !burst && self.pasted_file_command(key, previous.as_deref(), fx) {
+        if !burst && self.pasted_file_command(key, at, previous, fx) {
             return true;
         }
         if !key.modifiers.is_empty() || burst || self.input.is_popup_open() {

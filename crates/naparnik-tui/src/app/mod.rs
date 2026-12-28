@@ -432,7 +432,7 @@ impl App {
         if self.dialog_key(key, at, burst, fx) {
             return;
         }
-        if self.file_key(key, burst, fx) || (!burst && self.handle_find_key(key)) {
+        if self.file_key(key, at, burst, fx) || (!burst && self.handle_find_key(key)) {
             return;
         }
         if key.code != KeyCode::Esc {

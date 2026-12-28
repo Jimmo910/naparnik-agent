@@ -100,7 +100,8 @@ impl App {
     pub(in crate::app) fn pasted_file_command(
         &mut self,
         key: KeyEvent,
-        previous: Option<&str>,
+        at: Instant,
+        previous: Option<(String, Instant)>,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
         if !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
@@ -115,11 +116,13 @@ impl App {
             return false;
         }
         let hint = if kind == PasteKind::Burst && !line.contains('\n') {
-            if key.code == KeyCode::Enter && previous == Some(line.as_str()) {
-                return false;
-            }
             if key.code == KeyCode::Enter {
-                self.files.retry_command = Some(line);
+                if previous.is_some_and(|(command, shown)| {
+                    command == line && at.saturating_duration_since(shown) >= ANSWER_DELAY
+                }) {
+                    return false;
+                }
+                self.files.retry_command = Some((line, at));
             }
             text::FILE_RETRY
         } else {
