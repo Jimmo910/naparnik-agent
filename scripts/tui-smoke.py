@@ -5,7 +5,8 @@ the `pyte` terminal emulator (which answers cursor position queries, `ESC[6n`, a
 Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which starts the scripted
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
-     "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" | "field"}
+     "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
+     "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -32,6 +33,7 @@ Scenarios:
 - line-queue: lines typed while the answer streams and at the approval question wait for
   the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
+- line-interrupt: Ctrl+D ends input, then Ctrl+C interrupts the active turn.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
   terminal in raw mode, the screen is drawn again with its text and the terminal is in cooked mode
@@ -367,6 +369,8 @@ class Tui:
     def kill(self):
         if self.status is None:
             os.kill(self.pid, 9)
+            # Release the terminal before waiting for the child to finish closing its end.
+            os.close(self.master)
             os.waitpid(self.pid, 0)
 
 
@@ -709,6 +713,31 @@ def line_trust(cfg):
         raise
 
 
+def line_interrupt(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["env"]["TERM"] = "dumb"
+    tui = Tui(cfg, 100, 40)
+    try:
+        tui.wait_for("[q] Выйти", 20)
+        tui.pump(0.8)
+        tui.type("n\r")
+        tui.wait_for("/help", 20)
+        tui.type("Проверь сборку\r")
+        tui.wait_for("Идёт проверка.", 20)
+        check(tui.raw_mode(), "expected raw input during the turn")
+        tui.keys(b"\x04")
+        check(tui.wait_until(lambda: not tui.raw_mode(), 5), "expected cooked mode after Ctrl+D")
+        check(tui.status is None, "turn ended before Ctrl+C")
+        tui.keys(b"\x03")
+        code = tui.wait_exit(5)
+        check(code == 0, f"exit code {code}, expected 0")
+        return {"screen": tui.text(), "exit_code": code}
+    except Failure:
+        tui.show("failure")
+        tui.kill()
+        raise
+
+
 def line_queue(cfg):
     cfg["env"]["TERM"] = "dumb"
     tui = Tui(cfg, 100, 40)
@@ -808,7 +837,7 @@ def main():
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
-                 "field": field}
+                 "line-interrupt": line_interrupt, "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
     except Failure as e:

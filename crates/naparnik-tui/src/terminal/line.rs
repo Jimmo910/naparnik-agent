@@ -60,7 +60,7 @@ impl Editor {
                 self.pace.after_paste(pass.text_at);
                 let clean = crate::input::clean(&value);
                 self.text.push_str(&clean);
-                write!(out, "{clean}")?;
+                write!(out, "{}", clean.replace('\n', "\r\n"))?;
                 return Ok(None);
             }
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => (key, at),
@@ -77,11 +77,15 @@ impl Editor {
                 *self = Self::default();
                 return Ok(Some(Input::Interrupt));
             }
-            KeyCode::Char('d' | 'D') if ctrl => return Ok(Some(Input::End)),
-            KeyCode::Char('z' | 'Z') if ctrl && cfg!(windows) => return Ok(Some(Input::End)),
+            KeyCode::Char('d' | 'D') if ctrl && self.text.is_empty() => {
+                return Ok(Some(Input::End));
+            }
+            KeyCode::Char('z' | 'Z') if ctrl && cfg!(windows) && self.text.is_empty() => {
+                return Ok(Some(Input::End));
+            }
             KeyCode::Char('u' | 'U') if ctrl => {
                 *self = Self::default();
-                writeln!(out)?;
+                writeln!(out, "\r")?;
             }
             KeyCode::Backspace => {
                 self.pace.break_run();
@@ -112,7 +116,7 @@ impl Editor {
         together: bool,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
-        writeln!(out)?;
+        writeln!(out, "\r")?;
         if together {
             self.pace.insert(at, true);
             self.hint = None;
@@ -123,8 +127,13 @@ impl Editor {
         if self.pace.needs_confirmation(command)
             && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
-            writeln!(out, "{}", text::PASTE_RETRY)?;
-            write!(out, "{}{}", text::LINE_PROMPT, self.text)?;
+            writeln!(out, "{}\r", text::PASTE_RETRY)?;
+            write!(
+                out,
+                "{}{}",
+                text::LINE_PROMPT,
+                self.text.replace('\n', "\r\n")
+            )?;
             return Ok(None);
         }
         let field = std::mem::take(self);
@@ -136,7 +145,14 @@ impl Editor {
     }
 }
 
-/// The caller owns this guard for as long as the dialogue runs.
+fn paste_support(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
+        other => other,
+    }
+}
+
+/// Owned by the reader until it finishes or is cancelled.
 pub struct Mode;
 
 impl Mode {
@@ -144,7 +160,7 @@ impl Mode {
         enable_raw_mode()?;
         let guard = Self;
         if io::stdout().is_terminal() {
-            crossterm::execute!(io::stdout(), EnableBracketedPaste)?;
+            paste_support(crossterm::execute!(io::stdout(), EnableBracketedPaste))?;
         }
         Ok(guard)
     }
@@ -202,4 +218,15 @@ pub async fn read(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_markers_are_optional_on_a_legacy_console() {
+        assert!(paste_support(Err(io::ErrorKind::Unsupported.into())).is_ok());
+        assert!(paste_support(Err(io::ErrorKind::BrokenPipe.into())).is_err());
+    }
 }

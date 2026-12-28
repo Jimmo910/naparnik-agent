@@ -356,6 +356,38 @@ fn the_end_of_a_paste_does_not_trust_the_project_in_the_line_dialogue() {
     assert!(server.received().is_empty());
 }
 
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn ctrl_c_interrupts_a_turn_after_ctrl_d_in_the_line_dialogue() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&p("/conversations")).respond(MockResponse::json(
+            200,
+            &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
+        )),
+    );
+    let mut stream = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1");
+    let line = "Идёт проверка.\n";
+    for _ in 0..80 {
+        stream = stream.text("a1", line);
+    }
+    let reply = stream.assistant_final("a1", "u1", &line.repeat(80), &[], "stop", None);
+    server.expect_request(
+        Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
+            .respond(slow(&reply.into_bytes(), 120)),
+    );
+    expect_status_budget(&server, 1);
+    let result = sb.drive(&server, "line-interrupt");
+    server.verify();
+    assert!(result["screen"].as_str().unwrap().contains("Прервано"));
+}
+
 /// The line dialogue at a terminal: what is typed or pasted during a turn reaches the model within
 /// it and does not answer the approval question.
 #[test]

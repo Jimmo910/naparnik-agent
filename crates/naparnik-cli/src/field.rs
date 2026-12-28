@@ -224,15 +224,21 @@ impl TerminalModes {
 
 /// `stty` on the program's terminal; `None` when it fails (no terminal).
 pub(crate) fn stty(args: &[&str]) -> Option<String> {
-    let output = Command::new("/bin/stty")
-        .args(args)
-        .stdin(Stdio::inherit())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    try_stty(|path| {
+        let output = Command::new(path)
+            .args(args)
+            .stdin(Stdio::inherit())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+fn try_stty(run: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    ["/bin/stty", "/usr/bin/stty"].into_iter().find_map(run)
 }
 
 #[cfg(test)]
@@ -240,6 +246,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn terminal_settings_use_the_available_system_utility() {
+        let output = try_stty(|path| (path == "/usr/bin/stty").then(|| "ok".into()));
+        assert_eq!(output.as_deref(), Some("ok"));
+        assert!(try_stty(|_| None).is_none());
+    }
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

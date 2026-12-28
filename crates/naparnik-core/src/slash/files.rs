@@ -79,7 +79,7 @@ fn unix_path(text: &str) -> bool {
         return false;
     };
     let path = rest.replace(r"\ ", "");
-    let mut parts = path.split_whitespace();
+    let mut parts = path.split(' ');
     let Some(first) = parts.next() else {
         return false;
     };
@@ -91,8 +91,11 @@ fn unix_path(text: &str) -> bool {
         return false;
     }
     // Do not combine an input filename and a request mentioning another file.
-    let name = first.rsplit('/').next().unwrap_or_default();
-    if name.contains('.') && path[first.len()..].contains('.') {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    if let Some((start, rest)) = name.split_once(' ')
+        && start.contains('.')
+        && rest.contains('.')
+    {
         return false;
     }
     first.contains(['/', '.'])
@@ -104,7 +107,7 @@ pub fn bare_path(text: &str, catalog: &Catalog) -> bool {
     if !unix_path(text) || !matches!(parse_with(text, catalog), Some(Command::Unknown(_))) {
         return false;
     }
-    let word = text.split_whitespace().next().unwrap_or_default();
+    let word = text.split(' ').next().unwrap_or_default();
     let prefix = key(word.trim_start_matches('/'));
     let matches = |name: &str| key(name).starts_with(&prefix);
     !COMMANDS.iter().any(|c| c.name.starts_with(word))
@@ -154,7 +157,15 @@ mod tests {
         }
         let escaped = r"~/my\ shot.png";
         assert_eq!(dropped(escaped), Some(escaped));
-        for file in ["/d/a.png", "/d/a b.png", r"/d/a\ b.png", "/a.xlsx"] {
+        for file in [
+            "/d/a.png",
+            "/d/a b.png",
+            r"/d/a\ b.png",
+            "/a.xlsx",
+            "/v1.2 docs/a.png",
+            "/d/Screenshot 2026-01-01 at 10.32.17\u{202f}AM.png",
+            "/d/Screenshot\\ 2026-01-01\\ at\\ 10.32.17\u{202f}PM.png",
+        ] {
             assert!(bare_path(file, &Catalog::default()));
             assert_eq!(dropped(file), Some(file));
         }

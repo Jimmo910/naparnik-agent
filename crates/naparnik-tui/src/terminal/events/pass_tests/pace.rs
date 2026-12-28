@@ -146,3 +146,19 @@ fn short_choices_keep_their_origin_and_the_hint_redisplays_the_draft() {
     );
     assert!(String::from_utf8(output).unwrap().ends_with("> hello"));
 }
+
+#[test]
+fn ctrl_d_ends_only_an_empty_line() {
+    let mut editor = Editor::default();
+    let at = Instant::now();
+    let later = at + Duration::from_millis(100);
+    let end = || TermEvent::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(line_input(&mut editor, pass(at, keys("x"))).is_none());
+    assert!(line_input(&mut editor, pass(later, [end()])).is_none());
+    assert!(matches!(line_input(&mut editor, pass(later, keys("\n"))),
+        Some(Input::Submit(line)) if line.text == "x"));
+    assert!(matches!(
+        line_input(&mut editor, pass(later, [end()])),
+        Some(Input::End)
+    ));
+}

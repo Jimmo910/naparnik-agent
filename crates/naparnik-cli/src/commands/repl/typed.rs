@@ -39,7 +39,6 @@ pub(super) enum Typed {
 /// Lines of stdin, read on a thread ahead of the questions that consume them.
 pub(super) struct Lines {
     rx: UnboundedReceiver<io::Result<Submission>>,
-    mode: Option<line::Mode>,
     pasted: bool,
     failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
@@ -51,7 +50,6 @@ impl Lines {
     pub(super) fn new(rx: UnboundedReceiver<io::Result<Submission>>, drop_typeahead: bool) -> Self {
         Self {
             rx,
-            mode: None,
             pasted: false,
             failed: None,
             drop_typeahead,
@@ -63,9 +61,9 @@ impl Lines {
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         // On Windows check before the thread starts reading the pipe.
-        let mut lines = Self::new(rx, io::stdin().is_terminal());
+        let lines = Self::new(rx, io::stdin().is_terminal());
         if lines.drop_typeahead {
-            lines.interactive(tx, interrupts)?;
+            Self::interactive(tx, interrupts)?;
         } else {
             std::thread::spawn(move || super::read_lines(io::stdin().lock(), &tx));
         }
@@ -73,29 +71,29 @@ impl Lines {
     }
 
     fn interactive(
-        &mut self,
         tx: UnboundedSender<io::Result<Submission>>,
         interrupts: &mut crate::signals::Interrupts,
     ) -> io::Result<()> {
-        self.mode = Some(line::Mode::start()?);
-        // Raw input must not change how the terminal displays the renderer's newlines.
+        let mode = line::Mode::start()?;
+        // Keep the renderer's usual line endings where stty is available.
         #[cfg(unix)]
-        crate::field::stty(&["opost", "onlcr"]).ok_or_else(|| io::Error::other("stty"))?;
+        let _ = crate::field::stty(&["opost", "onlcr"]);
         let keys = interrupts.keyboard();
         // The event reader borrows its stream across awaits. Keep it on one
         // thread and wake it on shutdown even when no more keys arrive.
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            runtime.block_on(async {
+            let result = runtime.block_on(async {
                 tokio::select! {
-                    () = tx.closed() => {}
-                    result = line::read(&tx, &keys) => {
-                        if let Err(error) = result {
-                            let _ = tx.send(Err(error));
-                        }
-                    }
+                    () = tx.closed() => Ok(()),
+                    result = line::read(&tx, &keys) => result,
                 }
             });
+            // Restore signal handling before reporting the end of input or a read error.
+            drop(mode);
+            if let Err(error) = result {
+                let _ = tx.send(Err(error));
+            }
         });
         Ok(())
     }
@@ -725,6 +723,24 @@ mod tests {
             Some(text::ANSWER_AFTER_TEXT)
         );
         assert_eq!(term.refusal_for("1234", ANSWER_DELAY, Some("1234")), None);
+    }
+
+    #[tokio::test]
+    async fn an_approval_comment_accepts_confirmed_text() -> io::Result<()> {
+        let mut term = terminal(true);
+        let (tx, lines) = tokio::sync::mpsc::unbounded_channel();
+        term.lines = Lines::new(lines, true);
+        let comment = "проверь ещё раз\nперед записью";
+        for line in ["/research example", comment] {
+            tx.send(Ok(naparnik_tui::terminal::line::Submission {
+                text: line.to_owned(),
+                pasted: true,
+            }))
+            .unwrap();
+        }
+        drop(tx);
+        assert!(matches!(term.read_approval_comment().await?, Read::Line(s) if s == comment));
+        Ok(())
     }
 
     #[tokio::test]
