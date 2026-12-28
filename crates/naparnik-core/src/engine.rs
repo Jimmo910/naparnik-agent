@@ -174,6 +174,8 @@ pub struct EngineConfig {
     pub persist_rule: Option<PersistRuleFn>,
     /// The same for the consent to agents without questions.
     pub persist_agents: Option<PersistAgentsFn>,
+    /// A child engine observes withdrawals directly from its parent's policy.
+    pub agent_parent: Option<tokio::sync::watch::Receiver<PermissionPolicy>>,
     /// Warnings of the front end's session setup (journal off, mode narrowed, ...), emitted as
     /// [`Event::Warning`] right before [`Event::SessionStarted`], so every front end shows them
     /// its own way (sanitized; the TUI in its history) instead of a direct print.
@@ -238,6 +240,7 @@ impl EngineConfig {
             sleep: Arc::new(|d| Box::pin(tokio::time::sleep(d))),
             persist_rule: None,
             persist_agents: None,
+            agent_parent: None,
             start_warnings: Vec::new(),
             non_interactive: false,
             journal: None,
@@ -339,7 +342,7 @@ impl Engine {
             host,
             policy,
             config,
-            ops: ops_rx,
+            ops: closing::Ops::new(ops_rx),
             events: events_tx,
             tool_events_tx: tool_events_tx.clone(),
             tool_events: tool_events_rx,
@@ -436,6 +439,8 @@ impl From<ApiError> for Stop {
 
 #[derive(Debug, Default)]
 struct TurnStats {
+    /// Server decisions made at dispatch, after the client calls.
+    at_dispatch: Vec<ToolCall>,
     denied: u32,
     executed: u32,
     /// The user answered "no" to going on at a limit.
@@ -461,8 +466,8 @@ struct Run {
     call_id: String,
     tool: Arc<dyn Tool>,
     args: Value,
-    /// None for the concurrent batch (read-only or [`Tool::parallel`]).
-    ordered: Option<client_call::CheckedCall>,
+    checked: Box<client_call::CheckedCall>,
+    parallel: bool,
     /// The user approved running it without the sandbox ([`Tool::escalation`]).
     unsandboxed: bool,
     /// The files an edit writes, for `/rewind`.
@@ -480,7 +485,7 @@ struct State {
     host: tool_host::HostSide,
     policy: PermissionPolicy,
     config: EngineConfig,
-    ops: UnboundedReceiver<Op>,
+    ops: closing::Ops,
     events: UnboundedSender<Event>,
     /// Tools emit into this channel ([`crate::tool::ToolContext::events`]); the engine forwards
     /// the events.
@@ -1076,35 +1081,21 @@ impl State {
         let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
         for call in calls {
             match self.plan_call(call, &ctx, stats).await? {
-                Some(Planned::Allowed(run)) if run.ordered.is_none() => parallel.push(run),
+                Some(Planned::Allowed(run)) if run.parallel => parallel.push(run),
                 planned => in_order.extend(planned),
             }
         }
 
-        let started = self.started.clone();
-        let batch = futures_util::stream::iter(parallel.into_iter().map(|run| {
-            let started = &started;
-            let mut ctx = ctx.for_call(&run.call_id);
-            ctx.unsandboxed = run.unsandboxed;
-            async move {
-                started.record(&run.call_id);
-                let output = run.tool.run(run.args, &ctx).await;
-                (run.call_id, output)
-            }
-        }))
-        .buffer_unordered(MAX_PARALLEL_READS);
-        let mut batch = std::pin::pin!(batch);
-        while let Some((call_id, output)) = self
-            .race(batch.next())
+        let mut remaining = self
+            .run_parallel(parallel, &ctx, stats)
             .await
-            .inspect_err(|_| cancel.cancel())?
-        {
-            self.finish_run(&call_id, output, stats);
-        }
-        self.run_in_order(in_order, &ctx, stats)
+            .inspect_err(|_| cancel.cancel())?;
+        remaining.extend(in_order);
+        self.run_in_order(remaining, &ctx, stats)
             .await
             .inspect_err(|_| cancel.cancel())?;
         ctx.read_tracker.publish();
+        self.decide_at_dispatch(stats).await?;
         Ok(self.results(calls))
     }
 

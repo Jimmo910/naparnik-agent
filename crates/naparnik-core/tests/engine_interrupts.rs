@@ -609,6 +609,99 @@ fn slow_rejection(uuid: &str, parent: &str, call: &str) -> ScriptedStream {
     ScriptedStream::sse(echo).delay(Duration::from_secs(20))
 }
 
+async fn closing_before_input(op: Op, log: &Log) -> Harness {
+    use naparnik_core::config::AgentConsent;
+
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(
+            calls_stream("u1", "a1", &[("c1", "read_file", r#"{"path":"a.txt"}"#)])
+                .error("internal", "failed"),
+        )
+        .expect_send(slow_rejection("t1", "a1", "c1"))
+        .always_budget(Ok(budget()));
+    let tools = registry(vec![
+        FakeTool::new("read_file", Risk::ReadOnly, log),
+        FakeTool::new("run_agent", Risk::Execute, log),
+    ]);
+    let policy = policy(PermissionMode::Ask).with_agents(Some(AgentConsent::WithoutSandbox));
+    let mut h = Harness::start(script, tools, policy, config()).await;
+    h.input("раз");
+    assert!(matches!(h.turn().await.last(), Some(Event::Error { .. })));
+    h.input("новый вопрос");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.sent()[1].no_generate);
+    assert_eq!(h.script.open_streams(), 1);
+    h.send(op);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.script.open_streams(), 1);
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_during_closing_stops_the_turn_before_input() {
+    let log = Log::default();
+    let mut h = closing_before_input(Op::Interrupt, &log).await;
+    let events = timed_turn(&mut h, 30).await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted));
+    assert_eq!(h.sent().len(), 2);
+    assert!(log.lines().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_closing_stops_the_turn_before_input() {
+    let log = Log::default();
+    let mut h = closing_before_input(Op::Shutdown, &log).await;
+    let events = timed_turn(&mut h, 30).await;
+    assert_eq!(events.last(), Some(&Event::TurnInterrupted));
+    assert_eq!(h.sent().len(), 2);
+    assert!(log.lines().is_empty());
+    tokio::time::timeout(Duration::from_secs(5), &mut h.engine.task)
+        .await
+        .unwrap()
+        .unwrap();
+    h.script.verify();
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_ask_during_closing_applies_to_the_first_start() {
+    use naparnik_core::protocol::AgentQuestion;
+
+    let log = Log::default();
+    let mut h = closing_before_input(Op::AgentsAsk, &log).await;
+    h.script
+        .expect_send(calls_stream(
+            "u2",
+            "a2",
+            &[("c2", "run_agent", r#"{"command":"check"}"#)],
+        ))
+        .expect_send(SseBuilder::new().tool_message(
+            "t2",
+            "a2",
+            "c2",
+            "run_agent",
+            "rejected",
+            Some(NOT_STARTED),
+        ));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let events = h
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::ApprovalRequested {
+            agent: Some(AgentQuestion::Start { .. }),
+            ..
+        })
+    ));
+    h.send(Op::Interrupt);
+    assert_eq!(h.turn().await.last(), Some(&Event::TurnInterrupted));
+    assert!(log.lines().is_empty());
+    h.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn pending_calls_are_closed_before_a_new_input() {
     let script = ScriptedBackend::new();

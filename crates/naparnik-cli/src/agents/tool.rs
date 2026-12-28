@@ -227,12 +227,20 @@ impl Tool for RunAgent {
         let Ok(place) = place else {
             return ToolOutput::error(model_text::NO_ENGINE);
         };
-        if engine.policy().mode() == naparnik_core::config::PermissionMode::Plan {
-            let reason = naparnik_core::refusal::DenyReason::PlanReadOnly;
-            return ToolOutput::error(reason.model()).with_display(reason.screen());
+        let (label, role) = (job.label(), job.role);
+        let confirm = engine.check_agent_start(ctx, NAME, &args, &label, &job.task);
+        tokio::select! {
+            biased;
+            () = ctx.finish_asked() => {
+                return ToolOutput::error(model_text::NOT_STARTED).with_display(text::NOT_STARTED);
+            }
+            answer = confirm => {
+                if let Some(refused) = answer {
+                    return refused;
+                }
+            }
         }
         progress(ctx, text::STARTED);
-        let (label, role) = (job.label(), job.role);
         // Dropped with this call: that stops the agent.
         let mut own = ctx.clone();
         own.cancel = ctx.cancel.child_token();

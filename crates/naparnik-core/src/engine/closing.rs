@@ -1,7 +1,7 @@
 //! The turn without tools ([`crate::protocol::Op::Conclude`]): an agent asked to finish answers
 //! with what it has. Also the closing of calls that get no answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -12,12 +12,35 @@ use naparnik_api::{
 use super::{State, Stop, TurnStats, server_summary};
 use crate::model_text;
 use crate::preamble::compose_user_message;
-use crate::protocol::{CallStatus, Event, ToolKind};
+use crate::protocol::{CallStatus, Event, Op, ToolKind};
 use crate::refusal::Note;
 use crate::tool::{ToolOutput, belongs_to_mcp};
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
+
+/// Operations received during closing keep their place ahead of the channel.
+/// The ordinary consumer records each one when it handles it.
+pub(super) struct Ops {
+    channel: tokio::sync::mpsc::UnboundedReceiver<Op>,
+    pending: VecDeque<Op>,
+}
+
+impl Ops {
+    pub(super) fn new(channel: tokio::sync::mpsc::UnboundedReceiver<Op>) -> Self {
+        Self {
+            channel,
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<Op> {
+        match self.pending.pop_front() {
+            Some(op) => Some(op),
+            None => self.channel.recv().await,
+        }
+    }
+}
 
 /// The futures of one answer share this state so a queued call is marked only
 /// when first polled, even in a batch.
@@ -26,6 +49,8 @@ pub(super) struct Started(Arc<Mutex<Calls>>);
 
 #[derive(Default)]
 struct Calls {
+    /// The engine just served operations and committed the batch for dispatch.
+    dispatching: bool,
     /// Calls whose execution or approval send actually began.
     ids: HashSet<String>,
     /// Completed tools whose after_tool hooks have yet to return.
@@ -33,6 +58,14 @@ struct Calls {
 }
 
 impl Started {
+    pub(super) fn dispatch(&self) {
+        self.calls().dispatching = true;
+    }
+
+    pub(super) fn take_dispatch(&self) -> bool {
+        std::mem::take(&mut self.calls().dispatching)
+    }
+
     fn calls(&self) -> MutexGuard<'_, Calls> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -100,12 +133,19 @@ impl State {
         }
     }
 
-    /// Keep the closing request uninterruptible, but still forward the result of a tool
-    /// that outlived its turn. The front end can leave before the network deadline.
+    /// Save mode changes and forward late tool results while the closing request runs.
+    /// All other operations wait for the request to finish.
     pub(super) async fn while_closing<F: Future>(&mut self, request: F) -> F::Output {
         let mut request = std::pin::pin!(request);
         loop {
             tokio::select! {
+                Some(op) = self.ops.channel.recv() => {
+                    if matches!(op, Op::SetMode { .. }) {
+                        self.on_op_in_turn(Some(op));
+                    } else {
+                        self.ops.pending.push_back(op);
+                    }
+                }
                 Some(event) = self.tool_events.recv() => self.on_tool_event(event),
                 result = &mut request => return result,
             }

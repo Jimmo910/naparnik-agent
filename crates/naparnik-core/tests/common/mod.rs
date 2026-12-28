@@ -13,7 +13,7 @@ use naparnik_api::{Budget, BudgetLimit, BudgetLimits, OutgoingMessage, ToolConte
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle};
 use naparnik_core::permissions::PermissionPolicy;
-use naparnik_core::protocol::{Event, Op, Risk};
+use naparnik_core::protocol::{AgentQuestion, Event, Op, Risk};
 use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::ScriptedBackend;
 use serde_json::{Value, json};
@@ -282,6 +282,10 @@ impl Tool for FakeTool {
 
     fn summary(&self, args: &Value, _: &ToolContext) -> String {
         arg_summary(args)
+    }
+
+    fn agent_question(&self, _: &Value, _: &ToolContext) -> Option<AgentQuestion> {
+        (self.name == "run_agent").then_some(AgentQuestion::Start { sandboxed: false })
     }
 
     /// `unsandboxed: true` with a `reason`, like `run_command`.

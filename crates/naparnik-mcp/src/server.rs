@@ -2,7 +2,10 @@
 //! (at most [`MAX_RESTARTS`] per session), and stopping it with its whole process tree.
 
 mod attempt;
+mod child;
 mod remote;
+#[cfg(all(test, unix))]
+mod shutdown_tests;
 mod stream;
 mod texts;
 
@@ -18,7 +21,6 @@ use naparnik_core::config::{
 use naparnik_core::proxy::ProxyChoice;
 use naparnik_core::sandbox::{CommandSandbox, SandboxNotice};
 use naparnik_core::tool::WeakSharedTools;
-use process_wrap::tokio::ChildWrapper;
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -31,14 +33,13 @@ use crate::roots::{self, Client, Roots};
 use crate::secrets::Secrets;
 use crate::stderr::{self, Stderr};
 use crate::{model_text, text};
+pub(crate) use child::ChildGuard;
 pub(crate) use remote::install_tls_provider;
 use stream::Streams;
 use texts::restart_limit_text;
 
 /// How long a child may take to exit by itself after its stdin is closed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// How long to wait for the tree after it is killed.
-const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How long a server has to take the news of changed roots, the wait for its connection included.
 const ROOTS_NOTICE_LIMIT: Duration = Duration::from_secs(5);
 /// How long a start waits for the lists of resources and prompts, which may take longer.
@@ -69,28 +70,6 @@ pub(crate) struct StartContext {
     pub(crate) tools: WeakSharedTools,
     /// [`crate::McpManager::offers_changes`].
     pub(crate) changes: watch::Sender<()>,
-}
-
-/// A started child process; on drop the whole tree is killed (process group / job object).
-pub(crate) struct ChildGuard {
-    pub(crate) child: Box<dyn ChildWrapper>,
-}
-
-impl ChildGuard {
-    /// Lets the child exit by itself for a moment (its stdin is closed by then), then kills
-    /// whatever is left of its tree.
-    async fn stop(mut self) {
-        let _ = tokio::time::timeout(EXIT_GRACE, self.child.wait()).await;
-        let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(KILL_GRACE, self.child.wait()).await;
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        // Group / job: also the processes the server started. Harmless if all are gone.
-        let _ = self.child.start_kill();
-    }
 }
 
 /// The child process of a stdio server, kept apart from the connection so that

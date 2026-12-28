@@ -42,6 +42,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::listing::DirectoryProbe;
 use super::{SandboxError, ScanLimits, git_config};
 
 pub(super) mod text;
@@ -99,47 +100,65 @@ pub const GIT_KEEP_TREES: &[&str] = &["refs", "logs"];
 /// file or a `commondir` that is not a regular file the program can read, of at most 256 KiB
 /// ([`SandboxError::GitPathFile`]).
 pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
+    git_entries_with(roots, limits, None)
+}
+
+pub(super) fn git_entries_with(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
+    walk(roots, limits, probe, |_, entry, kind, git| {
+        if git {
+            let path = entry.path();
+            if kind.is_symlink() {
+                return Err(SandboxError::GitSymlink(path));
+            }
+            for target in git_paths(&path)? {
+                if !found.contains(&target) {
+                    found.push(target);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    found.sort();
+    Ok(found)
+}
+
+/// Start every explicit root once. A parent walk stops at the next root.
+fn walk(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+    mut visit: impl FnMut(&Path, &fs::DirEntry, fs::FileType, bool) -> Result<(), SandboxError>,
+) -> Result<(), SandboxError> {
     let mut seen = 0usize;
-    let mut stack: Vec<PathBuf> = roots
-        .iter()
-        .filter(|root| {
-            !roots
-                .iter()
-                .any(|other| other != *root && root.starts_with(other))
-        })
-        .cloned()
-        .collect();
+    let mut stack = roots.to_vec();
+    stack.sort();
     stack.dedup();
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        for entry in super::listing::entries(&dir, probe)? {
+            let (entry, kind) = entry?;
             seen += 1;
             if seen > limits.max_entries {
                 return Err(SandboxError::TooManyEntries {
                     limit: limits.max_entries,
                 });
             }
-            let path = entry.path();
             let name = entry.file_name();
-            if name == GIT_DIR || (cfg!(windows) && name.eq_ignore_ascii_case(GIT_DIR)) {
-                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
-                    return Err(SandboxError::GitSymlink(path));
+            let git = name == GIT_DIR || (cfg!(windows) && name.eq_ignore_ascii_case(GIT_DIR));
+            visit(&dir, &entry, kind, git)?;
+            if kind.is_dir() && !git {
+                let path = entry.path();
+                if !roots.contains(&path) {
+                    stack.push(path);
                 }
-                for target in git_paths(&path)? {
-                    if !found.contains(&target) {
-                        found.push(target);
-                    }
-                }
-            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                stack.push(path);
             }
         }
     }
-    found.sort();
-    Ok(found)
+    Ok(())
 }
 
 /// The directories under `roots` that hold an entry named `HEAD` (any letter case; not a
@@ -148,43 +167,30 @@ pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>
 /// `.git` directories and symlinks are not entered; a root inside another is walked once.
 /// Past `limits` the result is an error (the caller refuses the command).
 pub fn head_dirs(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
+    head_dirs_with(roots, limits, None)
+}
+
+pub(super) fn head_dirs_with(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
-    let mut seen = 0usize;
-    let mut stack: Vec<PathBuf> = roots
-        .iter()
-        .filter(|root| !roots.iter().any(|o| o != *root && root.starts_with(o)))
-        .cloned()
-        .collect();
-    stack.dedup();
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > limits.max_entries {
-                return Err(SandboxError::TooManyEntries {
-                    limit: limits.max_entries,
+    walk(roots, limits, probe, |dir, entry, kind, _| {
+        let name = entry.file_name();
+        if !kind.is_dir()
+            && name.to_string_lossy().eq_ignore_ascii_case(HEAD)
+            && !found.iter().any(|path| path == dir)
+        {
+            if found.len() == limits.max_found {
+                return Err(SandboxError::TooManyHeadDirs {
+                    limit: limits.max_found,
                 });
             }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            if kind.is_dir() {
-                if name != GIT_DIR {
-                    stack.push(entry.path());
-                }
-            } else if name.to_string_lossy().eq_ignore_ascii_case(HEAD) && !found.contains(&dir) {
-                if found.len() == limits.max_found {
-                    return Err(SandboxError::TooManyHeadDirs {
-                        limit: limits.max_found,
-                    });
-                }
-                found.push(dir.clone());
-            }
+            found.push(dir.to_path_buf());
         }
-    }
+        Ok(())
+    })?;
     found.sort();
     Ok(found)
 }

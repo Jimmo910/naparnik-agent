@@ -11,6 +11,7 @@ use naparnik_api::ToolCall;
 
 use super::{Run, State, Stop, TurnStats, parse_arguments, written_files};
 use crate::config::PermissionMode;
+use crate::permissions::{PermissionPolicy, PolicyDecision};
 use crate::protocol::Risk;
 use crate::tool::{Tool, ToolContext, ToolOutcome};
 
@@ -21,12 +22,37 @@ pub(in crate::engine) enum Planned {
     Later(ToolCall, Arc<dyn Tool>),
 }
 
+type AgentApproval = (tokio::sync::watch::Receiver<PermissionPolicy>, u64);
+
 /// The inputs to the permission decision.
 pub(in crate::engine) struct CheckedCall {
     pub(super) call: ToolCall,
     /// Without the hooks.
     pub(super) tool: Arc<dyn Tool>,
     pub(super) mode: PermissionMode,
+    pub(super) resets: u64,
+    pub(super) parent: Option<AgentApproval>,
+    pub(super) check_mode: bool,
+    pub(super) has_paths: bool,
+    pub(super) read_rule: Option<super::ReadRule>,
+}
+
+impl CheckedCall {
+    pub(in crate::engine) fn current(&self, policy: &PermissionPolicy) -> bool {
+        let check_mode =
+            self.check_mode || (self.has_paths && policy.mode() == PermissionMode::Plan);
+        (!check_mode || self.mode == policy.mode())
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|(parent, resets)| parent.borrow().agent_resets == *resets)
+    }
+
+    pub(in crate::engine) fn prepare(&self, ctx: &mut ToolContext) {
+        if let Some(host) = &mut ctx.host {
+            host.decided = (self.mode, self.resets);
+        }
+    }
 }
 
 pub(in crate::engine) struct Edit {
@@ -36,6 +62,24 @@ pub(in crate::engine) struct Edit {
 }
 
 impl State {
+    /// Track questions that the parent can answer on behalf of an agent.
+    pub(super) fn agent_approval(
+        &self,
+        decision: &PolicyDecision,
+        risk: Risk,
+    ) -> Option<AgentApproval> {
+        let parent = self.config.agent_parent.as_ref()?;
+        let PolicyDecision::Ask {
+            reason,
+            reads_outside,
+        } = decision
+        else {
+            return None;
+        };
+        let work = reason.is_none() && matches!(risk, Risk::Edit | Risk::Execute);
+        (work || !reads_outside.is_empty()).then(|| (parent.clone(), parent.borrow().agent_resets))
+    }
+
     /// Decides a call, or puts the decision off; `None`: it does not run.
     pub(in crate::engine) async fn plan_client(
         &mut self,
@@ -69,11 +113,14 @@ impl State {
                 {
                     break;
                 }
-                let Some(CheckedCall { call, tool, .. }) = run.ordered else {
-                    break;
-                };
+                let CheckedCall {
+                    call,
+                    tool,
+                    read_rule,
+                    ..
+                } = *run.checked;
                 next = self
-                    .decide_effect(&call, tool, run.args, ctx, stats)
+                    .decide_effect(&call, tool, run.args, ctx, stats, read_rule.as_ref())
                     .await?;
             }
         }
@@ -95,9 +142,7 @@ impl State {
         let policy = self.host.policy_changes();
         let output = self
             .race(async {
-                if let Some(call) = &run.ordered
-                    && call.mode != policy.borrow().mode()
-                {
+                if !run.checked.current(&policy.borrow()) {
                     return None;
                 }
                 started.record(&run.call_id);
@@ -120,9 +165,7 @@ impl State {
     }
 
     async fn still_allowed(&mut self, run: &Run, ctx: &ToolContext) -> Result<bool, Stop> {
-        let Some(checked) = &run.ordered else {
-            return Ok(true);
-        };
+        let checked = &run.checked;
         if let Some(edit) = &run.edit {
             let files = written_files(Risk::Edit, checked.tool.paths(&run.args, ctx));
             let now = self.look_at(files).await?;
@@ -130,6 +173,6 @@ impl State {
                 return Ok(false);
             }
         }
-        Ok(self.policy.mode() == checked.mode)
+        Ok(checked.current(&self.policy))
     }
 }

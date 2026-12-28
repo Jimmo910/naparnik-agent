@@ -72,6 +72,7 @@ impl ToolQuestion {
 /// The tool's side; cheap to clone.
 #[derive(Debug, Clone)]
 pub struct ToolHost {
+    pub(super) decided: (PermissionMode, u64),
     /// `None`: nobody can answer ([`super::EngineConfig::non_interactive`]).
     questions: Option<mpsc::UnboundedSender<Asked>>,
     policy: watch::Receiver<PermissionPolicy>,
@@ -257,6 +258,7 @@ impl State {
 
     pub(super) fn tool_host(&self) -> ToolHost {
         ToolHost {
+            decided: (self.policy.mode(), self.policy.agent_resets),
             questions: (!self.config.non_interactive).then(|| self.host.asked_tx.clone()),
             policy: self.host.policy_changes(),
             only_reads: self.host.only_reads,
