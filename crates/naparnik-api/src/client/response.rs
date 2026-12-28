@@ -20,6 +20,12 @@ pub(super) enum ReadError {
     TooLarge,
 }
 
+impl ReadError {
+    pub(super) fn can_retry(&self, idempotent: bool) -> bool {
+        matches!(self, Self::Transport(e) if idempotent || e.is_connect())
+    }
+}
+
 impl Body {
     pub(super) async fn read(
         self,

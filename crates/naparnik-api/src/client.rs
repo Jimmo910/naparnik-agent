@@ -489,6 +489,15 @@ impl Client {
         ApiError::http_body(status, body, Some(&self.key))
     }
 
+    fn response_error(&self, error: &ReadError) -> ApiError {
+        match error {
+            ReadError::Transport(e) => self.transport_error(e),
+            ReadError::TooLarge => {
+                self.decode_error(text::conversation_too_large(response::LIMIT_MIB))
+            }
+        }
+    }
+
     /// A connect timeout (it covers DNS too) is [`TimeoutKind::Connect`].
     /// reqwest marks it both "connect" and "timeout".
     fn transport_error(&self, e: &reqwest::Error) -> ApiError {
@@ -569,15 +578,9 @@ impl Client {
             tracing::debug!(%method, url = %url.as_str().replace(self.key.expose_secret(), "***"), attempt, "request");
             let (status, retry_after, bytes) = match response.read(request.timeout(timeout)).await {
                 Ok(parts) => parts,
-                Err(ReadError::TooLarge) => {
-                    let message = text::conversation_too_large(response::LIMIT_MIB);
-                    return Err(self.decode_error(message));
-                }
-                Err(ReadError::Transport(e)) => {
-                    let error = self.transport_error(&e);
-                    if network_failures < self.retry.network_retries
-                        && (idempotent || e.is_connect())
-                    {
+                Err(e) => {
+                    let error = self.response_error(&e);
+                    if network_failures < self.retry.network_retries && e.can_retry(idempotent) {
                         network_failures += 1;
                         tracing::debug!(error = %error, "retrying after a network failure");
                         (self.sleep)(self.retry.base_delay).await;
