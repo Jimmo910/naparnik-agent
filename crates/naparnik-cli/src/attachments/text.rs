@@ -45,6 +45,19 @@ pub(crate) fn confirm(question: &str, code: &str) -> String {
     format!("{question}\nРазрешить — наберите {code}. Отмена — Enter > ")
 }
 
+pub(crate) const SEND_PATH: &str = "/text";
+
+pub(crate) fn path_choice(question: &str, code: &str) -> String {
+    format!(
+        "{question}\nЧтобы прикрепить файл, наберите {code}.\n\
+         Отправить путь как текст без вложений — {SEND_PATH}.\nОтмена — Enter > "
+    )
+}
+
+pub(crate) fn path_error(reason: &str) -> String {
+    format!("{reason} Чтобы выбрать файл, введите /attach.")
+}
+
 pub(crate) fn shot(n: usize) -> String {
     format!("снимок-{n}.png")
 }

@@ -362,6 +362,18 @@ fn the_end_of_a_paste_does_not_trust_the_project_in_the_line_dialogue() {
 #[test]
 #[ignore = "CI only, needs python3 with pyte"]
 fn line_feeds_at_a_question_a_message_and_a_command() {
+    check_line_message("line-lf", |_| "Пример".to_owned());
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn editing_suspending_and_sending_a_path_as_text() {
+    check_line_message("line-edit", |sb| {
+        sb.project().join("sample.png").display().to_string()
+    });
+}
+
+fn check_line_message(scenario: &str, expected: impl FnOnce(&Sandbox) -> String) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
@@ -384,7 +396,7 @@ fn line_feeds_at_a_question_a_message_and_a_command() {
             .respond(MockResponse::sse(reply.into_bytes())),
     );
     expect_status_budget(&server, 1);
-    sb.drive(&server, "line-lf");
+    sb.drive(&server, scenario);
     server.verify();
     let requests = server.received();
     let message = requests
@@ -393,7 +405,7 @@ fn line_feeds_at_a_question_a_message_and_a_command() {
         .unwrap()
         .json();
     let content = message["content"].as_str().unwrap();
-    assert!(content.ends_with("</naparnik_env>\n\nПример"));
+    assert!(content.ends_with(&format!("</naparnik_env>\n\n{}", expected(&sb))));
 }
 
 #[test]

@@ -206,7 +206,7 @@ impl Terminal {
             () = self.interrupts.next() => Read::Interrupted,
             () = loops::sleep_until(due) => Read::Due,
         };
-        self.lines.set_prompt(text::REPL_PROMPT);
+        self.lines.set_prompt("");
         Ok(read)
     }
 
@@ -409,7 +409,7 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
     let Some(question) = trust_text(&ctx.config) else {
         return Ok(true);
     };
-    eprint!("{question}");
+    eprint!("{}", term.lines.question(&question));
     loop {
         let Read::Line(line) = term.ask(text::TRUST_QUESTION).await? else {
             term.lines.check()?;

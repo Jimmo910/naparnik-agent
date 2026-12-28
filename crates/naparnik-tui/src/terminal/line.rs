@@ -13,8 +13,14 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::events::{Reader, Record};
 use crate::app::{ANSWER_DELAY, AppInput, PassContext};
-use crate::input::Pace;
+use crate::input::{Editor as Field, History, Pace};
 use crate::text;
+pub use crate::text::REPL_PROMPT;
+
+mod screen;
+pub use screen::question;
+#[cfg(test)]
+mod tests;
 
 /// Raw terminals report LF as Ctrl+J. Classify it as Enter in the line dialogue.
 pub(super) fn line_ending(mut record: Record) -> Record {
@@ -47,12 +53,17 @@ impl From<&str> for Submission {
 pub(super) enum Input {
     Submit(Submission),
     Interrupt,
+    Suspend,
     End,
 }
 
 #[derive(Default)]
 pub(super) struct Editor {
-    text: String,
+    text: Field,
+    history: History,
+    screen: screen::Screen,
+    dirty: bool,
+    escape: bool,
     pace: Pace,
     marked: bool,
     hint: Option<Instant>,
@@ -66,14 +77,19 @@ impl Editor {
         prompt: &str,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
+        self.screen.streaming = prompt.is_empty();
         let (key, at) = match input {
             AppInput::Paste(value) => {
                 self.marked = true;
                 self.hint = None;
                 self.pace.after_paste(pass.text_at);
-                let clean = crate::input::clean(&value);
-                self.text.push_str(&clean);
-                write!(out, "{}", clean.replace('\n', "\r\n"))?;
+                self.text.insert(&value);
+                self.changed();
+                return Ok(None);
+            }
+            AppInput::Resize(width, height) => {
+                self.screen.resize((width, height));
+                self.dirty |= !self.text.is_empty();
                 return Ok(None);
             }
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => (key, at),
@@ -88,40 +104,121 @@ impl Editor {
         self.hint = None;
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
-                *self = Self::default();
+                self.clear();
+                self.screen.reset();
+                self.dirty = false;
                 return Ok(Some(Input::Interrupt));
             }
-            KeyCode::Char('d' | 'D') if ctrl && self.text.is_empty() => {
-                return Ok(Some(Input::End));
+            KeyCode::Char('z' | 'Z') if ctrl && cfg!(unix) => {
+                self.finish(prompt, out)?;
+                return Ok(Some(Input::Suspend));
             }
-            KeyCode::Char('z' | 'Z') if ctrl && cfg!(windows) && self.text.is_empty() => {
-                return Ok(Some(Input::End));
+            KeyCode::Char(c) if ctrl && self.eof(c) => return Ok(Some(Input::End)),
+            KeyCode::Delete => {
+                self.pace.break_run();
+                self.text.delete_forward();
+                self.after_delete();
             }
-            KeyCode::Char('u' | 'U') if ctrl => {
-                *self = Self::default();
-                writeln!(out, "\r")?;
+            KeyCode::Char('w' | 'W') if ctrl => {
+                self.pace.break_run();
+                self.text.delete_space_word_back();
+                self.after_delete();
             }
+            KeyCode::Char('u' | 'U') if ctrl => self.clear(),
             KeyCode::Backspace => {
                 self.pace.break_run();
-                if self.text.pop().is_some() {
-                    write!(out, "\x08 \x08")?;
-                }
-                if self.text.is_empty() {
-                    *self = Self::default();
-                }
+                self.text.delete_back();
+                self.after_delete();
             }
-            KeyCode::Esc if self.text.is_empty() => self.text.push('\x1b'),
+            KeyCode::Esc if self.text.is_empty() => self.escape = true,
             KeyCode::Tab => self.insert('\t', at, out)?,
             KeyCode::Char(c) if !ctrl && !c.is_control() => self.insert(c, at, out)?,
-            _ => {}
+            code => self.navigate(code, prompt),
         }
         Ok(None)
+    }
+
+    fn eof(&self, c: char) -> bool {
+        self.text.is_empty()
+            && !self.escape
+            && (matches!(c, 'd' | 'D') || cfg!(windows) && matches!(c, 'z' | 'Z'))
+    }
+
+    fn after_delete(&mut self) {
+        if self.text.is_empty() {
+            self.clear();
+        } else {
+            self.changed();
+        }
+    }
+
+    fn navigate(&mut self, code: KeyCode, prompt: &str) {
+        match code {
+            KeyCode::Left => self.text.move_left(),
+            KeyCode::Right => self.text.move_right(),
+            KeyCode::Home => self.text.move_line_start(),
+            KeyCode::End => self.text.move_line_end(),
+            KeyCode::Up | KeyCode::Down if prompt == REPL_PROMPT => {
+                let recalled = if code == KeyCode::Up {
+                    self.history.older(&self.text)
+                } else {
+                    self.history.newer()
+                };
+                let Some(field) = recalled else { return };
+                self.text = field;
+                self.marked = !self.text.is_empty();
+                self.escape = false;
+            }
+            _ => return,
+        }
+        self.pace.break_run();
+        self.dirty = true;
+    }
+
+    fn changed(&mut self) {
+        self.history.reset();
+        self.escape = false;
+        self.dirty = true;
+    }
+
+    fn clear(&mut self) {
+        self.history.reset();
+        *self = Self {
+            history: std::mem::take(&mut self.history),
+            screen: std::mem::take(&mut self.screen),
+            dirty: true,
+            ..Self::default()
+        };
+    }
+
+    /// Coalesce the keys of a single read into one redraw.
+    fn render(&mut self, prompt: &str, out: &mut impl Write) -> io::Result<()> {
+        if std::mem::take(&mut self.dirty) {
+            self.screen.draw(out, prompt, &self.text)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, prompt: &str, out: &mut impl Write) -> io::Result<()> {
+        self.dirty |= !self.text.at_end();
+        let cursor = self.text.cursor();
+        self.text.move_to_end();
+        self.render(prompt, out)?;
+        self.text.set_cursor(cursor);
+        self.screen.reset();
+        writeln!(out, "\r")
     }
 
     fn insert(&mut self, c: char, at: Instant, out: &mut impl Write) -> io::Result<()> {
         self.pace.insert(at, false);
         self.text.push(c);
-        write!(out, "{c}")
+        let append = self.screen.streaming && !self.dirty && self.text.at_end();
+        self.changed();
+        if append {
+            self.dirty = false;
+            write!(out, "{c}")?;
+        }
+        Ok(())
     }
 
     fn enter(
@@ -131,27 +228,39 @@ impl Editor {
         prompt: &str,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
-        writeln!(out, "\r")?;
         if together {
             self.pace.insert(at, true);
             self.hint = None;
             self.text.push('\n');
+            self.changed();
             return Ok(None);
         }
-        let command = self.text.trim_start().starts_with('/') || self.text.starts_with('!');
+        self.finish(prompt, out)?;
+        let text = self.text.text();
+        let command = text.trim_start().starts_with('/') || text.starts_with('!');
         if self.pace.needs_confirmation(command)
             && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
             writeln!(out, "{}\r", text::PASTE_RETRY)?;
-            write!(out, "{prompt}{}", self.text.replace('\n', "\r\n"))?;
+            self.dirty = true;
+            self.render(prompt, out)?;
             return Ok(None);
         }
-        let field = std::mem::take(self);
-        Ok(Some(Input::Submit(Submission {
-            text: field.text,
+        if prompt == REPL_PROMPT
+            && !text.trim().is_empty()
+            && !crate::input::private(text)
+            && naparnik_core::slash::files::dropped(text.trim()).is_none()
+        {
+            self.history.push(&self.text);
+        }
+        let submission = Submission {
+            text: if self.escape { "\x1b" } else { text }.to_owned(),
             // A short answer or a code follows the same rules as a command.
-            pasted: field.marked || field.pace.needs_confirmation(true),
-        })))
+            pasted: self.marked || self.pace.needs_confirmation(true),
+        };
+        self.clear();
+        self.dirty = false;
+        Ok(Some(Input::Submit(submission)))
     }
 }
 
@@ -167,12 +276,17 @@ pub struct Mode;
 
 impl Mode {
     pub fn start() -> io::Result<Self> {
-        enable_raw_mode()?;
         let guard = Self;
+        Self::resume()?;
+        Ok(guard)
+    }
+
+    pub fn resume() -> io::Result<()> {
+        enable_raw_mode()?;
         if io::stdout().is_terminal() {
             paste_support(crossterm::execute!(io::stdout(), EnableBracketedPaste))?;
         }
-        Ok(guard)
+        Ok(())
     }
 
     /// Restore keyboard input without waiting for the output stream.
@@ -210,19 +324,29 @@ pub async fn read(
     lines: &UnboundedSender<io::Result<Submission>>,
     interrupts: &UnboundedSender<()>,
     mut prompts: tokio::sync::watch::Receiver<String>,
+    suspend: fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = Reader::new();
     let mut field = Editor::default();
+    if let Ok(size) = crossterm::terminal::size() {
+        field.screen.resize(size);
+    }
     let mut out = echo();
     let mut prompt = prompts.borrow_and_update().clone();
     while let Some(mut pass) = reader.next_line_pass().await {
         if prompts.has_changed().unwrap_or(false) {
             prompt.clone_from(&prompts.borrow_and_update());
+            field.screen.reset();
         }
         while let Some(input) = pass.next_input(&mut None)? {
             match field.handle(input, pass.context, &prompt, &mut out)? {
                 Some(Input::End) => return Ok(()),
                 Some(Input::Interrupt) => _ = interrupts.send(()),
+                Some(Input::Suspend) => {
+                    out.flush()?;
+                    suspend()?;
+                    field.dirty = true;
+                }
                 Some(Input::Submit(line)) => {
                     if lines.send(Ok(line)).is_err() {
                         return Ok(());
@@ -231,21 +355,11 @@ pub async fn read(
                 None => {}
             }
         }
+        field.render(&prompt, &mut out)?;
         out.flush()?;
         if field.hint == Some(pass.at) {
             field.hint = Some(super::now());
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paste_markers_are_optional_on_a_legacy_console() {
-        assert!(paste_support(Err(io::ErrorKind::Unsupported.into())).is_ok());
-        assert!(paste_support(Err(io::ErrorKind::BrokenPipe.into())).is_err());
-    }
 }

@@ -6,7 +6,7 @@ Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which st
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
-     "line-lf" | "line-interrupt" | "field"}
+     "line-lf" | "line-edit" | "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -34,6 +34,7 @@ Scenarios:
   the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
 - line-lf: sendline-style writes and separate line feeds in the line dialogue.
+- line-edit: edit wrapped input, suspend and resume, send a file path as plain text.
 - line-interrupt: Ctrl+D ends input, then Ctrl+C interrupts the active turn.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
@@ -111,7 +112,7 @@ class Tui:
                 os.close(gate_w)
                 os.read(gate_r, 1)  # wait until the window size is set
                 os.chdir(cfg["cwd"])
-                os.execve(cfg["binary"], [cfg["binary"]], cfg["env"])
+                os.execve(cfg["binary"], [cfg["binary"], *cfg.get("args", [])], cfg["env"])
             finally:
                 os._exit(127)
         os.close(gate_r)
@@ -784,6 +785,71 @@ def line_lf(cfg):
         raise
 
 
+def line_edit(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["args"] = ["--no-tui", "--trust-project"]
+    tui = Tui(cfg, 32, 40)
+
+    def field(value):
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(("> " + value).rstrip()), 5),
+              f"expected current draft {value!r}")
+
+    def stopped():
+        pid, status = os.waitpid(tui.pid, os.WNOHANG | os.WUNTRACED)
+        if pid and not os.WIFSTOPPED(status):
+            tui.status = os.waitstatus_to_exitcode(status)
+            raise Failure("Ctrl+Z ended the program")
+        return pid != 0
+
+    try:
+        tui.wait_for("/help", 20)
+        field("")
+        draft = "x" * 29
+        tui.keys(draft.encode() + "界".encode())
+        tui.wait_for("界", 5)
+        tui.keys(b"\x7f")
+        field(draft)
+        tui.keys(b"\x15")
+        field("")
+        check(draft not in tui.text(), "Ctrl+U left the previous input on screen")
+        tui.keys(b"ac\x1b[Db")
+        field("abc")
+        tui.keys(b"\x1a")
+        check(tui.wait_until(stopped, 5), "Ctrl+Z did not stop the program")
+        check(not tui.raw_mode(), "expected cooked input during suspension")
+        os.kill(tui.pid, signal.SIGCONT)
+        check(tui.wait_until(tui.raw_mode, 5), "expected raw input after resume")
+        tui.keys(b"!")
+        field("ab!c")
+        tui.keys(b"\x15")
+        missing = os.path.join(cfg["cwd"], "missing.png")
+        tui.keys(b"\x1b[200~" + missing.encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Файл не найден", 5)
+        tui.wait_for("/attach", 5)
+        path = os.path.join(cfg["cwd"], "sample.png")
+        with open(path, "wb") as f:
+            f.write(b"sample")
+        tui.keys(b"\x1b[200~" + path.encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Прикрепить файл sample.png к\nвопросу?", 5)
+        tui.wait_for("Отправить путь как текст", 5)
+        tui.pump(0.8)
+        for ch in "/text":
+            tui.keys(ch.encode())
+            tui.pump(0.08)
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Строка принята.", 20)
+        tui.pump(0.8)
+        tui.keys(b"\x04")
+        check(tui.wait_exit(10) == 0, "expected a normal exit")
+        return {"screen": tui.text()}
+    finally:
+        if tui.status is None:
+            tui.show("failure")
+            tui.kill()
+
+
 def line_interrupt(cfg):
     check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     cfg["env"]["TERM"] = "dumb"
@@ -942,7 +1008,8 @@ def main():
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
-                 "line-lf": line_lf, "line-interrupt": line_interrupt, "field": field}
+                 "line-lf": line_lf, "line-edit": line_edit, "line-interrupt": line_interrupt,
+                 "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
     except Failure as e:

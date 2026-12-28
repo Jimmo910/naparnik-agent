@@ -24,6 +24,20 @@ use crate::text;
 /// `ANSWER_DELAY` of the TUI).
 const ANSWER_DELAY: Duration = Duration::from_millis(500);
 
+fn suspend() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, raise};
+
+        line::Mode::restore();
+        // Stop only this process, including in a terminal without job control.
+        raise(Signal::SIGSTOP)?;
+        line::Mode::resume()?;
+        let _ = crate::field::stty(&["opost", "onlcr"]);
+    }
+    Ok(())
+}
+
 /// What the prompt or the queue gave.
 pub(super) enum Typed {
     Input(String),
@@ -76,7 +90,7 @@ impl Lines {
         // On Windows check before the thread starts reading the pipe.
         let mut lines = Self::new(rx, io::stdin().is_terminal());
         if lines.drop_typeahead {
-            let (prompt, prompts) = watch::channel(text::REPL_PROMPT.to_owned());
+            let (prompt, prompts) = watch::channel(String::new());
             Self::interactive(tx, interrupts, prompts)?;
             lines.prompt = Some(prompt);
         } else {
@@ -102,7 +116,7 @@ impl Lines {
             let result = runtime.block_on(async {
                 tokio::select! {
                     () = tx.closed() => Ok(()),
-                    result = line::read(&tx, &keys, prompts) => result,
+                    result = line::read(&tx, &keys, prompts, suspend) => result,
                 }
             });
             // Restore signal handling before reporting the end of input or a read error.
@@ -121,10 +135,19 @@ impl Lines {
     }
 
     pub(super) fn show_prompt(&self, prompt: &str) -> io::Result<()> {
-        self.set_prompt(prompt);
+        use std::io::IsTerminal as _;
+
+        let prompt = line::question(prompt, self.drop_typeahead && io::stdout().is_terminal());
+        self.set_prompt(&prompt);
         let mut stdout = io::stdout().lock();
         stdout.write_all(prompt.as_bytes())?;
         stdout.flush()
+    }
+
+    pub(super) fn question<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        use std::io::IsTerminal as _;
+
+        line::question(text, self.drop_typeahead && io::stderr().is_terminal())
     }
 
     /// A failed read acts like EOF, including while the engine is still answering.

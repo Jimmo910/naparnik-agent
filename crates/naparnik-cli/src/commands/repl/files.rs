@@ -128,7 +128,7 @@ async fn check_line_path(
     path: &str,
     check: impl Future<Output = Result<String, &'static str>>,
     status: impl FnOnce(&'static str),
-) -> Result<bool, &'static str> {
+) -> Result<Option<String>, String> {
     tokio::pin!(check);
     let result = tokio::select! {
         biased;
@@ -139,9 +139,9 @@ async fn check_line_path(
         result = &mut check => result,
     };
     match result {
-        Ok(_) => Ok(true),
-        Err(reason) if files::path_token(path) => Err(reason),
-        Err(_) => Ok(false),
+        Ok(name) => Ok(Some(name)),
+        Err(reason) if files::path_token(path) => Err(text::path_error(reason)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -250,7 +250,7 @@ impl Repl {
         Ok(true)
     }
 
-    async fn offer_path(&mut self, input: &str) -> io::Result<bool> {
+    async fn offer_path(&mut self, input: &str) -> anyhow::Result<bool> {
         if !self.term.lines.drop_typeahead || !io::stdout().is_terminal() || self.ctx.child_command
         {
             return Ok(false);
@@ -260,11 +260,27 @@ impl Repl {
         };
         let check = crate::attachments::path::inspect(path);
         match check_line_path(path, check, |line| eprintln!("{line}")).await {
-            Ok(true) => self.file_command(FileCommand::attach(path)).await?,
-            Ok(false) => return Ok(false),
+            Ok(Some(name)) => self.choose_path(path, &name).await?,
+            Ok(None) => return Ok(false),
             Err(reason) => eprintln!("{reason}"),
         }
         Ok(true)
+    }
+
+    async fn choose_path(&mut self, path: &str, name: &str) -> anyhow::Result<()> {
+        let id = new_session_id();
+        let code = &id[id.len() - 4..];
+        let prompt = text::path_choice(&files::text::offer(name), code);
+        let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
+        let read = prompts.term.ask(&prompt).await?;
+        match prompts.line(read).as_deref() {
+            Some(text::SEND_PATH) => self.send_message(path.to_owned()).await?,
+            Some(answer) if answer == code => {
+                self.apply_file_command(FileCommand::attach(path)).await?;
+            }
+            _ => println!("{}", self.session.uploads.lock().await.summary()),
+        }
+        Ok(())
     }
 
     async fn send_files(&mut self, input: &str) -> anyhow::Result<()> {
@@ -388,15 +404,17 @@ mod tests {
         let sentence = r"\\disk.invalid\bases\Торговля выгрузи остатки в отчёт.xlsx";
         let result = check_line_path(sentence, check, |line| status.push(line)).await;
         assert_eq!(status, [files::text::CHECKING_PATH]);
-        assert_eq!(result, Ok(false));
+        assert_eq!(result, Ok(None));
         for path in [
             r"Z:\docs\scan.pdf",
             r#""\\disk.invalid\docs\my scan.pdf""#,
             r"/docs/my\ scan.pdf",
         ] {
-            let timeout = std::future::ready(Err(files::text::PATH_TIMEOUT));
-            let result = check_line_path(path, timeout, |_| {}).await;
-            assert_eq!(result, Err(files::text::PATH_TIMEOUT));
+            for reason in [files::text::PATH_TIMEOUT, files::text::PATH_UNAVAILABLE] {
+                let check = std::future::ready(Err(reason));
+                let error = check_line_path(path, check, |_| {}).await.unwrap_err();
+                assert!(error.contains(reason) && error.contains("/attach"));
+            }
         }
     }
 
