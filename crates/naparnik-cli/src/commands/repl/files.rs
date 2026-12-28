@@ -2,11 +2,12 @@
 //! neither a pipe, typeahead, a marked paste nor a generic "yes" is an answer.
 
 use std::io::{self, IsTerminal as _, Write as _};
+use std::time::Duration;
 
 use naparnik_core::config::attachment_consent::Choice;
 use naparnik_core::protocol::{Event, Op};
 use naparnik_core::session::new_session_id;
-use naparnik_core::slash::{Command, FileCommand, files, parse_with};
+use naparnik_core::slash::{Command, FileCommand, Input, files, parse_input_with, parse_with};
 use tokio::sync::Mutex;
 
 use super::{Read, Repl, Terminal};
@@ -123,7 +124,39 @@ impl<'a> FilePrompts<'a> {
     }
 }
 
+async fn check_line_path(
+    path: &str,
+    check: impl Future<Output = Result<String, &'static str>>,
+    status: impl FnOnce(&'static str),
+) -> Result<bool, &'static str> {
+    tokio::pin!(check);
+    let result = tokio::select! {
+        biased;
+        () = tokio::time::sleep(Duration::from_millis(150)) => {
+            status(files::text::CHECKING_PATH);
+            check.await
+        }
+        result = &mut check => result,
+    };
+    match result {
+        Ok(_) => Ok(true),
+        Err(reason) if files::path_token(path) => Err(reason),
+        Err(_) => Ok(false),
+    }
+}
+
 impl Repl {
+    fn path_sentence(&self, input: &str) -> bool {
+        self.term.lines.drop_typeahead && files::slash_message(input, &self.session.workmate)
+    }
+
+    pub(super) fn parse_line(&self, input: &str) -> Input {
+        if self.path_sentence(input) {
+            return Input::Text(input.trim().to_owned());
+        }
+        parse_input_with(input, &self.session.workmate)
+    }
+
     pub(super) async fn send_message(&mut self, text: String) -> anyhow::Result<()> {
         self.send(Op::UserInput { text })?;
         self.wait_for_answer().await
@@ -199,10 +232,11 @@ impl Repl {
     /// Only an input from the main prompt takes the current draft, never loop
     /// tasks, queued messages or a slash command's expansion.
     pub(super) async fn file_input(&mut self, input: &str) -> anyhow::Result<bool> {
-        if self.path_hint(input) {
+        if self.offer_path(input).await? || self.path_hint(input) {
             return Ok(true);
         }
-        let command = parse_with(input, &self.session.workmate);
+        let command =
+            parse_with(input, &self.session.workmate).filter(|_| !self.path_sentence(input));
         if matches!(command, Some(Command::New)) {
             self.session.uploads.lock().await.clear();
         }
@@ -213,6 +247,23 @@ impl Repl {
             return Ok(false);
         }
         self.send_files(input.trim()).await?;
+        Ok(true)
+    }
+
+    async fn offer_path(&mut self, input: &str) -> io::Result<bool> {
+        if !self.term.lines.drop_typeahead || !io::stdout().is_terminal() || self.ctx.child_command
+        {
+            return Ok(false);
+        }
+        let Some(path) = files::path_in_draft(input, &self.session.workmate) else {
+            return Ok(false);
+        };
+        let check = crate::attachments::path::inspect(path);
+        match check_line_path(path, check, |line| eprintln!("{line}")).await {
+            Ok(true) => self.file_command(FileCommand::attach(path)).await?,
+            Ok(false) => return Ok(false),
+            Err(reason) => eprintln!("{reason}"),
+        }
         Ok(true)
     }
 
@@ -263,7 +314,8 @@ impl Repl {
             }
             return true;
         }
-        let command = parse_with(input, &self.session.workmate);
+        let command =
+            parse_with(input, &self.session.workmate).filter(|_| !self.path_sentence(input));
         if matches!(command, Some(Command::Files(_))) {
             eprintln!("{}", files::text::BUSY);
             return true;
@@ -282,7 +334,7 @@ impl Repl {
     }
 
     fn path_hint(&self, input: &str) -> bool {
-        if !files::bare_path(input, &self.session.workmate) {
+        if self.path_sentence(input) || !files::bare_path(input, &self.session.workmate) {
             return false;
         }
         eprintln!("{}", files::text::PATH_HINT);
@@ -325,6 +377,28 @@ impl Repl {
 mod tests {
     use super::super::{IdlePresses, Lines};
     use super::*;
+
+    #[tokio::test]
+    async fn a_slow_drive_reports_progress_and_keeps_sentences_as_messages() {
+        let mut status = Vec::new();
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err(files::text::PATH_TIMEOUT)
+        };
+        let sentence = r"\\disk.invalid\bases\Торговля выгрузи остатки в отчёт.xlsx";
+        let result = check_line_path(sentence, check, |line| status.push(line)).await;
+        assert_eq!(status, [files::text::CHECKING_PATH]);
+        assert_eq!(result, Ok(false));
+        for path in [
+            r"Z:\docs\scan.pdf",
+            r#""\\disk.invalid\docs\my scan.pdf""#,
+            r"/docs/my\ scan.pdf",
+        ] {
+            let timeout = std::future::ready(Err(files::text::PATH_TIMEOUT));
+            let result = check_line_path(path, timeout, |_| {}).await;
+            assert_eq!(result, Err(files::text::PATH_TIMEOUT));
+        }
+    }
 
     #[tokio::test]
     async fn failed_reads_decline_both_file_questions_and_preserve_the_error() -> io::Result<()> {

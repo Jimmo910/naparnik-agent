@@ -32,11 +32,11 @@ impl Channel {
     pub(super) fn request(&self, action: FileRequest) {
         match action {
             // A stalled network drive must never hold up a command or its cancellation.
-            FileRequest::Inspect(paste) => {
+            FileRequest::Inspect { id, path } => {
                 let replies = self.replies.clone();
-                tokio::task::spawn_blocking(move || {
-                    let name = crate::attachments::path::offered_name(&paste);
-                    let inspected = FileReply::Inspected { paste, name };
+                tokio::spawn(async move {
+                    let result = crate::attachments::path::inspect(&path).await;
+                    let inspected = FileReply::Inspected { id, result };
                     let _ = replies.send(HostReply::FilesForMessage(inspected));
                 });
             }
@@ -133,7 +133,7 @@ impl Worker {
                 None
             }
             FileRequest::Recover => uploads.recover(&self.sender).map(|_| Ok(None)),
-            FileRequest::Inspect(_) | FileRequest::Answer(_) | FileRequest::Cancel => None,
+            FileRequest::Inspect { .. } | FileRequest::Answer(_) | FileRequest::Cancel => None,
         }
     }
 }

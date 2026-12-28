@@ -6,7 +6,7 @@ use super::paste::MIN_BURST_CHARS;
 const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
 const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Pace {
     last: Option<Instant>,
     run: usize,
@@ -49,6 +49,10 @@ impl Pace {
         }
         self.last = Some(at);
         self.burst |= joined_enter || self.run >= MIN_BURST_CHARS;
+    }
+
+    pub(crate) fn require_confirmation(&mut self) {
+        self.burst = true;
     }
 
     pub(crate) fn needs_confirmation(&self, command: bool) -> bool {

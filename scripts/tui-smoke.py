@@ -699,6 +699,25 @@ def paste_with_y(tui):
     tui.pump(0.8)
 
 
+def line_file_offer(tui, cwd):
+    path = os.path.join(cwd, "test image.png")
+    with open(path, "wb") as f:
+        f.write(b"sample")
+    tui.keys(b"\x1b[200~" + f'"{path}"\r\n'.encode() + b"\x1b[201~")
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Прикрепить файл test image.png к вопросу?", 5)
+    tui.pump(0.8)
+    match = re.search(r"наберите ([a-z2-7]{4})\.", tui.text())
+    check(match, "expected a code to select the file")
+    start = len(tui.raw)
+    tui.keys(b"\x1b[200~" + match.group(1).encode() + b"\x1b[201~")
+    tui.enter(SUBMIT_GAP)
+    check(tui.wait_until(lambda: "Наберите ответ вручную".encode() in tui.raw[start:], 5),
+          "expected a request to type the code")
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Вложений нет", 5)
+
+
 def line_trust(cfg):
     cfg["env"]["TERM"] = "dumb"
     tui = Tui(cfg, 100, 40)
@@ -707,6 +726,7 @@ def line_trust(cfg):
         paste_with_y(tui)
         tui.type("n\r")
         tui.wait_for("/help", 20)
+        line_file_offer(tui, cfg["cwd"])
         tui.keys(b"/quit")
         tui.pump(0.6)
         tui.enter()
@@ -819,6 +839,39 @@ def line_queue(cfg):
         raise
 
 
+def path_offers(tui, cwd):
+    path = os.path.join(cwd, "my scan.pdf")
+    with open(path, "wb") as f:
+        f.write(b"sample")
+    question = "Прикрепить файл my scan.pdf к вопросу?"
+    for draft, marked in [(f'"{path}"', True), (f'"{path}"\n', True), (f"'{path}'", False),
+                          (path.replace(" ", r"\ "), False)]:
+        tui.wait_field(INPUT_HINT)
+        if marked:
+            tui.keys(b"\x1b[200~" + draft.encode() + b"\x1b[201~")
+        else:
+            tui.keys(draft.encode())
+        if not marked or draft.endswith("\n"):
+            tui.wait_for("scan.pdf", 5)
+            tui.enter(SUBMIT_GAP)
+        tui.wait_for(question, 5)
+        tui.keys(b"\x1b")
+        check(tui.wait_gone(question, 5), "Esc did not close the attachment question")
+        tui.wait_for("scan.pdf", 5)
+        if draft.endswith("\n"):
+            tui.keys(b"\x15")
+        tui.keys(b"\x15")
+        tui.wait_field(INPUT_HINT)
+    missing = os.path.join(cwd, "absent.pdf")
+    tui.keys(f'"{missing}"'.encode())
+    tui.wait_for("absent.pdf", 5)
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Файл не найден", 5)
+    tui.wait_for("полсекунды", 5)
+    tui.keys(b"\x15")
+    tui.wait_field(INPUT_HINT)
+
+
 def field(cfg):
     editor = os.path.join(cfg["cwd"], os.pardir, "editor.sh")
     with open(editor, "w", encoding="utf-8") as f:
@@ -830,6 +883,7 @@ def field(cfg):
         choose_trust(tui, True)
         tui.wait_for(INPUT_HINT, 20)
         tui.pump(0.3)
+        path_offers(tui, cfg["cwd"])
         command(tui, "!echo own-$((40+2))")
         tui.wait_for("own-42", 20)
         tui.wait_for("exit code: 0", 5)

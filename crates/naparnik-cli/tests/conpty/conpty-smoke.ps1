@@ -304,6 +304,35 @@ function Confirm-PastedLines {
     [void](Await-Screen 'empty after short paste' { param($s) (Row-Of $s $short) -eq -1 -and $s.CursorX -eq 2 })
 }
 
+function Confirm-PastedPath {
+    $file = Join-Path $settings.project 'my scan.pdf'
+    [IO.File]::WriteAllText($file, 'sample', $utf8)
+    $quoted = '"' + $file + '"'
+    $esc = [string][char]27
+    $marked = $esc + '[200~' + $quoted + $esc + '[201~'
+    Confirm-PathOffer $marked $quoted
+    Confirm-PathOffer $quoted $quoted
+}
+
+function Confirm-PathOffer($inputPath, $quoted) {
+    $pty.Send($inputPath)
+    [void](Await-Screen 'pasted file name' {
+        param($s)
+        ($s.Rows -join '').Contains('my scan.pdf')
+    })
+    Start-Sleep -Milliseconds 100
+    $pty.Send([string][char]13)
+    [void](Await-Screen 'attachment question' { param($s) (Row-Of $s $settings.offer) -ge 0 })
+    Send-Key 27 1 27 1 0
+    Send-Key 27 1 27 0 0
+    [void](Await-Screen 'original path after Escape' {
+        param($s)
+        (Row-Of $s $settings.offer) -eq -1 -and ($s.Rows -join '').Contains($quoted)
+    })
+    Type-Keys ([string][char]21)
+    [void](Await-Screen 'cleared path' { param($s) $s.CursorX -eq 2 -and (Row-Of $s 'my scan.pdf') -eq -1 })
+}
+
 function Invoke-Smoke {
     $before = Await-File 'before.json' 20
     Assert-Scenario ((Row-Of $before $marker) -ge 0) 'missing shell marker before starting application'
@@ -380,6 +409,7 @@ function Invoke-Smoke {
     [void](Await-Screen 'cleared draft' { param($s) (Row-Of $s 'draft-keXep') -eq -1 })
     Confirm-AltCodes
     Confirm-PastedLines
+    Confirm-PastedPath
     Submit-Line '/exit'
     $after = Await-Exit
     Assert-Scenario ($after.screen.InputMode -eq $before.InputMode) 'console input mode was not restored'

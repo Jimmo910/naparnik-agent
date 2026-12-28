@@ -24,8 +24,12 @@ pub(crate) struct PassContext {
 pub(super) struct PasteGuard {
     /// During a question the first isolated key can still be the end of a burst.
     dialog_burst: bool,
+    /// A line break following text is distinct from a repeating Enter key.
+    pub(super) dialog_char: Option<char>,
     /// In a comment a trailing character can have its own line break.
     comment_tail: bool,
+    /// A line break in the draft can explain the next step without arming a retry.
+    line_hint: Option<&'static str>,
     drawing_hint: bool,
     /// Only another isolated Enter on the same line may confirm the hint.
     pub(super) retry: Option<(String, Instant)>,
@@ -61,6 +65,8 @@ impl App {
         at: Option<Instant>,
         fx: &mut Vec<AppEffect>,
     ) {
+        self.paste_guard.line_hint = None;
+        self.paste_guard.dialog_char = None;
         self.paste_guard.retry = None;
         if let Some(at) = at {
             self.last_key = Some(at);
@@ -99,9 +105,21 @@ impl App {
         pass: PassContext,
         fx: &mut Vec<AppEffect>,
     ) {
-        self.flush_paste();
+        self.paste_guard.line_hint = None;
+        // A separate Enter waits for the offer. Further text still extends the draft.
+        if self.files.inspecting()
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && pass.text_at.is_none()
+            && !self.dialog_open()
+            && !self.in_key_burst(at)
+        {
+            self.files.wait_for_path(at);
+            return;
+        }
+        self.files.stop_inspection();
         if self.last_key.is_none() {
-            self.input.pace.break_run();
+            self.input.pace().break_run();
         }
         if key.code != KeyCode::Enter || !key.modifiers.is_empty() || self.dialog_open() {
             self.paste_guard.retry = None;
@@ -109,7 +127,7 @@ impl App {
         let gap = self.last_key.map_or(Duration::MAX, |previous| {
             at.saturating_duration_since(previous)
         });
-        let continuing = self.input.pace.continuing(at);
+        let continuing = self.input.pace().continuing(at);
         let burst = self.key_read(at, fx);
         let comment = self.approval.as_ref().is_some_and(|a| a.comment.is_some());
         let comment_tail = comment && self.paste_guard.comment_tail;
@@ -123,7 +141,7 @@ impl App {
             KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
             KeyCode::Enter => {
-                burst || comment_tail || pass.text_at.is_some() || self.input.pace.together(at)
+                burst || comment_tail || pass.text_at.is_some() || self.input.pace().together(at)
             }
             _ => burst,
         };
@@ -135,20 +153,38 @@ impl App {
         } else {
             self.handle_key(key, at, burst, fx);
         }
+        self.paste_guard.dialog_char = match key.code {
+            KeyCode::Char(c) if self.dialog_open() => Some(c),
+            _ => None,
+        };
+        self.record_insert(key, before, at, burst, continuing);
+    }
+
+    fn record_insert(
+        &mut self,
+        key: KeyEvent,
+        before: usize,
+        at: Instant,
+        burst: bool,
+        continuing: bool,
+    ) {
         if self.input.text().len() > before
             && (matches!(key.code, KeyCode::Char(_))
                 || burst && matches!(key.code, KeyCode::Tab | KeyCode::Enter))
         {
+            if key.code == KeyCode::Enter && key.modifiers.is_empty() && before > 0 {
+                self.paste_guard.line_hint = Some(text::JOINED_ENTER);
+            }
             let count = if key.code == KeyCode::Tab {
                 self.input.text().len() - before
             } else {
                 1
             };
             for _ in 0..count {
-                self.input.pace.insert(at, key.code == KeyCode::Enter);
+                self.input.pace().insert(at, key.code == KeyCode::Enter);
             }
         } else if !continuing || (key.code == KeyCode::Tab && !burst) {
-            self.input.pace.break_run();
+            self.input.pace().break_run();
         }
     }
 
@@ -172,7 +208,7 @@ impl App {
             return false;
         }
         let line = self.input.expanded_text();
-        if key.code == KeyCode::Enter && self.path_enter(&line, fx) {
+        if key.code == KeyCode::Enter && self.path_enter(&line, at, fx) {
             return true;
         }
         if self.input.pasted_command() == Some(PasteKind::Marked)
@@ -184,10 +220,12 @@ impl App {
             self.note(text::FILE_TYPED, self.theme.warning(), fx);
             return true;
         }
-        let command = line.trim_start().starts_with('/') || line.starts_with('!');
+        let command = line.starts_with('!')
+            || (line.trim_start().starts_with('/')
+                && !naparnik_core::slash::files::slash_message(&line, &self.workmate.catalog));
         if key.code == KeyCode::Tab
             || line.trim().is_empty()
-            || !self.input.pace.needs_confirmation(command)
+            || !self.input.pace().needs_confirmation(command)
         {
             return false;
         }
@@ -199,7 +237,7 @@ impl App {
         self.confirm_input(line, at, hint, fx)
     }
 
-    fn confirm_input(
+    pub(super) fn confirm_input(
         &mut self,
         line: String,
         at: Instant,
@@ -252,6 +290,18 @@ impl App {
                     fx.push(AppEffect::SendOp(Op::Interrupt));
                 }
             }
+        }
+    }
+
+    pub(super) fn field_hint(&self) -> Option<&'static str> {
+        if self.quit_armed() {
+            Some(text::STATUS_QUIT_HINT)
+        } else if self.dialog_open() {
+            None
+        } else if self.files.inspecting() {
+            Some(naparnik_core::slash::files::text::CHECKING_PATH)
+        } else {
+            self.paste_guard.line_hint
         }
     }
 

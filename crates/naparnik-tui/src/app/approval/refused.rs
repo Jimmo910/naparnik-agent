@@ -80,7 +80,11 @@ impl ApprovalPrompt {
                 }
                 _ => {}
             }
-        } else if plain && matches!(key.code, KeyCode::Char(_)) {
+        } else if (plain && matches!(key.code, KeyCode::Char(_)))
+            || key.code == KeyCode::Enter
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('j' | 'J')))
+        {
             self.refuse_text();
         }
     }

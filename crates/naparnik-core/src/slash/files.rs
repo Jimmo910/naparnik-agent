@@ -79,26 +79,71 @@ fn unix_path(text: &str) -> bool {
         return false;
     };
     let path = rest.replace(r"\ ", "");
-    let mut parts = path.split(' ');
-    let Some(first) = parts.next() else {
-        return false;
-    };
+    let first = path.split(' ').next().unwrap_or_default();
+    first.contains(['/', '.']) && single_path(&path)
+}
+
+/// An unquoted path may contain spaces. Reject a second path or a request
+/// that names both an input and an output file.
+fn single_path(path: &str) -> bool {
     if path.starts_with(char::is_whitespace)
-        || parts.any(absolute)
-        || text.contains('"')
-        || text.chars().any(char::is_control)
+        || path.split(' ').skip(1).any(absolute)
+        || path.contains('"')
+        || path.chars().any(char::is_control)
     {
         return false;
     }
-    // Do not combine an input filename and a request mentioning another file.
-    let name = path.rsplit('/').next().unwrap_or_default();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
     if let Some((start, rest)) = name.split_once(' ')
-        && start.contains('.')
-        && rest.contains('.')
+        && let Some((_, suffix)) = start.rsplit_once('.')
+        && !suffix.chars().all(|c| c.is_ascii_digit())
     {
-        return false;
+        return !rest.contains('.');
     }
-    first.contains(['/', '.'])
+    true
+}
+
+/// Line endings belong to the draft, not the name used for the metadata check.
+pub fn path_in_draft<'a>(text: &'a str, catalog: &Catalog) -> Option<&'a str> {
+    let path = text.trim_start_matches(' ').trim_end_matches(['\r', '\n']);
+    dropped(path)?;
+    (!path.starts_with('/') || bare_path(path, catalog)).then_some(path)
+}
+
+/// A single word can be quoted or include spaces escaped by the file manager.
+pub fn path_token(text: &str) -> bool {
+    let raw = text.trim();
+    unquoted(raw) != raw || !raw.replace(r"\ ", "").contains(char::is_whitespace)
+}
+
+/// A sentence beginning with an absolute path is text even on a command line.
+pub fn slash_message(text: &str, catalog: &Catalog) -> bool {
+    let line = text.trim();
+    line.starts_with('/')
+        && !path_token(line)
+        && line
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| bare_path(first, catalog))
+}
+
+/// Only local names are eligible for immediate inspection on a marked paste.
+pub fn check_on_paste(text: &str) -> bool {
+    let path = unquoted(text.trim());
+    if let Some(url) = path.strip_prefix("file://") {
+        let address = url.strip_prefix("localhost").unwrap_or(url);
+        return address
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.starts_with(['/', '\\', '%']));
+    }
+    !matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
+pub fn device_path(path: &str) -> bool {
+    matches!(
+        path.as_bytes(),
+        [b'/' | b'\\', b'/' | b'\\', b'.', b'/' | b'\\', ..]
+    )
 }
 
 /// Use the active command catalog, including project commands, skills and server prompts.
@@ -118,6 +163,9 @@ pub fn bare_path(text: &str, catalog: &Catalog) -> bool {
 
 pub fn dropped(text: &str) -> Option<&str> {
     let raw = text.trim();
+    if device_path(unquoted(raw)) {
+        return None;
+    }
     if raw.starts_with('/') {
         return (unix_path(text) && supported(raw)).then_some(raw);
     }
@@ -128,12 +176,10 @@ pub fn dropped(text: &str) -> Option<&str> {
     if !absolute(path) || !supported(path) || path.contains('"') {
         return None;
     }
-    // Only one shell word. Never infer a file from the beginning and end of a sentence.
     if raw == path {
-        if path.replace(r"\ ", "").contains(char::is_whitespace) {
-            return None;
-        }
-    } else if raw.starts_with('\'') && path.contains('\'') {
+        return single_path(&path.replace(r"\ ", "")).then_some(path);
+    }
+    if raw.starts_with('\'') && path.contains('\'') {
         return None;
     }
     Some(path)
@@ -144,7 +190,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_token_can_include_quoted_and_escaped_spaces() {
+        for path in [
+            r"C:\docs\one.pdf",
+            r#""C:\my docs\a.pdf""#,
+            "'/docs/a b.png'",
+            r"/a\ b.png ",
+        ] {
+            assert!(path_token(path));
+        }
+        for line in [
+            "/docs/project найди отчёт.docx",
+            r"C:\docs\my scan.pdf",
+            "~/a.pdf b",
+        ] {
+            assert!(!path_token(line));
+        }
+        for path in [
+            r"\\.\pipe\name.png",
+            r#""\\.\pipe\name.png""#,
+            "//./pipe/name.png",
+        ] {
+            assert_eq!(dropped(path), None);
+        }
+    }
+
+    #[test]
     fn a_single_full_path_is_a_candidate() {
+        let catalog = Catalog::default();
+        assert_eq!(
+            path_in_draft("  /docs/file.pdf\r\n", &catalog),
+            Some("/docs/file.pdf")
+        );
+        assert_eq!(
+            path_in_draft("/docs/one.pdf\n/docs/two.pdf", &catalog),
+            None
+        );
+        assert_eq!(path_in_draft("/attach a.pdf\n", &catalog), None);
         for path in [
             "/d/a.PDF",
             "file:///d/a%20b.docx",
@@ -157,6 +239,17 @@ mod tests {
         }
         let escaped = r"~/my\ shot.png";
         assert_eq!(dropped(escaped), Some(escaped));
+        for path in [
+            r"C:\my docs\scan 1.pdf",
+            r"C:\docs\v1.2 final.report.pdf",
+            "/docs/v1.2 final.report.pdf",
+            r"\\disk.invalid\docs\my scan.pdf",
+            "C:/my docs/scan 1.pdf",
+            "~/my docs/scan 1.pdf",
+        ] {
+            assert_eq!(dropped(path), Some(path));
+            assert_eq!(dropped(&format!("\"{path}\" ")), Some(path));
+        }
         for file in [
             "/d/a.png",
             "/d/a b.png",
@@ -177,6 +270,10 @@ mod tests {
             "/d/in.csv сделай out.xlsx",
             "~/in.csv сделай out.xlsx",
             r"C:\data\in.csv преобразуй в out.xlsx",
+            r"C:\data\a.png C:\data\b.png",
+            r"C:\data\a.png /d/b.png",
+            r#""C:\a.png" "C:\b.pdf""#,
+            r"~/a.pdf !echo test.pdf",
             "~/one.png ~/two.png",
             "'~/one.png' '~/two.png'",
             "~/a.png\n",

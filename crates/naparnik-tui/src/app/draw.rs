@@ -460,8 +460,8 @@ fn notes(app: &App) -> Vec<Span<'static>> {
         spans.push(Span::styled(search, theme.accent()));
         spans.push(Span::styled(" · ", theme.dim()));
     }
-    if app.quit_armed() {
-        spans.push(Span::styled(text::STATUS_QUIT_HINT, theme.warning()));
+    if let Some(hint) = app.field_hint() {
+        spans.push(Span::styled(hint, theme.warning()));
         spans.push(Span::styled(" · ", theme.dim()));
     }
     append_rewind_hint(app, &mut spans);

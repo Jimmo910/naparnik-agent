@@ -112,7 +112,10 @@ pub enum HostRequest {
 /// Paths and questions are private to the host and its current screen.
 #[derive(Clone, PartialEq, Eq)]
 pub enum FileRequest {
-    Inspect(String),
+    Inspect {
+        id: u64,
+        path: String,
+    },
     Command(naparnik_core::slash::FileCommand),
     Answer(bool),
     Send {
@@ -127,8 +130,8 @@ pub enum FileRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub enum FileReply {
     Inspected {
-        paste: String,
-        name: Option<String>,
+        id: u64,
+        result: Result<String, &'static str>,
     },
     Question(String),
     Draft {

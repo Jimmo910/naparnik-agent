@@ -624,11 +624,11 @@ mod tests {
         let draft = session.uploads.lock().await;
         for (name, exists) in [("local.png", true), ("absent.png", false)] {
             let path = format!("'{}'", ctx.cwd.join(name).display());
-            channel.request(FileRequest::Inspect(path.clone()));
+            channel.request(FileRequest::Inspect { id: 7, path });
             let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?;
             assert!(matches!(reply, Some(HostReply::FilesForMessage(
-                FileReply::Inspected { paste, name: found }
-            )) if paste == path && found.as_deref() == exists.then_some(name)));
+                FileReply::Inspected { id: 7, result }
+            )) if result.as_deref().ok() == exists.then_some(name)));
         }
         assert_eq!(draft.marks().len(), 1);
         drop(draft);

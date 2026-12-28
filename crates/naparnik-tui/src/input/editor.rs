@@ -37,6 +37,8 @@ pub(crate) enum PasteKind {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Editor {
     text: String,
+    /// The pace belongs to the draft, including while a question or history hides it.
+    pub(super) pace: super::Pace,
     cache: Cache,
     /// Byte offset of the cursor, always on a grapheme boundary and outside the placeholders.
     cursor: usize,
@@ -167,6 +169,9 @@ impl Editor {
 
     /// Append the original text, giving each large pasted part a fresh placeholder.
     pub(super) fn append(&mut self, other: &Self, mut label: impl FnMut(&str) -> Option<String>) {
+        if other.pace.needs_confirmation(false) {
+            self.pace.require_confirmation();
+        }
         self.move_to_end();
         let mut from = 0;
         for ((range, kind), text) in other.pasted.iter().zip(other.pasted_texts()) {
@@ -184,6 +189,7 @@ impl Editor {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.pace = Default::default();
         self.cache.invalidate();
         self.pasted.clear();
         self.folds.clear();

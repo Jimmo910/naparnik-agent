@@ -1,21 +1,74 @@
 //! Paths from the terminal, including file managers' URLs. Never use the shell.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use naparnik_core::config::expand_home;
 use naparnik_core::sandbox::home_dir;
+use naparnik_core::slash::files;
 
 use super::text;
 
+/// The system call can outlive the wait for a network drive. Only the task
+/// waiting here can return a result to the terminal.
+pub(crate) async fn inspect(path: &str) -> Result<String, &'static str> {
+    let path = path.to_owned();
+    let check = tokio::task::spawn_blocking(move || offered_name(&path));
+    with_deadline(check, Duration::from_secs(3)).await
+}
+
+async fn with_deadline(
+    mut check: tokio::task::JoinHandle<Result<String, &'static str>>,
+    limit: Duration,
+) -> Result<String, &'static str> {
+    match tokio::time::timeout(limit, &mut check).await {
+        Ok(result) => result.unwrap_or(Err(files::text::PATH_UNAVAILABLE)),
+        Err(_) => {
+            // Cancel queued work that has not yet entered the filesystem.
+            check.abort();
+            Err(files::text::PATH_TIMEOUT)
+        }
+    }
+}
+
 /// Check only metadata here. Reading the file still requires the user's selection
 /// and the normal permission checks, including the separate outside-project question.
-pub(crate) fn offered_name(paste: &str) -> Option<String> {
-    let input = naparnik_core::slash::files::dropped(paste)?;
-    let path = resolve(input).ok()?;
-    if !path.is_absolute() || !path.symlink_metadata().ok()?.is_file() {
-        return None;
+fn offered_name(paste: &str) -> Result<String, &'static str> {
+    let missing = files::text::PATH_UNAVAILABLE;
+    let input = files::dropped(paste).ok_or(missing)?;
+    let path = resolve(input).map_err(|_| missing)?;
+    let name = path.to_str().ok_or(missing)?;
+    if !path.is_absolute() || files::device_path(name) {
+        return Err(missing);
     }
-    Some(naparnik_api::attachment_filename(path.to_str()?).to_owned())
+    if cfg!(windows)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(device_name)
+    {
+        return Err(files::text::NOT_REGULAR);
+    }
+    if !path.symlink_metadata().map_err(|_| missing)?.is_file() {
+        return Err(files::text::NOT_REGULAR);
+    }
+    Ok(naparnik_api::attachment_filename(name).to_owned())
+}
+
+fn device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        stem.as_bytes(),
+        [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+    )
 }
 
 pub(crate) fn display_name(input: &str) -> String {
@@ -80,10 +133,43 @@ fn percent_decoded(address: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_slow_metadata_check_has_a_deadline() {
+        let waiting = tokio::spawn(std::future::pending());
+        assert_eq!(
+            with_deadline(waiting, Duration::ZERO).await,
+            Err(files::text::PATH_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn windows_devices_are_distinct_from_regular_names() {
+        for name in ["CON.png", "nul.pdf", "LPT1.jpg", "COM2.png"] {
+            assert!(device_name(name));
+        }
+        assert!(!device_name("console.png"));
+    }
+
+    #[test]
+    fn the_entire_name_must_be_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("v1.2 final.report.pdf");
+        std::fs::write(&file, b"sample").unwrap();
+        let request = format!("{} найди отчёт.docx", folder.display());
+        assert_eq!(offered_name(&request), Err(files::text::PATH_UNAVAILABLE));
+        assert_eq!(
+            offered_name(file.to_str().unwrap()).as_deref(),
+            Ok("v1.2 final.report.pdf")
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn only_regular_files_with_a_supported_name_are_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -93,10 +179,15 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         std::fs::create_dir(dir.path().join("folder.pdf")).unwrap();
         std::fs::write(dir.path().join("file.csv"), b"").unwrap();
-        for name in ["missing.png", "link.png", "folder.pdf", "file.csv"] {
+        for (name, why) in [
+            ("missing.png", files::text::PATH_UNAVAILABLE),
+            ("link.png", files::text::NOT_REGULAR),
+            ("folder.pdf", files::text::NOT_REGULAR),
+            ("file.csv", files::text::PATH_UNAVAILABLE),
+        ] {
             assert_eq!(
                 offered_name(&format!("'{}'", dir.path().join(name).display())),
-                None
+                Err(why)
             );
         }
         for paste in [
@@ -106,10 +197,11 @@ mod tests {
             format!("file://{}", file.display().to_string().replace(' ', "%20")),
             format!("'{}'", file.display().to_string().replace(' ', r"\ ")),
         ] {
-            assert_eq!(offered_name(&paste).as_deref(), Some("photo 1.png"));
+            assert_eq!(offered_name(&paste).as_deref(), Ok("photo 1.png"));
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_screenshot_with_a_narrow_space_is_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -120,10 +212,11 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         let path = file.display().to_string();
         for paste in [path.replace(' ', r"\ "), path] {
-            assert_eq!(offered_name(&paste).as_deref(), Some(name));
+            assert_eq!(offered_name(&paste).as_deref(), Ok(name));
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dropped_path_is_read_as_the_terminal_writes_it() {
         for (path, meant) in [

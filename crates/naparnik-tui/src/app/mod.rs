@@ -214,6 +214,7 @@ pub struct App {
     plan: Option<Plan>,
     pub input: InputState,
     files: pictures::Files,
+    next_inspection: u64,
     pub approval: Option<ApprovalPrompt>,
     /// The `/resume` list while it is open.
     pub resume: Option<ResumeList>,
@@ -282,6 +283,7 @@ impl App {
             plan: None,
             input: input_field(options.width),
             files: pictures::Files::default(),
+            next_inspection: 0,
             approval: None,
             resume: None,
             removing: Vec::new(),

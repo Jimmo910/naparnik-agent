@@ -77,12 +77,19 @@ fn paste_and_drop_offer_only_a_checked_file_and_never_record_an_attachment() {
 
 fn inspect(app: &mut App, path: &str) {
     let fx = app.handle(AppInput::Paste(path.into()));
-    assert_eq!(fx, [request(FileRequest::Inspect(path.into()))]);
+    let id = app.next_inspection;
+    assert_eq!(
+        fx,
+        [request(FileRequest::Inspect {
+            id,
+            path: path.into()
+        })]
+    );
     reply(
         app,
         FileReply::Inspected {
-            paste: path.into(),
-            name: Some("photo 1.jpg".into()),
+            id,
+            result: Ok("photo 1.jpg".into()),
         },
     );
 }
@@ -150,19 +157,25 @@ fn unmarked_absolute_path_is_checked_only_from_the_users_field() {
         press(&mut app, KeyCode::Char(c), now);
     }
     let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY);
-    assert_eq!(fx, [request(FileRequest::Inspect(path.into()))]);
+    assert_eq!(
+        fx,
+        [request(FileRequest::Inspect {
+            id: 1,
+            path: path.into()
+        })]
+    );
     assert!(app.input.history().is_empty());
     reply(
         &mut app,
         FileReply::Inspected {
-            paste: path.into(),
-            name: None,
+            id: 1,
+            result: Err(files::text::PATH_UNAVAILABLE),
         },
     );
     assert_eq!(app.input.expanded_text(), path);
-    let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY * 2);
-    assert!(format!("{fx:?}").contains("/attach"));
-    assert!(!format!("{fx:?}").contains("folder"));
+    let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY + ANSWER_GAP);
+    assert!(fx.is_empty());
+    assert_eq!(app.input.expanded_text(), path);
     let mut app = self::app();
     app.input.bring_back(&[path.into()]);
     let fx = press(&mut app, KeyCode::Enter, now);
@@ -307,8 +320,10 @@ fn missing_files_and_late_replies_never_eat_text() {
         reply(
             &mut app,
             FileReply::Inspected {
-                paste: path.into(),
-                name: (!more.is_empty()).then(|| "first.pdf".into()),
+                id: 1,
+                result: (!more.is_empty())
+                    .then(|| "first.pdf".into())
+                    .ok_or(files::text::PATH_UNAVAILABLE),
             },
         );
         assert_eq!(app.input.expanded_text(), format!("{path}{more}"));
@@ -325,8 +340,8 @@ fn a_key_before_the_reply_or_another_paste_in_the_offer_keeps_both_parts() {
     reply(
         &mut app,
         FileReply::Inspected {
-            paste: path.into(),
-            name: Some("one.pdf".into()),
+            id: 1,
+            result: Ok("one.pdf".into()),
         },
     );
     assert!(!app.files.asking());
@@ -357,6 +372,112 @@ fn switching_sessions_preserves_both_pending_and_offered_pastes() {
         assert!(!app.files.busy());
         assert!(app.files.marks.is_empty());
         assert!(app.held.is_none());
+    }
+}
+
+#[test]
+fn a_new_question_keeps_the_focus_during_a_path_check() {
+    let mut ui = app();
+    let path = "~/docs/a.pdf";
+    ui.handle(AppInput::Paste(path.into()));
+    assert!(ui.files.inspecting());
+    reply(&mut ui, FileReply::Question("Read?".into()));
+    let found = FileReply::Inspected {
+        id: 1,
+        result: Ok("a.pdf".into()),
+    };
+    let fx = ui.handle(AppInput::Host(HostReply::FilesForMessage(found)));
+    assert!(fx.is_empty());
+    assert_eq!(dialog_lines(&ui, 80, 20)[0].to_string(), "Read?");
+    assert_eq!(ui.input.expanded_text(), path);
+}
+
+#[test]
+fn an_edited_path_gets_its_own_check_after_escape() {
+    let mut ui = app();
+    let path = r"C:\docs\a.png";
+    inspect(&mut ui, path);
+    let at = show(&mut ui);
+    press(&mut ui, KeyCode::Esc, at);
+    press(&mut ui, KeyCode::Backspace, at + ANSWER_GAP);
+    press(&mut ui, KeyCode::Char('G'), at + ANSWER_GAP * 2);
+    let edited = r"C:\docs\a.pnG";
+    let check = |id| {
+        request(FileRequest::Inspect {
+            id,
+            path: edited.into(),
+        })
+    };
+    assert_eq!(
+        press(&mut ui, KeyCode::Enter, at + ANSWER_DELAY),
+        [check(2)]
+    );
+    press(&mut ui, KeyCode::Esc, at + ANSWER_DELAY * 2);
+    assert_eq!(
+        press(&mut ui, KeyCode::Enter, at + ANSWER_DELAY * 3),
+        [check(3)]
+    );
+    let old = FileReply::Inspected {
+        id: 2,
+        result: Err(files::text::PATH_TIMEOUT),
+    };
+    assert!(
+        ui.handle(AppInput::Host(HostReply::FilesForMessage(old)))
+            .is_empty()
+    );
+    assert!(ui.files.inspecting());
+    reply(
+        &mut ui,
+        FileReply::Inspected {
+            id: 3,
+            result: Ok("a.pnG".into()),
+        },
+    );
+    assert!(ui.files.asking());
+}
+
+#[test]
+fn returning_from_an_offer_or_a_consent_prompt_keeps_fast_input() {
+    for consent in [false, true] {
+        let mut ui = app();
+        let path = "~/one.pdf";
+        let at = Instant::now();
+        for c in path.chars() {
+            press(&mut ui, KeyCode::Char(c), at);
+        }
+        press(&mut ui, KeyCode::Enter, at + ANSWER_DELAY);
+        reply(
+            &mut ui,
+            FileReply::Inspected {
+                id: 1,
+                result: Ok("one.pdf".into()),
+            },
+        );
+        if consent {
+            let shown = at + ANSWER_DELAY * 2;
+            ui.handle(AppInput::Tick(shown));
+            assert!(!dialog_lines(&ui, 100, 20).is_empty());
+            let choose = shown + ANSWER_DELAY;
+            press(&mut ui, KeyCode::Left, choose);
+            press(&mut ui, KeyCode::Enter, choose + ANSWER_GAP);
+            ui.handle(AppInput::Tick(choose + ANSWER_GAP * 2));
+            reply(&mut ui, FileReply::Question("Read?".into()));
+            press(&mut ui, KeyCode::Esc, choose + ANSWER_DELAY);
+            reply(
+                &mut ui,
+                FileReply::Draft {
+                    marks: vec![],
+                    report: Err("cancelled".into()),
+                },
+            );
+        } else {
+            ui.set_queue(Default::default());
+        }
+        assert_eq!(ui.input.expanded_text(), path);
+        press(&mut ui, KeyCode::Char('y'), at + ANSWER_DELAY * 5);
+        let hint = press(&mut ui, KeyCode::Enter, at + ANSWER_DELAY * 6);
+        assert!(format!("{hint:?}").contains("полсекунды"));
+        assert_eq!(ui.input.expanded_text(), "~/one.pdfy");
     }
 }
 
@@ -595,6 +716,7 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         let mut ui = app();
         reply(&mut ui, FileReply::Question(question.into()));
         assert!(ui.handle(AppInput::Paste("да\ny\n".into())).is_empty());
+        assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
         let now = show(&mut ui);
         press(&mut ui, KeyCode::Left, now);
         press(&mut ui, KeyCode::Enter, now + ANSWER_GAP);
@@ -607,6 +729,12 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         let mut ui = app();
         reply(&mut ui, FileReply::Question(question.into()));
         assert!(accept(&mut ui).contains(&request(FileRequest::Answer(true))));
+        let mut ui = app();
+        reply(&mut ui, FileReply::Question(question.into()));
+        let now = show(&mut ui);
+        press(&mut ui, KeyCode::Char('y'), now);
+        press(&mut ui, KeyCode::Enter, now);
+        assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
     }
 }
 

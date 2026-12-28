@@ -32,6 +32,30 @@ fn paste_label(pasted: &str, pastes: &mut u32) -> Option<String> {
 }
 
 impl InputState {
+    pub(crate) fn take_path(&mut self) -> Editor {
+        let draft = std::mem::take(&mut self.editor);
+        self.clear();
+        draft
+    }
+
+    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_as_text: bool) {
+        if chosen_as_text {
+            draft.pace = Default::default();
+        } else if draft.paste_in(0..draft.text().len()).is_some() {
+            draft.pace.require_confirmation();
+        }
+        if self.is_empty() {
+            self.editor = draft;
+            self.direct_path = true;
+            self.edited();
+        } else {
+            self.paste(&draft.expanded());
+            if draft.pace.needs_confirmation(false) {
+                self.editor.pace.require_confirmation();
+            }
+        }
+    }
+
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing
     /// pasted in it could pass for a mention.
     pub(crate) fn take_typed(&mut self) -> Option<String> {
