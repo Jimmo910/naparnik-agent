@@ -102,6 +102,7 @@ fn run_within(argv: &[String], limit: Duration) -> io::Result<ProbeOutput> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let work = async move {
+        let _activity = naparnik_core::tool::activity::Activity::start()?;
         let output = cmd.spawn()?.wait_with_output();
         let output = tokio::time::timeout(limit, output).await;
         output.unwrap_or_else(|_| Err(timed_out(limit)))

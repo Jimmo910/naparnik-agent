@@ -276,7 +276,8 @@ pub(crate) fn spawn(
     #[cfg(windows)]
     wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
     wrap.wrap(KillOnDrop);
-    let mut child = ChildGuard::new(wrap.spawn()?);
+    let activity = naparnik_core::tool::activity::Activity::start()?;
+    let mut child = ChildGuard::new(wrap.spawn()?, activity);
     let stdout = child.child.stdout().take();
     let stdin = child.child.stdin().take();
     let stderr = child.child.stderr().take();

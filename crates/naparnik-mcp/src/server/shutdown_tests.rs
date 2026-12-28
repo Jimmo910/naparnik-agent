@@ -40,6 +40,7 @@ async fn shutdown_stops_the_tree_once_before_collecting_the_launcher() {
     let launcher = Command::new("true").spawn().unwrap();
     let id = launcher.id().unwrap();
     let child = Box::new(Probe { launcher, stops });
-    ChildGuard::new(child).stop().await;
+    let activity = naparnik_core::tool::activity::Activity::start().unwrap();
+    ChildGuard::new(child, activity).stop().await;
     assert_eq!(recorded.try_iter().collect::<Vec<_>>(), [Some(id)]);
 }

@@ -19,6 +19,8 @@
 #[cfg(any(windows, test))]
 mod acl;
 #[cfg(windows)]
+pub mod ancestry;
+#[cfg(windows)]
 mod console;
 #[cfg(windows)]
 mod files;

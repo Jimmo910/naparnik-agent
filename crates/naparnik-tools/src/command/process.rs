@@ -27,6 +27,7 @@ use std::time::Duration;
 use naparnik_core::background::Job;
 #[cfg(windows)]
 use naparnik_core::tool::ToolContext;
+use naparnik_core::tool::activity::Activity;
 use naparnik_core::winpath::resolve_windows_command;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessSession;
@@ -134,17 +135,19 @@ pub(crate) enum RunError {
 /// its group number until the last possible signal, including one from Drop.
 struct Guard {
     child: Box<dyn ChildWrapper>,
+    _activity: Activity,
     armed: bool,
     #[cfg(unix)]
     exit: oneshot::Receiver<io::Result<()>>,
 }
 
 impl Guard {
-    fn new(child: Box<dyn ChildWrapper>) -> io::Result<Self> {
+    fn new(child: Box<dyn ChildWrapper>, activity: Activity) -> io::Result<Self> {
         #[cfg(unix)]
         let (tx, exit) = oneshot::channel();
         let guard = Self {
             child,
+            _activity: activity,
             armed: true,
             #[cfg(unix)]
             exit,
@@ -245,13 +248,14 @@ pub(crate) async fn run(
         });
     }
     let (reader, writer) = io::pipe().map_err(RunError::Pipe)?;
+    let activity = Activity::start().map_err(RunError::Spawn)?;
     let child = match req.program {
         Program::Shell(command) => spawn_shell(command, &req, &writer)?,
         Program::Argv(argv) => spawn_argv(argv, &req, &writer)?,
     };
     // Our copy of the write end must go, or the reader never sees the end of the output.
     drop(writer);
-    let mut guard = Guard::new(child).map_err(RunError::Wait)?;
+    let mut guard = Guard::new(child, activity).map_err(RunError::Wait)?;
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     std::thread::Builder::new()
@@ -653,7 +657,7 @@ mod tests {
         let req = request(Program::Shell(command));
         let (_reader, writer) = io::pipe().unwrap();
         let child = spawn_shell(command, &req, &writer).unwrap();
-        let mut guard = Guard::new(child).unwrap();
+        let mut guard = Guard::new(child, Activity::start().unwrap()).unwrap();
         let pid = guard.leader().unwrap();
         guard.exited().await.unwrap();
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
@@ -677,6 +681,7 @@ mod tests {
         let (tx, exit) = oneshot::channel();
         let mut guard = Guard {
             child,
+            _activity: Activity::start().unwrap(),
             exit,
             armed: true,
         };

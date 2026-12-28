@@ -14,7 +14,7 @@ use crate::permissions::attachments::CheckedAttachment;
 
 mod text;
 
-const FILE: &str = "attachment-consent.toml";
+pub(crate) const FILE: &str = "attachment-consent.toml";
 const LOCK: &str = "attachment-consent.toml.lock";
 const WARNING_VERSION: u32 = 1;
 
@@ -67,6 +67,8 @@ struct Saved {
 pub struct Consent {
     path: PathBuf,
     entry: Entry,
+    #[cfg(windows)]
+    names: Option<fn(&Path) -> io::Result<u32>>,
 }
 
 impl Consent {
@@ -77,6 +79,8 @@ impl Consent {
         }
         Ok(Self {
             path: dirs.config.join(FILE),
+            #[cfg(windows)]
+            names: None,
             entry: Entry {
                 service_sha256: trust::sha256_hex(client.base_url().as_bytes()),
                 key_sha256: trust::sha256_hex(key.expose_secret().as_bytes()),
@@ -85,9 +89,36 @@ impl Consent {
         })
     }
 
+    /// The Windows host supplies GetFileInformationByHandle through its safe adapter.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_link_count(mut self, names: fn(&Path) -> io::Result<u32>) -> Self {
+        self.names = Some(names);
+        self
+    }
+
+    #[cfg(windows)]
+    fn check_links(&self, path: &Path, name: &'static str) -> Result<(), ConsentError> {
+        let Some(count) = self.names else {
+            return Ok(());
+        };
+        match count(path) {
+            Ok(1) => Ok(()),
+            Ok(_) => Err(ConsentError::NotFile(name)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(store_error(name, &e)),
+        }
+    }
+
+    fn saved(&self) -> Result<Saved, ConsentError> {
+        #[cfg(windows)]
+        self.check_links(&self.path, FILE)?;
+        load(&self.path)
+    }
+
     /// Read again for each upload so withdrawal by another session takes effect.
     pub fn is_granted(&self) -> Result<bool, ConsentError> {
-        Ok(load(&self.path)?.grants.contains(&self.entry))
+        Ok(self.saved()?.grants.contains(&self.entry))
     }
 
     pub fn question(&self, files: &[Arc<CheckedAttachment>]) -> Option<Question<'_>> {
@@ -117,8 +148,11 @@ impl Consent {
         fs::create_dir_all(dir).map_err(|e| store_error(FILE, &e))?;
         // Lock a stable sibling across read-modify-replace. A concurrent grant for another
         // key must never bring a withdrawn answer back.
-        let _lock = lock(&dir.join(LOCK))?;
-        let mut saved = load(&self.path)?;
+        let path = dir.join(LOCK);
+        #[cfg(windows)]
+        self.check_links(&path, LOCK)?;
+        let _lock = lock(&path)?;
+        let mut saved = self.saved()?;
         let old_len = saved.grants.len();
         saved.grants.retain(|other| {
             other.key_sha256 != self.entry.key_sha256
@@ -167,7 +201,10 @@ fn regular_or_missing(path: &Path, name: &'static str) -> Result<bool, ConsentEr
         Ok(m) if m.is_file() => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if m.nlink() != 1 {
+                    return Err(ConsentError::NotFile(name));
+                }
                 if m.permissions().mode() & 0o077 != 0 {
                     return Err(ConsentError::NotPrivate(name));
                 }

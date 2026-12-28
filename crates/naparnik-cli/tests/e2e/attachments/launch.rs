@@ -1,0 +1,196 @@
+use super::*;
+
+fn ci() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+}
+
+/// A second process between the shell and the renamed program. The mock address, key
+/// and directories are the same as for an independent launch.
+#[test]
+fn bridge() {
+    if !ci() || std::env::var_os("TEST_BRIDGE").is_none() {
+        return;
+    }
+    assert_eq!(std::env::var("NAPARNIK_CHILD_COMMAND").unwrap(), "1");
+    let nested = || {
+        let mut cmd = Command::new(std::env::var_os("TEST_COPY").unwrap());
+        cmd.env_remove("NAPARNIK_CHILD_COMMAND")
+            .env("NAPARNIK_API_KEY", FAKE_KEY)
+            .env(
+                "NAPARNIK_BASE_URL",
+                std::env::var_os("TEST_SERVER").unwrap(),
+            )
+            .stdin(Stdio::null());
+        cmd
+    };
+    let refusal = |r: Run| {
+        assert!(r.stderr.contains("дочерней команде"), "{}", r.stderr);
+        assert!(r.stderr.contains("новый терминал"), "{}", r.stderr);
+        assert!(!r.stderr.contains("В окружении есть метка"));
+    };
+    for args in [
+        &["exec", "--yolo", "--attach", "scan.png", "q"][..],
+        &["attachments", "consent"],
+    ] {
+        let r = run(nested(), args);
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        refusal(r);
+    }
+    let r = run_with_stdin(
+        nested(),
+        &["--no-tui", "--yolo", "--trust-project"],
+        "/attach scan.png\n/attachments\n/quit\n",
+    );
+    assert!(r.stdout.contains("Вложений нет"), "{}", r.stdout);
+    refusal(r);
+    let status = run(nested(), &["attachments", "status"]);
+    assert!(
+        status.stdout.contains("Согласие сохранено"),
+        "{}",
+        status.stderr
+    );
+    println!("nested-checks-complete");
+}
+
+fn model_command(server: &MockServer, cmd: Command, shell: &str) -> String {
+    let args = json!({"command":shell}).to_string();
+    expect_budget(server);
+    expect_create(server);
+    expect_user_message(
+        server,
+        first_round("u1", "a1", &[("c1", "run_command", &args)]),
+    );
+    expect_tool_message(
+        server,
+        "a1",
+        client_round("a1", &[("t1", "c1", "run_command", "ok")], "a2", &[], "ok"),
+    );
+    expect_budget(server);
+    let r = run(cmd, &["exec", "--yolo", "q"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    server.verify();
+    let tools = tool_message(server, 2, "a1");
+    text_of(&tools[0].2).to_owned()
+}
+
+fn renamed(cmd: &Command, copy: &std::path::Path) -> Command {
+    if std::fs::hard_link(cmd.get_program(), copy).is_err() {
+        std::fs::copy(cmd.get_program(), copy).unwrap();
+    }
+    let mut other = Command::new(copy);
+    other
+        .current_dir(cmd.get_current_dir().unwrap())
+        .stdin(Stdio::null());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => other.env(name, value),
+            None => other.env_remove(name),
+        };
+    }
+    other
+}
+
+/// Run this test alone in a process named like the program so parallel tests
+/// cannot affect the lifetime of its markers.
+#[test]
+fn only_an_active_command_counts() {
+    if !ci() {
+        return;
+    }
+    if std::env::var_os("TEST_LIFETIME").is_none() {
+        let sb = Sandbox::new();
+        let mut this = Command::new(std::env::current_exe().unwrap());
+        this.current_dir(sb.tmp.path());
+        let mut same_name = renamed(&this, &sb.tmp.path().join("naparnik.exe"));
+        same_name.env("TEST_LIFETIME", "yes");
+        let r = run(
+            same_name,
+            &[
+                "--exact",
+                "attachments::launch::only_an_active_command_counts",
+            ],
+        );
+        assert_eq!(r.code, Some(0), "{} {}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("1 passed"), "{}", r.stdout);
+        return;
+    }
+    use naparnik_core::tool::activity::Activity;
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    let refused = || {
+        let r = run(
+            sb.command(Some(&server.url()), true),
+            &["attachments", "consent"],
+        );
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        assert!(r.stderr.contains("терминал"), "{}", r.stderr);
+        r.stderr.contains("дочерней команде")
+    };
+    assert!(!refused());
+    let first = Activity::start().unwrap();
+    let second = Activity::start().unwrap();
+    assert!(refused());
+    drop(first);
+    assert!(refused());
+    drop(second);
+    assert!(!refused());
+    assert!(server.received().is_empty());
+}
+
+#[test]
+fn model_command_and_renamed_descendant_share_the_attachment_restriction() {
+    if !ci() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    grant(&sb, &server);
+    let grant = sb.config_dir().join("attachment-consent.toml");
+    let saved = std::fs::read(&grant).unwrap();
+    std::fs::write(sb.tmp.path().join("project/scan.png"), PNG).unwrap();
+    std::fs::write(
+        sb.config_dir().join("config.toml"),
+        "[sandbox]\nmode = \"off\"\n",
+    )
+    .unwrap();
+    let copy = sb.tmp.path().join("second.exe");
+    let mut cmd = renamed(&sb.command(Some(&server.url()), true), &copy);
+    let shell = if cfg!(windows) {
+        "& $env:TEST_BRIDGE --exact attachments::launch::bridge --nocapture"
+    } else {
+        "\"$TEST_BRIDGE\" --exact attachments::launch::bridge --nocapture"
+    };
+    cmd.env("TEST_BRIDGE", std::env::current_exe().unwrap())
+        .env("TEST_COPY", copy)
+        .env("TEST_SERVER", server.url());
+    let output = model_command(&server, cmd, shell);
+    assert!(output.contains("nested-checks-complete"), "{output}");
+    assert_eq!(std::fs::read(grant).unwrap(), saved);
+}
+
+#[test]
+fn sandboxed_model_command_can_write_the_project_but_not_consent() {
+    if !ci() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    grant(&sb, &server);
+    let file = sb.config_dir().join("attachment-consent.toml");
+    let before = std::fs::read(&file).unwrap();
+    let settings = "[sandbox]\nmode = \"required\"\nwindows = true\n";
+    std::fs::write(sb.config_dir().join("config.toml"), settings).unwrap();
+    let mut cmd = sb.command(Some(&server.url()), true);
+    cmd.env("TEST_TARGET", &file);
+    let shell = if cfg!(windows) {
+        "Set-Content control.txt ok; Set-Content -LiteralPath $env:TEST_TARGET test"
+    } else {
+        "echo ok > control.txt; echo test > \"$TEST_TARGET\""
+    };
+    let output = model_command(&server, cmd, shell);
+    assert!(
+        sb.tmp.path().join("project/control.txt").is_file(),
+        "{output}"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), before);
+}

@@ -8,6 +8,7 @@
 )]
 
 mod agents;
+mod ancestry;
 pub mod attachments;
 mod browser;
 mod cli;
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
     // Descriptors inherited from the parent (all but stdin, stdout and stderr; the key pipe is
     // closed by now) are closed before anything can pass them on to a child (`fds`).
     fds::close_inherited();
+    cli.child_command = ancestry::child_command();
     cli.proxy = std::sync::Arc::new(proxy::choose(&cli));
     let renewals = cli.renewals.clone();
     let runtime = match tokio::runtime::Builder::new_multi_thread()

@@ -136,6 +136,20 @@ fn malformed_data_and_non_files_fail_closed_without_disclosing_paths() {
 
 #[cfg(unix)]
 #[test]
+fn consent_and_its_lock_require_a_single_name() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    fs::hard_link(dirs.config.join(LOCK), root.path().join("alias-lock")).unwrap();
+    assert_eq!(consent.withdraw(), Err(ConsentError::NotFile(LOCK)));
+    fs::hard_link(dirs.config.join(FILE), root.path().join("alias")).unwrap();
+    assert_eq!(consent.is_granted(), Err(ConsentError::NotFile(FILE)));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_link_cannot_supply_or_capture_consent() {
     let root = tempfile::tempdir().unwrap();
     let dirs = Dirs::from_bases(root.path(), root.path());
