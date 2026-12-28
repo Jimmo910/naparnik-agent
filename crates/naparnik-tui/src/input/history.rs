@@ -51,7 +51,9 @@ impl History {
         let typed = field.typed();
         self.fields
             .retain(|f| f.expanded() != entry || f.typed() != typed);
-        self.fields.push(field.clone());
+        let mut sent = field.clone();
+        sent.pace = Default::default();
+        self.fields.push(sent);
         if self.entries.last() != Some(&entry) {
             self.entries.push(entry);
         }

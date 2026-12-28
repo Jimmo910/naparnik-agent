@@ -163,6 +163,12 @@ impl App {
             && self.between_turns()
             && let Some(path) = files::path_in_draft(line, &self.workmate.catalog)
         {
+            if !files::check_on_paste(path)
+                && self.input.pace().needs_confirmation(false)
+                && self.confirm_input(line.to_owned(), at, text::NETWORK_PATH_RETRY, fx)
+            {
+                return true;
+            }
             self.inspect_paste(path, Some(at), fx);
             return true;
         }

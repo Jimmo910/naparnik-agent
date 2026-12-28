@@ -31,6 +31,17 @@ fn inspection(path: &str) -> AppEffect {
     }))
 }
 
+fn check_fast_path(ui: &mut App, path: &str, mut enter: Instant) -> Instant {
+    if path.starts_with(r"\\") {
+        let hint = apply(ui, pass(enter, keys("\n")));
+        assert!(matches!(&hint[..], [AppEffect::InsertHistory(_)]));
+        assert!(format!("{hint:?}").contains("полсекунды"));
+        enter += ANSWER_DELAY;
+    }
+    assert_eq!(apply(ui, pass(enter, keys("\n"))), [inspection(path)]);
+    enter
+}
+
 fn show_offer(app: &mut App, at: Instant) {
     assert!(inspected(app, Some("my scan.pdf")).is_empty());
     assert!(app.handle(AppInput::Tick(at)).is_empty());
@@ -58,9 +69,7 @@ fn a_separate_enter_checks_the_whole_path_from_the_keyboard() {
         let mut ui = app();
         let at = Instant::now();
         assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
-        let enter = at + ANSWER_DELAY;
-        let fx = apply(&mut ui, pass(enter, keys("\n")));
-        assert_eq!(fx, [inspection(path)], "{path}");
+        let enter = check_fast_path(&mut ui, path, at + ANSWER_DELAY);
         show_offer(&mut ui, enter);
         assert!(apply(&mut ui, pass(enter + ANSWER_DELAY, [key(KeyCode::Esc)])).is_empty());
         assert_eq!(ui.input.expanded_text(), path);
@@ -179,8 +188,7 @@ fn an_unsuccessful_check_waits_half_a_second_after_drawing_the_hint() {
         ui.set_adaptive_screen(true);
         let at = Instant::now();
         assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
-        let enter = at + Duration::from_millis(50);
-        assert_eq!(apply(&mut ui, pass(enter, keys("\n"))), [inspection(path)]);
+        let enter = check_fast_path(&mut ui, path, at + Duration::from_millis(50));
         assert_eq!(ui.input.expanded_text(), path);
         assert!(screen(&ui).contains("Проверяю файл"));
         let hint = inspected(&mut ui, None);
@@ -275,8 +283,7 @@ fn an_unavailable_drive_keeps_the_draft_editable() {
     for cancel in [false, true] {
         let mut ui = app();
         assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
-        let enter = at + ANSWER_DELAY;
-        assert_eq!(apply(&mut ui, pass(enter, keys("\n"))), [inspection(path)]);
+        let enter = check_fast_path(&mut ui, path, at + ANSWER_DELAY);
         if cancel {
             assert!(apply(&mut ui, pass(enter + ANSWER_DELAY, [key(KeyCode::Esc)])).is_empty());
         }
@@ -315,8 +322,7 @@ fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
                 let at = Instant::now();
                 let gap = Duration::from_millis(delay);
                 assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
-                let enter = at + Duration::from_millis(50);
-                assert_eq!(apply(&mut ui, pass(enter, keys("\n"))), [inspection(path)]);
+                let enter = check_fast_path(&mut ui, path, at + Duration::from_millis(50));
                 show_offer(&mut ui, enter);
                 assert!(apply(&mut ui, pass(enter + gap, keys(tail))).is_empty());
                 let fx = apply(&mut ui, pass(enter + gap * 2, keys("\n")));
@@ -360,6 +366,34 @@ fn resuming_the_offer_keeps_marked_and_hand_typed_input_distinct() {
             assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
                 text: "~/docs/a.pngy".into()
             })));
+        }
+    }
+}
+
+#[test]
+fn a_fast_network_path_waits_for_confirmation_after_the_hint() {
+    for path in [
+        r"\\disk.invalid\docs\a.pdf",
+        r#""\\?\UNC\disk.invalid\docs\my scan.pdf""#,
+        "//disk.invalid/share/a.pdf",
+        "file://disk.invalid/docs/a.pdf",
+    ] {
+        for delay in [60, 600] {
+            let mut ui = app();
+            let at = Instant::now();
+            assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+            let enter = at + Duration::from_millis(delay);
+            let hint = apply(&mut ui, pass(enter, keys("\n")));
+            assert!(matches!(&hint[..], [AppEffect::InsertHistory(_)]), "{path}");
+            assert!(format!("{hint:?}").contains("проверить сетевой путь"));
+            let drawn = enter + Duration::from_millis(40);
+            InputWork::default().finish_frame(&mut ui, None, enter, drawn);
+            let early = drawn + Duration::from_millis(499);
+            assert!(apply(&mut ui, pass(early, keys("\n"))).is_empty());
+            assert_eq!(ui.input.expanded_text(), path);
+            assert!(ui.input.history().is_empty());
+            let confirmed = apply(&mut ui, pass(drawn + ANSWER_DELAY, keys("\n")));
+            assert_eq!(confirmed, [inspection(path)]);
         }
     }
 }
@@ -426,6 +460,48 @@ fn a_sentence_on_a_slow_drive_still_uses_the_users_enter() {
     let fx = ui.handle(AppInput::Host(HostReply::FilesForMessage(reply)));
     assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: line.into() })));
     assert!(!format!("{fx:?}").contains(files::text::PATH_TIMEOUT));
+}
+
+#[test]
+fn a_confirmed_message_from_history_or_the_queue_sends_on_enter() {
+    let message = "question";
+    let send = AppEffect::SendOp(Op::UserInput {
+        text: message.into(),
+    });
+    let search = TermEvent::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    let by_search = vec![search, key(KeyCode::Char('q')), key(KeyCode::Enter)];
+    for (queued, recall) in [
+        (false, vec![key(KeyCode::Up)]),
+        (false, by_search),
+        (true, vec![]),
+    ] {
+        let mut ui = app();
+        if queued {
+            ui.handle(AppInput::Engine(Event::TurnStarted));
+        }
+        let mut at = Instant::now();
+        assert!(apply(&mut ui, pass(at, keys(message))).is_empty());
+        at += ANSWER_DELAY;
+        let hint = apply(&mut ui, pass(at, keys("\n")));
+        assert!(format!("{hint:?}").contains("полсекунды"));
+        at += ANSWER_DELAY;
+        let confirmed = apply(&mut ui, pass(at, keys("\n")));
+        assert!(ui.input.is_empty());
+        assert_eq!(ui.input.history(), [message]);
+        if queued {
+            assert!(confirmed.is_empty());
+            ui.handle(AppInput::Engine(Event::TurnInterrupted));
+        } else {
+            assert!(confirmed.contains(&send));
+        }
+        for event in recall {
+            at += ANSWER_DELAY;
+            assert!(apply(&mut ui, pass(at, [event])).is_empty());
+        }
+        assert_eq!(ui.input.expanded_text(), message);
+        at += ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(at, keys("\n"))).contains(&send));
+    }
 }
 
 #[test]
