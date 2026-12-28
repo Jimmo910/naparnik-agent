@@ -1,11 +1,34 @@
 //! Paths from the terminal, including file managers' URLs. Never use the shell.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use naparnik_core::config::expand_home;
 use naparnik_core::sandbox::home_dir;
 
 use super::text;
+
+/// The system call can outlive the wait for a network drive. Only the task
+/// waiting here can return a result to the terminal.
+pub(crate) async fn inspect(path: &str) -> Result<Option<String>, tokio::time::error::Elapsed> {
+    let path = path.to_owned();
+    let check = tokio::task::spawn_blocking(move || offered_name(&path));
+    with_deadline(check, Duration::from_secs(3)).await
+}
+
+async fn with_deadline(
+    mut check: tokio::task::JoinHandle<Option<String>>,
+    limit: Duration,
+) -> Result<Option<String>, tokio::time::error::Elapsed> {
+    match tokio::time::timeout(limit, &mut check).await {
+        Ok(result) => Ok(result.ok().flatten()),
+        Err(elapsed) => {
+            // Cancel queued work that has not yet entered the filesystem.
+            check.abort();
+            Err(elapsed)
+        }
+    }
+}
 
 /// Check only metadata here. Reading the file still requires the user's selection
 /// and the normal permission checks, including the separate outside-project question.
@@ -80,10 +103,32 @@ fn percent_decoded(address: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_slow_metadata_check_has_a_deadline() {
+        let waiting = tokio::spawn(std::future::pending::<Option<String>>());
+        assert!(with_deadline(waiting, Duration::ZERO).await.is_err());
+    }
+
+    #[test]
+    fn the_entire_name_must_be_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("v1.2 final.report.pdf");
+        std::fs::write(&file, b"sample").unwrap();
+        let request = format!("{} найди отчёт.docx", folder.display());
+        assert_eq!(offered_name(&request), None);
+        assert_eq!(
+            offered_name(file.to_str().unwrap()).as_deref(),
+            Some("v1.2 final.report.pdf")
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn only_regular_files_with_a_supported_name_are_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -110,6 +155,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_screenshot_with_a_narrow_space_is_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -124,6 +170,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dropped_path_is_read_as_the_terminal_writes_it() {
         for (path, meant) in [

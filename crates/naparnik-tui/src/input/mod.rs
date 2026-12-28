@@ -133,7 +133,7 @@ pub struct InputState {
     /// The cursor and the length of the text where the typing not yet checked for a paste began.
     burst: Option<(usize, usize)>,
     pub(crate) pace: Pace,
-    /// Started with a key typed into an empty field. History, the editor,
+    /// Started with a key or a single pasted path in an empty field. History, the editor,
     /// restored messages and model events do not start file inspections.
     pub(crate) direct_path: bool,
     /// Big pastes so far, for their numbers.

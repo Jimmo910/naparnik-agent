@@ -265,7 +265,11 @@ pub(crate) const FILE_MORE: &str = "PgDn далее · PgUp назад · Esc о
 pub(crate) const FILE_WAIT: &str = "Проверяю вложения… Esc отменяет отправку.";
 pub(crate) const FILE_PATH: &str = "Введите путь к файлу. Tab дополнит имя, Enter прикрепит файл.";
 pub(crate) const FILE_TYPED: &str = "Наберите команду для вложений с клавиатуры.";
-pub(crate) const JOINED_ENTER: &str = "Enter добавил строку. Нажмите Enter отдельно для проверки.";
+pub(crate) const JOINED_ENTER: &str =
+    "Enter добавил строку. Проверьте текст и нажмите Enter ещё раз.";
+pub(crate) const PATH_UNAVAILABLE: &str = "Файл не найден или недоступен. Проверьте путь.";
+pub(crate) const PATH_RETRY: &str =
+    "Чтобы отправить текст, подождите полсекунды и нажмите Enter ещё раз.";
 pub(crate) const COMMAND_RETRY: &str =
     "Проверьте команду. Подождите полсекунды и нажмите Enter ещё раз.";
 pub(crate) const MESSAGE_RETRY: &str =

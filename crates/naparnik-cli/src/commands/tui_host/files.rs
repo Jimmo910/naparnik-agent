@@ -34,9 +34,11 @@ impl Channel {
             // A stalled network drive must never hold up a command or its cancellation.
             FileRequest::Inspect(paste) => {
                 let replies = self.replies.clone();
-                tokio::task::spawn_blocking(move || {
-                    let name = crate::attachments::path::offered_name(&paste);
-                    let inspected = FileReply::Inspected { paste, name };
+                tokio::spawn(async move {
+                    let inspected = match crate::attachments::path::inspect(&paste).await {
+                        Ok(name) => FileReply::Inspected { paste, name },
+                        Err(_) => FileReply::InspectionTimeout(paste),
+                    };
                     let _ = replies.send(HostReply::FilesForMessage(inspected));
                 });
             }

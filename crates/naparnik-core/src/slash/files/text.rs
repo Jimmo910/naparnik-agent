@@ -8,6 +8,8 @@ pub(crate) const LIST: &str = "показать вложения и загруз
 pub const QUESTION: &str = "Добавьте вопрос к вложениям.";
 pub const BUSY: &str = "Дождитесь конца ответа и отправьте вопрос с вложениями ещё раз.";
 pub const ASK_PATH: &str = "Введите путь к файлу";
+pub const CHECKING_PATH: &str = "Проверяю файл…";
+pub const PATH_TIMEOUT: &str = "Не удалось проверить файл за 3 секунды.";
 pub const PATH_HINT: &str =
     "Файл не прикреплён. Проверьте путь и формат файла. Для выбора файла введите /attach.";
 pub const KEEP: &str = "Оставить текстом";

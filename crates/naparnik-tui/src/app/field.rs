@@ -24,6 +24,8 @@ pub(crate) struct PassContext {
 pub(super) struct PasteGuard {
     /// During a question the first isolated key can still be the end of a burst.
     dialog_burst: bool,
+    /// A line break following text is distinct from a repeating Enter key.
+    pub(super) dialog_char: Option<char>,
     /// In a comment a trailing character can have its own line break.
     comment_tail: bool,
     /// A line break in the draft can explain the next step without arming a retry.
@@ -64,6 +66,7 @@ impl App {
         fx: &mut Vec<AppEffect>,
     ) {
         self.paste_guard.line_hint = None;
+        self.paste_guard.dialog_char = None;
         self.paste_guard.retry = None;
         if let Some(at) = at {
             self.last_key = Some(at);
@@ -111,9 +114,10 @@ impl App {
             && !self.dialog_open()
             && !self.in_key_burst(at)
         {
+            self.files.wait_for_path(at);
             return;
         }
-        self.flush_paste();
+        self.files.stop_inspection();
         if self.last_key.is_none() {
             self.input.pace.break_run();
         }
@@ -149,10 +153,28 @@ impl App {
         } else {
             self.handle_key(key, at, burst, fx);
         }
+        self.paste_guard.dialog_char = match key.code {
+            KeyCode::Char(c) if self.dialog_open() => Some(c),
+            _ => None,
+        };
+        self.record_insert(key, before, at, burst, continuing);
+    }
+
+    fn record_insert(
+        &mut self,
+        key: KeyEvent,
+        before: usize,
+        at: Instant,
+        burst: bool,
+        continuing: bool,
+    ) {
         if self.input.text().len() > before
             && (matches!(key.code, KeyCode::Char(_))
                 || burst && matches!(key.code, KeyCode::Tab | KeyCode::Enter))
         {
+            if key.code == KeyCode::Enter && key.modifiers.is_empty() && before > 0 {
+                self.paste_guard.line_hint = Some(text::JOINED_ENTER);
+            }
             let count = if key.code == KeyCode::Tab {
                 self.input.text().len() - before
             } else {
@@ -177,10 +199,6 @@ impl App {
     ) -> bool {
         use naparnik_core::slash::Command;
 
-        if burst && key.code == KeyCode::Enter && key.modifiers.is_empty() && !self.input.is_empty()
-        {
-            self.paste_guard.line_hint = Some(text::JOINED_ENTER);
-        }
         if burst || !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Enter | KeyCode::Tab)
         {
             self.paste_guard.retry = None;
@@ -190,7 +208,7 @@ impl App {
             return false;
         }
         let line = self.input.expanded_text();
-        if key.code == KeyCode::Enter && self.path_enter(&line, fx) {
+        if key.code == KeyCode::Enter && self.path_enter(&line, at, fx) {
             return true;
         }
         if self.input.pasted_command() == Some(PasteKind::Marked)
@@ -217,7 +235,7 @@ impl App {
         self.confirm_input(line, at, hint, fx)
     }
 
-    fn confirm_input(
+    pub(super) fn confirm_input(
         &mut self,
         line: String,
         at: Instant,
@@ -278,6 +296,8 @@ impl App {
             Some(text::STATUS_QUIT_HINT)
         } else if self.dialog_open() {
             None
+        } else if self.files.inspecting() {
+            Some(naparnik_core::slash::files::text::CHECKING_PATH)
         } else {
             self.paste_guard.line_hint
         }

@@ -227,7 +227,12 @@ impl App {
             return;
         }
         if burst {
-            approval.burst_key(key);
+            if key.code != KeyCode::Enter
+                || self.paste_guard.dialog_char.is_some()
+                || approval.comment.is_some()
+            {
+                approval.burst_key(key);
+            }
             return;
         }
         if let Outcome::Decided(decision) = approval.key(key) {

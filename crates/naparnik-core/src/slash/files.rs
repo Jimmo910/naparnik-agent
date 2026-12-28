@@ -94,9 +94,20 @@ fn single_path(path: &str) -> bool {
         return false;
     }
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    !name
-        .split_once(' ')
-        .is_some_and(|(start, rest)| start.contains('.') && rest.contains('.'))
+    if let Some((start, rest)) = name.split_once(' ')
+        && let Some((_, suffix)) = start.rsplit_once('.')
+        && !suffix.chars().all(|c| c.is_ascii_digit())
+    {
+        return !rest.contains('.');
+    }
+    true
+}
+
+/// Line endings belong to the draft, not the name used for the metadata check.
+pub fn path_in_draft<'a>(text: &'a str, catalog: &Catalog) -> Option<&'a str> {
+    let path = text.trim_start_matches(' ').trim_end_matches(['\r', '\n']);
+    dropped(path)?;
+    (!path.starts_with('/') || bare_path(path, catalog)).then_some(path)
 }
 
 /// Use the active command catalog, including project commands, skills and server prompts.
@@ -141,6 +152,16 @@ mod tests {
 
     #[test]
     fn a_single_full_path_is_a_candidate() {
+        let catalog = Catalog::default();
+        assert_eq!(
+            path_in_draft("  /docs/file.pdf\r\n", &catalog),
+            Some("/docs/file.pdf")
+        );
+        assert_eq!(
+            path_in_draft("/docs/one.pdf\n/docs/two.pdf", &catalog),
+            None
+        );
+        assert_eq!(path_in_draft("/attach a.pdf\n", &catalog), None);
         for path in [
             "/d/a.PDF",
             "file:///d/a%20b.docx",
@@ -155,6 +176,8 @@ mod tests {
         assert_eq!(dropped(escaped), Some(escaped));
         for path in [
             r"C:\my docs\scan 1.pdf",
+            r"C:\docs\v1.2 final.report.pdf",
+            "/docs/v1.2 final.report.pdf",
             r"\\disk.invalid\docs\my scan.pdf",
             "C:/my docs/scan 1.pdf",
             "~/my docs/scan 1.pdf",

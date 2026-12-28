@@ -130,6 +130,7 @@ pub enum FileReply {
         paste: String,
         name: Option<String>,
     },
+    InspectionTimeout(String),
     Question(String),
     Draft {
         marks: Vec<String>,

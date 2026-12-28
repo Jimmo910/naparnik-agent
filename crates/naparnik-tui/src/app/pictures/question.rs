@@ -11,6 +11,7 @@ pub(super) struct Question {
     body: String,
     pub(super) paste: Option<String>,
     pub(super) allow: bool,
+    pub(super) refused: bool,
     offset: Cell<usize>,
     last: Cell<usize>,
     shown: Cell<Option<Instant>>,
@@ -22,6 +23,7 @@ impl Question {
             body,
             paste,
             allow: false,
+            refused: false,
             offset: Cell::new(0),
             last: Cell::new(0),
             shown: Cell::new(None),
@@ -64,7 +66,9 @@ impl Question {
             self.shown.set(None);
         }
         visible.push(actions);
-        visible.push(Line::from(if offset < self.last.get() {
+        visible.push(Line::from(if self.refused {
+            text::TEXT_REFUSED
+        } else if offset < self.last.get() {
             text::FILE_MORE
         } else {
             text::FILE_KEYS
@@ -117,8 +121,11 @@ impl App {
         };
         if burst && !cancel {
             question.allow = false;
+            question.refused |= matches!(key.code, KeyCode::Char(_))
+                || (key.code == KeyCode::Enter && self.paste_guard.dialog_char.is_some());
             return;
         }
+        question.refused = false;
         if !cancel && (!key.modifiers.is_empty() || !question.key(key.code, at)) {
             return;
         }
@@ -135,9 +142,7 @@ impl App {
             self.files.adding_paste = Some(pasted);
         } else {
             self.input.paste(&pasted);
-            if files::bare_path(&pasted, &self.workmate.catalog) {
-                self.files.kept_path = Some(pasted);
-            }
+            self.files.kept_path = Some(pasted);
         }
     }
 }

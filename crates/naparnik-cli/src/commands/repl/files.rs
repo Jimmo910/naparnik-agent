@@ -2,6 +2,7 @@
 //! neither a pipe, typeahead, a marked paste nor a generic "yes" is an answer.
 
 use std::io::{self, IsTerminal as _, Write as _};
+use std::time::Duration;
 
 use naparnik_core::config::attachment_consent::Choice;
 use naparnik_core::protocol::{Event, Op};
@@ -199,7 +200,7 @@ impl Repl {
     /// Only an input from the main prompt takes the current draft, never loop
     /// tasks, queued messages or a slash command's expansion.
     pub(super) async fn file_input(&mut self, input: &str) -> anyhow::Result<bool> {
-        if self.path_hint(input) {
+        if self.offer_path(input).await? || self.path_hint(input) {
             return Ok(true);
         }
         let command = parse_with(input, &self.session.workmate);
@@ -213,6 +214,30 @@ impl Repl {
             return Ok(false);
         }
         self.send_files(input.trim()).await?;
+        Ok(true)
+    }
+
+    async fn offer_path(&mut self, input: &str) -> io::Result<bool> {
+        if !self.term.lines.drop_typeahead || self.ctx.child_command {
+            return Ok(false);
+        }
+        let Some(path) = files::path_in_draft(input, &self.session.workmate) else {
+            return Ok(false);
+        };
+        let check = crate::attachments::path::inspect(path);
+        tokio::pin!(check);
+        let result = tokio::select! {
+            result = &mut check => result,
+            () = tokio::time::sleep(Duration::from_millis(150)) => {
+                eprintln!("{}", files::text::CHECKING_PATH);
+                check.await
+            }
+        };
+        match result {
+            Ok(Some(_)) => self.file_command(FileCommand::attach(path)).await?,
+            Ok(None) => return Ok(false),
+            Err(_) => eprintln!("{} {}", files::text::PATH_TIMEOUT, files::text::PATH_HINT),
+        }
         Ok(true)
     }
 
@@ -282,12 +307,7 @@ impl Repl {
     }
 
     fn path_hint(&self, input: &str) -> bool {
-        let path = if input.starts_with('/') {
-            files::bare_path(input, &self.session.workmate)
-        } else {
-            self.term.lines.drop_typeahead && files::dropped(input).is_some()
-        };
-        if !path {
+        if !files::bare_path(input, &self.session.workmate) {
             return false;
         }
         eprintln!("{}", files::text::PATH_HINT);

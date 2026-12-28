@@ -160,9 +160,9 @@ fn unmarked_absolute_path_is_checked_only_from_the_users_field() {
         },
     );
     assert_eq!(app.input.expanded_text(), path);
-    let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY * 2);
-    assert!(format!("{fx:?}").contains("/attach"));
-    assert!(!format!("{fx:?}").contains("folder"));
+    let fx = press(&mut app, KeyCode::Enter, now + ANSWER_DELAY + ANSWER_GAP);
+    assert!(fx.is_empty());
+    assert_eq!(app.input.expanded_text(), path);
     let mut app = self::app();
     app.input.bring_back(&[path.into()]);
     let fx = press(&mut app, KeyCode::Enter, now);
@@ -595,6 +595,7 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         let mut ui = app();
         reply(&mut ui, FileReply::Question(question.into()));
         assert!(ui.handle(AppInput::Paste("да\ny\n".into())).is_empty());
+        assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
         let now = show(&mut ui);
         press(&mut ui, KeyCode::Left, now);
         press(&mut ui, KeyCode::Enter, now + ANSWER_GAP);
@@ -607,6 +608,12 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         let mut ui = app();
         reply(&mut ui, FileReply::Question(question.into()));
         assert!(accept(&mut ui).contains(&request(FileRequest::Answer(true))));
+        let mut ui = app();
+        reply(&mut ui, FileReply::Question(question.into()));
+        let now = show(&mut ui);
+        press(&mut ui, KeyCode::Char('y'), now);
+        press(&mut ui, KeyCode::Enter, now);
+        assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
     }
 }
 

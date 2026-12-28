@@ -51,6 +51,10 @@ impl Pace {
         self.burst |= joined_enter || self.run >= MIN_BURST_CHARS;
     }
 
+    pub(crate) fn require_confirmation(&mut self) {
+        self.burst = true;
+    }
+
     pub(crate) fn needs_confirmation(&self, command: bool) -> bool {
         self.burst || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))
     }

@@ -27,9 +27,14 @@ pub(super) struct Files {
     waiting: bool,
     submitted: Option<String>,
     progress: Option<String>,
-    pending_paste: Option<String>,
+    inspection: Option<Inspection>,
     adding_paste: Option<String>,
     kept_path: Option<String>,
+}
+
+struct Inspection {
+    path: String,
+    enter: Option<Instant>,
 }
 
 impl std::fmt::Debug for Files {
@@ -42,7 +47,17 @@ impl std::fmt::Debug for Files {
 
 impl Files {
     pub(super) fn inspecting(&self) -> bool {
-        self.pending_paste.is_some()
+        self.inspection.is_some()
+    }
+
+    pub(super) fn wait_for_path(&mut self, at: Instant) {
+        if let Some(check) = &mut self.inspection {
+            check.enter = Some(at);
+        }
+    }
+
+    pub(super) fn stop_inspection(&mut self) {
+        self.inspection = None;
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -96,10 +111,11 @@ impl App {
 
     pub(super) fn paste_noted(&mut self, pasted: &str, fx: &mut Vec<AppEffect>) {
         self.files.kept_path = None;
-        self.flush_paste();
+        self.files.stop_inspection();
         if let Some(question) = &mut self.files.question {
             self.held = None;
             question.allow = false;
+            question.refused = true;
             if !self.keep_offer() {
                 return;
             }
@@ -110,34 +126,36 @@ impl App {
             self.note(text::PASTE_WITHOUT_TEXT, self.theme.warning(), fx);
         } else {
             self.files.selected = None;
-            if self.can_offer() && self.offer_candidate(pasted) {
-                self.inspect_paste(pasted, fx);
-            } else {
-                self.paste(pasted);
+            let empty = self.can_offer();
+            self.paste(pasted);
+            if empty && let Some(path) = files::path_in_draft(pasted, &self.workmate.catalog) {
+                self.input.direct_path = true;
+                if path == pasted {
+                    self.inspect_paste(path, None, fx);
+                }
             }
         }
     }
 
-    fn offer_candidate(&self, pasted: &str) -> bool {
-        files::dropped(pasted).is_some()
-            && (!pasted.starts_with('/') || files::bare_path(pasted, &self.workmate.catalog))
-    }
-
-    fn inspect_paste(&mut self, pasted: &str, fx: &mut Vec<AppEffect>) {
+    fn inspect_paste(&mut self, path: &str, enter: Option<Instant>, fx: &mut Vec<AppEffect>) {
         self.rewind.disarm();
-        self.files.pending_paste = Some(pasted.to_owned());
-        fx.push(request(FileRequest::Inspect(pasted.to_owned())));
+        self.files.inspection = Some(Inspection {
+            path: path.to_owned(),
+            enter,
+        });
+        fx.push(request(FileRequest::Inspect(path.to_owned())));
     }
 
-    /// With no paste markers, wait for Enter before inspecting the whole path.
-    /// Only keys typed into an empty field can initiate this request.
-    pub(super) fn path_enter(&mut self, line: &str, fx: &mut Vec<AppEffect>) -> bool {
+    /// Keep the editor intact while the host checks the complete path.
+    pub(super) fn path_enter(&mut self, line: &str, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
         if self.files.kept_path.as_deref() == Some(line) {
             return false;
         }
-        if self.input.direct_path && self.between_turns() && self.offer_candidate(line) {
-            self.input.clear();
-            self.inspect_paste(line, fx);
+        if self.input.direct_path
+            && self.between_turns()
+            && let Some(path) = files::path_in_draft(line, &self.workmate.catalog)
+        {
+            self.inspect_paste(path, Some(at), fx);
             return true;
         }
         if files::bare_path(line, &self.workmate.catalog) {
@@ -154,11 +172,34 @@ impl App {
             && !self.dialog_open()
     }
 
-    /// The host checks the file off the input loop. A following keystroke or
-    /// paste must see the first paste in the field, even on a slow filesystem.
-    pub(super) fn flush_paste(&mut self) {
-        if let Some(paste) = self.files.pending_paste.take() {
-            self.input.paste(&paste);
+    fn inspected(
+        &mut self,
+        path: &str,
+        name: Option<&str>,
+        failure: &str,
+        fx: &mut Vec<AppEffect>,
+    ) {
+        let Some(check) = self.files.inspection.take_if(|check| check.path == path) else {
+            return;
+        };
+        let draft = self.input.expanded_text();
+        if files::path_in_draft(&draft, &self.workmate.catalog) != Some(path) {
+            return;
+        }
+        if let Some(name) = name
+            && self.between_turns()
+            && !self.dialog_open()
+        {
+            self.input.clear();
+            self.files.question = Some(Question::new(files::text::offer(name), Some(draft)));
+            return;
+        }
+        self.files.kept_path = Some(draft.clone());
+        self.input.pace.require_confirmation();
+        if let Some(at) = check.enter {
+            self.confirm_input(draft, at, &format!("{failure}\n{}", text::PATH_RETRY), fx);
+        } else {
+            self.note(failure, self.theme.warning(), fx);
         }
     }
 
@@ -175,7 +216,6 @@ impl App {
 
     pub(super) fn reset_files(&mut self) {
         self.paste_guard.retry = None;
-        self.flush_paste();
         self.keep_offer();
         if let Some(paste) = self.files.adding_paste.take() {
             self.input.paste(&paste);
@@ -237,22 +277,11 @@ impl App {
     pub(super) fn file_reply(&mut self, reply: FileReply, fx: &mut Vec<AppEffect>) {
         match reply {
             FileReply::Inspected { paste, name } => {
-                if self.files.pending_paste.as_ref() != Some(&paste) {
-                    return;
-                }
-                if let Some(name) = name
-                    && self.can_offer()
-                    && self.offer_candidate(&paste)
-                {
-                    let body = files::text::offer(&name);
-                    self.files.question =
-                        Some(Question::new(body, self.files.pending_paste.take()));
-                } else {
-                    self.flush_paste();
-                    if files::bare_path(&paste, &self.workmate.catalog) {
-                        self.note(files::text::PATH_HINT, self.theme.warning(), fx);
-                    }
-                }
+                self.inspected(&paste, name.as_deref(), text::PATH_UNAVAILABLE, fx);
+                return;
+            }
+            FileReply::InspectionTimeout(paste) => {
+                self.inspected(&paste, None, files::text::PATH_TIMEOUT, fx);
                 return;
             }
             FileReply::Question(body) => self.files.question = Some(Question::new(body, None)),
@@ -284,7 +313,7 @@ impl App {
             self.files.progress = Some(progress);
         }
         match event {
-            Event::TurnStarted => self.flush_paste(),
+            Event::TurnStarted => self.files.stop_inspection(),
             Event::UserMessage { text, attachments } if !attachments.is_empty() => {
                 let mut marks = Vec::new();
                 for (i, file) in attachments.iter().enumerate() {

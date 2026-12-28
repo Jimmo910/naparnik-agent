@@ -527,9 +527,7 @@ impl InputWork {
                 .min(std::mem::take(&mut self.remaining))
         };
         app.exclude_input_work(work);
-        if key.is_some() {
-            app.hint_shown(end);
-        }
+        app.hint_shown(end);
     }
 }
 

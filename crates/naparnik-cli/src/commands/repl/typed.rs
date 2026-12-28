@@ -583,33 +583,36 @@ mod tests {
     async fn path_like_lines_keep_their_normal_place_in_the_queue() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
-        let message = "~/in.csv сделай out.xlsx";
         let command = "/my-command docs/spec.pdf";
-        for path in [
-            "/folder/a.pdf",
-            "/folder/image.bmp",
-            r"C:\docs\my scan.pdf",
-            r#""D:\my docs\scan.pdf""#,
-            "'/docs/my scan.pdf'",
-            r"/docs/my\ scan.pdf",
-            "~/one.pdf",
-        ] {
+        for path in ["/folder/a.pdf", "/folder/image.bmp", r"/docs/my\ scan.pdf"] {
             assert!(repl.file_input(path).await?);
             repl.typed_in_turn(path)?;
         }
-        for line in [message, command, "see ~/one.pdf"] {
+        let messages = [
+            "~/in.csv сделай out.xlsx",
+            r"C:\Базы\Торговля выгрузи остатки в отчёт.xlsx",
+            "~/project найди отчёт.docx",
+            r"C:\data\in.csv преобразуй в out\b.xlsx",
+            "see ~/one.pdf",
+            "~/one.pdf",
+        ];
+        for line in messages.into_iter().chain([command]) {
             assert!(!repl.file_input(line).await?);
             repl.typed_in_turn(line)?;
         }
-        assert_eq!(
-            repl.session.handle.queue.snapshot(),
-            [
-                Queued::Message(message.into()),
-                Queued::Command(command.into()),
-                Queued::Message("see ~/one.pdf".into()),
-            ]
-        );
+        let mut expected: Vec<_> = messages
+            .into_iter()
+            .map(|line| Queued::Message(line.into()))
+            .collect();
+        expected.push(Queued::Command(command.into()));
+        assert_eq!(repl.session.handle.queue.snapshot(), expected);
+        let file = tmp.path().join("v1.2 final.report.pdf");
+        std::fs::write(&file, b"sample")?;
+        let draft = format!("\"{}\"\n", file.display());
+        assert!(repl.file_input(&draft).await?);
+        assert!(repl.session.uploads.lock().await.is_empty());
         repl.term = terminal(false);
+        assert!(!repl.file_input(draft.trim()).await?);
         for path in [r"C:\docs\my scan.pdf", "'/docs/my scan.pdf'", "~/one.pdf"] {
             assert!(!repl.file_input(path).await?);
         }
