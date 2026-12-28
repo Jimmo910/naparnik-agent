@@ -89,13 +89,16 @@ impl Conclusion {
 }
 
 impl Child {
-    pub(super) fn track_answer(&mut self, text: &str, answered: bool) {
+    pub(super) fn track_answer(&mut self, text: &str, final_message: bool) {
         if self.stage == Stage::Silent {
             self.stage = Stage::Working;
         }
-        self.answered = answered;
-        if !text.trim().is_empty() {
+        let has_text = !text.trim().is_empty();
+        self.answered = final_message && has_text;
+        if has_text {
             text.clone_into(&mut self.text);
+        } else if final_message {
+            self.text.clear();
         }
     }
 
@@ -118,7 +121,7 @@ impl Child {
 
     pub(super) fn interrupted(&mut self) -> Option<Status> {
         match self.stage {
-            Stage::Silent | Stage::Working if self.limit => Some(Status::Limit),
+            _ if self.limit => Some(Status::Limit),
             Stage::Silent | Stage::Working => Some(Status::Stopped),
             // Only the end-of-turn hook or the budget request may have been interrupted.
             Stage::Stopping if self.answered => Some(Status::Done),
@@ -132,11 +135,14 @@ impl Child {
         }
     }
 
-    pub(super) fn completed(&self, stopped_by_user: bool) -> Status {
+    pub(super) fn completed(&mut self, stopped_by_user: bool) -> Option<Status> {
         match self.stage {
-            Stage::LastAnswer(_) => Status::Early,
-            _ if self.limit || stopped_by_user => Status::Limit,
-            _ => Status::Done,
+            Stage::LastAnswer(_) => Some(Status::Early),
+            _ if self.limit || stopped_by_user => Some(Status::Limit),
+            // The turn may have completed just before the interrupt reached the engine.
+            Stage::Stopping => self.interrupted(),
+            _ if self.answered => Some(Status::Done),
+            _ => Some(Status::Stopped),
         }
     }
 }

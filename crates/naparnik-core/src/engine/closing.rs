@@ -14,7 +14,7 @@ use crate::model_text;
 use crate::preamble::compose_user_message;
 use crate::protocol::{CallStatus, Event, Op, ToolKind};
 use crate::refusal::Note;
-use crate::tool::{ToolOutput, belongs_to_mcp};
+use crate::tool::{ToolOutcome, ToolOutput, belongs_to_mcp};
 
 /// Rounds of refused calls before the turn is stopped like at the round limit.
 const CLOSING_ROUNDS: u32 = 2;
@@ -76,6 +76,10 @@ impl Started {
 
     pub(super) fn record(&self, id: &str) {
         self.calls().ids.insert(id.to_owned());
+    }
+
+    pub(super) fn outcome_in_hook(&self, id: &str) -> Option<ToolOutcome> {
+        self.calls().in_hooks.get(id).map(|output| output.status)
     }
 
     /// Dropping the hook leaves the original result for the closing message.

@@ -303,6 +303,39 @@ async fn declining_the_server_tool_limit_stops_the_agent_at_the_limit() {
 }
 
 #[tokio::test]
+async fn finish_after_declining_a_limit_sends_no_concluding_request() {
+    for wait_for_budget in [false, true] {
+        finish_after_refusal(wait_for_budget).await;
+    }
+}
+
+async fn finish_after_refusal(wait_for_budget: bool) {
+    let validate = |id| calls(vec![call(id, "mcp__syntax-checker__validate", &json!({}))]);
+    let mut fake = one_runner(vec![validate("s1"), validate("s2"), say("Лишний ответ.")]);
+    let started = Arc::new(tokio::sync::Notify::new());
+    fake.stall_budget_after = Some((3, Arc::clone(&started)));
+    let mut session = Session::start_configured(project(), fake, &Options::default(), |config| {
+        config.server_tools.max_auto_accept_in_row = 1;
+    });
+    assert_eq!(
+        session.asked(no()).await.kind,
+        ApprovalKind::ServerToolLimit
+    );
+    if wait_for_budget {
+        tokio::time::timeout(WAIT, started.notified())
+            .await
+            .unwrap();
+    }
+    session.op(Op::FinishAgents);
+    session.turn().await;
+    assert_eq!(session.fake.sent("task-1").len(), 2);
+    let result = result(&session);
+    assert_eq!(result.status, ToolStatus::Error);
+    assert!(text_of(&result).contains("Status: limit: "), "{result:?}");
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
 async fn a_server_tool_approval_lasts_only_for_the_agent_that_asked() {
     const TOOL: &str = "mcp__web__fetch";
     let fetch = |id| calls(vec![call(id, TOOL, &json!({"url": "https://example.org"}))]);
@@ -724,6 +757,43 @@ async fn an_agent_asked_to_finish_returns_what_it_has() {
     assert!(text.contains("Command: echo 1 -> exit code: 0\n"), "{text}");
     assert!(text.ends_with("Нашёл половину."), "{text}");
     session.cleaned_up(&["conv-2"]).await;
+}
+
+fn progress_message() -> Reply {
+    let tool = call("r1", "read_file", &json!({"path": "src/a.rs"}));
+    Reply::Say("Читаю файл.".into(), vec![tool])
+}
+
+#[tokio::test]
+async fn finish_requests_a_conclusion_after_a_blank_answer() {
+    let mut fake = one_agent(vec![progress_message(), say(" \n"), say("Проверил.")]);
+    let started = Arc::new(tokio::sync::Notify::new());
+    fake.stall_budget_after = Some((3, Arc::clone(&started)));
+    let mut session = Session::start(fake, &Options::default());
+    tokio::time::timeout(WAIT, started.notified())
+        .await
+        .unwrap();
+    session.op(Op::FinishAgents);
+    session.turn().await;
+    assert_eq!(texts(&session, "task-1"), [model_text::FINISH]);
+    let result = result(&session);
+    let text = text_of(&result);
+    assert!(text.contains("Status: finished early: "), "{text}");
+    assert!(text.ends_with("Проверил."), "{text}");
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
+async fn a_blank_final_message_does_not_report_progress_as_the_answer() {
+    let fake = one_agent(vec![progress_message(), say("")]);
+    let mut session = Session::start(fake, &Options::default());
+    session.turn().await;
+    let result = result(&session);
+    assert_ne!(result.status, ToolStatus::Ok);
+    assert!(
+        text_of(&result).ends_with(model_text::NO_ANSWER),
+        "{result:?}"
+    );
 }
 
 async fn finish_with_open_stream(earlier: &str, last: Reply) -> (ToolContent, Vec<Event>) {

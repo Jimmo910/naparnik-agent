@@ -27,6 +27,9 @@ use crate::types::{
 };
 
 pub(crate) mod attachments;
+mod response;
+
+use response::{Body, ReadError};
 
 /// The production server.
 pub const DEFAULT_BASE_URL: &str = "https://code.1c.ai";
@@ -311,10 +314,12 @@ impl Client {
     /// `GET /conversations/{uuid}`.
     pub async fn get_conversation(&self, conversation: &str) -> Result<Conversation, ApiError> {
         let bytes = self
-            .call(
+            .call_with_timeout(
                 Method::GET,
                 self.url(&["conversations", conversation], &[]),
                 None,
+                self.request_timeout,
+                Body::Conversation,
             )
             .await?;
         self.parse(&bytes)
@@ -371,6 +376,7 @@ impl Client {
                 self.url(&["conversations", conversation, "compact"], &[]),
                 Some(body),
                 self.compact_timeout,
+                Body::Ordinary,
             )
             .await?;
         self.parse::<CompactResponse>(&bytes)?
@@ -531,7 +537,7 @@ impl Client {
         url: Url,
         body: Option<Vec<u8>>,
     ) -> Result<Bytes, ApiError> {
-        self.call_with_timeout(method, url, body, self.request_timeout)
+        self.call_with_timeout(method, url, body, self.request_timeout, Body::Ordinary)
             .await
     }
 
@@ -546,6 +552,7 @@ impl Client {
         url: Url,
         body: Option<Vec<u8>>,
         timeout: Duration,
+        response: Body,
     ) -> Result<Bytes, ApiError> {
         let idempotent = method != Method::POST;
         let mut attempt = 0u32;
@@ -560,9 +567,13 @@ impl Client {
                     .body(body.clone());
             }
             tracing::debug!(%method, url = %url.as_str().replace(self.key.expose_secret(), "***"), attempt, "request");
-            let (status, retry_after, bytes) = match read_response(request.timeout(timeout)).await {
+            let (status, retry_after, bytes) = match response.read(request.timeout(timeout)).await {
                 Ok(parts) => parts,
-                Err(e) => {
+                Err(ReadError::TooLarge) => {
+                    let message = text::conversation_too_large(response::LIMIT_MIB);
+                    return Err(self.decode_error(message));
+                }
+                Err(ReadError::Transport(e)) => {
                     let error = self.transport_error(&e);
                     if network_failures < self.retry.network_retries
                         && (idempotent || e.is_connect())
@@ -611,21 +622,6 @@ impl Client {
     fn decode_error(&self, message: String) -> ApiError {
         ApiError::Decode { message }.redact(&self.key)
     }
-}
-
-async fn read_response(
-    request: reqwest::RequestBuilder,
-) -> reqwest::Result<(reqwest::StatusCode, Option<Duration>, Bytes)> {
-    let response = request.send().await?;
-    let status = response.status();
-    let retry_after = retry_after(response.headers());
-    let bytes = if status.is_success() {
-        response.bytes().await?
-    } else {
-        // The headers determine the error and when to retry, even without its description.
-        response.bytes().await.unwrap_or_default()
-    };
-    Ok((status, retry_after, bytes))
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {

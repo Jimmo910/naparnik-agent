@@ -256,6 +256,26 @@ async fn a_saved_server_result_and_the_answer_after_it_are_taken() {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn an_oversized_saved_conversation_is_reported_alongside_the_cut() {
+    let script = ScriptedBackend::new();
+    let cut = ScriptedStream::sse(SseBuilder::answer("u1", "a1", "Готово."));
+    script
+        .expect_create("conv-1")
+        .expect_send(cut.cut_after(2))
+        .expect_get_conversation(Err(ApiError::Decode {
+            message: "Сохранённый диалог больше 64 МиБ".into(),
+        }));
+    let mut h = start(script, &Log::default(), config()).await;
+    h.input("вопрос");
+    let events = h.turn().await;
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("диалог больше 64 МиБ"))));
+    assert!(network_error(events.last().unwrap()));
+    assert_eq!(h.sent().len(), 1);
+    h.finish().await;
+}
+
 /// Nothing saved, or the request for it failed: the error of the stream, and the next message goes
 /// under the last message known to be saved.
 #[tokio::test]

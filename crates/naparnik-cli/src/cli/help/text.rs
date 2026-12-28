@@ -7,6 +7,8 @@ pub const VERSION_FLAG: &str = "Показать версию";
 pub const HELP_COMMAND: &str = "Показать эту справку или справку указанной команды";
 /// Heads the usage lines. As wide as "Usage:": clap indents the second line by that width.
 pub const USAGE: &str = "Вызов:";
+pub const EXEC_USAGE: &str =
+    "naparnik exec [ПАРАМЕТРЫ] <ЗАДАЧА>\n       naparnik exec [ПАРАМЕТРЫ] --attach <ФАЙЛ> [ЗАДАЧА]";
 pub const COMMANDS: &str = "Команды";
 pub const ARGUMENTS: &str = "Аргументы";
 pub const OPTIONS: &str = "Параметры";

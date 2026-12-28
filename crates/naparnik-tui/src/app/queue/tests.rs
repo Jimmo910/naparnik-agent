@@ -268,7 +268,7 @@ fn a_command_with_an_instruction_waits_as_a_command() {
 fn a_stopped_turn_returns_the_queue_to_the_field() {
     let error = r#"{"type":"error","kind":"network","message":"нет связи"}"#;
     let error: Event = serde_json::from_str(error).unwrap();
-    for end in [Event::TurnInterrupted, error] {
+    for end in [Event::TurnInterrupted, error, completed()] {
         let (mut app, queue) = busy();
         for text in ["раз", "/status", "два"] {
             enter(&mut app, text);
@@ -280,6 +280,9 @@ fn a_stopped_turn_returns_the_queue_to_the_field() {
         assert_eq!(app.input.text(), "раз\n\nдва\n\nчерновик");
         assert!(queue.snapshot().is_empty());
         assert!(format!("{fx:?}").contains("не выполнена: /status"));
+        begin(&mut app, "ещё вопрос");
+        enter(&mut app, "следом");
+        assert_eq!(ops(&event(&mut app, completed())), [input("следом")]);
     }
     let (mut app, _) = busy();
     enter(&mut app, "/status");

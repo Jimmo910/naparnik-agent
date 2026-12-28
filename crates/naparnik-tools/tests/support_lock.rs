@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Edits of objects on vendor support through the engine, with the real file tools.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use async_trait::async_trait;
 use naparnik_api::{Budget, BudgetLimits, OutgoingContent, ToolStatus};
 use naparnik_core::config::{PermissionMode, PermissionRules, SupportMode};
 use naparnik_core::engine::{Engine, EngineConfig};
-use naparnik_core::onec::support::SupportLock;
+use naparnik_core::onec::support::{ObjectSupport, SupportLock};
 use naparnik_core::permissions::{Confirmations, PermissionPolicy};
 use naparnik_core::protocol::{Decision, Event, Op, Risk};
 use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
@@ -148,6 +150,7 @@ struct Setup {
     support: Arc<SupportLock>,
     added: Option<PathBuf>,
     non_interactive: bool,
+    interrupt_after_patch: bool,
 }
 
 impl Setup {
@@ -159,6 +162,7 @@ impl Setup {
             support: Arc::new(SupportLock::new(SupportMode::Ask)),
             added: None,
             non_interactive: false,
+            interrupt_after_patch: false,
         }
     }
 }
@@ -261,6 +265,13 @@ async fn turn(
         .iter()
         .map(|(id, tool, args)| (id.as_str(), *tool, args.as_str()))
         .collect();
+    let reply = if setup.interrupt_after_patch {
+        SseBuilder::new().tool_message("t1", "a1", "w0", PATCH, "ok", Some("applied"))
+    } else {
+        SseBuilder::new()
+            .assistant_start("a2", "t1")
+            .assistant_final("a2", "t1", "Готово.", &[], "stop", None)
+    };
     let script = ScriptedBackend::new();
     script
         .expect_create("conv-1")
@@ -270,11 +281,7 @@ async fn turn(
                 .assistant_start("a1", "u1")
                 .assistant_final("a1", "u1", "", &calls, "tool_calls", None),
         )
-        .expect_send(
-            SseBuilder::new()
-                .assistant_start("a2", "t1")
-                .assistant_final("a2", "t1", "Готово.", &[], "stop", None),
-        )
+        .expect_send(reply)
         .always_budget(Ok(Budget {
             limits: BudgetLimits::default(),
         }));
@@ -288,6 +295,9 @@ async fn turn(
     config.session_id = "s1".to_owned();
     config.non_interactive = setup.non_interactive;
     config.support = Arc::clone(&setup.support);
+    if setup.interrupt_after_patch {
+        config.hooks = Some(Arc::new(common::AfterTool(PATCH)));
+    }
     let mut engine = Engine::spawn(script.shared(), tools, policy, config);
     let send = |op| engine.ops.send(op).unwrap();
     send(Op::UserInput {
@@ -309,7 +319,9 @@ async fn turn(
                     decision: decision.clone(),
                 });
             }
-            Event::TurnCompleted { .. } => break,
+            Event::Notice { message } if message == common::WAITING => send(Op::Interrupt),
+            Event::TurnInterrupted if setup.interrupt_after_patch => break,
+            Event::TurnCompleted { .. } if !setup.interrupt_after_patch => break,
             Event::Error { message, .. } => panic!("{message}"),
             _ => {}
         }
@@ -740,10 +752,9 @@ async fn a_file_is_checked_again_right_before_it_is_written() {
     assert!(!outside.path().join("ManagerModule.bsl").exists());
 }
 
-/// An earlier call of the message has locked the object, in a file of the same size and time.
-#[tokio::test]
-async fn the_support_state_is_read_again_right_before_an_edit() {
-    let lock = Patch::ready(SUPPORT_FILE, |root| {
+/// Lock the object while keeping the file's size and time.
+fn lock_catalog() -> Patch {
+    Patch::ready(SUPPORT_FILE, |root| {
         let path = root.join(SUPPORT_FILE);
         let time = fs::metadata(&path).unwrap().modified().unwrap();
         let before = fs::read_to_string(&path).unwrap();
@@ -752,7 +763,28 @@ async fn the_support_state_is_read_again_right_before_an_edit() {
         fs::write(&path, after).unwrap();
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(time).unwrap();
-    });
+    })
+}
+
+#[tokio::test]
+async fn interrupting_after_tool_refreshes_the_cached_support_state() {
+    let (_tmp, root) = dump();
+    let setup = Setup {
+        interrupt_after_patch: true,
+        ..Setup::new(PermissionMode::FullAuto)
+    };
+    let file = root.join("Catalogs/Склады.xml");
+    let state = || setup.support.object(&file);
+    assert_eq!(state(), Some(ObjectSupport::Editable));
+    let patch = Some(lock_catalog());
+    let (_, results) = turn(&root, &setup, patch, &[PATCH], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok);
+    assert_eq!(state(), Some(ObjectSupport::Locked));
+}
+
+#[tokio::test]
+async fn the_support_state_is_read_again_right_before_an_edit() {
+    let lock = lock_catalog();
     let (_tmp, root) = dump();
     let setup = Setup::new(PermissionMode::FullAuto);
     let paths = [PATCH, "Catalogs/Склады/Ext/ObjectModule.bsl"];

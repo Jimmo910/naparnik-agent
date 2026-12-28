@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 use super::App;
 
 impl App {
+    pub fn is_busy(&self) -> bool {
+        self.turn.is_some()
+    }
+
     /// Starts or stops the turn's wait for the user: it waits while a dialog is open. `now` is the
     /// time of the input just handled (`None`: no clock yet; the next input catches up).
     pub(super) fn track_waiting(&mut self, now: Option<Instant>) {

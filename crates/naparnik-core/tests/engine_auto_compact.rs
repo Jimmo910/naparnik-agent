@@ -433,6 +433,10 @@ fn too_large() -> ApiError {
 }
 
 async fn prepare_read() -> (Harness, Arc<ReadTracker>) {
+    prepare_read_with_id("c1").await
+}
+
+async fn prepare_read_with_id(id: &str) -> (Harness, Arc<ReadTracker>) {
     let script = ScriptedBackend::new();
     script
         .expect_create("conv-1")
@@ -440,7 +444,7 @@ async fn prepare_read() -> (Harness, Arc<ReadTracker>) {
             None,
             "u1",
             "a1",
-            &[("c1", "read_file", FILE_ARGS)],
+            &[(id, "read_file", FILE_ARGS)],
             100,
         ))
         .always_budget(Ok(budget()));
@@ -535,6 +539,18 @@ async fn replacing_a_lost_conversation_requires_a_new_read() {
         })
         .expect_create("conv-2");
     require_new_read(h, None).await;
+}
+
+#[tokio::test]
+async fn results_that_cannot_fit_even_after_shortening_require_a_new_read() {
+    let id = "c".repeat(512 * 1024);
+    let (mut h, _) = prepare_read_with_id(&id).await;
+    h.input("читай");
+    let events = h.turn().await;
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("слишком много места"))));
+    assert_eq!(h.sent().len(), 1);
+    require_new_read(h, Some("a1")).await;
 }
 
 #[tokio::test]

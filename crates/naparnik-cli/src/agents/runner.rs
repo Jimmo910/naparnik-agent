@@ -268,15 +268,16 @@ impl Child {
                     return Status::Early;
                 }
                 Ok(()) = self.policy.changed() => self.follow_mode(),
-                () = self.ctx.finish_asked(), if !self.stage.finishing() => {
-                    question = None;
-                    if let Some(status) = self.finish_early() {
-                        return status;
-                    }
-                }
+                // A limit refusal may already be waiting when /finish arrives.
                 (asked, decision) = answered(&mut question) => {
                     question = None;
                     if let Some(status) = self.decided(&asked, decision) {
+                        return status;
+                    }
+                }
+                () = self.ctx.finish_asked(), if !self.stage.finishing() => {
+                    question = None;
+                    if let Some(status) = self.finish_early() {
                         return status;
                     }
                 }
@@ -459,7 +460,7 @@ impl Child {
             }
             Event::TurnCompleted {
                 stopped_by_user, ..
-            } => return Some(self.completed(stopped_by_user)),
+            } => return self.completed(stopped_by_user),
             Event::TurnInterrupted => return self.interrupted(),
             Event::Error { kind, message } => {
                 return Some(if kind == ErrorKind::BudgetExceeded {
