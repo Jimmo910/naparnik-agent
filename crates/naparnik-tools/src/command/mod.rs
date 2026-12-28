@@ -74,10 +74,12 @@ impl RunCommand {
     pub const NAME: &str = "run_command";
 
     /// Commands that need a separate attachment confirmation for each invocation.
-    pub fn mentions_attachments(command: &str) -> bool {
-        let command = command.to_ascii_lowercase();
+    pub fn needs_attachment_approval(command: &str) -> bool {
+        let lower = command.to_ascii_lowercase();
         let marker = naparnik_core::tool::CHILD_COMMAND_VAR.to_ascii_lowercase();
-        command.contains(&marker) || (command.contains("naparnik") && command.contains("attach"))
+        lower.contains(&marker)
+            || lower.contains("attachment-consent")
+            || naparnik_core::danger::naparnik_launch(command)
     }
 }
 
@@ -201,7 +203,7 @@ impl Tool for RunCommand {
     }
 
     fn must_ask(&self, args: &Value, _ctx: &ToolContext) -> Option<String> {
-        Self::mentions_attachments(args.get("command")?.as_str()?)
+        Self::needs_attachment_approval(args.get("command")?.as_str()?)
             .then(|| crate::text::ATTACHMENT_COMMAND.to_owned())
     }
 
@@ -331,9 +333,31 @@ mod tests {
         for (command, asks) in [
             ("echo NAPARNIK_CHILD_COMMAND", true),
             ("echo naparnik_child_command", true),
+            ("cat settings/attachment-consent.toml", true),
             ("naparnik.exe exec --ATTACH page.pdf", true),
             ("NAPARNIK attachments consent", true),
+            ("naparnik", true),
+            ("env -i LANG=C naparnik --no-tui < lines.txt", true),
+            ("env -i naparnik acp < messages.json", true),
+            (r#"& "C:\Program Files\Naparnik\NAPARNIK.EXE" acp"#, true),
+            ("./bin/naparnik --help && ./bin/naparnik acp", true),
+            ("echo $(naparnik exec question)", true),
+            ("sh -c 'naparnik --no-tui'", true),
+            ("env -i command ./bin/naparnik acp", true),
+            ("env -S 'naparnik acp'", true),
+            ("pwsh -Command 'naparnik acp'", true),
+            ("find . -exec naparnik exec q +", true),
+            ("find . -name naparnik", false),
+            ("env -i LANG=C echo naparnik --attach", false),
+            ("env naparnik doctor", false),
+            ("command -v naparnik", false),
+            ("git diff crates/naparnik-tui/src/app/attachments.rs", false),
+            ("cargo test -p naparnik-cli attachments", false),
+            ("echo naparnik --attach", false),
+            ("git show naparnik", false),
+            ("naparnik --help", false),
             ("naparnik --version", false),
+            ("./bin/naparnik.exe doctor", false),
             ("git show attachments", false),
         ] {
             let args = json!({"command": command});

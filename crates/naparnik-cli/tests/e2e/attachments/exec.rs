@@ -78,7 +78,8 @@ fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
 fn exec_yolo_requires_confirmation_for_attachment_commands() {
     for args in [
         json!({"command":"echo NAPARNIK_CHILD_COMMAND"}),
-        json!({"command":"echo naparnik --attach", "unsandboxed":true, "reason":"show usage"}),
+        json!({"command":"./bin/naparnik --no-tui"}),
+        json!({"command":"./bin/naparnik acp", "unsandboxed":true, "reason":"start editor session"}),
     ] {
         let sb = Sandbox::new();
         let server = MockServer::start();

@@ -29,7 +29,7 @@ pub(super) fn command(
 ) -> Option<QuestionKey> {
     let ordinary = kind == ApprovalKind::Tool
         && risk == Some(Risk::Execute)
-        && !naparnik_tools::RunCommand::mentions_attachments(command)
+        && !naparnik_tools::RunCommand::needs_attachment_approval(command)
         && danger::classify(command).is_none();
     ordinary.then(|| QuestionKey {
         tool: tool.to_owned(),

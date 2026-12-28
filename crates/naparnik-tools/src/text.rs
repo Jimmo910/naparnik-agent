@@ -131,7 +131,7 @@ pub(crate) const CHILDREN_RUNNING: &str = "Время ожидания исте�
 // ---- Background commands ------------------------------------------------------------------------
 
 pub(crate) const ATTACHMENT_COMMAND: &str =
-    "Команда упоминает вложения Напарника или метку дочерней команды. Проверьте её перед запуском.";
+    "Команда запускает Напарник или затрагивает настройки вложений. Проверьте её.";
 
 /// In the question about a command.
 pub(crate) const RUNS_IN_BACKGROUND: &str =
