@@ -72,6 +72,9 @@ fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
             .contains("Согласие сохранено")
     );
     assert!(server.received().is_empty());
+    if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+        super::launch::hosted_cases();
+    }
 }
 
 #[test]

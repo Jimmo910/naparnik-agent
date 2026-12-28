@@ -28,11 +28,6 @@ fn windows_stack_reserve() {
 
 fn main() {
     windows_stack_reserve();
-    println!("cargo::rustc-check-cfg=cfg(hosted_ci)");
-    println!("cargo::rerun-if-env-changed=GITHUB_ACTIONS");
-    if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-        println!("cargo::rustc-cfg=hosted_ci");
-    }
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=src/version_format.rs");
     println!("cargo::rerun-if-env-changed=NAPARNIK_BUILD_COMMIT");

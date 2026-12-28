@@ -14,6 +14,11 @@ fn the_upload_client_checks_consent_on_every_read() {
     let (_, consent) = client_with_consent(&ctx, ctx.key().unwrap()).unwrap();
     consent.advance_question().answer(Choice::Allow).unwrap();
     assert!(consent.is_granted().unwrap());
+    let lock = ctx.dirs.config.join("attachment-consent.toml.lock");
+    fs::hard_link(lock, ctx.cwd.join("lock-name")).unwrap();
+    consent.withdraw().unwrap();
+    assert!(!consent.is_granted().unwrap());
+    consent.advance_question().answer(Choice::Allow).unwrap();
     let file = ctx.dirs.config.join("attachment-consent.toml");
     fs::hard_link(file, ctx.cwd.join("second-name")).unwrap();
     assert!(consent.is_granted().is_err());

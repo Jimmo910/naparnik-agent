@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use naparnik_api::{ApiKey, Client};
@@ -16,6 +17,7 @@ mod text;
 
 pub(crate) const FILE: &str = "attachment-consent.toml";
 const LOCK: &str = "attachment-consent.toml.lock";
+const RECOVERY: &str = "attachment-consent.toml.withdraw";
 const WARNING_VERSION: u32 = 1;
 
 /// Only an explicit answer to the storage warning can add an entry.
@@ -67,6 +69,7 @@ struct Saved {
 pub struct Consent {
     path: PathBuf,
     entry: Entry,
+    withdrawing: Arc<AtomicBool>,
     #[cfg(windows)]
     names: Option<fn(&Path) -> io::Result<u32>>,
 }
@@ -79,6 +82,7 @@ impl Consent {
         }
         Ok(Self {
             path: dirs.config.join(FILE),
+            withdrawing: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             names: None,
             entry: Entry {
@@ -98,27 +102,34 @@ impl Consent {
     }
 
     #[cfg(windows)]
-    fn check_links(&self, path: &Path, name: &'static str) -> Result<(), ConsentError> {
+    fn check_links(&self) -> Result<(), ConsentError> {
         let Some(count) = self.names else {
             return Ok(());
         };
-        match count(path) {
+        match count(&self.path) {
             Ok(1) => Ok(()),
-            Ok(_) => Err(ConsentError::NotFile(name)),
+            Ok(_) => Err(ConsentError::NotFile(FILE)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(store_error(name, &e)),
+            Err(e) => Err(store_error(FILE, &e)),
         }
     }
 
     fn saved(&self) -> Result<Saved, ConsentError> {
         #[cfg(windows)]
-        self.check_links(&self.path, FILE)?;
+        self.check_links()?;
         load(&self.path)
     }
 
     /// Read again for each upload so withdrawal by another session takes effect.
     pub fn is_granted(&self) -> Result<bool, ConsentError> {
-        Ok(self.saved()?.grants.contains(&self.entry))
+        if self.withdrawing.load(Ordering::Acquire) || !self.saved()?.grants.contains(&self.entry) {
+            return Ok(false);
+        }
+        let dir = self.path.parent().ok_or(ConsentError::Io(FILE))?;
+        let _lock = lock(&dir.join(LOCK))?;
+        // Withdrawal replaces the file through a temporary file in the same directory.
+        let _staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(FILE, &e))?;
+        Ok(self.saved()?.grants.contains(&self.entry) && !self.withdrawing.load(Ordering::Acquire))
     }
 
     pub fn question(&self, files: &[Arc<CheckedAttachment>]) -> Option<Question<'_>> {
@@ -140,7 +151,11 @@ impl Consent {
 
     /// Withdraw for this address and key, including answers to older warnings.
     pub fn withdraw(&self) -> Result<(), ConsentError> {
-        self.update(false)
+        // Pause all copies in this session immediately, also while a retry is needed.
+        self.withdrawing.store(true, Ordering::Release);
+        self.update(false)?;
+        self.withdrawing.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn update(&self, grant: bool) -> Result<(), ConsentError> {
@@ -148,10 +163,7 @@ impl Consent {
         fs::create_dir_all(dir).map_err(|e| store_error(FILE, &e))?;
         // Lock a stable sibling across read-modify-replace. A concurrent grant for another
         // key must never bring a withdrawn answer back.
-        let path = dir.join(LOCK);
-        #[cfg(windows)]
-        self.check_links(&path, LOCK)?;
-        let _lock = lock(&path)?;
+        let _lock = update_lock(dir, grant)?;
         let mut saved = self.saved()?;
         let old_len = saved.grants.len();
         saved.grants.retain(|other| {
@@ -184,6 +196,7 @@ impl Question<'_> {
             return Ok(false);
         }
         self.consent.update(true)?;
+        self.consent.withdrawing.store(false, Ordering::Release);
         Ok(true)
     }
 }
@@ -202,7 +215,7 @@ fn regular_or_missing(path: &Path, name: &'static str) -> Result<bool, ConsentEr
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if m.nlink() != 1 {
+                if name == FILE && m.nlink() != 1 {
                     return Err(ConsentError::NotFile(name));
                 }
                 if m.permissions().mode() & 0o077 != 0 {
@@ -227,8 +240,21 @@ fn load(path: &Path) -> Result<Saved, ConsentError> {
     toml::from_str(&raw).map_err(|_| ConsentError::Damaged)
 }
 
+fn update_lock(dir: &Path, grant: bool) -> Result<File, ConsentError> {
+    match lock(&dir.join(LOCK)) {
+        // Only withdrawals use the alternate lock. Never compete with a live writer.
+        Err(ConsentError::Locked) => Err(ConsentError::Locked),
+        Err(_) if !grant => lock_file(&dir.join(RECOVERY), RECOVERY),
+        result => result,
+    }
+}
+
 fn lock(path: &Path) -> Result<File, ConsentError> {
-    regular_or_missing(path, LOCK)?;
+    lock_file(path, LOCK)
+}
+
+fn lock_file(path: &Path, name: &'static str) -> Result<File, ConsentError> {
+    regular_or_missing(path, name)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -236,12 +262,12 @@ fn lock(path: &Path) -> Result<File, ConsentError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(path).map_err(|e| store_error(LOCK, &e))?;
+    let file = options.open(path).map_err(|e| store_error(name, &e))?;
     for _ in 0..50 {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(e)) => return Err(store_error(LOCK, &e)),
+            Err(TryLockError::Error(e)) => return Err(store_error(name, &e)),
         }
     }
     Err(ConsentError::Locked)

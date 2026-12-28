@@ -136,16 +136,87 @@ fn malformed_data_and_non_files_fail_closed_without_disclosing_paths() {
 
 #[cfg(unix)]
 #[test]
-fn consent_and_its_lock_require_a_single_name() {
+fn only_the_data_file_needs_a_single_name() {
     let root = tempfile::tempdir().unwrap();
     let dirs = Dirs::from_bases(root.path(), root.path());
     let key = ApiKey::parse("invented").unwrap();
     let consent = consent_for(&dirs, "https://example.org", &key);
     consent.advance_question().answer(Choice::Allow).unwrap();
     fs::hard_link(dirs.config.join(LOCK), root.path().join("alias-lock")).unwrap();
-    assert_eq!(consent.withdraw(), Err(ConsentError::NotFile(LOCK)));
+    consent.withdraw().unwrap();
+    assert!(!consent.is_granted().unwrap());
     fs::hard_link(dirs.config.join(FILE), root.path().join("alias")).unwrap();
     assert_eq!(consent.is_granted(), Err(ConsentError::NotFile(FILE)));
+}
+
+#[test]
+fn withdrawal_preserves_other_grants_and_foreign_objects() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let first = consent_for(&dirs, "https://example.org", &key);
+    let second = consent_for(&dirs, "https://example.com", &key);
+    for consent in [&first, &second] {
+        consent.advance_question().answer(Choice::Allow).unwrap();
+    }
+    let path = dirs.config.join(LOCK);
+    let original = root.path().join("original");
+    fs::rename(&path, &original).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keep"), "user data").unwrap();
+    assert!(pictures()[0].require_consent(&first).is_err());
+    let error = first.advance_question().answer(Choice::Allow).unwrap_err();
+    assert_eq!(error, ConsentError::NotFile(LOCK));
+    assert!(error.to_string().contains("Переименуйте"));
+    first.withdraw().unwrap();
+    assert!(!first.is_granted().unwrap());
+    assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "user data");
+    fs::rename(&path, root.path().join("foreign")).unwrap();
+    fs::rename(original, &path).unwrap();
+    assert!(!first.is_granted().unwrap());
+    assert!(second.is_granted().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn withdrawal_leaves_a_symbolic_link_and_its_target_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    let path = dirs.config.join(LOCK);
+    let target = root.path().join("target");
+    fs::rename(&path, &target).unwrap();
+    fs::write(&target, "leave alone").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(consent.is_granted().is_err());
+    consent.withdraw().unwrap();
+    assert!(!consent.is_granted().unwrap());
+    assert_eq!(fs::read_link(path).unwrap(), target);
+    assert_eq!(fs::read_to_string(target).unwrap(), "leave alone");
+}
+
+#[test]
+fn an_unavailable_lock_suspends_saved_consent() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    let held = lock(&dirs.config.join(LOCK)).unwrap();
+    assert_eq!(consent.withdraw(), Err(ConsentError::Locked));
+    let other_session = consent_for(&dirs, "https://example.org", &key);
+    assert!(other_session.is_granted().is_err());
+    drop(held);
+    assert!(!consent.is_granted().unwrap());
+    consent.withdraw().unwrap();
+    assert!(!other_session.is_granted().unwrap());
+    other_session
+        .advance_question()
+        .answer(Choice::Allow)
+        .unwrap();
+    assert!(consent.is_granted().unwrap());
 }
 
 #[cfg(unix)]
@@ -245,7 +316,11 @@ fn loose_lock_permissions_name_the_lock() {
     let path = dirs.config.join(LOCK);
     fs::write(&path, "").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
-    let error = consent.withdraw().unwrap_err();
+    let error = consent
+        .advance_question()
+        .answer(Choice::Allow)
+        .unwrap_err();
     assert_eq!(error, ConsentError::NotPrivate(LOCK));
     assert!(error.to_string().contains(LOCK));
+    consent.withdraw().unwrap();
 }

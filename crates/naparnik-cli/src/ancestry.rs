@@ -6,6 +6,11 @@ use naparnik_core::config::SystemEnv;
 use naparnik_tools::command::Activity;
 
 pub(crate) fn child_command() -> bool {
+    #[cfg(windows)]
+    if naparnik_winsandbox::restricted_by(naparnik_core::sandbox::windows::is_ours).unwrap_or(false)
+    {
+        return true;
+    }
     SystemEnv::is_child_command() || active_ancestor()
 }
 

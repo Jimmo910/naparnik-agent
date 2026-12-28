@@ -1,11 +1,25 @@
 use super::*;
 
+/// Part of the child command test on hosted runners.
+pub(super) fn hosted_cases() {
+    only_an_active_command_counts();
+    model_command_and_renamed_descendant_share_the_attachment_restriction();
+    #[cfg(windows)]
+    nested_launch_in_the_windows_sandbox();
+    sandboxed_model_command_can_write_the_project_but_not_consent();
+}
+
 /// A second process between the shell and the renamed program. The mock address, key
 /// and directories are the same as for an independent launch.
 #[test]
 #[ignore = "invoked by the nested command tests"]
 fn bridge() {
     assert_eq!(std::env::var("NAPARNIK_CHILD_COMMAND").unwrap(), "1");
+    #[cfg(windows)]
+    assert_eq!(
+        naparnik_winsandbox::restricted_by(naparnik_core::sandbox::windows::is_ours).unwrap(),
+        std::env::var_os("TEST_RESTRICTED").is_some()
+    );
     let nested = || {
         let mut cmd = Command::new(std::env::var_os("TEST_COPY").unwrap());
         cmd.env_remove("NAPARNIK_CHILD_COMMAND")
@@ -91,7 +105,7 @@ fn renamed(cmd: &Command, copy: &std::path::Path) -> Command {
 /// Run this test alone in a process named like the program so parallel tests
 /// cannot affect the lifetime of its markers.
 #[test]
-#[cfg_attr(not(hosted_ci), ignore = "requires hosted process tests")]
+#[ignore = "run by hosted_cases on GitHub Actions"]
 fn only_an_active_command_counts() {
     if std::env::var_os("TEST_LIFETIME").is_none() {
         let sb = Sandbox::new();
@@ -102,6 +116,7 @@ fn only_an_active_command_counts() {
         let r = run(
             same_name,
             &[
+                "--ignored",
                 "--exact",
                 "attachments::launch::only_an_active_command_counts",
             ],
@@ -176,14 +191,14 @@ fn overlapping_commands_keep_the_launcher_marked() {
 }
 
 #[test]
-#[cfg_attr(not(hosted_ci), ignore = "requires hosted process tests")]
+#[ignore = "run by hosted_cases on GitHub Actions"]
 fn model_command_and_renamed_descendant_share_the_attachment_restriction() {
     nested_launch(false);
 }
 
 #[cfg(windows)]
 #[test]
-#[cfg_attr(not(hosted_ci), ignore = "requires hosted Windows sandbox")]
+#[ignore = "run by hosted_cases on GitHub Actions"]
 fn nested_launch_in_the_windows_sandbox() {
     nested_launch(true);
 }
@@ -220,7 +235,7 @@ fn nested_launch(restricted: bool) {
 }
 
 #[test]
-#[cfg_attr(not(hosted_ci), ignore = "requires hosted sandbox tests")]
+#[ignore = "run by hosted_cases on GitHub Actions"]
 fn sandboxed_model_command_can_write_the_project_but_not_consent() {
     let sb = Sandbox::new();
     let server = MockServer::start();
