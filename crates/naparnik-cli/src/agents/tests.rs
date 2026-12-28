@@ -696,6 +696,10 @@ async fn three_agents_run_at_once_and_the_fourth_waits() {
 }
 
 async fn three_running_agents() -> (Session, Arc<Semaphore>) {
+    three_with(&Options::default()).await
+}
+
+async fn three_with(options: &Options) -> (Session, Arc<Semaphore>) {
     let gate = Arc::new(Semaphore::new(0));
     let held = |text: &str| vec![Reply::Held(Arc::clone(&gate), text.to_owned())];
     let calls = ["1", "2", "3", "4"].map(|n| agent(&format!("c{n}"), &format!("task-{n}")));
@@ -709,7 +713,7 @@ async fn three_running_agents() -> (Session, Arc<Semaphore>) {
         ("task-3", held("answer-3")),
         ("task-4", held("answer-4")),
     ]);
-    let mut session = Session::start(fake, &Options::default());
+    let mut session = Session::start(fake, options);
     session
         .until(|e| matches!(e, Event::ToolOutputDelta { text, .. } if text.starts_with("ждёт")))
         .await;
@@ -805,14 +809,15 @@ async fn a_question_of_an_agent_goes_to_the_user_and_a_new_mode_to_the_agent() {
         request_id: *request_id,
         decision: Decision::Allow,
     });
-    // In plan mode the third read is denied without a question.
+    // Plan applies both to the pending read and to the next one.
     let events = session.turn().await;
     assert_eq!(questions(&events), 0, "{events:?}");
     let status = |n: usize| session.fake.results("task-1", n)[0].status;
     assert_eq!(text_of(&session.fake.results("task-1", 0)[0]), "не туда");
+    assert_eq!([status(0), status(1), status(2)], [ToolStatus::Rejected; 3]);
     assert_eq!(
-        [status(0), status(1), status(2)],
-        [ToolStatus::Rejected, ToolStatus::Ok, ToolStatus::Rejected]
+        text_of(&session.fake.results("task-1", 1)[0]),
+        text_of(&session.fake.results("task-1", 2)[0])
     );
 }
 

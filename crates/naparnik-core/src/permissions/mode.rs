@@ -14,6 +14,11 @@ impl PolicyDecision {
 }
 
 impl PermissionPolicy {
+    /// Confirmations are off in full-auto with the corresponding switch.
+    pub fn skips_confirmations(&self) -> bool {
+        super::skips_confirmations(self.mode, self.confirmations)
+    }
+
     pub fn mode(&self) -> PermissionMode {
         self.mode
     }
@@ -42,6 +47,7 @@ impl PermissionPolicy {
     /// Withdraws the consent.
     pub fn ask_about_agents(&mut self) {
         self.agents = None;
+        self.agent_resets += 1;
     }
 
     /// Agents that need `consent` start and work without questions now; never in `plan`.

@@ -254,6 +254,8 @@ pub fn is_hidden_env(name: &str) -> bool {
 /// is kept as given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxPolicy {
+    /// Checks directory access when a listing is refused.
+    pub directory_probe: Option<super::listing::DirectoryProbe>,
     /// The project root (canonical).
     pub project_root: PathBuf,
     /// The home directory as given: programs find it by this path.
@@ -503,6 +505,7 @@ impl SandboxPolicy {
             symlink_free.extend(home_entries.map(|rel| home.join(rel)));
         }
         Self {
+            directory_probe: None,
             project_root,
             home: inputs.home.map(Path::to_path_buf),
             readable: readable.collect(),
@@ -632,10 +635,9 @@ impl SandboxPolicy {
             if search.is_some_and(|s| s.skip.contains(&dir)) {
                 continue;
             }
-            // Unreadable for us: unreadable for the command too.
-            let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
-            for entry in entries {
-                self.visit(&entry, walk, limits)?;
+            for entry in super::listing::entries(&dir, self.directory_probe)? {
+                let (entry, kind) = entry?;
+                self.visit(&entry, kind, walk, limits)?;
             }
         }
         Ok(())
@@ -645,6 +647,7 @@ impl SandboxPolicy {
     fn visit(
         &self,
         entry: &fs::DirEntry,
+        kind: fs::FileType,
         walk: &mut Walk,
         limits: ScanLimits,
     ) -> Result<(), SandboxError> {
@@ -654,9 +657,6 @@ impl SandboxPolicy {
                 limit: limits.max_entries,
             });
         }
-        let Ok(kind) = entry.file_type() else {
-            return Ok(());
-        };
         let path = entry.path();
         super::bwrap::masks::note_socket(kind, &path, &mut walk.sockets);
         let secret = is_secret_name(&entry.file_name().to_string_lossy());

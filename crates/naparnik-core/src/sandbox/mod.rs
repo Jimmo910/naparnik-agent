@@ -24,6 +24,7 @@
 pub mod bwrap;
 pub mod git;
 pub mod git_config;
+pub mod listing;
 pub mod loader_env;
 pub mod policy;
 pub mod scan_cache;
@@ -81,6 +82,9 @@ pub enum SandboxError {
     /// A path the backend cannot pass or escape safely (quotes, newlines, not UTF-8, ...).
     #[error("{}: {}", text::SANDBOX_UNSAFE_PATH, .0.display())]
     UnsafePath(PathBuf),
+    /// The sandbox needs a complete directory listing.
+    #[error("{}: {}", text::SANDBOX_SCAN_DIRECTORY, .0.display())]
+    ScanDirectory(PathBuf),
     /// [`SandboxPolicy::project_secrets`] found more secret files than allowed.
     #[error("{}: {limit}", text::SANDBOX_TOO_MANY_SECRETS)]
     TooManySecrets { limit: usize },
@@ -154,6 +158,7 @@ impl SandboxError {
     pub fn model(&self) -> String {
         match self {
             Self::Unavailable(_) => model_text::SANDBOX_UNAVAILABLE.to_owned(),
+            Self::ScanDirectory(_) => model_text::SANDBOX_SCAN_DIRECTORY.to_owned(),
             Self::UnsafePath(path) => {
                 format!("{}: {}", model_text::SANDBOX_UNSAFE_PATH, path.display())
             }
@@ -469,11 +474,6 @@ pub struct Refusal {
     pub screen: String,
 }
 
-/// The line that says every command is refused with `err`.
-fn refuses_line(err: &SandboxError) -> String {
-    format!("{}: {err}", text::SANDBOX_DOCTOR_REFUSES)
-}
-
 /// The sandbox of a session.
 #[derive(Debug)]
 pub struct CommandSandbox {
@@ -692,7 +692,7 @@ impl CommandSandbox {
             return None;
         }
         let err = self.backend.preflight(&self.policy()).err()?;
-        Some(refuses_line(&err))
+        Some(err.refuses_line())
     }
 
     /// See [`SandboxBackend::session_dir`].
@@ -740,12 +740,12 @@ impl CommandSandbox {
         if !self.is_active() {
             return Vec::new();
         }
-        let policy = self.policy();
+        let (policy, trial) = (self.policy(), self.trial_refusal());
         let led_out = policy.led_out.iter();
         led_out
             .map(|(path, target)| windows::led_out(path, target))
             .chain(self.backend.start_warning())
-            .chain(self.trial_refusal().as_ref().map(refuses_line))
+            .chain(trial.as_ref().map(SandboxError::refuses_line))
             .collect()
     }
 

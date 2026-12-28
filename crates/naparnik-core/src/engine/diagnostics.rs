@@ -251,6 +251,15 @@ impl State {
         part: F,
         sent: &Sent,
     ) -> Result<F::Output, Stop> {
+        let mut part = std::pin::pin!(part);
+        // Start the committed send in the same step as the final policy decision.
+        if self.started.take_dispatch() && sent.accepts_calls() {
+            use std::task::Poll;
+            let first = std::future::poll_fn(|cx| Poll::Ready(part.as_mut().poll(cx))).await;
+            if let Poll::Ready(output) = first {
+                return Ok(output);
+            }
+        }
         let part = self.race(part).await;
         if part.is_err() {
             self.remember_stop(sent);

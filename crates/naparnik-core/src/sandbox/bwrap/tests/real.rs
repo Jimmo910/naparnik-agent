@@ -112,6 +112,7 @@ fn fixture(name: &str, temp_name: &str) -> Fixture {
 
 fn policy(f: &Fixture, network: bool) -> SandboxPolicy {
     SandboxPolicy {
+        directory_probe: None,
         project_root: f.project.clone(),
         extra_roots: Vec::new(),
         restricted_roots: Vec::new(),

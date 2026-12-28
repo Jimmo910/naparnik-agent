@@ -444,6 +444,7 @@ pub(crate) const SANDBOX_REQUIRED_UNAVAILABLE: &str =
 pub(crate) const SANDBOX_AUTO_UNAVAILABLE: &str =
     "песочница команд недоступна, команды выполняются без изоляции";
 pub(crate) const SANDBOX_UNSAFE_PATH: &str = "путь нельзя безопасно передать песочнице";
+pub(crate) const SANDBOX_SCAN_DIRECTORY: &str = "не удалось проверить содержимое каталога";
 pub(crate) const SANDBOX_ROOT_WRITE_ROOT: &str = "корень файловой системы / не может быть \
     каталогом записи песочницы (корень проекта или [sandbox] writable): команды могли бы писать \
     везде; запустите naparnik в каталоге проекта или уберите \"/\" из [sandbox] writable";

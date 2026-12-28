@@ -687,6 +687,7 @@ mod tests {
 
     fn sample() -> SandboxPolicy {
         SandboxPolicy {
+            directory_probe: None,
             project_root: PathBuf::from("/p/proj"),
             extra_roots: Vec::new(),
             restricted_roots: Vec::new(),

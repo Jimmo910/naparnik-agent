@@ -83,24 +83,13 @@ impl Server {
         };
         // A Windows job can still be running after its original process has exited.
         #[cfg(windows)]
-        let status = guard.child.inner_mut().try_wait();
+        {
+            matches!(guard.child.inner_mut().try_wait(), Ok(Some(_)))
+        }
         #[cfg(unix)]
-        let status = {
-            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-            // Keep the launcher unreaped so its PID cannot be reused while the guard
-            // can still signal the process group or the child.
-            let Some(pid) = guard
-                .child
-                .id()
-                .and_then(|id| i32::try_from(id).ok())
-                .and_then(Pid::from_raw)
-            else {
-                return false;
-            };
-            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-            waitid(WaitId::Pid(pid), options)
-        };
-        matches!(status, Ok(Some(_)))
+        {
+            guard.exited() == Some(true)
+        }
     }
 
     /// `message` with every remembered secret value replaced by `***`.

@@ -3,8 +3,10 @@
 //! deletes the child's conversation.
 
 mod commands;
+mod keys;
 mod stage;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -16,9 +18,7 @@ use naparnik_core::backend::Backend;
 use naparnik_core::config::PermissionMode;
 use naparnik_core::danger;
 use naparnik_core::display::{paragraph, sanitize};
-use naparnik_core::engine::{
-    Engine, EngineConfig, EngineHandle, PreambleSource, QuestionKey, ToolQuestion,
-};
+use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ToolQuestion};
 use naparnik_core::permissions::PermissionPolicy;
 use naparnik_core::preamble::PreambleFacts;
 use naparnik_core::protocol::{AgentQuestion, ApprovalKind, CallStatus, Decision, Event, Op, Risk};
@@ -168,8 +168,8 @@ struct Child {
     /// The last assistant message ended the task, even if the engine is still busy.
     answered: bool,
     conclusion: Conclusion,
-    /// The tool the child called last: its question is about that call.
-    tool: String,
+    /// The tool for each open call, including follow-up questions.
+    tools: HashMap<String, String>,
     /// The conversation is being created on the server.
     creating: bool,
     conversation: Option<String>,
@@ -199,6 +199,7 @@ impl Child {
         let mode = own.mode();
         let mut facts = PreambleFacts::detect(&cwd, &root, mode, tools.names());
         let mut config = EngineConfig::new(cwd.clone(), root.clone());
+        config.agent_parent = Some(policy.clone());
         config.rules = Some(Arc::new(host.rules.for_agent(&root)));
         if let Some(workspace) = workspace {
             facts.sandbox = workspace.sandbox.preamble();
@@ -247,7 +248,7 @@ impl Child {
             stage: Stage::Silent,
             answered: false,
             conclusion: Conclusion::default(),
-            tool: String::new(),
+            tools: HashMap::new(),
             creating: false,
             conversation: None,
             limit: false,
@@ -338,39 +339,6 @@ impl Child {
         paths.iter().all(|path| self.sandbox.commands_read(path))
     }
 
-    /// The same files outside the project are the same question of every agent, wherever it works
-    /// and however it spells the paths.
-    fn read_key(&self, paths: &[PathBuf]) -> QuestionKey {
-        QuestionKey {
-            tool: self.tool.clone(),
-            what: format!("{paths:?}"),
-            cwd: PathBuf::new(),
-            reason: None,
-        }
-    }
-
-    /// Agents can share answers in the same directory. Dangerous commands and attachment
-    /// confirmations each need their own answer.
-    fn key(
-        &self,
-        kind: ApprovalKind,
-        risk: Option<Risk>,
-        reason: Option<&str>,
-        command: &str,
-        cwd: PathBuf,
-    ) -> Option<QuestionKey> {
-        let ordinary = kind == ApprovalKind::Tool
-            && risk == Some(Risk::Execute)
-            && !naparnik_tools::RunCommand::mentions_attachments(command)
-            && danger::classify(command).is_none();
-        ordinary.then(|| QuestionKey {
-            tool: self.tool.clone(),
-            what: command.to_owned(),
-            cwd,
-            reason: reason.map(str::to_owned),
-        })
-    }
-
     fn answer(&self, request_id: u64, decision: Decision) {
         let _ = self.engine.ops.send(Op::Approval {
             request_id,
@@ -427,16 +395,19 @@ impl Child {
             );
             return None;
         }
-        let tool = call_id.is_some().then_some(self.tool.as_str());
+        let tool = call_id.as_ref().and_then(|id| self.tools.get(id));
+        let tool = tool.map(String::as_str);
         let cwd = call_id
             .as_deref()
             .and_then(|id| self.commands.directory(id, &summary, &self.cwd));
         let why = text::question_reason(&self.title, tool, cwd.as_deref(), reason.as_deref());
-        let key = if reads_outside.is_empty() {
-            cwd.and_then(|dir| self.key(kind, risk, reason.as_deref(), &summary, dir))
-        } else {
-            Some(self.read_key(&reads_outside))
-        };
+        let key = tool.and_then(|name| {
+            if reads_outside.is_empty() {
+                keys::command(name, kind, risk, reason.as_deref(), &summary, cwd?)
+            } else {
+                Some(keys::read(name, &reads_outside))
+            }
+        });
         let question = ToolQuestion {
             kind,
             summary,
@@ -466,14 +437,23 @@ impl Child {
     /// Progress and the end of the turn.
     fn on_event(&mut self, event: Event) -> Option<Status> {
         match event {
-            Event::ToolCallStarted { name, summary, .. } => {
+            Event::ToolCallStarted {
+                call_id,
+                name,
+                summary,
+                ..
+            } => {
                 progress(&self.ctx, &format!("{name} {summary}"));
-                self.tool = name;
+                self.tools.insert(call_id, name);
             }
             Event::ToolCallFinished {
-                status: CallStatus::Rejected,
-                ..
-            } => progress(&self.ctx, text::REJECTED),
+                call_id, status, ..
+            } => {
+                self.tools.remove(&call_id);
+                if status == CallStatus::Rejected {
+                    progress(&self.ctx, text::REJECTED);
+                }
+            }
             Event::Warning { message } => {
                 progress(&self.ctx, &format!("{}: {message}", text::WARNING));
             }

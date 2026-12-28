@@ -5,10 +5,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::State;
+use super::{State, ToolHost, ToolQuestion};
 use crate::config::{AgentConsent, PermissionMode};
-use crate::protocol::{AgentQuestion, Decision, Event};
-use crate::text;
+use crate::permissions::PolicyDecision;
+use crate::protocol::{AgentQuestion, ApprovalKind, Decision, Event, Risk};
+use crate::refusal::Note;
+use crate::tool::{ToolContext, ToolOutput};
+use crate::{danger, text};
 
 /// Saves the consent to agents without questions, or withdraws the saved one (`None`); why it
 /// failed.
@@ -26,6 +29,57 @@ pub struct QuestionKey {
     pub cwd: PathBuf,
     /// Without the name of the agent that asks.
     pub reason: Option<String>,
+}
+
+impl ToolHost {
+    /// A place for an agent is ready. Confirm the start under the current policy.
+    pub async fn check_agent_start(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: &serde_json::Value,
+        summary: &str,
+        task: &str,
+    ) -> Option<ToolOutput> {
+        let mut decided = self.decided;
+        loop {
+            let policy = self.policy();
+            let current = (policy.mode(), policy.agent_resets);
+            if decided == current {
+                return None;
+            }
+            decided = current;
+            let risk = Risk::Execute;
+            let reason = match policy.decide(name, risk, summary, &[], &ctx.cwd) {
+                PolicyDecision::Allow => return None,
+                PolicyDecision::Deny { reason } => {
+                    return Some(ToolOutput::error(reason.model()).with_display(reason.screen()));
+                }
+                PolicyDecision::Ask { reason, .. } => reason,
+            };
+            let mut question = ToolQuestion::new(ApprovalKind::Tool, summary.to_owned());
+            if danger::classify(summary).is_none() {
+                question.agent = reason.is_none().then(|| AgentQuestion::Start {
+                    sandboxed: ctx.sandbox.is_isolating(),
+                });
+                question.key = Some(QuestionKey {
+                    tool: name.to_owned(),
+                    what: args.to_string(),
+                    cwd: ctx.cwd.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            question.reason = reason;
+            question.preview = Some(task.to_owned());
+            question.risk = Some(risk);
+            question.always = policy.always_rule(name, risk, summary, &[], &ctx.cwd);
+            let answer = ctx.ask_user(question).await;
+            if !answer.allows() {
+                let (model, screen) = Note::user_comment(answer.into_comment());
+                return Some(ToolOutput::error(model).with_display(screen));
+            }
+        }
+    }
 }
 
 impl State {

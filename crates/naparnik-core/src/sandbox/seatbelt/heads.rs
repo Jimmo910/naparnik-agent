@@ -45,8 +45,15 @@ impl HeadDirs {
             *uses_left -= 1;
             return result.clone();
         }
-        let result = git::head_dirs(&policy.git_roots, ScanLimits::default());
-        *state = Some((result.clone(), SCAN_REUSES));
+        let result = git::head_dirs_with(
+            &policy.git_roots,
+            ScanLimits::default(),
+            policy.directory_probe,
+        );
+        *state = match &result {
+            Err(SandboxError::ScanDirectory(_)) => None,
+            _ => Some((result.clone(), SCAN_REUSES)),
+        };
         result
     }
 

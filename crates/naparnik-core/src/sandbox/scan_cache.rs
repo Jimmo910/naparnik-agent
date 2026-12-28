@@ -65,7 +65,7 @@ impl ProjectScan {
         let mut git = if policy.git_roots.is_empty() {
             Vec::new()
         } else {
-            git::git_entries(&policy.git_roots, limits)?
+            git::git_entries_with(&policy.git_roots, limits, policy.directory_probe)?
         };
         for dir in git::linked_dirs(&policy.linked_git) {
             if !git.contains(&dir) {
@@ -209,6 +209,10 @@ impl SecretsCache {
         }
         self.scans.fetch_add(1, Ordering::Relaxed);
         let result = ProjectScan::walk_in(policy, limits, &search);
+        if matches!(result, Err(SandboxError::ScanDirectory(_))) {
+            *state = None;
+            return result;
+        }
         let stamps = match &result {
             Ok(scan) => stamps(scan, &roots),
             Err(_) => BTreeMap::new(),

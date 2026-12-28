@@ -277,6 +277,7 @@ pub(crate) const SANDBOX_REQUIRED_UNAVAILABLE: &str = "the command was not run: 
      in naparnik doctor)";
 pub(crate) const SANDBOX_UNAVAILABLE: &str = "the sandbox is not available here";
 pub(crate) const SANDBOX_UNSAFE_PATH: &str = "a path cannot be passed to the sandbox safely";
+pub(crate) const SANDBOX_SCAN_DIRECTORY: &str = "the sandbox could not check a directory";
 pub(crate) const SANDBOX_OTHER: &str = "the sandbox cannot express its rules for this project";
 pub(crate) const SANDBOX_ROOT_WRITE_ROOT: &str = "the root of the file system / is a write root \
     (the project root or [sandbox] writable), so commands could write everywhere; no sandboxed \
