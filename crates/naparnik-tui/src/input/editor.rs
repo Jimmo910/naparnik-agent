@@ -240,6 +240,9 @@ impl Editor {
     /// whole, the ones after the change move with it. Of a pasted part what is left stays pasted;
     /// `with` is not.
     fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
+        if self.pace.kept_path {
+            self.pace.require_confirmation();
+        }
         self.cache.invalidate();
         for fold in &self.folds {
             if fold.start < end && fold.end > start {

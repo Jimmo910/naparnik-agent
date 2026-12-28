@@ -38,8 +38,10 @@ impl InputState {
         draft
     }
 
-    pub(crate) fn restore_path(&mut self, mut draft: Editor) {
-        if draft.paste_in(0..draft.text().len()).is_some() {
+    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_as_text: bool) {
+        if chosen_as_text {
+            draft.pace.kept_path = true;
+        } else if draft.paste_in(0..draft.text().len()).is_some() {
             draft.pace.require_confirmation();
         }
         if self.is_empty() {

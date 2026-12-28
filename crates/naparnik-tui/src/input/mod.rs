@@ -457,6 +457,7 @@ impl InputState {
     fn insert(&mut self, text: &str) {
         if self.is_empty() {
             self.direct_path = true;
+            self.editor.pace = Pace::default();
         }
         self.burst
             .get_or_insert((self.editor.cursor(), self.editor.text().len()));

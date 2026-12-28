@@ -14,6 +14,8 @@ pub(crate) struct Pace {
     fast: usize,
     burst: bool,
     fast_tail: bool,
+    /// The choice applies to the exact text returned by the file prompt.
+    pub(super) kept_path: bool,
 }
 
 impl Pace {
@@ -54,10 +56,14 @@ impl Pace {
     }
 
     pub(crate) fn require_confirmation(&mut self) {
+        self.kept_path = false;
         self.burst = true;
     }
 
     pub(crate) fn needs_confirmation(&self, command: bool) -> bool {
+        if self.kept_path {
+            return false;
+        }
         self.burst
             || self.fast_tail
             || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))

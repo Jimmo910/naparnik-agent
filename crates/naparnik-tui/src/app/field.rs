@@ -274,7 +274,6 @@ impl App {
                 && !naparnik_core::slash::files::slash_message(&line, &self.workmate.catalog));
         if key.code == KeyCode::Tab
             || line.trim().is_empty()
-            || self.files.chosen_text(&line)
             || !self.input.pace().needs_confirmation(command)
         {
             return false;
