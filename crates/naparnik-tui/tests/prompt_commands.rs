@@ -25,16 +25,18 @@ fn press(app: &mut App, code: KeyCode, at: Instant) -> Vec<AppEffect> {
     app.handle(AppInput::Key(KeyEvent::new(code, KeyModifiers::NONE), at))
 }
 
-fn type_text(app: &mut App, text: &str, at: Instant) {
+fn type_text(app: &mut App, text: &str) -> Instant {
+    let mut at = Instant::now();
     for ch in text.chars() {
         press(app, KeyCode::Char(ch), at);
+        at += Duration::from_millis(60);
     }
+    at
 }
 
 fn submit(app: &mut App, text: &str) -> Vec<AppEffect> {
-    let at = Instant::now();
-    type_text(app, text, at);
-    press(app, KeyCode::Enter, at + Duration::from_secs(1))
+    let at = type_text(app, text);
+    press(app, KeyCode::Enter, at)
 }
 
 fn sent(effects: &[AppEffect]) -> Vec<&str> {
@@ -86,9 +88,8 @@ fn the_commands_are_in_help_and_hints() {
         ("/commi", "/commit "),
     ] {
         let mut editor = app();
-        let at = Instant::now();
-        type_text(&mut editor, start, at);
-        press(&mut editor, KeyCode::Tab, at + Duration::from_secs(1));
+        let at = type_text(&mut editor, start);
+        press(&mut editor, KeyCode::Tab, at);
         assert_eq!(editor.input.text(), name, "{start}");
     }
 }

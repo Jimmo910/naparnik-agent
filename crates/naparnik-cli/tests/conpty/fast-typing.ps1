@@ -10,11 +10,11 @@ function New-Series($Phase, $Word, $Delay) {
     }
 }
 
-# Aim below the 25 ms fast-character threshold for the longer word.
+# Measure fast human typing for both words. A 10 ms interval is a paste.
 # Time the writes themselves, with no screen read before Enter.
 function Send-TimedWord($Series) {
     $word = $Series.Word
-    $pause = if ($word.Length -ge 6) { 10 } else { 30 }
+    $pause = 60
     for ($i = 0; $i -lt ($word.Length - 1); $i++) {
         $pty.Send([string]$word[$i])
         [Threading.Thread]::Sleep($pause)
@@ -103,10 +103,16 @@ function Measure-Idle($Series) {
     if (Test-LineBreak $result) {
         $Series.Breaks++
         Write-Output "Idle line break on turn $turn"
-        # Only now submit the retained word and newline to start this turn.
+        # A break kept with the text does not itself start the confirmation delay.
         Start-Sleep -Milliseconds 400
         $pty.Send([string][char]13)
-        [void](Await-Screen "answer $turn after a second Enter" {
+        [void](Await-Screen "confirmation hint on turn $turn" {
+            param($s)
+            (Test-LineBreak $s) -and (Row-Of $s $settings.retry) -ge 0
+        })
+        Start-Sleep -Milliseconds 650
+        $pty.Send([string][char]13)
+        [void](Await-Screen "answer $turn after confirmation" {
             param($s)
             (Test-Streaming $s) -and (Test-FreshField $s)
         })

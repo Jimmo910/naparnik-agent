@@ -80,13 +80,14 @@ fn measure_typing(heavy: bool) {
     let scenario = json!({
         "typing": TURNS, "load": load, "idleWord": idle, "shortWord": SHORT, "longWord": LONG,
         "queue": "В очереди: ",
+        "retry": "Проверьте сообщение.",
         "title": TITLE, "working": "project - Напарник (работает)"
     });
     let log = passes(tmp.path(), &server.url(), &Notify::new(), &scenario);
     server.verify();
 
-    // Exactly one POST per turn, including a second, deliberate Enter only
-    // when the first one left a newline in the idle field.
+    // Exactly one POST per turn, including explicit confirmation when
+    // the first Enter left a newline in the idle field.
     let requests = server.received();
     let messages = requests.iter().filter(|r| r.path.ends_with("/messages"));
     for (index, request) in messages.enumerate() {

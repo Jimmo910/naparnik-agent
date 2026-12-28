@@ -29,8 +29,11 @@ fn press(app: &mut App, code: KeyCode, at: Instant) -> Vec<AppEffect> {
 }
 
 fn submit(app: &mut App, text: &str, at: Instant) -> Vec<AppEffect> {
+    let gap = Duration::from_millis(60);
+    let mut key_at = at - gap * text.chars().count() as u32;
     for ch in text.chars() {
-        press(app, KeyCode::Char(ch), at - Duration::from_secs(1));
+        press(app, KeyCode::Char(ch), key_at);
+        key_at += gap;
     }
     press(app, KeyCode::Enter, at)
 }
@@ -84,7 +87,7 @@ fn only_the_loop_task_sends_input_on_replay() {
 
     let mut scheduled = app();
     scheduled.set_loops(LoopLimits::default(), 97, LoopPace::new());
-    scheduled.handle(AppInput::Tick(at - Duration::from_secs(2)));
+    scheduled.handle(AppInput::Tick(at - Duration::from_secs(5)));
     let effects = submit(&mut scheduled, &format!("/loop 1m {REQUEST}"), at);
 
     assert_eq!(parent_text(&effects), [REQUEST]);

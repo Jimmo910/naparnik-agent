@@ -130,7 +130,10 @@ fn a_tab_in_a_pasted_mention_never_takes_the_highlighted_resource() {
     assert!(app.handle(AppInput::Key(tab, at)).is_empty());
     assert_eq!(app.input.text(), "@s    ");
     assert!(!app.input.is_popup_open());
-    assert_eq!(ops(&enter(&mut app)), ["typed: \n", "message: @s    "]);
+    assert_eq!(
+        ops(&confirm_paste(&mut app)),
+        ["typed: \n", "message: @s    "]
+    );
 }
 
 #[test]
