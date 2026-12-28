@@ -1,16 +1,10 @@
 use super::*;
 
-fn ci() -> bool {
-    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-}
-
 /// A second process between the shell and the renamed program. The mock address, key
 /// and directories are the same as for an independent launch.
 #[test]
+#[ignore = "invoked by the nested command tests"]
 fn bridge() {
-    if !ci() || std::env::var_os("TEST_BRIDGE").is_none() {
-        return;
-    }
     assert_eq!(std::env::var("NAPARNIK_CHILD_COMMAND").unwrap(), "1");
     let nested = || {
         let mut cmd = Command::new(std::env::var_os("TEST_COPY").unwrap());
@@ -35,6 +29,10 @@ fn bridge() {
         let r = run(nested(), args);
         assert_eq!(r.code, Some(1), "{}", r.stderr);
         refusal(r);
+    }
+    if std::env::var_os("TEST_RESTRICTED").is_some() {
+        println!("nested-checks-complete");
+        return;
     }
     let r = run_with_stdin(
         nested(),
@@ -93,10 +91,8 @@ fn renamed(cmd: &Command, copy: &std::path::Path) -> Command {
 /// Run this test alone in a process named like the program so parallel tests
 /// cannot affect the lifetime of its markers.
 #[test]
+#[cfg_attr(not(hosted_ci), ignore = "requires hosted process tests")]
 fn only_an_active_command_counts() {
-    if !ci() {
-        return;
-    }
     if std::env::var_os("TEST_LIFETIME").is_none() {
         let sb = Sandbox::new();
         let mut this = Command::new(std::env::current_exe().unwrap());
@@ -127,16 +123,38 @@ fn only_an_active_command_counts() {
         r.stderr.contains("дочерней команде")
     };
     assert!(!refused());
-    let first = Activity::start().unwrap();
-    let second = Activity::start().unwrap();
+    let first = Activity::start();
+    let second = Activity::start();
+    assert!(first.error().is_none() && second.error().is_none());
     assert!(refused());
     drop(first);
     assert!(refused());
     drop(second);
     assert!(!refused());
     overlapping_commands_keep_the_launcher_marked();
+    #[cfg(target_os = "linux")]
+    probe_keeps_environment_marker();
     assert!(!refused());
     assert!(server.received().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+fn probe_keeps_environment_marker() {
+    use naparnik_core::sandbox::ProbeRunner;
+    use naparnik_tools::command::{Activity, SystemProbeRunner};
+
+    let mut running = Vec::new();
+    for _ in 0..=128 {
+        let activity = Activity::start();
+        if let Some(error) = activity.error() {
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            break;
+        }
+        running.push(activity);
+    }
+    assert_eq!(running.len(), 128);
+    let args = ["sh", "-c", r#"test "$NAPARNIK_CHILD_COMMAND" = 1"#].map(str::to_owned);
+    assert!(SystemProbeRunner.run(&args).unwrap().success);
 }
 
 fn overlapping_commands_keep_the_launcher_marked() {
@@ -148,7 +166,8 @@ fn overlapping_commands_keep_the_launcher_marked() {
             scope.spawn(|| {
                 ready.wait();
                 for _ in 0..16 {
-                    let _active = Activity::start().unwrap();
+                    let active = Activity::start();
+                    assert!(active.error().is_none());
                     assert!(Activity::active(std::process::id()));
                 }
             });
@@ -157,41 +176,52 @@ fn overlapping_commands_keep_the_launcher_marked() {
 }
 
 #[test]
+#[cfg_attr(not(hosted_ci), ignore = "requires hosted process tests")]
 fn model_command_and_renamed_descendant_share_the_attachment_restriction() {
-    if !ci() {
-        return;
-    }
+    nested_launch(false);
+}
+
+#[cfg(windows)]
+#[test]
+#[cfg_attr(not(hosted_ci), ignore = "requires hosted Windows sandbox")]
+fn nested_launch_in_the_windows_sandbox() {
+    nested_launch(true);
+}
+
+fn nested_launch(restricted: bool) {
     let sb = Sandbox::new();
     let server = MockServer::start();
     grant(&sb, &server);
     let grant = sb.config_dir().join("attachment-consent.toml");
     let saved = std::fs::read(&grant).unwrap();
     std::fs::write(sb.tmp.path().join("project/scan.png"), PNG).unwrap();
-    std::fs::write(
-        sb.config_dir().join("config.toml"),
-        "[sandbox]\nmode = \"off\"\n",
-    )
-    .unwrap();
+    let settings = if restricted {
+        "[sandbox]\nmode = \"required\"\nwindows = true\n"
+    } else {
+        "[sandbox]\nmode = \"off\"\n"
+    };
+    std::fs::write(sb.config_dir().join("config.toml"), settings).unwrap();
     let copy = sb.tmp.path().join("second.exe");
     let mut cmd = renamed(&sb.command(Some(&server.url()), true), &copy);
     let shell = if cfg!(windows) {
-        "& $env:TEST_BRIDGE --exact attachments::launch::bridge --nocapture"
+        "& $env:TEST_BRIDGE --ignored --exact attachments::launch::bridge --nocapture"
     } else {
-        "\"$TEST_BRIDGE\" --exact attachments::launch::bridge --nocapture"
+        "\"$TEST_BRIDGE\" --ignored --exact attachments::launch::bridge --nocapture"
     };
     cmd.env("TEST_BRIDGE", std::env::current_exe().unwrap())
         .env("TEST_COPY", copy)
         .env("TEST_SERVER", server.url());
+    if restricted {
+        cmd.env("TEST_RESTRICTED", "yes");
+    }
     let output = model_command(&server, cmd, shell);
     assert!(output.contains("nested-checks-complete"), "{output}");
     assert_eq!(std::fs::read(grant).unwrap(), saved);
 }
 
 #[test]
+#[cfg_attr(not(hosted_ci), ignore = "requires hosted sandbox tests")]
 fn sandboxed_model_command_can_write_the_project_but_not_consent() {
-    if !ci() {
-        return;
-    }
     let sb = Sandbox::new();
     let server = MockServer::start();
     grant(&sb, &server);

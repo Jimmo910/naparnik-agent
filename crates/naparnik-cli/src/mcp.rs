@@ -149,8 +149,8 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     }
 }
 
-fn mark() -> std::io::Result<Box<dyn Send + Sync>> {
-    Ok(Box::new(naparnik_tools::command::Activity::start()?))
+fn mark() -> Box<dyn Send + Sync> {
+    Box::new(naparnik_tools::command::Activity::start())
 }
 
 fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions {

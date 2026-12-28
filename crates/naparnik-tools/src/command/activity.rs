@@ -4,18 +4,21 @@
 use std::io;
 
 /// Start before spawn and hold through the wait, including background work.
-/// Concurrent commands own independent markers. A launcher needs a marker
-/// before it can start work on behalf of the model.
+/// Each command also receives the environment marker at spawn.
 #[must_use]
 pub struct Activity {
-    _marker: platform::Marker,
+    marker: io::Result<platform::Marker>,
 }
 
 impl Activity {
-    pub fn start() -> io::Result<Self> {
-        Ok(Self {
-            _marker: platform::mark(std::process::id())?,
-        })
+    pub fn start() -> Self {
+        Self {
+            marker: platform::mark(std::process::id()),
+        }
+    }
+
+    pub fn error(&self) -> Option<&io::Error> {
+        self.marker.as_ref().err()
     }
 
     /// Only call for a PID supplied by the OS while walking our own ancestors.

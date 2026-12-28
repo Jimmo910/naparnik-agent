@@ -33,7 +33,7 @@ pub async fn git_output(mut cmd: Command) -> io::Result<Output> {
     cmd.env(naparnik_core::tool::CHILD_COMMAND_VAR, "1");
     // On Unix only the group guard sends a signal.
     cmd.kill_on_drop(!cfg!(unix));
-    let _activity = super::Activity::start()?;
+    let _activity = super::Activity::start();
     finished(cmd).await
 }
 

@@ -82,7 +82,7 @@ pub const MAX_SCHEMA_CHARS: usize = 20_000;
 const MAX_NAMES_CHARS: usize = 300;
 
 /// The host marks each local command until its child guard is dropped.
-pub type MarkCommand = fn() -> std::io::Result<Box<dyn Send + Sync>>;
+pub type MarkCommand = fn() -> Box<dyn Send + Sync>;
 
 /// What starting the servers needs besides their settings.
 pub struct McpStartOptions {
@@ -272,7 +272,7 @@ impl McpManager {
         options: McpStartOptions,
         sign_ins: Option<PathBuf>,
     ) -> Self {
-        Self::prepare_with_marker(servers, options, sign_ins, || Ok(Box::new(())))
+        Self::prepare_with_marker(servers, options, sign_ins, || Box::new(()))
     }
 
     /// Like [`Self::prepare`], with the host's command guard for each stdio start or restart.

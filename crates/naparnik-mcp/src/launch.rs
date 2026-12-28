@@ -277,7 +277,7 @@ pub(crate) fn spawn(
     #[cfg(windows)]
     wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
     wrap.wrap(KillOnDrop);
-    let activity = mark()?;
+    let activity = mark();
     let mut child = ChildGuard::new(wrap.spawn()?, activity);
     let stdout = child.child.stdout().take();
     let stdin = child.child.stdin().take();
@@ -400,7 +400,7 @@ mod tests {
             tools_deny: Vec::new(),
         };
         let context = StartContext {
-            mark: || Ok(Box::new(())),
+            mark: || Box::new(()),
             project_root: PathBuf::from("."),
             env: Arc::new(HashMap::<String, String>::new()),
             trusted_files: FilePins::new(),

@@ -247,7 +247,7 @@ pub(crate) async fn run(
         });
     }
     let (reader, writer) = io::pipe().map_err(RunError::Pipe)?;
-    let activity = Activity::start().map_err(RunError::Spawn)?;
+    let activity = Activity::start();
     let child = match req.program {
         Program::Shell(command) => spawn_shell(command, &req, &writer)?,
         Program::Argv(argv) => spawn_argv(argv, &req, &writer)?,
@@ -656,7 +656,7 @@ mod tests {
         let req = request(Program::Shell(command));
         let (_reader, writer) = io::pipe().unwrap();
         let child = spawn_shell(command, &req, &writer).unwrap();
-        let mut guard = Guard::new(child, Activity::start().unwrap()).unwrap();
+        let mut guard = Guard::new(child, Activity::start()).unwrap();
         let pid = guard.leader().unwrap();
         guard.exited().await.unwrap();
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
@@ -680,7 +680,7 @@ mod tests {
         let (tx, exit) = oneshot::channel();
         let mut guard = Guard {
             child,
-            _activity: Activity::start().unwrap(),
+            _activity: Activity::start(),
             exit,
             armed: true,
         };

@@ -1,26 +1,23 @@
 //! Decide once at startup. A session can outlive the command that started it.
 
+use std::collections::HashSet;
+
 use naparnik_core::config::SystemEnv;
 use naparnik_tools::command::Activity;
-
-const MAX_PARENTS: usize = 64;
 
 pub(crate) fn child_command() -> bool {
     SystemEnv::is_child_command() || active_ancestor()
 }
 
-/// Missing process information is not evidence of a command. Keep any positive
-/// match from the readable part, even when we cannot reach the root of the tree.
+/// Visit each ancestor once. Include our own PID in the cycle guard.
 fn walk(
     mut pid: u32,
     mut parent: impl FnMut(u32) -> Option<u32>,
     active: impl Fn(u32) -> bool,
 ) -> bool {
-    for _ in 0..MAX_PARENTS {
-        let Some(next) = parent(pid) else {
-            break;
-        };
-        if next == 0 || next == pid {
+    let mut seen = HashSet::from([pid]);
+    while let Some(next) = parent(pid) {
+        if next == 0 || !seen.insert(next) {
             break;
         }
         if active(next) {
@@ -114,7 +111,16 @@ mod tests {
             Some(10 - pid)
         };
         assert!(!walk(4, cycle, |_| false));
-        assert_eq!(steps, MAX_PARENTS);
+        assert_eq!(steps, 2);
+        assert!(!walk(4, |pid| Some(10 - pid), |pid| pid == 4));
+    }
+
+    #[test]
+    fn checks_the_whole_readable_chain() {
+        let parent = |pid: u32| pid.checked_sub(1);
+        assert!(walk(250, parent, |pid| pid == 1));
+        assert!(!walk(250, parent, |_| false));
+        assert!(!walk(250, |pid| (pid > 10).then_some(pid - 1), |_| false));
     }
 
     #[test]

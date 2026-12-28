@@ -37,11 +37,15 @@ pub fn active(pid: u32) -> bool {
     // SAFETY: name is a live terminated string. No handle inheritance or write rights.
     let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
     if handle.is_null() {
-        return false;
+        return event_present(&io::Error::last_os_error());
     }
     // SAFETY: OpenEventW returned a new handle, closed once by OwnedHandle.
     drop(unsafe { OwnedHandle::from_raw_handle(handle) });
     true
+}
+
+fn event_present(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 // The three kernel32 calls and PROCESSENTRY32W of tlhelp32.h. Keep the same
@@ -113,4 +117,16 @@ pub fn created(pid: u32) -> Option<u64> {
         )
     };
     (ok != 0).then(|| (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_access_distinguishes_denial_from_absence() {
+        assert!(event_present(&io::ErrorKind::PermissionDenied.into()));
+        assert!(!event_present(&io::ErrorKind::NotFound.into()));
+        assert!(!event_present(&io::ErrorKind::InvalidInput.into()));
+    }
 }

@@ -632,7 +632,7 @@ mod tests {
 
     fn context(env: &HashMap<String, String>) -> Arc<StartContext> {
         Arc::new(StartContext {
-            mark: || Ok(Box::new(())),
+            mark: || Box::new(()),
             project_root: PathBuf::from("."),
             env: Arc::new(env.clone()),
             trusted_files: FilePins::new(),
