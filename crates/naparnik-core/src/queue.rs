@@ -40,8 +40,26 @@ pub struct Message {
     pub typed: Option<String>,
 }
 
-/// Each with its [`Message::typed`].
-type Entries = VecDeque<(Queued, Option<String>)>;
+/// Determine the visible prefix once. Finding the command and schema markers scans the text.
+#[derive(Debug)]
+struct Entry {
+    item: Queued,
+    typed: Option<String>,
+    shown_bytes: usize,
+}
+
+impl Entry {
+    fn new(item: Queued, typed: Option<String>) -> Self {
+        let shown_bytes = item.shown().len();
+        Self {
+            item,
+            typed,
+            shown_bytes,
+        }
+    }
+}
+
+type Entries = VecDeque<Entry>;
 
 /// The queue of one session; clones share it.
 #[derive(Debug, Clone, Default)]
@@ -58,12 +76,13 @@ impl MessageQueue {
 
     /// [`Self::push`] with [`Message::typed`].
     pub fn push_typed(&self, entry: Queued, typed: Option<String>) {
-        self.entries().push_back((entry, typed));
+        let entry = Entry::new(entry, typed);
+        self.entries().push_back(entry);
     }
 
     /// The newest entry, for editing.
     pub fn take_last(&self) -> Option<Queued> {
-        self.entries().pop_back().map(|(entry, _)| entry)
+        self.entries().pop_back().map(|entry| entry.item)
     }
 
     /// The messages in front of the first command, oldest first.
@@ -71,10 +90,13 @@ impl MessageQueue {
         let mut entries = self.entries();
         let mut out = Vec::new();
         while let Some(entry) = entries.pop_front() {
-            match entry {
-                (Queued::Message(text), typed) => out.push(Message { text, typed }),
-                command @ (Queued::Command(_), _) => {
-                    entries.push_front(command);
+            match entry.item {
+                Queued::Message(text) => out.push(Message {
+                    text,
+                    typed: entry.typed,
+                }),
+                Queued::Command(_) => {
+                    entries.push_front(entry);
                     break;
                 }
             }
@@ -93,7 +115,7 @@ impl MessageQueue {
     pub fn take_next_typed(&self) -> Option<(Queued, Option<String>)> {
         let mut messages = self.take_messages();
         if messages.is_empty() {
-            return self.entries().pop_front();
+            return self.entries().pop_front().map(|e| (e.item, e.typed));
         }
         let requests = messages.iter().position(|m| shown(&m.text) != m.text);
         let rest = messages.split_off(requests.map_or(messages.len(), |at| at.max(1)));
@@ -105,26 +127,44 @@ impl MessageQueue {
 
     /// The next turn starts at once with a message that waits in front.
     pub fn goes_on(&self) -> bool {
-        matches!(self.entries().front(), Some((Queued::Message(_), _)))
+        self.entries()
+            .front()
+            .is_some_and(|e| matches!(e.item, Queued::Message(_)))
     }
 
     /// Messages that were taken but did not reach the model go back to the front.
     pub fn put_back(&self, messages: Vec<Message>) {
         let mut entries = self.entries();
         for Message { text, typed } in messages.into_iter().rev() {
-            entries.push_front((Queued::Message(text), typed));
+            entries.push_front(Entry::new(Queued::Message(text), typed));
         }
     }
 
     /// Everything, oldest first; the queue is empty afterwards.
     pub fn take_all(&self) -> Vec<Queued> {
-        self.entries().drain(..).map(|(entry, _)| entry).collect()
+        self.entries().drain(..).map(|entry| entry.item).collect()
+    }
+
+    /// Total count and short prefixes of the newest entries, in display order.
+    pub fn preview(&self, count: usize, max_chars: usize) -> (usize, Vec<String>) {
+        let entries = self.entries();
+        let len = entries.len();
+        let shown = entries
+            .range(len.saturating_sub(count)..)
+            .map(|e| {
+                e.item.text()[..e.shown_bytes]
+                    .chars()
+                    .take(max_chars)
+                    .collect()
+            })
+            .collect();
+        (len, shown)
     }
 
     /// A copy of the entries, oldest first.
     pub fn snapshot(&self) -> Vec<Queued> {
         let entries = self.entries();
-        entries.iter().map(|(entry, _)| entry.clone()).collect()
+        entries.iter().map(|entry| entry.item.clone()).collect()
     }
 }
 
@@ -176,6 +216,20 @@ mod tests {
 
     fn message(text: &str) -> Queued {
         Queued::Message(text.to_owned())
+    }
+
+    #[test]
+    fn preview_only_copies_the_requested_prefix_of_the_last_entries() {
+        let queue = MessageQueue::default();
+        let request = crate::prompts::request("/agents run a x", "Start one run_agent");
+        let paste = "я".repeat(3000);
+        for text in ["older", &request, &paste] {
+            queue.push(message(text));
+        }
+        let (count, shown) = queue.preview(2, 16);
+        assert_eq!(count, 3);
+        assert_eq!(shown, ["/agents run a x".to_owned(), "я".repeat(16)]);
+        assert_eq!(queue.take_last(), Some(message(&paste)));
     }
 
     #[test]

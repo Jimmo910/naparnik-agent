@@ -18,11 +18,15 @@ pub(super) const COUNT: &str = "Выберите от одного до деся
 pub(super) const UNAVAILABLE: &str = "Загрузка файлов недоступна.";
 pub(super) const UNCERTAIN: &str = "Не удалось подтвердить доставку сообщения с файлами.";
 
+pub(super) fn accepted(name: &str) -> String {
+    format!("Сервис принял файл \"{name}\" и хранит его бессрочно.")
+}
+
 pub(super) fn returned(files: &[AttachmentMeta], uncertain: bool) -> String {
     let mut message = if uncertain {
         "Сервис мог уже принять сообщение. Проверьте диалог, прежде чем отправлять черновик ещё раз."
     } else {
-        "Сообщение с файлами осталось в черновике."
+        "Сообщение с файлами не отправлено."
     }.to_owned();
     if !files.is_empty() {
         let names: Vec<_> = files.iter().map(|f| f.filename.as_str()).collect();

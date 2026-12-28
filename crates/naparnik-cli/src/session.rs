@@ -504,7 +504,8 @@ pub async fn start(
     config.budget = settings.budget;
     config.ignore_budget = setup.ignore_budget;
     config.prefetch_budget = setup.prefetch_budget;
-    let uploads = crate::attachments::Uploads::new(consent, opened.resume.as_ref());
+    let uploads =
+        crate::attachments::Uploads::new(consent, opened.resume.as_ref(), ctx.child_command);
     let resumed_conversation = opened.install_journal(&mut config);
     config.start_warnings = opened.warnings;
     config.sandbox = Arc::clone(&sandbox);

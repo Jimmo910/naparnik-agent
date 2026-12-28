@@ -151,7 +151,7 @@ impl McpServerState {
 enum Conn {
     /// Never started (disabled, untrusted, or a failed stdio start), or waiting for a sign-in.
     Idle,
-    /// An HTTP start failed, a new sign-in is available or the stream of events was lost.
+    /// An HTTP connection attempt failed, a new sign-in is available or the stream of events was lost.
     /// The next call or `/mcp` connects until the server accepts or refuses the sign-in.
     Due {
         /// It will be made with the stored sign-in.
@@ -356,7 +356,7 @@ impl Server {
                 return Err(text::needs_sign_in(self.name()));
             }
             Err(error) if matches!(self.config.transport, McpTransport::Http { .. }) => {
-                return Err(self.connect_later(&mut conn, &error));
+                return Err(self.connect_later(&mut conn, &error, text::connect_again));
             }
             Err(error) => error.screen,
         };
@@ -414,28 +414,29 @@ impl Server {
                 Err((error.model, error.screen))
             }
             Err(error) if error.not_renewed => {
-                self.connect_later(&mut conn, &error);
+                self.connect_later(&mut conn, &error, text::connect_again);
                 Err(self.not_renewed_texts(error))
             }
+            Err(error) if matches!(self.config.transport, McpTransport::Http { .. }) => {
+                Err(self.reconnect_failed(&mut conn, &error))
+            }
             Err(error) => Err(self
-                .restart_failed(&mut conn, &error.screen, &error.model)
+                .stdio_restart_failed(&mut conn, &error.screen, &error.model)
                 .await),
         }
     }
 
     /// Marks the server failed with `state_error` and returns the call's result with
     /// `model_error` and its display with `state_error`: `(model, screen)`.
-    async fn restart_failed(
+    async fn stdio_restart_failed(
         &self,
         conn: &mut Conn,
         state_error: &str,
         model_error: &str,
     ) -> (String, String) {
-        if !matches!(conn, Conn::Due { .. }) {
-            *conn = Conn::Down {
-                restart_left: false,
-            };
-        }
+        *conn = Conn::Down {
+            restart_left: false,
+        };
         self.kill_child();
         let state_error = self.clean(state_error);
         // Before the wait: an interrupted call drops it, and the server stays down all the same.

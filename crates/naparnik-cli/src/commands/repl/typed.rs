@@ -69,6 +69,10 @@ impl Lines {
         self.failed.take().map_or(Ok(()), Err)
     }
 
+    pub(super) fn buffered(&self) -> bool {
+        self.drop_typeahead && !self.rx.is_empty()
+    }
+
     /// Takes the lines that were read but not consumed yet: they were typed before the question
     /// was printed and meant for something else, so they must not answer it.
     /// The end of input is kept.
@@ -102,6 +106,14 @@ impl Terminal {
     /// A question outside a turn: lines typed before it are dropped first. Returns a line that may
     /// be an answer ([`Self::reply`]) or an empty one.
     pub(super) async fn ask(&mut self, prompt: &str) -> io::Result<Read> {
+        self.ask_with_code(prompt, None).await
+    }
+
+    pub(super) async fn ask_with_code(
+        &mut self,
+        prompt: &str,
+        code: Option<&str>,
+    ) -> io::Result<Read> {
         let dropped = self.lines.typeahead().len();
         if dropped > 0 {
             eprintln!("{} {dropped}", text::TYPEAHEAD_DROPPED);
@@ -113,11 +125,25 @@ impl Terminal {
             let Read::Line(line) = &read else {
                 return Ok(read);
             };
-            match self.refusal(line, now().saturating_duration_since(asked)) {
+            match self.refusal_for(line, now().saturating_duration_since(asked), code) {
                 Some(why) => eprintln!("{why}"),
                 None => return Ok(read),
             }
         }
+    }
+
+    // Only the send confirmation has a fresh code after discarding buffered lines.
+    // A complete line containing just that code needs no second Enter. Never accept a suffix.
+    fn refusal_for(
+        &mut self,
+        line: &str,
+        after: Duration,
+        code: Option<&str>,
+    ) -> Option<&'static str> {
+        if after >= ANSWER_DELAY && code == Some(line) {
+            self.paste_open = false;
+        }
+        self.refusal(line, after)
     }
 
     /// Why the line read `after` the question of [`Self::ask`] is no answer whatever it says.
@@ -360,6 +386,10 @@ mod tests {
     }
 
     async fn dialogue(root: &std::path::Path) -> anyhow::Result<Repl> {
+        dialogue_at(root, "https://example.invalid").await
+    }
+
+    async fn dialogue_at(root: &std::path::Path, base: &str) -> anyhow::Result<Repl> {
         use naparnik_tui::notify::LineSignals;
 
         use crate::commands::repl::{background, loops};
@@ -368,7 +398,7 @@ mod tests {
         use crate::render::Renderer;
         use crate::session::{self, Mcp, Setup, Source};
 
-        let ctx = Context::fixture(root, "https://example.invalid", "fake-key-repl")?;
+        let ctx = Context::fixture(root, base, "fake-key-repl")?;
         let setup = Setup {
             mode: Some(PermissionMode::Ask),
             max_rounds: None,
@@ -399,6 +429,48 @@ mod tests {
             eof: false,
             git: None,
         })
+    }
+
+    #[tokio::test]
+    async fn buffered_lines_cannot_send_the_first_line_with_saved_consent() -> anyhow::Result<()> {
+        use crate::attachments::client_with_consent;
+        use naparnik_core::config::attachment_consent::Choice;
+        use naparnik_core::permissions::attachments::CheckedAttachment;
+        use naparnik_core::slash::FileCommand;
+
+        let tmp = tempfile::tempdir()?;
+        let server = naparnik_testkit::MockServer::start();
+        let mut repl = dialogue_at(&tmp.path().canonicalize()?, &server.url()).await?;
+        let bytes = b"GIF89a\x02\0\x03\0\0\0\0";
+        std::fs::write(repl.ctx.cwd.join("map.gif"), bytes)?;
+        let file = CheckedAttachment::picture("map.gif", bytes.to_vec())?;
+        let (_, consent) = client_with_consent(&repl.ctx, repl.ctx.key()?)?;
+        consent
+            .question(&[std::sync::Arc::new(file)])
+            .unwrap()
+            .answer(Choice::Allow)?;
+        repl.term.lines.drop_typeahead = false;
+        repl.file_command(FileCommand::Add("map.gif".into()))
+            .await?;
+        assert!(!repl.session.uploads.lock().await.is_empty());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        repl.term.lines = Lines::new(rx, true);
+        tx.send(Ok("second line".to_owned()))?;
+        tx.send(Ok("yes".to_owned()))?;
+        drop(tx);
+        assert!(repl.file_input("first line").await?);
+        assert!(repl.term.paste_open);
+        assert_eq!(
+            repl.term.refusal("tail of paste1234", ANSWER_DELAY),
+            Some(text::ANSWER_AFTER_TEXT)
+        );
+        assert_eq!(repl.term.refusal("1234", ANSWER_DELAY), None);
+        assert!(server.received().is_empty());
+        assert!(!repl.session.uploads.lock().await.is_empty());
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -554,6 +626,24 @@ mod tests {
     }
 
     /// The terminal hands over the last line of a paste with the next Enter, long after the rest.
+    #[tokio::test]
+    async fn a_complete_paste_allows_the_first_fresh_code_only_after_the_prompt() {
+        let mut term = terminal(true);
+        term.paste_open = true;
+        assert_eq!(
+            term.refusal_for("1234", Duration::ZERO, Some("1234")),
+            Some(text::ANSWER_TOO_SOON)
+        );
+        assert_eq!(term.refusal_for("1234", ANSWER_DELAY, Some("1234")), None);
+        assert!(!term.paste_open);
+        term.paste_open = true;
+        assert_eq!(
+            term.refusal_for("tail1234", ANSWER_DELAY, Some("1234")),
+            Some(text::ANSWER_AFTER_TEXT)
+        );
+        assert_eq!(term.refusal_for("1234", ANSWER_DELAY, Some("1234")), None);
+    }
+
     #[tokio::test]
     async fn the_end_of_a_paste_does_not_answer() {
         let mut term = terminal(true);

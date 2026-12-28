@@ -8,7 +8,7 @@
 //! driver alone while the other idle workers sleep, so every timer of the runtime stops until it
 //! is done. Keys still reach the loop then (crossterm's reader thread wakes it directly), but the
 //! app's clock stood still: the spinner froze and an approval answer, which is sent by the next
-//! tick once no key follows it ([`crate::app::BURST_GAP`]), was not sent for 20 s (macOS pty
+//! tick once no key follows it ([`crate::app::ANSWER_GAP`]), was not sent for 20 s (macOS pty
 //! smoke under load). A plain thread that sleeps and sends the time through a channel wakes the
 //! loop without the driver.
 

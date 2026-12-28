@@ -2,22 +2,19 @@
 
 use super::{Guard, Reader, TERMINAL_STATE, Terminate, install_panic_hook, mouse};
 use crate::app::trust::{Answer, TrustDialog};
-use crate::app::{AppInput, BURST_GAP};
+use crate::app::{ANSWER_GAP, AppInput};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::Paragraph;
 use std::io;
-use std::time::{Duration, Instant};
-
-/// Enter answers when no other key has come for this long.
-const QUIET: Duration = BURST_GAP.saturating_mul(4);
+use std::time::Instant;
 
 /// The question and what tells a typed Enter from a line break of a paste typed as keys.
 struct Asked {
     dialog: TrustDialog,
     last_key: Option<Instant>,
-    /// Enter that waits for [`QUIET`].
+    /// Enter that waits for [`ANSWER_GAP`].
     enter: Option<KeyEvent>,
 }
 
@@ -57,12 +54,12 @@ impl Asked {
         if key.code != KeyCode::Enter {
             return self.dialog.key(key);
         }
-        let burst = before.is_some_and(|before| at.saturating_duration_since(before) < BURST_GAP);
+        let burst = before.is_some_and(|before| at.saturating_duration_since(before) < ANSWER_GAP);
         self.enter = (!burst).then_some(key);
         Answer::Open
     }
 
-    /// No key came for [`QUIET`].
+    /// No key came for [`ANSWER_GAP`].
     fn quiet(&mut self) -> Answer {
         let enter = self.enter.take();
         enter.map_or(Answer::Open, |key| self.dialog.key(key))
@@ -114,7 +111,7 @@ pub async fn ask_trust(question: &str, mouse: bool) -> io::Result<Option<bool>> 
                 work_started = pass.at;
                 asked.pass(pass)?
             },
-            () = tokio::time::sleep(QUIET), if asked.enter.is_some() => {
+            () = tokio::time::sleep(ANSWER_GAP), if asked.enter.is_some() => {
                 work_started = super::now();
                 asked.quiet()
             },
@@ -129,6 +126,8 @@ pub async fn ask_trust(question: &str, mouse: bool) -> io::Result<Option<bool>> 
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crossterm::event::KeyModifiers;
 
     use super::*;
@@ -192,14 +191,20 @@ mod tests {
     }
 
     #[test]
+    fn a_line_ending_after_a_slow_paste_does_not_confirm_trust() {
+        let keys = [KeyCode::Up, KeyCode::Char('x'), KeyCode::Enter];
+        assert_eq!(answers(&keys, Duration::from_millis(25)), []);
+    }
+
+    #[test]
     fn a_paste_typed_as_keys_does_not_answer_and_enter_does() {
         let (enter, letter) = (KeyCode::Enter, KeyCode::Char('y'));
-        let fast = BURST_GAP / 4;
+        let fast = ANSWER_GAP / 4;
         for paste in [&[enter, letter][..], &[letter, enter], &[enter, enter]] {
             assert_eq!(answers(paste, fast), [], "{paste:?}");
         }
         assert_eq!(answers(&[enter], fast), [Answer::Given(false)]);
         let chosen = [KeyCode::Up, enter];
-        assert_eq!(answers(&chosen, BURST_GAP), [Answer::Given(true)]);
+        assert_eq!(answers(&chosen, ANSWER_GAP), [Answer::Given(true)]);
     }
 }

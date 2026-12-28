@@ -37,7 +37,19 @@ pub(super) const ARGUMENTS: &str = "аргументы";
 pub(super) const BUSY: &str = "предыдущий запрос этой сессии ещё выполняется";
 pub(super) const EMPTY_PROMPT: &str = "пустой запрос";
 pub(super) const BAD_CONTENT: &str =
-    "поддерживаются только текст и ссылки на файлы, без изображений, звука и двоичных данных";
+    "Нужен текст, ссылка, изображение или ресурс с текстом либо файлом.";
+pub(super) const TOO_MANY: &str = "К вопросу можно прикрепить до 10 файлов.";
+pub(super) const BAD_DATA: &str = "Не удалось прочитать вложение. Проверьте данные base64.";
+pub(super) const BAD_URI: &str = "Проверьте адрес вложения. Укажите имя файла или локальный путь.";
+pub(super) const BAD_TYPE: &str =
+    "Проверьте тип и расширение вложения. Подходят PNG, JPEG, WebP, GIF, PDF, DOCX и XLSX.";
+pub(super) const UPLOAD: &str = "Разрешить загрузку файлов для этого ключа API?";
+pub(super) const OUTSIDE: &str = "Файл вне проекта. Разрешить его отправку один раз?";
+pub(super) const ASK_FILE: &str = "Разрешить отправку файла один раз?";
+pub(super) const DECLINED: &str = "Загрузка отменена. Вопрос не отправлен.";
+pub(super) const ALLOW_KEY: &str = "Разрешить для этого ключа API";
+pub(super) const ALLOW_FILE: &str = "Разрешить один раз";
+pub(super) const CANCEL_UPLOAD: &str = "Отмена";
 
 pub(super) const OUTPUT_LOST: &str = "клиент не принимает сообщения, соединение считается закрытым";
 pub(super) const HIDDEN_CHARS: &str = "Внимание: в тексте правки есть невидимые или управляющие символы \

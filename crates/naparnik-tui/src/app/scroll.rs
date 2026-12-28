@@ -63,13 +63,13 @@ impl App {
             return false;
         }
         let dialog = self.dialog_open();
-        let page = isize::try_from(history_height(self)).unwrap_or(isize::MAX);
+        let page = || isize::try_from(history_height(self)).unwrap_or(isize::MAX);
         let rows = match (key.code, key.modifiers) {
             (KeyCode::Home, KeyModifiers::CONTROL) => isize::MIN,
             (KeyCode::End, KeyModifiers::CONTROL) => isize::MAX,
             _ if dialog => return false,
-            (KeyCode::PageUp, KeyModifiers::NONE) => -page,
-            (KeyCode::PageDown, KeyModifiers::NONE) => page,
+            (KeyCode::PageUp, KeyModifiers::NONE) => -page(),
+            (KeyCode::PageDown, KeyModifiers::NONE) => page(),
             (KeyCode::Up, KeyModifiers::SHIFT) => -1,
             (KeyCode::Down, KeyModifiers::SHIFT) => 1,
             _ => return false,

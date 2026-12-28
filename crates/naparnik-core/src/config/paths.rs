@@ -31,9 +31,20 @@ impl std::fmt::Debug for dyn EnvSource + '_ {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemEnv;
 
+impl SystemEnv {
+    fn raw(name: &str) -> Option<std::ffi::OsString> {
+        std::env::var_os(name)
+    }
+
+    /// Presence counts, including an empty or non-Unicode value.
+    pub fn is_child_command() -> bool {
+        Self::raw(crate::tool::CHILD_COMMAND_VAR).is_some()
+    }
+}
+
 impl EnvSource for SystemEnv {
     fn var(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+        Self::raw(name)?.into_string().ok()
     }
 }
 

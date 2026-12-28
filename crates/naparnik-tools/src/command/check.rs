@@ -65,6 +65,8 @@ pub(crate) async fn execute(
         launcher_env: launch.launcher_env(),
         session_dir: launch.session_dir(),
         job: None,
+        #[cfg(windows)]
+        watch: None,
         streams,
     };
     let result = process::run(request, &ctx.cancel, &mut |_| {}).await;

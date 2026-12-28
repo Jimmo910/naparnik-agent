@@ -112,6 +112,28 @@ fn enter_puts_the_message_above_the_field_and_the_engine_takes_it() {
 }
 
 #[test]
+fn a_large_multiline_paste_waits_for_enter_and_stays_folded_on_return() {
+    let (mut app, queue) = busy();
+    let paste = format!("{}\nlast", "a".repeat(3000));
+    app.input.set_text("typed ");
+    assert!(app.handle(AppInput::Paste(paste.clone())).is_empty());
+    assert!(queue.snapshot().is_empty());
+    let message = format!("typed {paste}");
+    assert_eq!(app.input.expanded_text(), message);
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        screen(&app)
+            .iter()
+            .any(|r| r.starts_with("  › typed a") && r.ends_with('…'))
+    );
+    key(&mut app, KeyCode::Up);
+    assert!(app.input.text().starts_with("typed [вставка "));
+    assert_eq!(app.input.expanded_text(), message);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(taken(&queue), [message]);
+}
+
+#[test]
 fn up_brings_back_the_newest_message_only_into_an_empty_field() {
     let (mut app, queue) = busy();
     enter(&mut app, "раз");

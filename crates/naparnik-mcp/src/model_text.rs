@@ -177,6 +177,10 @@ pub(crate) fn file_changed(file: &str) -> String {
     )
 }
 
+pub(crate) fn reconnect_failed(server: &str, why: &str) -> String {
+    format!("Could not reconnect to {SERVER} {server} ({why}). The call was not sent.")
+}
+
 /// The tail of [`SERVER_DOWN`] after the last restart.
 pub(crate) fn restart_limit(max: usize) -> String {
     format!(

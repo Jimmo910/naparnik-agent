@@ -23,6 +23,21 @@ pub(super) fn one_runner(agent: Vec<Reply>) -> Fake {
 }
 
 #[tokio::test]
+async fn a_run_agent_reports_an_unavailable_mcp_tool() {
+    let request = calls(vec![call("s1", "mcp__demo__lookup", &json!({}))]);
+    let options = Options {
+        confirmations: Confirmations::SkipAll,
+        ..Options::default()
+    };
+    let mut session = Session::start(one_runner(vec![request, say("Готово.")]), &options);
+    assert_eq!(questions(&session.turn().await), 0);
+    let reply = &session.fake.results("task-1", 0)[0];
+    assert_eq!(reply.status, ToolStatus::Error);
+    assert!(text_of(reply).contains("no longer available"));
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
 async fn three_agents_run_commands_without_git() {
     let agent = |n: u32| {
         let script = format!("echo out-{n} > made-{n}.txt; echo out-{n}");

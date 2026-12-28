@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::PermissionMode;
+use crate::config::{PermissionMode, RESERVED_MCP_SERVER_NAMES};
 use crate::engine::{ToolHost, ToolQuestion};
 use crate::model_text;
 use crate::onec::support::SupportLock;
@@ -34,6 +34,9 @@ pub use server_calls::{known_names, server_call_name};
 /// The marker of the program's restart without `NAPARNIK_API_KEY` (the key is in an
 /// inherited pipe, `naparnik-cli` `keypipe.rs`): the number of that pipe's descriptor. Not secret.
 pub const KEY_FD_VAR: &str = "NAPARNIK_KEY_FD";
+
+/// Set last on programs launched for tools, hooks, checks and agents.
+pub const CHILD_COMMAND_VAR: &str = "NAPARNIK_CHILD_COMMAND";
 
 /// Variables removed from the environment of every program the agent starts (commands, checks,
 /// MCP servers): the API key must not reach programs that could print it into the conversation,
@@ -560,6 +563,22 @@ pub fn is_mcp_tool(name: &str) -> bool {
     name.starts_with(MCP_TOOL_PREFIX)
 }
 
+/// A client MCP name, in full or as sent with a message.
+pub(crate) fn belongs_to_mcp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(MCP_TOOL_PREFIX) else {
+        return name == MCP_RESOURCE_TOOL;
+    };
+    if let Some((server, _)) = rest.split_once("__") {
+        return !server.is_empty() && !RESERVED_MCP_SERVER_NAMES.contains(&server);
+    }
+    // A long server name itself can be shortened by free_name.
+    name.len() == MAX_REQUEST_NAME_CHARS
+        && rest.split_once('_').is_some_and(|(prefix, suffix)| {
+            let hash = suffix.split('_').next().unwrap_or_default();
+            !prefix.is_empty() && hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 /// `^[a-zA-Z0-9_-]+$` (the server answers 422 to anything else). A name of any length is valid
 /// here: a request has a long one shortened ([`request_names`]).
 pub fn is_valid_tool_name(name: &str) -> bool {
@@ -618,25 +637,6 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.all().into_iter().find(|t| t.spec().name == name)
-    }
-
-    /// A configured server owns its prefix even when its list is empty.
-    pub(crate) fn belongs_to_mcp(&self, name: &str) -> bool {
-        let Some(rest) = name.strip_prefix(MCP_TOOL_PREFIX) else {
-            return name == MCP_RESOURCE_TOOL;
-        };
-        if let Some((server, _)) = rest.split_once("__") {
-            return !server.is_empty() && self.shared.servers().contains_key(server);
-        }
-        // A long server name itself can be shortened by free_name.
-        name.len() == MAX_REQUEST_NAME_CHARS
-            && rest.split_once('_').is_some_and(|(prefix, suffix)| {
-                let hash = suffix.split('_').next().unwrap_or_default();
-                !prefix.is_empty()
-                    && hash.len() == 8
-                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    && self.shared.servers().keys().any(|s| s.starts_with(prefix))
-            })
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -772,18 +772,20 @@ mod tests {
     #[test]
     fn mcp_servers_own_their_full_and_short_request_names() {
         for size in [48, 49, 50, 60] {
-            let shared = SharedTools::default();
-            let mut registry = ToolRegistry::new();
-            registry.share(shared.clone());
             let server = "a".repeat(size);
-            shared.replace(&server, vec![]);
             let name = format!("mcp__{server}__warehouse_report");
-            assert!(registry.belongs_to_mcp(&name));
-            let short = request_names(&[name]);
-            assert!(registry.belongs_to_mcp(&short[0]));
-            assert!(!registry.belongs_to_mcp("mcp__a__warehouse_report"));
-            assert!(!registry.belongs_to_mcp("mcp__knowledge-hub__Search_ITS"));
+            assert!(belongs_to_mcp(&name));
+            let short = request_names(std::slice::from_ref(&name));
+            assert!(belongs_to_mcp(&short[0]));
+            let numbered = request_names(&[name, short[0].clone()]);
+            assert!(numbered[0].ends_with("_2"));
+            assert!(belongs_to_mcp(&numbered[0]));
         }
+        assert!(belongs_to_mcp("mcp__web-2__lookup"));
+        assert!(!belongs_to_mcp("mcp__web__fetch"));
+        assert!(!belongs_to_mcp("mcp__knowledge-hub__Search_ITS"));
+        assert!(!belongs_to_mcp("mcp__syntax-checker__validate"));
+        assert!(!belongs_to_mcp("RenameChat"));
     }
 
     /// What a server offers now is what every clone of the registry has, at the place of the servers:

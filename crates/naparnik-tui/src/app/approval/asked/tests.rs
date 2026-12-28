@@ -5,7 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::*;
-use crate::app::{ANSWER_DELAY, AppInput, AppOptions, BURST_GAP, draw};
+use crate::app::{ANSWER_DELAY, ANSWER_GAP, AppInput, AppOptions, draw};
 
 const WIDTH: u16 = 70;
 
@@ -59,11 +59,11 @@ impl Ui {
 
     /// A key, a frame and the tick that sends an answer.
     fn press(&mut self, code: KeyCode) -> Vec<AppEffect> {
-        self.at += BURST_GAP * 2;
+        self.at += ANSWER_GAP;
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         let mut fx = self.app.handle(AppInput::Key(key, self.at));
         self.screen();
-        self.at += BURST_GAP * 2;
+        self.at += ANSWER_GAP;
         fx.extend(self.app.handle(AppInput::Tick(self.at)));
         fx
     }
@@ -185,7 +185,7 @@ fn esc_and_ctrl_c_stop_the_turn_in_plan() {
 
     let mut ui = Ui::settled(plan("1. x"), 24);
     let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    let fx = ui.app.handle(AppInput::Key(key, ui.at + BURST_GAP * 2));
+    let fx = ui.app.handle(AppInput::Key(key, ui.at + ANSWER_GAP));
     assert_eq!(fx.last(), Some(&stop));
     assert!(ui.app.approval.is_none());
 }
@@ -205,6 +205,38 @@ fn a_plan_goes_back_with_what_to_change() {
     let comment = Some("1 н короче".to_owned());
     assert_eq!(fx.last(), Some(&op(Decision::Deny { comment })));
     assert_eq!(ui.app.status.mode, PermissionMode::Plan);
+}
+
+#[test]
+fn a_long_revision_request_stays_editable_and_keeps_the_hidden_prefix() {
+    let mut ui = Ui::settled(plan("1. x"), 24);
+    assert!(ui.press(KeyCode::Tab).is_empty());
+    let paste = AppInput::Paste("界".repeat(2000));
+    assert!(ui.app.handle(paste).is_empty());
+    ui.screen();
+    assert!(ui.press(KeyCode::Backspace).is_empty());
+    let comment = Some("界".repeat(1999));
+    let fx = ui.press(KeyCode::Enter);
+    assert_eq!(fx.last(), Some(&op(Decision::Deny { comment })));
+}
+
+#[test]
+fn an_unchanged_plan_is_rendered_once_across_ticks_and_frames() {
+    use crate::markdown::WORK;
+
+    WORK.with(|work| work.set(0));
+    let mut ui = Ui::settled(plan("# Title\n\n- first\n- second"), 24);
+    let initial = WORK.with(std::cell::Cell::get);
+    assert!(initial > 0);
+    for _ in 0..10 {
+        ui.at += crate::terminal::TICK;
+        ui.app.handle(AppInput::Tick(ui.at));
+        ui.screen();
+    }
+    assert_eq!(WORK.with(std::cell::Cell::get), initial);
+    let approval = ui.app.approval.as_ref().unwrap();
+    approval.dialog(WIDTH / 2, ui.app.theme, 20);
+    assert!(WORK.with(std::cell::Cell::get) > initial);
 }
 
 #[test]

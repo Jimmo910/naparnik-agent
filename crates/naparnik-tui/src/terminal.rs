@@ -60,7 +60,7 @@ use ratatui::widgets::{Paragraph, Widget as _};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::app::{App, AppInput, AppOptions, draw, wanted_rows};
+use crate::app::{App, AppInput, AppOptions, PassContext, draw, wanted_rows};
 use crate::host::{HostReply, HostRequest, ResumeEntry};
 use crate::input::normalize_control;
 use crate::stall::StallLog;
@@ -552,7 +552,7 @@ impl Loop {
         host: &mut HostIo<'_>,
         app: &mut App,
         input: AppInput,
-        text_at: Option<Instant>,
+        pass: PassContext,
     ) -> io::Result<Option<Exit>> {
         let input = console::with_paste(input, app, self.clipboard);
         let resized = match input {
@@ -560,7 +560,7 @@ impl Loop {
             _ => None,
         };
         // The app first: the new viewport's height depends on the re-wrapped parts.
-        let effects = app.handle_in_pass(input, text_at);
+        let effects = app.handle_in_pass(input, pass);
         self.log.part("app");
         if let Some((width, height)) = resized {
             screen.resize(width, height, live_rows(app, height))?;
@@ -634,12 +634,12 @@ impl Loop {
             self.log.woke(woken_by, tick);
             let mut input_started = None;
             if let Some(mut pass) = terminal {
-                let draft = !app.input.is_empty() && !app.dialog_open();
-                input_started = input.prepare_pass(&mut pass, draft).await;
+                let may_submit = pass.may_submit(app);
+                input_started = input.prepare_pass(&mut pass, may_submit).await;
                 let mut handled = false;
                 while let Some(event) = pass.next_input(&mut screen.signals.focused)? {
                     handled = true;
-                    let exit = self.process_input(screen, ops, host, app, event, pass.text_at)?;
+                    let exit = self.process_input(screen, ops, host, app, event, pass.context)?;
                     if let Some(exit) = exit {
                         // Even on resume or edit, never replay the tail in another context.
                         return Ok(exit);
@@ -653,7 +653,8 @@ impl Loop {
             }
             let mut exit = None;
             for input in inputs {
-                exit = exit.or(self.process_input(screen, ops, host, app, input, None)?);
+                let pass = PassContext::default();
+                exit = exit.or(self.process_input(screen, ops, host, app, input, pass)?);
             }
             if let Some(exit) = exit {
                 return Ok(exit);

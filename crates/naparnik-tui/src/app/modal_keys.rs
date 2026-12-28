@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::{Event, Op};
 
 use super::trust::Answer;
-use super::{ANSWER_DELAY, App, AppEffect, ApprovalPrompt, BURST_GAP, Outcome, Picked};
+use super::{ANSWER_DELAY, ANSWER_GAP, App, AppEffect, ApprovalPrompt, Outcome, Picked};
 use crate::host::HostRequest;
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub(super) fn take_answer<T>(
         return None;
     }
     pending
-        .take_if(|(_, at)| now.saturating_duration_since(*at) >= BURST_GAP)
+        .take_if(|(_, at)| now.saturating_duration_since(*at) >= ANSWER_GAP)
         .map(|(answer, _)| answer)
 }
 
@@ -204,8 +204,11 @@ impl App {
             }
             return;
         }
-        // Scrolling a long command; not on screen whole: no key may answer it.
-        if approval.blocks_slash(key) || approval.scroll_key(key) || !approval.on_screen.get() {
+        if approval.blocks_slash(key) || approval.scroll_key(key) {
+            return;
+        }
+        if !approval.on_screen.get() {
+            approval.clipped_key(key.code);
             return;
         }
         let shown = approval.shown_at.get().unwrap_or(at);

@@ -446,6 +446,39 @@ fn a_device_is_rejected_without_a_question() {
 
 #[cfg(unix)]
 #[test]
+fn rules_match_an_inner_folder_link_below_a_link_to_the_project() {
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new();
+    let cwd = project.tmp.path().join("work");
+    symlink(&project.root, &cwd).unwrap();
+    let target = project.root.join("other");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("x.pdf"), PDF).unwrap();
+    symlink(&target, project.root.join("docs")).unwrap();
+    let path = Path::new("docs/x.pdf");
+    let deny = project.policy(&PermissionRules {
+        deny: vec!["read_file(docs/*)".into()],
+        ..PermissionRules::default()
+    });
+    let ask = project.policy(&PermissionRules {
+        ask: vec!["read_file(docs/*)".into()],
+        ..PermissionRules::default()
+    });
+    for (base, named) in [(&cwd, path.to_owned()), (&project.root, cwd.join(path))] {
+        let err = CheckedAttachment::from_path(&deny, base, &named, |_| panic!()).unwrap_err();
+        assert_eq!(err.reason, Reason::Denied);
+        let err = CheckedAttachment::from_path(&ask, base, &named, |q| {
+            assert_eq!(q.reason(), ReadReason::Rule);
+            ReadAnswer::Cancel
+        })
+        .unwrap_err();
+        assert_eq!(err.reason, Reason::Cancelled);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_linked_working_directory_preserves_rules_on_the_alias() {
     use std::os::unix::fs::symlink;
     let project = Project::new();

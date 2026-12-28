@@ -171,7 +171,7 @@ async fn a_read_answer_does_not_answer_the_storage_question() {
     let ctx = Context::fixture(root.path(), "https://example.org", "test-only").unwrap();
     let policy = file_policy(&ctx).unwrap();
     let (_, consent) = client_with_consent(&ctx, ctx.key().unwrap()).unwrap();
-    let mut uploads = Uploads::new(consent.clone(), None);
+    let mut uploads = Uploads::new(consent.clone(), None, false);
     let path = root.path().join("outside.png");
     fs::write(&path, PNG).unwrap();
     let add = || FileCommand::Add(path.to_string_lossy().into_owned());

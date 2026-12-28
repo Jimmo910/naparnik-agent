@@ -23,8 +23,8 @@ pub(super) const MAX_FIELD_ROWS: usize = 10;
 pub(super) const MAX_POPUP_ROWS: usize = 8;
 
 /// The text laid out for an area: its rows, the cursor and the first row shown.
-struct View {
-    rows: Vec<Row>,
+struct View<'a> {
+    rows: std::cell::Ref<'a, [Row]>,
     cursor_row: usize,
     cursor_col: usize,
     /// Index of the first row shown.
@@ -40,7 +40,8 @@ fn to_u16(n: usize) -> u16 {
 impl InputState {
     /// Rows of the text at `width` columns (prompt included), at most [`MAX_FIELD_ROWS`].
     fn field_rows(&self, width: u16) -> usize {
-        layout::rows(self.text(), Self::text_width(width))
+        self.editor
+            .rows(Self::text_width(width))
             .len()
             .min(MAX_FIELD_ROWS)
     }
@@ -59,9 +60,9 @@ impl InputState {
         to_u16(self.field_rows(width) + self.popup_rows() + usize::from(self.search.is_some()))
     }
 
-    fn view(&self, area: Rect) -> View {
+    fn view(&self, area: Rect) -> View<'_> {
         let text = self.text();
-        let rows = layout::rows(text, Self::text_width(area.width));
+        let rows = self.editor.rows(Self::text_width(area.width));
         let (cursor_row, cursor_col) = layout::locate(text, &rows, self.cursor());
         // The query of a history search takes the row under the text.
         let room = usize::from(area.height) - usize::from(self.search.is_some() && area.height > 1);

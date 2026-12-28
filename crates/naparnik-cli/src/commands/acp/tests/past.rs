@@ -84,7 +84,7 @@ impl Place {
         meta.session_id
     }
 
-    fn journal(&self, id: &str) -> PathBuf {
+    pub(super) fn journal(&self, id: &str) -> PathBuf {
         journal_path(&self.data(), id).unwrap()
     }
 }

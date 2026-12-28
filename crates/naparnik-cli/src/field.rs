@@ -4,9 +4,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use naparnik_core::config::{EnvSource, SystemEnv, find_key};
-use naparnik_core::input_history::{DraftFile, InputHistory};
+use naparnik_core::input_history::{DraftFile, InputHistory, MAX_ENTRY_BYTES};
 use naparnik_core::session::create_private_dir;
 use naparnik_core::tool::SCRUBBED_ENV;
 use naparnik_core::winpath::resolve_windows_command;
@@ -43,10 +45,49 @@ pub fn load_history(ctx: &Context, app: &mut App) {
         history = history.with_secret(found.key.expose_secret());
     }
     app.input.set_history(entries);
-    app.input.set_history_sink(Box::new(move |line: &str| {
-        // A line that cannot be saved is still in the history of this run.
-        let _ = history.add(line);
-    }));
+    match history_sink(history) {
+        Ok(save) => app.input.set_history_sink(Box::new(save)),
+        Err(e) => app.append_transcript_text(&format!("{}: {e}", text::HISTORY_FAILED)),
+    }
+}
+
+struct HistoryWriter {
+    input: Option<mpsc::SyncSender<String>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl HistoryWriter {
+    fn enqueue(&self, line: &str) {
+        // A slow disk or a full queue leaves the line in this run's history.
+        if line.len() <= MAX_ENTRY_BYTES
+            && let Some(input) = &self.input
+        {
+            let _ = input.try_send(line.to_owned());
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.done.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+fn history_sink(history: InputHistory) -> io::Result<impl FnMut(&str) + Send> {
+    let (input, lines) = mpsc::sync_channel::<String>(64);
+    let (finished, done) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        for line in lines {
+            let _ = history.add(&line);
+        }
+        let _ = finished.send(());
+    })?;
+    let writer = HistoryWriter {
+        input: Some(input),
+        done,
+    };
+    Ok(move |line: &str| writer.enqueue(line))
 }
 
 /// Ctrl+G: gives the terminal to the editor with `current` and takes the saved text back. When
@@ -205,6 +246,24 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn a_locked_history_does_not_hold_up_input_and_flushes_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open =
+            || InputHistory::new(tmp.path(), tmp.path(), 0, crate::retention::wall_clock).unwrap();
+        let history = open();
+        let lock = std::fs::File::create(history.file().with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        let mut save = history_sink(open()).unwrap();
+        // The lock is released only after both calls return. Inline writes would time out.
+        save("first");
+        save("second");
+        assert!(history.load().unwrap().is_empty());
+        drop(lock);
+        drop(save);
+        assert_eq!(history.load().unwrap(), ["first", "second"]);
     }
 
     #[test]

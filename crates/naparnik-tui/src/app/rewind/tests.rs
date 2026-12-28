@@ -6,7 +6,7 @@ use naparnik_core::protocol::{Event, Op};
 use naparnik_core::rewind::{FileChange, FilePlan, FileState, Place, Point, Request};
 
 use super::*;
-use crate::app::{AppInput, AppOptions, BURST_GAP};
+use crate::app::{ANSWER_GAP, AppInput, AppOptions};
 use crate::host::HostReply;
 
 struct Screen {
@@ -37,7 +37,7 @@ impl Screen {
     /// The key and the tick that finds no other one after it.
     fn key_after(&mut self, code: KeyCode, pause: Duration) -> Vec<AppEffect> {
         let mut effects = self.key_only(code, pause);
-        let tick = AppInput::Tick(self.now + BURST_GAP);
+        let tick = AppInput::Tick(self.now + ANSWER_GAP);
         effects.extend(self.app.handle(tick));
         effects
     }

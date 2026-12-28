@@ -79,8 +79,8 @@ pub const LOGIN_HINT: &str = "Проверьте ключ (portal.1c.ru, раз�
      сохраните его заново: naparnik login";
 pub const BUDGET_EXCEEDED_HINT: &str =
     "Лимит ключа исчерпан. Посмотреть лимиты и время сброса: naparnik budget";
-pub const NO_TARIFF: &str = "У ключа нет активной подписки";
-pub const NO_TARIFF_HINT: &str = "Подключите тариф: code.1c.ai/tokens";
+pub const NO_TARIFF: &str = "У ключа нет активной опции";
+pub const NO_TARIFF_HINT: &str = "Проверьте тариф сервиса 1С:Напарник на code.1c.ai/tokens.";
 pub const ACCESS_DENIED_HINT: &str = "Доступ запрещён: проверьте ключ и тариф (code.1c.ai/tokens). \
      Если диалог начат с другим ключом, начните новый";
 pub const RATE_LIMITED_HINT: &str =
