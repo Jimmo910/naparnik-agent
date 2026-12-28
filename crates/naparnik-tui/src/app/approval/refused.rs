@@ -75,6 +75,9 @@ impl ApprovalPrompt {
             match key.code {
                 KeyCode::Char(c) if plain => comment.push(c),
                 KeyCode::Enter => comment.push('\n'),
+                KeyCode::Char('j' | 'J') if key.modifiers == KeyModifiers::CONTROL => {
+                    comment.push('\n');
+                }
                 KeyCode::Backspace => {
                     comment.pop();
                 }

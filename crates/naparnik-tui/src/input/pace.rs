@@ -13,6 +13,7 @@ pub(crate) struct Pace {
     inserted: usize,
     fast: usize,
     burst: bool,
+    fast_tail: bool,
 }
 
 impl Pace {
@@ -48,6 +49,7 @@ impl Pace {
             self.run = 1;
         }
         self.last = Some(at);
+        self.fast_tail = self.run > 1;
         self.burst |= joined_enter || self.run >= MIN_BURST_CHARS;
     }
 
@@ -56,6 +58,8 @@ impl Pace {
     }
 
     pub(crate) fn needs_confirmation(&self, command: bool) -> bool {
-        self.burst || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))
+        self.burst
+            || self.fast_tail
+            || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))
     }
 }

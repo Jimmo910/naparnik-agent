@@ -30,7 +30,12 @@ pub(super) struct Files {
     progress: Option<String>,
     inspection: Option<Inspection>,
     adding_paste: Option<Editor>,
-    kept_path: Option<String>,
+    kept_path: Option<KeptPath>,
+}
+
+struct KeptPath {
+    text: String,
+    chosen: bool,
 }
 
 struct Inspection {
@@ -48,6 +53,12 @@ impl std::fmt::Debug for Files {
 }
 
 impl Files {
+    pub(super) fn chosen_text(&self, line: &str) -> bool {
+        self.kept_path
+            .as_ref()
+            .is_some_and(|path| path.chosen && path.text == line)
+    }
+
     pub(super) fn inspecting(&self) -> bool {
         self.inspection.is_some()
     }
@@ -156,7 +167,12 @@ impl App {
 
     /// Keep the editor intact while the host checks the complete path.
     pub(super) fn path_enter(&mut self, line: &str, at: Instant, fx: &mut Vec<AppEffect>) -> bool {
-        if self.files.kept_path.as_deref() == Some(line) {
+        if self
+            .files
+            .kept_path
+            .as_ref()
+            .is_some_and(|p| p.text == line)
+        {
             return false;
         }
         if self.input.direct_path
@@ -210,7 +226,10 @@ impl App {
             }
             Err(reason) => reason,
         };
-        self.files.kept_path = Some(draft.clone());
+        self.files.kept_path = Some(KeptPath {
+            text: draft.clone(),
+            chosen: false,
+        });
         if !files::path_token(&draft) {
             if let Some(at) = check.enter {
                 self.resume_message(draft, at, fx);
@@ -241,7 +260,7 @@ impl App {
         };
         self.files.question = None;
         self.held = None;
-        self.input.restore_path(paste, false);
+        self.input.restore_path(paste);
         true
     }
 
@@ -249,7 +268,7 @@ impl App {
         self.paste_guard.retry = None;
         self.keep_offer();
         if let Some(paste) = self.files.adding_paste.take() {
-            self.input.restore_path(paste, false);
+            self.input.restore_path(paste);
         }
         self.files = Files::default();
     }
@@ -261,7 +280,7 @@ impl App {
         let command = self.parse(&message);
         let kept_path = self.files.kept_path.take();
         let kept = matches!(command, Some(Command::Unknown(_)))
-            && (kept_path.as_ref() == Some(&message)
+            && (kept_path.is_some_and(|p| p.text == message)
                 || files::slash_message(&message, &self.workmate.catalog));
         if let Some(Command::Files(command)) = command {
             self.file_command(command, fx);
@@ -325,7 +344,7 @@ impl App {
                 if let Some(paste) = self.files.adding_paste.take()
                     && report.is_err()
                 {
-                    self.input.restore_path(paste, false);
+                    self.input.restore_path(paste);
                 }
                 match report {
                     Ok(Some(body)) => self.note_text(&body, fx),

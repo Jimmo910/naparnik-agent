@@ -56,6 +56,7 @@ pub(super) struct Editor {
     pace: Pace,
     marked: bool,
     hint: Option<Instant>,
+    breaks: usize,
 }
 
 impl Editor {
@@ -70,6 +71,7 @@ impl Editor {
             AppInput::Paste(value) => {
                 self.marked = true;
                 self.hint = None;
+                self.breaks = 0;
                 self.pace.after_paste(pass.text_at);
                 let clean = crate::input::clean(&value);
                 self.text.push_str(&clean);
@@ -83,6 +85,9 @@ impl Editor {
             && !key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Enter {
             let together = self.pace.together(at) || pass.text_at.is_some();
+            if together {
+                self.continue_lines(out)?;
+            }
             return self.enter(at, together, prompt, out);
         }
         self.hint = None;
@@ -102,6 +107,7 @@ impl Editor {
                 writeln!(out, "\r")?;
             }
             KeyCode::Backspace => {
+                self.breaks = 0;
                 self.pace.break_run();
                 if self.text.pop().is_some() {
                     write!(out, "\x08 \x08")?;
@@ -119,9 +125,21 @@ impl Editor {
     }
 
     fn insert(&mut self, c: char, at: Instant, out: &mut impl Write) -> io::Result<()> {
+        self.continue_lines(out)?;
         self.pace.insert(at, false);
         self.text.push(c);
         write!(out, "{c}")
+    }
+
+    fn continue_lines(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.breaks != 0 {
+            self.pace.require_confirmation();
+        }
+        for _ in 0..std::mem::take(&mut self.breaks) {
+            self.text.push('\n');
+            writeln!(out, "\r")?;
+        }
+        Ok(())
     }
 
     fn enter(
@@ -142,6 +160,7 @@ impl Editor {
         if self.pace.needs_confirmation(command)
             && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
+            self.breaks += 1;
             writeln!(out, "{}\r", text::PASTE_RETRY)?;
             write!(out, "{prompt}{}", self.text.replace('\n', "\r\n"))?;
             return Ok(None);

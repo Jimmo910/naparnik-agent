@@ -147,6 +147,34 @@ fn a_paste_typed_one_key_at_a_time_cannot_answer_a_question() {
 }
 
 #[test]
+fn line_endings_return_a_pending_choice_to_the_prompt() {
+    for end in [
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+    ] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
+        assert!(tui.handle(AppInput::Key(end, at + LATE)).is_empty());
+        assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+        assert!(draw_screen(&tui).contains(crate::text::TEXT_REFUSED));
+    }
+}
+
+#[test]
+fn successive_line_breaks_stay_in_the_open_comment() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+    send(&mut tui, at, KeyCode::Char('a'));
+    send(&mut tui, at + LATE, KeyCode::Enter);
+    send(&mut tui, at + LATE * 2, KeyCode::Enter);
+    assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+    let prompt = tui.approval.as_ref().unwrap();
+    assert_eq!(prompt.comment.as_deref(), Some("a\n\n"));
+}
+
+#[test]
 fn a_marked_paste_cancels_an_answer_even_without_a_pass_timestamp() {
     let mut tui = app();
     parent(&mut tui);

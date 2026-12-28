@@ -1303,11 +1303,6 @@ fn enter_in_the_next_pass_depends_on_the_run_and_the_gap() {
                 assert_eq!(app.input.text(), format!("{line}\n"));
                 continue;
             }
-            if line == "абв" {
-                assert!(app.input.is_empty());
-                assert_eq!(app.input.history(), [line]);
-                continue;
-            }
             assert_eq!(app.input.text(), line);
             assert!(format!("{fx:?}").contains("Enter"));
             assert!(app.input.history().is_empty());

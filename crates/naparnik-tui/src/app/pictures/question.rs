@@ -141,8 +141,11 @@ impl App {
             self.file_command(FileCommand::attach(&pasted.expanded()), fx);
             self.files.adding_paste = Some(pasted);
         } else {
-            self.files.kept_path = Some(pasted.expanded());
-            self.input.restore_path(pasted, true);
+            self.files.kept_path = Some(KeptPath {
+                text: pasted.expanded(),
+                chosen: true,
+            });
+            self.input.restore_path(pasted);
         }
     }
 }

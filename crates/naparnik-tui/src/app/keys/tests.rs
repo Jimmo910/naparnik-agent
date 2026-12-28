@@ -109,6 +109,20 @@ fn a_moved_key_with_nothing_to_do_is_consumed() {
 }
 
 #[test]
+fn help_explains_what_ctrl_u_erases() {
+    let mut app = app("");
+    let mut at = Instant::now();
+    app.input.set_text("one\ntwo three");
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE, &mut at);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE, &mut at);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL, &mut at);
+    assert_eq!(app.input.text(), "one\nwo three");
+    assert!(crate::text::KEYS.lines().any(|line| {
+        line.contains("Ctrl+U") && line.contains("от курсора до начала строки")
+    }));
+}
+
+#[test]
 fn help_and_hints_name_the_keys_in_force() {
     let map = keys("editor = \"ctrl+b\"\nbackground = \"ctrl+g\"\nfind_next = \"f5\"");
     assert_eq!(

@@ -711,6 +711,25 @@ fn marks_are_not_message_text_and_delete_removes_the_selection() {
 }
 
 #[test]
+fn one_separate_arrow_selects_the_answer_after_refused_text() {
+    let mut ui = app();
+    reply(&mut ui, FileReply::Question("Store files?".into()));
+    let at = show(&mut ui);
+    for key in [KeyCode::Char('a'), KeyCode::Char('b'), KeyCode::Enter] {
+        assert!(press(&mut ui, key, at).is_empty());
+    }
+    assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
+    let later = at + ANSWER_DELAY;
+    assert!(press(&mut ui, KeyCode::Left, later).is_empty());
+    assert!(ui.files.question.as_ref().unwrap().allow);
+    assert!(press(&mut ui, KeyCode::Enter, later + ANSWER_GAP).is_empty());
+    assert_eq!(
+        ui.handle(AppInput::Tick(later + ANSWER_GAP * 2)),
+        [request(FileRequest::Answer(true))]
+    );
+}
+
+#[test]
 fn neither_question_takes_pasted_text_or_defaults_to_yes() {
     for question in ["read outside", "store files"] {
         let mut ui = app();

@@ -157,6 +157,95 @@ fn an_immediate_line_break_stays_with_the_marked_text() {
 }
 
 #[test]
+fn short_pieces_keep_the_draft_for_review() {
+    for (prefix, piece) in [
+        ("", "hi"),
+        ("", "abc"),
+        ("!echo argument", "xy"),
+        ("!echo argument", "end"),
+    ] {
+        let mut ui = app();
+        let mut editor = Editor::default();
+        let gap = Duration::from_millis(100);
+        let mut at = Instant::now();
+        for c in prefix.chars() {
+            at += gap;
+            let event = || pass(at, [key(KeyCode::Char(c))]);
+            assert!(apply(&mut ui, event()).is_empty());
+            assert!(line_input(&mut editor, event()).is_none());
+        }
+        at += gap;
+        assert!(apply(&mut ui, pass(at, keys(piece))).is_empty());
+        assert!(line_input(&mut editor, pass(at, keys(piece))).is_none());
+        let fx = apply(&mut ui, pass(at + gap, keys("\n")));
+        assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]));
+        assert_eq!(ui.input.text(), format!("{prefix}{piece}"));
+        assert!(line_input(&mut editor, pass(at + gap, keys("\n"))).is_none());
+        assert!(apply(&mut ui, pass(at + gap * 2, keys("x"))).is_empty());
+        assert!(line_input(&mut editor, pass(at + gap * 2, keys("x"))).is_none());
+        let fx = apply(&mut ui, pass(at + gap * 3, keys("\n")));
+        assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]));
+        assert_eq!(ui.input.text(), format!("{prefix}{piece}\nx"));
+        assert!(line_input(&mut editor, pass(at + gap * 3, keys("\n"))).is_none());
+    }
+}
+
+#[test]
+fn a_separate_line_break_preserves_both_parts_of_a_draft() {
+    for (before, after) in [("first", "second"), ("/new", "line"), ("!echo", "more")] {
+        for ms in [50, 70, 120, 600] {
+            let mut ui = app();
+            let at = Instant::now();
+            let gap = Duration::from_millis(ms);
+            assert!(apply(&mut ui, pass(at, keys(before))).is_empty());
+            apply(&mut ui, pass(at + gap, keys("\n")));
+            assert!(apply(&mut ui, pass(at + gap * 2, keys(after))).is_empty());
+            assert_eq!(ui.input.expanded_text(), format!("{before}\n{after}"));
+            assert!(ui.input.history().is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_empty_line_stays_between_two_parts_of_the_same_input() {
+    let mut ui = app();
+    let mut editor = Editor::default();
+    let at = Instant::now();
+    let gap = Duration::from_millis(80);
+    for (step, part) in ["first", "\n", "\n", "second"].into_iter().enumerate() {
+        let time = at + gap * step as u32;
+        apply(&mut ui, pass(time, keys(part)));
+        assert!(line_input(&mut editor, pass(time, keys(part))).is_none());
+    }
+    assert_eq!(ui.input.expanded_text(), "first\n\nsecond");
+    assert!(ui.input.history().is_empty());
+    let later = at + crate::app::ANSWER_DELAY;
+    assert!(line_input(&mut editor, pass(later, keys("\n"))).is_none());
+    let submit = line_input(
+        &mut editor,
+        pass(later + crate::app::ANSWER_DELAY, keys("\n")),
+    );
+    assert!(matches!(submit, Some(Input::Submit(s)) if s.text == "first\n\nsecond"));
+}
+
+#[test]
+fn a_marked_paste_starts_fresh_after_deleting_the_whole_draft() {
+    let mut ui = app();
+    let at = Instant::now();
+    let gap = Duration::from_millis(100);
+    assert!(apply(&mut ui, pass(at, keys("draft"))).is_empty());
+    let clear = TermEvent::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(apply(&mut ui, pass(at + gap, [clear])).is_empty());
+    assert!(ui.input.is_empty());
+    let paste = TermEvent::Paste("new text".into());
+    assert!(apply(&mut ui, pass(at + gap * 2, [paste])).is_empty());
+    let effects = apply(&mut ui, pass(at + gap * 3, keys("\n")));
+    assert!(effects.contains(&AppEffect::SendOp(Op::UserInput {
+        text: "new text".into()
+    })));
+}
+
+#[test]
 fn a_marked_command_waits_for_one_deliberate_enter() {
     for line in ["/exit", "/research first\nsecond", "!echo test"] {
         let mut ui = app();
@@ -203,7 +292,9 @@ fn short_choices_keep_their_origin_and_the_hint_redisplays_the_draft() {
     for line in ["12", "yes"] {
         let mut editor = Editor::default();
         assert!(line_input(&mut editor, pass(at, keys(line))).is_none());
-        assert!(matches!(line_input(&mut editor, pass(later, keys("\n"))),
+        assert!(line_input(&mut editor, pass(later, keys("\n"))).is_none());
+        let confirm = pass(later + crate::app::ANSWER_DELAY, keys("\n"));
+        assert!(matches!(line_input(&mut editor, confirm),
             Some(Input::Submit(value)) if value.pasted && value.text == line));
     }
     let mut editor = Editor::default();

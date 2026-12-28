@@ -371,6 +371,35 @@ fn resuming_the_offer_keeps_marked_and_hand_typed_input_distinct() {
 }
 
 #[test]
+fn a_returned_path_keeps_its_origin_when_extended() {
+    let path = "~/docs/scan.pdf";
+    for close in [KeyCode::Esc, KeyCode::Enter] {
+        for marked in [false, true] {
+            let mut ui = app();
+            let at = Instant::now();
+            let open = at + ANSWER_DELAY;
+            if marked {
+                let paste = TermEvent::Paste(path.into());
+                assert_eq!(apply(&mut ui, pass(at, [paste])), [inspection(path)]);
+            } else {
+                assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+                assert_eq!(apply(&mut ui, pass(open, keys("\n"))), [inspection(path)]);
+            }
+            show_offer(&mut ui, open);
+            let later = open + ANSWER_DELAY;
+            assert!(apply(&mut ui, pass(later, [key(close)])).is_empty());
+            assert!(ui.handle(AppInput::Tick(later + ANSWER_DELAY)).is_empty());
+            assert_eq!(ui.input.expanded_text(), path);
+            assert!(apply(&mut ui, pass(later + ANSWER_DELAY * 2, keys("x"))).is_empty());
+            let fx = apply(&mut ui, pass(later + ANSWER_DELAY * 3, keys("\n")));
+            assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]), "{fx:?}");
+            assert_eq!(ui.input.expanded_text(), format!("{path}x"));
+            assert!(ui.input.history().is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_fast_network_path_waits_for_confirmation_after_the_hint() {
     for path in [
         r"\\disk.invalid\docs\a.pdf",

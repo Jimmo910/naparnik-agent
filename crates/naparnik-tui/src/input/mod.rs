@@ -457,7 +457,6 @@ impl InputState {
     fn insert(&mut self, text: &str) {
         if self.is_empty() {
             self.direct_path = true;
-            self.editor.pace = Pace::default();
         }
         self.burst
             .get_or_insert((self.editor.cursor(), self.editor.text().len()));
@@ -472,6 +471,10 @@ impl InputState {
 
     /// The text changed by the user: it is no longer a history entry being browsed.
     fn edited(&mut self) {
+        if self.is_empty() {
+            self.editor.pace = Pace::default();
+            self.burst = None;
+        }
         self.history.reset();
         self.dismissed = false;
     }
