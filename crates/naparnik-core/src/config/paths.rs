@@ -76,7 +76,15 @@ impl Dirs {
 
     /// The real directories of this OS user, with the `NAPARNIK_*_DIR` overrides.
     pub fn system(env: &dyn EnvSource) -> Result<Self, ConfigError> {
-        let config_override = non_empty(env.var("NAPARNIK_CONFIG_DIR")).map(PathBuf::from);
+        // Consent, the path guard and every agent's sandbox must see the same
+        // directory even when --cwd or a project copy gives them a different root.
+        let config_override = non_empty(env.var("NAPARNIK_CONFIG_DIR"))
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|e| ConfigError::BadEnv {
+                name: "NAPARNIK_CONFIG_DIR".to_owned(),
+                message: e.to_string(),
+            })?;
         let data_override = non_empty(env.var("NAPARNIK_DATA_DIR")).map(PathBuf::from);
         if let (Some(config), Some(data)) = (&config_override, &data_override) {
             return Ok(Self {

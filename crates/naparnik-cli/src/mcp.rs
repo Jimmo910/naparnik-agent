@@ -134,7 +134,8 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     let options = start_options(ctx, sandbox);
     async move {
         let start = async {
-            let mut manager = McpManager::prepare(&servers, options, Some(sign_ins));
+            let mut manager =
+                McpManager::prepare_with_marker(&servers, options, Some(sign_ins), mark);
             if interactive {
                 manager.start_servers().await;
             } else {
@@ -146,6 +147,10 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
         let say = || eprintln!("\n{}", text::MCP_WAITS_FOR_RIGHTS);
         told_when_slow(start, &waited_for, SLOW, say).await
     }
+}
+
+fn mark() -> Box<dyn Send + Sync> {
+    Box::new(naparnik_tools::command::Activity::start())
 }
 
 fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions {

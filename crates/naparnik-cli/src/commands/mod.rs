@@ -50,7 +50,7 @@ async fn dialogue(
 /// returns the exit code. `since` gets the presses of Ctrl+C since the command has ended, if the copy had
 /// to be looked at after that.
 pub async fn run(mut cli: Cli, since: &mut Option<Interrupts>) -> anyhow::Result<u8> {
-    if SystemEnv::is_child_command()
+    if cli.child_command
         && (matches!(&cli.command, Some(Command::Exec(args)) if !args.attach.is_empty())
             || matches!(
                 &cli.command,

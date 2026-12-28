@@ -107,6 +107,22 @@ async fn three_agents_run_commands_without_git() {
 }
 
 #[tokio::test]
+async fn agent_permissions_do_not_include_the_upload_consent_file() {
+    let options = Options {
+        confirmations: Confirmations::SkipAll,
+        consent: Some(AgentConsent::WithoutSandbox),
+        ..Options::default()
+    };
+    let line = "echo test > attachment-consent.toml";
+    let agent = vec![calls(vec![command("x1", line)]), say("Готово.")];
+    let mut session = Session::start(one_runner(agent), &options);
+    assert_eq!(questions(&session.turn().await), 0);
+    let refused = session.fake.results("task-1", 0).remove(0);
+    assert_eq!(refused.status, ToolStatus::Rejected, "{refused:?}");
+    assert!(!session.root().join("attachment-consent.toml").exists());
+}
+
+#[tokio::test]
 async fn the_report_has_the_exit_codes_and_deny_rules_hold() {
     let agent = vec![
         calls(vec![command("x1", "exit 3"), command("x2", "echo no")]),

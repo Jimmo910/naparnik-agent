@@ -5,6 +5,8 @@ use super::{
 };
 use std::path::{Path, PathBuf};
 
+use crate::config::attachment_consent;
+
 pub(super) struct Call<'a> {
     tool: &'a str,
     pub(super) summary: &'a str,
@@ -26,6 +28,12 @@ impl<'a> Call<'a> {
         paths: &'a [PathAccess],
         cwd: &Path,
     ) -> Result<Self, DenyReason> {
+        if risk == Risk::Execute
+            && tool == "run_command"
+            && crate::names::file_key(summary).contains(attachment_consent::FILE)
+        {
+            return Err(DenyReason::SecretFile(attachment_consent::FILE.into()));
+        }
         let skip = policy.skips_confirmations();
         let mut writes = false;
         let mut outside: Option<&Path> = None;

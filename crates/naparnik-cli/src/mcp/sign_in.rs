@@ -106,7 +106,12 @@ fn only(ctx: &Context, name: &str) -> McpManager {
     let mut servers = ctx.config.settings.mcp_servers.clone();
     servers.retain(|known, _| known.as_str() == name);
     let options = start_options(ctx, Arc::new(CommandSandbox::off()));
-    McpManager::prepare(&servers, options, Some(ctx.dirs.mcp_auth_dir()))
+    McpManager::prepare_with_marker(
+        &servers,
+        options,
+        Some(ctx.dirs.mcp_auth_dir()),
+        super::mark,
+    )
 }
 
 /// `naparnik mcp login <server>`.

@@ -8,6 +8,24 @@ use super::*;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03\x08\x02\0\0\0";
 
 #[test]
+fn the_upload_client_checks_consent_on_every_read() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::fixture(root.path(), "https://example.org", "invented").unwrap();
+    let (_, consent) = client_with_consent(&ctx, ctx.key().unwrap()).unwrap();
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    assert!(consent.is_granted().unwrap());
+    let lock = ctx.dirs.config.join("attachment-consent.toml.lock");
+    fs::hard_link(lock, ctx.cwd.join("lock-name")).unwrap();
+    consent.withdraw().unwrap();
+    assert!(!consent.is_granted().unwrap());
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    let file = ctx.dirs.config.join("attachment-consent.toml");
+    fs::hard_link(file, ctx.cwd.join("second-name")).unwrap();
+    assert!(consent.is_granted().is_err());
+    assert!(consent.advance_question().answer(Choice::Allow).is_err());
+}
+
+#[test]
 fn a_duplicate_keeps_the_first_name_and_the_entire_draft() {
     let mut draft = Draft::default();
     draft.add_picture("эскиз.png", PNG.to_vec()).unwrap();

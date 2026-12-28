@@ -46,6 +46,10 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
+    // Determined once before the first session, never from an argument or setting.
+    #[arg(skip)]
+    pub(crate) child_command: bool,
+
     // The key from the pipe of the restart (`keypipe.rs`); not an argument.
     #[arg(skip)]
     pub piped_key: crate::keypipe::PipedKey,

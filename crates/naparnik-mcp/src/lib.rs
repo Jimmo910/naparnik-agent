@@ -81,6 +81,9 @@ pub const MAX_SCHEMA_CHARS: usize = 20_000;
 /// Longest list of dropped duplicate names in a warning, in characters.
 const MAX_NAMES_CHARS: usize = 300;
 
+/// The host marks each local command until its child guard is dropped.
+pub type MarkCommand = fn() -> Box<dyn Send + Sync>;
+
 /// What starting the servers needs besides their settings.
 pub struct McpStartOptions {
     /// Relative `cwd` of a server is resolved against it; the default `cwd` of a child.
@@ -269,6 +272,16 @@ impl McpManager {
         options: McpStartOptions,
         sign_ins: Option<PathBuf>,
     ) -> Self {
+        Self::prepare_with_marker(servers, options, sign_ins, || Box::new(()))
+    }
+
+    /// Like [`Self::prepare`], with the host's command guard for each stdio start or restart.
+    pub fn prepare_with_marker(
+        servers: &McpServers,
+        options: McpStartOptions,
+        sign_ins: Option<PathBuf>,
+        mark: MarkCommand,
+    ) -> Self {
         let sandbox = Arc::clone(&options.sandbox);
         let watch = sandbox
             .is_active()
@@ -278,7 +291,15 @@ impl McpManager {
         let records = sign_ins.map(Records::new);
         let tools = SharedTools::default();
         let changes = watch::Sender::default();
-        let servers = not_started(servers, options, roots.clone(), records, &tools, &changes);
+        let servers = not_started(
+            servers,
+            options,
+            roots.clone(),
+            records,
+            &tools,
+            &changes,
+            mark,
+        );
         // Under a name no server has: it belongs to them all.
         tools.replace("", vec![Arc::new(ResourceTool::new(servers.clone()))]);
         Self {
@@ -441,9 +462,11 @@ fn not_started(
     records: Option<Records>,
     tools: &SharedTools,
     changes: &watch::Sender<()>,
+    mark: MarkCommand,
 ) -> Vec<Arc<Server>> {
     let held: Vec<_> = servers.values().map(|s| held_back(s, &options)).collect();
     let context = Arc::new(StartContext {
+        mark,
         project_root: options.project_root,
         env: options.env,
         trusted_files: options.trusted_files,

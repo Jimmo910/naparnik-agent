@@ -1,5 +1,7 @@
 #[path = "attachments/exec.rs"]
 mod exec;
+#[path = "attachments/launch.rs"]
+mod launch;
 
 use super::*;
 
