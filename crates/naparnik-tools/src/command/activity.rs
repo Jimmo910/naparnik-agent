@@ -63,11 +63,18 @@ mod platform {
     pub(super) fn mark(pid: u32) -> io::Result<Marker> {
         for slot in 0..SLOTS {
             match UnixDatagram::bind_addr(&address(pid, slot)?) {
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(e) if occupied(&e) => continue,
                 result => return result.map(|socket| Marker { _socket: socket }),
             }
         }
         Err(io::ErrorKind::AddrInUse.into())
+    }
+
+    fn occupied(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::AddrInUse | io::ErrorKind::AlreadyExists
+        )
     }
 
     pub(super) fn active(pid: u32) -> bool {
@@ -78,75 +85,8 @@ mod platform {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod platform {
-    use std::fs::{self, File, TryLockError};
-    use std::path::PathBuf;
-
-    use super::io;
-
-    pub(super) struct Marker {
-        file: Option<tempfile::NamedTempFile>,
-        dir: PathBuf,
-    }
-
-    fn directory(pid: u32) -> io::Result<PathBuf> {
-        let base = directories::BaseDirs::new()
-            .ok_or(io::ErrorKind::NotFound)?
-            .data_local_dir()
-            .to_owned();
-        Ok(base.join(format!("naparnik.command.v1.{pid}")))
-    }
-
-    pub(super) fn mark(pid: u32) -> io::Result<Marker> {
-        let dir = directory(pid)?;
-        match fs::create_dir(&dir) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if !dir.symlink_metadata()?.is_dir() {
-                    return Err(e);
-                }
-            }
-            other => other?,
-        }
-        let make = || tempfile::Builder::new().prefix("active-").tempfile_in(&dir);
-        // The last concurrent command may have removed the empty directory.
-        let file = match make() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(&dir)?;
-                make()?
-            }
-            other => other?,
-        };
-        file.as_file().try_lock()?;
-        Ok(Marker {
-            file: Some(file),
-            dir,
-        })
-    }
-
-    impl Drop for Marker {
-        fn drop(&mut self) {
-            drop(self.file.take());
-            let _ = fs::remove_dir(&self.dir);
-        }
-    }
-
-    pub(super) fn active(pid: u32) -> bool {
-        let Ok(dir) = directory(pid) else {
-            return false;
-        };
-        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return false;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        entries.take(256).flatten().any(|entry| {
-            entry.file_name().to_string_lossy().starts_with("active-")
-                && entry.file_type().is_ok_and(|t| t.is_file())
-                && File::open(entry.path()).is_ok_and(|file| {
-                    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
-                })
-        })
-    }
+    pub(super) use naparnik_winsandbox::ancestry::{active, mark};
+    pub(super) type Marker = std::os::windows::io::OwnedHandle;
 }

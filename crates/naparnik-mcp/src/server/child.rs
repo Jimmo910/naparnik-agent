@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use naparnik_core::tool::activity::Activity;
 use process_wrap::tokio::ChildWrapper;
 
 use super::EXIT_GRACE;
@@ -13,12 +12,12 @@ const KILL_GRACE: Duration = Duration::from_secs(1);
 /// A started child process; on drop the whole tree is killed (process group / job object).
 pub(crate) struct ChildGuard {
     pub(crate) child: Box<dyn ChildWrapper>,
-    _activity: Activity,
+    _activity: Box<dyn Send + Sync>,
     armed: bool,
 }
 
 impl ChildGuard {
-    pub(crate) fn new(child: Box<dyn ChildWrapper>, activity: Activity) -> Self {
+    pub(crate) fn new(child: Box<dyn ChildWrapper>, activity: Box<dyn Send + Sync>) -> Self {
         Self {
             child,
             _activity: activity,

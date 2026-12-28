@@ -23,7 +23,6 @@ use crate::protocol::{AgentQuestion, Decision, Event, Risk};
 use crate::refusal::Note;
 use crate::sandbox::CommandSandbox;
 
-pub mod activity;
 mod request_names;
 mod server_calls;
 mod text;

@@ -23,6 +23,7 @@
 //! the limit stays readable in parts (`kept`). `exec` and the agents have it without the background
 //! ([`SessionCommand::foreground_only`]).
 
+mod activity;
 mod background;
 pub(crate) mod check;
 mod clixml;
@@ -57,6 +58,7 @@ use serde_json::{Value, json};
 
 use process::{Ending, Finished};
 
+pub use activity::Activity;
 pub use background::{CommandOutput, CommandStop, SessionCommand};
 /// The first line of the result of a command that exited with `code` (`exit code: 0`).
 pub use model_text::exit_code_line;

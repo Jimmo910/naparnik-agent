@@ -114,7 +114,7 @@ fn only_an_active_command_counts() {
         assert!(r.stdout.contains("1 passed"), "{}", r.stdout);
         return;
     }
-    use naparnik_core::tool::activity::Activity;
+    use naparnik_tools::command::Activity;
     let sb = Sandbox::new();
     let server = MockServer::start();
     let refused = || {
@@ -134,7 +134,26 @@ fn only_an_active_command_counts() {
     assert!(refused());
     drop(second);
     assert!(!refused());
+    overlapping_commands_keep_the_launcher_marked();
+    assert!(!refused());
     assert!(server.received().is_empty());
+}
+
+fn overlapping_commands_keep_the_launcher_marked() {
+    use naparnik_tools::command::Activity;
+
+    let ready = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                ready.wait();
+                for _ in 0..16 {
+                    let _active = Activity::start().unwrap();
+                    assert!(Activity::active(std::process::id()));
+                }
+            });
+        }
+    });
 }
 
 #[test]

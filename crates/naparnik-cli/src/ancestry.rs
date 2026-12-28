@@ -1,7 +1,7 @@
 //! Decide once at startup. A session can outlive the command that started it.
 
 use naparnik_core::config::SystemEnv;
-use naparnik_core::tool::activity::Activity;
+use naparnik_tools::command::Activity;
 
 const MAX_PARENTS: usize = 64;
 

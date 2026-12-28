@@ -27,7 +27,6 @@ use std::time::Duration;
 use naparnik_core::background::Job;
 #[cfg(windows)]
 use naparnik_core::tool::ToolContext;
-use naparnik_core::tool::activity::Activity;
 use naparnik_core::winpath::resolve_windows_command;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessSession;
@@ -47,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use super::output::OutputBuffer;
 #[cfg(windows)]
 pub(super) use super::powershell::powershell_args;
-use super::{git_env, go_env};
+use super::{Activity, git_env, go_env};
 
 #[cfg(windows)]
 mod survivor;

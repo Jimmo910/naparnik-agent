@@ -1,12 +1,48 @@
 //! Parent PIDs from one process snapshot, with a creation-time check for PID reuse.
 
 use std::collections::HashMap;
+use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetProcessTimes, OpenEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
+
+fn event_name(pid: u32) -> Option<Vec<u16>> {
+    let start = created(pid)?;
+    let name = format!("Local\\naparnik.command.v1.{pid}.{start}\0");
+    Some(name.encode_utf16().collect())
+}
+
+/// Each concurrent command holds its own handle to the same session-local event.
+/// The event exists until the last handle closes. Its signal state is unused.
+pub fn mark(pid: u32) -> io::Result<OwnedHandle> {
+    let name = event_name(pid).ok_or(io::ErrorKind::NotFound)?;
+    // SAFETY: default security and no inheritance, name is a live terminated string.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateEventW returned a new handle, closed once by OwnedHandle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Only open an existing event and immediately release our reference.
+pub fn active(pid: u32) -> bool {
+    let Some(name) = event_name(pid) else {
+        return false;
+    };
+    // SAFETY: name is a live terminated string. No handle inheritance or write rights.
+    let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: OpenEventW returned a new handle, closed once by OwnedHandle.
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    true
+}
 
 // The three kernel32 calls and PROCESSENTRY32W of tlhelp32.h. Keep the same
 // windows-sys feature set as the other process operations.
