@@ -22,7 +22,7 @@
 //! `/diff` runs the fixed read-only `git diff --stat` (no engine, no shell; sandboxed when the
 //! sandbox is active), hardened as described in [`super::diff`]; no permission table for it.
 
-use std::io::{self, IsTerminal as _, Write as _};
+use std::io::{self, IsTerminal as _};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -199,17 +199,15 @@ impl Terminal {
     /// [`Self::read_line`] that gives up with [`Read::Due`] at `due`; a line or Ctrl+C that
     /// came first wins.
     async fn read_until(&mut self, prompt: &str, due: Option<Instant>) -> io::Result<Read> {
-        {
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(prompt.as_bytes())?;
-            stdout.flush()?;
-        }
-        Ok(tokio::select! {
+        self.lines.show_prompt(prompt)?;
+        let read = tokio::select! {
             biased;
             line = self.lines.recv() => line.map_or(Read::Eof, Read::Line),
             () = self.interrupts.next() => Read::Interrupted,
             () = loops::sleep_until(due) => Read::Due,
-        })
+        };
+        self.lines.set_prompt(text::REPL_PROMPT);
+        Ok(read)
     }
 
     /// One input with `\` continuations; [`Typed::Due`] at `due` if nothing was typed by then.

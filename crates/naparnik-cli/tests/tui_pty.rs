@@ -361,6 +361,35 @@ fn the_end_of_a_paste_does_not_trust_the_project_in_the_line_dialogue() {
 
 #[test]
 #[ignore = "CI only, needs python3 with pyte"]
+fn line_feeds_at_a_question_a_message_and_a_command() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&p("/conversations")).respond(MockResponse::json(
+            200,
+            &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
+        )),
+    );
+    let reply = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Строка принята.")
+        .assistant_final("a1", "u1", "Строка принята.", &[], "stop", None);
+    server.expect_request(
+        Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
+            .json_body_contains(json!({"role": "user", "content": "Пример"}))
+            .respond(MockResponse::sse(reply.into_bytes())),
+    );
+    expect_status_budget(&server, 1);
+    sb.drive(&server, "line-lf");
+    server.verify();
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
 fn ctrl_c_interrupts_a_turn_after_ctrl_d_in_the_line_dialogue() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;

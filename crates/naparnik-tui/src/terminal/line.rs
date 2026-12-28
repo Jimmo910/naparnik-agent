@@ -6,15 +6,27 @@ use std::io::{self, IsTerminal as _, Write};
 use std::time::Instant;
 
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::events::Reader;
+use super::events::{Reader, Record};
 use crate::app::{ANSWER_DELAY, AppInput, PassContext};
 use crate::input::Pace;
 use crate::text;
+
+/// Raw terminals report LF as Ctrl+J. Classify it as Enter in the line dialogue.
+pub(super) fn line_ending(mut record: Record) -> Record {
+    if let Record::Event(Ok(Event::Key(key))) = &mut record
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('j' | 'J'))
+    {
+        key.code = KeyCode::Enter;
+        key.modifiers = KeyModifiers::NONE;
+    }
+    record
+}
 
 /// Keep the origin until the consumer knows whether this line would answer a question.
 #[derive(Debug)]
@@ -51,6 +63,7 @@ impl Editor {
         &mut self,
         input: AppInput,
         pass: PassContext,
+        prompt: &str,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
         let (key, at) = match input {
@@ -68,8 +81,9 @@ impl Editor {
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
-        if key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('j')) {
-            return self.enter(at, self.pace.together(at) || pass.text_at.is_some(), out);
+        if key.code == KeyCode::Enter {
+            let together = self.pace.together(at) || pass.text_at.is_some();
+            return self.enter(at, together, prompt, out);
         }
         self.hint = None;
         match key.code {
@@ -114,6 +128,7 @@ impl Editor {
         &mut self,
         at: Instant,
         together: bool,
+        prompt: &str,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
         writeln!(out, "\r")?;
@@ -128,12 +143,7 @@ impl Editor {
             && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
             writeln!(out, "{}\r", text::PASTE_RETRY)?;
-            write!(
-                out,
-                "{}{}",
-                text::LINE_PROMPT,
-                self.text.replace('\n', "\r\n")
-            )?;
+            write!(out, "{prompt}{}", self.text.replace('\n', "\r\n"))?;
             return Ok(None);
         }
         let field = std::mem::take(self);
@@ -165,9 +175,14 @@ impl Mode {
         Ok(guard)
     }
 
+    /// Restore keyboard input without waiting for the output stream.
+    pub fn restore_input() {
+        let _ = disable_raw_mode();
+    }
+
     /// Also used on a termination path which does not run destructors.
     pub fn restore() {
-        let _ = disable_raw_mode();
+        Self::restore_input();
         if io::stdout().is_terminal() {
             let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         }
@@ -194,14 +209,18 @@ fn echo() -> Box<dyn Write + Send> {
 pub async fn read(
     lines: &UnboundedSender<io::Result<Submission>>,
     interrupts: &UnboundedSender<()>,
+    mut prompts: tokio::sync::watch::Receiver<String>,
 ) -> io::Result<()> {
     let mut reader = Reader::new();
     let mut field = Editor::default();
     let mut out = echo();
-    while let Some(mut pass) = reader.next_pass().await {
-        reader.prepare_pass(&mut pass, true).await;
+    let mut prompt = prompts.borrow_and_update().clone();
+    while let Some(mut pass) = reader.next_line_pass().await {
+        if prompts.has_changed().unwrap_or(false) {
+            prompt.clone_from(&prompts.borrow_and_update());
+        }
         while let Some(input) = pass.next_input(&mut None)? {
-            match field.handle(input, pass.context, &mut out)? {
+            match field.handle(input, pass.context, &prompt, &mut out)? {
                 Some(Input::End) => return Ok(()),
                 Some(Input::Interrupt) => _ = interrupts.send(()),
                 Some(Input::Submit(line)) => {

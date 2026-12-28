@@ -24,6 +24,8 @@ pub(crate) struct PassContext {
 pub(super) struct PasteGuard {
     /// During a question the first isolated key can still be the end of a burst.
     dialog_burst: bool,
+    /// In a comment a trailing character can have its own line break.
+    comment_tail: bool,
     drawing_hint: bool,
     /// Only another isolated Enter on the same line may confirm the hint.
     pub(super) retry: Option<(String, Instant)>,
@@ -109,6 +111,10 @@ impl App {
         });
         let continuing = self.input.pace.continuing(at);
         let burst = self.key_read(at, fx);
+        let comment = self.approval.as_ref().is_some_and(|a| a.comment.is_some());
+        let comment_tail = comment && self.paste_guard.comment_tail;
+        self.paste_guard.comment_tail =
+            comment && burst && gap >= ANSWER_GAP && matches!(key.code, KeyCode::Char(_));
         self.paste_guard.dialog_burst = gap < ANSWER_GAP
             && self.dialog_open()
             && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab);
@@ -116,7 +122,9 @@ impl App {
             KeyCode::Tab => burst || pass.text_at.is_some(),
             KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
-            KeyCode::Enter => burst || pass.text_at.is_some() || self.input.pace.together(at),
+            KeyCode::Enter => {
+                burst || comment_tail || pass.text_at.is_some() || self.input.pace.together(at)
+            }
             _ => burst,
         };
         let before = self.input.text().len();

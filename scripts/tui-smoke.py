@@ -6,7 +6,7 @@ Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which st
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
-     "line-interrupt" | "field"}
+     "line-lf" | "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -33,6 +33,7 @@ Scenarios:
 - line-queue: lines typed while the answer streams and at the approval question wait for
   the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
+- line-lf: sendline-style writes and separate line feeds in the line dialogue.
 - line-interrupt: Ctrl+D ends input, then Ctrl+C interrupts the active turn.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
@@ -694,7 +695,7 @@ def paste_with_y(tui):
     check("в очереди: pasted line" not in tui.text(), "pasted message entered the queue")
     tui.pump(0.8)
     tui.enter()
-    tui.wait_for("мог быть концом вставки", 5)
+    tui.wait_for("Наберите ответ вручную", 5)
     tui.pump(0.8)
 
 
@@ -715,6 +716,48 @@ def line_trust(cfg):
         code = tui.wait_exit(10)
         check(code == 0, f"exit code {code}, expected 0")
         return {"screen": tui.text(), "exit_code": code}
+    except Failure:
+        tui.show("failure")
+        tui.kill()
+        raise
+
+
+def line_lf(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["env"]["TERM"] = "dumb"
+    tui = Tui(cfg, 120, 80)
+
+    def sendline(text, result):
+        hint = "Проверьте текст"
+        before = tui.text().count(hint)
+        tui.keys((text + "\n").encode())
+        tui.pump(0.6)
+        check(tui.status is None and result not in tui.text(), f"early result for {text!r}")
+        check(tui.text().count(hint) == before, "expected the LF in the draft")
+        tui.keys(b"\n")
+        check(tui.wait_until(lambda: tui.text().count(hint) > before, 5), "expected a hint")
+        tui.pump(0.7)
+        check(tui.status is None and result not in tui.text(), f"awaiting confirmation of {text!r}")
+        if text == "y":
+            check(tui.text().count("[q] Выйти: y") == 2, "expected the question with the draft")
+        tui.keys(b"\n")
+
+    try:
+        tui.wait_for("[q] Выйти", 20)
+        tui.pump(0.8)
+        sendline("y", "/help")
+        tui.wait_for("Наберите ответ вручную", 5)
+        tui.pump(0.8)
+        tui.type("n\n")
+        tui.wait_for("/help", 20)
+        sendline("Пример", "Строка принята.")
+        tui.wait_for("Строка принята.", 20)
+        tui.pump(1.0)
+        sendline("/quit", "Неизвестная команда")
+        code = tui.wait_exit(10)
+        check(code == 0, f"exit code {code}, expected 0")
+        check(not tui.raw_mode(), "expected cooked mode after /quit")
+        return {"exit_code": code}
     except Failure:
         tui.show("failure")
         tui.kill()
@@ -845,7 +888,7 @@ def main():
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
-                 "line-interrupt": line_interrupt, "field": field}
+                 "line-lf": line_lf, "line-interrupt": line_interrupt, "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
     except Failure as e:

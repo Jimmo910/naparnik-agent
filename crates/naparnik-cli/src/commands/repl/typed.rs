@@ -3,7 +3,7 @@
 //! after it, and nothing typed for the model answers a question. Piped input is a script: its
 //! lines are read in order, by the questions too.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::time::Duration;
 
 use naparnik_core::config::PermissionMode;
@@ -14,6 +14,7 @@ use naparnik_core::queue::{MessageQueue, Queued, join};
 use naparnik_core::slash::{AgentsCommand, Command, Input, parse_input_with};
 use naparnik_tui::terminal::line::{self, Submission};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
 use super::{Read, Repl, Terminal, continue_line, now};
 use crate::status::StatusFacts;
@@ -39,6 +40,8 @@ pub(super) enum Typed {
 /// Lines of stdin, read on a thread ahead of the questions that consume them.
 pub(super) struct Lines {
     rx: UnboundedReceiver<io::Result<Submission>>,
+    /// Only a live terminal reader needs a prompt for redisplaying the draft.
+    prompt: Option<watch::Sender<String>>,
     pasted: bool,
     failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
@@ -46,10 +49,20 @@ pub(super) struct Lines {
     pub(super) drop_typeahead: bool,
 }
 
+impl Drop for Lines {
+    fn drop(&mut self) {
+        // The reader can still be waiting to echo characters on a busy terminal.
+        if self.prompt.is_some() && !self.rx.is_closed() {
+            line::Mode::restore_input();
+        }
+    }
+}
+
 impl Lines {
     pub(super) fn new(rx: UnboundedReceiver<io::Result<Submission>>, drop_typeahead: bool) -> Self {
         Self {
             rx,
+            prompt: None,
             pasted: false,
             failed: None,
             drop_typeahead,
@@ -61,9 +74,11 @@ impl Lines {
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         // On Windows check before the thread starts reading the pipe.
-        let lines = Self::new(rx, io::stdin().is_terminal());
+        let mut lines = Self::new(rx, io::stdin().is_terminal());
         if lines.drop_typeahead {
-            Self::interactive(tx, interrupts)?;
+            let (prompt, prompts) = watch::channel(text::REPL_PROMPT.to_owned());
+            Self::interactive(tx, interrupts, prompts)?;
+            lines.prompt = Some(prompt);
         } else {
             std::thread::spawn(move || super::read_lines(io::stdin().lock(), &tx));
         }
@@ -73,6 +88,7 @@ impl Lines {
     fn interactive(
         tx: UnboundedSender<io::Result<Submission>>,
         interrupts: &mut crate::signals::Interrupts,
+        prompts: watch::Receiver<String>,
     ) -> io::Result<()> {
         let mode = line::Mode::start()?;
         // Keep the renderer's usual line endings where stty is available.
@@ -86,7 +102,7 @@ impl Lines {
             let result = runtime.block_on(async {
                 tokio::select! {
                     () = tx.closed() => Ok(()),
-                    result = line::read(&tx, &keys) => result,
+                    result = line::read(&tx, &keys, prompts) => result,
                 }
             });
             // Restore signal handling before reporting the end of input or a read error.
@@ -96,6 +112,19 @@ impl Lines {
             }
         });
         Ok(())
+    }
+
+    pub(super) fn set_prompt(&self, prompt: &str) {
+        if let Some(current) = &self.prompt {
+            current.send_replace(prompt.to_owned());
+        }
+    }
+
+    pub(super) fn show_prompt(&self, prompt: &str) -> io::Result<()> {
+        self.set_prompt(prompt);
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(prompt.as_bytes())?;
+        stdout.flush()
     }
 
     /// A failed read acts like EOF, including while the engine is still answering.
@@ -154,7 +183,7 @@ impl Terminal {
                 return Ok(read);
             }
             self.paste_open = false;
-            eprintln!("{}", text::ANSWER_AFTER_TEXT);
+            eprintln!("{}", text::ANSWER_MANUALLY);
         }
     }
 

@@ -238,7 +238,13 @@ pub(crate) fn stty(args: &[&str]) -> Option<String> {
 }
 
 fn try_stty(run: impl FnMut(&str) -> Option<String>) -> Option<String> {
-    ["/bin/stty", "/usr/bin/stty"].into_iter().find_map(run)
+    [
+        "/bin/stty",
+        "/usr/bin/stty",
+        "/run/current-system/sw/bin/stty",
+    ]
+    .into_iter()
+    .find_map(run)
 }
 
 #[cfg(test)]
@@ -250,6 +256,9 @@ mod tests {
     #[test]
     fn terminal_settings_use_the_available_system_utility() {
         let output = try_stty(|path| (path == "/usr/bin/stty").then(|| "ok".into()));
+        assert_eq!(output.as_deref(), Some("ok"));
+        let output =
+            try_stty(|path| (path == "/run/current-system/sw/bin/stty").then(|| "ok".into()));
         assert_eq!(output.as_deref(), Some("ok"));
         assert!(try_stty(|_| None).is_none());
     }

@@ -5,9 +5,82 @@ fn line_input(editor: &mut Editor, mut batch: Pass) -> Option<Input> {
     let mut action = None;
     while let Some(key) = batch.next_input(&mut None).unwrap() {
         assert!(action.is_none());
-        action = editor.handle(key, batch.context, &mut Vec::new()).unwrap();
+        action = editor
+            .handle(key, batch.context, "> ", &mut Vec::new())
+            .unwrap();
     }
     action
+}
+
+fn lf() -> TermEvent {
+    TermEvent::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+}
+
+async fn line_pass(at: Instant, text: &str) -> Pass {
+    let mut codes = AltCodes::of_this_system();
+    let mut events = text.chars().map(|c| match c {
+        '\n' => lf(),
+        _ => key(KeyCode::Char(c)),
+    });
+    read_line_pass(
+        &mut codes,
+        || at,
+        async || events.next().map(|event| Record::Event(Ok(event))),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn lf_keeps_the_draft_and_a_separate_lf_confirms_like_enter() {
+    let at = Instant::now();
+    let later = at + Duration::from_millis(600);
+    for text in ["text", "y", "/quit"] {
+        let mut field = Editor::default();
+        let draft = format!("{text}\n");
+        assert!(line_input(&mut field, line_pass(at, &draft).await).is_none());
+        assert!(line_input(&mut field, line_pass(later, "\n").await).is_none());
+        let confirm = line_pass(later + crate::app::ANSWER_DELAY, "\n").await;
+        assert!(matches!(line_input(&mut field, confirm),
+            Some(Input::Submit(s)) if s.text == draft && s.pasted));
+
+        let mut time = at;
+        for c in text.chars() {
+            assert!(line_input(&mut field, line_pass(time, &c.to_string()).await).is_none());
+            time += Duration::from_millis(60);
+        }
+        assert!(
+            matches!(line_input(&mut field, line_pass(time, "\n").await),
+            Some(Input::Submit(s)) if s.text == text && !s.pasted)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lone_lf_waits_for_a_continuation_only_in_the_line_dialogue() {
+    let at = Instant::now();
+    let mut codes = AltCodes::of_this_system();
+    let mut events = [lf(), key(KeyCode::Char('x')), lf()].into_iter();
+    let mut batch = read_line_pass(
+        &mut codes,
+        || at,
+        async || {
+            if events.len() == 2 {
+                tokio::task::yield_now().await;
+            }
+            events.next().map(|event| Record::Event(Ok(event)))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.context.text_at, Some(at));
+    for expected in [KeyCode::Enter, KeyCode::Char('x'), KeyCode::Enter] {
+        assert!(matches!(batch.next_input(&mut None).unwrap(),
+            Some(AppInput::Key(k, _)) if k.code == expected && k.modifiers.is_empty()));
+    }
+    let mut tui = app();
+    assert!(apply(&mut tui, pass(at, [lf()])).is_empty());
+    assert_eq!(tui.input.text(), "\n");
 }
 
 #[test]
@@ -140,11 +213,15 @@ fn short_choices_keep_their_origin_and_the_hint_redisplays_the_draft() {
     let input = batch.next_input(&mut None).unwrap().unwrap();
     assert!(
         editor
-            .handle(input, batch.context, &mut output)
+            .handle(input, batch.context, "Answer? ", &mut output)
             .unwrap()
             .is_none()
     );
-    assert!(String::from_utf8(output).unwrap().ends_with("> hello"));
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .ends_with("Answer? hello")
+    );
 }
 
 #[test]

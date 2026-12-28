@@ -215,7 +215,8 @@ fn line_dialog_keeps_a_paste_together_until_a_separate_enter() {
                 let mut read = |mut batch: Pass| {
                     let mut actions = Vec::new();
                     while let Some(key) = batch.next_input(&mut None).unwrap() {
-                        if let Some(action) = field.handle(key, batch.context, &mut output).unwrap()
+                        if let Some(action) =
+                            field.handle(key, batch.context, "> ", &mut output).unwrap()
                         {
                             actions.push(action);
                         }
@@ -254,7 +255,9 @@ fn line_dialog_distinguishes_fast_typing_and_a_marked_paste() {
         let mut press = |event, time| {
             let mut batch = pass(time, [event]);
             let input = batch.next_input(&mut None).unwrap().unwrap();
-            field.handle(input, batch.context, &mut Vec::new()).unwrap()
+            field
+                .handle(input, batch.context, "> ", &mut Vec::new())
+                .unwrap()
         };
         let gap = Duration::from_millis(60);
         for event in keys(line) {
@@ -301,7 +304,9 @@ fn the_line_dialog_counts_from_the_first_hint_and_clears_on_interrupt() {
         time += Duration::from_millis(gap);
         let mut batch = pass(time, [event]);
         let input = batch.next_input(&mut None).unwrap().unwrap();
-        field.handle(input, batch.context, &mut Vec::new()).unwrap()
+        field
+            .handle(input, batch.context, "> ", &mut Vec::new())
+            .unwrap()
     };
     for event in keys("!x") {
         assert!(read(event, 10).is_none());

@@ -95,6 +95,32 @@ fn holding_backspace_in_a_comment_deletes_one_character_per_press() {
 }
 
 #[test]
+fn a_comment_keeps_the_line_break_after_a_delayed_last_character() {
+    for ms in [60, 500, 600] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+        let stall = Duration::from_millis(ms);
+        send(&mut tui, at, KeyCode::Char('a'));
+        send(&mut tui, at + EARLY, KeyCode::Char('b'));
+        send(&mut tui, at + stall, KeyCode::Char('c'));
+        let end = at + stall * 2;
+        send(&mut tui, end, KeyCode::Enter);
+        assert!(tui.handle(AppInput::Tick(end + LATE)).is_empty());
+        let prompt = tui.approval.as_ref().unwrap();
+        assert_eq!(prompt.comment.as_deref(), Some("abc\n"));
+        send(&mut tui, end + ANSWER_DELAY, KeyCode::Enter);
+        assert!(matches!(
+            &tui.handle(AppInput::Tick(end + ANSWER_DELAY + LATE))[..],
+            [AppEffect::SendOp(Op::Approval {
+                decision: Decision::Deny { .. },
+                ..
+            })]
+        ));
+    }
+}
+
+#[test]
 fn early_tick_preserves_one_parent_allow() {
     parent_choice('y', Decision::Allow);
 }

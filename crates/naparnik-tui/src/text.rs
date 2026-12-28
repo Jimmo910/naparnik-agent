@@ -269,7 +269,6 @@ pub(crate) const COMMAND_RETRY: &str =
     "Проверьте команду. Подождите полсекунды и нажмите Enter ещё раз.";
 pub(crate) const MESSAGE_RETRY: &str =
     "Проверьте сообщение. Подождите полсекунды и нажмите Enter ещё раз.";
-pub(crate) const LINE_PROMPT: &str = "> ";
 pub(crate) const PASTE_RETRY: &str =
     "Проверьте текст. Подождите полсекунды и нажмите Enter ещё раз. Ctrl+U очистит строку.";
 
