@@ -221,7 +221,9 @@ impl App {
         }
         let shown = approval.shown_at.get().unwrap_or(at);
         approval.shown_at.set(Some(shown));
-        if at.saturating_duration_since(shown) < ANSWER_DELAY {
+        if at.saturating_duration_since(shown) < ANSWER_DELAY
+            && (!burst || approval.comment.is_some())
+        {
             return;
         }
         if burst {

@@ -79,26 +79,24 @@ fn unix_path(text: &str) -> bool {
         return false;
     };
     let path = rest.replace(r"\ ", "");
-    let mut parts = path.split(' ');
-    let Some(first) = parts.next() else {
-        return false;
-    };
+    let first = path.split(' ').next().unwrap_or_default();
+    first.contains(['/', '.']) && single_path(&path)
+}
+
+/// An unquoted path may contain spaces. Reject a second path or a request
+/// that names both an input and an output file.
+fn single_path(path: &str) -> bool {
     if path.starts_with(char::is_whitespace)
-        || parts.any(absolute)
-        || text.contains('"')
-        || text.chars().any(char::is_control)
+        || path.split(' ').skip(1).any(absolute)
+        || path.contains('"')
+        || path.chars().any(char::is_control)
     {
         return false;
     }
-    // Do not combine an input filename and a request mentioning another file.
-    let name = path.rsplit('/').next().unwrap_or_default();
-    if let Some((start, rest)) = name.split_once(' ')
-        && start.contains('.')
-        && rest.contains('.')
-    {
-        return false;
-    }
-    first.contains(['/', '.'])
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    !name
+        .split_once(' ')
+        .is_some_and(|(start, rest)| start.contains('.') && rest.contains('.'))
 }
 
 /// Use the active command catalog, including project commands, skills and server prompts.
@@ -128,12 +126,10 @@ pub fn dropped(text: &str) -> Option<&str> {
     if !absolute(path) || !supported(path) || path.contains('"') {
         return None;
     }
-    // Only one shell word. Never infer a file from the beginning and end of a sentence.
     if raw == path {
-        if path.replace(r"\ ", "").contains(char::is_whitespace) {
-            return None;
-        }
-    } else if raw.starts_with('\'') && path.contains('\'') {
+        return single_path(&path.replace(r"\ ", "")).then_some(path);
+    }
+    if raw.starts_with('\'') && path.contains('\'') {
         return None;
     }
     Some(path)
@@ -157,6 +153,15 @@ mod tests {
         }
         let escaped = r"~/my\ shot.png";
         assert_eq!(dropped(escaped), Some(escaped));
+        for path in [
+            r"C:\my docs\scan 1.pdf",
+            r"\\disk.invalid\docs\my scan.pdf",
+            "C:/my docs/scan 1.pdf",
+            "~/my docs/scan 1.pdf",
+        ] {
+            assert_eq!(dropped(path), Some(path));
+            assert_eq!(dropped(&format!("\"{path}\" ")), Some(path));
+        }
         for file in [
             "/d/a.png",
             "/d/a b.png",
@@ -177,6 +182,10 @@ mod tests {
             "/d/in.csv сделай out.xlsx",
             "~/in.csv сделай out.xlsx",
             r"C:\data\in.csv преобразуй в out.xlsx",
+            r"C:\data\a.png C:\data\b.png",
+            r"C:\data\a.png /d/b.png",
+            r#""C:\a.png" "C:\b.pdf""#,
+            r"~/a.pdf !echo test.pdf",
             "~/one.png ~/two.png",
             "'~/one.png' '~/two.png'",
             "~/a.png\n",

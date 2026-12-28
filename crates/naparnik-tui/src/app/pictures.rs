@@ -41,6 +41,10 @@ impl std::fmt::Debug for Files {
 }
 
 impl Files {
+    pub(super) fn inspecting(&self) -> bool {
+        self.pending_paste.is_some()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.waiting || self.asking()
     }
@@ -128,19 +132,19 @@ impl App {
     /// With no paste markers, wait for Enter before inspecting the whole path.
     /// Only keys typed into an empty field can initiate this request.
     pub(super) fn path_enter(&mut self, line: &str, fx: &mut Vec<AppEffect>) -> bool {
-        if !files::bare_path(line, &self.workmate.catalog) {
-            return false;
-        }
         if self.files.kept_path.as_deref() == Some(line) {
             return false;
         }
         if self.input.direct_path && self.between_turns() && self.offer_candidate(line) {
             self.input.clear();
             self.inspect_paste(line, fx);
-        } else {
-            self.note(files::text::PATH_HINT, self.theme.warning(), fx);
+            return true;
         }
-        true
+        if files::bare_path(line, &self.workmate.catalog) {
+            self.note(files::text::PATH_HINT, self.theme.warning(), fx);
+            return true;
+        }
+        false
     }
 
     fn can_offer(&self) -> bool {

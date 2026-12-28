@@ -27,7 +27,8 @@ fn live_response_reflows_and_normal_exit_restores_the_console() {
     let server = MockServer::start();
     let gate = Arc::new(Notify::new());
     expect_stream(&server, Arc::clone(&gate));
-    passes(tmp.path(), &server.url(), &gate, &json!({}));
+    let scenario = json!({"offer": "Прикрепить файл my scan.pdf к вопросу?"});
+    passes(tmp.path(), &server.url(), &gate, &scenario);
     server.verify();
     let requests = server.received();
     let mut messages = requests

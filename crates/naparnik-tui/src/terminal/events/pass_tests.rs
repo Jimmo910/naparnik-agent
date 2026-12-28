@@ -8,6 +8,7 @@ use crate::app::{App, AppEffect, AppOptions, BURST_GAP};
 use crate::terminal::InputWork;
 
 mod pace;
+mod paste;
 
 fn app() -> App {
     App::new(AppOptions {

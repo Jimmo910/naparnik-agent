@@ -282,7 +282,12 @@ impl Repl {
     }
 
     fn path_hint(&self, input: &str) -> bool {
-        if !files::bare_path(input, &self.session.workmate) {
+        let path = if input.starts_with('/') {
+            files::bare_path(input, &self.session.workmate)
+        } else {
+            self.term.lines.drop_typeahead && files::dropped(input).is_some()
+        };
+        if !path {
             return false;
         }
         eprintln!("{}", files::text::PATH_HINT);

@@ -26,6 +26,8 @@ pub(super) struct PasteGuard {
     dialog_burst: bool,
     /// In a comment a trailing character can have its own line break.
     comment_tail: bool,
+    /// A line break in the draft can explain the next step without arming a retry.
+    line_hint: Option<&'static str>,
     drawing_hint: bool,
     /// Only another isolated Enter on the same line may confirm the hint.
     pub(super) retry: Option<(String, Instant)>,
@@ -61,6 +63,7 @@ impl App {
         at: Option<Instant>,
         fx: &mut Vec<AppEffect>,
     ) {
+        self.paste_guard.line_hint = None;
         self.paste_guard.retry = None;
         if let Some(at) = at {
             self.last_key = Some(at);
@@ -99,6 +102,17 @@ impl App {
         pass: PassContext,
         fx: &mut Vec<AppEffect>,
     ) {
+        self.paste_guard.line_hint = None;
+        // A separate Enter waits for the offer. Further text still extends the draft.
+        if self.files.inspecting()
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && pass.text_at.is_none()
+            && !self.dialog_open()
+            && !self.in_key_burst(at)
+        {
+            return;
+        }
         self.flush_paste();
         if self.last_key.is_none() {
             self.input.pace.break_run();
@@ -163,6 +177,10 @@ impl App {
     ) -> bool {
         use naparnik_core::slash::Command;
 
+        if burst && key.code == KeyCode::Enter && key.modifiers.is_empty() && !self.input.is_empty()
+        {
+            self.paste_guard.line_hint = Some(text::JOINED_ENTER);
+        }
         if burst || !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Enter | KeyCode::Tab)
         {
             self.paste_guard.retry = None;
@@ -252,6 +270,16 @@ impl App {
                     fx.push(AppEffect::SendOp(Op::Interrupt));
                 }
             }
+        }
+    }
+
+    pub(super) fn field_hint(&self) -> Option<&'static str> {
+        if self.quit_armed() {
+            Some(text::STATUS_QUIT_HINT)
+        } else if self.dialog_open() {
+            None
+        } else {
+            self.paste_guard.line_hint
         }
     }
 

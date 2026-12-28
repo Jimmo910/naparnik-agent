@@ -585,11 +585,19 @@ mod tests {
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
         let message = "~/in.csv сделай out.xlsx";
         let command = "/my-command docs/spec.pdf";
-        for path in ["/folder/a.pdf", "/folder/image.bmp"] {
+        for path in [
+            "/folder/a.pdf",
+            "/folder/image.bmp",
+            r"C:\docs\my scan.pdf",
+            r#""D:\my docs\scan.pdf""#,
+            "'/docs/my scan.pdf'",
+            r"/docs/my\ scan.pdf",
+            "~/one.pdf",
+        ] {
             assert!(repl.file_input(path).await?);
             repl.typed_in_turn(path)?;
         }
-        for line in [message, command, "~/one.pdf"] {
+        for line in [message, command, "see ~/one.pdf"] {
             assert!(!repl.file_input(line).await?);
             repl.typed_in_turn(line)?;
         }
@@ -598,9 +606,13 @@ mod tests {
             [
                 Queued::Message(message.into()),
                 Queued::Command(command.into()),
-                Queued::Message("~/one.pdf".into()),
+                Queued::Message("see ~/one.pdf".into()),
             ]
         );
+        repl.term = terminal(false);
+        for path in [r"C:\docs\my scan.pdf", "'/docs/my scan.pdf'", "~/one.pdf"] {
+            assert!(!repl.file_input(path).await?);
+        }
         repl.session.close().await;
         repl.retention.finish().await;
         repl.watch.finish().await;
