@@ -13,6 +13,7 @@ use naparnik_api::{ToolCall, ToolStatus};
 use serde_json::Value;
 
 use super::{QuestionKey, Run, State, Stop, ToolQuestion, TurnStats};
+use crate::config::PermissionMode;
 use crate::onec::support::LockedObject;
 use crate::permissions::PolicyDecision;
 use crate::protocol::{AgentQuestion, ApprovalKind, Decision, Event, Risk, ToolKind};
@@ -37,6 +38,32 @@ struct Asked<'a> {
     locked: &'a [LockedObject],
     /// The tool wants a question about this very call ([`Tool::must_ask`]).
     must_ask: bool,
+}
+
+/// An explicit read rule can ask the same question in two modes for this call.
+#[derive(PartialEq)]
+struct ReadRule {
+    reason: String,
+    paths: Vec<PathAccess>,
+}
+
+impl Asked<'_> {
+    fn read_rule(&self, decision: &PolicyDecision) -> Option<ReadRule> {
+        let PolicyDecision::Ask {
+            reason: Some(reason),
+            reads_outside,
+        } = decision
+        else {
+            return None;
+        };
+        let read = self.risk == Risk::ReadOnly && !self.paths.is_empty();
+        (read && !self.must_ask && self.locked.is_empty() && reads_outside.is_empty()).then(|| {
+            ReadRule {
+                reason: reason.clone(),
+                paths: self.paths.to_vec(),
+            }
+        })
+    }
 }
 
 /// The decision of the policy with the tool's own question ([`Tool::must_ask`]) added.
@@ -94,7 +121,7 @@ impl State {
             self.reject(&call.id, refusal, stats);
             return Ok(None);
         }
-        self.decide_effect(call, tool, args, ctx, stats).await
+        self.decide_effect(call, tool, args, ctx, stats, None).await
     }
 
     /// Decides about what the call would do now, with the questions it needs; `Some` if it may run.
@@ -105,6 +132,7 @@ impl State {
         args: Value,
         ctx: &ToolContext,
         stats: &mut TurnStats,
+        approved: Option<&ReadRule>,
     ) -> Result<Option<Run>, Stop> {
         let risk = tool.risk(&args, ctx);
         let summary = tool.summary(&args, ctx);
@@ -138,6 +166,12 @@ impl State {
             locked: &locked,
             must_ask,
         };
+        let read_rule = if writes || unsandboxed {
+            None
+        } else {
+            asked.read_rule(&decision)
+        };
+        let same_rule = approved.is_some() && approved == read_rule.as_ref();
         let allowed = match (decision, escalation) {
             // A refusal of the policy stands; the mode and `allow` rules never cover a run
             // without the sandbox: it is asked about, without "allow always", unless
@@ -155,6 +189,7 @@ impl State {
             }
             (_, Some(why)) => self.ask_unsandboxed(&asked, &why, stats).await?,
             (PolicyDecision::Allow, None) => true,
+            (PolicyDecision::Ask { .. }, None) if mode == PermissionMode::Plan && same_rule => true,
             (PolicyDecision::Ask { .. }, None) if self.config.non_interactive => {
                 self.reject(&call.id, Note::NonInteractive.texts(), stats);
                 false
@@ -180,6 +215,7 @@ impl State {
                 parent,
                 check_mode: !concurrent || (skips && !paths.is_empty()),
                 has_paths: !paths.is_empty(),
+                read_rule,
             }),
             edit: (risk == Risk::Edit).then_some(Edit {
                 targets,

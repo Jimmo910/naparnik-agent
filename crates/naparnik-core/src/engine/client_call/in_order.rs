@@ -34,6 +34,7 @@ pub(in crate::engine) struct CheckedCall {
     pub(super) parent: Option<AgentApproval>,
     pub(super) check_mode: bool,
     pub(super) has_paths: bool,
+    pub(super) read_rule: Option<super::ReadRule>,
 }
 
 impl CheckedCall {
@@ -112,9 +113,14 @@ impl State {
                 {
                     break;
                 }
-                let CheckedCall { call, tool, .. } = *run.checked;
+                let CheckedCall {
+                    call,
+                    tool,
+                    read_rule,
+                    ..
+                } = *run.checked;
                 next = self
-                    .decide_effect(&call, tool, run.args, ctx, stats)
+                    .decide_effect(&call, tool, run.args, ctx, stats, read_rule.as_ref())
                     .await?;
             }
         }

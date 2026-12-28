@@ -142,6 +142,44 @@ async fn plan_applies_to_a_waiting_read_with_consent() {
 }
 
 #[tokio::test]
+async fn plan_checks_an_approved_read_and_keeps_the_answer_to_the_same_rule() {
+    let options = Options {
+        rules: held(),
+        ..Options::default()
+    };
+    let outside = call("r1", "read_file", &json!({"path": "../outside.txt"}));
+    let inside = call("r2", "read_file", &json!({"path": "src/a.rs"}));
+    let replies = vec![calls(vec![outside, inside]), say("Готово.")];
+    let mut session = Session::start(one_runner(replies), &options);
+    let first = session.asked(Decision::Allow).await;
+    assert!(first.summary.ends_with("outside.txt"), "{}", first.summary);
+    let events = session
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Some(Event::ApprovalRequested {
+        request_id,
+        summary,
+        ..
+    }) = events.last()
+    else {
+        unreachable!()
+    };
+    assert!(summary.ends_with("a.rs"), "{summary}");
+    session.op(Op::SetMode {
+        mode: PermissionMode::Plan,
+    });
+    session.op(Op::Approval {
+        request_id: *request_id,
+        decision: Decision::Allow,
+    });
+    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(
+        statuses(&session, 0),
+        [ToolStatus::Rejected, ToolStatus::Ok]
+    );
+}
+
+#[tokio::test]
 async fn ask_mode_applies_to_a_waiting_read_and_server_call() {
     let read = call("r1", "read_file", &json!({"path": "../outside.txt"}));
     let server = call("s1", "mcp__web__fetch", &json!({}));
@@ -391,6 +429,7 @@ async fn plan_is_stronger_than_the_consent() {
             decision: Decision::Allow,
         });
         assert_eq!(questions(&session.turn().await), 0, "{modes:?}");
+        assert_eq!(statuses(&session, 1), [ToolStatus::Ok], "{modes:?}");
         assert_eq!(statuses(&session, 2), [status], "{modes:?}");
     }
 }

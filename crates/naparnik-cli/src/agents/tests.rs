@@ -809,14 +809,15 @@ async fn a_question_of_an_agent_goes_to_the_user_and_a_new_mode_to_the_agent() {
         request_id: *request_id,
         decision: Decision::Allow,
     });
-    // In plan mode the third read is denied without a question.
+    // Plan applies both to the pending read and to the next one.
     let events = session.turn().await;
     assert_eq!(questions(&events), 0, "{events:?}");
     let status = |n: usize| session.fake.results("task-1", n)[0].status;
     assert_eq!(text_of(&session.fake.results("task-1", 0)[0]), "не туда");
+    assert_eq!([status(0), status(1), status(2)], [ToolStatus::Rejected; 3]);
     assert_eq!(
-        [status(0), status(1), status(2)],
-        [ToolStatus::Rejected, ToolStatus::Ok, ToolStatus::Rejected]
+        text_of(&session.fake.results("task-1", 1)[0]),
+        text_of(&session.fake.results("task-1", 2)[0])
     );
 }
 
