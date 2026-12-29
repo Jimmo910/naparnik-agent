@@ -18,7 +18,7 @@ use crate::{proxy, text};
 pub struct Context {
     /// The startup decision, independent of all configuration layers.
     pub(crate) child_command: bool,
-    pub(crate) marker_warning: Arc<std::sync::Once>,
+    pub(crate) marker_warning: Arc<naparnik_core::sandbox::MarkerWarning>,
     pub dirs: Dirs,
     pub config: LoadedConfig,
     /// The working directory of the run (`--cwd` or the current one), absolute.
@@ -70,7 +70,7 @@ impl Context {
             _copy: None,
             copy_roots: None,
             child_command: false,
-            marker_warning: Arc::new(std::sync::Once::new()),
+            marker_warning: Arc::default(),
             key_reads: Default::default(),
         })
     }

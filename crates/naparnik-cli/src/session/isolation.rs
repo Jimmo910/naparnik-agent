@@ -15,7 +15,7 @@ pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
     let key = ctx.dirs.default_key_file();
     let mut protected = vec![ctx.dirs.config.clone()];
     #[cfg(target_os = "macos")]
-    protected.push(naparnik_tools::command::Activity::directory());
+    protected.extend(naparnik_tools::command::Activity::directory());
     if let Ok((target, staging)) = key_file_paths(&key) {
         if target != key {
             protected.push(target);
@@ -147,7 +147,7 @@ mod tests {
         assert!(
             policy
                 .read_deny
-                .contains(&naparnik_tools::command::Activity::directory())
+                .contains(&naparnik_tools::command::Activity::directory().unwrap())
         );
     }
 

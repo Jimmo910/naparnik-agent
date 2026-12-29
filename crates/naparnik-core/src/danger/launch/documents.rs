@@ -1,63 +1,131 @@
-//! Separate here-document data from the commands around it.
+//! Read one complete here-document together with the surrounding commands.
 
-use super::super::{Parser, ends_word};
-use super::{SHELLS, Word, in_arguments, launches, normalize, parse, program};
+use super::super::{Command, Parser};
+use super::{Bindings, SHELLS, Script, Word, in_arguments, launches, parse, scan};
 
-/// Parse the command lines with ordinary input redirections. Check executable
-/// bodies separately, including expansions in unquoted text.
-pub(super) fn check(line: &str, depth: usize) -> Option<bool> {
-    let mut lines = line.split_inclusive('\n');
-    let mut commands = String::new();
-    while let Some(header) = lines.next() {
-        if !header.contains("<<") {
-            commands.push_str(header);
-            continue;
-        }
-        let mut chars: Vec<_> = header.chars().collect();
-        let (at, delimiter, tabs, quoted) = document(&chars, depth)?;
-        chars[at] = ' ';
-        if tabs {
-            chars[at + 2] = ' ';
-        }
-        let header: String = chars.into_iter().collect();
-        let script = parse(&header, depth).ok()?;
-        let programs = script
-            .pipelines
-            .iter()
-            .flatten()
-            .filter_map(|cmd| program(&cmd.words).map(|(exe, _)| normalize(&exe.raw)));
-        commands.push_str(&header);
-        let mut body = String::new();
-        loop {
-            let line = lines.next()?;
-            let text = if tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line
-            };
-            if text.trim_end_matches(['\r', '\n']) == delimiter {
-                break;
-            }
-            body.push_str(text);
-        }
-        if !quoted && expansions(&body, depth)? {
-            return Some(true);
-        }
-        for name in programs {
-            let runs = match name.as_str() {
-                "cat" | "tee" | "wc" | "grep" | "cd" => false,
-                shell if SHELLS.contains(&shell) => super::check(&body, depth + 1),
-                _ => in_arguments(&body),
-            };
-            if runs {
-                return Some(true);
-            }
-        }
+pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Option<bool> {
+    let chars: Vec<_> = line.chars().collect();
+    let mut parser = Parser {
+        chars: &chars,
+        pos: 0,
+    };
+    // The script parser stops at the first document, respecting quotes and comments.
+    parser.script(depth, false).err()?;
+    let before: String = chars[..parser.pos].iter().collect();
+    let rest: String = chars[parser.pos..].iter().collect();
+    let (marker, content) = rest.strip_prefix("<<")?.split_once('\n')?;
+    let (prefix, header) = split_header(&before);
+    if prefix.trim_end().ends_with(['|', '\\']) || header.trim_end().ends_with(['|', '&', '\\']) {
+        return None;
     }
-    Some(launches(&parse(&commands, depth).ok()?))
+    let prefix = parse(prefix, depth).ok()?;
+    let header = parse(header, depth).ok()?;
+    let [pipeline] = header.pipelines.as_slice() else {
+        return None;
+    };
+    let [command] = pipeline.as_slice() else {
+        return None;
+    };
+    let name = simple(command)?;
+    let (body, suffix, quoted) = body(marker, content)?;
+    let suffix = parse(suffix, depth).ok()?;
+    let mut bindings = inherited.clone();
+    if scan(&prefix, &mut bindings) || launches(&header, &bindings) {
+        return Some(true);
+    }
+    if !quoted && expansions(&body, depth, &bindings)? {
+        return Some(true);
+    }
+    if SHELLS.contains(&name) && suffix.pipelines.is_empty() {
+        return Some(super::check(&body, depth + 1, &bindings));
+    }
+    if name.starts_with("python") && suffix.pipelines.is_empty() && data_only(&prefix) {
+        return Some(in_arguments(&body));
+    }
+    if !matches!(name, "cat" | "tee" | "wc" | "grep" | "cd")
+        || !data_only(&prefix)
+        || !data_only(&suffix)
+    {
+        return None;
+    }
+    Some(launches(&suffix, &bindings))
 }
 
-fn expansions(body: &str, depth: usize) -> Option<bool> {
+fn split_header(before: &str) -> (&str, &str) {
+    let start = before.rfind(['\n', ';']).map_or(0, |i| i + 1);
+    let (prefix, header) = before.split_at(start);
+    if let Some((dir, _)) = header.split_once("&&")
+        && dir.trim_start().starts_with("cd ")
+    {
+        return before.split_at(start + dir.len() + 2);
+    }
+    (prefix, header)
+}
+
+fn simple(command: &Command) -> Option<&str> {
+    if !command.nested.is_empty()
+        || !command.here_strings.is_empty()
+        || command.words.iter().any(|w| !w.subs.is_empty())
+    {
+        return None;
+    }
+    Some(&command.words.first()?.raw)
+}
+
+fn data_only(script: &Script) -> bool {
+    script
+        .pipelines
+        .iter()
+        .flatten()
+        .all(|cmd| match simple(cmd) {
+            Some("cat" | "tee" | "wc" | "grep" | "cd") => true,
+            Some("git") => cmd.words.get(1).is_some_and(|w| w.text == "add"),
+            _ => false,
+        })
+}
+
+fn body<'a>(marker: &str, content: &'a str) -> Option<(String, &'a str, bool)> {
+    let tabs = marker.starts_with('-');
+    let marker = marker
+        .strip_prefix('-')
+        .unwrap_or(marker)
+        .trim_matches([' ', '\t']);
+    let delimiter = marker
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| marker.strip_prefix('"')?.strip_suffix('"'))
+        .unwrap_or(marker);
+    if delimiter.is_empty()
+        || !delimiter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let quoted = delimiter != marker;
+    let mut body = String::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+        let text = if tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if text == delimiter {
+            return Some((body, next, quoted));
+        }
+        if (!quoted && text.ends_with('\\')) || text.ends_with('\r') {
+            return None;
+        }
+        body.push_str(text);
+        body.push('\n');
+        rest = next;
+    }
+    None
+}
+
+fn expansions(body: &str, depth: usize, bindings: &Bindings<'_>) -> Option<bool> {
     let chars: Vec<_> = body.chars().collect();
     let mut parser = Parser {
         chars: &chars,
@@ -72,32 +140,5 @@ fn expansions(body: &str, depth: usize) -> Option<bool> {
             _ => parser.pos += 1,
         }
     }
-    Some(word.subs.iter().any(launches))
-}
-
-fn document(chars: &[char], depth: usize) -> Option<(usize, String, bool, bool)> {
-    let mut parser = Parser { chars, pos: 0 };
-    while let Some(c) = parser.peek() {
-        if c == '<' && parser.peek_at(1) == Some('<') {
-            let at = parser.pos;
-            let tabs = parser.peek_at(2) == Some('-');
-            parser.pos += if tabs { 3 } else { 2 };
-            while matches!(parser.peek(), Some(' ' | '\t')) {
-                parser.pos += 1;
-            }
-            let start = parser.pos;
-            let delimiter = parser.word(depth).ok()?.text;
-            let quoted = parser.pos - start > delimiter.chars().count();
-            return (!delimiter.is_empty()).then_some((at, delimiter, tabs, quoted));
-        }
-        if c == '#' {
-            break;
-        }
-        if ends_word(c) {
-            parser.pos += 1;
-        } else {
-            parser.word(depth).ok()?;
-        }
-    }
-    None
+    Some(word.subs.iter().any(|s| launches(s, bindings)))
 }

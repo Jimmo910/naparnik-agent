@@ -246,15 +246,19 @@ fn load(path: &Path) -> Result<Saved, ConsentError> {
     toml::from_str(&raw).map_err(|_| ConsentError::Damaged)
 }
 
-/// Take the locks in the same order for readers and writers. A withdrawal
-/// can proceed with the shared withdrawal lock alone if the first path is unusable.
-fn update_lock(dir: &Path, require_primary: bool) -> Result<(Option<File>, File), ConsentError> {
+/// Acquire in a fixed order. Reads and grants hold both locks. A withdrawal
+/// holds at least one and waits for each busy file.
+fn update_lock(dir: &Path, require_both: bool) -> Result<(File, Option<File>), ConsentError> {
     let primary = match lock(&dir.join(LOCK)) {
-        Ok(file) => Some(file),
-        Err(error) if require_primary || error == ConsentError::Locked => return Err(error),
-        Err(_) => None,
+        Ok(file) => file,
+        Err(error) if require_both || error == ConsentError::Locked => return Err(error),
+        Err(_) => return Ok((lock_file(&dir.join(RECOVERY), RECOVERY)?, None)),
     };
-    Ok((primary, lock_file(&dir.join(RECOVERY), RECOVERY)?))
+    match lock_file(&dir.join(RECOVERY), RECOVERY) {
+        Ok(file) => Ok((primary, Some(file))),
+        Err(error) if require_both || error == ConsentError::WithdrawalLocked => Err(error),
+        Err(_) => Ok((primary, None)),
+    }
 }
 
 fn lock(path: &Path) -> Result<File, ConsentError> {

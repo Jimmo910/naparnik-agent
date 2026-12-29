@@ -517,7 +517,7 @@ pub async fn start(
     config.support = Arc::clone(&support);
 
     let handle = Engine::spawn(client.clone(), registry, policy, config);
-    crate::mcp::follow_roots(&mcp, handle.policy.clone());
+    crate::mcp::follow_session(&mcp, ctx, &handle);
     Ok(Session {
         consent: consent::ConsentStatus::new(&handle, ctx, sandbox.is_isolating()),
         handle,

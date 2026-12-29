@@ -5,6 +5,13 @@ use std::collections::HashSet;
 use naparnik_core::config::SystemEnv;
 use naparnik_tools::command::Activity;
 
+pub(crate) fn report(warning: &naparnik_core::sandbox::MarkerWarning) {
+    use std::io::Write;
+    warning.report(Activity::warning(), |message| {
+        writeln!(std::io::stderr(), "{}: {message}", crate::text::WARNING).is_ok()
+    });
+}
+
 pub(crate) fn child_command() -> bool {
     #[cfg(windows)]
     if naparnik_winsandbox::restricted_by(naparnik_core::sandbox::windows::is_ours).unwrap_or(false)

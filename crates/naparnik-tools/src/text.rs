@@ -21,8 +21,21 @@ pub(crate) fn check_finished(head: &str) -> String {
 
 pub(crate) const CHECK_SPAWN_FAILED: &str = "exit code: нет - не удалось запустить проверку";
 
-pub(crate) const COMMAND_MARKER: &str = "Не удалось проверить метку дочерней команды. \
-    Перед загрузкой вложений перезапустите Напарник в новом терминале.";
+pub(crate) fn command_marker() -> String {
+    let message = "Напарник не смог поставить или проверить метку процесса.";
+    #[cfg(target_os = "macos")]
+    {
+        let uid = rustix::process::geteuid().as_raw();
+        format!(
+            "{message} Проверьте, что каталог /private/var/tmp/naparnik-{uid} \
+             принадлежит вам и права на него есть только у вас (0700)."
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        message.to_owned()
+    }
+}
 
 /// First line when a check's timeout fired.
 pub(crate) fn check_timed_out_line(secs: u64) -> String {

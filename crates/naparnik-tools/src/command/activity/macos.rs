@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{AtFlags, CWD, Mode, chmodat};
 use rustix::process::geteuid;
 
 pub(super) fn directory() -> PathBuf {
@@ -16,11 +17,24 @@ pub(super) fn directory() -> PathBuf {
 
 fn private(dir: &Path) -> io::Result<()> {
     let meta = dir.symlink_metadata()?;
-    if meta.is_dir() && meta.uid() == geteuid().as_raw() && meta.mode() & 0o777 == 0o700 {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::PermissionDenied.into())
+    if !meta.is_dir() || meta.uid() != geteuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
+    if meta.mode() & 0o777 != 0o700 {
+        chmodat(
+            CWD,
+            dir,
+            Mode::from_raw_mode(0o700),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        let checked = dir.symlink_metadata()?;
+        if (meta.dev(), meta.ino()) != (checked.dev(), checked.ino())
+            || checked.mode() & 0o777 != 0o700
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct Marker {
@@ -51,14 +65,18 @@ impl Drop for Marker {
     }
 }
 
-pub(super) fn mark(pid: u32) -> io::Result<Marker> {
-    let dir = directory();
-    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&dir)
+pub(super) fn prepare(dir: &Path) -> io::Result<()> {
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(dir)
         && error.kind() != io::ErrorKind::AlreadyExists
     {
         return Err(error);
     }
-    private(&dir)?;
+    private(dir)
+}
+
+pub(super) fn mark(pid: u32) -> io::Result<Marker> {
+    let dir = directory();
+    prepare(&dir)?;
     let suffix = RandomState::new().hash_one(pid);
     let path = dir.join(format!("{pid}-{suffix:016x}"));
     let socket = UnixDatagram::bind(&path)?;
@@ -70,11 +88,18 @@ pub(super) fn mark(pid: u32) -> io::Result<Marker> {
 }
 
 pub(super) fn active(pid: u32) -> bool {
-    let dir = directory();
-    if private(&dir).is_err() {
+    active_in(&directory(), pid, |dir| dir.read_dir())
+}
+
+fn active_in(dir: &Path, pid: u32, list: impl FnOnce(&Path) -> io::Result<fs::ReadDir>) -> bool {
+    if private(dir).is_err() {
         return false;
     }
-    let (Ok(entries), Ok(probe)) = (dir.read_dir(), UnixDatagram::unbound()) else {
+    let entries = match list(dir) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == io::ErrorKind::PermissionDenied,
+    };
+    let Ok(probe) = UnixDatagram::unbound() else {
         return false;
     };
     let prefix = format!("{pid}-");
@@ -86,4 +111,34 @@ pub(super) fn active(pid: u32) -> bool {
             && entry.file_type().is_ok_and(|kind| kind.is_socket())
             && probe.connect(entry.path()).is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn the_directory_is_private_for_both_creation_and_lookup() {
+        let root = tempfile::tempdir_in("/private/var/tmp").unwrap();
+        let dir = root.path().join("markers");
+        prepare(&dir).unwrap();
+        let _socket = UnixDatagram::bind(dir.join("23-live")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(active_in(&dir, 23, |p| p.read_dir()));
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        assert!(active_in(&dir, 23, |_| Err(
+            io::ErrorKind::PermissionDenied.into()
+        )));
+        assert!(!active_in(
+            &dir,
+            23,
+            |_| Err(io::ErrorKind::NotFound.into())
+        ));
+        let link = root.path().join("link");
+        symlink(&dir, &link).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare(&link).is_err());
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o755);
+    }
 }

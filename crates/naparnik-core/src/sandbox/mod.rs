@@ -26,6 +26,7 @@ pub mod git;
 pub mod git_config;
 pub mod listing;
 pub mod loader_env;
+mod marker;
 pub mod policy;
 pub mod scan_cache;
 pub mod seatbelt;
@@ -40,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
+pub use marker::MarkerWarning;
 pub use policy::{
     APPDATA_SECRETS, HIDDEN_ENV, HIDDEN_ENV_PREFIXES, HIDDEN_ENV_SUFFIXES, HOME_SECRETS,
     HOME_WRITE_DENY, LOCALAPPDATA_SECRETS, PROJECT_WRITE_DENY, PolicyInputs, SandboxPolicy,
@@ -493,7 +495,7 @@ pub struct CommandSandbox {
     /// The "unavailable, running without isolation" warning was given.
     warned: AtomicBool,
     /// Shared by all command launches in the session, including background tasks.
-    pub marker_warning: Arc<std::sync::Once>,
+    pub marker_warning: Arc<MarkerWarning>,
     /// [`CommandSandbox::close`] was called.
     closed: AtomicBool,
 }
@@ -519,7 +521,7 @@ impl CommandSandbox {
             policy: RwLock::new(Arc::new(policy)),
             changes: RwLock::new(()),
             warned: AtomicBool::new(false),
-            marker_warning: Arc::new(std::sync::Once::new()),
+            marker_warning: Arc::default(),
             closed: AtomicBool::new(false),
         }
     }

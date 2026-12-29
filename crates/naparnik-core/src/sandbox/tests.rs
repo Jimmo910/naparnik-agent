@@ -1222,7 +1222,7 @@ fn commands_read_what_the_sandbox_does_not_hide() {
         policy: RwLock::new(Arc::new(policy.clone())),
         changes: RwLock::new(()),
         warned: AtomicBool::new(false),
-        marker_warning: Arc::new(std::sync::Once::new()),
+        marker_warning: Arc::default(),
         closed: AtomicBool::new(false),
     };
     let bwrap: Arc<dyn SandboxBackend> = Arc::new(bwrap::BwrapBackend::find(None, &[]));
@@ -1274,7 +1274,7 @@ fn a_hidden_directory_is_not_there_for_a_command() {
             policy: RwLock::new(Arc::new(policy.clone())),
             changes: RwLock::new(()),
             warned: AtomicBool::new(false),
-            marker_warning: Arc::new(std::sync::Once::new()),
+            marker_warning: Arc::default(),
             closed: AtomicBool::new(false),
         };
         let on = sandbox(SandboxMode::Auto, &plain);

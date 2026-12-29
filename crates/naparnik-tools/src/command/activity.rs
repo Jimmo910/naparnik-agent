@@ -34,17 +34,19 @@ impl Activity {
     }
 
     fn for_command(marker: io::Result<platform::Marker>, ctx: &ToolContext) -> Self {
-        let once = ctx.sandbox.marker_warning.clone();
+        let warning = ctx.sandbox.marker_warning.clone();
         let events = ctx.events.clone();
         Self::watch(marker, move || {
-            if let Some(tx) = &events {
-                once.call_once(|| {
-                    let _ = tx.send(Event::Warning {
-                        message: crate::text::COMMAND_MARKER.to_owned(),
-                    });
-                });
-            }
+            warning.report(Self::warning(), |message| {
+                events
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(Event::Warning { message }).is_ok())
+            });
         })
+    }
+
+    pub fn warning() -> String {
+        crate::text::command_marker()
     }
 
     fn watch(
@@ -63,8 +65,10 @@ impl Activity {
 
     /// Included in the session's protected paths.
     #[cfg(target_os = "macos")]
-    pub fn directory() -> std::path::PathBuf {
-        platform::directory()
+    pub fn directory() -> Option<std::path::PathBuf> {
+        let dir = platform::directory();
+        platform::prepare(&dir).ok()?;
+        Some(dir)
     }
 
     pub fn error(&self) -> Option<&io::Error> {
@@ -162,6 +166,29 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_warning_is_delivered_to_the_session_once() {
+        let mut agent = ToolContext::new(".".into(), ".".into());
+        let (inner, mut progress) = tokio::sync::mpsc::unbounded_channel();
+        agent.events = Some(inner);
+        let warning = &agent.sandbox.marker_warning;
+        let (old, closed) = tokio::sync::mpsc::unbounded_channel();
+        warning.session(&old);
+        drop(closed);
+        let fail = || Activity::for_command(Err(io::ErrorKind::AddrInUse.into()), &agent);
+        drop(fail());
+        let (live, mut events) = tokio::sync::mpsc::unbounded_channel();
+        warning.session(&live);
+        drop(fail());
+        drop(fail());
+        let Event::Warning { message } = events.try_recv().unwrap() else {
+            panic!("expected a warning");
+        };
+        assert_eq!(message, Activity::warning());
+        assert!(events.try_recv().is_err());
+        assert!(progress.try_recv().is_err());
+    }
 
     #[test]
     fn concurrent_commands_share_one_marker_warning() {

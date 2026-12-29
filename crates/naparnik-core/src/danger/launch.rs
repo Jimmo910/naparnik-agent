@@ -1,14 +1,15 @@
 //! One-time approvals for launching Naparnik from a command.
 
-use std::collections::HashMap;
-
 use super::{
     Env, MAX_DEPTH, SHELLS, Script, Word, after, command_args, is_assignment, normalize, parse,
     program, shell_script, texts,
 };
 
+mod bindings;
 mod documents;
 mod wrappers;
+
+use bindings::Bindings;
 
 /// `env [-i] [-u NAME] [NAME=value…] [-S "command line"] command…`.
 pub(super) fn env_args(args: &[Word]) -> Env<'_> {
@@ -31,128 +32,132 @@ pub(super) fn env_args(args: &[Word]) -> Env<'_> {
 
 /// Whether a command launches Naparnik in a mode that requires confirmation.
 pub fn naparnik_launch(line: &str) -> bool {
-    check(line, 0)
+    check(line, 0, &Bindings::default())
 }
 
-fn check(line: &str, depth: usize) -> bool {
+fn check(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
     match parse(line, depth) {
-        Ok(script) => launches(&script),
+        Ok(script) => launches(&script, bindings),
         Err(_) if depth <= MAX_DEPTH && line.contains("<<") => {
-            documents::check(line, depth).unwrap_or_else(|| in_arguments(line))
+            documents::check(line, depth, bindings).unwrap_or_else(|| in_arguments(line))
         }
         Err(_) => in_arguments(line),
     }
 }
 
-#[derive(Default)]
-struct Bindings<'a> {
-    variables: HashMap<&'a str, &'a str>,
-    aliases: HashMap<&'a str, &'a str>,
+fn launches(script: &Script, inherited: &Bindings<'_>) -> bool {
+    scan(script, &mut inherited.clone())
 }
 
-fn launches(script: &Script) -> bool {
-    let mut bindings = Bindings::default();
-    script.pipelines.iter().flatten().any(|command| {
-        command.nested.iter().any(launches)
-            || command.words.iter().flat_map(|w| &w.subs).any(launches)
-            || invokes(bind(&command.words, &mut bindings), script.depth, &bindings)
+fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>) -> bool {
+    for pipeline in &script.pipelines {
+        for (i, command) in pipeline.iter().enumerate() {
+            let subs = command.words.iter().flat_map(|w| &w.subs);
+            if command
+                .nested
+                .iter()
+                .chain(subs)
+                .any(|s| launches(s, bindings))
+            {
+                return true;
+            }
+            let words = bindings.bind(&command.words);
+            if invokes(words, script.depth, bindings) {
+                return true;
+            }
+            if command
+                .here_strings
+                .iter()
+                .any(|s| in_arguments(s) || check(bindings.resolve(s), script.depth + 1, bindings))
+            {
+                return true;
+            }
+            if i > 0
+                && reads_script(words, bindings)
+                && pipeline[..i].iter().any(|input| launch_args(&input.words))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn reads_script(words: &[Word], bindings: &Bindings<'_>) -> bool {
+    program(words).is_some_and(|(exe, _)| {
+        let name = normalize(bindings.program(&exe.text));
+        super::is_interpreter(&name)
+            || matches!(
+                name.as_str(),
+                "iex" | "invoke-expression" | "pwsh" | "powershell"
+            )
     })
 }
 
-/// Keep literal assignments in script order. A PowerShell assignment can
-/// have a command on its right-hand side.
-fn bind<'a>(words: &'a [Word], bindings: &mut Bindings<'a>) -> &'a [Word] {
-    let Some((head, rest)) = words.split_first() else {
-        return words;
-    };
-    if let Some(key) = head.text.strip_prefix('$') {
-        if let Some((key, value)) = key.split_once('=') {
-            bindings.variables.insert(key, value);
-        } else if rest.first().is_some_and(|w| w.text == "=") {
-            if let Some(value) = rest.get(1) {
-                bindings.variables.insert(key, &value.raw);
-            }
-            return after(rest, 1);
-        }
-    }
-    let (declarations, target) = match head.text.as_str() {
-        "alias" => (rest, &mut bindings.aliases),
-        "export" | "local" | "set" => (rest, &mut bindings.variables),
-        _ => (words, &mut bindings.variables),
-    };
-    for word in declarations.iter().take_while(|w| is_assignment(&w.text)) {
-        if let Some((key, value)) = word.raw.split_once('=') {
-            target.insert(key, value);
-        }
-    }
-    words
+fn direct(exe: &Word, name: &str, text: &str, bindings: &Bindings<'_>) -> bool {
+    is_naparnik(name)
+        || is_naparnik(text)
+        || is_naparnik(&normalize(&exe.raw))
+        || bindings
+            .embedded_program(&exe.raw)
+            .is_some_and(|s| is_naparnik(&normalize(&s)))
 }
 
-fn resolve<'a>(word: &'a str, bindings: &Bindings<'a>) -> &'a str {
-    let key = word
-        .strip_prefix("${")
-        .and_then(|s| s.strip_suffix('}'))
-        .or_else(|| word.strip_prefix('$'))
-        .or_else(|| word.strip_prefix('%')?.strip_suffix('%'));
-    key.and_then(|key| bindings.variables.get(key).copied())
-        .unwrap_or(word)
-}
-
-fn environment(args: &[Word]) -> Result<&[Word], &str> {
-    match env_args(args) {
-        Env::Split(Some(line)) => Err(&line.text),
-        Env::Split(None) => Ok(&[]),
-        Env::Words(rest) => {
-            for option in &args[..args.len() - rest.len()] {
-                let arg = option.text.as_str();
-                if let Some(line) = arg
-                    .strip_prefix("-S")
-                    .or_else(|| arg.strip_prefix("--split-string="))
-                {
-                    return Err(line);
-                }
-            }
-            Ok(rest)
-        }
-    }
+fn command_options(args: &[Word]) -> bool {
+    args.iter()
+        .take_while(|w| w.text.starts_with('-'))
+        .all(|w| w.text == "--" || w.text[1..].chars().all(|c| matches!(c, 'p' | 'v' | 'V')))
 }
 
 fn invokes(mut words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    let original = words;
     while let Some((exe, args)) = program(words) {
-        let raw = bindings
-            .aliases
-            .get(exe.raw.as_str())
-            .copied()
-            .unwrap_or_else(|| resolve(&exe.raw, bindings));
+        let raw = bindings.program(&exe.raw);
         let name = normalize(raw);
-        if is_naparnik(&name) || is_naparnik(&normalize(&exe.text)) {
+        let text = normalize(&exe.text);
+        if direct(exe, &name, &text, bindings) {
             return needs_approval(args.iter().map(|w| w.text.as_str()));
         }
         if raw != exe.raw && raw.contains(char::is_whitespace) {
-            return check(raw, depth + 1);
+            let expanded = format!("{raw} {}", joined(args));
+            return launch_args(original) || check(&expanded, depth + 1, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             return is_naparnik(&normalize(value))
                 && needs_approval(args.iter().map(|w| w.text.as_str()));
         }
+        let name = if raw == exe.raw && raw.contains('\\') && !super::is_known(&name) {
+            &text
+        } else {
+            &name
+        };
         words = match name.as_str() {
-            "env" => match environment(args) {
+            "env" => match wrappers::environment(args) {
                 Ok(rest) => rest,
-                Err(line) => return check(resolve(line, bindings), depth + 1),
+                Err(line) => return launch_args(args) || check(&line, depth + 1, bindings),
             },
-            "command" => command_args(args).unwrap_or_default(),
+            "command" if command_options(args) => match command_args(args) {
+                Some(rest) => rest,
+                None => return false,
+            },
             "find" => return find_commands(args, depth, bindings),
             _ if SHELLS.contains(&name.as_str()) => {
-                return shell_script(&texts(args))
-                    .is_some_and(|line| check(resolve(line, bindings), depth + 1));
+                return shell_script(&texts(args)).map_or_else(
+                    || launch_args(args),
+                    |line| check(bindings.resolve(line), depth + 1, bindings),
+                );
             }
-            _ => match wrappers::command(&name, args) {
-                Some(rest) => rest,
-                None => return wrappers::script(&name, args, depth, bindings),
+            _ if wrappers::data(name, args) => return false,
+            _ => match wrappers::command(name, args) {
+                Some(rest) if !rest.is_empty() => rest,
+                _ => {
+                    return wrappers::script(name, args, depth, bindings)
+                        .unwrap_or_else(|| launch_args(original));
+                }
             },
         };
     }
-    false
+    launch_args(original)
 }
 
 fn find_commands(mut args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
@@ -177,8 +182,17 @@ fn find_commands(mut args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bo
 }
 
 fn launch_args(args: &[Word]) -> bool {
-    let words: Vec<_> = args.iter().map(|word| word.raw.as_str()).collect();
-    in_arguments(&words.join(" "))
+    in_arguments(&joined(args))
+        || args
+            .iter()
+            .any(|w| w.raw != w.text && in_arguments(&w.text))
+}
+
+fn joined(args: &[Word]) -> String {
+    args.iter()
+        .map(|w| w.raw.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn is_naparnik(name: &str) -> bool {
@@ -201,9 +215,17 @@ fn in_arguments(line: &str) -> bool {
         .split(|c: char| c.is_whitespace() || super::ends_word(c) || matches!(c, '\'' | '"' | '`'))
         .filter(|word| !word.is_empty());
     while let Some(word) = words.next() {
-        if is_naparnik(&normalize(word)) && needs_approval(words.clone()) {
+        if is_naparnik(&normalize(word))
+            && !matches!(
+                words.clone().next(),
+                Some("--version" | "--help" | "doctor")
+            )
+        {
             return true;
         }
     }
     false
 }
+
+#[cfg(test)]
+mod tests;

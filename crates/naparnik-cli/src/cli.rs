@@ -50,8 +50,8 @@ pub struct Cli {
     #[arg(skip)]
     pub(crate) child_command: bool,
 
-    #[arg(skip = Arc::new(std::sync::Once::new()))]
-    pub(crate) marker_warning: Arc<std::sync::Once>,
+    #[arg(skip)]
+    pub(crate) marker_warning: Arc<naparnik_core::sandbox::MarkerWarning>,
 
     // The key from the pipe of the restart (`keypipe.rs`); not an argument.
     #[arg(skip)]
