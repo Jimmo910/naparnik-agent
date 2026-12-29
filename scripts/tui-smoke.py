@@ -949,6 +949,114 @@ def line_interrupt(cfg):
         raise
 
 
+def line_continuation(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["args"] = ["--no-tui", "--trust-project"]
+    tui = Tui(cfg, 100, 60)
+    try:
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(">"), 20), "expected prompt")
+        tui.keys(b"\x1b[200~" + "Тест".encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Строка 2 ответа.", 20)
+        if cfg["scenario"] == "line-typing":
+            prefix, tail = "всег", "да"
+            tui.type(prefix)
+        else:
+            prefix, tail = "draft", "y"
+            tui.wait_for("Строка 22 ответа.", 20)
+            tui.keys(prefix.encode())
+            until = time.monotonic() + 8
+            while "[n] нет:" not in tui.text() and time.monotonic() < until:
+                os.write(tui.master, b"x")
+                prefix += "x"
+                tui.pump(0.01)
+        tui.wait_for("[n] нет:", 20)
+        tui.type(tail)
+        tui.enter(0.8)
+        tui.wait_for("Текст остался в черновике", 5)
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith("[n] нет:"), 5),
+              "expected an empty field for the answer")
+        tui.pump(0.8)
+        tui.keys(b"y")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("smoke-ok готов.", 20)
+        check(tui.wait_until(lambda: tui.text().replace("\n", "").rstrip().endswith("> " + prefix + tail), 10),
+              "expected the complete draft")
+        tui.keys(b"\x15\x04")
+        check(tui.wait_exit(10) == 0, "expected a normal exit")
+        return {"screen": tui.text()}
+    finally:
+        if tui.status is None:
+            tui.show("failure")
+            tui.kill()
+
+
+def line_command(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["args"] = ["--no-tui", "--trust-project", "--mode", "auto-edit"]
+    rewind = cfg["scenario"] == "line-rewind"
+    tui = Tui(cfg, 200, 120)
+    try:
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(">"), 20), "expected prompt")
+        tui.keys(b"\x1b[200~" + "Тест".encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Готовлю файлы." if rewind else "Часть 1 сло", 20)
+        command = "/rewind" if rewind else "/help"
+        tui.keys(b"\x1b[200~" + command.encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("в очереди: " + command, 5)
+        draft = "draft" * 100
+        tui.keys(draft.encode())
+        if rewind:
+            rewind_files(tui, cfg["cwd"])
+        else:
+            tui.wait_for("вывод увидит и модель.", 20)
+        expected = "> " + draft[:198] + "\n" + draft[198:398] + "\n" + draft[398:]
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(expected), 10),
+              "expected three draft rows after the command")
+        if not rewind:
+            raw = tui.raw.decode().replace("\r", "")
+            start = raw.index("Команды:\n")
+            end = raw.index("вывод увидит и модель.", start) + len("вывод увидит и модель.")
+            report = "\n".join(row.rstrip() for row in raw[start:end].splitlines())
+            check("\n" + report + "\n" + expected in tui.text(), "incomplete help report")
+        tui.keys(b"\x15\x04")
+        check(tui.wait_exit(10) == 0, "expected a normal exit")
+        return {"screen": tui.text()}
+    finally:
+        if tui.status is None:
+            tui.show("failure")
+            tui.kill()
+
+
+def rewind_files(tui, cwd):
+    number = "Номер (Enter - отмена):"
+    tui.wait_for(number, 20)
+    names = ["first.txt", "last.txt"]
+    for name in names:
+        path = os.path.join(cwd, name)
+        check(os.path.isfile(path), "missing " + name)
+        with open(path, "wb") as f:
+            f.write(b"updated")
+    # Confirm a fresh choice after the queued command.
+    for expected in ["Перед ответом пришла другая строка", "Что вернуть к месту"]:
+        tui.pump(0.8)
+        tui.keys(b"1")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for(expected, 5)
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(number), 5), "expected number")
+    tui.pump(0.8)
+    tui.keys(b"3")
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Вернуть и эти файлы", 5)
+    check("могут быть ваши правки" in tui.text(), "missing confirmation heading")
+    rows = tui.text().split("могут быть ваши правки")[-1].splitlines()
+    for name in names:
+        check("  " + name in rows, "missing file in confirmation: " + name)
+    check("draft" not in tui.text().split("Файлы готовы.")[-1], "draft at file question")
+    tui.enter(0.8)
+
+
 def line_draft(cfg):
     check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     cfg["args"] = ["--no-tui", "--trust-project"]
@@ -1009,6 +1117,7 @@ def line_queue(cfg):
         tui.type("только без тестов\r")
         tui.wait_for("в очереди: только без тестов", 5)
         tui.wait_for("Разрешить?", 20)
+        tui.pump(0.8)
         tui.type("и коротко ответь\r")
         tui.wait_for("в очереди: и коротко ответь", 5)
         paste_with_y(tui)
@@ -1132,6 +1241,8 @@ def main():
                  "line-lf": line_lf, "line-edit": line_edit, "line-missing": line_missing,
                  "line-interrupt": line_interrupt,
                  "line-stream": line_draft, "line-draft": line_draft, "line-permission": line_draft,
+                 "line-typing": line_continuation, "line-burst": line_continuation,
+                 "line-help": line_command, "line-rewind": line_command,
                  "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)

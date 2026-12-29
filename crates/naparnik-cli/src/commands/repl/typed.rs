@@ -53,6 +53,13 @@ pub(super) enum Typed {
 /// The two terminal streams share the editor. Redirected writes pass through.
 pub(super) struct Output<W>(W, Option<line::Prompt>);
 
+impl<W> Output<W> {
+    /// Startup and standalone commands run without an editor.
+    pub(super) fn plain(writer: W) -> Self {
+        Self(writer, None)
+    }
+}
+
 impl<W: io::Write> io::Write for Output<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
@@ -178,13 +185,17 @@ impl Lines {
         if let Some(current) = &self.prompt {
             return current.show(&prompt, question);
         }
-        let mut stdout = io::stdout().lock();
+        let mut stdout = self.output(io::stdout());
         stdout.write_all(prompt.as_bytes())?;
         stdout.flush()
     }
 
     pub(super) fn notice(&self, text: &str) -> io::Result<()> {
         writeln!(self.output(io::stderr()), "{text}")
+    }
+
+    pub(super) fn error(&self, why: impl std::fmt::Display) -> io::Result<()> {
+        self.notice(&format!("{}: {why}", text::ERROR))
     }
 
     pub(super) fn say(&self, text: &str) -> io::Result<()> {
@@ -465,7 +476,7 @@ impl Repl {
         Ok(true)
     }
 
-    fn mode_in_turn(&mut self, mode: Option<PermissionMode>) -> anyhow::Result<String> {
+    pub(super) fn mode_in_turn(&mut self, mode: Option<PermissionMode>) -> anyhow::Result<String> {
         let Some(mode) = mode else {
             return Ok(text::REPL_MODE_USAGE.to_owned());
         };
@@ -548,6 +559,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_warnings_go_to_the_dialogue_writer() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = crate::context::Context::fixture(
+            &tmp.path().canonicalize()?,
+            "https://example.invalid",
+            "fake-key-repl",
+        )?;
+        ctx.config.warnings = vec!["first".into(), "last".into()];
+        let mut out = Output(Vec::new(), Some(line::Prompt::default()));
+        ctx.write_warnings(&mut out)?;
+        let label = text::WARNING;
+        assert_eq!(out.0, format!("{label}: first\n{label}: last\n").as_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn flush_leaves_the_open_output_line_alone() -> io::Result<()> {
         let mut out = Output(Vec::new(), Some(line::Prompt::default()));
         io::Write::flush(&mut out)?;
@@ -621,7 +648,7 @@ mod tests {
             yolo: false,
         };
         let source = Source::New { journal: false };
-        let session = session::start(&ctx, setup, source, Mcp::Start).await?;
+        let session = session::start(&ctx, setup, source, Mcp::StartLine).await?;
         let term = terminal(true);
         Ok(Repl {
             trust: TrustCommand::new(&ctx),

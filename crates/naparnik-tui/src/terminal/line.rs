@@ -144,10 +144,7 @@ impl Editor {
                     && self.screen.erase_last(out, self.text.text())?;
                 self.text.delete_back();
                 self.after_delete(at);
-                self.dirty = !erased;
-                if erased && self.text.is_empty() {
-                    self.screen.reset();
-                }
+                self.dirty = !erased || self.text.is_empty();
             }
             KeyCode::Esc if self.text.is_empty() => self.escape = true,
             KeyCode::Tab => self.insert('\t', at, prompt, out)?,
@@ -376,26 +373,15 @@ pub async fn read(
     let mut terminal = echo();
     while let Some(mut pass) = reader.next_line_pass().await {
         let mut state = prompts.lock()?;
-        let (field, label, hidden) = state.input(pass.at);
-        let mut sink = io::sink();
-        let mut out: &mut dyn Write = if hidden { &mut sink } else { &mut terminal };
         while let Some(input) = pass.next_input(&mut None)? {
-            // An Enter still waiting for a continuation when the question
-            // appeared leaves the draft for the user to submit afterwards.
-            if hidden
-                && pass.context.text_at.is_none()
-                && matches!(&input, AppInput::Key(key, _) if key.code == KeyCode::Enter)
-            {
-                continue;
-            }
-            match field.handle(input, pass.context, label, &mut out)? {
+            match state.handle(input, pass.context, pass.at, &mut terminal)? {
                 Some(Input::End) => return Ok(()),
                 Some(Input::Interrupt) => _ = interrupts.send(()),
                 Some(Input::Suspend) => {
-                    out.flush()?;
+                    terminal.flush()?;
                     suspend()?;
-                    field.screen.refresh_size();
-                    field.dirty = true;
+                    state.field.screen.refresh_size();
+                    state.field.dirty = true;
                 }
                 Some(Input::Submit(line)) => {
                     if lines.send(Ok(line)).is_err() {
@@ -405,10 +391,10 @@ pub async fn read(
                 None => {}
             }
         }
-        field.render(label, &mut out)?;
-        out.flush()?;
-        if field.hint == Some(pass.at) {
-            field.hint = Some(super::now());
+        state.render(&mut terminal)?;
+        terminal.flush()?;
+        if state.field.hint == Some(pass.at) {
+            state.field.hint = Some(super::now());
         }
     }
     Ok(())

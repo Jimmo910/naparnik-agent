@@ -53,19 +53,23 @@ pub(super) async fn sleep_until(due: Option<Instant>) {
 impl Repl {
     pub(super) async fn loop_command(&mut self, command: LoopCommand) -> anyhow::Result<()> {
         match command {
-            LoopCommand::List => println!("{}", self.loops.list_text(now())),
+            LoopCommand::List => self.term.lines.say(&self.loops.list_text(now()))?,
             LoopCommand::Stop(target) => match self.loops.stop(target) {
-                Ok(stopped) => stopped.iter().for_each(|s| println!("{s}")),
-                Err(e) => println!("{e}"),
+                Ok(stopped) => {
+                    for stop in stopped {
+                        self.term.lines.say(&stop.to_string())?;
+                    }
+                }
+                Err(e) => self.term.lines.say(&e.to_string())?,
             },
-            LoopCommand::Invalid(e) => println!("{e}"),
+            LoopCommand::Invalid(e) => self.term.lines.say(&e.to_string())?,
             LoopCommand::Start { interval, task } => {
                 match self.loops.create(interval, &task, now()) {
                     Ok(number) => {
-                        println!("{}", created_text(number, interval));
+                        self.term.lines.say(&created_text(number, interval))?;
                         self.run_due().await?;
                     }
-                    Err(e) => println!("{e}"),
+                    Err(e) => self.term.lines.say(&e.to_string())?,
                 }
             }
         }
@@ -74,7 +78,9 @@ impl Repl {
 
     pub(super) async fn goal_command(&mut self, command: GoalCommand) -> anyhow::Result<()> {
         let starts = !command.at_once();
-        println!("{}", sanitize(&self.loops.goal_command(command, now())));
+        self.term
+            .lines
+            .say(&sanitize(&self.loops.goal_command(command, now())))?;
         if starts {
             self.run_due().await?;
         }
@@ -82,10 +88,11 @@ impl Repl {
     }
 
     /// The conversation of the goal is left.
-    pub(super) fn stop_goal(&mut self) {
+    pub(super) fn stop_goal(&mut self) -> std::io::Result<()> {
         if let Some(stopped) = self.loops.stop_goal() {
-            println!("{stopped}");
+            self.term.lines.say(&stopped.to_string())?;
         }
+        Ok(())
     }
 
     /// A turn that was no run ended: one that the user stopped ends the goal too.
@@ -129,7 +136,7 @@ impl Repl {
         };
         let outcome = match task {
             // A `.workmate` task is a message, like text (a self-paced loop wraps it too).
-            Input::Command(Command::Workmate(call)) => match self.workmate_message(&call).await {
+            Input::Command(Command::Workmate(call)) => match self.workmate_message(&call).await? {
                 Some(text) => self.run_turn(run.message_with(&text)).await?,
                 None => RunOutcome::Failed,
             },

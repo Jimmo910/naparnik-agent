@@ -7,16 +7,15 @@ use super::Repl;
 
 impl Repl {
     /// `None`: an unknown argument.
-    pub(super) async fn context(&self, view: Option<View>) {
-        match view {
-            Some(view) => println!(
-                "{}",
-                self.session
-                    .context
-                    .report(self.usage, view == View::All)
-                    .await
-            ),
-            None => println!("{CONTEXT_USAGE}"),
-        }
+    pub(super) async fn context(&self, view: Option<View>) -> std::io::Result<()> {
+        let Some(view) = view else {
+            return self.term.lines.say(CONTEXT_USAGE);
+        };
+        let report = self
+            .session
+            .context
+            .report(self.usage, view == View::All)
+            .await;
+        self.term.lines.say(&report)
     }
 }

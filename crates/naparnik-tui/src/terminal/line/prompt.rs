@@ -5,9 +5,13 @@ use std::io::{self, IsTerminal as _, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crossterm::event::{KeyCode, KeyModifiers};
 use naparnik_core::config::{EnvSource as _, SystemEnv};
 
-use super::{Editor, echo};
+use super::{ANSWER_DELAY, AppInput, Editor, Input, PassContext, echo, text};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Default)]
 pub struct Prompt(Arc<Mutex<State>>);
@@ -48,7 +52,50 @@ impl Prompt {
 pub(super) struct State {
     pub(super) field: Editor,
     label: String,
-    saved: Option<(Instant, Editor)>,
+    saved: Option<Saved>,
+}
+
+struct Saved {
+    draft: Editor,
+    shown: Instant,
+    quiet_since: Instant,
+    pending: bool,
+}
+
+impl Saved {
+    fn new(draft: Editor) -> Self {
+        let shown = super::super::now();
+        Self {
+            draft,
+            shown,
+            quiet_since: shown,
+            pending: false,
+        }
+    }
+
+    /// Keep a run of text with its editor, including separators read with it.
+    fn continues(&mut self, at: Instant, pass: PassContext, input: &AppInput) -> bool {
+        let text = match input {
+            AppInput::Paste(_) => true,
+            AppInput::Key(key, _) => match key.code {
+                KeyCode::Char(_) => {
+                    !key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::ALT)
+                }
+                KeyCode::Tab => true,
+                KeyCode::Enter => pass.text_at.is_some(),
+                _ => false,
+            },
+            _ => false,
+        };
+        if text {
+            self.pending = at.saturating_duration_since(self.quiet_since) < ANSWER_DELAY;
+            if self.pending {
+                self.quiet_since = self.quiet_since.max(at);
+            }
+        }
+        at <= self.shown || (text && self.pending)
+    }
 }
 
 impl State {
@@ -60,14 +107,37 @@ impl State {
         }
     }
 
-    /// A read can already be in flight while the prompt is being printed.
-    pub(super) fn input(&mut self, at: Instant) -> (&mut Editor, &str, bool) {
-        if let Some((shown, draft)) = &mut self.saved
-            && at <= *shown
-        {
-            return (draft, "", true);
+    pub(super) fn handle(
+        &mut self,
+        input: AppInput,
+        pass: PassContext,
+        at: Instant,
+        out: &mut impl Write,
+    ) -> io::Result<Option<Input>> {
+        if let Some(saved) = &mut self.saved {
+            let enter = pass.text_at.is_none()
+                && matches!(&input, AppInput::Key(k, _) if k.code == KeyCode::Enter);
+            if saved.continues(at, pass, &input) {
+                if enter {
+                    return Ok(None);
+                }
+                return saved.draft.handle(input, pass, "", &mut io::sink());
+            }
+            if enter && saved.pending {
+                if saved.draft.text.pace.together(at) {
+                    saved.quiet_since = at;
+                    return saved.draft.handle(input, pass, "", &mut io::sink());
+                }
+                saved.pending = false;
+                self.write_output(out, text::DRAFT_CONTINUED.as_bytes())?;
+                return Ok(None);
+            }
         }
-        (&mut self.field, &self.label, false)
+        self.field.handle(input, pass, &self.label, out)
+    }
+
+    pub(super) fn render(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.field.render(&self.label, out)
     }
 
     pub(super) fn write_output(&mut self, out: &mut impl Write, buf: &[u8]) -> io::Result<usize> {
@@ -94,15 +164,16 @@ impl State {
         out.write_all(label.as_bytes())?;
         self.field.screen.prompt(label);
         self.redraw(out)?;
-        self.saved = draft.map(|draft| (super::super::now(), draft));
+        self.saved = draft.map(Saved::new);
         Ok(())
     }
 
     pub(super) fn dismiss(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.field.screen.erase(out)?;
         self.label.clear();
-        if let Some((_, mut draft)) = self.saved.take() {
+        if let Some(Saved { mut draft, .. }) = self.saved.take() {
             std::mem::swap(&mut self.field.screen, &mut draft.screen);
+            draft.dirty = false;
             self.field = draft;
         }
         self.redraw(out)

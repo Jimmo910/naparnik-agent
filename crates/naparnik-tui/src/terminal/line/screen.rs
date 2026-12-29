@@ -172,6 +172,10 @@ impl Screen {
         prompt: &str,
         field: &Editor,
     ) -> io::Result<()> {
+        if prompt.is_empty() && field.is_empty() && !self.dumb {
+            self.erase(out)?;
+            return self.tail.stream(out, &[], &[]);
+        }
         let (width, height) = self.size.unwrap_or((80, 24));
         self.tail.cover(width);
         if self.dumb {

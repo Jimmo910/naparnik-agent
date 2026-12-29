@@ -62,11 +62,12 @@ impl Files {
     }
 }
 
-/// Prints [`Files::answer`].
-pub(super) fn print(config: &LoadedConfig, arg: &str) {
-    for line in Files::of(config).answer(arg).lines() {
-        println!("{}", sanitize(line));
-    }
+pub(super) fn report(config: &LoadedConfig, arg: &str) -> String {
+    Files::of(config)
+        .answer(arg)
+        .lines()
+        .map(|line| format!("{}\n", sanitize(line)))
+        .collect()
 }
 
 #[cfg(test)]

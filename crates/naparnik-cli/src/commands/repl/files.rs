@@ -10,7 +10,7 @@ use naparnik_core::session::new_session_id;
 use naparnik_core::slash::{Command, FileCommand, Input, files, parse_input_with, parse_with};
 use tokio::sync::Mutex;
 
-use super::{Read, Repl, Terminal};
+use super::{Read, Repl, Terminal, typed::Output};
 use crate::attachments::{Progress, client_with_consent, text};
 use crate::cli::AttachmentsCommand;
 use crate::context::Context;
@@ -25,7 +25,11 @@ pub(in crate::commands) async fn attachments(
         AttachmentsCommand::Status => {
             let status = consent.status()?;
             if let Some(error) = status.unavailable {
-                eprintln!("{} {error}", text::UPLOAD_UNAVAILABLE);
+                writeln!(
+                    Output::plain(io::stderr()),
+                    "{} {error}",
+                    text::UPLOAD_UNAVAILABLE
+                )?;
             }
             if status.saved {
                 text::GRANTED
@@ -52,14 +56,15 @@ pub(in crate::commands) async fn attachments(
             };
             term.lines.check()?;
             if !allowed {
-                eprintln!("{}", text::UNCHANGED);
+                term.lines.notice(text::UNCHANGED)?;
                 return Ok(EXIT_ERROR);
             }
             question.answer(Choice::Allow)?;
-            text::GRANTED
+            term.lines.say(text::GRANTED)?;
+            return Ok(EXIT_OK);
         }
     };
-    println!("{message}");
+    writeln!(Output::plain(io::stdout()), "{message}")?;
     Ok(EXIT_OK)
 }
 
@@ -117,9 +122,9 @@ impl<'a> FilePrompts<'a> {
     async fn ask_code(&mut self, question: &str, read: bool, buffered: bool) -> io::Result<bool> {
         if !self.interactive {
             if !read {
-                writeln!(io::stdout(), "{question}")?;
+                self.term.lines.say(question)?;
             }
-            eprintln!("{}", text::TERMINAL);
+            self.term.lines.notice(text::TERMINAL)?;
             return Ok(false);
         }
         let id = new_session_id();
@@ -218,7 +223,7 @@ impl Repl {
 
     pub(super) async fn file_command(&mut self, mut command: FileCommand) -> io::Result<()> {
         if self.ctx.child_command && crate::attachments::selects_file(&command) {
-            eprintln!("{}", text::CHILD_COMMAND);
+            self.term.lines.notice(text::CHILD_COMMAND)?;
             return Ok(());
         }
         let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);

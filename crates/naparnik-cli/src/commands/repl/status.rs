@@ -8,6 +8,7 @@ use naparnik_tui::host::StatusSnapshot;
 
 use super::{Repl, now};
 use crate::commands::budget;
+use crate::errors::describe_api_error_at;
 use crate::status::StatusFacts;
 
 /// The columns to print in. Lines for a file or another program are not wrapped.
@@ -39,10 +40,9 @@ impl Repl {
     }
 
     /// `None`: an unknown argument.
-    pub(super) async fn status(&mut self, view: Option<View>) {
+    pub(super) async fn status(&mut self, view: Option<View>) -> std::io::Result<()> {
         let Some(view) = view else {
-            println!("{STATUS_USAGE}");
-            return;
+            return self.term.lines.say(STATUS_USAGE);
         };
         let snapshot = StatusSnapshot {
             session_id: None,
@@ -55,12 +55,30 @@ impl Repl {
         };
         let facts = StatusFacts::new(&self.ctx, &self.session);
         let (report, reading) = facts.report(&snapshot).await;
-        println!("{report}");
+        self.term.lines.say(&report)?;
         if let Some(budget) = reading
             && let Err(e) = self.update_budget(budget).await
         {
-            eprintln!("{}: {e}", crate::text::ERROR);
+            self.term.lines.error(e)?;
         }
+        Ok(())
+    }
+
+    pub(super) async fn read_budget(&mut self) -> anyhow::Result<()> {
+        use std::io::Write as _;
+
+        match self.session.client.budget().await {
+            Ok(b) => {
+                let mut out = self.term.lines.output(std::io::stdout());
+                out.write_all(budget::render(&b).as_bytes())?;
+                self.update_budget(b).await?;
+            }
+            Err(e) => {
+                let reason = describe_api_error_at(&e, self.session.client.base_url());
+                self.term.lines.error(reason)?;
+            }
+        }
+        Ok(())
     }
 
     /// Wait for the reading before the next command can start a loop.
@@ -73,12 +91,14 @@ impl Repl {
     /// `None`: an unknown argument.
     pub(super) async fn agents(&mut self, command: Option<AgentsCommand>) -> anyhow::Result<()> {
         match command {
-            None => println!("{AGENTS_USAGE}"),
+            None => self.term.lines.say(AGENTS_USAGE)?,
             Some(AgentsCommand::Show) => {
-                println!("{}", StatusFacts::new(&self.ctx, &self.session).agents());
+                self.term
+                    .lines
+                    .say(&StatusFacts::new(&self.ctx, &self.session).agents())?;
             }
             Some(AgentsCommand::Run(text)) => self.send_message(text).await?,
-            Some(AgentsCommand::NoAgent(why)) => println!("{why}"),
+            Some(AgentsCommand::NoAgent(why)) => self.term.lines.say(&why)?,
             Some(AgentsCommand::Ask) => {
                 self.send(Op::AgentsAsk)?;
                 self.wait(|e| matches!(e, Event::Notice { .. } | Event::Warning { .. }))

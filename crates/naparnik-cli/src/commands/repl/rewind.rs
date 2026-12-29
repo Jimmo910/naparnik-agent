@@ -16,12 +16,12 @@ impl Repl {
         let points = match rewind::list(self.session.journal_path.as_deref()).await {
             Ok(points) => points,
             Err(e) => {
-                failed(&e);
+                self.term.lines.error(sanitize(&e))?;
                 return Ok(());
             }
         };
         if points.is_empty() {
-            println!("{}", text::REWIND_NONE);
+            self.term.lines.say(text::REWIND_NONE)?;
             return Ok(());
         }
         let labels: Vec<String> = points.iter().map(rewind::label).collect();
@@ -33,14 +33,14 @@ impl Repl {
         match rewind::offer(journal, message, &self.ctx.config.project_root).await {
             Ok(offer) => self.rewind_to(&offer).await,
             Err(e) => {
-                failed(&e);
+                self.term.lines.error(sanitize(&e))?;
                 Ok(())
             }
         }
     }
 
     async fn rewind_to(&mut self, offer: &Offer) -> anyhow::Result<()> {
-        print_lines(&offer.notes());
+        self.print_lines(&offer.notes())?;
         let choices = offer.choices();
         let labels: Vec<String> = choices.iter().map(|c| c.label().to_owned()).collect();
         let Some(index) = self.pick_line(text::REWIND_WHAT, &labels).await? else {
@@ -62,7 +62,7 @@ impl Repl {
         let reply = self.wait(|event| choice.is_reply(event)).await?;
         if matches!(reply, Event::Notice { .. }) && choice.conversation() {
             // The user takes over: the goal would go on at once from the place gone back to.
-            self.stop_goal();
+            self.stop_goal()?;
             super::signals::clear_context(&mut self.status);
             self.usage = None;
             self.conversation = offer.point.place.conversation();
@@ -74,29 +74,31 @@ impl Repl {
         if lines.is_empty() {
             return Ok(Some(false));
         }
-        print_lines(lines);
+        self.print_lines(lines)?;
         let Some(answer) = self.rewind_answer(text::REWIND_OVERWRITE).await? else {
             return Ok(None);
         };
         let yes = parse_yes_no(&answer);
         if yes.is_none() {
-            println!("{}", text::REWIND_CANCELLED);
+            self.term.lines.say(text::REWIND_CANCELLED)?;
         }
         Ok(yes)
     }
 
     /// Shows a numbered list and asks for a number; `None`: cancelled.
     async fn pick_line(&mut self, title: &str, rows: &[String]) -> std::io::Result<Option<usize>> {
-        println!("{title}");
+        self.term.lines.say(title)?;
         for (n, row) in rows.iter().enumerate() {
-            println!("{:>3}  {}", n + 1, sanitize(row));
+            self.term
+                .lines
+                .say(&format!("{:>3}  {}", n + 1, sanitize(row)))?;
         }
         let Some(answer) = self.rewind_answer(text::REWIND_NUMBER).await? else {
             return Ok(None);
         };
         let index = pick(&answer, rows.len());
         if index.is_none() {
-            println!("{}", text::REWIND_CANCELLED);
+            self.term.lines.say(text::REWIND_CANCELLED)?;
         }
         Ok(index)
     }
@@ -111,19 +113,16 @@ impl Repl {
                 None
             }
             Read::Interrupted | Read::Due => {
-                println!();
+                self.term.lines.say("")?;
                 None
             }
         })
     }
-}
 
-fn print_lines(lines: &[String]) {
-    for line in lines {
-        println!("{}", sanitize(line));
+    fn print_lines(&self, lines: &[String]) -> std::io::Result<()> {
+        for line in lines {
+            self.term.lines.say(&sanitize(line))?;
+        }
+        Ok(())
     }
-}
-
-fn failed(why: &str) {
-    eprintln!("{}: {}", text::ERROR, sanitize(why));
 }

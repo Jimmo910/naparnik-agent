@@ -333,15 +333,41 @@ fn keys_read_while_the_question_is_being_printed_still_belong_to_the_draft() {
     let read = Instant::now();
     let mut out = Vec::new();
     state.show(&mut out, "Pick? ", true).unwrap();
-    let (field, label, hidden) = state.input(read);
-    assert!(hidden);
-    field.insert('y', read, label, &mut io::sink()).unwrap();
-    let (field, label, hidden) = state.input(Instant::now() + ANSWER_DELAY);
-    assert!(!hidden && field.text.is_empty());
-    assert_eq!(label, "Pick? ");
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    let pass = PassContext {
+        text_at: Some(read),
+        ..PassContext::default()
+    };
+    state
+        .handle(AppInput::Key(key, read), pass, read, &mut out)
+        .unwrap();
+    state.render(&mut out).unwrap();
+    assert_eq!(out, b"Pick? ");
+    assert!(state.field.text.is_empty());
     state.dismiss(&mut out).unwrap();
     assert_eq!(state.field.text.text(), "y");
     assert!(out.ends_with(b"\r\x1b[Jy"));
+}
+
+#[test]
+fn clearing_the_draft_immediately_reveals_the_current_response_row() {
+    for key in [
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    ] {
+        let mut d = Dialogue::default();
+        d.editor.screen.resize((6, 6));
+        d.editor.screen.output(&mut d.echo, b"abcdefg").unwrap();
+        d.during_turn(KeyCode::Char('x'));
+        d.editor.screen.output(&mut d.echo, b"h").unwrap();
+        d.press(key, "");
+        assert!(d.echo.ends_with(b"gh"), "{:?}", d.echo);
+        assert!(!d.echo.contains(&b'a'));
+        d.echo.clear();
+        d.editor.screen.output(&mut d.echo, b"i\n").unwrap();
+        assert_eq!(d.echo, b"i\n");
+    }
 }
 
 #[test]

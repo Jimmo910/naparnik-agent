@@ -139,13 +139,19 @@ impl Context {
     }
 
     pub(crate) fn print_warnings(&self) {
+        let _ = self.write_warnings(std::io::stderr());
+    }
+
+    pub(crate) fn write_warnings(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
         for warning in &self.config.warnings {
-            eprintln!(
+            writeln!(
+                out,
                 "{}: {}",
                 text::WARNING,
                 naparnik_core::display::sanitize(warning)
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// Advice for errors from the engine, which carry no destination address.

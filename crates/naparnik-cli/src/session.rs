@@ -153,6 +153,8 @@ impl Session {
 pub enum Mcp {
     /// Start the servers of the settings, in parallel with the rest of the setup.
     Start,
+    /// Start while the line editor is active. Display key warnings through the engine.
+    StartLine,
     /// [`Mcp::Start`] with the servers within reach while the session still starts (`acp`).
     StartInto(StartingServers),
     /// Keep the servers of the session this one replaces (`/resume` in the same project).
@@ -169,7 +171,7 @@ impl Mcp {
         let reach = match self {
             Self::Reuse(manager) => return Ok(manager),
             Self::Start if non_interactive => return Err(crate::mcp::spawn_for_exec(ctx)),
-            Self::Start => StartingServers::default(),
+            Self::Start | Self::StartLine => StartingServers::default(),
             Self::StartInto(reach) => reach,
         };
         Err(crate::mcp::spawn_into(ctx, reach))
@@ -468,10 +470,11 @@ pub async fn start(
     mcp: Mcp,
 ) -> anyhow::Result<Session> {
     let on_worker = matches!(mcp, Mcp::StartInto(_));
+    let editor_active = matches!(mcp, Mcp::StartLine | Mcp::Reuse(_));
     let starting = mcp.begin(ctx, setup.non_interactive);
     let settings = &ctx.config.settings;
     let root = ctx.config.project_root.clone();
-    let (client, consent, key_warnings) = session_client(ctx, starting.is_ok())?;
+    let (client, consent, key_warnings) = session_client(ctx, editor_active)?;
     let background = background_of(&source);
     let mut opened = open_journal(ctx, source, on_worker).await?;
     opened.warnings.extend(key_warnings);
@@ -568,16 +571,16 @@ pub async fn start(
     })
 }
 
-/// Resuming may keep the TUI active; send key-file warnings through the engine, not stderr.
+/// Route key-file warnings through the engine when a dialogue is on screen.
 fn session_client(
     ctx: &Context,
-    reusing: bool,
+    editor_active: bool,
 ) -> anyhow::Result<(
     Arc<Client>,
     naparnik_core::config::attachment_consent::Consent,
     Vec<String>,
 )> {
-    let (found, warnings) = if reusing {
+    let (found, warnings) = if editor_active {
         let mut found = find_key(&ctx.config.settings, &ctx.dirs, &ctx.env())?;
         let warnings = std::mem::take(&mut found.warnings);
         (found, warnings)

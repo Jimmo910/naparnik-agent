@@ -393,14 +393,74 @@ fn a_missing_path_can_be_sent_with_its_quotes() {
 #[test]
 #[ignore = "CI only, needs python3 with pyte"]
 fn a_permission_prompt_borrows_no_text_from_the_draft() {
+    line_permission("line-permission");
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn a_draft_continues_across_the_prompt_and_returns_with_its_last_letters() {
+    line_permission("line-typing");
+    line_permission("line-burst");
+}
+
+fn line_permission(scenario: &str) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     let server = approval_turn();
     expect_status_budget(&server, 1);
-    Sandbox::new().drive(&server, "line-permission");
+    Sandbox::new().drive(&server, scenario);
     server.verify();
     check_approved(&server);
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn a_queued_help_report_stays_above_a_wrapped_draft() {
+    check_line_draft("line-help");
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn rewind_shows_each_file_and_returns_the_wrapped_draft() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&p("/conversations")).respond(MockResponse::json(
+            200,
+            &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
+        )),
+    );
+    let calls = [
+        ("c1", "write_file", r#"{"path":"first.txt","content":"1"}"#),
+        ("c2", "write_file", r#"{"path":"last.txt","content":"2"}"#),
+    ];
+    let first = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Готовлю файлы.\n")
+        .assistant_final("a1", "u1", "Готовлю файлы.\n", &calls, "tool_calls", None);
+    let last = SseBuilder::new()
+        .tool_message("t1", "a1", "c1", "write_file", "ok", Some("..."))
+        .tool_message("t2", "a1", "c2", "write_file", "ok", Some("..."))
+        .assistant_start("a2", "t2")
+        .text("a2", "Файлы готовы.")
+        .assistant_final("a2", "t2", "Файлы готовы.", &[], "stop", None);
+    let url = p(&format!("/conversations/{CONV}/messages"));
+    server.expect_request(Expectation::post(&url).respond(slow(&first.into_bytes(), 150)));
+    server.expect_request(
+        Expectation::post(&url)
+            .respond(MockResponse::sse(last.into_bytes()).delay(Duration::from_secs(2))),
+    );
+    expect_status_budget(&server, 1);
+    let sb = Sandbox::new();
+    sb.drive(&server, "line-rewind");
+    server.verify();
+    for name in ["first.txt", "last.txt"] {
+        assert_eq!(std::fs::read(sb.project().join(name)).unwrap(), b"updated");
+    }
 }
 
 #[test]
