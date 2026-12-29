@@ -378,21 +378,25 @@ mod tests {
                 true,
             ),
             ("find . -name naparnik", false),
-            ("cat > notes.md <<EOF\nrun naparnik exec q\nEOF", false),
-            ("cat <<-'END'\n\t$(naparnik exec q)\n\tEND", false),
+            (
+                "cat > notes.md <<EOF\nrun naparnik exec q\nEOF",
+                cfg!(windows),
+            ),
+            ("cat <<-'END'\n\t$(naparnik exec q)\n\tEND", cfg!(windows)),
             ("cd ~/naparnik && python - <<EOF\nprint(1)\nEOF", true),
             ("sudo cp target/release/naparnik /usr/local/bin", false),
             ("time ls naparnik", false),
             ("Start-Process -FilePath echo -ArgumentList naparnik", false),
             ("wsl -d distro -- ls naparnik", false),
             ("sh <<'RUN'\necho naparnik\nRUN", true),
-            ("cat <<EOF\n$(date) naparnik exec q\nEOF", false),
-            ("python -c 'print(\"naparnik\")'", false),
+            ("cat <<EOF\n$(date) naparnik exec q\nEOF", cfg!(windows)),
+            ("python -c 'print(\"naparnik\")'", cfg!(windows)),
             ("cargo run --bin naparnik -- -h", false),
             ("timeout 3 env -i echo naparnik", false),
             ("find . -exec echo naparnik +", false),
             ("xargs -n 1 echo naparnik", false),
-            ("N=naparnik; echo $N", false),
+            ("N=naparnik; echo $N", cfg!(windows)),
+            ("echo naparnik | wc", cfg!(windows)),
             ("naparnik -h", false),
             ("naparnik -V", false),
             ("naparnik exec --help", false),
@@ -415,6 +419,14 @@ mod tests {
                 assert_eq!(tool.must_ask(&args, &ctx()).is_some(), asks, "{command}");
             }
         }
+    }
+
+    #[test]
+    fn the_question_covers_a_name_in_a_longer_command() {
+        let args = json!({"command": "cd ~/naparnik && cargo build"});
+        let message = RunCommand.must_ask(&args, &ctx()).unwrap();
+        assert!(message.contains("может запустить"));
+        assert!(message.contains("настройки вложений"));
     }
 
     #[test]

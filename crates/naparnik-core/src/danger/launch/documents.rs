@@ -1,7 +1,7 @@
 //! Read one complete here-document together with the surrounding commands.
 
 use super::super::{Command, Parser};
-use super::{Bindings, SHELLS, Script, Word, launches, parse, scan};
+use super::{Bindings, SHELLS, Word, launches, parse, scan};
 
 pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Option<bool> {
     let chars: Vec<_> = line.chars().collect();
@@ -27,8 +27,8 @@ pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Optio
         return None;
     };
     let name = simple(command)?;
-    let (body, suffix, quoted) = body(marker, content)?;
-    let suffix = parse(suffix, depth).ok()?;
+    let (body, after, quoted) = body(marker, content)?;
+    let suffix = parse(after, depth).ok()?;
     let mut bindings = inherited.clone();
     if scan(&prefix, &mut bindings, true) || launches(&header, &bindings) {
         return Some(true);
@@ -42,7 +42,7 @@ pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Optio
     if launches(&suffix, &bindings) {
         return Some(true);
     }
-    (matches!(name, "cat" | "tee") && data_only(&prefix) && data_only(&suffix)).then_some(false)
+    (!cfg!(windows) && data_only(&before, after)).then_some(false)
 }
 
 fn split_header(before: &str) -> (&str, &str) {
@@ -66,17 +66,24 @@ fn simple(command: &Command) -> Option<&str> {
     Some(&command.words.first()?.raw)
 }
 
-fn data_only(script: &Script) -> bool {
-    script
-        .pipelines
-        .iter()
-        .flatten()
-        .all(|cmd| match simple(cmd) {
-            Some("cat" | "tee" | "wc" | "grep" | "cd") => true,
-            Some("git") => matches!(cmd.words.as_slice(), [_, verb, files @ ..]
-                if verb.raw == "add" && files.iter().all(|w| !w.raw.starts_with('-'))),
-            _ => false,
-        })
+/// The optional Git command stages the same plain file in the current directory.
+fn data_only(before: &str, after: &str) -> bool {
+    if before.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t')) {
+        return false;
+    }
+    let after = after.trim_matches([' ', '\t', '\n']);
+    let words: Vec<_> = before.split_ascii_whitespace().collect();
+    let file = match words.as_slice() {
+        ["cat" | "tee"] => return after.is_empty(),
+        ["cat", ">" | ">>", file] | ["tee", file] => *file,
+        _ => return false,
+    };
+    !file.starts_with(['-', '.'])
+        && !file.to_ascii_lowercase().contains(".git")
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+        && (after.is_empty() || after.strip_prefix("git add ") == Some(file))
 }
 
 fn body<'a>(marker: &str, content: &'a str) -> Option<(String, &'a str, bool)> {

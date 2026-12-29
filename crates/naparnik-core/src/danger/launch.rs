@@ -41,7 +41,7 @@ fn check(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
     match parse(line, depth) {
         Ok(script) => {
             // Only a complete, recognized form can exempt a word match.
-            let search_words = !data::only(&script);
+            let search_words = !data::only(line, &script);
             let detected = scan(&script, &mut bindings.clone(), search_words);
             detected || (mentioned && search_words)
         }
@@ -52,7 +52,7 @@ fn check(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
             {
                 return answer;
             }
-            mentioned || line.split('=').any(in_arguments)
+            mentioned
         }
     }
 }
@@ -160,7 +160,9 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             },
         };
     }
-    launch_args(original, bindings)
+    // The command contains only assignments or keywords. The enclosing scan
+    // checks their words unless the complete line is a literal display.
+    false
 }
 
 fn shell(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
@@ -221,28 +223,27 @@ fn is_naparnik(name: &str) -> bool {
 }
 
 fn needs_approval<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    match args.next() {
-        Some("--version" | "-V" | "--help" | "-h" | "doctor" | "help") => false,
-        Some("exec") => !matches!(args.next(), Some("--help" | "-h")),
-        _ => true,
-    }
+    !matches!(
+        (args.next(), args.next(), args.next()),
+        (
+            Some("--version" | "-V" | "--help" | "-h" | "doctor" | "help"),
+            None,
+            None
+        ) | (Some("doctor"), Some("--offline"), None)
+            | (Some("exec"), Some("--help" | "-h"), None)
+    )
 }
 
 fn in_arguments(line: &str) -> bool {
-    let mut words = line
-        .split(|c: char| c.is_whitespace() || super::ends_word(c) || matches!(c, '\'' | '"' | '`'))
-        .filter(|word| !word.is_empty());
-    while let Some(word) = words.next() {
-        if is_naparnik(&normalize(word))
-            && !matches!(
-                words.clone().next(),
-                Some("--version" | "--help" | "doctor")
+    line.split(|c: char| {
+        c.is_whitespace()
+            || super::ends_word(c)
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '{' | '}' | '=' | ',' | ':' | '‘' | '’' | '“' | '”'
             )
-        {
-            return true;
-        }
-    }
-    false
+    })
+    .any(|word| !word.is_empty() && is_naparnik(&normalize(word)))
 }
 
 #[cfg(test)]
