@@ -30,6 +30,7 @@ use std::fmt;
 use crate::text;
 
 mod launch;
+use launch::Redirect;
 pub use launch::naparnik_launch;
 
 /// Nesting levels of substitutions, subshells and re-parsed scripts (`sh -c`, `eval`) that are
@@ -251,7 +252,7 @@ struct Word {
 #[derive(Debug, Default)]
 struct Command {
     words: Vec<Word>,
-    here_strings: Vec<String>,
+    redirects: Vec<(Redirect, String)>,
     /// Subshells `( … )` and substitutions in redirection targets.
     nested: Vec<Script>,
 }
@@ -342,7 +343,7 @@ impl Parser<'_> {
                     if self.peek() == Some('>') {
                         self.pos += 1;
                     }
-                    self.redirect_target(&mut command, depth, false)?;
+                    self.redirect_target(&mut command, depth, Redirect::Write)?;
                 }
                 '&' => {
                     self.pos += if self.peek_at(1) == Some('&') { 2 } else { 1 };
@@ -386,8 +387,8 @@ impl Parser<'_> {
                         });
                         continue;
                     }
-                    let here = c == '<' && self.peek_at(1) == Some('<');
-                    if here {
+                    let kind = Redirect::kind(c, self.peek_at(1));
+                    if kind == Redirect::Here {
                         if self.peek_at(2) != Some('<') {
                             // A here-document: its body is not parsed.
                             return Err(Uncertain);
@@ -403,7 +404,7 @@ impl Parser<'_> {
                             self.pos += 1;
                         }
                     }
-                    self.redirect_target(&mut command, depth, here)?;
+                    self.redirect_target(&mut command, depth, kind)?;
                 }
                 _ => {
                     let word = self.word(depth)?;
@@ -417,7 +418,7 @@ impl Parser<'_> {
     }
 
     /// The file of a redirection: not a word of the command, but its substitutions run.
-    fn redirect_target(&mut self, command: &mut Command, depth: usize, here: bool) -> Parsed<()> {
+    fn redirect_target(&mut self, cmd: &mut Command, depth: usize, kind: Redirect) -> Parsed<()> {
         while matches!(self.peek(), Some(' ' | '\t')) {
             self.pos += 1;
         }
@@ -425,10 +426,8 @@ impl Parser<'_> {
             return Err(Uncertain);
         }
         let target = self.word(depth)?;
-        command.nested.extend(target.subs);
-        if here {
-            command.here_strings.push(target.text);
-        }
+        cmd.nested.extend(target.subs);
+        cmd.redirects.push((kind, target.text));
         Ok(())
     }
 

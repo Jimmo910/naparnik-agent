@@ -1,7 +1,7 @@
 //! Read one complete here-document together with the surrounding commands.
 
 use super::super::{Command, Parser};
-use super::{Bindings, SHELLS, Word, launches, parse, scan};
+use super::{Bindings, Redirect, SHELLS, Word, launches, parse, scan};
 
 pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Option<bool> {
     let chars: Vec<_> = line.chars().collect();
@@ -30,7 +30,7 @@ pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Optio
     let (body, after, quoted) = body(marker, content)?;
     let suffix = parse(after, depth).ok()?;
     let mut bindings = inherited.clone();
-    if scan(&prefix, &mut bindings, true) || launches(&header, &bindings) {
+    if scan(&prefix, &mut bindings) || launches(&header, &bindings) {
         return Some(true);
     }
     if !quoted && expansions(&body, depth, &bindings)? {
@@ -58,7 +58,10 @@ fn split_header(before: &str) -> (&str, &str) {
 
 fn simple(command: &Command) -> Option<&str> {
     if !command.nested.is_empty()
-        || !command.here_strings.is_empty()
+        || command
+            .redirects
+            .iter()
+            .any(|(kind, _)| *kind == Redirect::Here)
         || command.words.iter().any(|w| !w.subs.is_empty())
     {
         return None;
@@ -66,15 +69,15 @@ fn simple(command: &Command) -> Option<&str> {
     Some(&command.words.first()?.raw)
 }
 
-/// The optional Git command stages the same plain file in the current directory.
 fn data_only(before: &str, after: &str) -> bool {
-    if before.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t')) {
+    if !after.trim_matches([' ', '\t', '\n']).is_empty()
+        || before.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t'))
+    {
         return false;
     }
-    let after = after.trim_matches([' ', '\t', '\n']);
     let words: Vec<_> = before.split_ascii_whitespace().collect();
     let file = match words.as_slice() {
-        ["cat" | "tee"] => return after.is_empty(),
+        ["cat" | "tee"] => return true,
         ["cat", ">" | ">>", file] | ["tee", file] => *file,
         _ => return false,
     };
@@ -83,7 +86,6 @@ fn data_only(before: &str, after: &str) -> bool {
         && file
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
-        && (after.is_empty() || after.strip_prefix("git add ") == Some(file))
 }
 
 fn body<'a>(marker: &str, content: &'a str) -> Option<(String, &'a str, bool)> {

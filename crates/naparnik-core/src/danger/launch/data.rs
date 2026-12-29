@@ -1,91 +1,39 @@
 //! Complete forms in which the program name is a query, a path or literal text.
 
-use super::super::Command;
 use super::{Script, Word, is_assignment, is_naparnik, needs_approval, normalize, texts};
 
 pub(super) fn only(line: &str, script: &Script) -> bool {
-    let [first, rest @ ..] = script.pipelines.as_slice() else {
+    let [pipeline] = script.pipelines.as_slice() else {
         return false;
     };
-    // Count separators in the original text, including inside quotes.
-    let separators = || {
-        line.chars().filter(|&c| {
-            (c.is_whitespace() && !matches!(c, ' ' | '\t'))
-                || matches!(
-                    c,
-                    ';' | '|' | '&' | '(' | ')' | '<' | '>' | '#' | '`' | '{' | '}'
-                )
-        })
+    let [cmd] = pipeline.as_slice() else {
+        return false;
     };
-    match (first.as_slice(), rest) {
-        ([cmd], []) if !line.contains('$') => {
-            let Some((exe, args)) = plain(cmd).and_then(|w| w.split_first()) else {
-                return false;
-            };
-            let name = exe.raw.to_ascii_lowercase();
-            if separators().next().is_none() {
-                return single(&name, args);
-            }
-            !cfg!(windows) && separators().eq(['(', ')']) && prints_literal(&name, args)
-        }
-        ([left, right], []) if !cfg!(windows) && separators().eq(['|']) => {
-            plain(left).is_some_and(|w| matches!(texts(w).as_slice(), ["echo", _]))
-                && plain(right).is_some_and(|w| matches!(texts(w).as_slice(), ["wc"]))
-        }
-        ([assignment], [next]) if !cfg!(windows) && separators().eq([';']) => {
-            let ([display], Some(words)) = (next.as_slice(), plain(assignment)) else {
-                return false;
-            };
-            plain(display).is_some_and(|args| displayed_string(words, args))
-        }
-        _ => false,
+    // Check separators before applying any quoting rules.
+    if line.contains(|c: char| {
+        (c.is_whitespace() && !matches!(c, ' ' | '\t'))
+            || matches!(
+                c,
+                ';' | '|' | '&' | '(' | ')' | '<' | '>' | '#' | '`' | '{' | '}' | '$'
+            )
+    }) || !cmd.nested.is_empty()
+        || !cmd.redirects.is_empty()
+        || cmd.words.iter().any(|w| !w.subs.is_empty())
+    {
+        return false;
     }
-}
-
-fn plain(command: &Command) -> Option<&[Word]> {
-    (!command.words.is_empty()
-        && command.nested.is_empty()
-        && command.here_strings.is_empty()
-        && command.words.iter().all(|w| w.subs.is_empty()))
-    .then_some(&command.words)
-}
-
-fn displayed_string(words: &[Word], display: &[Word]) -> bool {
-    let ([assignment], [cmd, arg]) = (words, display) else {
+    let Some((exe, args)) = cmd.words.split_first() else {
         return false;
     };
-    let Some(name) = assignment.raw.strip_suffix("=naparnik") else {
-        return false;
-    };
-    !assignment.quoted
-        && is_assignment(&assignment.raw)
-        && cmd.raw == "echo"
-        && arg.raw.strip_prefix('$') == Some(name)
+    single(&exe.raw.to_ascii_lowercase(), args)
 }
 
 fn single(name: &str, args: &[Word]) -> bool {
     if is_naparnik(&normalize(name)) {
-        return !needs_approval(args.iter().map(|w| w.text.as_str()));
-    }
-    if program(name, args) {
-        return true;
+        return !needs_approval(args.iter().map(|w| w.raw.as_str()));
     }
     match name {
-        "command" => matches!(texts(args).as_slice(), ["-v" | "-V", _]),
-        "find" => matches!(
-            texts(args).as_slice(),
-            [_, "-name" | "-iname", _] | [_, "-exec", "echo", _, "+"]
-        ),
-        "cargo" => matches!(
-            texts(args).as_slice(),
-            [
-                "run" | "r",
-                "--bin",
-                "naparnik",
-                "--",
-                "-h" | "--help" | "--version" | "-V"
-            ]
-        ),
+        "find" => matches!(texts(args).as_slice(), [_, "-exec", "echo", _, "+"]),
         "env" => environment(args),
         "wsl" => wsl(args),
         "start-process" => process(args),
@@ -102,6 +50,9 @@ fn single(name: &str, args: &[Word]) -> bool {
 }
 
 fn environment(args: &[Word]) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let rest = match args {
         [option, rest @ ..] if option.raw == "-i" => rest,
         _ => args,
@@ -111,7 +62,7 @@ fn environment(args: &[Word]) -> bool {
         return false;
     };
     exe.raw == "echo"
-        || (is_naparnik(&normalize(&exe.raw)) && !needs_approval(words.map(|w| w.text.as_str())))
+        || (is_naparnik(&normalize(&exe.raw)) && !needs_approval(words.map(|w| w.raw.as_str())))
 }
 
 fn wsl(args: &[Word]) -> bool {
@@ -147,26 +98,9 @@ fn literal(word: &Word) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-._/\\:~".contains(c))
 }
 
-pub(super) fn program(name: &str, args: &[Word]) -> bool {
-    match name {
-        "git" => git(args),
-        "rg" | "head" | "mkdir" | "ls" | "get-childitem" => matches!(args, [word] if literal(word)),
-        "rm" => matches!(args, [flag, path] if flag.raw == "-r" && literal(path)),
-        "cp" => matches!(args, [src, dst] if literal(src) && literal(dst)),
-        "echo" => true,
-        _ => false,
-    }
-}
-
-fn git(args: &[Word]) -> bool {
-    let words = texts(args);
-    matches!(words.as_slice(), ["commit", "-m", _])
-        || matches!(args, [flag, dir, verb] if flag.raw == "-C" && literal(dir) && verb.raw == "status")
-        || matches!(args, [verb, path] if matches!(verb.raw.as_str(), "diff" | "show") && literal(path))
-}
-
 pub(super) fn prints_literal(name: &str, args: &[Word]) -> bool {
-    if matches!(name, "python" | "python3")
+    if !cfg!(windows)
+        && matches!(name, "python" | "python3")
         && let [flag, script] = args
         && flag.text == "-c"
         && let Some(literal) = script
@@ -177,7 +111,7 @@ pub(super) fn prints_literal(name: &str, args: &[Word]) -> bool {
         && let Some(quote @ ('\'' | '"')) = literal.chars().next()
         && let Some(value) = literal[1..].strip_suffix(quote)
     {
-        return !value.contains([quote, '\\']);
+        return !value.contains([quote, '\\', ';', '|', '&', '(', ')', '`', '\r', '\n']);
     }
     false
 }

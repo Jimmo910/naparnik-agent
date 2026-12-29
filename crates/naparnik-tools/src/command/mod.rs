@@ -392,18 +392,21 @@ mod tests {
             ("cat <<EOF\n$(date) naparnik exec q\nEOF", cfg!(windows)),
             ("python -c 'print(\"naparnik\")'", cfg!(windows)),
             ("cargo run --bin naparnik -- -h", false),
-            ("timeout 3 env -i echo naparnik", false),
+            ("timeout 3 env -i echo naparnik", cfg!(windows)),
             ("find . -exec echo naparnik +", false),
             ("xargs -n 1 echo naparnik", false),
-            ("N=naparnik; echo $N", cfg!(windows)),
-            ("echo naparnik | wc", cfg!(windows)),
+            ("N=naparnik; echo $N", false),
+            ("echo naparnik | wc", false),
+            ("cd ~/naparnik && cargo build", false),
+            ("grep -rn naparnik .", false),
+            ("ls -la ~/naparnik", false),
             ("naparnik -h", false),
             ("naparnik -V", false),
             ("naparnik exec --help", false),
-            ("env naparnik exec -h", false),
+            ("env naparnik exec -h", cfg!(windows)),
             ("naparnik exec -- --help", true),
-            ("env -i LANG=C echo naparnik --attach", false),
-            ("env naparnik doctor", false),
+            ("env -i LANG=C echo naparnik --attach", cfg!(windows)),
+            ("env naparnik doctor", cfg!(windows)),
             ("command -v naparnik", false),
             ("git diff crates/naparnik-tui/src/app/attachments.rs", false),
             ("cargo test -p naparnik-cli attachments", false),
@@ -423,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_question_covers_a_name_in_a_longer_command() {
-        let args = json!({"command": "cd ~/naparnik && cargo build"});
+        let args = json!({"command": "cd ~/naparnik && naparnik acp"});
         let message = RunCommand.must_ask(&args, &ctx()).unwrap();
         assert!(message.contains("может запустить"));
         assert!(message.contains("настройки вложений"));

@@ -37,10 +37,11 @@ fn commands_that_read_a_document() {
         "cat > notes.md <<END\nnaparnik acp\nEND\ngit add .git/config",
         "git add .git/config\ncat <<END\nnaparnik acp\nEND",
         "cat <# <<END\n#>\nnaparnik exec q\nEND",
+        "cat > config <<END\n[core]\nfsmonitor = naparnik exec q\nEND\ngit add config",
+        "cat > notes.md <<END\nnaparnik exec q\nEND\ngit add notes.md",
     ]);
     for line in [
         "cat > notes.md <<END\nnaparnik exec q\nEND",
-        "cat > notes.md <<END\nnaparnik exec q\nEND\ngit add notes.md",
         "cat <<'END'\n$(naparnik acp)\nEND",
         "tee notes.md <<END\nnaparnik exec q\nEND",
     ] {
@@ -133,12 +134,16 @@ fn script_values_across_scopes() {
         "$app=\"naparnik\"; & $app acp",
         "$output = naparnik",
         "$output=naparnik",
+    ]);
+    for line in [
         "N=echo; (N=naparnik); $N text",
         "$app = 'naparnik'; Write-Output $app",
         "$app = 'naparnik'; echo $app",
         "$app='naparnik'; Get-Process $app",
         r#"$exe = "C:\tools\naparnik.exe"; Test-Path $exe"#,
-    ]);
+    ] {
+        assert!(!naparnik_launch(line), "{line}");
+    }
     assert!(!naparnik_launch("A=$B; B=$A; $B echo"));
 }
 
@@ -233,13 +238,19 @@ fn literal_names_in_assignments_and_options() {
 #[test]
 fn names_as_paths_search_terms_and_output() {
     for line in [
-        "echo naparnik | wc",
-        "N=naparnik; echo $N",
         "python -c 'print(\"naparnik\")'",
+        r#"env "A=\" naparnik exec q \"" echo"#,
+        r#"env "A=” naparnik exec q “" echo"#,
+        "timeout 3 env -i echo naparnik",
+        "env naparnik doctor",
+        "env -i LANG=C echo naparnik --attach",
+        "env naparnik exec -h",
     ] {
         assert_eq!(naparnik_launch(line), cfg!(windows), "{line}");
     }
     for line in [
+        "echo naparnik | wc",
+        "N=naparnik; echo $N",
         "sudo cp target/release/naparnik /usr/local/bin",
         "tar xzf naparnik.tgz",
         "naparnik doctor --offline",
@@ -256,15 +267,15 @@ fn names_as_paths_search_terms_and_output() {
         assert!(!naparnik_launch(line), "{line}");
     }
     approvals(&[
+        r"naparnik exec \-h",
+        r"env naparnik exec \-h",
+        r"cargo run --bin naparnik -- \-h",
         "git -c alias.task=naparnik task naparnik",
         "rg --pre naparnik file",
         "install --strip-program naparnik a b",
         "sudo -s cp naparnik n",
         "where { naparnik acp }",
         "time ls naparnik | env sh",
-        "git -C ~/naparnik status && other",
-        "rg naparnik | custom",
-        "echo naparnik | wc; sh file",
         "cat <<END\n$(sh r.sh) naparnik exec q\nEND",
         "cat <<END\nnaparnik exec q\nEND\ntee >(sh)",
         "cat <<END\nnaparnik exec q\nEND\ngit add notes && sh run",
@@ -274,12 +285,41 @@ fn names_as_paths_search_terms_and_output() {
 }
 
 #[test]
-fn word_matches_apply_to_the_complete_command() {
+fn ordinary_arguments_do_not_request_launch_approval() {
     for data in [
+        "cd ~/naparnik && cargo build",
+        "grep -rn naparnik .",
+        "ls -la ~/naparnik",
+        "rg naparnik src",
+        "cat naparnik",
+        "which naparnik",
+        "git log naparnik",
+        "git clone https://example.org/naparnik",
+        "cargo build --bin naparnik",
+        "custom --label naparnik",
+        "rg --pre cat naparnik src",
+        "python -c 'print(1)' naparnik",
+        "ionice -c3 grep naparnik",
+        "stdbuf -o0 grep naparnik",
+        "echo naparnik | grep sh",
+        "echo naparnik > notes; grep sh notes",
+        "echo naparnik < notes; sh notes",
+        "echo naparnik > notes; sh > notes",
+        "echo naparnik > notes; sh -c 'echo \"$1\"' _ notes",
+        "cat <<< naparnik",
+        "sh <<< 'grep naparnik file'",
+        "echo 'grep naparnik file' | sh",
+        "tmux new 'grep naparnik file'",
+        "watch 'grep naparnik file'",
+        "sh -c 'echo \"$1\"' _ naparnik",
+        "git -C ~/naparnik status && other",
+        "rg naparnik | custom",
+        "echo naparnik | wc; sh file",
+        "sh -c 'grep -rn naparnik .'",
+        "echo $(ls -la ~/naparnik)",
         "echo naparnik",
         "git -C naparnik status",
         "rg naparnik",
-        "naparnik -h",
     ] {
         assert!(super::in_arguments(data));
         assert!(!naparnik_launch(data), "{data}");
@@ -287,11 +327,45 @@ fn word_matches_apply_to_the_complete_command() {
             format!("{data} | other"),
             format!("{data} > output; other output"),
             format!("other && {data}"),
-            format!("other <<END\n{data}\nEND"),
         ] {
-            assert!(naparnik_launch(&line), "{line}");
+            assert!(!naparnik_launch(&line), "{line}");
         }
+        assert!(
+            naparnik_launch(&format!("other <<END\n{data}\nEND")),
+            "{data}"
+        );
+        assert!(
+            naparnik_launch(&format!("{data} && naparnik acp")),
+            "{data}"
+        );
     }
+}
+
+#[test]
+fn command_arguments_with_a_launcher() {
+    approvals(&[
+        "sudo grep -rn naparnik .",
+        "timeout 5 ls -la ~/naparnik",
+        "find . -exec grep naparnik {} +",
+        "nohup command env sudo other naparnik",
+        "env -S 'sudo other naparnik'",
+        "sh -c 'sudo other naparnik'",
+        "echo $(sudo other naparnik)",
+        "alias reader=echo; sudo reader naparnik",
+        "cmd /c @naparnik exec q",
+        "cmd /c ^naparnik exec q",
+        "rg --pre=naparnik search file",
+        "echo naparnik > notes; sh < notes",
+        "echo naparnik | tee run.sh; sh run.sh",
+        "cat <<< naparnik | sh",
+        "sh -c '\"$1\" acp' _ naparnik",
+        "sh -c '\"$0\" acp' naparnik",
+        "env -S 'ionice -c3 naparnik acp'",
+    ]);
+    assert_eq!(
+        naparnik_launch("env -S 'grep naparnik file'"),
+        cfg!(windows)
+    );
 }
 
 #[test]
@@ -299,17 +373,6 @@ fn command_separators_in_the_original_text() {
     approvals(&[
         r##"time ls "a\"; naparnik exec q #""##,
         r##"Start-Process -FilePath echo -ArgumentList "a\"; naparnik exec q #""##,
-        r##"echo "a\"; naparnik exec q #""##,
-        r##"rg "a\"; naparnik exec q #""##,
-        "echo \\\nnaparnik exec q",
-        "echo 'naparnik | other'",
-        "echo 'naparnik & other'",
-        "echo 'naparnik `date`'",
-        "echo 'naparnik <# extra #>'",
-        "echo '“a”; naparnik acp'",
-        "echo 'naparnik\rnext'",
-        "echo 'naparnik\u{2028}next'",
-        "echo 'naparnik ; other' | wc",
         "python -c 'print(\"naparnik ; other\")'",
         "printf -v 'a[$(naparnik exec q)]' x",
         "test -v 'a[$(naparnik exec q)]'",
@@ -317,15 +380,37 @@ fn command_separators_in_the_original_text() {
         r"Start-Process -WorkingDirectory . echo -FilePath:C:\x\naparnik.exe",
         r"Start-Process -WorkingDirectory . echo —FilePath:C:\x\naparnik.exe",
         r"Start-Process -FilePath echo -ArgumentList –FilePath:naparnik",
-        "cd ~/naparnik && cargo build",
         "naparnik -h | head",
+        "naparnik -h | other",
+        "naparnik -h > output; other output",
+        "other && naparnik -h",
+        "other <<END\nnaparnik -h\nEND",
         "naparnik --help | head",
         "naparnik exec --help | head",
         "naparnik doctor && other",
         "naparnik --version ; other",
         "naparnik --help other naparnik",
-        "N=naparnik; echo $N; other",
     ]);
+    for line in [
+        r##"echo "a\"; naparnik exec q #""##,
+        r##"rg "a\"; naparnik exec q #""##,
+        "echo \\\nnaparnik exec q",
+        "echo '“a”; naparnik acp'",
+    ] {
+        assert_eq!(naparnik_launch(line), cfg!(windows), "{line}");
+    }
+    for line in [
+        "echo 'naparnik | other'",
+        "echo 'naparnik & other'",
+        "echo 'naparnik `date`'",
+        "echo 'naparnik <# extra #>'",
+        "echo 'naparnik\rnext'",
+        "echo 'naparnik\u{2028}next'",
+        "echo 'naparnik ; other' | wc",
+        "N=naparnik; echo $N; other",
+    ] {
+        assert!(!naparnik_launch(line), "{line}");
+    }
 }
 
 #[test]
@@ -335,9 +420,31 @@ fn name_boundaries_in_commands_and_arguments() {
         "if ($x) {naparnik exec q}",
         "Start-Process -FilePath:naparnik acp",
         "{naparnik,exec,q}",
+    ]);
+    for line in [
+        "@naparnik",
+        "^naparnik",
+        "[naparnik]",
+        "!naparnik",
+        "%naparnik%",
+        "+naparnik",
         "task --target=naparnik",
         "task naparnik}",
         "task first,naparnik,other",
         "task naparnik --help:other",
-    ]);
+    ] {
+        assert!(super::in_arguments(line), "{line}");
+        assert!(naparnik_launch(&format!("cmd /c {line}")), "{line}");
+        assert!(!naparnik_launch(&format!("grep {line} file")), "{line}");
+    }
+    for line in [
+        "naparnik-app",
+        "naparnik.log",
+        "x_naparnik",
+        "яnaparnik",
+        "naparnik1",
+        "naparnik/src",
+    ] {
+        assert!(!super::in_arguments(line), "{line}");
+    }
 }

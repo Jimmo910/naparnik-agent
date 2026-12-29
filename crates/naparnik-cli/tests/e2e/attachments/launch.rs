@@ -65,6 +65,29 @@ fn bridge() {
 }
 
 fn model_command(server: &MockServer, cmd: Command, shell: &str) -> String {
+    exec_command(server, cmd, shell, &["--yolo"])
+}
+
+#[test]
+fn exec_accepts_search_terms_and_project_paths() {
+    for line in [
+        "cd ~/naparnik && cargo build",
+        "grep -rn naparnik .",
+        "ls -la ~/naparnik",
+    ] {
+        let sb = Sandbox::new();
+        let server = MockServer::start();
+        let mut cmd = sb.command(Some(&server.url()), true);
+        cmd.env("USERPROFILE", sb.tmp.path().join("home"));
+        // An empty home keeps the build directory absent. The shell's own exit
+        // code can vary, but exec should deliver its result to the model.
+        let output = exec_command(&server, cmd, line, &["--mode", "full-auto"]);
+        assert!(output.contains("exit code:"), "{line}: {output}");
+        assert_eq!(tool_message(&server, 2, "a1")[0].1, "ok", "{line}");
+    }
+}
+
+fn exec_command(server: &MockServer, cmd: Command, shell: &str, mode: &[&str]) -> String {
     let args = json!({"command":shell}).to_string();
     expect_budget(server);
     expect_create(server);
@@ -78,7 +101,10 @@ fn model_command(server: &MockServer, cmd: Command, shell: &str) -> String {
         client_round("a1", &[("t1", "c1", "run_command", "ok")], "a2", &[], "ok"),
     );
     expect_budget(server);
-    let r = run(cmd, &["exec", "--yolo", "q"]);
+    let mut args = vec!["exec"];
+    args.extend_from_slice(mode);
+    args.push("q");
+    let r = run(cmd, &args);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     server.verify();
     let tools = tool_message(server, 2, "a1");

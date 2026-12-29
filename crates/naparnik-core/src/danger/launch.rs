@@ -8,9 +8,28 @@ use super::{
 mod bindings;
 mod data;
 mod documents;
+mod inputs;
+mod literal;
 mod wrappers;
 
 use bindings::Bindings;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Redirect {
+    Here,
+    Read,
+    Write,
+}
+
+impl Redirect {
+    pub(super) fn kind(first: char, next: Option<char>) -> Self {
+        match (first, next) {
+            ('<', Some('<')) => Self::Here,
+            ('<', _) => Self::Read,
+            _ => Self::Write,
+        }
+    }
+}
 
 /// `env [-i] [-u NAME] [NAME=value…] [-S "command line"] command…`.
 pub(super) fn env_args(args: &[Word]) -> Env<'_> {
@@ -37,13 +56,11 @@ pub fn naparnik_launch(line: &str) -> bool {
 }
 
 fn check(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
-    let mentioned = in_arguments(line);
     match parse(line, depth) {
         Ok(script) => {
-            // Only a complete, recognized form can exempt a word match.
-            let search_words = !data::only(line, &script);
-            let detected = scan(&script, &mut bindings.clone(), search_words);
-            detected || (mentioned && search_words)
+            (literal::asks(&script) && !data::only(line, &script))
+                || wrappers::windows_command(line)
+                || launches(&script, bindings)
         }
         Err(_) => {
             if depth <= MAX_DEPTH
@@ -52,38 +69,35 @@ fn check(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
             {
                 return answer;
             }
-            mentioned
+            in_arguments(line)
         }
     }
 }
 
 fn launches(script: &Script, inherited: &Bindings<'_>) -> bool {
-    scan(script, &mut inherited.clone(), true)
+    scan(script, &mut inherited.clone())
 }
 
-fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>, search_words: bool) -> bool {
-    for command in script.pipelines.iter().flatten() {
-        let subs = command.words.iter().flat_map(|w| &w.subs);
-        if command
-            .nested
-            .iter()
-            .chain(subs)
-            .any(|s| launches(s, bindings))
-        {
-            return true;
-        }
-        let words = bindings.bind(&command.words);
-        if invokes(words, script.depth, bindings)
-            || (search_words && launch_args(&command.words, bindings))
-        {
-            return true;
-        }
-        if command
-            .here_strings
-            .iter()
-            .any(|s| in_arguments(s) || check(bindings.resolve(s), script.depth + 1, bindings))
-        {
-            return true;
+fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>) -> bool {
+    let mut inputs = inputs::Inputs::default();
+    for pipeline in &script.pipelines {
+        inputs.start_pipeline();
+        for command in pipeline {
+            let subs = command.words.iter().flat_map(|w| &w.subs);
+            if command
+                .nested
+                .iter()
+                .chain(subs)
+                .any(|s| launches(s, bindings))
+            {
+                return true;
+            }
+            let words = bindings.bind(&command.words);
+            if invokes(words, script.depth, bindings)
+                || inputs.consumed(command, words, bindings, script.depth)
+            {
+                return true;
+            }
         }
     }
     false
@@ -110,7 +124,6 @@ fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
 }
 
 fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
-    let original = words;
     while let Some((exe, args)) = program(words) {
         let raw = if aliases {
             bindings.program(&exe.raw)
@@ -120,17 +133,21 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, &name, &text, bindings) {
-            return needs_approval(args.iter().map(|w| w.text.as_str()));
+            return needs_approval(args.iter().map(|w| w.raw.as_str()));
         }
         if raw != exe.raw && raw.contains(char::is_whitespace) {
             let expanded = format!("{raw} {}", joined(args));
-            return launch_args(original, bindings) || check(&expanded, depth + 1, bindings);
+            return check(&expanded, depth + 1, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             if is_naparnik(&normalize(value)) {
-                return needs_approval(args.iter().map(|w| w.text.as_str()));
+                return needs_approval(args.iter().map(|w| w.raw.as_str()));
             }
-            return launch_args(args, bindings);
+            let expanded = format!("{value} {}", joined(args));
+            return check(&expanded, depth + 1, bindings);
+        }
+        if raw.starts_with('{') && in_arguments(raw) {
+            return true;
         }
         let name = if raw == exe.raw && raw.contains('\\') && !super::is_known(&name) {
             &text
@@ -140,9 +157,7 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         words = match name.as_str() {
             "env" => match wrappers::environment(args) {
                 Ok(rest) => rest,
-                Err(line) => {
-                    return launch_args(args, bindings) || check(&line, depth + 1, bindings);
-                }
+                Err(line) => return check(&line, depth + 1, bindings),
             },
             "command" if command_options(args) => match command_args(args) {
                 Some(rest) => rest,
@@ -150,29 +165,27 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             },
             "find" => return find_commands(args, depth, bindings),
             _ if SHELLS.contains(&name.as_str()) => return shell(args, depth, bindings),
-            _ if data::program(name, args) => return false,
             _ => match wrappers::command(name, args) {
                 Some(rest) if !rest.is_empty() => rest,
                 _ => {
                     return wrappers::script(name, args, depth, bindings)
-                        .unwrap_or_else(|| launch_args(original, bindings));
+                        .unwrap_or_else(|| wrappers::argument_launch(name, args, bindings));
                 }
             },
         };
     }
-    // The command contains only assignments or keywords. The enclosing scan
-    // checks their words unless the complete line is a literal display.
     false
 }
 
 fn shell(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
     let values = texts(args);
     let Some(line) = shell_script(&values) else {
-        return launch_args(args, bindings);
+        return false;
     };
     let index = values.iter().position(|s| *s == line).unwrap_or(0);
-    check(bindings.resolve(line), depth + 1, bindings)
-        || launch_args(after(args, index + 1), bindings)
+    let mut inner = bindings.clone();
+    inner.positional(after(args, index + 1));
+    check(inner.resolve(line), depth + 1, &inner)
 }
 
 fn find_commands(mut args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
@@ -235,15 +248,8 @@ fn needs_approval<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
 }
 
 fn in_arguments(line: &str) -> bool {
-    line.split(|c: char| {
-        c.is_whitespace()
-            || super::ends_word(c)
-            || matches!(
-                c,
-                '\'' | '"' | '`' | '{' | '}' | '=' | ',' | ':' | '‘' | '’' | '“' | '”'
-            )
-    })
-    .any(|word| !word.is_empty() && is_naparnik(&normalize(word)))
+    line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\')))
+        .any(|word| !word.is_empty() && is_naparnik(&normalize(word)))
 }
 
 #[cfg(test)]

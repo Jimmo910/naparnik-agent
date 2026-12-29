@@ -81,6 +81,20 @@ impl<'a> Bindings<'a> {
         !self.aliases.is_empty()
     }
 
+    /// In a shell's -c script the first operand is $0 and the next starts "$@".
+    pub(super) fn positional(&mut self, args: &'a [Word]) {
+        for (key, word) in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            .into_iter()
+            .zip(args)
+        {
+            self.variables.insert(key, &word.raw);
+        }
+        if let Some(first) = args.get(1) {
+            self.variables.insert("@", &first.raw);
+            self.variables.insert("*", &first.raw);
+        }
+    }
+
     pub(super) fn resolve<'b>(&'b self, mut word: &'b str) -> &'b str {
         for _ in 0..MAX_DEPTH {
             let key = word

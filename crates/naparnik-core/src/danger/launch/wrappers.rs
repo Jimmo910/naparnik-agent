@@ -1,6 +1,67 @@
 //! Locate command operands and inline scripts.
 
-use super::{Bindings, Word, after, check, data, joined, launch_args, needs_approval};
+use super::{
+    Bindings, Word, after, check, data, in_arguments, joined, launch_args, needs_approval,
+};
+
+/// PowerShell treats backslashes literally and accepts typographic quotes.
+pub(super) fn windows_command(line: &str) -> bool {
+    cfg!(windows)
+        && (line.contains("\\\"") || line.contains("\\\n") || line.contains(['‘', '’', '“', '”']))
+        && line
+            .split([';', '|', '&', '\n', '\r', '('])
+            .skip(1)
+            .any(in_arguments)
+}
+
+/// Only search operands that can supply a command, script or executable option.
+pub(super) fn argument_launch(name: &str, args: &[Word], bindings: &Bindings<'_>) -> bool {
+    let option = |flags: &[&str]| {
+        args.iter().enumerate().any(|(i, word)| {
+            if flags.contains(&word.text.as_str()) {
+                return args
+                    .get(i + 1)
+                    .is_some_and(|w| launch_args(std::slice::from_ref(w), bindings));
+            }
+            word.text.split_once('=').is_some_and(|(key, value)| {
+                flags.contains(&key) && in_arguments(bindings.resolve(value))
+            })
+        })
+    };
+    match name {
+        "script" => option(&["-c", "--command"]),
+        "ruby" | "perl" | "node" | "nodejs" => option(&["-e", "--eval"]),
+        _ if name.starts_with("python") => option(&["-c"]),
+        "rg" => option(&["--pre"]),
+        "install" => option(&["--strip-program"]),
+        "tar" => {
+            option(&["--use-compress-program", "-I"])
+                || (args.first().is_some_and(|w| w.text.contains('I'))
+                    && args
+                        .get(1)
+                        .is_some_and(|w| launch_args(std::slice::from_ref(w), bindings)))
+        }
+        "printf" | "test" => {
+            args.iter().any(|w| w.text == "-v")
+                && args
+                    .iter()
+                    .any(|w| w.text.contains("$(") && in_arguments(&w.text))
+        }
+        "git" => {
+            args.iter().any(|w| w.text == "-c")
+                && args
+                    .iter()
+                    .any(|w| w.text.starts_with("alias.") && in_arguments(&w.text))
+        }
+        "where" | "%" | "foreach-object" | "where-object" => {
+            args.iter().any(|w| w.text.starts_with('{')) && launch_args(args, bindings)
+        }
+        "ionice" | "stdbuf" | "caffeinate" | "screen" | "systemd-run" | "flock" | "watch"
+        | "chrt" | "taskset" | "trap" | "start-job" | "start-process" | "pkexec" | "setsid"
+        | "su" | "runas" | "start" | "tmux" => launch_args(args, bindings),
+        _ => false,
+    }
+}
 
 pub(super) fn environment(args: &[Word]) -> Result<&[Word], String> {
     let mut words = args;
@@ -83,6 +144,14 @@ fn separate_value(short: &str, switches: &str, values: &str) -> Option<bool> {
 
 pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
     match name {
+        "ionice" => operands(args, "t", "cn", &["--class", "--classdata"]),
+        "stdbuf" => operands(args, "", "ioe", &["--input", "--output", "--error"]),
+        "builtin" | "coproc" => Some(args),
+        "screen" => operands(args, "dm", "S", &[]),
+        "flock" | "chrt" => operands(args, "", "", &[])?.get(1..),
+        "taskset" => operands(args, "c", "", &[])?.get(1..),
+        "caffeinate" => operands(args, "dimsu", "tw", &[]),
+        "systemd-run" => operands(args, "", "", &[]),
         "nohup" | "start-job" => operands(args, "", "", &[]),
         "setsid" => operands(args, "cfw", "", &[]),
         "exec" => operands(args, "cl", "a", &[]),
@@ -195,6 +264,8 @@ pub(super) fn script(
             operands(args, "", "", &[]).unwrap_or_else(|| after(args, 1))
         }
         "tmux" => tmux(args)?,
+        "watch" => operands(args, "bcdgptx", "n", &["--interval"])?,
+        "trap" => args.get(..1)?,
         "ssh" => {
             let opts = operands(args, "46AaCfGgKkMNnqsTtVvXxYy", "piloFJLRDbcESW", &[])?;
             opts.get(1..)?
@@ -222,7 +293,7 @@ pub(super) fn script(
     let line = joined(script);
     Some(
         check(bindings.resolve(&line), depth + 1, bindings)
-            || (name != "wsl" && launch_args(args, bindings)),
+            || (matches!(name, "cmd" | "pwsh" | "powershell") && launch_args(script, bindings)),
     )
 }
 
@@ -248,5 +319,5 @@ fn cargo_run(args: &[Word]) -> Option<bool> {
             "--bin=naparnik" | "--package=naparnik-cli" | "-p=naparnik-cli"
         )
     });
-    target.then(|| needs_approval(after(rest, end + 1).iter().map(|w| w.text.as_str())))
+    target.then(|| needs_approval(after(rest, end + 1).iter().map(|w| w.raw.as_str())))
 }
