@@ -40,7 +40,8 @@ pub const VALUE_SESSION: &str = "СЕССИЯ";
 pub const VALUE_PARAMS: &str = "ключ=значение;...";
 pub const ARG_SKILL: &str = "Навык из .workmate, .agents или .claude (skills/<ID>/SKILL.md): его текст уходит перед задачей";
 pub const ARG_PARAMS: &str = "Значения ${имя} навыка: \"ключ=значение;ключ=значение\"";
-pub const ARG_PROMPT: &str = "Текст задачи; \"-\" - прочитать из stdin";
+pub const ARG_PROMPT: &str =
+    "Текст задачи или \"-\" для чтения из stdin. С --attach текст можно опустить";
 pub const VALUE_FILE: &str = "ФАЙЛ";
 pub const ARG_OUTPUT_SCHEMA: &str = "Ответ по JSON Schema из файла (подмножество, см. README). \
     В stdout идёт одна строка JSON, а с --json ответ приходит в поле structured события turn_completed. \
@@ -73,8 +74,9 @@ pub const ARG_EPHEMERAL: &str = "Сохранить журнал сессии. �
 
 pub const ERROR: &str = "Ошибка";
 pub const WARNING: &str = "Предупреждение";
-pub const COMMAND_MARKER: &str =
-    "Для проверки запуска дочерних команд доступна только метка в окружении.";
+pub const COMMAND_MARKER: &str = "Дочерним командам нельзя загружать вложения. Сейчас Напарник распознаёт их только по метке в окружении. \
+    Если вы не прикрепляете файлы, ничего делать не нужно. \
+    Если прикрепляете, включите песочницу и проверяйте запросы на запуск команд.";
 
 pub const KEY_REJECTED: &str = "Сервер не принял ключ API";
 pub const LOGIN_HINT: &str = "Проверьте ключ (portal.1c.ru, раздел \"Ключи доступа\") и \
@@ -266,6 +268,14 @@ pub fn repl_help(workmate: &naparnik_core::workmate::Catalog) -> String {
 
 #[cfg(test)]
 #[test]
+fn the_command_marker_warning_explains_when_to_act() {
+    assert!(COMMAND_MARKER.contains("вложени"));
+    assert!(COMMAND_MARKER.contains("ничего делать не нужно"));
+    assert!(COMMAND_MARKER.contains("песочниц"));
+}
+
+#[cfg(test)]
+#[test]
 fn repl_help_marks_tui_only_commands() {
     let help = repl_help(&naparnik_core::workmate::Catalog::default());
     for name in ["/find", "/mouse", "/finish"] {
@@ -385,13 +395,6 @@ pub fn trust_changed(sections: &str) -> String {
 pub const TRUST_UNPINNED: &str = "Каталог добавлен в доверенные прежней версией naparnik, которая \
      не запоминала содержимое файла настроек: подтвердите доверие ещё раз.";
 pub const SESSION_SAVED: &str = "Сессия:";
-/// The history file of the input field and the external editor (Ctrl+G).
-pub const HISTORY_FAILED: &str = "история ввода недоступна";
-pub const HISTORY_NOT_SAVED: &str = "Часть истории ввода может не сохраниться после выхода.";
-pub const EDITOR_FILE_FAILED: &str = "не удалось создать или прочитать файл для редактора";
-pub const EDITOR_EMPTY: &str = "в $VISUAL или $EDITOR не указана программа";
-pub const EDITOR_NOT_STARTED: &str = "не удалось запустить редактор";
-pub const EDITOR_FAILED: &str = "редактор завершился с ошибкой, текст не изменён";
 pub const JOURNAL_OFF: &str = "журнал сессии не ведётся";
 pub const SESSION_NOT_FOUND: &str = "сессия не найдена:";
 /// "режим сеанса <saved> шире разрешённого настройками, используется <mode>".
@@ -440,6 +443,8 @@ pub const REPL_RESUME_BAD_NUMBER: &str = "Нет сессии с таким но
 pub const REPL_RESUME_REMOVED: &str =
     "Эта сессия устарела и сейчас удаляется (sessions.keep_days); выберите другую.";
 pub const REPL_RESUME_FAILED: &str = "не удалось открыть сессию";
+pub const REPL_FORK_INTERRUPTED: &str =
+    "Копирование может завершиться позже. Проверьте список веток в /resume.";
 /// Before each line about the 1C roots in `naparnik doctor`.
 pub const ONEC_STATUS: &str = "1С:";
 pub const PROJECT_TRUSTED: &str = "доверенный";

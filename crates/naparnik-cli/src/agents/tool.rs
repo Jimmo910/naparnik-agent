@@ -326,7 +326,7 @@ fn final_progress(ctx: &ToolContext, finished: &Finished, line: &str) {
     };
     let status = match finished.status {
         // The line interface prints only "ok" for these results.
-        Status::Done | Status::Early => return progress(ctx, line),
+        Status::Done | Status::NoFinalAnswer { .. } | Status::Early => return progress(ctx, line),
         Status::Failed(_) => text::FAILURE,
         Status::Stopped => text::STOPPED,
         Status::Limit => text::LIMIT,
@@ -339,6 +339,10 @@ fn final_progress(ctx: &ToolContext, finished: &Finished, line: &str) {
 fn report(label: &str, finished: &Finished, facts: &Facts, ctx: &ToolContext) -> ToolOutput {
     let (status, outcome) = match &finished.status {
         Status::Done => (model_text::DONE.to_owned(), text::DONE.to_owned()),
+        Status::NoFinalAnswer { early } => (
+            model_text::no_final_answer(*early, !finished.text.is_empty()),
+            text::no_final_answer(*early, !finished.text.is_empty()),
+        ),
         Status::Early => (
             model_text::early(finished.timeout),
             text::early(finished.timeout),
@@ -368,7 +372,10 @@ fn report(label: &str, finished: &Finished, facts: &Facts, ctx: &ToolContext) ->
     let text = format!("{head}{}", truncate_middle(answer, room));
     let line = format!("{outcome}{}", facts.outcome);
     final_progress(ctx, finished, &line);
-    let output = if matches!(finished.status, Status::Done | Status::Early) {
+    let output = if matches!(
+        finished.status,
+        Status::Done | Status::NoFinalAnswer { .. } | Status::Early
+    ) {
         ToolOutput::ok(text)
     } else {
         ToolOutput::error(text)

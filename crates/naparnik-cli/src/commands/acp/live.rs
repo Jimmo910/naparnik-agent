@@ -76,6 +76,7 @@ pub(super) struct Opening {
     pub(super) commands: UnboundedReceiver<Command>,
     /// Told when the session has ended.
     pub(super) end: oneshot::Sender<()>,
+    pub(super) stopping: tokio::sync::watch::Receiver<()>,
 }
 
 /// The session and the updates that show what was said in it before.
@@ -99,7 +100,8 @@ pub(super) async fn run(mut opening: Opening) {
                 let failure = Failure::new(INVALID_REQUEST, text::LOAD_CANCELLED);
                 opening.peer.fail(&opening.request, &failure);
             }
-            return abandon(starting, servers, CLOSE_WAIT).await;
+            let wait = tokio::time::timeout(CLOSE_WAIT, opening.stopping.changed());
+            return abandon(starting, servers, wait).await;
         }
         started = &mut starting => started,
     };
@@ -157,16 +159,20 @@ fn start_aside(
 /// Waits up to `wait` for a start nobody needs any more, and ends the session if it was ready by
 /// then. Otherwise it stops the MCP servers of the start, also of one that is stuck where it
 /// cannot be stopped.
-pub(super) async fn abandon(starting: Starting, servers: StartingServers, wait: Duration) {
-    let ended = tokio::time::timeout(wait, starting).await;
-    if let Ok(Ok(Some(Ok((_ctx, mut session, _))))) = ended {
+pub(super) async fn abandon(starting: Starting, servers: StartingServers, wait: impl Future) {
+    let ended = tokio::select! {
+        biased;
+        result = starting => result.ok().flatten(),
+        _ = wait => None,
+    };
+    if let Some(Ok((_ctx, mut session, _))) = ended {
         session.close().await;
     } else {
         servers.give_up().await;
     }
 }
 
-async fn start(
+pub(super) async fn start(
     load: &Load,
     cwd: &Path,
     past: Option<&str>,
@@ -176,7 +182,9 @@ async fn start(
     let (source, history) = match past {
         None => (Source::New { journal: true }, Vec::new()),
         Some(id) => {
+            // Check for shutdown after disk I/O, before starting any servers.
             let locked = sessions::find(&ctx, id)?;
+            tokio::task::yield_now().await;
             let history = sessions::replay(&locked.journal, &ctx.cwd, sessions::MAX_HISTORY);
             (Source::Resume(Box::new(locked)), history)
         }

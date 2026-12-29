@@ -342,6 +342,25 @@ fn an_interruption_stops_the_goal() {
 }
 
 #[test]
+fn esc_during_the_error_hook_stops_the_goal_and_keeps_the_error() {
+    let error = r#"{"type":"error","kind":"network","message":"нет связи"}"#;
+    for interrupt in [false, true] {
+        let mut t = T::new();
+        t.submit("/goal x");
+        goal_turn(&mut t, None);
+        t.submit("вопрос");
+        t.ev(Event::TurnStarted);
+        if interrupt {
+            assert_eq!(t.key(KeyCode::Esc), ["op Interrupt"]);
+        }
+        let out = t.ev(serde_json::from_str(error).unwrap());
+        assert!(has(&out, "нет связи"), "{out:?}");
+        assert_eq!(has(&out, "Цель снята: ход прерван."), interrupt, "{out:?}");
+        assert_eq!(has(&t.tick(SEC), "send"), !interrupt);
+    }
+}
+
+#[test]
 fn the_budget_threshold_stops_the_goal() {
     let mut t = T::new();
     t.submit("/goal x");

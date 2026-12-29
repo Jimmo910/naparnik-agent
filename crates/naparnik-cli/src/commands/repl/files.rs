@@ -22,8 +22,17 @@ pub(in crate::commands) async fn attachments(
 ) -> anyhow::Result<u8> {
     let (_, consent) = client_with_consent(ctx, ctx.key()?)?;
     let message = match action {
-        AttachmentsCommand::Status if consent.is_granted()? => text::GRANTED,
-        AttachmentsCommand::Status => text::NOT_GRANTED,
+        AttachmentsCommand::Status => {
+            let status = consent.status()?;
+            if let Some(error) = status.unavailable {
+                eprintln!("{} {error}", text::UPLOAD_UNAVAILABLE);
+            }
+            if status.saved {
+                text::GRANTED
+            } else {
+                text::NOT_GRANTED
+            }
+        }
         AttachmentsCommand::Forget => {
             consent.withdraw()?;
             text::FORGOTTEN
@@ -34,7 +43,7 @@ pub(in crate::commands) async fn attachments(
             }
             let question = consent.advance_question();
             let signal = crate::signals::terminated();
-            let mut term = Terminal::new()?;
+            let mut term = Terminal::new(crate::signals::Interrupts::new()?)?;
             let mut eof = false;
             let mut prompts = FilePrompts::new(&mut term, &mut eof);
             let allowed = tokio::select! {
@@ -124,11 +133,16 @@ impl<'a> FilePrompts<'a> {
     }
 }
 
+enum PathOffer {
+    File(String),
+    TextOnly(&'static str),
+}
+
 async fn check_line_path(
     path: &str,
     check: impl Future<Output = Result<String, &'static str>>,
     status: impl FnOnce(&'static str),
-) -> Result<Option<String>, String> {
+) -> Option<PathOffer> {
     tokio::pin!(check);
     let result = tokio::select! {
         biased;
@@ -139,9 +153,34 @@ async fn check_line_path(
         result = &mut check => result,
     };
     match result {
-        Ok(name) => Ok(Some(name)),
-        Err(reason) if files::path_token(path) => Err(text::path_error(reason)),
-        Err(_) => Ok(None),
+        Ok(name) => Some(PathOffer::File(name)),
+        Err(reason) if files::path_token(path) => Some(PathOffer::TextOnly(reason)),
+        Err(_) => None,
+    }
+}
+
+enum PathAnswer {
+    Attach(FileCommand),
+    Text(String),
+    Cancel,
+}
+
+impl PathOffer {
+    fn prompt(&self, code: &str) -> String {
+        match self {
+            Self::File(name) => text::path_choice(&files::text::offer(name), Some(code)),
+            Self::TextOnly(reason) => text::path_choice(reason, None),
+        }
+    }
+
+    fn answer(&self, input: &str, answer: Option<&str>, code: &str) -> PathAnswer {
+        match (self, answer) {
+            (_, Some(text::SEND_PATH)) => PathAnswer::Text(input.to_owned()),
+            (Self::File(_), Some(answer)) if answer == code => {
+                PathAnswer::Attach(FileCommand::attach(input))
+            }
+            _ => PathAnswer::Cancel,
+        }
     }
 }
 
@@ -203,10 +242,11 @@ impl Repl {
                 return Ok(());
             }
         }
-        self.apply_file_command(command).await
+        self.apply_file_command(command).await?;
+        Ok(())
     }
 
-    async fn apply_file_command(&mut self, command: FileCommand) -> io::Result<()> {
+    async fn apply_file_command(&mut self, command: FileCommand) -> io::Result<bool> {
         let mut uploads = self.session.uploads.lock().await;
         let policy = self.session.handle.policy.borrow().clone();
         let prompts = Mutex::new(FilePrompts::new(&mut self.term, &mut self.eof));
@@ -218,6 +258,7 @@ impl Repl {
             })
             .await;
         prompts.into_inner().status?;
+        let applied = result.is_ok();
         match result {
             Ok(Some(report)) => println!("{report}"),
             Ok(None) => {}
@@ -226,7 +267,7 @@ impl Repl {
         if !list {
             println!("{}", uploads.summary());
         }
-        Ok(())
+        Ok(applied)
     }
 
     /// Only an input from the main prompt takes the current draft, never loop
@@ -259,28 +300,34 @@ impl Repl {
             return Ok(false);
         };
         let check = crate::attachments::path::inspect(path);
-        match check_line_path(path, check, |line| eprintln!("{line}")).await {
-            Ok(Some(name)) => self.choose_path(path, &name).await?,
-            Ok(None) => return Ok(false),
-            Err(reason) => eprintln!("{reason}"),
-        }
+        let Some(offer) = check_line_path(path, check, |line| eprintln!("{line}")).await else {
+            return Ok(false);
+        };
+        self.choose_path(input, &offer).await?;
         Ok(true)
     }
 
-    async fn choose_path(&mut self, path: &str, name: &str) -> anyhow::Result<()> {
-        let id = new_session_id();
-        let code = &id[id.len() - 4..];
-        let prompt = text::path_choice(&files::text::offer(name), code);
-        let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
-        let read = prompts.term.ask(&prompt).await?;
-        match prompts.line(read).as_deref() {
-            Some(text::SEND_PATH) => self.send_message(path.to_owned()).await?,
-            Some(answer) if answer == code => {
-                self.apply_file_command(FileCommand::attach(path)).await?;
+    async fn choose_path(&mut self, input: &str, offer: &PathOffer) -> anyhow::Result<()> {
+        loop {
+            let id = new_session_id();
+            let code = &id[id.len() - 4..];
+            let prompt = offer.prompt(code);
+            let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
+            let read = prompts.term.ask(&prompt).await?;
+            match offer.answer(input, prompts.line(read).as_deref(), code) {
+                PathAnswer::Text(message) => return self.send_message(message).await,
+                PathAnswer::Attach(file) => {
+                    if self.apply_file_command(file).await? || self.eof {
+                        return Ok(());
+                    }
+                }
+                PathAnswer::Cancel => {
+                    println!("{}", naparnik_core::display::sanitize(input));
+                    println!("{}", self.session.uploads.lock().await.summary());
+                    return Ok(());
+                }
             }
-            _ => println!("{}", self.session.uploads.lock().await.summary()),
         }
-        Ok(())
     }
 
     async fn send_files(&mut self, input: &str) -> anyhow::Result<()> {
@@ -302,18 +349,17 @@ impl Repl {
             let question = text::buffered(&uploads.summary(), count);
             let mut prompts = FilePrompts::new(prompts.term, prompts.eof);
             if !prompts.ask_code(&question, false, true).await? {
-                eprintln!("{}", text::CANCELLED);
                 if let Ok(draft) = prepared {
                     uploads.defer(draft);
                 }
+                show_saved_draft(text::CANCELLED, &uploads.summary());
                 return Ok(());
             }
         }
         let sender = self.session.handle.attachment_sender();
         let result = prepared.and_then(|draft| uploads.send(&sender, draft, None));
         if let Err(error) = result {
-            eprintln!("{error}");
-            println!("{}", uploads.summary());
+            show_saved_draft(&error, &uploads.summary());
             return Ok(());
         }
         drop(uploads);
@@ -326,7 +372,7 @@ impl Repl {
         }
         if input == "\x1b" {
             if self.session.handle.sending_attachments() {
-                let _ = self.session.handle.ops.send(Op::Interrupt);
+                let _ = self.send(Op::Interrupt);
             }
             return true;
         }
@@ -383,6 +429,7 @@ impl Repl {
                     uploads.keep_question(&question);
                     self.renderer.close_line()?;
                     let mut out = self.term.lines.output(io::stdout());
+                    writeln!(out, "{}", files::text::DRAFT_SAVED)?;
                     writeln!(out, "{}", uploads.summary())?;
                 }
             }
@@ -392,10 +439,58 @@ impl Repl {
     }
 }
 
+fn show_saved_draft(reason: &str, summary: &str) {
+    if reason == text::CANCELLED {
+        eprintln!("{}", text::UPLOAD_CANCELLED);
+    } else {
+        eprintln!("{reason}");
+    }
+    println!("{}\n{summary}", files::text::DRAFT_SAVED);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{IdlePresses, Lines};
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_sentence_starting_with_a_network_path_can_be_sent_verbatim() {
+        for line in [
+            r"\\disk.invalid\bases\Торговля выгрузи остатки в отчёт.xlsx",
+            r"Z:\bases\Торговля выгрузи остатки в отчёт.xlsx",
+        ] {
+            let offer = crate::attachments::path::offer_with(line, |_| false, |_| panic!());
+            let check = std::future::ready(offer);
+            let choice = check_line_path(line, check, |_| {}).await.unwrap();
+            let prompt = choice.prompt("1234");
+            assert!(prompt.contains(line) && prompt.contains(text::SEND_PATH));
+            assert!(matches!(
+                choice.answer(line, Some("/text"), "1234"),
+                PathAnswer::Text(message) if message == line
+            ));
+        }
+    }
+
+    #[test]
+    fn only_the_displayed_code_selects_the_file() {
+        let line = r#""Z:\my docs\scan.pdf""#;
+        let choice = PathOffer::File("scan.pdf".into());
+        for answer in [None, Some(""), Some("yes"), Some("text"), Some("123")] {
+            assert!(matches!(
+                choice.answer(line, answer, "1234"),
+                PathAnswer::Cancel
+            ));
+        }
+        assert!(matches!(
+            choice.answer(line, Some("1234"), "1234"),
+            PathAnswer::Attach(file) if file == FileCommand::attach(line)
+        ));
+        assert!(matches!(
+            choice.answer(line, Some("/text"), "1234"),
+            PathAnswer::Text(message) if message == line
+        ));
+    }
 
     #[tokio::test]
     async fn a_slow_drive_reports_progress_and_keeps_sentences_as_messages() {
@@ -404,20 +499,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Err(files::text::PATH_TIMEOUT)
         };
-        let sentence = r"\\disk.invalid\bases\Торговля выгрузи остатки в отчёт.xlsx";
+        let sentence = "/docs/project найди отчёт.docx";
         let result = check_line_path(sentence, check, |line| status.push(line)).await;
         assert_eq!(status, [files::text::CHECKING_PATH]);
-        assert_eq!(result, Ok(None));
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_single_unavailable_path_offers_only_text_or_cancel() {
         for path in [
-            r"Z:\docs\scan.pdf",
-            r#""\\disk.invalid\docs\my scan.pdf""#,
+            r"C:\docs\scan.pdf",
+            r#""C:\docs\my scan.pdf""#,
             r"/docs/my\ scan.pdf",
         ] {
             for reason in [files::text::PATH_TIMEOUT, files::text::PATH_UNAVAILABLE] {
                 let check = std::future::ready(Err(reason));
-                let error = check_line_path(path, check, |_| {}).await.unwrap_err();
-                assert!(error.contains(reason) && error.contains("/attach"));
-                assert!(error.contains("добавьте перед ним несколько слов"));
+                let choice = check_line_path(path, check, |_| {}).await.unwrap();
+                let prompt = choice.prompt("1234");
+                assert!(prompt.contains(reason) && prompt.contains("/attach"));
+                assert!(prompt.contains("/text") && !prompt.contains("1234"));
+                for answer in [None, Some(""), Some("1234"), Some("yes")] {
+                    assert!(matches!(
+                        choice.answer(path, answer, "1234"),
+                        PathAnswer::Cancel
+                    ));
+                }
+                assert!(matches!(
+                    choice.answer(path, Some("/text"), "1234"),
+                    PathAnswer::Text(message) if message == path
+                ));
             }
         }
     }

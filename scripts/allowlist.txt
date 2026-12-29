@@ -15,7 +15,6 @@
 
 # ---- c. files over 500 production lines
 file crates/naparnik-core/src/engine.rs 1080
-file crates/naparnik-cli/src/commands/repl.rs 590
 file crates/naparnik-core/src/danger.rs 847
 file crates/naparnik-api/src/client.rs 621
 file crates/naparnik-core/src/config/mod.rs 543

@@ -1,9 +1,11 @@
-//! Messages for `naparnik logout`.
+//! Messages for login and logout.
 
 use std::path::Path;
 
 use naparnik_core::display::sanitize;
 
+pub(super) const LOGIN_UNLOCKED: &str =
+    "Сохраняю ключ без блокировки. Пока идёт запись, не входите из другого окна.";
 pub(super) const LOGOUT_DONE: &str = "Ключ удалён:";
 pub(super) const LOGOUT_NONE: &str = "Сохранённого ключа нет:";
 pub(super) const LOGOUT_FAILED: &str = "не удалось удалить файл ключа";

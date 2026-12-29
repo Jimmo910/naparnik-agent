@@ -34,8 +34,7 @@ use tokio::task::JoinHandle;
 use super::tui_host::Host;
 use crate::retention::Retention;
 
-use crate::cli::{Cli, SessionArgs};
-use crate::commands::repl::{self, Start};
+use crate::cli::SessionArgs;
 use crate::context::Context;
 use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, with_advice};
 use crate::history;
@@ -43,11 +42,12 @@ use crate::session::{self, Session, Setup, Source};
 use crate::signals::Interrupts;
 use crate::text;
 
-pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<u8> {
-    let (mut ctx, journal) = repl::load(cli, args, start)?;
-    if !super::onboarding::permit_session(&ctx).await? {
-        return Ok(EXIT_OK);
-    }
+pub async fn run(
+    mut ctx: Context,
+    journal: Option<history::Locked>,
+    args: &SessionArgs,
+    mut interrupts: Interrupts,
+) -> anyhow::Result<u8> {
     let warnings_before_trust = ctx.config.warnings.len();
     if !ask_trust(&mut ctx).await? {
         return Ok(EXIT_OK);
@@ -71,15 +71,15 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     // Ctrl+C while the MCP servers start (the TUI is not up yet, so it is a signal): return
     // normally as `exec` does, instead of dying by the default action and leaving the children
     // behind.
-    let mut interrupts = Interrupts::new()?;
     let notice = crate::mcp::starting_text(&ctx);
     let start = session::start(&ctx, setup, source, session::Mcp::Start);
     let mut session = tokio::select! {
-        session = with_notice(&notice, start) => session?,
+        biased;
         () = interrupts.next() => {
             eprintln!("\n{}", text::INTERRUPTED);
             return Ok(EXIT_INTERRUPTED);
         }
+        session = with_notice(&notice, start) => session?,
     };
     let retention = session::start_retention(&ctx, &session);
     let mode = session.mode;

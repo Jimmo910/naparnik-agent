@@ -41,6 +41,20 @@ fn help_pages_are_russian_and_succeed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn exec_usage_requires_a_prompt_unless_a_file_is_attached() -> anyhow::Result<()> {
+    for args in [["exec", "--help"], ["help", "exec"]] {
+        let page = String::from_utf8(naparnik(&args)?.stdout)?;
+        let usage = page.split("\n\n").find(|s| s.contains("Вызов:")).unwrap();
+        assert!(
+            usage.contains("naparnik exec [ПАРАМЕТРЫ] <ЗАДАЧА>"),
+            "{page}"
+        );
+        assert!(usage.contains("--attach <ФАЙЛ> [ЗАДАЧА]"), "{page}");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_version_option_is_told_in_russian_and_works() -> anyhow::Result<()> {
     let help = naparnik(&["--help"])?;
     let page = String::from_utf8(help.stdout)?;

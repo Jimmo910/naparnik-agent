@@ -27,16 +27,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use naparnik_core::config::PermissionMode;
-use naparnik_core::display::sanitize;
 use naparnik_core::permissions::mode_label;
 use naparnik_core::protocol::{Decision, Event, Op};
-use naparnik_core::session::{LockError, list_sessions};
+use naparnik_core::session::list_sessions;
 use naparnik_core::slash::{Command, DiffShow, Input};
 use naparnik_tui::notify::LineSignals;
 use naparnik_tui::terminal::line::Submission;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::cli::{Cli, SessionArgs};
+use crate::cli::SessionArgs;
 use crate::commands::budget;
 use crate::context::Context;
 use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error_at};
@@ -66,6 +65,8 @@ mod shell;
 mod signals;
 mod status;
 mod switch;
+pub use switch::Start;
+pub(super) use switch::load;
 mod typed;
 mod workmate;
 
@@ -184,8 +185,7 @@ fn read_lines(input: impl io::BufRead, tx: &UnboundedSender<io::Result<Submissio
 }
 
 impl Terminal {
-    fn new() -> anyhow::Result<Self> {
-        let mut interrupts = Interrupts::new()?;
+    fn new(mut interrupts: Interrupts) -> anyhow::Result<Self> {
         Ok(Self {
             lines: Lines::open(&mut interrupts)?,
             interrupts,
@@ -278,57 +278,20 @@ struct Repl {
     loops: naparnik_core::loops::Scheduler,
     signals: LineSignals,
     deliveries: naparnik_core::queue::Deliveries,
+    /// The interrupt can reach the engine after it has already sent the end event.
+    interrupting: bool,
     watch: background::Watch,
 }
 
-/// Which session the dialogue starts with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Start {
-    /// A new session.
-    New,
-    /// The latest session of the project (`--continue`, `resume` without an id).
-    Continue,
-    /// The session with this id (`resume <id>`): in its own working directory unless `--cwd`.
-    Resume(String),
-}
-
-/// The context of the run and the journal to resume, if any.
-pub(super) fn load(
-    cli: &Cli,
-    args: &SessionArgs,
-    start: Start,
-) -> anyhow::Result<(Context, Option<history::Locked>)> {
-    let load = |cwd: Option<&std::path::Path>| Context::load_for(cli, cwd, args.trust_project);
-    Ok(match start {
-        Start::New => (load(args.cwd.as_deref())?, None),
-        Start::Continue => {
-            let ctx = load(args.cwd.as_deref())?;
-            let locked = history::latest(&ctx.dirs.data, &ctx.config.project_root)?;
-            history::check_server(&locked.journal, &ctx.config.settings.base_url)?;
-            (ctx, Some(locked))
-        }
-        Start::Resume(id) => {
-            let locked = history::by_id(&history::data_dir()?, &id)?;
-            let cwd = history::resume_cwd(args.cwd.as_deref(), &locked.journal);
-            let ctx = load(cwd.as_deref())?;
-            history::check_server(&locked.journal, &ctx.config.settings.base_url)?;
-            (ctx, Some(locked))
-        }
-    })
-}
-
 pub(super) async fn run(
-    cli: &Cli,
+    mut ctx: Context,
+    journal: Option<history::Locked>,
     args: &SessionArgs,
-    start: Start,
+    interrupts: Interrupts,
     termination: &mut super::exec::Termination,
 ) -> anyhow::Result<u8> {
-    let (mut ctx, journal) = load(cli, args, start)?;
-    if !super::onboarding::permit_session(&ctx).await? {
-        return Ok(EXIT_OK);
-    }
     termination.listen(&ctx.renewals);
-    let mut term = Terminal::new()?;
+    let mut term = Terminal::new(interrupts)?;
     let trusted = tokio::select! {
         result = ask_trust(&mut ctx, &mut term) => result?,
         _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
@@ -353,12 +316,13 @@ pub(super) async fn run(
     };
     // Ctrl+C while the MCP servers start: as in `exec`.
     let session = tokio::select! {
-        session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
-        _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
+        biased;
         () = term.interrupts.next() => {
             eprintln!("\n{}", text::INTERRUPTED);
             return Ok(EXIT_INTERRUPTED);
         }
+        _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
+        session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
     };
     let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);
@@ -395,6 +359,7 @@ pub(super) async fn run(
         eof: false,
         git: None,
         deliveries: naparnik_core::queue::Deliveries::default(),
+        interrupting: false,
     };
     let result = repl.run().await;
     repl.session.close().await;
@@ -427,7 +392,8 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
 }
 
 impl Repl {
-    fn send(&self, op: Op) -> anyhow::Result<()> {
+    fn send(&mut self, op: Op) -> anyhow::Result<()> {
+        self.interrupting |= matches!(op, Op::Interrupt);
         if self.session.handle.ops.send(op).is_err() {
             bail!(text::ENGINE_GONE);
         }
@@ -580,72 +546,6 @@ impl Repl {
         Ok(())
     }
 
-    /// `/resume [number]`: lists the other sessions of the project, asks for a number unless one
-    /// was given, and switches to the chosen one.
-    async fn resume(&mut self, number: &str) -> anyhow::Result<()> {
-        let data = self.ctx.dirs.data.clone();
-        let sessions = tokio::task::spawn_blocking(move || list_sessions(&data)).await?;
-        let sessions = history::resumable(
-            sessions,
-            &self.ctx.config.project_root,
-            &self.session.session_id,
-        );
-        if sessions.is_empty() {
-            println!("{}", text::REPL_RESUME_NONE);
-            return Ok(());
-        }
-        let answer = if number.is_empty() {
-            println!("{}", text::REPL_RESUME_TITLE);
-            print!("{}", history::numbered(&sessions));
-            match self.term.ask(text::REPL_RESUME_PROMPT).await? {
-                Read::Line(line) => line,
-                Read::Eof => {
-                    self.eof = true;
-                    return Ok(());
-                }
-                Read::Interrupted | Read::Due => {
-                    println!();
-                    return Ok(());
-                }
-            }
-        } else {
-            number.to_owned()
-        };
-        if answer.trim().is_empty() {
-            return Ok(());
-        }
-        let Some(chosen) = history::pick(&answer, sessions.len()).and_then(|i| sessions.get(i))
-        else {
-            println!(
-                "{} {}",
-                text::REPL_RESUME_BAD_NUMBER,
-                sanitize(answer.trim())
-            );
-            return Ok(());
-        };
-        if !self.retention.protect(&chosen.session_id) {
-            println!("{}", text::REPL_RESUME_REMOVED);
-            return Ok(());
-        }
-        let locked = match history::open(&chosen.path) {
-            Ok(locked) => locked,
-            // Open in another process: stay in the current session.
-            Err(e) if e.downcast_ref::<LockError>().is_some() => {
-                eprintln!("{}: {e}", text::ERROR);
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("{}: {}: {e}", text::ERROR, text::REPL_RESUME_FAILED);
-                return Ok(());
-            }
-        };
-        if let Err(e) = history::check_server(&locked.journal, &self.ctx.config.settings.base_url) {
-            eprintln!("{}: {e}", text::ERROR);
-            return Ok(());
-        }
-        self.switch(locked).await
-    }
-
     /// `/diff`: see [`changes`].
     async fn diff(&mut self, show: Option<DiffShow>) {
         let Some(show) = show else {
@@ -660,6 +560,8 @@ impl Repl {
         let mut progress = crate::attachments::Progress::default();
         loop {
             tokio::select! {
+                biased;
+                () = self.term.interrupts.next() => self.send(Op::Interrupt)?,
                 event = self.session.handle.events.recv() => {
                     let Some(event) = event else {
                         bail!(text::ENGINE_GONE);
@@ -671,18 +573,13 @@ impl Repl {
                     self.observe(&event);
                     self.renderer.event(&event)?;
                     self.file_event(&event, &mut progress).await?;
-                    self.queue_event(&event)?;
-                    if let Event::Error { kind, message } = &event
-                        && budget::wants_reset_time(*kind, message)
-                        && let Some(note) = budget::reset_note(&self.session.client).await
-                    {
-                        eprintln!("{note}");
-                    }
-                    if done(&event) {
+                    self.show_reset_time(&event).await;
+                    let done = done(&event);
+                    let event = self.queue_event(event, done)?;
+                    if done {
                         return Ok(event);
                     }
                 }
-                () = self.term.interrupts.next() => self.send(Op::Interrupt)?,
                 Some(line) = self.term.lines.recv(), if self.term.lines.drop_typeahead => {
                     self.typed_in_turn(&line)?;
                 }

@@ -46,6 +46,10 @@ const PROGRESS_CHARS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Status {
     Done,
+    /// The turn ended normally but supplied no final text.
+    NoFinalAnswer {
+        early: bool,
+    },
     /// The user asked it to finish; its answer is what it had by then.
     Early,
     Failed(String),
@@ -66,7 +70,7 @@ pub(super) enum Timeout {
 pub(super) struct Finished {
     pub(super) status: Status,
     pub(super) timeout: Option<Timeout>,
-    /// The agent's last message.
+    /// The agent's last nonempty message.
     pub(super) text: String,
     /// The commands it called, with their exit codes.
     pub(super) commands: Vec<Ran>,
@@ -268,15 +272,16 @@ impl Child {
                     return Status::Early;
                 }
                 Ok(()) = self.policy.changed() => self.follow_mode(),
-                () = self.ctx.finish_asked(), if !self.stage.finishing() => {
-                    question = None;
-                    if let Some(status) = self.finish_early() {
-                        return status;
-                    }
-                }
+                // A limit refusal may already be waiting when /finish arrives.
                 (asked, decision) = answered(&mut question) => {
                     question = None;
                     if let Some(status) = self.decided(&asked, decision) {
+                        return status;
+                    }
+                }
+                () = self.ctx.finish_asked(), if !self.stage.finishing() => {
+                    question = None;
+                    if let Some(status) = self.finish_early() {
                         return status;
                     }
                 }
@@ -459,7 +464,7 @@ impl Child {
             }
             Event::TurnCompleted {
                 stopped_by_user, ..
-            } => return Some(self.completed(stopped_by_user)),
+            } => return self.completed(stopped_by_user),
             Event::TurnInterrupted => return self.interrupted(),
             Event::Error { kind, message } => {
                 return Some(if kind == ErrorKind::BudgetExceeded {

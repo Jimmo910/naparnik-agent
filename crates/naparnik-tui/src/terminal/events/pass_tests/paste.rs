@@ -308,7 +308,7 @@ fn an_unavailable_drive_keeps_the_draft_editable() {
 }
 
 #[test]
-fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
+fn text_with_a_line_break_is_refused_in_the_open_file_offer() {
     for path in [
         r"C:\docs\a.png",
         r#""C:\docs\my scan.pdf""#,
@@ -325,14 +325,20 @@ fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
                 let enter = check_fast_path(&mut ui, path, at + Duration::from_millis(50));
                 show_offer(&mut ui, enter);
                 assert!(apply(&mut ui, pass(enter + gap, keys(tail))).is_empty());
-                let fx = apply(&mut ui, pass(enter + gap * 2, keys("\n")));
-                assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]), "{fx:?}");
-                assert!(format!("{fx:?}").contains("полсекунды"));
+                assert!(apply(&mut ui, pass(enter + gap * 2, keys("\n"))).is_empty());
                 assert!(
                     ui.handle(AppInput::Tick(enter + gap * 2 + ANSWER_DELAY))
                         .is_empty()
                 );
-                assert_eq!(ui.input.expanded_text(), format!("{path}{tail}"));
+                assert!(ui.dialog_open());
+                assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+                let later = enter + gap * 2 + ANSWER_DELAY * 2;
+                assert!(apply(&mut ui, pass(later, keys("\n"))).is_empty());
+                assert!(ui.handle(AppInput::Tick(later + ANSWER_DELAY)).is_empty());
+                assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+                let back = later + ANSWER_DELAY * 2;
+                assert!(apply(&mut ui, pass(back, [key(KeyCode::Esc)])).is_empty());
+                assert_eq!(ui.input.expanded_text(), path);
                 assert!(ui.input.history().is_empty());
             }
         }
@@ -340,7 +346,7 @@ fn continuing_a_fast_draft_after_the_offer_waits_for_confirmation() {
 }
 
 #[test]
-fn resuming_the_offer_keeps_marked_and_hand_typed_input_distinct() {
+fn the_file_offer_refuses_text_for_marked_and_hand_typed_paths() {
     let path = "~/docs/a.png";
     for marked in [false, true] {
         let mut ui = app();
@@ -357,16 +363,22 @@ fn resuming_the_offer_keeps_marked_and_hand_typed_input_distinct() {
         };
         assert_eq!(check, [inspection(path)]);
         show_offer(&mut ui, at);
-        assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("y"))).is_empty());
-        let fx = apply(&mut ui, pass(at + ANSWER_DELAY * 2, keys("\n")));
-        if marked {
-            assert!(format!("{fx:?}").contains("полсекунды"));
-            assert_eq!(ui.input.expanded_text(), "~/docs/a.pngy");
-        } else {
-            assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
-                text: "~/docs/a.pngy".into()
-            })));
-        }
+        let later = at + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(later, keys("y"))).is_empty());
+        assert!(apply(&mut ui, pass(later + ANSWER_DELAY, keys("\n"))).is_empty());
+        assert!(
+            ui.handle(AppInput::Tick(later + ANSWER_DELAY * 2))
+                .is_empty()
+        );
+        assert!(ui.dialog_open());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+        let joined = later + ANSWER_DELAY * 3;
+        assert!(apply(&mut ui, pass(joined, keys("y\n"))).is_empty());
+        assert!(ui.handle(AppInput::Tick(joined + ANSWER_DELAY)).is_empty());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+        let back = joined + ANSWER_DELAY * 2;
+        assert!(apply(&mut ui, pass(back, [key(KeyCode::Esc)])).is_empty());
+        assert_eq!(ui.input.expanded_text(), path);
     }
 }
 
@@ -385,7 +397,7 @@ fn a_fast_network_path_waits_for_confirmation_after_the_hint() {
             let enter = at + Duration::from_millis(delay);
             let hint = apply(&mut ui, pass(enter, keys("\n")));
             assert!(matches!(&hint[..], [AppEffect::InsertHistory(_)]), "{path}");
-            assert!(format!("{hint:?}").contains("проверить сетевой путь"));
+            assert!(format!("{hint:?}").contains("прикрепить ли файл"));
             let drawn = enter + Duration::from_millis(40);
             InputWork::default().finish_frame(&mut ui, None, enter, drawn);
             let early = drawn + Duration::from_millis(499);
@@ -443,7 +455,7 @@ fn a_sentence_in_a_marked_paste_is_ready_as_text_on_enter() {
 }
 
 #[test]
-fn a_sentence_on_a_slow_drive_still_uses_the_users_enter() {
+fn a_sentence_starting_with_a_share_can_be_kept_as_text() {
     let mut ui = app();
     let line = r"\\disk.invalid\bases\Торговля выгрузи остатки в отчёт.xlsx";
     let at = Instant::now();
@@ -453,13 +465,18 @@ fn a_sentence_on_a_slow_drive_still_uses_the_users_enter() {
         apply(&mut ui, pass(at + ANSWER_DELAY, keys("\n"))),
         [inspection(line)]
     );
-    let reply = FileReply::Inspected {
-        id: 1,
-        result: Err(files::text::PATH_TIMEOUT),
-    };
-    let fx = ui.handle(AppInput::Host(HostReply::FilesForMessage(reply)));
+    assert!(inspected(&mut ui, Some(line)).is_empty());
+    let shown = at + ANSWER_DELAY;
+    assert!(ui.handle(AppInput::Tick(shown)).is_empty());
+    assert!(screen(&ui).contains(r"\\disk.invalid\bases"));
+    assert!(screen(&ui).contains(files::text::KEEP));
+    let choose = shown + ANSWER_DELAY;
+    assert!(apply(&mut ui, pass(choose, keys("\n"))).is_empty());
+    assert!(ui.handle(AppInput::Tick(choose + ANSWER_DELAY)).is_empty());
+    assert!(!ui.dialog_open());
+    assert_eq!(ui.input.expanded_text(), line);
+    let fx = apply(&mut ui, pass(choose + ANSWER_DELAY * 2, keys("\n")));
     assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: line.into() })));
-    assert!(!format!("{fx:?}").contains(files::text::PATH_TIMEOUT));
 }
 
 #[test]

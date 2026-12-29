@@ -16,7 +16,8 @@ use naparnik_tui::App;
 use naparnik_tui::terminal::AdaptiveTerminal;
 
 use crate::context::Context;
-use crate::text;
+
+mod text;
 
 /// Gives the field the sent messages of the project and saves those sent from now on, unless
 /// `[tui] history = false`. The API key is never written.

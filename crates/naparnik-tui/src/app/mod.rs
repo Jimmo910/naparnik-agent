@@ -340,10 +340,6 @@ impl App {
         self.status.confirmations = confirmations;
     }
 
-    pub fn is_busy(&self) -> bool {
-        self.turn.is_some()
-    }
-
     pub fn handle(&mut self, input: AppInput) -> Vec<AppEffect> {
         self.handle_in_pass(input, PassContext::default())
     }
@@ -359,11 +355,12 @@ impl App {
         match input {
             AppInput::Engine(event) => {
                 let event = (self.reword)(event, self.network_hint.as_deref());
-                self.loops_event(&event);
+                let follow_up = self.follow_up_event(&event);
+                self.loops_event(follow_up);
                 self.file_event(&event, &mut fx);
                 naparnik_core::context_report::LastUsage::track(&mut self.context_usage, &event);
                 self.on_event(event.clone(), &mut fx);
-                self.queue_event(&event, &mut fx);
+                self.queue_event(follow_up, &mut fx);
             }
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
                 self.key_pressed(key, at, pass, &mut fx);
@@ -407,6 +404,7 @@ impl App {
                 }
             }
         }
+        self.track_interrupt(&fx);
         self.track_waiting(at.or(self.last_tick));
         self.drive_loops(&mut fx);
         self.record_transcript(&fx);

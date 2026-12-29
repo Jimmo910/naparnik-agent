@@ -698,6 +698,7 @@ mod tests {
             delete_deny: Vec::new(),
             secret_names: SECRET_NAMES,
             read_deny: vec![PathBuf::from("/h/.ssh"), PathBuf::from("/h/.netrc")],
+            key_companions: Vec::new(),
             write_roots: vec![PathBuf::from("/p/proj"), PathBuf::from("/private/tmp/t")],
             temp_dir: PathBuf::from("/private/tmp/t"),
             write_deny: vec![PathBuf::from("/p/proj/.naparnik")],

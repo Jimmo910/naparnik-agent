@@ -32,6 +32,14 @@ fn paste_label(pasted: &str, pastes: &mut u32) -> Option<String> {
 }
 
 impl InputState {
+    pub(crate) fn direct_path(&self) -> bool {
+        self.editor.direct_path
+    }
+
+    pub(crate) fn mark_path(&mut self) {
+        self.editor.direct_path = true;
+    }
+
     pub(crate) fn take_path(&mut self) -> Editor {
         let draft = std::mem::take(&mut self.editor);
         self.clear();
@@ -46,7 +54,6 @@ impl InputState {
         }
         if self.is_empty() {
             self.editor = draft;
-            self.direct_path = true;
             self.edited();
         } else {
             self.paste(&draft.expanded());

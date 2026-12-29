@@ -57,6 +57,41 @@ pub use registry::{user_bytes, user_number, user_text};
 #[cfg(windows)]
 pub use token::restricted_by;
 
+/// Check a drive letter in the local DOS device table.
+#[cfg(windows)]
+pub fn local_drive(letter: u8) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let drive = [u16::from(letter.to_ascii_uppercase()), u16::from(b':'), 0];
+    let mut target = [0u16; 512];
+    // SAFETY: drive is zero-terminated and target holds the stated number of UTF-16 units.
+    let size = unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    let first = target[..size as usize]
+        .split(|&c| c == 0)
+        .next()
+        .unwrap_or_default();
+    local_volume(&String::from_utf16_lossy(first))
+}
+
+#[cfg(windows)]
+fn local_volume(device: &str) -> bool {
+    device
+        .strip_prefix(r"\Device\HarddiskVolume")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn a_local_volume_has_a_numeric_device_id() {
+    assert!(local_volume(r"\Device\HarddiskVolume42"));
+    for name in ["", r"\Device\Mup", r"\Device\HarddiskVolume", r"\??\Z:"] {
+        assert!(!local_volume(name));
+    }
+}
+
 /// `text` as the zero-terminated UTF-16 the calls take; a zero inside is refused.
 #[cfg(windows)]
 fn wide(text: &std::ffi::OsStr) -> std::io::Result<Vec<u16>> {
