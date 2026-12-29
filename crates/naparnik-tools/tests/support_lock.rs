@@ -703,7 +703,7 @@ async fn exec_uses_nested_dumps_in_the_project_and_in_added_directories() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
-        let nested = tmp.path().join("src/cf");
+        let nested = tmp.path().join("src").join("cf");
         dump_at(&nested);
         share_support(tmp.path(), &nested);
         let source = dir.join(SHARED_FILE);
@@ -754,7 +754,7 @@ async fn a_new_support_source_is_named_by_its_place_in_the_dump() {
 async fn a_new_distribution_file_uses_the_edt_spelling() {
     let (tmp, root) = edt_project();
     let shared = tmp.path().join("shared");
-    let configuration = tmp.path().join("src/Configuration");
+    let configuration = tmp.path().join("src").join("Configuration");
     fs::rename(&configuration, &shared).unwrap();
     naparnik_testkit::link_dir(&shared, &configuration).unwrap();
     fs::rename(shared.join("Configuration.distr"), root.join("saved")).unwrap();
