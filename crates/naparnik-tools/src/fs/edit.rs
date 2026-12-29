@@ -576,8 +576,8 @@ mod tests {
         write_file(&ctx, "f.txt", "one").unwrap();
         let path = root.join("f.txt");
         let plan = plan_write(&ctx, "f.txt").unwrap();
-        let held = fs::File::open(&path).unwrap();
-        held.try_lock().unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let held = replace::lock(&canonical).unwrap().unwrap();
         let result = apply_write(&ctx, "f.txt", "two", plan);
         drop(held);
         assert_eq!(result.unwrap_err(), model_text::STALE);
@@ -592,6 +592,7 @@ mod tests {
         let result = apply_write(&ctx, "f.txt", "new", other);
         assert_eq!(result.unwrap_err(), model_text::STALE);
         assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     }
 
     #[test]
