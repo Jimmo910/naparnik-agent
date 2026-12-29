@@ -21,7 +21,7 @@ fn width() -> u16 {
 }
 
 impl Repl {
-    pub(super) async fn show_reset_time(&mut self, event: &Event) {
+    pub(super) async fn show_reset_time(&mut self, event: &Event) -> std::io::Result<()> {
         if let Event::Error { kind, message } = event
             && budget::wants_reset_time(*kind, message)
         {
@@ -30,11 +30,12 @@ impl Repl {
                 () = self.term.interrupts.next() => self.interrupting = true,
                 note = budget::reset_note(&self.session.client) => {
                     if let Some(note) = note {
-                        eprintln!("{note}");
+                        self.term.lines.notice(&note)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// `None`: an unknown argument.

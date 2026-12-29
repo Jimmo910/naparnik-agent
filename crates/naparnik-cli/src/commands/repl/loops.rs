@@ -89,12 +89,13 @@ impl Repl {
     }
 
     /// A turn that was no run ended: one that the user stopped ends the goal too.
-    pub(super) fn own_turn_ended(&mut self, event: &Event) {
+    pub(super) fn own_turn_ended(&mut self, event: &Event) -> std::io::Result<()> {
         if !self.loops.is_running()
             && let Some(outcome) = RunOutcome::of(event)
         {
-            self.turn_ended(outcome);
+            self.turn_ended(outcome)?;
         }
+        Ok(())
     }
 
     /// Starts the run that is due, if any, and waits for its end. At the budget's stop threshold
@@ -106,19 +107,21 @@ impl Repl {
             .and_then(|(_, sliding, weekly)| over_budget(sliding, weekly, stop_percent));
         let (run, stopped) = self.loops.take_due(now(), over);
         for s in &stopped {
-            println!("{s}");
+            self.term.lines.say(&s.to_string())?;
         }
         if stopped
             .iter()
             .any(|s| matches!(s.reason, StopReason::Budget(_)))
             && let Some(note) = budget::reset_note(&self.session.client).await
         {
-            eprintln!("{note}");
+            self.term.lines.notice(&note)?;
         }
         let Some(run) = run else {
             return Ok(());
         };
-        println!("{} {}", run.mark(), sanitize(&run.task));
+        self.term
+            .lines
+            .say(&format!("{} {}", run.mark(), sanitize(&run.task)))?;
         // The condition of a goal is always text.
         let task = match run.goal {
             Some(_) => Input::Empty,
@@ -136,14 +139,15 @@ impl Repl {
             }
             Input::Text(_) | Input::Empty => self.run_turn(run.message()).await?,
         };
-        self.turn_ended(outcome);
+        self.turn_ended(outcome)?;
         Ok(())
     }
 
-    fn turn_ended(&mut self, outcome: RunOutcome) {
+    fn turn_ended(&mut self, outcome: RunOutcome) -> std::io::Result<()> {
         for stopped in self.loops.run_finished(outcome, now()) {
-            println!("{stopped}");
+            self.term.lines.say(&stopped.to_string())?;
         }
+        Ok(())
     }
 
     /// Sends the message of a run and waits for the end of its turn.

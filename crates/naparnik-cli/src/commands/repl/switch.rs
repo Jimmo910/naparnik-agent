@@ -6,7 +6,7 @@ use std::sync::Arc;
 use naparnik_core::display::sanitize;
 use naparnik_core::session::{LockError, list_sessions};
 
-use super::{Read, Repl, loops, typed};
+use super::{Read, Repl, loops};
 use crate::cli::{Cli, SessionArgs};
 use crate::context::Context;
 use crate::history;
@@ -198,7 +198,7 @@ impl Repl {
         self.status = None;
         eprint!("{}", self.session.terminal_recap(recap));
         // Typed behind the command, for the session that is closed.
-        typed::print_not_sent(&old.handle.queue);
+        self.term.lines.print_not_sent(&old.handle.queue)?;
         self.startup().await
     }
 }

@@ -949,6 +949,53 @@ def line_interrupt(cfg):
         raise
 
 
+def line_draft(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["args"] = ["--no-tui", "--trust-project"]
+    tui = Tui(cfg, 100, 60)
+    draft = "draft"
+    try:
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(">"), 20), "expected prompt")
+        tui.keys(b"\x1b[200~" + "Тест".encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        if cfg["scenario"] == "line-permission":
+            tui.wait_for("Строка 2 ответа.", 20)
+            draft *= 23
+            tui.keys(draft.encode() + b"\x1b[H")
+            tui.wait_for("Разрешить?", 20)
+            tui.pump(0.8)
+            check("draft" not in tui.text(), "draft visible in permission question")
+            check(tui.text().rstrip().endswith("[n] нет:"), "nonempty permission field")
+            tui.keys(b"y")
+            tui.enter(SUBMIT_GAP)
+            tui.wait_for("smoke-ok готов.", 20)
+            expected = "> " + draft[:98] + "\n" + draft[98:]
+        else:
+            tui.wait_for("Часть 1 сло", 20)
+            tui.type(draft)
+            if cfg["scenario"] == "line-stream":
+                tui.wait_for("Часть 5 слова.", 15)
+                check(tui.wait_until(lambda: tui.text().rstrip().endswith("\n" + draft), 2),
+                      "draft did not stay below the stream")
+                rows = tui.text().rstrip().splitlines()
+                for i in range(1, 6):
+                    check(f"Часть {i} слова." in rows, f"broken line {i} of reply")
+            tui.wait_for("Конец", 20)
+            expected = "> " + draft
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(expected), 10),
+              "draft missing at prompt without another key")
+        if cfg["scenario"] == "line-permission":
+            tui.keys(b"x")
+            tui.wait_for("> xdraft", 5)
+        tui.keys(b"\x15\x04")
+        check(tui.wait_exit(10) == 0, "expected a normal exit")
+        return {"screen": tui.text()}
+    finally:
+        if tui.status is None:
+            tui.show("failure")
+            tui.kill()
+
+
 def line_queue(cfg):
     cfg["env"]["TERM"] = "dumb"
     tui = Tui(cfg, 100, 40)
@@ -1084,6 +1131,7 @@ def main():
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
                  "line-lf": line_lf, "line-edit": line_edit, "line-missing": line_missing,
                  "line-interrupt": line_interrupt,
+                 "line-stream": line_draft, "line-draft": line_draft, "line-permission": line_draft,
                  "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)

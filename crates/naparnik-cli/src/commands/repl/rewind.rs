@@ -5,14 +5,14 @@ use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
 use naparnik_core::rewind::Offer;
 
-use super::{Read, Repl, parse_yes_no, typed};
+use super::{Read, Repl, parse_yes_no};
 use crate::history::pick;
 use crate::{rewind, text};
 
 impl Repl {
     pub(super) async fn rewind(&mut self) -> anyhow::Result<()> {
         // Typed behind the command, for the place the user leaves; not sent after a cancel either.
-        typed::print_not_sent(&self.session.handle.queue);
+        self.term.lines.print_not_sent(&self.session.handle.queue)?;
         let points = match rewind::list(self.session.journal_path.as_deref()).await {
             Ok(points) => points,
             Err(e) => {

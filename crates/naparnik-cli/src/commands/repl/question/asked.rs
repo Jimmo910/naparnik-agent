@@ -64,7 +64,8 @@ impl Repl {
             return Ok(None);
         };
         self.renderer.close_line()?;
-        eprintln!("{}", self.term.lines.question(&question_text(question)));
+        let body = question_text(question);
+        self.term.lines.notice(&self.term.lines.question(&body))?;
         self.signals.asked(*request_id, now());
         let op = self.read_answer(*request_id, question).await?;
         self.signals.answered(now());
@@ -101,14 +102,16 @@ impl Repl {
                     }
                 }
                 Reply::Message => self.typed_in_turn(&line)?,
-                Reply::TooSoon => eprintln!("{}", text::ANSWER_TOO_SOON),
-                Reply::EndOfPaste => eprintln!("{}", text::ANSWER_AFTER_TEXT),
+                Reply::TooSoon => self.term.lines.notice(text::ANSWER_TOO_SOON)?,
+                Reply::EndOfPaste => self.term.lines.notice(text::ANSWER_AFTER_TEXT)?,
                 Reply::Again => {}
             }
         };
         if let Decision::ApprovePlan { mode } = decision {
             self.mode = mode;
-            eprintln!("{} {mode}", text::REPL_MODE_SET);
+            self.term
+                .lines
+                .notice(&format!("{} {mode}", text::REPL_MODE_SET))?;
         }
         Ok(Op::Approval {
             request_id,

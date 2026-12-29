@@ -195,33 +195,19 @@ impl Terminal {
         })
     }
 
-    /// [`Self::read_line`] that gives up with [`Read::Due`] at `due`; a line or Ctrl+C that
-    /// came first wins.
-    async fn read_until(&mut self, prompt: &str, due: Option<Instant>) -> io::Result<Read> {
-        self.lines.show_prompt(prompt)?;
-        let read = tokio::select! {
-            biased;
-            line = self.lines.recv() => line.map_or(Read::Eof, Read::Line),
-            () = self.interrupts.next() => Read::Interrupted,
-            () = loops::sleep_until(due) => Read::Due,
-        };
-        self.lines.set_prompt("");
-        Ok(read)
-    }
-
     /// One input with `\` continuations; [`Typed::Due`] at `due` if nothing was typed by then.
     async fn read_input(&mut self, due: Option<Instant>) -> io::Result<Typed> {
         let mut acc = std::mem::take(&mut self.typed);
         let mut prompt = answers::prompt_after(&acc);
         loop {
             match self
-                .read_until(prompt, due.filter(|_| acc.is_empty()))
+                .read_until(prompt, due.filter(|_| acc.is_empty()), false)
                 .await?
             {
                 Read::Eof => return Ok(Typed::Eof),
                 Read::Due => return Ok(Typed::Due),
                 Read::Interrupted => {
-                    println!();
+                    self.lines.say("")?;
                     if !acc.is_empty() {
                         acc.clear();
                         prompt = text::REPL_PROMPT;
@@ -229,7 +215,7 @@ impl Terminal {
                         continue;
                     }
                     match self.presses.press() {
-                        Press::Hint => eprintln!("{}", text::REPL_CTRL_C_HINT),
+                        Press::Hint => self.lines.notice(text::REPL_CTRL_C_HINT)?,
                         Press::Quit => return Ok(Typed::Quit),
                     }
                 }
@@ -431,7 +417,7 @@ impl Repl {
         self.startup().await?;
         while !self.eof {
             self.signal_idle();
-            let typed = match self.next_queued() {
+            let typed = match self.next_queued()? {
                 Some(typed) => typed,
                 None => self.term.read_input(self.loops.next_due()).await?,
             };
@@ -576,7 +562,7 @@ impl Repl {
                     self.observe(&event);
                     self.renderer.event(&event)?;
                     self.file_event(&event, &mut progress).await?;
-                    self.show_reset_time(&event).await;
+                    self.show_reset_time(&event).await?;
                     let done = done(&event);
                     let event = self.queue_event(event, done)?;
                     if done {

@@ -169,6 +169,22 @@ fn expect_status_budget(server: &MockServer, requests: usize) {
 #[ignore = "needs python3 with pyte (NAPARNIK_PTY_PYTHON); run by scripts/pty-smoke.sh"]
 fn a_turn_with_an_approval_a_resize_and_status_in_a_pty() {
     let sb = Sandbox::new();
+    let server = approval_turn();
+    expect_status_budget(&server, 2);
+    let result = sb.drive(&server, "turn");
+    server.verify();
+    assert_eq!(result["queries_after"], 0);
+    // Idle after the turn the viewport is only as tall as it needs: no gap above the input.
+    assert!(result["idle_empty_rows"].as_u64().unwrap() <= 1, "{result}");
+    let screen = result["screen"].as_str().unwrap();
+    assert!(
+        screen.contains("Лимиты     за 5 часов 12,5 %, за неделю 3 %"),
+        "{screen}"
+    );
+    check_approved(&server);
+}
+
+fn approval_turn() -> MockServer {
     let server = MockServer::start();
     server.expect_request(
         Expectation::post(&p("/conversations")).respond(MockResponse::json(
@@ -215,18 +231,10 @@ fn a_turn_with_an_approval_a_resize_and_status_in_a_pty() {
             .json_body_contains(json!({"parent_uuid": "a1", "role": "tool"}))
             .respond(slow(&second, 20)),
     );
-    expect_status_budget(&server, 2);
+    server
+}
 
-    let result = sb.drive(&server, "turn");
-    server.verify();
-    assert_eq!(result["queries_after"], 0);
-    // Idle after the turn the viewport is only as tall as it needs: no gap above the input.
-    assert!(result["idle_empty_rows"].as_u64().unwrap() <= 1, "{result}");
-    let screen = result["screen"].as_str().unwrap();
-    assert!(
-        screen.contains("Лимиты     за 5 часов 12,5 %, за неделю 3 %"),
-        "{screen}"
-    );
+fn check_approved(server: &MockServer) {
     // The command ran after the approval and its output went back to the model.
     let sent = server
         .received()
@@ -382,7 +390,62 @@ fn a_missing_path_can_be_sent_with_its_quotes() {
     });
 }
 
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn a_permission_prompt_borrows_no_text_from_the_draft() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let server = approval_turn();
+    expect_status_budget(&server, 1);
+    Sandbox::new().drive(&server, "line-permission");
+    server.verify();
+    check_approved(&server);
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn typing_keeps_the_streamed_lines_whole_above_the_draft() {
+    check_line_draft("line-stream");
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn the_prompt_displays_the_draft_without_another_key() {
+    check_line_draft("line-draft");
+}
+
+fn check_line_draft(scenario: &str) {
+    let mut reply = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1");
+    let mut text = String::new();
+    for i in 1..=8 {
+        let start = format!("Часть {i} сло");
+        reply = reply.text("a1", &start).text("a1", "ва.\n");
+        text.push_str(&start);
+        text.push_str("ва.\n");
+    }
+    reply = reply.text("a1", "Конец");
+    text.push_str("Конец");
+    let reply = reply.assistant_final("a1", "u1", &text, &[], "stop", None);
+    line_turn(
+        scenario,
+        |_| "Тест".to_owned(),
+        slow(&reply.into_bytes(), 140),
+    );
+}
+
 fn check_line_message(scenario: &str, expected: impl FnOnce(&Sandbox) -> String) {
+    let reply = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .text("a1", "Строка принята.")
+        .assistant_final("a1", "u1", "Строка принята.", &[], "stop", None);
+    line_turn(scenario, expected, MockResponse::sse(reply.into_bytes()));
+}
+
+fn line_turn(scenario: &str, expected: impl FnOnce(&Sandbox) -> String, reply: MockResponse) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
@@ -394,15 +457,10 @@ fn check_line_message(scenario: &str, expected: impl FnOnce(&Sandbox) -> String)
             &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
         )),
     );
-    let reply = SseBuilder::new()
-        .user_echo("u1", None)
-        .assistant_start("a1", "u1")
-        .text("a1", "Строка принята.")
-        .assistant_final("a1", "u1", "Строка принята.", &[], "stop", None);
     server.expect_request(
         Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
             .json_body_contains(json!({"role": "user", "parent_uuid": null}))
-            .respond(MockResponse::sse(reply.into_bytes())),
+            .respond(reply),
     );
     expect_status_budget(&server, 1);
     sb.drive(&server, scenario);
