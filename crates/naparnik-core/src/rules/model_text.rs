@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::model_text::{PREAMBLE_INSTRUCTION_HEADER, instructions_cut};
 use crate::preamble::{CLOSE_TAG, OPEN_TAG};
 
-const UPDATED: &str = "Project instructions that changed; each text replaces what was sent earlier \
-     for the same file:";
+const UPDATED: &str = "Project instructions that changed. Each new file text replaces the previous \
+     one. A status note alone says whether to keep that text:";
 const GONE: &str = "[the file is gone: its instructions no longer apply]";
 
 /// What the program says before a user message when no preamble is due.
@@ -24,12 +24,36 @@ pub(super) fn changed(path: &Path, text: Option<&str>, share: usize) -> String {
     let Some(text) = text else {
         return format!("{header}\n{GONE}");
     };
+    if share == 0 {
+        return format!(
+            "{header}\n[The file exists but there is no room for its instructions. Discard any earlier text.]"
+        );
+    }
     let len = text.chars().count();
     if len <= share {
         return format!("{header}\n{text}");
     }
     let start: String = text.chars().take(share).collect();
     format!("{header}\n{start}\n{}", instructions_cut(len - share))
+}
+
+pub(super) fn extent(path: &Path, remaining: usize) -> String {
+    let status = if remaining == 0 {
+        "The text is now complete.".to_owned()
+    } else {
+        instructions_cut(remaining)
+    };
+    format!(
+        "{PREAMBLE_INSTRUCTION_HEADER} {}\n[Keep the previously supplied text unchanged.] {status}",
+        path.display()
+    )
+}
+
+pub(super) fn already_read(path: &Path) -> String {
+    format!(
+        "[File unchanged. See the instructions already supplied for {}.]",
+        path.display()
+    )
 }
 
 pub(super) fn updated(files: &[String]) -> String {

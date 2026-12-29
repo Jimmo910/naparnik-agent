@@ -6,7 +6,7 @@ Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which st
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
-     "line-lf" | "line-interrupt" | "field"}
+     "line-lf" | "line-edit" | "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -34,7 +34,8 @@ Scenarios:
   the model. A paste ending in a separate y neither answers nor joins the queue.
 - line-trust: the same paste at the trust question of the line dialogue.
 - line-lf: sendline-style writes and separate line feeds in the line dialogue.
-- line-interrupt: Ctrl+D ends input, then Ctrl+C interrupts the active turn.
+- line-edit: edit wrapped input, resize a suspended job, send a file path as plain text.
+- line-interrupt: Ctrl+Z without job control, Ctrl+D and Ctrl+C during a turn.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
   terminal in raw mode, the screen is drawn again with its text and the terminal is in cooked mode
@@ -89,6 +90,34 @@ class Failure(Exception):
     pass
 
 
+def foreground_job():
+    """Stand in for an interactive shell. Only the child returns to exec the program."""
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    pid = os.fork()
+    if pid == 0:
+        os.setpgid(0, 0)
+        os.tcsetpgrp(0, os.getpgrp())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+        return
+    _, status = os.waitpid(pid, os.WUNTRACED)
+    if not os.WIFSTOPPED(status):
+        os._exit(1)
+    try:
+        check(os.WSTOPSIG(status) == signal.SIGTSTP, "expected a job control stop")
+        os.tcsetpgrp(0, os.getpgrp())
+        os.write(1, b"job stopped\n")
+        os.read(0, 1)  # The driver resizes the terminal before pressing Enter.
+        os.tcsetpgrp(0, pid)
+        os.kill(pid, signal.SIGCONT)
+    except BaseException:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        raise
+    _, status = os.waitpid(pid, 0)
+    os._exit(os.waitstatus_to_exitcode(status))
+
+
 class Tui:
     def __init__(self, cfg, cols, rows, answer_queries=True):
         self.screen = pyte.Screen(cols, rows)
@@ -111,7 +140,9 @@ class Tui:
                 os.close(gate_w)
                 os.read(gate_r, 1)  # wait until the window size is set
                 os.chdir(cfg["cwd"])
-                os.execve(cfg["binary"], [cfg["binary"]], cfg["env"])
+                if cfg["scenario"] == "line-edit":
+                    foreground_job()
+                os.execve(cfg["binary"], [cfg["binary"], *cfg.get("args", [])], cfg["env"])
             finally:
                 os._exit(127)
         os.close(gate_r)
@@ -784,6 +815,70 @@ def line_lf(cfg):
         raise
 
 
+def line_edit(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["args"] = ["--no-tui", "--trust-project"]
+    tui = Tui(cfg, 40, 40)
+
+    def field(value, timeout=5):
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(("> " + value).rstrip()), timeout),
+              f"expected current draft {value!r}")
+
+    try:
+        # A long project path can wrap the banner in the middle of "/help".
+        field("", timeout=20)
+        prefix = "a" * 29
+        tui.keys(prefix.encode() + b"bc\x1b[D")
+        field(prefix + "bc")
+        tui.keys(b"\x1a")
+        tui.wait_for("job stopped", 5)
+        check(not tui.raw_mode(), "expected cooked input during suspension")
+        tui.resize(40, 32)
+        resume_at = len(tui.raw)
+        tui.keys(b"\r")
+        check(tui.wait_until(tui.raw_mode, 5), "expected raw input after resume")
+        field(prefix + "b\nc")
+        check(b"\nc" in tui.raw[resume_at:], "expected explicit wrap at the new width")
+        tui.keys(b"!")
+        field(prefix + "b\n!c")
+        tui.keys(b"\x15")
+        field("")
+        draft = "x" * 29
+        tui.keys(draft.encode() + "界".encode())
+        tui.wait_for("界", 5)
+        tui.keys(b"\x7f")
+        field(draft)
+        tui.keys(b"\x15")
+        field("")
+        check(draft not in tui.text(), "Ctrl+U left the previous input on screen")
+        missing = os.path.join(cfg["cwd"], "missing.png")
+        tui.keys(b"\x1b[200~" + missing.encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Файл не найден", 5)
+        tui.wait_for("/attach", 5)
+        path = os.path.join(cfg["cwd"], "пример.png")
+        with open(path, "wb") as f:
+            f.write(b"sample")
+        tui.keys(b"\x1b[200~" + path.encode() + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Прикрепить файл пример.png к\nвопросу?", 5)
+        tui.wait_for("Отправить путь как текст", 5)
+        tui.pump(0.8)
+        for ch in "/text":
+            tui.keys(ch.encode())
+            tui.pump(0.08)
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Строка принята.", 20)
+        tui.pump(0.8)
+        tui.keys(b"\x04")
+        check(tui.wait_exit(10) == 0, "expected a normal exit")
+        return {"screen": tui.text()}
+    finally:
+        if tui.status is None:
+            tui.show("failure")
+            tui.kill()
+
+
 def line_interrupt(cfg):
     check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     cfg["env"]["TERM"] = "dumb"
@@ -793,6 +888,15 @@ def line_interrupt(cfg):
         tui.pump(0.8)
         tui.type("n\r")
         tui.wait_for("/help", 20)
+        # pty.fork starts an orphaned process group. No shell can resume it.
+        start = len(tui.raw)
+        tui.keys(b"ac\x1b[D")
+        tui.wait_for("> ac", 5)
+        tui.keys(b"\x1a")
+        tui.keys(b"b")
+        tui.wait_for("> abc", 5)
+        tui.keys(b"\x15")
+        check(b"\x1b[J" not in tui.raw[start:], "TERM=dumb received a screen erase")
         tui.type("Проверь сборку\r")
         tui.wait_for("Идёт проверка.", 20)
         check(tui.raw_mode(), "expected raw input during the turn")
@@ -942,7 +1046,8 @@ def main():
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
-                 "line-lf": line_lf, "line-interrupt": line_interrupt, "field": field}
+                 "line-lf": line_lf, "line-edit": line_edit, "line-interrupt": line_interrupt,
+                 "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
     except Failure as e:

@@ -64,7 +64,7 @@ impl Repl {
             return Ok(None);
         };
         self.renderer.close_line()?;
-        eprintln!("{}", question_text(question));
+        eprintln!("{}", self.term.lines.question(&question_text(question)));
         self.signals.asked(*request_id, now());
         let op = self.read_answer(*request_id, question).await?;
         self.signals.answered(now());
