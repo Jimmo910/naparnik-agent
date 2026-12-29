@@ -50,7 +50,7 @@ mod control;
 mod editor;
 mod files;
 mod history;
-mod layout;
+pub(crate) mod layout;
 mod pace;
 mod paste;
 mod render;
@@ -65,7 +65,7 @@ use std::ops::Range;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use complete::{Files, Kind, Popup};
-use history::History;
+pub(crate) use history::History;
 use search::Search;
 
 pub(crate) use editor::{Editor, PasteKind, clean};
@@ -106,7 +106,7 @@ pub enum InputAction {
     Ignored,
 }
 
-fn private(text: &str) -> bool {
+pub(crate) fn private(text: &str) -> bool {
     use naparnik_core::slash::{Command, parse};
     matches!(parse(text), Some(Command::Find(_) | Command::Files(_)))
 }

@@ -60,7 +60,10 @@ pub(crate) fn path_choice(question: &str, code: &str) -> String {
 }
 
 pub(crate) fn path_error(reason: &str) -> String {
-    format!("{reason} Чтобы выбрать файл, введите /attach.")
+    format!(
+        "{reason} Выбрать файл можно через /attach. \
+         Чтобы отправить путь как текст, добавьте перед ним несколько слов."
+    )
 }
 
 pub(crate) fn shot(n: usize) -> String {

@@ -56,16 +56,25 @@ struct Delivered {
     kind: InstructionKind,
     prefix: String,
     chars: usize,
-    cut: bool,
+    extent: Extent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    Whole,
+    Cut,
+    /// The file was named in an update but none of its text fit.
+    NoRoom,
+    Gone,
 }
 
 impl Delivered {
     /// The model still has a valid prefix at least as long as the one that would fit now.
     fn covers(&self, file: &InstructionFile, share: usize) -> bool {
-        self.chars >= share
+        self.extent != Extent::Gone
+            && self.chars >= share
             && self.kind == file.kind
             && file.text.starts_with(&self.prefix)
-            && self.cut == (self.prefix.len() < file.text.len())
     }
 
     fn take(file: &InstructionFile, left: &mut usize) -> Self {
@@ -75,10 +84,66 @@ impl Delivered {
         Self {
             path: file.path.clone(),
             kind: file.kind,
-            cut: prefix.len() < file.text.len(),
+            extent: if prefix.len() < file.text.len() {
+                Extent::Cut
+            } else {
+                Extent::Whole
+            },
             prefix,
             chars,
         }
+    }
+
+    fn update(&mut self, file: &InstructionFile, previous: Option<&Self>) -> Option<String> {
+        if let Some(known) = previous.filter(|known| known.covers(file, self.chars)) {
+            if self.chars < known.chars || self.extent != known.extent {
+                self.clone_from(known);
+            }
+            let cut = self.prefix.len() < file.text.len();
+            if self.chars == 0 || cut == (self.extent == Extent::Cut) {
+                return None;
+            }
+            self.extent = if cut { Extent::Cut } else { Extent::Whole };
+            let remaining = file.text.chars().count() - self.chars;
+            return Some(model_text::extent(&self.path, remaining));
+        }
+        if self.chars == 0 {
+            previous?;
+            self.extent = Extent::NoRoom;
+        }
+        Some(model_text::changed(
+            &self.path,
+            Some(&file.text),
+            self.chars,
+        ))
+    }
+}
+
+/// Remember a withdrawal until the file returns. Keep the order in which calls found subdirectories.
+fn withdrawals(
+    old: &[Delivered],
+    now: &mut Vec<Delivered>,
+    texts: &mut Vec<String>,
+    changed: &mut Vec<PathBuf>,
+) {
+    for (index, file) in old.iter().enumerate() {
+        if now.iter().any(|left| left.path == file.path)
+            || (file.chars == 0 && file.extent == Extent::Cut)
+        {
+            continue;
+        }
+        if file.extent != Extent::Gone {
+            texts.push(model_text::changed(&file.path, None, 0));
+            changed.push(file.path.clone());
+        }
+        let missing = Delivered {
+            path: file.path.clone(),
+            kind: file.kind,
+            prefix: String::new(),
+            chars: 0,
+            extent: Extent::Gone,
+        };
+        now.insert(index.min(now.len()), missing);
     }
 }
 
@@ -258,26 +323,16 @@ impl Rules {
         let mut changed = Vec::new();
         for (file, visible) in files.zip(&mut now).skip(from) {
             let previous = old.clone().find(|known| known.path == file.path);
-            if let Some(known) = previous.filter(|known| known.covers(file, visible.chars)) {
-                if known.chars > visible.chars {
-                    visible.clone_from(known);
-                }
-            } else if visible.chars > 0 || previous.is_some() {
-                texts.push(model_text::changed(
-                    &file.path,
-                    Some(&file.text),
-                    visible.chars,
-                ));
+            if let Some(update) = visible.update(file, previous) {
+                texts.push(update);
                 changed.push(file.path.clone());
             }
         }
-        for file in old.filter(|file| file.chars > 0) {
-            if !now.iter().any(|left| left.path == file.path) {
-                texts.push(model_text::changed(&file.path, None, 0));
-                changed.push(file.path.clone());
-            }
+        let mut below = now.split_off(base.files.len());
+        if !whole {
+            withdrawals(&sent.base, &mut now, &mut texts, &mut changed);
         }
-        let below = now.split_off(base.files.len());
+        withdrawals(&sent.below, &mut below, &mut texts, &mut changed);
         sent.next = Some((now, below));
         Fresh {
             files: base.files,

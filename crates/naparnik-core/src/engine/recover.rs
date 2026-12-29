@@ -233,7 +233,7 @@ impl State {
         if let Some(start) = sent.batch_start
             && let Some(warning) = self.unconfirmed_warning(start)
         {
-            self.config.read_tracker.clear();
+            self.forget_unconfirmed_reads();
             self.warn(warning);
         }
     }
