@@ -426,6 +426,39 @@ fn one_key_per_object_in_a_linked_dump() {
 }
 
 #[test]
+fn a_future_dump_has_one_place_below_a_linked_directory() {
+    let (tmp, root) = place();
+    fs::create_dir(root.join("sources")).unwrap();
+    naparnik_testkit::link_dir(&tmp.path().join("sources"), &tmp.path().join("alias")).unwrap();
+    let paths =
+        ["alias", "sources"].map(|dir| root.join(dir).join("new/Ext/ParentConfigurations.bin"));
+    let checked = SupportLock::default().check(&root, &paths);
+    assert_eq!(checked.locked.len(), 1, "{checked:?}");
+    assert_eq!(
+        checked.locked[0].name,
+        "sources/new/Ext/ParentConfigurations.bin"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn metadata_reads_regular_files_on_a_volume_without_final_names() {
+    let (tmp, root) = place();
+    dump(&root, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let path = root.join("Ext/ParentConfigurations.bin");
+    let lock = SupportLock::default();
+    let read = || {
+        lock.metadata_with(&root, &path, |_| {
+            Err(std::io::Error::from(ErrorKind::Unsupported))
+        })
+    };
+    assert!(matches!(*read(), Support::Rules(_)));
+    fs::rename(root.join("Ext"), root.join("other")).unwrap();
+    naparnik_testkit::link_dir(&tmp.path().join("other"), &tmp.path().join("Ext")).unwrap();
+    assert_eq!(*read(), Support::Unknown);
+}
+
+#[test]
 fn the_place_of_a_dump_is_seen_from_the_project() {
     let (_tmp, root) = place();
     let (project, dump) = (root.join("project"), root.join("project/src/cf"));

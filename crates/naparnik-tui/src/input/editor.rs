@@ -38,7 +38,7 @@ pub(crate) enum PasteKind {
 pub(crate) struct Editor {
     text: String,
     /// The pace belongs to the draft, including while a question or history hides it.
-    pub(super) pace: super::Pace,
+    pub(crate) pace: super::Pace,
     cache: Cache,
     /// Byte offset of the cursor, always on a grapheme boundary and outside the placeholders.
     cursor: usize,
@@ -126,6 +126,14 @@ impl Editor {
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub(crate) fn at_end(&self) -> bool {
+        self.cursor == self.text.len()
     }
 
     pub(super) fn rows(&self, width: usize) -> std::cell::Ref<'_, [Row]> {
@@ -221,6 +229,13 @@ impl Editor {
     /// Inserts `text` (cleaned) at the cursor and moves the cursor after it.
     pub(crate) fn insert(&mut self, text: &str) {
         self.splice(self.cursor, self.cursor, &clean(text));
+    }
+
+    /// A single key in the line dialogue. Keep a typed tab as one character.
+    pub(crate) fn push(&mut self, c: char) {
+        if !c.is_control() || matches!(c, '\t' | '\n') {
+            self.splice(self.cursor, self.cursor, c.encode_utf8(&mut [0; 4]));
+        }
     }
 
     /// Replaces `start..end` (cleaned) and puts the cursor after the new text.

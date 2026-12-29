@@ -24,6 +24,20 @@ use crate::text;
 /// `ANSWER_DELAY` of the TUI).
 const ANSWER_DELAY: Duration = Duration::from_millis(500);
 
+fn suspend() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, raise};
+
+        line::Mode::restore();
+        // An orphaned process group has no job-control parent to resume it.
+        raise(Signal::SIGTSTP)?;
+        line::Mode::resume()?;
+        let _ = crate::field::stty(&["opost", "onlcr"]);
+    }
+    Ok(())
+}
+
 /// What the prompt or the queue gave.
 pub(super) enum Typed {
     Input(String),
@@ -36,6 +50,32 @@ pub(super) enum Typed {
     /// A loop run is due (only while nothing has been typed).
     Due,
 }
+
+/// A renderer write ends the editor's use of the current row. The reader holds
+/// the other side of the prompt watch only while echoing a batch of keys.
+pub(super) struct Output<W>(W, Option<watch::Sender<String>>);
+
+impl<W: io::Write> io::Write for Output<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Some(prompt) = &self.1 else {
+            return self.0.write(buf);
+        };
+        let mut written = Ok(0);
+        prompt.send_modify(|_| {
+            written = self.0.write(buf).and_then(|n| self.0.flush().map(|()| n));
+        });
+        written
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+pub(super) type LineRenderer = crate::render::Renderer<Output<io::Stdout>, Output<io::Stderr>>;
 
 /// Lines of stdin, read on a thread ahead of the questions that consume them.
 pub(super) struct Lines {
@@ -59,6 +99,15 @@ impl Drop for Lines {
 }
 
 impl Lines {
+    pub(super) fn output<W: io::IsTerminal>(&self, writer: W) -> Output<W> {
+        let prompt = self.prompt.as_ref().filter(|_| writer.is_terminal());
+        Output(writer, prompt.cloned())
+    }
+
+    pub(super) fn renderer(&self) -> LineRenderer {
+        LineRenderer::new(self.output(io::stdout()), self.output(io::stderr()))
+    }
+
     pub(super) fn new(rx: UnboundedReceiver<io::Result<Submission>>, drop_typeahead: bool) -> Self {
         Self {
             rx,
@@ -76,7 +125,7 @@ impl Lines {
         // On Windows check before the thread starts reading the pipe.
         let mut lines = Self::new(rx, io::stdin().is_terminal());
         if lines.drop_typeahead {
-            let (prompt, prompts) = watch::channel(text::REPL_PROMPT.to_owned());
+            let (prompt, prompts) = watch::channel(String::new());
             Self::interactive(tx, interrupts, prompts)?;
             lines.prompt = Some(prompt);
         } else {
@@ -102,7 +151,7 @@ impl Lines {
             let result = runtime.block_on(async {
                 tokio::select! {
                     () = tx.closed() => Ok(()),
-                    result = line::read(&tx, &keys, prompts) => result,
+                    result = line::read(&tx, &keys, prompts, suspend) => result,
                 }
             });
             // Restore signal handling before reporting the end of input or a read error.
@@ -121,10 +170,19 @@ impl Lines {
     }
 
     pub(super) fn show_prompt(&self, prompt: &str) -> io::Result<()> {
-        self.set_prompt(prompt);
+        use std::io::IsTerminal as _;
+
+        let prompt = line::question(prompt, self.drop_typeahead && io::stdout().is_terminal());
+        self.set_prompt(&prompt);
         let mut stdout = io::stdout().lock();
         stdout.write_all(prompt.as_bytes())?;
         stdout.flush()
+    }
+
+    pub(super) fn question<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        use std::io::IsTerminal as _;
+
+        line::question(text, self.drop_typeahead && io::stderr().is_terminal())
     }
 
     /// A failed read acts like EOF, including while the engine is still answering.
@@ -375,7 +433,8 @@ impl Repl {
     pub(super) fn queue_event(&mut self, event: &Event) -> anyhow::Result<()> {
         if let Some(text) = self.deliveries.track(event) {
             self.renderer.close_line()?;
-            eprintln!("{} {}", text::QUEUE_SENT, first_line(text));
+            let mut out = self.term.lines.output(io::stderr());
+            writeln!(out, "{} {}", text::QUEUE_SENT, first_line(text))?;
         }
         if matches!(event, Event::TurnInterrupted | Event::Error { .. }) {
             print_not_sent(&self.session.handle.queue);
@@ -431,6 +490,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_rendered_text_invalidates_the_editing_row() -> io::Result<()> {
+        let (tx, mut rx) = watch::channel(String::new());
+        let mut out = Output(Vec::new(), Some(tx));
+        io::Write::flush(&mut out)?;
+        assert!(!rx.has_changed().unwrap());
+        io::Write::write_all(&mut out, b"reply")?;
+        assert!(rx.borrow_and_update().has_changed());
+        assert_eq!(out.0, b"reply");
+        Ok(())
+    }
+
+    #[test]
     fn what_was_begun_before_a_question_does_not_answer_it() {
         let yes = || Some(Decision::Allow);
         let early = ANSWER_DELAY - Duration::from_millis(1);
@@ -478,7 +549,6 @@ mod tests {
         use crate::commands::repl::{background, loops};
         use crate::commands::trust::TrustCommand;
         use crate::context::Context;
-        use crate::render::Renderer;
         use crate::session::{self, Mcp, Setup, Source};
 
         let ctx = Context::fixture(root, base, "fake-key-repl")?;
@@ -493,6 +563,7 @@ mod tests {
         };
         let source = Source::New { journal: false };
         let session = session::start(&ctx, setup, source, Mcp::Start).await?;
+        let term = terminal(true);
         Ok(Repl {
             trust: TrustCommand::new(&ctx),
             loops: loops::scheduler(&ctx, &session),
@@ -502,8 +573,8 @@ mod tests {
             ctx,
             setup,
             session,
-            term: terminal(true),
-            renderer: Renderer::new(std::io::stdout(), std::io::stderr()),
+            renderer: term.lines.renderer(),
+            term,
             signals: LineSignals::stdout(None),
             deliveries: Default::default(),
             conversation: None,

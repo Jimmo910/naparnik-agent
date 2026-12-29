@@ -2,6 +2,8 @@
 
 use naparnik_core::config::ThemeName;
 
+pub const REPL_PROMPT: &str = "> ";
+
 /// Shown before the final text of an answer when it differs from the streamed one (same wording
 /// as the line renderer).
 pub(crate) const FINAL_TEXT_DIFFERS: &str = "итоговый текст отличается от показанного:";

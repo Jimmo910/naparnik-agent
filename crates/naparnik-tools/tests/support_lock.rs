@@ -285,6 +285,13 @@ async fn turn(
         policy.add_root(dir, None, &[]).unwrap();
     }
     let mut config = EngineConfig::new(root.to_path_buf(), root.to_path_buf());
+    let mut facts =
+        naparnik_core::preamble::PreambleFacts::detect(root, root, setup.mode, tools.names());
+    facts.onec_roots = naparnik_core::onec::detect(root).detection.roots().to_vec();
+    config.preamble = naparnik_core::engine::PreambleSource::Build {
+        facts: Box::new(facts),
+        files: Vec::new(),
+    };
     config.session_id = "s1".to_owned();
     config.non_interactive = setup.non_interactive;
     config.support = Arc::clone(&setup.support);
@@ -626,7 +633,12 @@ async fn each_link_to_the_modules_identifies_the_catalog() {
     let shared = link_modules(&root);
     std::os::unix::fs::symlink("Catalogs/Товары", root.join("goods")).unwrap();
     std::os::unix::fs::symlink(root.join("Catalogs/Товары/Ext"), root.join("modules")).unwrap();
-    let paths = ["goods/Ext/ObjectModule.bsl", "modules/ObjectModule.bsl"];
+    std::os::unix::fs::symlink("goods/Ext", root.join("a")).unwrap();
+    let paths = [
+        "goods/Ext/ObjectModule.bsl",
+        "modules/ObjectModule.bsl",
+        "a/ObjectModule.bsl",
+    ];
     let (_, results) = write(&root, &exec(), &paths, &Decision::Allow).await;
     assert_eq!(results.len(), paths.len());
     for (status, reason) in results {
@@ -634,6 +646,153 @@ async fn each_link_to_the_modules_identifies_the_catalog() {
         assert!(reason.contains(LOCK), "{reason}");
     }
     assert!(!shared.join("ObjectModule.bsl").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn support_sources_are_named_by_their_place_in_the_dump() {
+    for ((_tmp, root), name) in [
+        (dump(), SUPPORT_FILE),
+        (edt_project(), "src/Configuration/Configuration.distr"),
+    ] {
+        let path = root.join(name);
+        let source = root.join("state.bin");
+        fs::rename(&path, &source).unwrap();
+        std::os::unix::fs::symlink(source, path).unwrap();
+        let setup = Setup::new(PermissionMode::FullAuto);
+        let mut patch = Patch::ready("state.bin", |_| {});
+        patch.stored = name;
+        let (questions, _) = turn(&root, &setup, Some(patch), &[PATCH], &Decision::Allow).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].0.contains(name), "{questions:?}");
+    }
+}
+
+const SHARED_FILE: &str = "shared/ParentConfigurations.bin";
+
+fn share_support(dir: &Path, dump: &Path) {
+    let shared = dir.join("shared");
+    let ext = dump.join("Ext");
+    fs::rename(&ext, &shared).unwrap();
+    naparnik_testkit::link_dir(&shared, &ext).unwrap();
+}
+
+async fn assert_refused(root: &Path, setup: &Setup, target: &str, name: &str) {
+    let (questions, results) = write(root, setup, &[target], &Decision::Allow).await;
+    assert!(questions.is_empty());
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[0].1.contains(name), "{results:?}");
+}
+
+#[tokio::test]
+async fn exec_keeps_the_support_file_in_a_shared_directory() {
+    let (tmp, root) = dump();
+    share_support(tmp.path(), tmp.path());
+    let source = root.join(SHARED_FILE);
+    let original = fs::read(&source).unwrap();
+    assert_refused(&root, &exec(), SHARED_FILE, SUPPORT_FILE).await;
+    assert_eq!(fs::read(&source).unwrap(), original);
+    fs::rename(&source, root.join("saved.bin")).unwrap();
+    assert_refused(&root, &exec(), SHARED_FILE, SUPPORT_FILE).await;
+    assert!(!source.exists());
+}
+
+#[tokio::test]
+async fn exec_uses_nested_dumps_in_the_project_and_in_added_directories() {
+    for added in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let nested = tmp.path().join("src").join("cf");
+        dump_at(&nested);
+        share_support(tmp.path(), &nested);
+        let source = dir.join(SHARED_FILE);
+        let original = fs::read(&source).unwrap();
+        let mut setup = exec();
+        let (root, target) = if added {
+            setup.added = Some(dir);
+            (
+                project.path(),
+                naparnik_core::permissions::shown_root(&source),
+            )
+        } else {
+            (dir.as_path(), SHARED_FILE.to_owned())
+        };
+        assert_refused(root, &setup, &target, &format!("src/cf/{SUPPORT_FILE}")).await;
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+}
+
+async fn assert_support_question(root: &Path, target: &str, name: &str) {
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let deny = Decision::Deny { comment: None };
+    let (questions, results) = write(root, &setup, &[target], &deny).await;
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert_eq!(questions[0].0.matches(name).count(), 1, "{questions:?}");
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(!root.join(target).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_support_source_is_named_by_its_place_in_the_dump() {
+    use std::os::unix::fs::symlink;
+
+    let (_tmp, root) = dump();
+    fs::rename(root.join("Ext"), root.join("saved")).unwrap();
+    symlink("shared", root.join("Ext")).unwrap();
+    assert_support_question(&root, SHARED_FILE, SUPPORT_FILE).await;
+
+    let (_tmp, root) = dump();
+    fs::rename(root.join(SUPPORT_FILE), root.join("saved.bin")).unwrap();
+    symlink("../a.bin", root.join(SUPPORT_FILE)).unwrap();
+    symlink("b.bin", root.join("a.bin")).unwrap();
+    assert_support_question(&root, "b.bin", SUPPORT_FILE).await;
+}
+
+#[tokio::test]
+async fn a_new_distribution_file_uses_the_edt_spelling() {
+    let (tmp, root) = edt_project();
+    let shared = tmp.path().join("shared");
+    let configuration = tmp.path().join("src").join("Configuration");
+    fs::rename(&configuration, &shared).unwrap();
+    naparnik_testkit::link_dir(&shared, &configuration).unwrap();
+    fs::rename(shared.join("Configuration.distr"), root.join("saved")).unwrap();
+    let rules = support(&[&[(1, CONFIGURATION), (0, LOCKED)]]);
+    fs::write(shared.join("ParentConfigurations.bin"), rules).unwrap();
+    assert_support_question(
+        &root,
+        "shared/configuration.distr",
+        "src/Configuration/Configuration.distr",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_catalog_owns_its_shared_form_directory() {
+    let (_tmp, root) = dump();
+    let shared = link_modules(&root);
+    fs::create_dir(shared.join("Form")).unwrap();
+    std::os::unix::fs::symlink("Catalogs/Товары/Ext/Form", root.join("form")).unwrap();
+    let setup = Setup::new(PermissionMode::AutoEdit);
+    let (questions, _) = write(&root, &setup, &["form/Module.bsl"], &Decision::Allow).await;
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert!(questions[0].0.contains("Catalogs/Товары"), "{questions:?}");
+    assert!(shared.join("Form/Module.bsl").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_parent_of_a_linked_directory_is_the_parent_at_its_destination() {
+    let (_tmp, root) = dump();
+    let shared = root.join("shared/sub");
+    fs::create_dir_all(&shared).unwrap();
+    std::os::unix::fs::symlink(shared, root.join("Catalogs/Товары/Ext/data")).unwrap();
+    let path = "Catalogs/Товары/Ext/data/../note.txt";
+    let (_, results) = write(&root, &exec(), &[path], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+    assert!(root.join("shared/note.txt").exists());
 }
 
 #[cfg(unix)]
@@ -764,6 +923,30 @@ async fn the_support_state_is_read_again_right_before_an_edit() {
     let locked = "на замке: Catalogs/Склады.";
     assert!(of_module.contains(locked), "{of_module}");
     assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_short_directory_name_identifies_the_editable_catalog() {
+    let (_tmp, root) = dump();
+    let dir = root.join("Catalogs/StockLocations");
+    fs::create_dir_all(dir.join("Ext")).unwrap();
+    let xml = fs::read_to_string(root.join("Catalogs/Склады.xml")).unwrap();
+    fs::write(
+        dir.with_extension("xml"),
+        xml.replace("Склады", "StockLocations"),
+    )
+    .unwrap();
+    let short = root.join("Catalogs/STOCKL~1");
+    let name = if short.canonicalize().ok().as_ref() == Some(&dir) {
+        "STOCKL~1"
+    } else {
+        "stocklocations"
+    };
+    let module = format!("Catalogs/{name}/Ext/Module.bsl");
+    let (_, results) = write(&root, &exec(), &[&module], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+    assert!(dir.join("Ext/Module.bsl").is_file());
 }
 
 #[cfg(windows)]
