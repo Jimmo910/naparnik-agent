@@ -46,6 +46,10 @@ const PROGRESS_CHARS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Status {
     Done,
+    /// The turn ended normally but supplied no final text.
+    NoFinalAnswer {
+        early: bool,
+    },
     /// The user asked it to finish; its answer is what it had by then.
     Early,
     Failed(String),
@@ -66,7 +70,7 @@ pub(super) enum Timeout {
 pub(super) struct Finished {
     pub(super) status: Status,
     pub(super) timeout: Option<Timeout>,
-    /// The agent's last message.
+    /// The agent's last nonempty message.
     pub(super) text: String,
     /// The commands it called, with their exit codes.
     pub(super) commands: Vec<Ran>,

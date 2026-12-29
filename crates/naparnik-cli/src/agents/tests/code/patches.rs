@@ -69,6 +69,39 @@ async fn finish_during_the_budget_request_keeps_the_answer_and_the_full_patch() 
     session.no_copies().await;
 }
 
+#[tokio::test]
+async fn a_blank_answer_leaves_a_partial_patch_only_after_an_early_finish() {
+    for early in [false, true] {
+        let edit = write("w1", "src/new.rs", "new\n");
+        let work = Reply::Say("Добавляю файл.".into(), vec![edit]);
+        let mut fake = one_coder(vec![work, say(""), say("")], vec![say("Итог.")]);
+        let started = Arc::new(tokio::sync::Notify::new());
+        if early {
+            fake.stall_budget_after = Some((3, Arc::clone(&started)));
+        }
+        let mut session = Session::start_in(repository(), fake, &Options::default());
+        if early {
+            tokio::time::timeout(WAIT, started.notified())
+                .await
+                .unwrap();
+            session.op(Op::FinishAgents);
+        }
+        let events = session.turn().await;
+        let result = result(&session);
+        let text = text_of(&result);
+        assert_eq!(result.status, ToolStatus::Ok);
+        assert!(text.contains("without a final answer"), "{text}");
+        assert!(text.ends_with("Добавляю файл."), "{text}");
+        assert!(!events.iter().any(|e| matches!(e, Event::Notice { message }
+            if message.contains("частичный патч"))));
+        let record = store_at(session.tmp.path(), SESSION)
+            .load("agent-1")
+            .unwrap();
+        assert_eq!(record.partial, early);
+        session.no_copies().await;
+    }
+}
+
 fn apply_turn() -> Reply {
     calls(vec![apply("p1", "agent-1")])
 }

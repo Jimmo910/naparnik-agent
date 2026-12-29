@@ -370,18 +370,33 @@ impl Repl {
         Ok(format!("{} {label}", text::REPL_MODE_SET))
     }
 
+    /// The renderer has seen the real result. The queue and scheduler also need
+    /// to honor a late Ctrl+C. A shell command waits twice, first for its output.
+    fn follow_up(&mut self, event: Event, done: bool) -> Event {
+        if done
+            && !matches!(event, Event::ToolCallFinished { .. })
+            && std::mem::take(&mut self.interrupting)
+            && matches!(event, Event::TurnCompleted { .. } | Event::Error { .. })
+        {
+            Event::TurnInterrupted
+        } else {
+            event
+        }
+    }
+
     /// Follows the queue through the events of a turn: says what the model got, and after a turn
     /// that was stopped gives back what was not sent.
-    pub(super) fn queue_event(&mut self, event: &Event) -> anyhow::Result<()> {
-        if let Some(text) = self.deliveries.track(event) {
+    pub(super) fn queue_event(&mut self, event: Event, done: bool) -> anyhow::Result<Event> {
+        let event = self.follow_up(event, done);
+        if let Some(text) = self.deliveries.track(&event) {
             self.renderer.close_line()?;
             eprintln!("{} {}", text::QUEUE_SENT, first_line(text));
         }
         if matches!(event, Event::TurnInterrupted | Event::Error { .. }) {
             print_not_sent(&self.session.handle.queue);
         }
-        self.own_turn_ended(event);
-        Ok(())
+        self.own_turn_ended(&event);
+        Ok(event)
     }
 
     /// The input that waited for the end of the turn, shown as if it were typed now.
@@ -506,6 +521,7 @@ mod tests {
             renderer: Renderer::new(std::io::stdout(), std::io::stderr()),
             signals: LineSignals::stdout(None),
             deliveries: Default::default(),
+            interrupting: false,
             conversation: None,
             status: None,
             usage: None,
@@ -644,6 +660,63 @@ mod tests {
         );
         assert!(repl.eof);
         assert!(repl.session.uploads.lock().await.is_empty());
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_at_the_end_of_a_turn_stops_the_queue_and_goal() -> anyhow::Result<()> {
+        use naparnik_core::loops::{GoalCommand, RunOutcome};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let keys = repl.term.interrupts.keyboard();
+        let (ops, mut sent) = unbounded_channel();
+        let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
+        let (events, rx) = unbounded_channel();
+        repl.session.handle.events = rx;
+        let completed = Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls: 0,
+            executed_calls: 1,
+            stopped_by_user: false,
+        };
+        let failed = Event::Error {
+            kind: naparnik_api::ErrorKind::Network,
+            message: "нет связи".into(),
+        };
+        for end in [completed, failed] {
+            for interrupt in [true, false] {
+                repl.loops
+                    .goal_command(GoalCommand::Set("goal".into()), now());
+                assert!(repl.loops.has_goal());
+                repl.typed_in_turn("next")?;
+                // Ctrl+C and the engine's final event can both be ready.
+                if interrupt {
+                    keys.send(())?;
+                }
+                events.send(end.clone())?;
+                let wait = repl.wait(|e| RunOutcome::of(e).is_some());
+                let outcome = tokio::time::timeout(Duration::from_secs(5), wait).await??;
+                if interrupt {
+                    assert_eq!(sent.try_recv()?, Op::Interrupt);
+                    assert_eq!(outcome, Event::TurnInterrupted);
+                    assert!(repl.next_queued().is_none());
+                    assert!(!repl.loops.has_goal());
+                } else {
+                    assert_eq!(outcome, end);
+                    assert!(repl.loops.has_goal());
+                    assert_eq!(
+                        repl.next_queued().is_some(),
+                        matches!(end, Event::TurnCompleted { .. })
+                    );
+                }
+            }
+        }
+        repl.session.handle.ops = engine;
         repl.session.close().await;
         repl.retention.finish().await;
         repl.watch.finish().await;

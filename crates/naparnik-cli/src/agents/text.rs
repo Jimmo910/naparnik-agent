@@ -33,6 +33,18 @@ pub(super) const DELETE_TIMEOUT: &str = "сервер не ответил вов
 
 pub(super) const FAILURE: &str = "сбой";
 
+pub(super) fn no_final_answer(early: bool, has_message: bool) -> String {
+    let mut note = if early {
+        format!("{EARLY} без итогового ответа")
+    } else {
+        "закончил работу без итогового ответа".to_owned()
+    };
+    if has_message {
+        note.push_str(". В отчёте последнее непустое сообщение");
+    }
+    note
+}
+
 pub(super) fn early(timeout: Option<Timeout>) -> String {
     let detail = match timeout {
         None => return EARLY.to_owned(),

@@ -97,8 +97,6 @@ impl Child {
         self.answered = final_message && has_text;
         if has_text {
             text.clone_into(&mut self.text);
-        } else if final_message {
-            self.text.clear();
         }
     }
 
@@ -137,12 +135,13 @@ impl Child {
 
     pub(super) fn completed(&mut self, stopped_by_user: bool) -> Option<Status> {
         match self.stage {
+            Stage::LastAnswer(_) if !self.answered => Some(Status::NoFinalAnswer { early: true }),
             Stage::LastAnswer(_) => Some(Status::Early),
             _ if self.limit || stopped_by_user => Some(Status::Limit),
             // The turn may have completed just before the interrupt reached the engine.
             Stage::Stopping => self.interrupted(),
             _ if self.answered => Some(Status::Done),
-            _ => Some(Status::Stopped),
+            _ => Some(Status::NoFinalAnswer { early: false }),
         }
     }
 }

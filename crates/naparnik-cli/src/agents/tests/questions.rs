@@ -764,9 +764,8 @@ fn progress_message() -> Reply {
     Reply::Say("Читаю файл.".into(), vec![tool])
 }
 
-#[tokio::test]
-async fn finish_requests_a_conclusion_after_a_blank_answer() {
-    let mut fake = one_agent(vec![progress_message(), say(" \n"), say("Проверил.")]);
+async fn finish_after_blank(last: Reply) -> (ToolContent, Vec<Event>) {
+    let mut fake = one_agent(vec![progress_message(), say(" \n"), last]);
     let started = Arc::new(tokio::sync::Notify::new());
     fake.stall_budget_after = Some((3, Arc::clone(&started)));
     let mut session = Session::start(fake, &Options::default());
@@ -774,26 +773,76 @@ async fn finish_requests_a_conclusion_after_a_blank_answer() {
         .await
         .unwrap();
     session.op(Op::FinishAgents);
-    session.turn().await;
+    let events = session.turn().await;
     assert_eq!(texts(&session, "task-1"), [model_text::FINISH]);
     let result = result(&session);
-    let text = text_of(&result);
-    assert!(text.contains("Status: finished early: "), "{text}");
-    assert!(text.ends_with("Проверил."), "{text}");
+    assert_eq!(result.status, ToolStatus::Ok);
+    assert!(text_of(&result).contains("Status: finished early: "));
     session.cleaned_up(&["conv-2"]).await;
+    (result, events)
+}
+
+#[tokio::test]
+async fn finish_requests_a_conclusion_after_a_blank_answer() {
+    let (result, _) = finish_after_blank(say("Проверил.")).await;
+    let text = text_of(&result);
+    assert!(text.ends_with("Проверил."), "{text}");
+    assert!(!text.contains("Читаю файл."), "{text}");
+}
+
+fn check_previous_message(result: &ToolContent, events: &[Event]) {
+    let text = text_of(result);
+    assert_eq!(result.status, ToolStatus::Ok);
+    assert!(text.contains("without a final answer"), "{text}");
+    assert!(text.contains("last nonempty message"), "{text}");
+    assert!(text.ends_with("Читаю файл."), "{text}");
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCallFinished {
+        call_id, output_preview, ..
+    } if call_id == "c1" && output_preview.contains("без итогового ответа")
+        && output_preview.contains("последнее непустое сообщение")
+        && output_preview.ends_with("Читаю файл."))));
 }
 
 #[tokio::test]
 async fn a_blank_final_message_does_not_report_progress_as_the_answer() {
     let fake = one_agent(vec![progress_message(), say("")]);
     let mut session = Session::start(fake, &Options::default());
-    session.turn().await;
+    let events = session.turn().await;
     let result = result(&session);
-    assert_ne!(result.status, ToolStatus::Ok);
-    assert!(
-        text_of(&result).ends_with(model_text::NO_ANSWER),
-        "{result:?}"
+    check_previous_message(&result, &events);
+    assert!(!text_of(&result).contains("finished early"));
+}
+
+#[tokio::test]
+async fn a_blank_answer_with_no_earlier_text_promises_no_message() {
+    let mut session = Session::start(one_agent(vec![say(" ")]), &Options::default());
+    let events = session.turn().await;
+    let result = result(&session);
+    let text = text_of(&result);
+    assert_eq!(result.status, ToolStatus::Ok);
+    assert!(text.contains("without a final answer"), "{text}");
+    assert!(!text.contains("last nonempty message"), "{text}");
+    assert!(text.ends_with(model_text::NO_ANSWER), "{text}");
+    let progress = progress_of(&events, "c1");
+    assert_eq!(
+        progress.last().unwrap(),
+        "закончил работу без итогового ответа"
     );
+}
+
+#[tokio::test]
+async fn a_blank_conclusion_identifies_the_previous_message() {
+    let (result, events) = finish_after_blank(say("  ")).await;
+    check_previous_message(&result, &events);
+}
+
+#[tokio::test]
+async fn a_blank_message_before_finish_does_not_erase_the_timeout_fallback() {
+    let (result, events) = finish_after_blank(Reply::Hang).await;
+    let text = text_of(&result);
+    assert!(text.contains("last message received"), "{text}");
+    assert!(text.ends_with("Читаю файл."), "{text}");
+    check_timeout_on_screen(&events, "последнее полученное сообщение", "Читаю файл.");
 }
 
 async fn finish_with_open_stream(earlier: &str, last: Reply) -> (ToolContent, Vec<Event>) {
