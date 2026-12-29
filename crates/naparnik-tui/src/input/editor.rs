@@ -39,6 +39,8 @@ pub(crate) struct Editor {
     text: String,
     /// The pace belongs to the draft, including while a question or history hides it.
     pub(super) pace: super::Pace,
+    /// Started with a key or the paste of a path in an empty field.
+    pub(super) direct_path: bool,
     cache: Cache,
     /// Byte offset of the cursor, always on a grapheme boundary and outside the placeholders.
     cursor: usize,
@@ -198,6 +200,7 @@ impl Editor {
 
     pub(crate) fn clear(&mut self) {
         self.pace = Default::default();
+        self.direct_path = false;
         self.cache.invalidate();
         self.pasted.clear();
         self.folds.clear();

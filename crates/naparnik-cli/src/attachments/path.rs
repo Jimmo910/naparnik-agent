@@ -9,7 +9,7 @@ use naparnik_core::slash::files;
 
 use super::text;
 
-/// The system call can outlive the wait for a network drive. Only the task
+/// The system call can outlive the wait for metadata. Only the task
 /// waiting here can return a result to the terminal.
 pub(crate) async fn inspect(path: &str) -> Result<String, &'static str> {
     let path = path.to_owned();
@@ -31,9 +31,22 @@ async fn with_deadline(
     }
 }
 
-/// Check only metadata here. Reading the file still requires the user's selection
-/// and the normal permission checks, including the separate outside-project question.
 fn offered_name(paste: &str) -> Result<String, &'static str> {
+    #[cfg(windows)]
+    let local_drive = naparnik_winsandbox::local_drive;
+    #[cfg(not(windows))]
+    let local_drive = |_| false;
+    offer_with(paste, local_drive, |path| {
+        path.symlink_metadata().map(|metadata| metadata.is_file())
+    })
+}
+
+/// The prompt shows the network location before the user selects the file.
+pub(crate) fn offer_with(
+    paste: &str,
+    local_drive: impl FnOnce(u8) -> bool,
+    regular: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> Result<String, &'static str> {
     let missing = files::text::PATH_UNAVAILABLE;
     let input = files::dropped(paste).ok_or(missing)?;
     let path = resolve(input).map_err(|_| missing)?;
@@ -49,10 +62,24 @@ fn offered_name(paste: &str) -> Result<String, &'static str> {
     {
         return Err(files::text::NOT_REGULAR);
     }
-    if !path.symlink_metadata().map_err(|_| missing)?.is_file() {
+    if !local_path(name, local_drive) {
+        return Ok(name.to_owned());
+    }
+    if !regular(&path).map_err(|_| missing)? {
         return Err(files::text::NOT_REGULAR);
     }
     Ok(naparnik_api::attachment_filename(name).to_owned())
+}
+
+fn local_path(name: &str, local_drive: impl FnOnce(u8) -> bool) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let plain = name.strip_prefix(r"\\?\").unwrap_or(name);
+    match plain.as_bytes() {
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => local_drive(*letter),
+        _ => false,
+    }
 }
 
 fn device_name(name: &str) -> bool {
@@ -74,6 +101,10 @@ fn device_name(name: &str) -> bool {
 pub(crate) fn display_name(input: &str) -> String {
     let path = resolve(input).ok();
     let name = path.as_deref().and_then(Path::to_str).unwrap_or(input);
+    #[cfg(windows)]
+    if Path::new(name).is_absolute() && !local_path(name, naparnik_winsandbox::local_drive) {
+        return name.to_owned();
+    }
     naparnik_api::attachment_filename(name).to_owned()
 }
 
@@ -144,6 +175,54 @@ mod tests {
             with_deadline(waiting, Duration::ZERO).await,
             Err(files::text::PATH_TIMEOUT)
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_double_slash_still_requires_a_regular_file() {
+        let name = offer_with("//docs/a.pdf", |_| panic!(), |_| Ok(false));
+        assert_eq!(name, Err(files::text::NOT_REGULAR));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_share_is_offered_by_name_for_the_user_to_choose() {
+        for input in [
+            "//disk.invalid/docs/scan.pdf",
+            "file:////disk.invalid/docs/scan.pdf",
+            "file://localhost/%2Fdisk.invalid/docs/scan.pdf",
+        ] {
+            let name = offer_with(input, |_| panic!(), |_| panic!());
+            assert_eq!(name.as_deref(), Ok("//disk.invalid/docs/scan.pdf"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_selection_uses_the_resolved_drive_and_display_name() {
+        for input in [
+            r"Z:\docs\my scan.pdf",
+            r#""Z:\docs\my scan.pdf""#,
+            "file:///Z:/docs/my%20scan.pdf",
+        ] {
+            let name = offer_with(
+                input,
+                |letter| {
+                    assert_eq!(letter, b'Z');
+                    false
+                },
+                |_| panic!(),
+            );
+            let name = name.unwrap();
+            assert!(name.starts_with("Z:") && name.ends_with("my scan.pdf"));
+        }
+        let path = r"\\disk.invalid\docs\scan.pdf";
+        let name = offer_with(path, |_| panic!(), |_| panic!());
+        assert_eq!(name.as_deref(), Ok(path));
+        assert_eq!(display_name(path), path);
+        let path = "\\\\disk.invalid\\docs\u{2066}\\scan.pdf";
+        let name = offer_with(path, |_| panic!(), |_| panic!()).unwrap();
+        assert!(files::text::offer(&name).contains(r"\\disk.invalid\docs\x2066\scan.pdf"));
     }
 
     #[test]

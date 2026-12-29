@@ -50,6 +50,12 @@ pub enum ConsentError {
 
 impl std::error::Error for ConsentError {}
 
+/// Snapshot for display only. Uploads always check `Consent::is_granted`.
+pub struct Status {
+    pub saved: bool,
+    pub unavailable: Option<ConsentError>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -114,22 +120,50 @@ impl Consent {
         }
     }
 
-    fn saved(&self) -> Result<Saved, ConsentError> {
+    fn saved(&self, for_update: bool) -> Result<Saved, ConsentError> {
         #[cfg(windows)]
         self.check_links()?;
-        load(&self.path)
+        load(&self.path, for_update)
+    }
+
+    /// Report the stored choice even when the settings cannot be updated.
+    pub fn status(&self) -> Result<Status, ConsentError> {
+        let dir = self.path.parent().ok_or(ConsentError::Io(FILE))?;
+        if !dir.try_exists().map_err(|e| store_error(FILE, &e))? {
+            return Ok(Status {
+                saved: false,
+                unavailable: None,
+            });
+        }
+        match self.checked_grant(false) {
+            Ok(saved) => Ok(Status {
+                saved,
+                unavailable: None,
+            }),
+            Err(error) => Ok(Status {
+                saved: self.saved(false)?.grants.contains(&self.entry),
+                unavailable: Some(error),
+            }),
+        }
     }
 
     /// Read again for each upload so withdrawal by another session takes effect.
     pub fn is_granted(&self) -> Result<bool, ConsentError> {
-        if self.withdrawing.load(Ordering::Acquire) || !self.saved()?.grants.contains(&self.entry) {
+        if self.withdrawing.load(Ordering::Acquire)
+            || !self.saved(true)?.grants.contains(&self.entry)
+        {
             return Ok(false);
         }
+        self.checked_grant(true)
+    }
+
+    fn checked_grant(&self, for_upload: bool) -> Result<bool, ConsentError> {
         let dir = self.path.parent().ok_or(ConsentError::Io(FILE))?;
-        let _lock = lock(&dir.join(LOCK))?;
+        let _lock = update_lock(dir, true)?;
         // Withdrawal replaces the file through a temporary file in the same directory.
         let _staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(FILE, &e))?;
-        Ok(self.saved()?.grants.contains(&self.entry) && !self.withdrawing.load(Ordering::Acquire))
+        let saved = self.saved(true)?.grants.contains(&self.entry);
+        Ok(saved && (!for_upload || !self.withdrawing.load(Ordering::Acquire)))
     }
 
     pub fn question(&self, files: &[Arc<CheckedAttachment>]) -> Option<Question<'_>> {
@@ -164,7 +198,7 @@ impl Consent {
         // Lock a stable sibling across read-modify-replace. A concurrent grant for another
         // key must never bring a withdrawn answer back.
         let _lock = update_lock(dir, grant)?;
-        let mut saved = self.saved()?;
+        let mut saved = self.saved(true)?;
         let old_len = saved.grants.len();
         saved.grants.retain(|other| {
             other.key_sha256 != self.entry.key_sha256
@@ -208,15 +242,13 @@ fn store_error(name: &'static str, error: &io::Error) -> ConsentError {
     }
 }
 
-fn regular_or_missing(path: &Path, name: &'static str) -> Result<bool, ConsentError> {
+fn regular_or_missing(
+    path: &Path,
+    name: &'static str,
+) -> Result<Option<fs::Metadata>, ConsentError> {
     match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Ok(m) if m.is_file() => {
-            // Windows requires a writable destination for the atomic replacement.
-            #[cfg(windows)]
-            if name == FILE && m.permissions().readonly() {
-                return Err(ConsentError::Access(FILE));
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -227,16 +259,20 @@ fn regular_or_missing(path: &Path, name: &'static str) -> Result<bool, ConsentEr
                     return Err(ConsentError::NotPrivate(name));
                 }
             }
-            Ok(true)
+            Ok(Some(m))
         }
         Ok(_) => Err(ConsentError::NotFile(name)),
         Err(e) => Err(store_error(name, &e)),
     }
 }
 
-fn load(path: &Path) -> Result<Saved, ConsentError> {
-    if !regular_or_missing(path, FILE)? {
+fn load(path: &Path, for_update: bool) -> Result<Saved, ConsentError> {
+    let Some(metadata) = regular_or_missing(path, FILE)? else {
         return Ok(Saved::default());
+    };
+    // Windows requires a writable destination for the atomic replacement.
+    if cfg!(windows) && for_update && metadata.permissions().readonly() {
+        return Err(ConsentError::Access(FILE));
     }
     let raw = fs::read_to_string(path).map_err(|e| match e.kind() {
         io::ErrorKind::InvalidData => ConsentError::Damaged,
@@ -259,7 +295,7 @@ fn lock(path: &Path) -> Result<File, ConsentError> {
 }
 
 fn lock_file(path: &Path, name: &'static str) -> Result<File, ConsentError> {
-    regular_or_missing(path, name)?;
+    let _ = regular_or_missing(path, name)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
