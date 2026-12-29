@@ -34,15 +34,30 @@ use crate::{text, ui};
 
 /// The dialogue: the TUI on a real terminal, the line REPL otherwise ([`ui::wants_tui`]).
 async fn dialogue(
-    cli: &Cli,
-    args: &SessionArgs,
+    args: SessionArgs,
+    cli: Cli,
     start: repl::Start,
     termination: &mut exec::Termination,
 ) -> anyhow::Result<u8> {
-    if ui::wants_tui(cli) {
-        tui::run(cli, args, start).await
+    let fullscreen = ui::wants_tui(&cli);
+    let mut interrupts = Interrupts::new()?;
+    let Some(loaded) = repl::load(&mut interrupts, cli, args, start).await? else {
+        return Ok(EXIT_INTERRUPTED);
+    };
+    if loaded.needs_login && !onboarding::permit_session(&loaded.ctx).await? {
+        return Ok(crate::errors::EXIT_OK);
+    }
+    if fullscreen {
+        tui::run(loaded.ctx, loaded.journal, &loaded.args, interrupts).await
     } else {
-        repl::run(cli, args, start, termination).await
+        repl::run(
+            loaded.ctx,
+            loaded.journal,
+            &loaded.args,
+            interrupts,
+            termination,
+        )
+        .await
     }
 }
 
@@ -143,7 +158,7 @@ async fn run_command(
             } else {
                 repl::Start::New
             };
-            dialogue(&cli, &cli.session, start, termination).await
+            dialogue(cli.session.clone(), cli, start, termination).await
         }
         Some(Command::Sessions {
             action: Some(action),
@@ -158,7 +173,7 @@ async fn run_command(
                 Some(id) => repl::Start::Resume(id.clone()),
                 None => repl::Start::Continue,
             };
-            dialogue(&cli, session, start, termination).await
+            dialogue(session.clone(), cli, start, termination).await
         }
         Some(Command::Budget) => budget::run(&Context::load(&cli)?).await,
         Some(Command::Login) => login::login(&Context::load(&cli)?).await,

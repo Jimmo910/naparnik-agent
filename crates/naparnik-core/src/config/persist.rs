@@ -202,29 +202,29 @@ pub(super) fn open_companion(path: &Path, companion: &Path) -> Result<File, Pers
 
 fn wait_for_lock(
     path: &Path,
-    mut attempt: impl FnMut() -> Result<(), TryLockError>,
+    attempt: impl FnMut() -> Result<(), TryLockError>,
 ) -> Result<(), PersistError> {
-    require_lock(path, || match attempt() {
+    match retry_lock(attempt) {
+        Ok(()) => Ok(()),
         Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
-        result => result,
-    })
+        Err(TryLockError::Error(e)) => Err(io_error(path, &e)),
+        Err(TryLockError::WouldBlock) => Err(PersistError::Io {
+            path: path.to_owned(),
+            message: text::PERSIST_BUSY.into(),
+        }),
+    }
 }
 
-pub(super) fn require_lock(
-    path: &Path,
+pub(super) fn retry_lock(
     mut attempt: impl FnMut() -> Result<(), TryLockError>,
-) -> Result<(), PersistError> {
+) -> Result<(), TryLockError> {
     for _ in 0..LOCK_TRIES {
         match attempt() {
-            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(e)) => return Err(io_error(path, &e)),
+            result => return result,
         }
     }
-    Err(PersistError::Io {
-        path: path.to_owned(),
-        message: text::PERSIST_BUSY.into(),
-    })
+    Err(TryLockError::WouldBlock)
 }
 
 /// `{ path = "<root>", config_sha256 = "<hex>", sections = { <key> = "<hex>", ... } }`, with

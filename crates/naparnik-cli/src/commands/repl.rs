@@ -35,7 +35,7 @@ use naparnik_tui::notify::LineSignals;
 use naparnik_tui::terminal::line::Submission;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::cli::{Cli, SessionArgs};
+use crate::cli::SessionArgs;
 use crate::commands::budget;
 use crate::context::Context;
 use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error};
@@ -186,8 +186,7 @@ fn read_lines(input: impl io::BufRead, tx: &UnboundedSender<io::Result<Submissio
 }
 
 impl Terminal {
-    fn new() -> anyhow::Result<Self> {
-        let mut interrupts = Interrupts::new()?;
+    fn new(mut interrupts: Interrupts) -> anyhow::Result<Self> {
         Ok(Self {
             lines: Lines::open(&mut interrupts)?,
             interrupts,
@@ -284,19 +283,14 @@ struct Repl {
 }
 
 pub(super) async fn run(
-    cli: &Cli,
+    mut ctx: Context,
+    journal: Option<history::Locked>,
     args: &SessionArgs,
-    start: Start,
+    interrupts: Interrupts,
     termination: &mut super::exec::Termination,
 ) -> anyhow::Result<u8> {
-    let Some((mut ctx, journal)) = load(cli, args, start).await? else {
-        return Ok(EXIT_INTERRUPTED);
-    };
-    if !super::onboarding::permit_session(&ctx).await? {
-        return Ok(EXIT_OK);
-    }
     termination.listen(&ctx.renewals);
-    let mut term = Terminal::new()?;
+    let mut term = Terminal::new(interrupts)?;
     let trusted = tokio::select! {
         result = ask_trust(&mut ctx, &mut term) => result?,
         _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
@@ -321,12 +315,13 @@ pub(super) async fn run(
     };
     // Ctrl+C while the MCP servers start: as in `exec`.
     let session = tokio::select! {
-        session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
-        _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
+        biased;
         () = term.interrupts.next() => {
             eprintln!("\n{}", text::INTERRUPTED);
             return Ok(EXIT_INTERRUPTED);
         }
+        _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
+        session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
     };
     let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);

@@ -4,6 +4,7 @@
 //! (written by `naparnik login`, mode 0600 on Unix) -> (later) the OS keychain.
 
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,8 @@ use naparnik_api::{ApiKey, KeyError};
 
 use super::Settings;
 use super::paths::{Dirs, EnvSource};
-use crate::text;
+
+mod text;
 
 /// Where the key was found. Never contains the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,20 +197,52 @@ fn resolve_key_link(path: &Path) -> io::Result<PathBuf> {
     Err(io::ErrorKind::InvalidInput.into())
 }
 
-/// All writers of a target share this file across replacements, including through links.
-fn key_lock(target: &Path) -> io::Result<std::fs::File> {
+/// Only contention requires waiting. Some directories and filesystems offer no lock.
+fn key_lock(
+    target: &Path,
+    attempt: impl Fn(&File) -> Result<(), TryLockError>,
+) -> io::Result<Option<File>> {
     let companion = target.with_added_extension("naparnik-lock");
-    let file = super::persist::open_companion(target, &companion).map_err(io::Error::other)?;
-    super::persist::require_lock(target, || file.try_lock()).map_err(io::Error::other)?;
-    Ok(file)
+    let Ok(file) = super::persist::open_companion(target, &companion) else {
+        return Ok(None);
+    };
+    match super::persist::retry_lock(|| attempt(&file)) {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::Error(_)) => Ok(None),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            text::PERSIST_BUSY,
+        )),
+    }
 }
 
-/// Publish only a complete, synced key. Unlink any leftover from an interrupted save,
-/// then create the staging file exclusively so a link there is never followed.
+/// Publish only a complete, synced key.
 pub fn write_key_file(path: &Path, key: &ApiKey) -> io::Result<()> {
+    write_key_file_with_warning(path, key, || {})
+}
+
+/// Call `warn` before writing if the filesystem cannot provide a lock.
+pub fn write_key_file_with_warning(
+    path: &Path,
+    key: &ApiKey,
+    warn: impl FnOnce(),
+) -> io::Result<()> {
+    save_key(path, key, warn, File::try_lock)
+}
+
+fn save_key(
+    path: &Path,
+    key: &ApiKey,
+    warn: impl FnOnce(),
+    attempt: impl Fn(&File) -> Result<(), TryLockError>,
+) -> io::Result<()> {
     let (target, staging) = key_file_paths(path)?;
     let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let _lock = key_lock(&target)?;
+    let lock = key_lock(&target, attempt)?;
+    if lock.is_none() {
+        warn();
+    }
+    // Unlink any leftover, then create exclusively so a link there is never followed.
     let name = staging.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     remove_if_present(&staging)?;
     let mut staged = tempfile::Builder::new()
@@ -246,10 +280,10 @@ pub struct KeyRemoval {
 /// Report cleanup separately even if the link could not be resolved.
 pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
     let paths = key_file_paths(path);
-    let _lock = match &paths {
+    let lock = match &paths {
         Ok((target, _)) => {
             let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            if !dir.as_os_str().is_empty() && !dir.try_exists()? {
+            if !dir.as_os_str().is_empty() && matches!(dir.try_exists(), Ok(false)) {
                 // A dangling link may be the only entry. Leave its missing directory alone.
                 return Ok(KeyRemoval {
                     removed: path.is_symlink() && remove_if_present(path)?,
@@ -257,7 +291,7 @@ pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
                     staged: Ok(false),
                 });
             }
-            Some(key_lock(target)?)
+            key_lock(target, File::try_lock)?
         }
         Err(_) => None,
     };
@@ -266,7 +300,17 @@ pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
         Ok((target, _)) => target.clone(),
         Err(_) => path.with_file_name(link),
     });
-    let staged = paths.and_then(|(_, staging)| remove_if_present(&staging));
+    let staged = paths.and_then(|(_, staging)| {
+        if lock.is_some() {
+            return remove_if_present(&staging);
+        }
+        // Another login may still be writing it.
+        match staging.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other(text::KEY_STAGING_UNLOCKED)),
+        }
+    });
     Ok(KeyRemoval {
         removed: remove_if_present(path)?,
         link_target,
@@ -507,6 +551,66 @@ mod tests {
         drop(lock);
         write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
         assert!(remove_key_file(&path).unwrap());
+    }
+
+    #[test]
+    fn an_unsupported_lock_warns_before_saving() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        let mut warned = false;
+        save_key(
+            &path,
+            &ApiKey::parse(KEY).unwrap(),
+            || {
+                assert!(!path.exists());
+                warned = true;
+            },
+            |_| Err(TryLockError::Error(io::ErrorKind::Unsupported.into())),
+        )
+        .unwrap();
+        assert!(warned);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{KEY}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logout_removes_a_link_into_a_read_only_directory() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f = fixture();
+        let dir = f.root.join("managed");
+        let target = dir.join("key");
+        let path = f.dirs.default_key_file();
+        save(&target, KEY);
+        std::fs::create_dir_all(&f.dirs.config).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        set_permissions(&dir, Permissions::from_mode(0o555)).unwrap();
+        // A privileged process can still write there.
+        if File::create(dir.join("probe")).is_ok() {
+            set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = remove_key_files(&path);
+        set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        let result = result.unwrap();
+        assert!(result.removed && !result.staged.unwrap());
+        assert!(!path.is_symlink());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), KEY);
+    }
+
+    #[test]
+    fn unlocked_logout_leaves_staging_to_the_writer() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        save(&path, KEY);
+        let staged = path.with_added_extension("naparnik-new");
+        save(&staged, "fake-partial");
+        std::fs::create_dir(path.with_added_extension("naparnik-lock")).unwrap();
+        let result = remove_key_files(&path).unwrap();
+        assert!(result.removed && !path.exists());
+        assert!(result.staged.is_err());
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), "fake-partial");
     }
 
     #[test]

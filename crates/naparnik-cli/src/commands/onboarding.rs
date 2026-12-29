@@ -20,19 +20,20 @@ fn needs_setup(stdin_tty: bool, output_tty: bool, missing: bool) -> bool {
     stdin_tty && output_tty && missing
 }
 
-pub(super) async fn permit_session(ctx: &Context) -> anyhow::Result<bool> {
+pub(super) fn needs_login(ctx: &Context) -> bool {
     let stdin_tty = io::stdin().is_terminal();
     let output_tty = io::stderr().is_terminal();
     if !stdin_tty || !output_tty {
-        return Ok(true);
+        return false;
     }
     let missing = matches!(
         find_key(&ctx.config.settings, &ctx.dirs, &ctx.env()),
         Err(KeyLookupError::Missing)
     );
-    if !needs_setup(stdin_tty, output_tty, missing) {
-        return Ok(true);
-    }
+    needs_setup(stdin_tty, output_tty, missing)
+}
+
+pub(super) async fn permit_session(ctx: &Context) -> anyhow::Result<bool> {
     // The lines are read on this thread; Ctrl+C no longer ends the program by itself once a copy
     // was made for `--worktree` (`signals`).
     let quit = tokio::spawn(async {

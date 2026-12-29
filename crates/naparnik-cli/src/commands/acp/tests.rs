@@ -744,14 +744,8 @@ async fn one_prompt_at_a_time_and_a_cancel_stops_it() {
 async fn the_next_line_collects_finished_tasks() {
     let place = Place::new();
     let (out, _lines) = unbounded_channel();
-    let mut server = super::Server {
-        peer: std::rc::Rc::new(rpc::Peer::new(out)),
-        load: place.load("https://example.invalid"),
-        data: place.data(),
-        initialized: false,
-        sessions: Vec::new(),
-        tasks: tokio::task::JoinSet::new(),
-    };
+    let load = place.load("https://example.invalid");
+    let mut server = super::Server::new(rpc::Peer::new(out), load, place.data());
     let finished = server.tasks.spawn(async {});
     while !finished.is_finished() {
         tokio::task::yield_now().await;

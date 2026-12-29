@@ -544,7 +544,9 @@ fn cleanup_warns_about_copies_with_reserved_names() {
         let message = show(&out);
         assert!(
             message.lines().any(|line| {
-                line.contains("naparnik.exe.old") && line.contains("личные копии")
+                line.contains("naparnik.exe.old")
+                    && line.contains("Установщик сам создаёт")
+                    && line.contains("личные копии")
             }),
             "{message}"
         );
@@ -1017,11 +1019,49 @@ foreach ($found in $tree.FindAll($isFunction, $true)) {
 ";
 
 #[test]
+fn a_directory_move_is_retried_and_can_fall_back_to_direct_creation() {
+    let cases = r"
+$dir = $env:NK_DIR
+$script:attempts = 0
+function Move-InstallDirectory($From, $To) {
+    $script:attempts++
+    if ([IO.Path]::GetFileName($From) -notmatch '^naparnik\.[0-9a-f]{32}\.tmp$') { throw 'name' }
+    if ($script:attempts -eq 1) { throw [IO.IOException]::new('busy', 0x80070020) }
+    [IO.Directory]::Move($From, $To)
+}
+if (-not (New-InstallDirectory) -or $script:attempts -ne 2) { throw 'retry' }
+[IO.Directory]::Delete($dir)
+function Move-InstallDirectory($From, $To) {
+    $script:temporary = $From
+    throw [UnauthorizedAccessException]::new()
+}
+if (New-InstallDirectory) { throw 'ownership' }
+if (-not [IO.Directory]::Exists($dir)) { throw 'fallback' }
+if ([IO.Directory]::Exists($script:temporary)) { throw 'cleanup' }
+'ready'
+";
+    let script = script_path();
+    for shell in powershells() {
+        let setup = Setup::new(&shell);
+        let envs = [
+            ("NK_SCRIPT", script.as_os_str()),
+            ("NK_DIR", setup.dir.as_os_str()),
+        ];
+        assert_eq!(
+            powershell(&shell, &envs, &format!("{FUNCTIONS}{cases}")),
+            "ready"
+        );
+    }
+}
+
+#[test]
 fn denied_access_to_the_install_mutex_reports_a_busy_installer() {
     let denied = r"
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $dir = $env:NK_DIR
-function New-InstallMutex { throw [UnauthorizedAccessException]::new() }
+function New-InstallMutex {
+    throw [Exception]::new('constructor', [UnauthorizedAccessException]::new())
+}
 Enter-InstallLock
 ";
     let script = script_path();
@@ -1031,9 +1071,15 @@ Enter-InstallLock
             ("NK_SCRIPT", script.as_os_str()),
             ("NK_DIR", setup.dir.as_os_str()),
         ];
-        let out = shell_output(&shell, &envs, &format!("{FUNCTIONS}{denied}"));
-        assert_eq!(out.status.code(), Some(1), "{}", show(&out));
-        assert!(show(&out).contains("уже идёт установка или удаление"));
+        let direct = denied.replace(
+            "[Exception]::new('constructor', [UnauthorizedAccessException]::new())",
+            "[UnauthorizedAccessException]::new()",
+        );
+        for hook in [denied, &direct] {
+            let out = shell_output(&shell, &envs, &format!("{FUNCTIONS}{hook}"));
+            assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+            assert!(show(&out).contains("уже идёт установка или удаление"));
+        }
     }
 }
 

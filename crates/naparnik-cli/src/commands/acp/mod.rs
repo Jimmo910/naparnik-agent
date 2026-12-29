@@ -28,7 +28,7 @@ use std::time::Duration;
 use naparnik_core::config::PermissionMode;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{Receiver, UnboundedSender, channel, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinSet, LocalSet};
 
 use crate::cli::Cli;
@@ -41,8 +41,7 @@ use rpc::{Failure, Line, Peer};
 /// How long the end of the program waits for the client to take what is queued for it.
 const FLUSH_WAIT: Duration = Duration::from_secs(10);
 
-/// How long the answer to `session/close` waits for the end of the session, and the end of the
-/// program for a session that is still starting.
+/// How long the answer to `session/close` waits for the end of the session.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// The settings and the key for a working directory.
@@ -85,14 +84,7 @@ async fn serve(
     stop: impl Future<Output = ()>,
 ) {
     let (out, writing) = rpc::writer(out, stall);
-    let mut server = Server {
-        peer: Rc::new(Peer::new(out)),
-        load,
-        data,
-        initialized: false,
-        sessions: Vec::new(),
-        tasks: JoinSet::new(),
-    };
+    let mut server = Server::new(Peer::new(out), load, data);
     let local = LocalSet::new();
     let served = local.run_until(async move {
         let mut stop = std::pin::pin!(stop);
@@ -103,15 +95,7 @@ async fn serve(
                     Some(line) => server.line(line),
                     None => break false,
                 },
-                () = &mut stop => {
-                    // An interrupt ends the process. Only an ordinary close waits for a reload.
-                    for slot in &server.sessions {
-                        if slot.name.borrow().is_empty() {
-                            let _ = slot.commands.send(Command::Cancel);
-                        }
-                    }
-                    break false;
-                }
+                () = &mut stop => break false,
                 // With the server's sender alive it ends only for a client that is gone.
                 _ = &mut writing => break true,
             }
@@ -143,10 +127,25 @@ struct Server {
     initialized: bool,
     sessions: Vec<Slot>,
     tasks: JoinSet<()>,
+    /// Dropped on shutdown, including for loads already removed by `session/close`.
+    stopping: watch::Sender<()>,
 }
 
 impl Server {
+    fn new(peer: Peer, load: Load, data: PathBuf) -> Self {
+        Self {
+            peer: Rc::new(peer),
+            load,
+            data,
+            initialized: false,
+            sessions: Vec::new(),
+            tasks: JoinSet::new(),
+            stopping: watch::channel(()).0,
+        }
+    }
+
     async fn close(mut self) {
+        drop(self.stopping);
         self.sessions.clear();
         while self.tasks.join_next().await.is_some() {}
     }
@@ -212,7 +211,7 @@ impl Server {
                     .ok_or_else(|| Failure::new(rpc::INVALID_PARAMS, text::NO_PAST_SESSION))?;
                 self.open(id, params, Some(past.to_owned()))
             }
-            "session/list" => self.list_sessions(id, params),
+            "session/list" => self.list_sessions(id, params, sessions::list),
             "session/prompt" => {
                 let blocks = prompt::blocks(&params["prompt"])?;
                 self.command(params, Command::Prompt { id, blocks })
@@ -282,7 +281,12 @@ impl Server {
 
     /// The saved sessions, of one directory if `params` name it, read off this thread. Without
     /// [`Load`]: it would take the lock of a copy (`--worktree`) a session may be working in.
-    fn list_sessions(&mut self, request: Value, params: &Value) -> Result<(), Failure> {
+    fn list_sessions(
+        &mut self,
+        request: Value,
+        params: &Value,
+        list: impl FnOnce(&Path, Option<&Path>) -> Value + Send + 'static,
+    ) -> Result<(), Failure> {
         let named = !params["cwd"].is_null();
         let cwd = named.then(|| working_dir(params)).transpose()?;
         if !params["cursor"].is_null() {
@@ -290,9 +294,13 @@ impl Server {
         }
         let data = self.data.clone();
         let peer = Rc::clone(&self.peer);
-        let list = move || sessions::list(&data, cwd.as_deref());
+        let mut stopping = self.stopping.subscribe();
         self.tasks.spawn_local(async move {
-            match tokio::task::spawn_blocking(list).await {
+            let listed = tokio::select! {
+                result = tokio::task::spawn_blocking(move || list(&data, cwd.as_deref())) => result,
+                _ = stopping.changed() => return,
+            };
+            match listed {
                 Ok(listed) => peer.respond(&request, &listed),
                 Err(e) => peer.fail(&request, &Failure::new(rpc::INTERNAL_ERROR, e.to_string())),
             }
@@ -331,6 +339,7 @@ impl Server {
             name,
             commands,
             end,
+            stopping: self.stopping.subscribe(),
         }));
         Ok(())
     }

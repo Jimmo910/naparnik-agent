@@ -284,8 +284,8 @@ pub struct SandboxPolicy {
     /// [`HOME_SECRETS`] under the home directory, the program's config and data directories, the
     /// protected files (the key file and `api_key_file`). They may not exist.
     pub read_deny: Vec<PathBuf>,
-    /// Temporary name used while publishing the key.
-    pub key_staging: Option<PathBuf>,
+    /// Files used for key updates. Their lifetime is independent of a session.
+    pub key_companions: Vec<PathBuf>,
     /// Directories commands may write to: the project root, the system temp directory, then
     /// `[sandbox] writable` of the user file with `~` expanded.
     pub write_roots: Vec<PathBuf>,
@@ -492,10 +492,17 @@ impl SandboxPolicy {
         for path in inputs.protected_files {
             push_unique(&mut read_deny, protected_path(path));
         }
-        let key_staging = crate::config::key_file_paths(&inputs.dirs.default_key_file())
+        let key_companions = crate::config::key_file_paths(&inputs.dirs.default_key_file())
             .ok()
             .filter(|(_, staging)| inputs.protected_files.contains(staging))
-            .map(|(target, _)| protected_path(&target).with_added_extension("naparnik-new"));
+            .map(|(target, _)| {
+                let key = protected_path(&target);
+                vec![
+                    key.with_added_extension("naparnik-new"),
+                    key.with_added_extension("naparnik-lock"),
+                ]
+            })
+            .unwrap_or_default();
         let delete_deny = vec![canonical(&inputs.dirs.config), canonical(&inputs.dirs.data)];
         let mut write_roots = vec![project_root.clone()];
         push_unique(&mut write_roots, canonical(inputs.temp_dir));
@@ -532,7 +539,7 @@ impl SandboxPolicy {
             added_read_checks: Vec::new(),
             secret_names: SECRET_NAMES,
             read_deny,
-            key_staging,
+            key_companions,
             write_roots,
             temp_dir: canonical(inputs.temp_dir),
             write_deny,

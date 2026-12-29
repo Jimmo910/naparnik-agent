@@ -205,7 +205,7 @@ function Remove-OldCopies([string]$Skip) {
         if ($item.FullName -ieq $Skip) { continue }
         if (-not (Test-OldCopy $item)) { continue }
         if ($item.Name -match $oldPattern) {
-            Write-Host "Установщик удаляет $($item.FullName). Это имя зарезервировано для обновлений. Храните личные копии под другими именами."
+            Write-Host "Удаляю прежнюю копию $($item.FullName). Установщик сам создаёт и удаляет такие файлы. Сохраняйте личные копии под другими именами."
         }
         Remove-OldCopy $item.FullName
     }
@@ -354,18 +354,22 @@ function Enter-InstallLock {
     Fail "В каталоге $dir уже идёт установка или удаление. Повторите попытку позже."
 }
 
+function Move-InstallDirectory([string]$From, [string]$To) {
+    [IO.Directory]::Move($From, $To)
+}
+
 # Only a successful move gives us ownership of a newly created directory.
 function New-InstallDirectory {
     if ([IO.Directory]::Exists($dir)) { return $false }
-    $pending = Join-Path ([IO.Path]::GetDirectoryName($dir)) ([guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($pending) | Out-Null
+    $pending = Join-Path ([IO.Path]::GetDirectoryName($dir)) "naparnik.$([guid]::NewGuid().ToString('N')).tmp"
     try {
-        [IO.Directory]::Move($pending, $dir)
+        [IO.Directory]::CreateDirectory($pending) | Out-Null
+        Invoke-WithSharingRetry { Move-InstallDirectory $pending $dir }
         return $true
     } catch {
         Remove-EmptyDirectory $pending
-        if ([IO.Directory]::Exists($dir)) { return $false }
-        throw
+        [IO.Directory]::CreateDirectory($dir) | Out-Null
+        return $false
     }
 }
 

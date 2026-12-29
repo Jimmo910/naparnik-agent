@@ -144,12 +144,13 @@ pub fn within_limit(mounts: &BwrapMounts, limit: usize) -> Result<(), SandboxErr
 }
 
 /// The protected paths of `policy` (read-deny, write-deny and home write-deny paths) that lie
-/// inside one of its write roots and exist now, without settings behind a link.
+/// inside one of its write roots and exist now, without linked settings or key companions.
 fn existing_protected(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let all = policy
         .read_deny
         .iter()
+        .filter(|path| !policy.key_companions.contains(path))
         .chain(&policy.write_deny)
         .chain(&policy.home_write_deny);
     for path in all {
@@ -160,21 +161,6 @@ fn existing_protected(policy: &SandboxPolicy) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-fn missing(policy: &SandboxPolicy, path: &Path) -> bool {
-    let Err(error) = path.symlink_metadata() else {
-        return false;
-    };
-    if policy.key_staging.as_deref() == Some(path) && error.kind() == std::io::ErrorKind::NotFound {
-        let published = path.with_extension("");
-        if policy.read_deny.contains(&published)
-            && published.symlink_metadata().is_ok_and(|m| m.is_file())
-        {
-            return false;
-        }
-    }
-    !policy.is_linked_setting(path)
 }
 
 /// The protected paths that existed inside the write roots when the session started.
@@ -208,7 +194,10 @@ impl Baseline {
     pub fn check(&self, policy: &SandboxPolicy) -> Result<(), SandboxError> {
         self.record(policy);
         let paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
-        let missing = paths.iter().flatten().find(|path| missing(policy, path));
+        let missing = paths
+            .iter()
+            .flatten()
+            .find(|path| path.symlink_metadata().is_err() && !policy.is_linked_setting(path));
         match missing {
             Some(path) => Err(SandboxError::ProtectedPathGone(path.clone())),
             None => Ok(()),

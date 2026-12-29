@@ -40,43 +40,61 @@ pub(super) async fn until_interrupt<T>(
     }
 }
 
-/// Context and optional journal, or no result if the user interrupted the lookup.
+pub(in crate::commands) struct Loaded {
+    pub ctx: Context,
+    pub journal: Option<history::Locked>,
+    pub args: SessionArgs,
+    pub needs_login: bool,
+}
+
+/// Keep disk work on one worker, including the saved working directory and the key.
 pub(in crate::commands) async fn load(
+    interrupts: &mut Interrupts,
+    cli: Cli,
+    args: SessionArgs,
+    start: Start,
+) -> anyhow::Result<Option<Loaded>> {
+    lookup(interrupts, move || {
+        let (ctx, journal) = load_session(&cli, &args, start)?;
+        Ok(Loaded {
+            needs_login: crate::commands::onboarding::needs_login(&ctx),
+            ctx,
+            journal,
+            args,
+        })
+    })
+    .await
+}
+
+fn load_session(
     cli: &Cli,
     args: &SessionArgs,
     start: Start,
-) -> anyhow::Result<Option<(Context, Option<history::Locked>)>> {
+) -> anyhow::Result<(Context, Option<history::Locked>)> {
     let context = |cwd: Option<&Path>| Context::load_for(cli, cwd, args.trust_project);
     let (ctx, locked) = match start {
-        Start::New => return Ok(Some((context(args.cwd.as_deref())?, None))),
+        Start::New => return Ok((context(args.cwd.as_deref())?, None)),
         Start::Continue => {
             let ctx = context(args.cwd.as_deref())?;
-            let data = ctx.dirs.data.clone();
-            let root = ctx.config.project_root.clone();
-            let Some(locked) = lookup(move || history::latest(&data, &root)).await? else {
-                return Ok(None);
-            };
+            let locked = history::latest(&ctx.dirs.data, &ctx.config.project_root)?;
             (ctx, locked)
         }
         Start::Resume(id) => {
-            let Some(locked) = lookup(move || history::by_id(&history::data_dir()?, &id)).await?
-            else {
-                return Ok(None);
-            };
+            let locked = history::by_id(&history::data_dir()?, &id)?;
             let cwd = history::resume_cwd(args.cwd.as_deref(), &locked.journal);
             (context(cwd.as_deref())?, locked)
         }
     };
     history::check_server(&locked.journal, &ctx.config.settings.base_url)?;
-    Ok(Some((ctx, Some(locked))))
+    Ok((ctx, Some(locked)))
 }
 
-async fn lookup(
-    read: impl FnOnce() -> anyhow::Result<history::Locked> + Send + 'static,
-) -> anyhow::Result<Option<history::Locked>> {
-    let mut interrupts = Interrupts::new()?;
+async fn lookup<T: Send + 'static>(
+    interrupts: &mut Interrupts,
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<Option<T>> {
     let reading = async { tokio::task::spawn_blocking(read).await? };
-    until_interrupt(&mut interrupts, reading).await.transpose()
+    until_interrupt(interrupts, reading).await.transpose()
 }
 
 pub(super) async fn open_for_switch(
@@ -84,9 +102,8 @@ pub(super) async fn open_for_switch(
     path: &Path,
 ) -> Option<history::Locked> {
     let path = path.to_owned();
-    let read = async { tokio::task::spawn_blocking(move || history::open(&path)).await? };
-    match until_interrupt(interrupts, read).await? {
-        Ok(locked) => return Some(locked),
+    match lookup(interrupts, move || history::open(&path)).await {
+        Ok(locked) => return locked,
         Err(e) if e.is::<LockError>() => eprintln!("{}: {e}", text::ERROR),
         Err(e) => eprintln!("{}: {}: {e}", text::ERROR, text::REPL_RESUME_FAILED),
     }
@@ -191,6 +208,24 @@ mod tests {
     use super::*;
     use naparnik_core::session::SessionLock;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn startup_interrupts_a_blocked_lookup_and_keeps_the_listener() {
+        let mut interrupts = Interrupts::new().unwrap();
+        let keys = interrupts.keyboard();
+        let found = lookup(&mut interrupts, || Ok(42)).await.unwrap();
+        assert_eq!(found, Some(42));
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocked = lookup(&mut interrupts, move || {
+            keys.send(())?;
+            wait.recv_timeout(Duration::from_secs(5))?;
+            Ok(42)
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), blocked).await;
+        release.send(()).unwrap();
+        assert_eq!(result.unwrap().unwrap(), None);
+        assert_eq!(interrupts.presses(), 1);
+    }
 
     #[tokio::test]
     async fn interrupt_stops_waiting_for_a_locked_journal() {

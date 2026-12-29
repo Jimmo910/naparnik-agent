@@ -504,6 +504,27 @@ fn login_saves_the_key_and_logout_removes_it() {
 }
 
 #[test]
+fn login_warns_and_logout_works_when_the_lock_cannot_be_created() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.key_file().with_added_extension("naparnik-lock")).unwrap();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::get(&p("/budget")).respond(MockResponse::json(200, &budget_body())),
+    );
+    let r = run_with_stdin(sb.command(Some(&server.url()), false), &["login"], FAKE_KEY);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stderr.contains("без блокировки"), "{}", r.stderr);
+    assert_eq!(
+        std::fs::read_to_string(sb.key_file()).unwrap(),
+        format!("{FAKE_KEY}\n")
+    );
+    server.verify();
+    let r = run(sb.command(None, false), &["logout"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!sb.key_file().exists());
+}
+
+#[test]
 fn logout_reports_staging_cleanup_separately() {
     let sb = Sandbox::new();
     std::fs::create_dir_all(sb.config_dir()).unwrap();

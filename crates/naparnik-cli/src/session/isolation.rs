@@ -140,7 +140,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_relative_key_link_uses_the_resolved_directory_before_login() {
+    fn protected_key_paths_are_resolved() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
         let config = &ctx.dirs.config;
@@ -155,6 +155,43 @@ mod tests {
         assert!(policy.read_deny.contains(&target));
         let staged = target.with_added_extension("naparnik-new");
         assert!(policy.read_deny.contains(&staged));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_allows_cleanup_of_key_companions() {
+        use naparnik_core::sandbox::bwrap::Baseline;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let root = &ctx.config.project_root;
+        let target = root.join("personal");
+        let staged = target.with_added_extension("naparnik-new");
+        let lock = target.with_added_extension("naparnik-lock");
+        std::fs::create_dir_all(&ctx.dirs.config).unwrap();
+        let key = ctx.dirs.default_key_file();
+        std::os::unix::fs::symlink(&target, &key).unwrap();
+        std::fs::write(&staged, "fake-partial").unwrap();
+        std::fs::write(&lock, "").unwrap();
+        let files = protected_files(&ctx);
+        // As with a settings directory outside the project, only the target is in a write root.
+        let policy = SandboxPolicy::build(PolicyInputs {
+            project_root: root,
+            home: None,
+            dirs: &ctx.dirs,
+            protected_files: &files,
+            temp_dir: &root.join("tmp"),
+            settings: &ctx.config.settings.sandbox,
+        });
+        let baseline = Baseline::default();
+        baseline.record(&policy);
+        assert!(policy.read_deny.contains(&staged.canonicalize().unwrap()));
+        assert!(policy.read_deny.contains(&lock.canonicalize().unwrap()));
+        naparnik_core::config::remove_key_file(&key).unwrap();
+        assert!(!staged.exists() && !target.exists());
+        assert_eq!(baseline.check(&policy), Ok(()));
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(baseline.check(&policy), Ok(()));
     }
 
     #[cfg(unix)]

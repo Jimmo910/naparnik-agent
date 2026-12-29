@@ -515,6 +515,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupts_cancel_the_session_list_and_fork_in_place() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(tmp.path()).await?;
+        let before = repl.session.session_id.clone();
+        let keys = repl.term.interrupts.keyboard();
+        keys.send(())?;
+        repl.resume("").await?;
+        assert_eq!(repl.term.interrupts.presses(), 1);
+        keys.send(())?;
+        repl.session_command(naparnik_core::slash::Command::Fork)
+            .await?;
+        assert_eq!(repl.term.interrupts.presses(), 2);
+        assert_eq!(repl.session.session_id, before);
+        assert!(!repl.eof);
+        repl.session.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_interrupted_switch_keeps_the_current_session() -> anyhow::Result<()> {
         use naparnik_core::session::{JournalWriter, SessionMeta};
 

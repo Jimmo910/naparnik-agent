@@ -54,7 +54,7 @@ pub use editor::{ConfigFiles, ConfigRow, config_rows, config_set};
 pub use hooks::{Hook, HookEvent, MAX_HOOK_TIMEOUT_SEC, OnError};
 pub use key::{
     FoundKey, KeyLookupError, KeyRemoval, KeySource, find_key, key_file_paths, remove_key_file,
-    remove_key_files, write_key_file,
+    remove_key_files, write_key_file, write_key_file_with_warning,
 };
 pub use limits::{BudgetLayer, BudgetSettings, CompactLayer, LoopLayer, LoopSettings};
 pub use mcp::{
