@@ -210,10 +210,12 @@ fn updates_share_the_withdrawal_lock_across_sessions() {
     fs::create_dir(&path).unwrap();
     let withdrawal = update_lock(&dirs.config, false).unwrap();
     fs::rename(&path, root.path().join("other")).unwrap();
-    assert_eq!(first.is_granted(), Err(ConsentError::Locked));
+    let error = first.is_granted().unwrap_err();
+    assert_eq!(error, ConsentError::WithdrawalLocked);
+    assert!(error.to_string().contains(RECOVERY));
     assert_eq!(
         second.advance_question().answer(Choice::Allow),
-        Err(ConsentError::Locked)
+        Err(ConsentError::WithdrawalLocked)
     );
     drop(withdrawal);
     first.withdraw().unwrap();

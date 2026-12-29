@@ -41,6 +41,7 @@ impl Choice {
 pub enum ConsentError {
     WrongKey,
     Locked,
+    WithdrawalLocked,
     Damaged,
     Access(&'static str),
     NotPrivate(&'static str),
@@ -277,7 +278,11 @@ fn lock_file(path: &Path, name: &'static str) -> Result<File, ConsentError> {
             Err(TryLockError::Error(e)) => return Err(store_error(name, &e)),
         }
     }
-    Err(ConsentError::Locked)
+    Err(if name == RECOVERY {
+        ConsentError::WithdrawalLocked
+    } else {
+        ConsentError::Locked
+    })
 }
 
 fn persist(dir: &Path, path: &Path, body: &str) -> io::Result<()> {

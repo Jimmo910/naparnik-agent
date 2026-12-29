@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::{CheckedAttachment, ConsentError, FILE};
+use super::{CheckedAttachment, ConsentError, FILE, LOCK, RECOVERY};
 
 pub(super) const ALLOW: &str = "Разрешить";
 pub(super) const CANCEL: &str = "Отмена";
@@ -12,9 +12,17 @@ impl fmt::Display for ConsentError {
             Self::WrongKey => f.write_str(
                 "Ключ API для загрузки не совпадает с ключом, для которого запрошено согласие.",
             ),
-            Self::Locked => f.write_str(
-                "Напарник обновляет согласие на загрузку. Повторите попытку через несколько секунд."
-            ),
+            Self::Locked | Self::WithdrawalLocked => {
+                let name = if *self == Self::Locked {
+                    LOCK
+                } else {
+                    RECOVERY
+                };
+                write!(
+                    f,
+                    "Файл {name} занят. Повторите попытку через несколько секунд."
+                )
+            }
             Self::Damaged => write!(
                 f,
                 "Файл {FILE} повреждён или создан другой версией программы. Удалите его и ответьте на вопрос заново."
