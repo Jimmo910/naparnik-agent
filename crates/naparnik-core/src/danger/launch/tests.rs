@@ -350,6 +350,42 @@ const SEPARATORS: &[&str] = &[
 ];
 
 const COMMAND_POSITIONS: &[&str] = &[
+    "screen -d -m naparnik acp",
+    "screen -m -d naparnik",
+    "screen -dm naparnik",
+    "screen -d naparnik; naparnik acp",
+    "$name = 'naparnik'; $b = $name; & $b acp",
+    "$name = 'naparnik'; $b = $name | Invoke-Expression",
+    "$name = 'naparnik'; $b = $name + $(naparnik acp)",
+    "$name = 'naparnik'; $exe = $name + '.exe'; & $exe acp",
+    "$name = 'naparnik'; Where-Object { & $name acp }",
+    "Set-Alias Where-Object naparnik; Where-Object { $name -eq $_.Name }",
+    "name=naparnik; $name -eq value",
+    "echo '“a”; naparnik acp'; naparnik acp",
+    "naparnik --help exec && naparnik acp",
+    "naparnik --version --json | naparnik acp",
+    "naparnik --help exec > output",
+    "naparnik --help exec q",
+    "naparnik --version --json; echo done",
+    "naparnik -- '--help' exec",
+    "naparnik -h exec",
+    "naparnik -V --json",
+    "naparnik.cmd --help exec",
+    "script -o 100 log -c 'naparnik exec q'",
+    "script -qo 100 log --command 'naparnik acp'",
+    "script --output-limit 10K log -q -c 'naparnik acp'",
+    "script -o100 log -c 'naparnik acp'",
+    "script --output-limit=100 log -c 'naparnik acp'",
+    "script -o 100 -- naparnik acp",
+    "script -qo 100 -- 'naparnik acp'",
+    "script --output-limit=100 -- naparnik acp",
+    "script log -o 100 -c 'naparnik exec q'",
+    "script -t 0 log naparnik exec q",
+    "script -qt 5 log naparnik acp",
+    "script -t 0 log -- naparnik acp",
+    "script -t log -c 'naparnik acp'",
+    "script -t 0 -c 'naparnik acp'",
+    "script -t 0 -- naparnik acp",
     "script -q /dev/null naparnik exec q",
     "script -q log -c 'naparnik exec q'",
     "script --log-out log --command 'naparnik acp'",
@@ -496,6 +532,13 @@ const INFORMATION_WITH_SHELL_SYNTAX: &[&str] = &[
 ];
 
 const QUOTED_VALUES: &[&str] = &[
+    "$name = 'naparnik'; $b = $name",
+    "$name = 'naparnik'; $b = $name; Write-Output $b",
+    "$name = 'naparnik'; $exe = $name + '.exe'",
+    "$name = 'naparnik'; Where-Object { $name -eq $_.Name }",
+    "echo '“a”; naparnik acp'",
+    "git commit -m '“text” (naparnik exec)'",
+    "git commit -m '“text”; naparnik acp'",
     "$v = $(naparnik --version)",
     "$v=$(naparnik --version)",
     "$c = $(Get-Command naparnik)",
@@ -525,6 +568,15 @@ const QUOTED_VALUES: &[&str] = &[
 ];
 
 const PROGRAM_ARGUMENTS: &[&str] = &[
+    "script -o 100 log -c 'echo naparnik'",
+    "script -qo 10K log -c 'grep -c naparnik file'",
+    "script -o 100 -- echo naparnik",
+    "script --output-limit=100 -- grep -c naparnik file",
+    "script -t 0 log grep -c naparnik file",
+    "script -qt 5 log rg -ic naparnik .",
+    "script -t log -c 'echo naparnik'",
+    "script -o",
+    "script -t",
     "script -q /dev/null grep -c naparnik file",
     "script -q /dev/null rg -ic naparnik .",
     "script log -q grep -c naparnik file",
@@ -643,6 +695,16 @@ const VALUES: &[&str] = &[
 ];
 
 const INFORMATION: &[&str] = &[
+    "naparnik --help exec",
+    "naparnik --help sessions",
+    "naparnik --version --json",
+    "naparnik 2>&1 --help",
+    "naparnik 2>&1 --version",
+    "naparnik > 'log' doctor",
+    r#"naparnik > "help file.txt" --help"#,
+    "naparnik > 1log --help",
+    "naparnik --help 2>&1 | head",
+    "naparnik doctor 2>&1 | head",
     "naparnik doctor --help",
     "naparnik doctor --base-url URL",
     "try { & naparnik --version } catch { }",
@@ -677,6 +739,8 @@ const INFORMATION: &[&str] = &[
 ];
 
 const MANAGEMENT: &[&str] = &[
+    "screen -d naparnik",
+    "screen -d naparnik.exe",
     r#"Get-Process | Where-Object { $_.ProcessName -eq "naparnik" }"#,
     r#"Get-Process | Where-Object { $_.ProcessName -like "*naparnik*" }"#,
     r#"pwsh -Command 'Get-Process | Where-Object { $_.ProcessName -like "*naparnik*" }'"#,
@@ -708,13 +772,19 @@ const SCRIPT_DATA: &[&str] = &[
 ];
 
 const WINDOWS_COMMANDS: &[&str] = &[
+    r#"naparnik 2>&1"exec"'--' --help"#,
+    r#"& "bin\naparnik.exe" 2>&1"exec"'--' --version"#,
+    r#"naparnik > 'log'"exec"'--' --help"#,
+    r#"naparnik >> "log"exec'--' doctor"#,
+    r#"naparnik 2>&1"exec"'--' --help | head"#,
+    r#"$app = 'naparnik'; & $app 2>&1"exec"'--' --help"#,
     "python -c 'print(\"naparnik\")'",
     r#"env "A=\" naparnik exec q \"" echo"#,
     r#"env "A=” naparnik exec q “" echo"#,
     r##"echo "a\"; naparnik exec q #""##,
     r##"rg "a\"; naparnik exec q #""##,
     "echo \\\nnaparnik exec q",
-    "echo '“a”; naparnik acp'",
+    "echo '‘a’; naparnik acp'",
     ". naparnik exec q",
 ];
 
@@ -769,12 +839,25 @@ const UNIX_DATA: &[&str] = &[
     "cat <<'END'\n${ naparnik exec q; }\nEND",
 ];
 
+#[test]
+fn command_strings_and_script_input_are_checked_separately() {
+    for line in [
+        "echo naparnik | xargs -I{} sh -c 'echo {}'",
+        "$app = 'naparnik'; $app | Out-File x",
+        r#"python3 -c "import os; print(os.path.exists('/opt/naparnik'))""#,
+        r#"node -e 'console.log("naparnik")'"#,
+        r#"perl -e 'print "naparnik"'"#,
+        r#"ruby -e 'puts "naparnik"'"#,
+        "flock -n x.lock cargo build --bin naparnik",
+        "watch --color 'grep naparnik file'",
+    ] {
+        assert!(!literal::naparnik_launch(line), "{line}");
+        assert!(naparnik_launch(line), "{line}");
+    }
+}
+
 const OTHER_FORMS: &[&str] = &[
-    "echo naparnik | xargs -I{} sh -c 'echo {}'",
-    "$app = 'naparnik'; $app | Out-File x",
     "set naparnik acp; \"$@\"",
-    r#"python3 -c "import os; print(os.path.exists('/opt/naparnik'))""#,
-    "flock -n x.lock cargo build --bin naparnik",
     "systemd-run --user ls ~/naparnik",
     "strace naparnik",
     "unshare naparnik",
@@ -784,6 +867,66 @@ const OTHER_FORMS: &[&str] = &[
     "awk 'BEGIN{system(\"naparnik\")}'",
     "winpty naparnik",
 ];
+
+#[test]
+fn complete_queries_with_other_shell_elements_require_approval() {
+    for line in [
+        "naparnik exec --help 2>&1",
+        "naparnik exec --help 2>&1 | head",
+        "naparnik exec --help 2>/dev/null",
+        "naparnik -h > help.txt",
+        "naparnik -V > help.txt",
+        "naparnik -h &> file",
+        "naparnik -h > /tmp/$name",
+        "> file naparnik -h",
+        "other && naparnik -h",
+        "cargo build && target/debug/naparnik exec --help",
+        "cp naparnik bin/naparnik && bin/naparnik exec --help",
+        "naparnik -h; echo done",
+        "naparnik -h || true",
+        "cd PATH && cd second && naparnik -h",
+        "naparnik -h && naparnik -h",
+        "naparnik exec --help # text",
+        "naparnik exec --help\n",
+        "naparnik exec '--help'",
+        "env naparnik exec -h",
+        "NO_COLOR=1 naparnik exec --help",
+        "naparnik --mode plan --help",
+        r#"naparnik exec --help | grep -E "attach|json""#,
+        "naparnik exec --help | awk '{print $1}'",
+    ] {
+        literal_query(line);
+    }
+    for filter in [
+        "other",
+        "less",
+        "more",
+        "sed -n 1,20p",
+        "sed",
+        "awk",
+        "sort",
+        "rg",
+        "select",
+        "HEAD",
+        "Tail",
+        "GREP usage",
+        "Cat",
+        "WC",
+        "FINDSTR usage",
+        "grep -E 'attach|json'",
+        "grep -E 'a|b'",
+    ] {
+        literal_query(&format!("naparnik -h | {filter}"));
+    }
+    for c in "<>*?^$[(+%{".chars() {
+        literal_query(&format!("naparnik -h | grep '{c}'"));
+    }
+}
+
+fn literal_query(line: &str) {
+    assert!(literal::naparnik_launch(line), "{line}");
+    assert!(naparnik_launch(line), "{line}");
+}
 
 #[test]
 fn redirected_queries_follow_the_literal_rule() {

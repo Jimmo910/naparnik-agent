@@ -242,6 +242,8 @@ type Parsed<T> = Result<T, Uncertain>;
 struct Word {
     /// Original spelling, including quotes around values and block delimiters.
     source: String,
+    /// A PowerShell argument follows this word in an output redirection token.
+    redirect_argument: bool,
     /// Quotes removed, backslash escapes applied (POSIX).
     text: String,
     /// Quotes removed, backslashes kept (a Windows path: `C:\tools\rm.exe`).
@@ -427,9 +429,8 @@ impl Parser<'_> {
         if self.peek().is_none_or(ends_word) {
             return Err(Uncertain);
         }
-        let target = self.word(depth)?;
-        cmd.nested.extend(target.subs);
-        cmd.redirects.push((kind, target.text));
+        let merge = self.chars[..self.pos].ends_with(&['>', '&']);
+        launch::record_redirect(cmd, kind, merge, self.word(depth)?);
         Ok(())
     }
 

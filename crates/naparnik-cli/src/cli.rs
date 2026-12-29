@@ -373,6 +373,21 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn leading_information_flags_end_argument_processing() {
+        use clap::error::ErrorKind;
+
+        for command in Cli::definition().get_subcommands() {
+            let args = ["naparnik", "--help", command.get_name()];
+            assert_eq!(Cli::read(args).unwrap_err().kind(), ErrorKind::DisplayHelp);
+        }
+        let args = ["naparnik", "--version", "--json"];
+        assert_eq!(
+            Cli::read(args).unwrap_err().kind(),
+            ErrorKind::DisplayVersion
+        );
+    }
+
+    #[test]
     fn worktree_has_an_optional_name_in_every_command_with_a_session() {
         for (args, wanted) in [
             (&["naparnik"][..], None),

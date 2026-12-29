@@ -5,7 +5,7 @@ use super::{Bindings, MAX_DEPTH, Word, check, invokes};
 /// The shell parser has already separated commands, including the first
 /// statement of a block that continues after a semicolon or pipe.
 pub(super) fn in_words(mut words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
-    if depth >= MAX_DEPTH {
+    if depth >= MAX_DEPTH || super::native::property_comparison(words) {
         return false;
     }
     while let Some(start) = words
@@ -52,6 +52,7 @@ fn first_statement(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> boo
             }
             statement.push(Word {
                 source,
+                redirect_argument: word.redirect_argument,
                 text: trim(&word.text),
                 raw: trim(&word.raw),
                 ..Word::default()

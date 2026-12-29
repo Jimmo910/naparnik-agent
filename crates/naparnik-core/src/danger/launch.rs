@@ -1,8 +1,8 @@
 //! One-time approvals for launching Naparnik from a command.
 
 use super::{
-    MAX_DEPTH, SHELLS, Script, Word, after, command_args, is_assignment, literal, normalize, parse,
-    program, shell_script, texts,
+    Command, MAX_DEPTH, SHELLS, Script, Word, after, command_args, is_assignment, literal,
+    normalize, parse, program, shell_script, texts,
 };
 
 mod bindings;
@@ -32,10 +32,25 @@ impl Redirect {
     }
 }
 
+pub(super) fn record_redirect(cmd: &mut Command, kind: Redirect, merge: bool, target: Word) {
+    if cfg!(windows)
+        && kind == Redirect::Write
+        && native::redirect_argument(merge, &target.source)
+        && let Some(previous) = cmd.words.last_mut()
+    {
+        previous.redirect_argument = true;
+    }
+    cmd.nested.extend(target.subs);
+    cmd.redirects.push((kind, target.text));
+}
+
 /// The literal check and the command parser make independent decisions.
 /// Only an entire data-only form can cancel a literal match.
 pub fn naparnik_launch(line: &str) -> bool {
     let written = literal::naparnik_launch(line);
+    if !written && data::leading_information(line) {
+        return false;
+    }
     evaluate(line, 0, &Bindings::default(), written)
 }
 
@@ -97,6 +112,13 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
                 return true;
             }
             let words = bindings.bind(&command.words);
+            if script.depth == 0
+                && pipeline.len() == 1
+                && command.redirects.is_empty()
+                && native::value_assignment(&command.words)
+            {
+                continue;
+            }
             if invokes(words, script.depth, bindings)
                 || inputs.consumed(command, words, bindings, script.depth)
             {
@@ -145,11 +167,11 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, raw, &name, &text, bindings) {
-            return needs_approval(args);
+            return exe.redirect_argument || needs_approval(args);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             if is_naparnik(&normalize(value)) {
-                return needs_approval(args);
+                return exe.redirect_argument || needs_approval(args);
             }
             let expanded = format!("{value} {}", spelling(args));
             return check(&expanded, depth + 1, bindings);

@@ -200,6 +200,16 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
 }
 
 fn screen(mut args: &[Word]) -> Option<&[Word]> {
+    if let [flag, session] = args
+        && flag.source == "-d"
+        && !session.source.starts_with('-')
+        && session
+            .source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    {
+        return Some(&[]);
+    }
     while let Some((flag, rest)) = args.split_first() {
         match flag.text.as_str() {
             "-r" | "-x" | "-X" | "-ls" | "-list" | "-wipe" => return Some(&[]),
@@ -304,20 +314,59 @@ pub(super) fn ssh_command(args: &[Word]) -> Option<&[Word]> {
     opts.get(1..)
 }
 
+/// BSD script takes an interval after -t. On Linux -t takes only an
+/// attached file name. Check both command positions when they differ.
+fn recorded_command(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    let linux = script_command(args, false);
+    let bsd = script_command(args, true);
+    let runs = |line: &str| check(line, depth + 1, bindings);
+    linux.as_deref().is_some_and(runs) || (bsd != linux && bsd.as_deref().is_some_and(runs))
+}
+
+/// For an output limit, whether the size is a separate argument.
+fn output_limit(flag: &str) -> Option<bool> {
+    if flag == "--output-limit" {
+        return Some(true);
+    }
+    if flag.starts_with("--output-limit=") {
+        return Some(false);
+    }
+    let options = flag
+        .strip_prefix('-')?
+        .trim_start_matches(['a', 'e', 'f', 'q']);
+    Some(options.strip_prefix('o')?.is_empty())
+}
+
+fn interval(flag: &str) -> bool {
+    flag.strip_prefix('-')
+        .is_some_and(|short| separate_value(short, "aeFfkqrw", "t") == Some(true))
+}
+
 /// Options may follow the output file, up to the first word of the inner command.
-fn script_command(args: &[Word]) -> Option<String> {
+fn script_command(args: &[Word], bsd: bool) -> Option<String> {
     let mut words = args;
     let mut output = false;
     while let Some((word, rest)) = words.split_first() {
         let flag = word.text.as_str();
         if flag == "--" {
+            if !bsd {
+                return Some(joined(rest));
+            }
             return Some(super::spelling(if output { rest } else { rest.get(1..)? }));
+        }
+        if let Some(separate) = output_limit(flag) {
+            if bsd {
+                return None;
+            }
+            words = rest.get(usize::from(separate)..)?;
+            continue;
         }
         if let Some(line) = command_option(flag, rest) {
             return Some(line);
         }
         match flag {
             "-T" | "--log-timing" => words = rest.get(1..)?,
+            _ if bsd && interval(flag) => words = rest.get(1..)?,
             "-O" | "--log-out" => {
                 output = true;
                 words = rest.get(1..)?;
@@ -358,7 +407,7 @@ pub(super) fn script(
             operands(args, "", "", &[]).unwrap_or_else(|| after(args, 1))
         }
         "tmux" => return tmux(args, depth, bindings),
-        "script" => return Some(check(&script_command(args)?, depth + 1, bindings)),
+        "script" => return Some(recorded_command(args, depth, bindings)),
         "watch" => operands(args, "bcdgptx", "n", &["--interval"])?,
         "trap" => args.get(..1)?,
         "ssh" => ssh_command(args)?,
