@@ -203,7 +203,7 @@ fn emits_script(
     }
 }
 
-pub(super) fn consumer<'a>(
+fn consumer<'a>(
     mut words: &'a [Word],
     bindings: &Bindings<'_>,
 ) -> Option<(&'a Word, &'a [Word], bool)> {

@@ -304,35 +304,40 @@ pub(super) fn ssh_command(args: &[Word]) -> Option<&[Word]> {
     opts.get(1..)
 }
 
-/// After the output file only the next word can select a command string.
-/// Later options belong to the program that script runs.
+/// Options may follow the output file, up to the first word of the inner command.
 fn script_command(args: &[Word]) -> Option<String> {
     let mut words = args;
+    let mut output = false;
     while let Some((word, rest)) = words.split_first() {
         let flag = word.text.as_str();
         if flag == "--" {
-            return Some(super::spelling(rest.get(1..)?));
+            return Some(super::spelling(if output { rest } else { rest.get(1..)? }));
         }
-        if !flag.starts_with('-') {
-            let (first, more) = rest.split_first()?;
-            return Some(
-                command_option(&first.text, more, false).unwrap_or_else(|| super::spelling(rest)),
-            );
-        }
-        if let Some(line) = command_option(flag, rest, true) {
+        if let Some(line) = command_option(flag, rest) {
             return Some(line);
         }
-        words = rest;
+        match flag {
+            "-T" | "--log-timing" => words = rest.get(1..)?,
+            "-O" | "--log-out" => {
+                output = true;
+                words = rest.get(1..)?;
+            }
+            _ if flag.starts_with('-') => words = rest,
+            _ if output => return Some(super::spelling(words)),
+            _ => {
+                output = true;
+                words = rest;
+            }
+        }
     }
     None
 }
 
-fn command_option(flag: &str, rest: &[Word], clustered: bool) -> Option<String> {
+fn command_option(flag: &str, rest: &[Word]) -> Option<String> {
     let value = match flag {
         "--command" | "-c" => "",
         _ if flag.starts_with("--") => flag.strip_prefix("--command=")?,
-        _ if clustered => flag.strip_prefix('-')?.split_once('c')?.1,
-        _ => flag.strip_prefix("-c")?,
+        _ => flag.strip_prefix('-')?.split_once('c')?.1,
     };
     if value.is_empty() {
         Some(rest.first()?.raw.clone())

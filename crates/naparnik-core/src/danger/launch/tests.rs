@@ -32,6 +32,7 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Ordinary, MANAGEMENT),
     (Ordinary, SCRIPT_DATA),
     (Windows, WINDOWS_COMMANDS),
+    (Data, INFORMATION_LINES),
     (Data, DISPLAY_AND_COPY),
     (UnixData, UNIX_DATA),
     (Preserve, OTHER_FORMS),
@@ -382,6 +383,9 @@ const COMMAND_POSITIONS: &[&str] = &[
     "Start-Job -ScriptBlock { naparnik exec q; echo done }",
     "try { & naparnik --version } catch { naparnik exec q }",
     "script log -c 'naparnik acp'",
+    "script log -q -c 'naparnik exec q'",
+    "script -T t -O log -q -c 'naparnik exec q'",
+    "script log -q --command 'naparnik acp'",
     "script -O log -c 'naparnik acp'",
     "script log --command 'naparnik acp'",
     "cmd /c (@naparnik exec q)",
@@ -392,6 +396,39 @@ const COMMAND_POSITIONS: &[&str] = &[
 ];
 
 const INFORMATION_WITH_SHELL_SYNTAX: &[&str] = &[
+    "naparnik exec \r--help",
+    "naparnik --no-tui\rexec --help",
+    r#"naparnik -h > "a\"; naparnik exec q; echo "\""#,
+    r#"naparnik -h > "a\"; naparnik exec q; echo "\"""#,
+    r#"naparnik -h > "${ naparnik exec q; }""#,
+    r#"> "${ naparnik exec q; }"; naparnik -h"#,
+    "Set-Item function:naparnik 'naparnik.exe exec q'; naparnik -h",
+    "naparnik -h | sed 's/.*/naparnik exec q/' > x; sh x",
+    "naparnik -h; strace naparnik exec q",
+    "naparnik -h; busybox naparnik exec q",
+    "naparnik -h; winpty naparnik exec q",
+    "naparnik -h; unshare naparnik exec q",
+    "naparnik exec --help | busybox sh",
+    "naparnik exec --help | at now",
+    "naparnik exec --help | head | mksh",
+    "naparnik -h | other",
+    "naparnik -h > output; other output",
+    "other && naparnik -h",
+    "cp naparnik bin/naparnik && bin/naparnik exec --help",
+    "env naparnik exec -h",
+    "cargo build && target/debug/naparnik exec --help",
+    "cd PATH || naparnik exec --help",
+    "cd PATH & naparnik -h",
+    "cd PATH && cd second && naparnik -h",
+    "cd PATH extra && naparnik -h",
+    "cd PATH && > file && naparnik -h",
+    "naparnik -h && > file",
+    "naparnik -h > file\\",
+    r#"naparnik -h > "a\"b""#,
+    r"naparnik -h > a\'b",
+    "naparnik -h | head | other",
+    "naparnik -h | grep -E 'attach|json'",
+    "naparnik -h | tools/head",
     r##"naparnik --cwd "\" exec q #" --help"##,
     r"naparnik --cwd a\ exec --base-url b\ q\ # --help",
     "naparnik --workmate-workspace “ --help ; echo ” exec q",
@@ -457,6 +494,9 @@ const QUOTED_VALUES: &[&str] = &[
 const PROGRAM_ARGUMENTS: &[&str] = &[
     "script -q /dev/null grep -c naparnik file",
     "script -q /dev/null rg -ic naparnik .",
+    "script log -q grep -c naparnik file",
+    "script -T t -O log -q rg -ic naparnik .",
+    "script log -q -c 'echo naparnik'",
     "script log grep --command naparnik",
     "script -O log -c 'echo naparnik'",
     "tmux send-keys -t demo 'naparnik --help' Enter",
@@ -642,13 +682,18 @@ const WINDOWS_COMMANDS: &[&str] = &[
     ". naparnik exec q",
 ];
 
-const DISPLAY_AND_COPY: &[&str] = &[
+const INFORMATION_LINES: &[&str] = &[
+    "cd PATH && naparnik exec --help",
+    "cd 'demo dir' && bin/naparnik -h | head",
+    "cd PATH&&naparnik -V",
+    "naparnik exec --help 2>&1",
+    "naparnik -h > help.txt",
+    "naparnik exec --help | tail -n 2 | grep usage | cat | wc -l",
+    "naparnik -h | findstr usage",
+    "naparnik -h | Select-String usage | Select-Object -First 1 | Out-String",
     "'bin/naparnik' exec --help",
     "naparnik exec --help | head -n 5",
     "naparnik -h | head",
-    "naparnik -h | other",
-    "naparnik -h > output; other output",
-    "other && naparnik -h",
     "naparnik exec --help | head",
     "naparnik help exec",
     "naparnik help sessions archive",
@@ -656,23 +701,25 @@ const DISPLAY_AND_COPY: &[&str] = &[
     "naparnik sessions --help",
     "naparnik attachments status -h",
     "PATH/naparnik acp --help",
-    "cp naparnik bin/naparnik && bin/naparnik exec --help",
     "naparnik exec --json --help",
     "naparnik --no-tui --version",
     "PATH/naparnik exec --help > help.txt",
     "PATH/naparnik -V",
     r#"& "C:\Program Files\naparnik.exe" mcp --help"#,
+    "naparnik help",
+    "naparnik -h",
+    "naparnik -V",
+    "naparnik exec --help",
+    "naparnik exec -h",
+];
+
+const DISPLAY_AND_COPY: &[&str] = &[
     "sudo -nu demo cp naparnik dest",
     "xargs -0n 1 echo naparnik",
     "Start-Process -workingdirectory dir echo naparnik",
     "time ls naparnik",
     "wsl -- ls naparnik",
     "sudo cp target/release/naparnik /usr/local/bin",
-    "naparnik help",
-    "naparnik -h",
-    "naparnik -V",
-    "naparnik exec --help",
-    "naparnik exec -h",
     "Start-Process -FilePath echo -ArgumentList naparnik",
     "find . -exec echo naparnik +",
     "xargs -n 1 echo naparnik",
@@ -683,7 +730,6 @@ const UNIX_DATA: &[&str] = &[
     "cat <<'END'\n$(naparnik acp)\nEND",
     "tee notes.md <<END\nnaparnik exec q\nEND",
     "timeout 3 env -i echo naparnik",
-    "env naparnik exec -h",
     "cat <<END\n${HOME} naparnik\nEND",
     "cat <<'END'\n${ naparnik exec q; }\nEND",
 ];
@@ -703,6 +749,39 @@ const OTHER_FORMS: &[&str] = &[
     "awk 'BEGIN{system(\"naparnik\")}'",
     "winpty naparnik",
 ];
+
+#[test]
+fn information_lines_with_inserted_characters_follow_the_literal_rule() {
+    let mut insertions = Vec::new();
+    for c in '\0'..=char::MAX {
+        if c.is_alphanumeric() || " \t-._/\\:~=,\"'|&<>".contains(c) {
+            continue;
+        }
+        assert!(!super::data::information_character(c), "{c:?}");
+        // Keep all ASCII, whitespace and quote syntax. Other Unicode symbols
+        // are literal word characters, represented once per UTF-8 width.
+        if c.is_ascii()
+            || c.is_whitespace()
+            || "‘’‚‛“”„".contains(c)
+            || matches!(c, '§' | '…' | '🌐')
+        {
+            insertions.push(c);
+        }
+    }
+    for &line in INFORMATION_LINES {
+        for at in line.char_indices().map(|(i, _)| i).chain([line.len()]) {
+            for &c in &insertions {
+                let mut changed = line.to_owned();
+                changed.insert(at, c);
+                assert_eq!(
+                    naparnik_launch(&changed),
+                    literal::naparnik_launch(&changed),
+                    "{changed:?} at {at}"
+                );
+            }
+        }
+    }
+}
 
 #[test]
 fn aliases_use_named_parameters() {

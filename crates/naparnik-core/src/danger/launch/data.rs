@@ -67,89 +67,74 @@ fn plain_information(exe: &Word, args: &[Word]) -> bool {
         && information(&texts(args))
 }
 
-fn reads_code(name: &str) -> bool {
-    const PROGRAMS: &[&str] = &[
-        "ash",
-        "csh",
-        "tcsh",
-        "nu",
-        "cmd",
-        "pwsh",
-        "powershell",
-        "iex",
-        "invoke-expression",
-        "nodejs",
-        "deno",
-        "bun",
-        "lua",
-        "php",
-        "rscript",
-        "tclsh",
-        "wsl",
-        "ssh",
-    ];
-    super::super::is_interpreter(name) || PROGRAMS.contains(&name)
+pub(super) fn information_character(c: char) -> bool {
+    c.is_alphanumeric() || " \t-._/\\:~=,\"'|&<>".contains(c)
 }
 
-/// Other commands keep their own literal decisions. A pipeline may carry
-/// the output through several filters before it reaches an interpreter.
-fn allows_information(words: &[Word], piped: bool) -> bool {
-    let Some((exe, _, _)) = super::inputs::consumer(words, &super::Bindings::default()) else {
-        return false;
-    };
-    for name in [normalize(&exe.raw), normalize(&exe.text)] {
-        if matches!(
-            name.as_str(),
-            "alias" | "set-alias" | "new-alias" | "sal" | "nal"
-        ) {
-            return false;
-        }
-        if piped && reads_code(&name) {
-            return false;
-        }
-    }
-    !super::literal::naparnik_launch(&super::spelling(words))
-}
+const FILTERS: &[&str] = &[
+    "head",
+    "tail",
+    "grep",
+    "cat",
+    "wc",
+    "findstr",
+    "select-object",
+    "select-string",
+    "out-string",
+];
 
-fn information_only(script: &Script) -> bool {
-    let mut found = false;
-    for pipeline in &script.pipelines {
-        let mut piped = false;
-        for cmd in pipeline {
-            if !cmd.nested.is_empty()
-                || cmd.words.iter().any(|w| {
-                    !w.subs.is_empty()
-                        || w.source
-                            .contains([';', '|', '&', '(', ')', '`', '{', '}', '$', '\n', '\r'])
-                })
-            {
-                return false;
-            }
-            let Some((exe, args)) = cmd.words.split_first() else {
-                return false;
-            };
-            if is_naparnik(&normalize(&exe.raw)) {
-                if !plain_information(exe, args) {
-                    return false;
-                }
-                piped = true;
-            } else if !allows_information(&cmd.words, piped) {
-                return false;
-            }
-        }
-        found |= piped;
-    }
-    found
-}
-
-pub(super) fn only(line: &str, script: &Script) -> bool {
-    if line.contains(['#', '‘', '’', '‚', '‛', '“', '”', '„'])
-        || line.contains("\\\n")
-        || line.contains("\\\r")
+/// Only a plain Naparnik query with optional cd PATH &&, redirects and listed filters.
+fn information_only(line: &str, script: &Script) -> bool {
+    if !line.chars().all(information_character)
+        || line.ends_with('\\')
+        || line.contains("\\\"")
+        || line.contains("\\'")
     {
         return false;
     }
-    if information_only(script) {
+    let (start, pipeline) = match (line.split_once("&&"), script.pipelines.as_slice()) {
+        (None, [pipeline]) => (line, pipeline),
+        (Some((prefix, tail)), [dir, pipeline]) => {
+            let [cmd] = dir.as_slice() else { return false };
+            let [cd, path] = cmd.words.as_slice() else {
+                return false;
+            };
+            if cd.source != "cd"
+                || path.raw.is_empty()
+                || !plain_program(path)
+                || prefix.trim().strip_prefix("cd").map(str::trim_start)
+                    != Some(path.source.as_str())
+            {
+                return false;
+            }
+            (tail, pipeline)
+        }
+        _ => return false,
+    };
+    let Some((first, filters)) = pipeline.split_first() else {
+        return false;
+    };
+    let Some((exe, args)) = first.words.split_first() else {
+        return false;
+    };
+    let start = start.trim_start();
+    let command = start.strip_prefix('&').unwrap_or(start).trim_start();
+    command.starts_with(&exe.source)
+        && is_naparnik(&normalize(&exe.raw))
+        && plain_information(exe, args)
+        && command.matches('&').count() == command.matches("2>&1").count()
+        && command.matches('|').count() == filters.len()
+        && filters.iter().all(|stage| {
+            stage.words.first().is_some_and(|word| {
+                FILTERS
+                    .iter()
+                    .any(|name| word.source.eq_ignore_ascii_case(name))
+            })
+        })
+}
+
+pub(super) fn only(line: &str, script: &Script) -> bool {
+    if information_only(line, script) {
         return true;
     }
     let [pipeline] = script.pipelines.as_slice() else {
@@ -158,13 +143,9 @@ pub(super) fn only(line: &str, script: &Script) -> bool {
     let [cmd] = pipeline.as_slice() else {
         return false;
     };
-    // Check separators before applying any quoting rules.
+    // The remaining exceptions require a single command without separators.
     if line.contains(|c: char| {
-        (c.is_whitespace() && !matches!(c, ' ' | '\t'))
-            || matches!(
-                c,
-                ';' | '|' | '&' | '(' | ')' | '<' | '>' | '#' | '`' | '{' | '}' | '$'
-            )
+        (c.is_whitespace() && !matches!(c, ' ' | '\t')) || ";|&()<>#`{}$‘’‚‛“”„".contains(c)
     }) || !cmd.nested.is_empty()
         || !cmd.redirects.is_empty()
         || cmd.words.iter().any(|w| !w.subs.is_empty())
@@ -203,11 +184,9 @@ fn environment(args: &[Word]) -> bool {
         [option, rest @ ..] if option.raw == "-i" => rest,
         _ => args,
     };
-    let assignments = rest.iter().take_while(|w| is_assignment(&w.text)).count();
-    let Some((exe, args)) = rest[assignments..].split_first() else {
-        return false;
-    };
-    exe.raw == "echo" || (is_naparnik(&normalize(&exe.raw)) && plain_information(exe, args))
+    rest.iter()
+        .find(|w| !is_assignment(&w.text))
+        .is_some_and(|exe| exe.raw == "echo")
 }
 
 fn wsl(args: &[Word]) -> bool {
