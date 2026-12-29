@@ -4,6 +4,11 @@ use std::collections::HashMap;
 
 use super::{MAX_DEPTH, Word, after, is_assignment};
 
+// The outer scan checks the commands inside a substitution separately.
+fn expression(value: &str) -> bool {
+    value.starts_with(['\'', '"']) || (value.starts_with("$(") && value.ends_with(')'))
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Bindings<'a> {
     variables: HashMap<&'a str, &'a str>,
@@ -23,14 +28,14 @@ impl<'a> Bindings<'a> {
                 if head
                     .source
                     .split_once('=')
-                    .is_some_and(|(_, v)| v.starts_with(['\'', '"']))
+                    .is_some_and(|(_, v)| expression(v))
                 {
                     return &[];
                 }
             } else if rest.first().is_some_and(|w| w.text == "=") {
                 if let Some(value) = rest.get(1) {
                     self.variables.insert(key, &value.raw);
-                    if value.source.starts_with(['\'', '"']) {
+                    if expression(&value.source) {
                         return &[];
                     }
                 }

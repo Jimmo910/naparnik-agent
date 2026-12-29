@@ -110,9 +110,8 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
 
 fn direct(exe: &Word, raw: &str, name: &str, text: &str, bindings: &Bindings<'_>) -> bool {
     is_naparnik(name)
-        || is_naparnik(text)
+        || (raw == exe.raw && is_naparnik(text))
         || (((raw.ends_with(')') && raw.contains("$(")) || raw.ends_with('`')) && in_arguments(raw))
-        || is_naparnik(&normalize(&exe.raw))
         || bindings
             .embedded_program(&exe.raw)
             .is_some_and(|s| is_naparnik(&normalize(&s)))
@@ -126,8 +125,8 @@ fn command_options(args: &[Word]) -> bool {
 
 fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
     blocks::in_words(words, depth, bindings)
-        || invocation(words, depth, bindings, false)
         || (bindings.has_aliases() && invocation(words, depth, bindings, true))
+        || invocation(words, depth, bindings, false)
 }
 
 fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
@@ -137,14 +136,16 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         } else {
             bindings.resolve(&exe.raw)
         };
+        if raw != exe.raw && (raw.contains(char::is_whitespace) || raw.contains([';', '&', '|'])) {
+            let expanded = format!("{raw} {}", spelling(args));
+            if check(&expanded, depth + 1, bindings) {
+                return true;
+            }
+        }
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, raw, &name, &text, bindings) {
             return needs_approval(args);
-        }
-        if raw != exe.raw && raw.contains(char::is_whitespace) {
-            let expanded = format!("{raw} {}", spelling(args));
-            return check(&expanded, depth + 1, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             if is_naparnik(&normalize(value)) {

@@ -276,7 +276,13 @@ fn tmux(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> Option<bool> {
             operands(rest, "k", "cet", &[])
         }
         "send" | "send-keys" => {
-            let keys = operands(rest, "FHKlMRX", "Nt", &[])?;
+            let mut keys = operands(rest, "FHKlMRX", "Nt", &[])?;
+            while let Some((last, remaining)) = keys.split_last() {
+                if !matches!(last.text.as_str(), "Enter" | "C-m" | "KPEnter") {
+                    break;
+                }
+                keys = remaining;
+            }
             return Some(check(&joined(keys), depth + 1, bindings));
         }
         "pipep" | "pipe-pane" => operands(rest, "IOo", "t", &[]),
@@ -298,32 +304,41 @@ pub(super) fn ssh_command(args: &[Word]) -> Option<&[Word]> {
     opts.get(1..)
 }
 
-/// The command is either the value of -c or follows the output file.
+/// After the output file only the next word can select a command string.
+/// Later options belong to the program that script runs.
 fn script_command(args: &[Word]) -> Option<String> {
-    for (i, word) in args.iter().enumerate() {
+    let mut words = args;
+    while let Some((word, rest)) = words.split_first() {
         let flag = word.text.as_str();
-        if let Some(line) = flag.strip_prefix("--command=") {
-            return Some(line.to_owned());
-        }
-        if flag == "--command" {
-            return Some(args.get(i + 1)?.raw.clone());
-        }
         if flag == "--" {
-            break;
+            return Some(super::spelling(rest.get(1..)?));
         }
-        if let Some(short) = flag.strip_prefix('-')
-            && !short.starts_with('-')
-            && let Some((_, value)) = short.split_once('c')
-        {
-            return Some(if value.is_empty() {
-                args.get(i + 1)?.raw.clone()
-            } else {
-                value.to_owned()
-            });
+        if !flag.starts_with('-') {
+            let (first, more) = rest.split_first()?;
+            return Some(
+                command_option(&first.text, more, false).unwrap_or_else(|| super::spelling(rest)),
+            );
         }
+        if let Some(line) = command_option(flag, rest, true) {
+            return Some(line);
+        }
+        words = rest;
     }
-    let rest = operands(args, "adefpqr", "", &[])?;
-    Some(super::spelling(rest.get(1..)?))
+    None
+}
+
+fn command_option(flag: &str, rest: &[Word], clustered: bool) -> Option<String> {
+    let value = match flag {
+        "--command" | "-c" => "",
+        _ if flag.starts_with("--") => flag.strip_prefix("--command=")?,
+        _ if clustered => flag.strip_prefix('-')?.split_once('c')?.1,
+        _ => flag.strip_prefix("-c")?,
+    };
+    if value.is_empty() {
+        Some(rest.first()?.raw.clone())
+    } else {
+        Some(value.to_owned())
+    }
 }
 
 pub(super) fn script(

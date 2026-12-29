@@ -9,19 +9,11 @@ pub(super) fn information(args: &[&str]) -> bool {
         ["doctor", ..] => true,
         ["help", path @ ..] => command_path(path),
         [path @ .., "--help" | "-h" | "--version" | "-V"] => {
-            let mut words = path.iter().copied();
-            let mut commands = Vec::new();
-            while let Some(word) = words.next() {
-                match word {
-                    "--no-tui" | "--json" => {}
-                    "--base-url" | "--workmate-workspace" | "--cwd" | "--mode" => {
-                        if words.next().is_none_or(|value| value.starts_with('-')) {
-                            return false;
-                        }
-                    }
-                    _ => commands.push(word),
-                }
-            }
+            let commands: Vec<_> = path
+                .iter()
+                .copied()
+                .filter(|word| !matches!(*word, "--no-tui" | "--json"))
+                .collect();
             command_path(&commands)
         }
         _ => false,
@@ -51,36 +43,112 @@ fn command_path(path: &[&str]) -> bool {
     )
 }
 
-/// A pipe or redirect can carry help output. Keep independent literal
-/// matches in other commands, substitutions and redirect targets.
+/// Only the path may have one pair of surrounding quotes.
+fn plain_program(exe: &Word) -> bool {
+    let source = exe.source.as_str();
+    let path = match source.chars().next() {
+        Some(quote @ ('\'' | '"')) => source[1..].strip_suffix(quote),
+        _ if !source.contains(' ') => Some(source),
+        _ => None,
+    };
+    path == Some(exe.raw.as_str())
+        && !exe.raw.ends_with('\\')
+        && exe
+            .raw
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -._/\\:~".contains(c))
+}
+
+fn plain_information(exe: &Word, args: &[Word]) -> bool {
+    plain_program(exe)
+        && args
+            .iter()
+            .all(|w| w.source == w.raw && w.raw.chars().all(|c| c.is_alphanumeric() || c == '-'))
+        && information(&texts(args))
+}
+
+fn reads_code(name: &str) -> bool {
+    const PROGRAMS: &[&str] = &[
+        "ash",
+        "csh",
+        "tcsh",
+        "nu",
+        "cmd",
+        "pwsh",
+        "powershell",
+        "iex",
+        "invoke-expression",
+        "nodejs",
+        "deno",
+        "bun",
+        "lua",
+        "php",
+        "rscript",
+        "tclsh",
+        "wsl",
+        "ssh",
+    ];
+    super::super::is_interpreter(name) || PROGRAMS.contains(&name)
+}
+
+/// Other commands keep their own literal decisions. A pipeline may carry
+/// the output through several filters before it reaches an interpreter.
+fn allows_information(words: &[Word], piped: bool) -> bool {
+    let Some((exe, _, _)) = super::inputs::consumer(words, &super::Bindings::default()) else {
+        return false;
+    };
+    for name in [normalize(&exe.raw), normalize(&exe.text)] {
+        if matches!(
+            name.as_str(),
+            "alias" | "set-alias" | "new-alias" | "sal" | "nal"
+        ) {
+            return false;
+        }
+        if piped && reads_code(&name) {
+            return false;
+        }
+    }
+    !super::literal::naparnik_launch(&super::spelling(words))
+}
+
 fn information_only(script: &Script) -> bool {
     let mut found = false;
-    for cmd in script.pipelines.iter().flatten() {
-        if !cmd.nested.is_empty()
-            || cmd.words.iter().any(|w| {
-                !w.subs.is_empty()
-                    || w.source
-                        .contains([';', '|', '&', '(', ')', '`', '{', '}', '$', '\n', '\r'])
-            })
-        {
-            return false;
-        }
-        let Some((exe, args)) = cmd.words.split_first() else {
-            return false;
-        };
-        if is_naparnik(&normalize(&exe.raw)) {
-            if !information(&args.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>()) {
+    for pipeline in &script.pipelines {
+        let mut piped = false;
+        for cmd in pipeline {
+            if !cmd.nested.is_empty()
+                || cmd.words.iter().any(|w| {
+                    !w.subs.is_empty()
+                        || w.source
+                            .contains([';', '|', '&', '(', ')', '`', '{', '}', '$', '\n', '\r'])
+                })
+            {
                 return false;
             }
-            found = true;
-        } else if super::literal::naparnik_launch(&super::spelling(&cmd.words)) {
-            return false;
+            let Some((exe, args)) = cmd.words.split_first() else {
+                return false;
+            };
+            if is_naparnik(&normalize(&exe.raw)) {
+                if !plain_information(exe, args) {
+                    return false;
+                }
+                piped = true;
+            } else if !allows_information(&cmd.words, piped) {
+                return false;
+            }
         }
+        found |= piped;
     }
     found
 }
 
 pub(super) fn only(line: &str, script: &Script) -> bool {
+    if line.contains(['#', '‘', '’', '‚', '‛', '“', '”', '„'])
+        || line.contains("\\\n")
+        || line.contains("\\\r")
+    {
+        return false;
+    }
     if information_only(script) {
         return true;
     }
@@ -135,13 +203,11 @@ fn environment(args: &[Word]) -> bool {
         [option, rest @ ..] if option.raw == "-i" => rest,
         _ => args,
     };
-    let mut words = rest.iter().skip_while(|w| is_assignment(&w.text));
-    let Some(exe) = words.next() else {
+    let assignments = rest.iter().take_while(|w| is_assignment(&w.text)).count();
+    let Some((exe, args)) = rest[assignments..].split_first() else {
         return false;
     };
-    exe.raw == "echo"
-        || (is_naparnik(&normalize(&exe.raw))
-            && information(&words.map(|w| w.raw.as_str()).collect::<Vec<_>>()))
+    exe.raw == "echo" || (is_naparnik(&normalize(&exe.raw)) && plain_information(exe, args))
 }
 
 fn wsl(args: &[Word]) -> bool {

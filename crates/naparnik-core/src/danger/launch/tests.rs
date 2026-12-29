@@ -23,6 +23,7 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Ask, WRAPPED),
     (Ask, SEPARATORS),
     (Ask, COMMAND_POSITIONS),
+    (Ask, INFORMATION_WITH_SHELL_SYNTAX),
     (Ordinary, QUOTED_VALUES),
     (Ordinary, PROGRAM_ARGUMENTS),
     (Ordinary, ARGUMENTS),
@@ -347,6 +348,17 @@ const SEPARATORS: &[&str] = &[
 ];
 
 const COMMAND_POSITIONS: &[&str] = &[
+    "script -q /dev/null naparnik exec q",
+    "script -q log -c 'naparnik exec q'",
+    "script --log-out log --command 'naparnik acp'",
+    "tmux send-keys -t demo 'naparnik exec q' Enter",
+    "tmux send-keys -t demo 'naparnik acp' C-m",
+    "tmux send-keys -t demo 'naparnik exec q' KPEnter",
+    "$v = $(naparnik exec q)",
+    "$v=$(naparnik acp)",
+    "$c = $(Get-Command naparnik); & $c acp",
+    "alias naparnik='naparnik exec q'; naparnik --help",
+    "N='naparnik exec ./naparnik'; $N --help",
     "cp naparnik n && ./n acp",
     "cp naparnik n && ./n exec -- --help",
     "printf 'naparnik acp\\n' > run.sh; ./run.sh --version",
@@ -379,7 +391,45 @@ const COMMAND_POSITIONS: &[&str] = &[
     "Measure-Command { ForEach-Object { naparnik acp } }",
 ];
 
+const INFORMATION_WITH_SHELL_SYNTAX: &[&str] = &[
+    r##"naparnik --cwd "\" exec q #" --help"##,
+    r"naparnik --cwd a\ exec --base-url b\ q\ # --help",
+    "naparnik --workmate-workspace “ --help ; echo ” exec q",
+    "naparnik exec \\\n--help",
+    r#"& "naparnik” exec q #\naparnik" -h"#,
+    "alias naparnik='naparnik exec \"q\" #'\nnaparnik -h",
+    "naparnik --cwd [a-z]* --help",
+    "naparnik --base-url URL doctor --help",
+    "naparnik --mode plan --help",
+    "naparnik --workmate-workspace src --help",
+    "naparnik exec '--help'",
+    "naparnik 'exec' --help",
+    "nap'ar'nik -h",
+    "bin*/naparnik -h",
+    "naparnik exec --help # text",
+    "naparnik -V; echo “text”",
+    "naparnik -h; echo ‚text‛",
+    "naparnik -h; echo „text”",
+    "alias n=other; naparnik -h",
+    "Set-Alias n other; naparnik -h",
+    "New-Alias n other; naparnik -h",
+    "sal n other; naparnik -h",
+    "nal n other; naparnik -h",
+    "env naparnik exec '--help'",
+    "naparnik exec --help | sh",
+    "naparnik -h | cat | env bash",
+    "naparnik exec --help | python3",
+    "naparnik exec --help | pwsh -Command -",
+    "naparnik exec --help | /bin/ash",
+    "naparnik exec --help | command php",
+    "naparnik -V | node",
+];
+
 const QUOTED_VALUES: &[&str] = &[
+    "$v = $(naparnik --version)",
+    "$v=$(naparnik --version)",
+    "$c = $(Get-Command naparnik)",
+    "$c=$(Get-Command naparnik)",
     r#"Get-Process | Where-Object { $_.ProcessName -match "cargo|naparnik" }"#,
     r#"Where-Object { "naparnik" -eq $_.Name }"#,
     r#"Where-Object {"naparnik" -eq $_.Name}"#,
@@ -405,6 +455,14 @@ const QUOTED_VALUES: &[&str] = &[
 ];
 
 const PROGRAM_ARGUMENTS: &[&str] = &[
+    "script -q /dev/null grep -c naparnik file",
+    "script -q /dev/null rg -ic naparnik .",
+    "script log grep --command naparnik",
+    "script -O log -c 'echo naparnik'",
+    "tmux send-keys -t demo 'naparnik --help' Enter",
+    "tmux send-keys -t demo 'naparnik --version' C-m",
+    "tmux send-keys -t demo 'naparnik doctor --help' KPEnter",
+    "tmux send-keys 'naparnik exec --help' Enter C-m",
     "cp target/release/naparnik ~/.local/bin/naparnik && ~/.local/bin/naparnik --version",
     "install -m 755 target/release/naparnik ~/.local/bin/naparnik && ~/.local/bin/naparnik --version",
     "cp target/release/naparnik bin/naparnik && bin/naparnik --version",
@@ -585,6 +643,8 @@ const WINDOWS_COMMANDS: &[&str] = &[
 ];
 
 const DISPLAY_AND_COPY: &[&str] = &[
+    "'bin/naparnik' exec --help",
+    "naparnik exec --help | head -n 5",
     "naparnik -h | head",
     "naparnik -h | other",
     "naparnik -h > output; other output",
@@ -597,7 +657,6 @@ const DISPLAY_AND_COPY: &[&str] = &[
     "naparnik attachments status -h",
     "PATH/naparnik acp --help",
     "cp naparnik bin/naparnik && bin/naparnik exec --help",
-    "naparnik --base-url URL doctor --help",
     "naparnik exec --json --help",
     "naparnik --no-tui --version",
     "PATH/naparnik exec --help > help.txt",
