@@ -44,7 +44,7 @@ pub enum FileState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
-    /// Not a plain file, not readable, a secret, or over the limits of [`Backups`].
+    /// No verified version, including a change during an interrupted atomic edit.
     NotCovered,
 }
 

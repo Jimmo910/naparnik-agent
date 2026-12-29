@@ -320,6 +320,7 @@ pub(crate) const SHELL_EMPTY: &str = "после ! напишите команд
 
 pub(crate) const THEME_TITLE: &str = "Тема оформления";
 pub(crate) const THEME_KEYS: &str = "↑↓ выбор · Enter сохранить · Esc вернуть прежнюю";
+pub(crate) const LIST_RETRY: &str = "Для выбора нажмите Enter после паузы";
 pub(crate) const THEME_CURRENT: &str = " (сейчас)";
 pub(crate) const THEME_NO_COLOR: &str = "Цвета выключены (NO_COLOR): темы выглядят одинаково.";
 /// The sample of `/theme`: text, a diff of two lines, an error, a hint.

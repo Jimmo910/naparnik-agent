@@ -300,7 +300,12 @@ pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
         Ok((target, _)) => target.clone(),
         Err(_) => path.with_file_name(link),
     });
-    let staged = paths.and_then(|(_, staging)| clean_staging(&staging, lock.is_some()));
+    let staged = paths
+        .map_err(|e| {
+            let source = text::SOURCE_DEFAULT_FILE;
+            io::Error::new(e.kind(), format!("{source} {}: {e}", path.display()))
+        })
+        .and_then(|(_, staging)| clean_staging(&staging, lock.is_some()));
     Ok(KeyRemoval {
         removed: remove_if_present(path)?,
         link_target,
@@ -710,7 +715,11 @@ mod tests {
         let path = f.dirs.default_key_file();
         std::fs::create_dir_all(&f.dirs.config).unwrap();
         std::os::unix::fs::symlink(&path, &path).unwrap();
-        assert!(remove_key_file(&path).is_err());
+        let error = remove_key_file(&path).unwrap_err();
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
         assert!(!path.is_symlink());
     }
 

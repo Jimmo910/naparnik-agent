@@ -100,20 +100,33 @@ impl State {
         before
     }
 
-    /// A failed patch can still change some paths. Do not claim the untouched ones.
+    /// A patch may change some files even on failure. A competing write can itself
+    /// cause an atomic edit to fail. An interrupt can leave its outcome unknown.
     pub(super) async fn note_after(
         &mut self,
         before: &BTreeMap<PathBuf, FileState>,
-        status: ToolOutcome,
+        status: Option<ToolOutcome>,
+        atomic: bool,
     ) {
+        if atomic && status.is_some_and(|outcome| outcome != ToolOutcome::Ok) {
+            return;
+        }
         let Some(backups) = self.backups() else {
             return;
         };
         let paths = before.keys().cloned().collect();
         for (path, state) in states(paths, move |path| backups.state(path)).await {
-            if status == ToolOutcome::Ok || before.get(&path) != Some(&state) {
-                self.mark(&Mark::After { path, state });
+            if status != Some(ToolOutcome::Ok) && before.get(&path) == Some(&state) {
+                continue;
             }
+            // Count a visible change, but without a result we cannot attribute it
+            // to the atomic writer. Rewind must still ask before replacing it.
+            let state = if atomic && status.is_none() {
+                FileState::NotCovered
+            } else {
+                state
+            };
+            self.mark(&Mark::After { path, state });
         }
     }
 

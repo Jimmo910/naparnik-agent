@@ -49,15 +49,14 @@ fn owner_path(link: &Path, rest: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A junction keeps the object's name even when reached by a short directory name.
+/// A literal entry identifies one junction. For a short name check every matching owner.
 #[cfg(windows)]
-fn junction_name(link: &Path, to: &Path) -> Option<PathBuf> {
+fn junction_names(link: &Path, to: &Path) -> Option<Vec<PathBuf>> {
     let name = link.file_name()?.to_string_lossy();
     if !name.contains('~') {
-        return Some(link.to_owned());
+        return Some(vec![link.to_owned()]);
     }
-    let mut found = None;
-    let mut ambiguous = false;
+    let mut found = Vec::new();
     for entry in link.parent()?.read_dir().ok()? {
         let path = entry.ok()?.path();
         if path
@@ -65,13 +64,13 @@ fn junction_name(link: &Path, to: &Path) -> Option<PathBuf> {
             .to_string_lossy()
             .eq_ignore_ascii_case(&name)
         {
-            return Some(path);
+            return Some(vec![path]);
         }
         if path.read_link().is_ok_and(|other| other == to) {
-            ambiguous |= found.replace(path).is_some();
+            found.push(path);
         }
     }
-    if ambiguous { None } else { found }
+    (!found.is_empty()).then_some(found)
 }
 
 /// Expand one link per pass, including links in the path it names. Ordinary name
@@ -97,11 +96,15 @@ fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> Option<Path
             return Some(target);
         };
         #[cfg(windows)]
-        let link = junction_name(&link, &_to)?;
-        if let Some(name) = owner_path(&link, &rest)
-            && !other.contains(&name)
-        {
-            other.push(name);
+        let links = junction_names(&link, &_to)?;
+        #[cfg(not(windows))]
+        let links = [link];
+        for link in links {
+            if let Some(name) = owner_path(&link, &rest)
+                && !other.contains(&name)
+            {
+                other.push(name);
+            }
         }
         path = expanded;
     }
@@ -219,7 +222,19 @@ mod tests {
         let link = dir.join("StockLocations");
         naparnik_testkit::link_dir(&target, &link).unwrap();
         let to = link.read_link().unwrap();
-        assert_eq!(junction_name(&dir.join("STOCKL~1"), &to), Some(link));
+        let short = dir.join("STOCKL~1");
+        assert_eq!(
+            junction_names(&short, &to).unwrap(),
+            std::slice::from_ref(&link)
+        );
+        let second = dir.join("StockLedger");
+        naparnik_testkit::link_dir(&target, &second).unwrap();
+        let mut names = junction_names(&short, &to).unwrap();
+        names.sort();
+        assert_eq!(names, [second, link]);
+        let literal = dir.join("stock~archive");
+        naparnik_testkit::link_dir(&target, &literal).unwrap();
+        assert_eq!(junction_names(&literal, &to).unwrap(), [literal]);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::theme::Theme;
 pub(super) struct ConfigList {
     answer: ConfigAnswer,
     selected: usize,
+    retry: bool,
 }
 
 impl ConfigList {
@@ -29,7 +30,11 @@ impl ConfigList {
             Some(Err(said)) => out.push(Line::from(Span::styled(said.clone(), theme.error()))),
             None => {}
         }
-        out.push(Line::from(Span::styled(text::CONFIG_KEYS, theme.dim())));
+        out.push(Line::from(if self.retry {
+            Span::styled(text::LIST_RETRY, theme.warning())
+        } else {
+            Span::styled(text::CONFIG_KEYS, theme.dim())
+        }));
         out.into_iter().map(|line| truncate(line, width)).collect()
     }
 
@@ -64,7 +69,11 @@ impl App {
         if !answer.rows.is_empty() && (!busy || self.config.is_some()) {
             self.close_themes();
             let selected = self.config.as_ref().map_or(0, |list| list.selected);
-            self.config = Some(ConfigList { answer, selected });
+            self.config = Some(ConfigList {
+                answer,
+                selected,
+                retry: false,
+            });
         }
     }
 
@@ -96,13 +105,13 @@ impl App {
     }
 
     pub(super) fn config_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) {
-        // Enter in a burst is a line break of pasted text.
-        if burst && key.code == KeyCode::Enter {
-            return;
-        }
         let Some(list) = &mut self.config else {
             return;
         };
+        list.retry = burst && key.code == KeyCode::Enter;
+        if list.retry {
+            return;
+        }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         let step = if ctrl_c {

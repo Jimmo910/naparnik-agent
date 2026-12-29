@@ -408,6 +408,32 @@ fn a_restored_directory_file_is_delivered_once_during_the_turn() {
     assert_eq!(rules.sent().below.len(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn two_links_supply_the_same_rules_after_an_unconfirmed_batch() {
+    let project = project();
+    let shared = project.path("common/AGENTS.md");
+    write(&shared, "shared rules");
+    for dir in ["x", "y"] {
+        let dir = project.path(dir);
+        write(&dir.join("file"), "data");
+        std::os::unix::fs::symlink(&shared, dir.join("AGENTS.md")).unwrap();
+    }
+    let rules = project.started();
+    assert!(call(&rules, project.path("x/file")).contains("shared rules"));
+    rules.taken();
+    rules.unconfirmed();
+    assert!(call(&rules, project.path("y/file")).contains("shared rules"));
+    let fresh = rules.refresh(false);
+    assert_eq!(fresh.update, None);
+    assert!(fresh.changed.is_empty());
+    rules.taken();
+    assert_eq!(call(&rules, project.path("x/file")), "");
+    write(&shared, "updated rules");
+    let update = rules.refresh(false).update.unwrap();
+    assert_eq!(update.matches("updated rules").count(), 1);
+}
+
 #[test]
 fn a_withdrawn_file_can_return_after_an_unconfirmed_batch() {
     let project = project();
@@ -425,6 +451,7 @@ fn a_withdrawn_file_can_return_after_an_unconfirmed_batch() {
     write(&path, "new rules");
     let update = rules.refresh(false).update.unwrap();
     assert!(update.contains("no room"), "{update}");
+    assert!(!update.contains("just read"), "{update}");
     rules.taken();
     assert_eq!(rules.refresh(false).update, None);
 }
@@ -447,6 +474,7 @@ fn a_full_read_of_a_restored_file_keeps_the_current_output_distinct() {
     let result = rules.for_call("read", Some("1\trestored"));
     assert!(result.repeated_read.is_none());
     let note = result.text.unwrap();
+    assert!(note.contains("file contents only"), "{note}");
     assert!(
         note.contains("no room") && note.contains("previous versions"),
         "{note}"
@@ -469,6 +497,7 @@ fn a_directory_file_can_return_during_a_turn_with_a_full_budget() {
     let result = touch();
     assert!(result.contains("AGENTS.md"));
     assert_eq!(result.matches("no room").count(), 1);
+    assert!(!result.contains("just read"), "{result}");
     assert!(!result.contains("restored instructions"));
     assert_eq!(touch(), "");
     assert_eq!(rules.refresh(false).update, None);
