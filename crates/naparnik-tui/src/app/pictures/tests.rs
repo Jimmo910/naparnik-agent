@@ -792,6 +792,7 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
         let later = now + ANSWER_DELAY;
         press(&mut ui, KeyCode::Left, later);
+        assert!(ui.files.question.as_ref().unwrap().allow);
         press(&mut ui, KeyCode::Enter, later + ANSWER_GAP);
         let fx = ui.handle(AppInput::Tick(later + ANSWER_GAP * 2));
         assert!(fx.contains(&request(FileRequest::Answer(true))));

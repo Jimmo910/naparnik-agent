@@ -137,6 +137,9 @@ impl App {
             && self.dialog_open()
             && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab);
         let burst = match key.code {
+            KeyCode::Left | KeyCode::Right if self.files.asking() => {
+                gap < ANSWER_GAP || pass.text_at.is_some()
+            }
             KeyCode::Tab => burst || pass.text_at.is_some(),
             KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
