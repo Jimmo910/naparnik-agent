@@ -256,6 +256,45 @@ async fn a_later_complete_read_refers_to_the_subdirectory_rules() {
 }
 
 #[tokio::test]
+async fn a_later_refusal_preserves_updates_to_earlier_directory_rules() {
+    for replacement in [None, Some("new instructions")] {
+        let script = ScriptedBackend::new();
+        script.expect_create("conv-1");
+        calls(&script, 1, "read_file", &json!({"path": "sub/a.txt"}));
+        let read = [("c2", "read_file", r#"{"path":"AGENTS.md"}"#)];
+        script.expect_send(
+            SseBuilder::new()
+                .user_echo("u2", None)
+                .assistant_start("a2", "u2")
+                .assistant_final("a2", "u2", "", &read, "tool_calls", None),
+        );
+        for _ in 0..2 {
+            script.expect_send_err(ApiError::Http {
+                status: 413,
+                error_type: None,
+                message: "too large".into(),
+            });
+        }
+        script.expect_send(SseBuilder::answer("u3", "a3", "Done"));
+        let mut session = Session::start(script, None, false);
+        session.turn("read a").await;
+        assert!(session.result(1).1.contains("SUB-RULES"));
+        session.input("read root rules");
+        session.until(|e| matches!(e, Event::Error { .. })).await;
+        let path = session.base.join("proj").join("sub").join("AGENTS.md");
+        match replacement {
+            Some(text) => write(&path, text),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        session.turn("continue").await;
+        let message = session.user(session.script.sent().len() - 1);
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains(replacement.unwrap_or("the file is gone")));
+        session.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn the_next_read_supplies_the_rules_after_an_unconfirmed_batch() {
     for interrupted in [false, true] {
         let script = ScriptedBackend::new();

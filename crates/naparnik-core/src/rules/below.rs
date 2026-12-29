@@ -41,7 +41,7 @@ impl Rules {
             .base
             .iter()
             .chain(&sent.below)
-            .filter(|file| file.extent != Extent::Gone);
+            .filter(|file| !file.unconfirmed && file.extent != Extent::Gone);
         let mut seen = real_paths(known.clone().map(|file| &file.path));
         let used: usize = known.map(|file| file.chars).sum();
         let mut found = InstructionFiles::default();
@@ -136,7 +136,8 @@ fn repeated_read(known: &[Delivered], paths: &[PathBuf], read: Option<&str>) -> 
         return None;
     };
     let file = known.iter().find(|file| {
-        file.extent == Extent::Whole
+        !file.unconfirmed
+            && file.extent == Extent::Whole
             && same_file(&file.path, path)
             && complete_read(output, &file.prefix)
     })?;

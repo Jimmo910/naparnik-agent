@@ -57,6 +57,7 @@ struct Delivered {
     prefix: String,
     chars: usize,
     extent: Extent,
+    unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +92,13 @@ impl Delivered {
             },
             prefix,
             chars,
+            unconfirmed: false,
         }
     }
 
     fn update(&mut self, file: &InstructionFile, previous: Option<&Self>) -> Option<String> {
         if let Some(known) = previous.filter(|known| known.covers(file, self.chars)) {
+            self.unconfirmed = known.unconfirmed;
             if self.chars < known.chars || self.extent != known.extent {
                 self.clone_from(known);
             }
@@ -104,6 +107,14 @@ impl Delivered {
                 return None;
             }
             self.extent = if cut { Extent::Cut } else { Extent::Whole };
+            if self.unconfirmed {
+                self.unconfirmed = false;
+                return Some(model_text::changed(
+                    &self.path,
+                    Some(&file.text),
+                    self.chars,
+                ));
+            }
             let remaining = file.text.chars().count() - self.chars;
             return Some(model_text::extent(&self.path, remaining));
         }
@@ -142,6 +153,7 @@ fn withdrawals(
             prefix: String::new(),
             chars: 0,
             extent: Extent::Gone,
+            unconfirmed: false,
         };
         now.insert(index.min(now.len()), missing);
     }
@@ -362,6 +374,14 @@ impl Rules {
     /// After a rewind the model may have other rules than those known here: it needs a preamble.
     pub(crate) fn replaced(&self) -> bool {
         self.sent().replaced
+    }
+
+    /// Keep watching these paths for edits and withdrawals. The next call in the
+    /// directory supplies the rules again unless an update has already done so.
+    pub(crate) fn unconfirmed(&self) {
+        for file in &mut self.sent().below {
+            file.unconfirmed = true;
+        }
     }
 
     /// The context is new or was compacted: the rules of subdirectories are added again when a

@@ -27,7 +27,7 @@ use crate::types::{
 };
 
 pub(crate) mod attachments;
-mod response;
+pub(crate) mod response;
 
 use response::{Body, ReadError};
 
@@ -492,9 +492,7 @@ impl Client {
     fn response_error(&self, error: &ReadError) -> ApiError {
         match error {
             ReadError::Transport(e) => self.transport_error(e),
-            ReadError::TooLarge => {
-                self.decode_error(text::conversation_too_large(response::LIMIT_MIB))
-            }
+            ReadError::TooLarge => ApiError::ConversationTooLarge,
         }
     }
 

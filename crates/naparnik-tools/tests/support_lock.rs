@@ -174,6 +174,7 @@ const PATCH: &str = "apply_patch";
 
 /// An edit by a patch, which is there once the file `stored` is.
 struct Patch {
+    pause: bool,
     stored: &'static str,
     files: Vec<&'static str>,
     apply: Box<dyn Fn(&Path) + Send + Sync>,
@@ -183,6 +184,7 @@ impl Patch {
     /// One that is there from the start.
     fn ready(file: &'static str, apply: impl Fn(&Path) + Send + Sync + 'static) -> Self {
         Self {
+            pause: false,
             stored: "Configuration.xml",
             files: vec![file],
             apply: Box::new(apply),
@@ -227,6 +229,12 @@ impl Tool for Patch {
 
     async fn run(&self, _: Value, ctx: &ToolContext) -> ToolOutput {
         (self.apply)(&ctx.cwd);
+        if self.pause {
+            ctx.emit(Event::Notice {
+                message: common::WAITING.into(),
+            });
+            return std::future::pending().await;
+        }
         ToolOutput::ok("applied")
     }
 }
@@ -250,6 +258,7 @@ async fn turn(
 ) -> Outcome {
     let mut tools = ToolRegistry::new();
     naparnik_tools::register_all(&mut tools).unwrap();
+    let paused = patch.as_ref().is_some_and(|patch| patch.pause);
     if let Some(patch) = patch {
         tools.register(Arc::new(patch)).unwrap();
     }
@@ -265,7 +274,9 @@ async fn turn(
         .iter()
         .map(|(id, tool, args)| (id.as_str(), *tool, args.as_str()))
         .collect();
-    let reply = if setup.interrupt_after_patch {
+    let reply = if paused {
+        SseBuilder::new().tool_message("t1", "a1", "w0", PATCH, "rejected", None)
+    } else if setup.interrupt_after_patch {
         SseBuilder::new().tool_message("t1", "a1", "w0", PATCH, "ok", Some("applied"))
     } else {
         SseBuilder::new()
@@ -327,7 +338,7 @@ async fn turn(
                 });
             }
             Event::Notice { message } if message == common::WAITING => send(Op::Interrupt),
-            Event::TurnInterrupted if setup.interrupt_after_patch => break,
+            Event::TurnInterrupted if paused || setup.interrupt_after_patch => break,
             Event::TurnCompleted { .. } if !setup.interrupt_after_patch => break,
             Event::Error { message, .. } => panic!("{message}"),
             _ => {}
@@ -745,15 +756,18 @@ async fn assert_support_question(root: &Path, target: &str, name: &str) {
     assert!(!root.join(target).exists());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_new_support_source_is_named_by_its_place_in_the_dump() {
-    use std::os::unix::fs::symlink;
-
-    let (_tmp, root) = dump();
+    let (tmp, root) = dump();
     fs::rename(root.join("Ext"), root.join("saved")).unwrap();
-    symlink("shared", root.join("Ext")).unwrap();
+    naparnik_testkit::link_dir(&tmp.path().join("shared"), &tmp.path().join("Ext")).unwrap();
     assert_support_question(&root, SHARED_FILE, SUPPORT_FILE).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_support_file_follows_the_names_in_the_dump() {
+    use std::os::unix::fs::symlink;
 
     let (_tmp, root) = dump();
     fs::rename(root.join(SUPPORT_FILE), root.join("saved.bin")).unwrap();
@@ -830,6 +844,7 @@ async fn approval_for_linked_modules_also_applies_in_the_agent_copy() {
 #[tokio::test]
 async fn a_patch_is_checked_when_it_is_applied() {
     let patch = || Patch {
+        pause: false,
         stored: "a.patch",
         files: vec![LOCKED_FILE],
         apply: Box::new(|root| fs::write(root.join(LOCKED_FILE), "x").unwrap()),
@@ -942,6 +957,20 @@ async fn interrupting_after_tool_refreshes_the_cached_support_state() {
 }
 
 #[tokio::test]
+async fn a_patch_refreshes_support_as_soon_as_the_turn_is_interrupted() {
+    let (_tmp, root) = dump();
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let file = root.join("Catalogs/Склады.xml");
+    let state = || setup.support.object(&file);
+    assert_eq!(state(), Some(ObjectSupport::Editable));
+    let mut patch = lock_catalog();
+    patch.pause = true;
+    let (_, results) = turn(&root, &setup, Some(patch), &[PATCH], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Rejected);
+    assert_eq!(state(), Some(ObjectSupport::Locked));
+}
+
+#[tokio::test]
 async fn the_support_state_is_read_again_right_before_an_edit() {
     let lock = lock_catalog();
     let (_tmp, root) = dump();
@@ -960,9 +989,22 @@ async fn the_support_state_is_read_again_right_before_an_edit() {
 #[cfg(windows)]
 #[tokio::test]
 async fn a_short_directory_name_identifies_the_editable_catalog() {
-    let (_tmp, root) = dump();
-    let dir = root.join("Catalogs/StockLocations");
-    fs::create_dir_all(dir.join("Ext")).unwrap();
+    for linked in [false, true] {
+        check_catalog_name(linked).await;
+    }
+}
+
+#[cfg(windows)]
+async fn check_catalog_name(linked: bool) {
+    let (tmp, root) = dump();
+    let dir = tmp.path().join("Catalogs").join("StockLocations");
+    if linked {
+        let shared = tmp.path().join("shared");
+        fs::create_dir_all(shared.join("Ext")).unwrap();
+        naparnik_testkit::link_dir(&shared, &dir).unwrap();
+    } else {
+        fs::create_dir_all(dir.join("Ext")).unwrap();
+    }
     let xml = fs::read_to_string(root.join("Catalogs/Склады.xml")).unwrap();
     fs::write(
         dir.with_extension("xml"),
@@ -970,15 +1012,16 @@ async fn a_short_directory_name_identifies_the_editable_catalog() {
     )
     .unwrap();
     let short = root.join("Catalogs/STOCKL~1");
-    let name = if short.canonicalize().ok().as_ref() == Some(&dir) {
-        "STOCKL~1"
-    } else {
-        "stocklocations"
-    };
-    let module = format!("Catalogs/{name}/Ext/Module.bsl");
-    let (_, results) = write(&root, &exec(), &[&module], &Decision::Allow).await;
-    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
-    assert!(dir.join("Ext/Module.bsl").is_file());
+    let mut names = vec!["stocklocations"];
+    if short.canonicalize().ok() == Some(dir.canonicalize().unwrap()) {
+        names.push("STOCKL~1");
+    }
+    for (n, name) in names.iter().enumerate() {
+        let module = format!("Catalogs/{name}/Ext/Module{n}.bsl");
+        let (_, results) = write(&root, &exec(), &[&module], &Decision::Allow).await;
+        assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+        assert!(dir.join(format!("Ext/Module{n}.bsl")).is_file());
+    }
 }
 
 #[cfg(windows)]

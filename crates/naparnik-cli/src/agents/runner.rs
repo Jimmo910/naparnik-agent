@@ -139,6 +139,11 @@ async fn run(mut child: Child, host: &AgentHost, ctx: &ToolContext) -> Finished 
         status = child.watch() => status,
     };
     child.close(host.backend.as_ref()).await;
+    let status = if child.conclusion.ended_blank(child.answered) {
+        Status::NoFinalAnswer { early: true }
+    } else {
+        status
+    };
     Finished {
         status,
         timeout: child.conclusion.outcome(&mut child.text),
@@ -435,7 +440,7 @@ impl Child {
         };
         Some(Box::pin(async move {
             let decision = ctx.ask_user(question).await;
-            (asked, decision)
+            (asked, at_finish(decision, ctx.finish_asked()))
         }))
     }
 
@@ -547,10 +552,41 @@ impl Child {
     }
 }
 
+/// Preserve a limit refusal when a request to finish is ready at the same time.
+fn at_finish(decision: Decision, finish: impl Future<Output = ()>) -> Decision {
+    use std::task::{Context, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    if decision.allows() && std::pin::pin!(finish).poll(&mut cx).is_ready() {
+        Decision::FinishAgent
+    } else {
+        decision
+    }
+}
+
 /// The user's answer to the open question; pending while there is none. Cancel safe.
 async fn answered(question: &mut Option<Answer>) -> (Asked, Decision) {
     match question {
         Some(answer) => answer.as_mut().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_takes_priority_over_an_approval_but_keeps_a_refusal() {
+        let finish = std::future::ready(());
+        for yes in [Decision::Allow, Decision::AllowAlways] {
+            assert_eq!(at_finish(yes, finish.clone()), Decision::FinishAgent);
+        }
+        let no = Decision::Deny { comment: None };
+        assert_eq!(at_finish(no.clone(), finish), no);
+        assert_eq!(
+            at_finish(Decision::Allow, std::future::pending()),
+            Decision::Allow
+        );
     }
 }

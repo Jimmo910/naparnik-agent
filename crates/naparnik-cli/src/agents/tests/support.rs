@@ -22,7 +22,7 @@ pub(super) fn locked_dump(root: &std::path::Path) {
     git(root, &["commit", "-q", "-m", "dump"]);
 }
 
-fn write_dump(root: &std::path::Path) {
+pub(in crate::agents) fn write_dump(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("Ext")).unwrap();
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     for (dir, name, class, id) in [

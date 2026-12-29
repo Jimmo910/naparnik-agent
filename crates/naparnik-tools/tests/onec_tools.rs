@@ -234,7 +234,8 @@ async fn language_results_include_the_other_edt_roots_and_descriptor_errors() {
         fs::create_dir(&root).unwrap();
         write_edt(
             &root,
-            "<Configuration><languages><name>Demo</name></languages></Configuration>",
+            "<Configuration><languages><name>Demo</name></languages>\
+             <catalogs>Catalog.Stock</catalogs></Configuration>",
         );
     }
     let (ctx, roots) = project(dir.path());
@@ -252,6 +253,11 @@ async fn language_results_include_the_other_edt_roots_and_descriptor_errors() {
             text.contains(broken) && text.contains("XML parse error"),
             "{text}"
         );
+    }
+    for args in [json!({"kind": "Catalog"}), json!({})] {
+        let text = ok(&list, &ctx, args).await;
+        assert!(text.contains("Справочник.Stock"), "{text}");
+        assert!(text.contains(broken) && text.contains("XML parse error"));
     }
     let missing = run(&object, &ctx, json!({"name": "Language.Absent"})).await;
     assert_eq!(missing.status, ToolOutcome::Error);

@@ -65,6 +65,8 @@ pub const KEY_HELP: [&str; 3] = [
 pub(crate) const OUTSIDE_PROJECT: &str = "вне каталога проекта";
 pub(crate) const SECRET_FILE: &str = "доступ к файлам с секретами и к ключу программы запрещён";
 pub(crate) const DENIED_BY_RULE: &str = "запрещено правилом";
+pub(crate) const EDIT_PATH_UNKNOWN: &str =
+    "Не удалось проверить путь к файлу. Укажите полные имена каталогов.";
 pub(crate) const ASK_BY_RULE: &str = "нужно подтверждение по правилу";
 pub(crate) const PROJECT_META_WRITE: &str =
     "запись в настройки проекта или служебные файлы Git требует подтверждения";

@@ -317,7 +317,7 @@ impl State {
         // The stream is gone. Interrupting the lookup leaves unconfirmed results
         // for the same bounded closing as any other interrupted turn.
         let lookup = self.race_answer(saved, sent).await?;
-        if let Err(e @ ApiError::Decode { .. }) = &lookup {
+        if let Err(e @ ApiError::ConversationTooLarge) = &lookup {
             self.warn(e.to_string());
         }
         let (saved, files) = lookup.unwrap_or_default();

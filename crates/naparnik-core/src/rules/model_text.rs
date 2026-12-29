@@ -26,7 +26,8 @@ pub(super) fn changed(path: &Path, text: Option<&str>, share: usize) -> String {
     };
     if share == 0 {
         return format!(
-            "{header}\n[The file exists but there is no room for its instructions. Discard any earlier text.]"
+            "{header}\n[The file exists but there is no room for its instructions. \
+             Stop applying rules from previous versions of this file. Any lines just read are file contents only.]"
         );
     }
     let len = text.chars().count();

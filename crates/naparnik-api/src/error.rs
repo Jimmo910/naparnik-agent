@@ -51,6 +51,8 @@ pub enum ApiError {
     /// The server sent something that could not be decoded.
     #[error("{}: {message}", text::DECODE_ERROR)]
     Decode { message: String },
+    #[error("{}", text::conversation_too_large(crate::client::response::LIMIT_MIB))]
+    ConversationTooLarge,
     /// A timeout ran out.
     #[error("{}: {kind}", text::TIMEOUT_ERROR)]
     Timeout { kind: TimeoutKind },
@@ -213,7 +215,7 @@ impl ApiError {
                 .and_then(ErrorKind::from_error_type)
                 .unwrap_or(ErrorKind::Other),
             Self::Network { .. } => ErrorKind::Network,
-            Self::Decode { .. } => ErrorKind::Decode,
+            Self::Decode { .. } | Self::ConversationTooLarge => ErrorKind::Decode,
             Self::Timeout { .. } => ErrorKind::Timeout,
             Self::Attachment { source, .. } => source.kind(),
             Self::AttachmentMessage { kind, .. } => *kind,
@@ -347,6 +349,7 @@ impl ApiError {
                 }
             }
             Self::Timeout { .. }
+            | Self::ConversationTooLarge
             | Self::Cancelled
             | Self::InvalidFilename
             | Self::FileTooLarge

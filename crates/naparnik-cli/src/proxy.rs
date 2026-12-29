@@ -206,6 +206,28 @@ pub(crate) mod testing {
 
     use naparnik_core::proxy::{ProxyChoice, SystemProxy, WindowsValues};
 
+    /// Run the current test with a loopback proxy exception in its own process.
+    pub(crate) fn in_proxy_child() -> bool {
+        const CHILD: &str = "NAPARNIK_TEST_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let thread = std::thread::current();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap()])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{result:?}"
+        );
+        false
+    }
+
     /// Refuses the one request it takes.
     pub(crate) struct RefusingProxy {
         address: SocketAddr,

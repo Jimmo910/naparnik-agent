@@ -124,7 +124,47 @@ async fn conversation_size_is_limited_even_without_content_length() {
     let err = client.get_conversation(C).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Decode);
     assert!(err.to_string().contains("диалог больше 64 МиБ"), "{err}");
+    assert!(!err.to_string().contains("разобрать"), "{err}");
     assert!(sleeps.lock().unwrap().is_empty());
+    server.verify();
+}
+
+#[tokio::test]
+async fn conversation_size_checks_the_declared_length_and_preserves_http_errors() {
+    let server = MockServer::start();
+    let get = || Expectation::get(&path(&format!("/conversations/{C}")));
+    let length = (64 * 1024 * 1024 + 1).to_string();
+    let body = MockResponse::sse_chunks(vec![vec![b' ']], Duration::ZERO)
+        .header("content-length", &length)
+        .abort_after_body();
+    server.expect_request(get().respond(body));
+    let large = " ".repeat(64 * 1024 * 1024 + 1);
+    server.expect_request(get().respond(MockResponse::text(403, &large)));
+    drop(large);
+    let (client, sleeps) = client(&server);
+    let error = client.get_conversation(C).await.unwrap_err();
+    assert!(
+        error.to_string().contains("диалог больше 64 МиБ"),
+        "{error}"
+    );
+    assert_eq!(
+        client.get_conversation(C).await.unwrap_err().status(),
+        Some(403)
+    );
+    assert!(sleeps.lock().unwrap().is_empty());
+    server.verify();
+}
+
+#[tokio::test]
+async fn a_saved_conversation_of_exactly_64_mib_is_read() {
+    let server = MockServer::start();
+    let mut body = serde_json::to_vec(&typo_fix::conversation()).unwrap();
+    body.resize(64 * 1024 * 1024, b' ');
+    server.expect_request(
+        Expectation::get(&path(&format!("/conversations/{C}"))).respond(MockResponse::sse(body)),
+    );
+    let (client, _) = client(&server);
+    assert_eq!(client.get_conversation(C).await.unwrap().uuid, C);
     server.verify();
 }
 

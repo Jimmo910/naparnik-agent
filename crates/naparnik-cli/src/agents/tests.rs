@@ -34,7 +34,7 @@ mod questions;
 mod reads;
 mod run;
 mod submodules;
-mod support;
+pub(super) mod support;
 
 const PARENT: &str = "PARENT-INPUT";
 const WAIT: Duration = Duration::from_secs(20);

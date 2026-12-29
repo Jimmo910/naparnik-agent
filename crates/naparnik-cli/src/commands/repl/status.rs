@@ -21,12 +21,19 @@ fn width() -> u16 {
 }
 
 impl Repl {
-    pub(super) async fn show_reset_time(&self, event: &Event) {
+    pub(super) async fn show_reset_time(&mut self, event: &Event) {
         if let Event::Error { kind, message } = event
             && budget::wants_reset_time(*kind, message)
-            && let Some(note) = budget::reset_note(&self.session.client).await
         {
-            eprintln!("{note}");
+            tokio::select! {
+                biased;
+                () = self.term.interrupts.next() => self.interrupting = true,
+                note = budget::reset_note(&self.session.client) => {
+                    if let Some(note) = note {
+                        eprintln!("{note}");
+                    }
+                }
+            }
         }
     }
 
