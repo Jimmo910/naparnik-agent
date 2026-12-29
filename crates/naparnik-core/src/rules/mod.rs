@@ -15,15 +15,14 @@ pub(crate) mod text;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::permissions::resolve_path;
 use crate::preamble::{
-    INSTRUCTIONS_MAX_CHARS, InstructionFile, InstructionFiles, InstructionKind, InstructionSources,
-    collect_instruction_files, push_file,
+    INSTRUCTIONS_MAX_CHARS, InstructionFile, InstructionFiles, InstructionKind, InstructionPaths,
+    InstructionSources, collect_with_paths, push_file,
 };
 use crate::workmate::{Locations, SourceGuard};
 
@@ -60,19 +59,25 @@ struct Delivered {
     unconfirmed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Extent {
     Whole,
     Cut,
     /// The file was named in an update but none of its text fit.
     NoRoom,
+    /// Another path supplies the text and pays for it in the common budget.
+    Linked(PathBuf),
     Gone,
 }
 
 impl Delivered {
+    fn active(&self) -> bool {
+        !matches!(self.extent, Extent::Gone | Extent::Linked(_))
+    }
+
     /// The model still has a valid prefix at least as long as the one that would fit now.
     fn covers(&self, file: &InstructionFile, share: usize) -> bool {
-        self.extent != Extent::Gone
+        self.active()
             && self.chars >= share
             && self.kind == file.kind
             && file.text.starts_with(&self.prefix)
@@ -130,10 +135,23 @@ impl Delivered {
     }
 }
 
+/// An unchanged copy delivered by another name confirms the same text on retry.
+fn linked(file: &Delivered, first: &mut Delivered) -> (Extent, Option<String>) {
+    let extent = Extent::Linked(first.path.clone());
+    let same = file.extent == first.extent && file.prefix == first.prefix;
+    if same {
+        first.unconfirmed &= file.unconfirmed;
+    }
+    let update =
+        (!same && file.extent != extent).then(|| model_text::linked(&file.path, &first.path));
+    (extent, update)
+}
+
 /// Remember a withdrawal until the file returns. Keep the order in which calls found subdirectories.
 fn withdrawals(
     old: &[Delivered],
     now: &mut Vec<Delivered>,
+    paths: &InstructionPaths,
     texts: &mut Vec<String>,
     changed: &mut Vec<PathBuf>,
 ) {
@@ -143,19 +161,30 @@ fn withdrawals(
         {
             continue;
         }
-        if file.extent != Extent::Gone {
-            texts.push(model_text::changed(&file.path, None, 0));
+        let first = paths.aliases.get(&file.path);
+        let (extent, update) = match first.and_then(|p| now.iter_mut().find(|f| f.path == *p)) {
+            Some(first) => linked(file, first),
+            None => {
+                let gone = file.extent != Extent::Gone;
+                (
+                    Extent::Gone,
+                    gone.then(|| model_text::changed(&file.path, None, 0)),
+                )
+            }
+        };
+        if let Some(update) = update {
+            texts.push(update);
             changed.push(file.path.clone());
         }
-        let missing = Delivered {
+        let entry = Delivered {
             path: file.path.clone(),
             kind: file.kind,
             prefix: String::new(),
             chars: 0,
-            extent: Extent::Gone,
+            extent,
             unconfirmed: false,
         };
-        now.insert(index.min(now.len()), missing);
+        now.insert(index.min(now.len()), entry);
     }
 }
 
@@ -212,13 +241,6 @@ pub struct Rules {
     sent: Mutex<Sent>,
 }
 
-/// A file reached twice is used once.
-fn real_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> HashSet<PathBuf> {
-    paths
-        .filter_map(|path| fs::canonicalize(path).ok())
-        .collect()
-}
-
 /// How many characters of each file fit into the common limit, in file order.
 fn shares(files: &[InstructionFile]) -> Vec<usize> {
     let mut left = INSTRUCTIONS_MAX_CHARS;
@@ -239,7 +261,7 @@ impl Rules {
             tree,
             sent: Mutex::default(),
         };
-        let found = rules.base();
+        let found = rules.base(&mut InstructionPaths::default());
         rules.sent().warned.clone_from(&found.warnings);
         (rules, found)
     }
@@ -264,20 +286,20 @@ impl Rules {
     }
 
     /// The files of a preamble as they are on the disk, the user's own file last.
-    fn base(&self) -> InstructionFiles {
+    fn base(&self, paths: &mut InstructionPaths) -> InstructionFiles {
         let place = &self.place;
-        let mut found = collect_instruction_files(&InstructionSources {
+        let sources = InstructionSources {
             project_root: &place.project_root,
             cwd: &place.cwd,
             user_config_dir: &place.user_config_dir,
             workmate: place.workmate.as_ref(),
             protected: &place.protected,
-        });
+        };
+        let mut found = collect_with_paths(&sources, paths);
         if let Some(memory) = &place.memory {
             let guard = SourceGuard::new(&place.project_root, &place.protected).with_own(memory);
-            let mut seen = real_paths(found.files.iter().map(|file| &file.path));
             let kind = InstructionKind::Memory;
-            push_file(&mut found, &mut seen, &guard, memory.clone(), kind);
+            push_file(&mut found, paths, &guard, memory.clone(), kind);
         }
         found
     }
@@ -293,11 +315,11 @@ impl Rules {
     }
 
     /// The added files of subdirectories, read again.
-    fn again(&self, below: &[Delivered]) -> InstructionFiles {
+    fn again(&self, below: &[Delivered], paths: &mut InstructionPaths) -> InstructionFiles {
         let guard = self.tree_guard();
-        let (mut found, mut seen) = (InstructionFiles::default(), HashSet::new());
+        let mut found = InstructionFiles::default();
         for file in below {
-            push_file(&mut found, &mut seen, &guard, file.path.clone(), file.kind);
+            push_file(&mut found, paths, &guard, file.path.clone(), file.kind);
         }
         found
     }
@@ -305,8 +327,8 @@ impl Rules {
     /// Every rule file in force, as it is on the disk now, and what is not loaded and why.
     pub fn loaded(&self) -> InstructionFiles {
         let below = self.sent().below.clone();
-        let mut found = self.base();
-        let below = self.again(&below);
+        let mut found = self.base(&mut InstructionPaths::default());
+        let below = self.again(&below, &mut InstructionPaths::default());
         found.files.extend(below.files);
         found.warnings.extend(below.warnings);
         found.skipped.extend(below.skipped);
@@ -316,9 +338,11 @@ impl Rules {
     /// Reads the files for the next user message. `whole`: a preamble carries the files of the
     /// project, so only those of subdirectories can be an update.
     pub(crate) fn refresh(&self, whole: bool) -> Fresh {
-        let base = self.base();
+        let mut base_paths = InstructionPaths::default();
+        let mut below_paths = InstructionPaths::default();
+        let base = self.base(&mut base_paths);
         let mut sent = self.sent();
-        let below = self.again(&sent.below);
+        let below = self.again(&sent.below, &mut below_paths);
         let mut warnings = base.warnings;
         warnings.extend(below.warnings);
         let warnings = sent.news(warnings);
@@ -342,9 +366,15 @@ impl Rules {
         }
         let mut below = now.split_off(base.files.len());
         if !whole {
-            withdrawals(&sent.base, &mut now, &mut texts, &mut changed);
+            withdrawals(&sent.base, &mut now, &base_paths, &mut texts, &mut changed);
         }
-        withdrawals(&sent.below, &mut below, &mut texts, &mut changed);
+        withdrawals(
+            &sent.below,
+            &mut below,
+            &below_paths,
+            &mut texts,
+            &mut changed,
+        );
         sent.next = Some((now, below));
         Fresh {
             files: base.files,

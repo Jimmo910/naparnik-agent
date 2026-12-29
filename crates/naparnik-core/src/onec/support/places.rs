@@ -160,6 +160,11 @@ pub(super) fn is_of_parts(dir: &Path) -> bool {
     is_part_collection(dir.parent().and_then(Path::file_name))
 }
 
+pub(crate) fn object_link(link: &Path) -> bool {
+    let collection = link.parent().and_then(Path::file_name);
+    is_of_parts(link) || METADATA_DIRS.iter().any(|dir| is_named(collection, dir))
+}
+
 /// The class of the objects in `collection`, one of [`METADATA_DIRS`], as descriptions call it.
 pub fn class_of(collection: &str) -> String {
     if let Some(of) = collection.strip_prefix("ChartsOf") {

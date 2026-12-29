@@ -134,7 +134,8 @@ impl State {
         ctx: &ToolContext,
         stats: &mut TurnStats,
     ) -> Result<bool, Stop> {
-        let before = self.keep_before(&run.changes).await;
+        let atomic = run.edit.as_ref().is_some_and(|edit| edit.atomic);
+        let before = self.keep_before(&run.changes, atomic).await?;
         let mut ctx = ctx.for_call(&run.call_id);
         ctx.unsandboxed = run.unsandboxed;
         ctx.unsandboxed_asks = !self.policy.skips_confirmations();
@@ -159,7 +160,8 @@ impl State {
         };
         if let Some(edit) = run.edit.as_ref().filter(|_| running) {
             self.config.support.written(&edit.targets);
-            self.note_after(&before, outcome, edit.atomic).await;
+            self.note_after(&before, outcome, atomic, output.is_err())
+                .await;
         }
         if let Some(output) = output? {
             self.finish_run(&run.call_id, output, stats);
