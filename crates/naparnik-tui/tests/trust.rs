@@ -134,6 +134,26 @@ fn a_paste_that_begins_with_a_line_break_does_not_trust() {
 }
 
 #[test]
+fn a_line_break_after_text_keeps_the_trust_question_open() {
+    for gap in [40, 199] {
+        let mut ui = Ui::new(60, 20);
+        ui.ask("Доверять настройкам?", None);
+        ui.key(KeyCode::Down);
+        for code in [KeyCode::Char('x'), KeyCode::Enter] {
+            ui.at += Duration::from_millis(gap);
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+        }
+        assert!(
+            ui.app
+                .handle(AppInput::Tick(ui.at + Duration::from_secs(1)))
+                .is_empty()
+        );
+        assert!(ui.sees("Доверять настройкам?"));
+    }
+}
+
+#[test]
 fn consecutive_line_breaks_leave_the_trust_question_open() {
     let mut ui = Ui::new(60, 20);
     ui.ask("Доверять настройкам?", None);

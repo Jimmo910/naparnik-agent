@@ -1,19 +1,18 @@
 //! Keyboard routing for the approval dialog, the trust question and the session picker.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::{Event, Op};
 
 use super::trust::Answer;
-use super::{ANSWER_DELAY, ANSWER_GAP, App, AppEffect, ApprovalPrompt, Outcome, Picked};
+use super::{
+    ANSWER_DELAY, ANSWER_GAP, App, AppEffect, ApprovalPrompt, LETTER_GAP, Outcome, Picked,
+};
 use crate::host::HostRequest;
 
 #[cfg(test)]
 mod timing;
-
-/// A letter or digit may be the first character of a longer piece of text.
-const LETTER_GAP: Duration = Duration::from_millis(200);
 
 /// An early tick leaves the answer in place. A second press in the gap or a
 /// hidden dialog cancels it before the key can be consumed by e.g. scrolling.
@@ -234,11 +233,11 @@ impl App {
         {
             return;
         }
+        if approval.guard_comment(key, at, burst) {
+            return;
+        }
         if burst {
-            if key.code != KeyCode::Enter
-                || self.paste_guard.dialog_char.is_some()
-                || approval.comment.is_some()
-            {
+            if key.code != KeyCode::Enter || self.paste_guard.dialog_char.is_some() {
                 approval.burst_key(key);
             }
             return;

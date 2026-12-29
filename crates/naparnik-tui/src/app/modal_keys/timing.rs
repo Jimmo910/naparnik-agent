@@ -99,6 +99,79 @@ fn holding_backspace_in_a_comment_deletes_one_character_per_press() {
 }
 
 #[test]
+fn a_single_fast_pair_in_a_comment_still_takes_one_enter() {
+    let text = "abcdefghijklmnopqrst";
+    for index in [9, 19] {
+        for pair in [0, 15] {
+            let mut tui = app();
+            parent(&mut tui);
+            let mut at = press(&mut tui, Instant::now(), KeyCode::Tab);
+            for (i, c) in text.chars().enumerate() {
+                at += Duration::from_millis(if i == index { pair } else { 80 });
+                send(&mut tui, at, KeyCode::Char(c));
+            }
+            send(&mut tui, at + ANSWER_DELAY, KeyCode::Enter);
+            assert_comment(&mut tui, at + ANSWER_DELAY, text);
+        }
+    }
+}
+
+fn assert_comment(tui: &mut App, at: Instant, text: &str) {
+    assert_eq!(
+        tui.handle(AppInput::Tick(at + ANSWER_GAP)),
+        [AppEffect::SendOp(Op::Approval {
+            request_id: 41,
+            decision: Decision::Deny {
+                comment: Some(text.into())
+            },
+        })]
+    );
+}
+
+#[test]
+fn repeated_line_breaks_leave_a_typed_comment_ready_to_send() {
+    let mut tui = app();
+    parent(&mut tui);
+    let mut at = press(&mut tui, Instant::now(), KeyCode::Tab);
+    for c in "slow".chars() {
+        at += TYPING * 2;
+        send(&mut tui, at, KeyCode::Char(c));
+    }
+    for _ in 0..4 {
+        at += Duration::from_millis(30);
+        send(&mut tui, at, KeyCode::Enter);
+    }
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_WAIT));
+    send(&mut tui, at + ANSWER_DELAY, KeyCode::Enter);
+    assert_comment(&mut tui, at + ANSWER_DELAY, "slow");
+}
+
+#[test]
+fn a_continuation_preserves_the_break_and_requires_a_fresh_confirmation() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+    for c in "text".chars() {
+        send(&mut tui, at, KeyCode::Char(c));
+    }
+    send(&mut tui, at + ANSWER_DELAY, KeyCode::Enter);
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETRY));
+    send(&mut tui, at + ANSWER_DELAY * 2, KeyCode::Char('x'));
+    assert_eq!(
+        tui.approval.as_ref().unwrap().comment.as_deref(),
+        Some("text\nx")
+    );
+    send(&mut tui, at + ANSWER_DELAY * 3, KeyCode::Enter);
+    assert!(
+        tui.handle(AppInput::Tick(at + ANSWER_DELAY * 3 + LATE))
+            .is_empty()
+    );
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETRY));
+    send(&mut tui, at + ANSWER_DELAY * 4, KeyCode::Enter);
+    assert_comment(&mut tui, at + ANSWER_DELAY * 4, "text x");
+}
+
+#[test]
 fn a_comment_keeps_the_line_break_after_a_delayed_last_character() {
     for ms in [60, 500, 600] {
         let mut tui = app();
@@ -111,7 +184,7 @@ fn a_comment_keeps_the_line_break_after_a_delayed_last_character() {
         assert!(tui.handle(AppInput::Tick(at + TYPING)).is_empty());
         send(&mut tui, at + stall, KeyCode::Char('c'));
         assert!(tui.handle(AppInput::Tick(at + stall + TYPING)).is_empty());
-        let end = at + stall * 2;
+        let end = at + stall + TYPING * 2;
         send(&mut tui, end, KeyCode::Enter);
         assert!(tui.handle(AppInput::Tick(end + TYPING)).is_empty());
         let prompt = tui.approval.as_ref().unwrap();
@@ -123,9 +196,11 @@ fn a_comment_keeps_the_line_break_after_a_delayed_last_character() {
         );
         assert_eq!(
             tui.approval.as_ref().unwrap().comment.as_deref(),
-            Some("abc\n\n")
+            Some("abc\n")
         );
-        assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETYPE));
+        assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETRY));
+        send(&mut tui, end + ANSWER_DELAY * 2, KeyCode::Enter);
+        assert_comment(&mut tui, end + ANSWER_DELAY * 2, "abc");
     }
 }
 
@@ -152,6 +227,51 @@ fn a_paste_typed_one_key_at_a_time_cannot_answer_a_question() {
             assert!(tui.handle(AppInput::Tick(at + gap + LETTER)).is_empty());
             assert!(draw_screen(&tui).contains("parent-question"));
         }
+    }
+}
+
+#[test]
+fn a_line_ending_after_a_letter_clears_the_permission_selection() {
+    for letter in ['о', 'j', 'x'] {
+        for gap in [TYPING, LETTER - EARLY] {
+            for end in [
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ] {
+                let mut tui = app();
+                parent(&mut tui);
+                let at = if letter == 'x' {
+                    let at = press(&mut tui, Instant::now(), KeyCode::Down) + LATE;
+                    send(&mut tui, at, KeyCode::Char(letter));
+                    at
+                } else {
+                    press(&mut tui, Instant::now(), KeyCode::Char(letter))
+                };
+                assert_eq!(tui.approval.as_ref().unwrap().selected, Some(0));
+                assert!(tui.handle(AppInput::Tick(at + ANSWER_GAP)).is_empty());
+                assert!(tui.handle(AppInput::Key(end, at + gap)).is_empty());
+                assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+                assert_eq!(tui.approval.as_ref().unwrap().selected, None);
+                assert!(draw_screen(&tui).contains(crate::text::TEXT_REFUSED));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_arrow_or_a_separate_navigation_letter_selects_for_enter() {
+    for (selection, gap) in [(KeyCode::Down, ANSWER_GAP), (KeyCode::Char('о'), LETTER)] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), selection) + gap;
+        send(&mut tui, at, KeyCode::Enter);
+        assert_eq!(
+            tui.handle(AppInput::Tick(at + ANSWER_GAP)),
+            [AppEffect::SendOp(Op::Approval {
+                request_id: 41,
+                decision: Decision::Allow
+            })]
+        );
     }
 }
 
@@ -248,15 +368,15 @@ fn clearing_a_comment_starts_fresh() {
         tui.handle(AppInput::Tick(at + ANSWER_DELAY + LATE))
             .is_empty()
     );
-    assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETYPE));
-    for i in 1..=3 {
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETRY));
+    for i in 1..=2 {
         send(
             &mut tui,
             at + ANSWER_DELAY * 2 + TYPING * i,
             KeyCode::Backspace,
         );
     }
-    assert!(!draw_screen(&tui).contains(crate::text::COMMENT_RETYPE));
+    assert!(!draw_screen(&tui).contains(crate::text::COMMENT_RETRY));
     send(&mut tui, at + ANSWER_DELAY * 3, KeyCode::Char('c'));
     send(&mut tui, at + ANSWER_DELAY * 4, KeyCode::Enter);
     assert_eq!(

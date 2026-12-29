@@ -6,7 +6,7 @@ use super::paste::MIN_BURST_CHARS;
 const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
 const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pace {
     last: Option<Instant>,
     run: usize,

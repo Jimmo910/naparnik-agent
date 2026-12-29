@@ -7,9 +7,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::Op;
 use ratatui::text::Line;
 
-use super::{ANSWER_GAP, App, AppEffect, BURST_GAP, DOUBLE_PRESS};
+use super::{ANSWER_DELAY, ANSWER_GAP, App, AppEffect, BURST_GAP, DOUBLE_PRESS};
 use crate::input::PasteKind;
 use crate::text;
+
+/// A letter or digit may be the first character of a longer piece of text.
+pub(crate) const LETTER_GAP: Duration = Duration::from_millis(200);
 
 /// What the reader knows about the other inputs read together with this one.
 #[derive(Clone, Copy, Default)]
@@ -134,6 +137,17 @@ impl App {
         self.held.take().is_some()
     }
 
+    /// A character may have moved a highlight even when no answer is pending.
+    fn after_dialog_char(&self, gap: Duration) -> bool {
+        self.paste_guard.dialog_char.is_some()
+            && gap < LETTER_GAP
+            && (self.approval.is_some()
+                || self.trust.is_some()
+                || self.rewind.is_open()
+                || self.files.asking()
+                || self.resume.as_ref().is_some_and(|list| list.deleting))
+    }
+
     fn continue_draft(&mut self, key: KeyEvent, pass: PassContext) {
         if self.dialog_open() {
             return;
@@ -205,10 +219,13 @@ impl App {
             KeyCode::Enter => burst || pass.text_at.is_some() || self.input.pace().together(at),
             _ => burst,
         };
-        let burst = if let Some(prompt) = &mut self.approval {
-            prompt.guard_comment(key, gap, burst, self.paste_guard.dialog_char.is_some())
-        } else {
+        let burst = if !line_break(key) {
             burst
+        } else if self.approval.as_ref().is_some_and(|a| a.comment.is_some()) {
+            // After a quiet interval, a separate Enter reviews even a fast run of text.
+            continued || pass.text_at.is_some() || gap < ANSWER_DELAY
+        } else {
+            burst || self.after_dialog_char(gap)
         };
         let before = self.input.text().len();
         if burst && key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.dialog_open() {
@@ -219,10 +236,7 @@ impl App {
             self.handle_key(key, at, burst, fx);
         }
         self.paste_guard.dialog_char = match key.code {
-            KeyCode::Char(c) if self.dialog_open() => Some(c),
-            KeyCode::Enter if self.approval.as_ref().is_some_and(|a| a.comment.is_some()) => {
-                Some('\n')
-            }
+            KeyCode::Char(c) if self.dialog_open() && !line_break(key) => Some(c),
             _ => None,
         };
         self.record_insert(key, before, at, burst, continuing);

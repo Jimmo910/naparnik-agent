@@ -272,6 +272,35 @@ fn a_long_plan_scrolls_and_may_be_answered_from_any_place() {
 }
 
 #[test]
+fn a_letter_and_line_ending_leave_the_model_question_open() {
+    for letter in ['о', 'j', 'x'] {
+        for gap in [40, 199] {
+            for end in [
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ] {
+                let mut ui = Ui::settled(choice(), 24);
+                if letter == 'x' {
+                    assert!(ui.press(KeyCode::Down).is_empty());
+                }
+                let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE);
+                assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+                assert!(ui.app.handle(AppInput::Tick(ui.at + ANSWER_GAP)).is_empty());
+                ui.at += Duration::from_millis(gap);
+                assert!(ui.app.handle(AppInput::Key(end, ui.at)).is_empty());
+                assert!(
+                    ui.app
+                        .handle(AppInput::Tick(ui.at + ANSWER_DELAY))
+                        .is_empty()
+                );
+                assert!(ui.screen().contains(text::TEXT_REFUSED));
+                assert_eq!(ui.app.approval.as_ref().unwrap().selected, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_model_choice_waits_for_the_digit_to_stand_alone() {
     for gap in [40, 199] {
         let mut ui = Ui::settled(choice(), 24);
@@ -295,11 +324,48 @@ fn a_model_choice_waits_for_the_digit_to_stand_alone() {
 }
 
 #[test]
+fn a_single_fast_pair_in_a_free_answer_still_takes_one_enter() {
+    let text = "abcdefghijklmnopqrst";
+    for index in [9, 19] {
+        for pair in [0, 15] {
+            let mut ui = Ui::settled(choice(), 24);
+            assert!(ui.press(KeyCode::Tab).is_empty());
+            for (i, c) in text.chars().enumerate() {
+                ui.at += Duration::from_millis(if i == index { pair } else { 80 });
+                let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+            }
+            assert_eq!(
+                ui.press(KeyCode::Enter),
+                [op(Decision::Answer { text: text.into() })]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_plan_revision_can_be_confirmed_without_retyping() {
+    let mut ui = Ui::settled(plan("1. x"), 24);
+    assert!(ui.press(KeyCode::Tab).is_empty());
+    for c in "revise".chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+    }
+    assert!(ui.press(KeyCode::Enter).is_empty());
+    assert!(ui.screen().contains(text::COMMENT_RETRY));
+    let comment = Some("revise".to_owned());
+    assert_eq!(
+        ui.press(KeyCode::Enter).last(),
+        Some(&op(Decision::Deny { comment }))
+    );
+}
+
+#[test]
 fn free_text_keeps_line_breaks_after_fast_input_and_slow_continuations() {
     for (parts, expected) in [
-        (vec!["abc", "\n", "\n"], "abc\n\n"),
-        (vec!["a\nb", "\n", "\n"], "a\nb\n\n"),
-        (vec!["ab", "c", "d", "\n"], "abcd\n"),
+        (vec!["abc\n\n"], "abc\n\n"),
+        (vec!["a\nb\n\n"], "a\nb\n\n"),
+        (vec!["ab", "c", "d"], "abcd"),
     ] {
         let mut ui = Ui::settled(choice(), 24);
         assert!(ui.press(KeyCode::Tab).is_empty());
@@ -323,7 +389,10 @@ fn free_text_keeps_line_breaks_after_fast_input_and_slow_continuations() {
         }
         let prompt = ui.app.approval.as_ref().unwrap();
         assert_eq!(prompt.comment.as_deref(), Some(expected));
-        assert!(ui.screen().contains(text::COMMENT_RETYPE));
+        assert!(ui.press(KeyCode::Enter).is_empty());
+        assert!(ui.screen().contains(text::COMMENT_RETRY));
+        let text = expected.replace('\n', " ").trim().to_owned();
+        assert_eq!(ui.press(KeyCode::Enter), [op(Decision::Answer { text })]);
     }
 }
 

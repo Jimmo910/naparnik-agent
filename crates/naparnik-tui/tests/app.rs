@@ -1127,6 +1127,9 @@ fn each_approval_choice_sends_its_exact_op() {
             assert!(key(&mut app, *k).is_empty(), "{keys:?}");
             assert!(app.approval.is_some());
         }
+        if matches!(before.last(), Some(KeyCode::Char('k'))) {
+            advance(Duration::from_millis(200));
+        }
         assert_eq!(
             answer(&mut app, *last),
             [approval_op(7, decision)],

@@ -2,7 +2,7 @@
 
 use super::{Guard, Reader, TERMINAL_STATE, Terminate, install_panic_hook, mouse};
 use crate::app::trust::{Answer, TrustDialog};
-use crate::app::{ANSWER_GAP, AppInput};
+use crate::app::{ANSWER_GAP, AppInput, LETTER_GAP};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -14,6 +14,7 @@ use std::time::Instant;
 struct Asked {
     dialog: TrustDialog,
     last_key: Option<Instant>,
+    after_char: bool,
     burst: bool,
     /// Enter that waits for [`ANSWER_GAP`].
     enter: Option<KeyEvent>,
@@ -24,6 +25,7 @@ impl Asked {
         Self {
             dialog: TrustDialog::first_start(question),
             last_key: None,
+            after_char: false,
             burst: false,
             enter: None,
         }
@@ -47,11 +49,15 @@ impl Asked {
 
     fn refuse(&mut self, at: Instant) {
         self.last_key = Some(at);
+        self.after_char = false;
         self.enter = None;
     }
 
     fn key(&mut self, key: KeyEvent, at: Instant) -> Answer {
         let before = self.last_key.replace(at);
+        let after_char = self.after_char
+            && before.is_some_and(|prev| at.saturating_duration_since(prev) < LETTER_GAP);
+        self.after_char = matches!(key.code, KeyCode::Char(_));
         let tail = self.burst;
         self.burst = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
             && before.is_some_and(|before| at.saturating_duration_since(before) < ANSWER_GAP);
@@ -59,7 +65,7 @@ impl Asked {
         if key.code != KeyCode::Enter {
             return self.dialog.key(key);
         }
-        self.enter = (!waiting && !tail && !self.burst).then_some(key);
+        self.enter = (!waiting && !tail && !self.burst && !after_char).then_some(key);
         Answer::Open
     }
 
@@ -218,7 +224,13 @@ mod tests {
     #[test]
     fn a_line_ending_after_a_slow_paste_does_not_confirm_trust() {
         let keys = [KeyCode::Up, KeyCode::Char('x'), KeyCode::Enter];
-        assert_eq!(answers(&keys, Duration::from_millis(25)), []);
+        for gap in [25, 40, 199] {
+            assert_eq!(answers(&keys, Duration::from_millis(gap)), []);
+        }
+        assert_eq!(
+            answers(&keys, Duration::from_millis(200)),
+            [Answer::Given(true)]
+        );
     }
 
     #[test]

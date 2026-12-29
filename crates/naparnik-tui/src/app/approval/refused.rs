@@ -3,7 +3,7 @@
 //! may have moved the highlight (`j` is also `о`), so the highlight goes, and only the arrows
 //! bring it back.
 
-use std::time::Duration;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
@@ -14,8 +14,7 @@ use unicode_width::UnicodeWidthStr as _;
 use super::ApprovalPrompt;
 use crate::app::field::line_break;
 use crate::app::lines::truncate;
-use crate::app::{ANSWER_DELAY, ANSWER_GAP};
-use crate::input::clean;
+use crate::input::{Pace, clean};
 use crate::text;
 use crate::theme::Theme;
 
@@ -55,64 +54,91 @@ fn comment_tail(field: &str, room: usize) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CommentPace {
+enum Hint {
     #[default]
     Typing,
     Wait,
-    Fast,
+    Retry,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CommentPace {
+    pace: Pace,
+    hint: Hint,
 }
 
 impl CommentPace {
-    pub(super) fn hint(self, field: &str, usual: &'static str) -> &'static str {
+    pub(super) fn hint(&self, field: &str, usual: &'static str) -> &'static str {
         if field.is_empty() {
             return usual;
         }
-        match self {
-            Self::Typing => usual,
-            Self::Wait => text::COMMENT_WAIT,
-            Self::Fast => text::COMMENT_RETYPE,
+        match self.hint {
+            Hint::Typing => usual,
+            Hint::Wait => text::COMMENT_WAIT,
+            Hint::Retry => text::COMMENT_RETRY,
         }
+    }
+
+    /// A second separate Enter confirms only the same draft.
+    fn review(&mut self, field: &str) -> bool {
+        let first = self.hint != Hint::Retry && self.pace.needs_confirmation(field, true);
+        self.hint = if first { Hint::Retry } else { Hint::Typing };
+        first
+    }
+
+    fn edit(&mut self, field: &mut String, key: KeyEvent, at: Instant) {
+        let previous = std::mem::take(&mut self.hint);
+        if previous == Hint::Retry && (plain_character(key) || line_break(key)) {
+            field.push('\n');
+            self.pace.require_confirmation();
+        }
+        if plain_character(key) {
+            self.pace.insert(at, false);
+            return;
+        }
+        if line_break(key) {
+            if self.pace.together(at) {
+                self.pace.require_confirmation();
+            }
+            self.hint = Hint::Wait;
+        } else if key.code == KeyCode::Backspace {
+            self.pace.clear_tail();
+        }
+        self.pace.break_run();
     }
 }
 
 impl ApprovalPrompt {
     /// The same field holds a comment, a plan revision or a free-text answer.
-    /// Keep the origin of a burst across ticks, pauses and further input.
+    /// Return true when this key only shows the hint or adds a line break.
     pub(in crate::app) fn guard_comment(
         &mut self,
         key: KeyEvent,
-        gap: Duration,
+        at: Instant,
         burst: bool,
-        after_char: bool,
     ) -> bool {
-        let Some(field) = &self.comment else {
-            self.comment_pace = CommentPace::Typing;
-            return burst;
+        let Some(field) = &mut self.comment else {
+            self.comment_pace = CommentPace::default();
+            return false;
         };
         if field.is_empty() {
-            self.comment_pace = CommentPace::Typing;
-        } else if after_char && gap < ANSWER_GAP && (line_break(key) || plain_character(key)) {
-            self.comment_pace = CommentPace::Fast;
+            self.comment_pace = CommentPace::default();
         }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() && !burst {
+            return self.comment_pace.review(field);
+        }
+        self.comment_pace.edit(field, key, at);
         if line_break(key) {
-            if self.comment_pace == CommentPace::Fast {
-                return true;
-            }
-            if burst
-                || gap < ANSWER_DELAY
-                || key.code != KeyCode::Enter
-                || !key.modifiers.is_empty()
-            {
-                self.comment_pace = CommentPace::Wait;
-                return true;
-            }
+            self.burst_key(key);
+            return true;
         }
-        burst
+        false
     }
 
     /// A clipped dialog can only edit or close an open field, never answer.
     pub(in crate::app) fn clipped_key(&mut self, key: KeyCode) {
         self.pending = None;
+        self.comment_pace.hint = Hint::Typing;
         match key {
             KeyCode::Esc => self.comment = None,
             KeyCode::Backspace => {
@@ -149,8 +175,10 @@ impl ApprovalPrompt {
     pub(crate) fn paste(&mut self, pasted: &str) {
         if let Some(comment) = &mut self.comment {
             if comment.is_empty() {
-                self.comment_pace = CommentPace::Typing;
+                self.comment_pace = CommentPace::default();
             }
+            self.comment_pace.hint = Hint::Typing;
+            self.comment_pace.pace.after_paste(None);
             comment.push_str(&clean(pasted));
         } else {
             self.refuse_text();
