@@ -77,6 +77,19 @@ fn the_list_shows_a_theme_at_once_and_esc_returns_the_one_before() {
 }
 
 #[test]
+fn a_line_ending_in_text_keeps_the_theme_preview_open() {
+    let (mut app, mut at) = (app(), Instant::now());
+    command(&mut app, "/theme", &mut at);
+    press(&mut app, KeyCode::Char('j'), &mut at);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    at += Duration::from_millis(40);
+    assert!(app.handle(AppInput::Key(enter, at)).is_empty());
+    assert!(text(&screen(&app)).contains("Тема оформления"));
+    let fx = press(&mut app, KeyCode::Enter, &mut at);
+    assert_eq!(saved(&fx), Some(ThemeName::Light));
+}
+
+#[test]
 fn enter_keeps_the_theme_and_asks_to_save_it() {
     let (mut app, mut at) = (app(), Instant::now());
     command(&mut app, "/theme", &mut at);

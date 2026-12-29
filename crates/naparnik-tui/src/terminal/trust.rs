@@ -36,7 +36,7 @@ impl Asked {
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
                 return self.key(*key, *at);
             }
-            AppInput::LostKey(at) => self.refuse(*at),
+            AppInput::LostKey(at) => self.refuse(*at, true),
             AppInput::Mouse(event, _) => match event.kind {
                 MouseEventKind::ScrollUp => _ = self.dialog.wheel(false),
                 MouseEventKind::ScrollDown => _ = self.dialog.wheel(true),
@@ -47,9 +47,9 @@ impl Asked {
         Answer::Open
     }
 
-    fn refuse(&mut self, at: Instant) {
+    fn refuse(&mut self, at: Instant, after_char: bool) {
         self.last_key = Some(at);
-        self.after_char = false;
+        self.after_char = after_char;
         self.enter = None;
     }
 
@@ -80,7 +80,7 @@ impl Asked {
     fn pass(&mut self, mut pass: super::events::Pass) -> io::Result<Answer> {
         while let Some(input) = pass.next_input(&mut None)? {
             if matches!(input, AppInput::Paste(_)) {
-                self.refuse(pass.at);
+                self.refuse(pass.at, false);
             }
             let answer = self.handle(&input);
             if answer != Answer::Open {
@@ -199,6 +199,21 @@ mod tests {
             }
             assert_eq!(asked.quiet(), Answer::Open);
         }
+    }
+
+    #[test]
+    fn a_lost_character_and_its_line_ending_keep_first_start_open() {
+        let mut asked = Asked::new("Доверять?");
+        asked.dialog.rows(40, 10);
+        let at = Instant::now();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let gap = Duration::from_millis(80);
+        assert_eq!(asked.handle(&AppInput::LostKey(at)), Answer::Open);
+        asked.key(key(KeyCode::Enter), at + gap);
+        assert_eq!(asked.quiet(), Answer::Open);
+        asked.key(key(KeyCode::Up), at + gap * 2);
+        asked.key(key(KeyCode::Enter), at + gap * 3);
+        assert_eq!(asked.quiet(), Answer::Given(true));
     }
 
     #[test]

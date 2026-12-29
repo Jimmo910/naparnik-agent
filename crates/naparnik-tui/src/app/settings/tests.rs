@@ -56,6 +56,10 @@ fn enter_asks_for_the_next_value_of_a_changeable_row_only() {
         said: None,
     })));
     assert!(screen(&app).contains("tui.theme row"), "{}", screen(&app));
+    press(&mut app, KeyCode::Char('k'), &mut at);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    at += Duration::from_millis(40);
+    assert!(app.handle(AppInput::Key(enter, at)).is_empty());
     let fx = press(&mut app, KeyCode::Enter, &mut at);
     let set = Some(("tui.theme".to_owned(), "light".to_owned()));
     let asked = HostRequest::Config {

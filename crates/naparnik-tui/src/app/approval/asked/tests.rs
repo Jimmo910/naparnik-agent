@@ -324,6 +324,26 @@ fn a_model_choice_waits_for_the_digit_to_stand_alone() {
 }
 
 #[test]
+fn the_review_hint_fits_in_the_free_answer_key_row() {
+    let mut ui = Ui::settled(choice(), 24);
+    assert!(ui.press(KeyCode::Tab).is_empty());
+    let question = choice();
+    let rows = |ui: &Ui| {
+        let prompt = ui.app.approval.as_ref().unwrap();
+        prompt.tail(&question, 42, Theme::default(), false)
+    };
+    let usual = rows(&ui);
+    for c in "hello".chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+    }
+    assert!(ui.press(KeyCode::Enter).is_empty());
+    let retry = rows(&ui);
+    assert_eq!(retry.len(), usual.len());
+    assert_eq!(retry.last().unwrap().to_string(), text::COMMENT_RETRY);
+}
+
+#[test]
 fn a_single_fast_pair_in_a_free_answer_still_takes_one_enter() {
     let text = "abcdefghijklmnopqrst";
     for index in [9, 19] {

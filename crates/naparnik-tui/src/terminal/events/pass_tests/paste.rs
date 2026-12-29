@@ -347,6 +347,28 @@ fn text_with_a_line_break_is_refused_in_the_open_file_offer() {
 }
 
 #[test]
+fn a_blank_line_survives_a_path_check() {
+    for finish in [false, true] {
+        let mut ui = app();
+        let at = Instant::now();
+        let path = "~/docs/scan.pdf";
+        assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+        let first = check_fast_path(&mut ui, path, at + ANSWER_DELAY);
+        let next = first + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(next, keys("\n"))).is_empty());
+        if finish {
+            assert!(matches!(
+                &inspected(&mut ui, None)[..],
+                [AppEffect::InsertHistory(_)]
+            ));
+        }
+        assert!(apply(&mut ui, pass(next + ANSWER_DELAY, keys("x"))).is_empty());
+        assert_eq!(ui.input.expanded_text(), format!("{path}\n\nx"));
+        assert!(ui.input.history().is_empty());
+    }
+}
+
+#[test]
 fn a_fast_path_keeps_the_break_during_and_after_inspection() {
     for (path, failure) in [
         ("~/docs/scan.pdf", false),

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use naparnik_core::user_question::BAR;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -34,10 +35,51 @@ pub(super) fn wrapped(text: &str, width: u16) -> String {
     rows.join("\r\n")
 }
 
+/// The prompt watch serializes a batch of echoed keys with each renderer write.
+/// The reader records the cursor position while holding a shared watch guard.
+#[derive(Default)]
+pub struct Prompt {
+    pub(super) text: String,
+    rows_to_clear: AtomicU16,
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Prompt {
+    pub(super) fn record(&self, screen: &Screen) {
+        if self.text.is_empty() {
+            self.rows_to_clear
+                .store(screen.rows_to_clear, Ordering::Relaxed);
+        }
+    }
+
+    /// Continue below the visible part of the draft when the cursor is inside it.
+    pub fn write_output(&mut self, out: &mut impl Write, buf: &[u8]) -> io::Result<usize> {
+        let rows = std::mem::take(self.rows_to_clear.get_mut());
+        if rows > 1 {
+            write!(out, "\x1b[{}B", rows - 1)?;
+        }
+        if rows > 0 {
+            writeln!(out, "\r")?;
+        }
+        let written = out.write(buf)?;
+        out.flush()?;
+        Ok(written)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Screen {
     size: Option<(u16, u16)>,
     cursor_row: u16,
+    rows_to_clear: u16,
     /// During a reply only the columns echoed since its last chunk are ours.
     column: Option<usize>,
     own_row: bool,
@@ -59,6 +101,7 @@ impl Screen {
 
     pub(super) fn reset(&mut self) {
         self.cursor_row = 0;
+        self.rows_to_clear = 0;
         self.column = None;
         self.own_row = false;
     }
@@ -106,6 +149,9 @@ impl Screen {
     }
 
     pub(super) fn erase_last(&mut self, out: &mut impl Write, text: &str) -> io::Result<bool> {
+        if !self.own_row {
+            return Ok(false);
+        }
         let width = match text.graphemes(true).next_back() {
             Some("\t") => 4,
             Some("\n") | None => return Ok(false),
@@ -155,8 +201,10 @@ impl Screen {
             out.write_all(&text.as_bytes()[part.start..part.end])?;
         }
         self.cursor_row = (row - first) as u16;
+        self.rows_to_clear = 0;
         if !field.at_end() {
-            up(out, (visible.len() - 1) as u16 - self.cursor_row)?;
+            self.rows_to_clear = visible.len() as u16 - self.cursor_row;
+            up(out, self.rows_to_clear - 1)?;
             if column > 0 {
                 write!(out, "\x1b[{column}C")?;
             }

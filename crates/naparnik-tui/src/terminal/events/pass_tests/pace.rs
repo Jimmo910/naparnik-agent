@@ -221,6 +221,27 @@ fn a_line_break_stays_with_a_burst_across_backspace() {
 }
 
 #[test]
+fn editing_inside_a_draft_after_the_hint_keeps_the_line_intact() {
+    let mut ui = app();
+    let mut editor = Editor::default();
+    let mut at = Instant::now();
+    for batch in [
+        keys("hello").collect(),
+        vec![key(KeyCode::Left)],
+        keys("\n").collect(),
+        keys("x").collect(),
+        keys("\n").collect(),
+    ] {
+        at += crate::app::ANSWER_DELAY;
+        apply(&mut ui, pass(at, batch.clone()));
+        assert!(line_input(&mut editor, pass(at, batch)).is_none());
+    }
+    assert_eq!(ui.input.text(), "hellxo");
+    let submit = line_input(&mut editor, pass(at + crate::app::ANSWER_DELAY, keys("\n")));
+    assert!(matches!(submit, Some(Input::Submit(s)) if s.text == "hellxo"));
+}
+
+#[test]
 fn navigation_clears_separators_but_keeps_the_line_for_review() {
     let mut editor = Editor::default();
     let mut at = Instant::now();

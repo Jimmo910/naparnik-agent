@@ -36,7 +36,8 @@ pub(super) struct Files {
 struct Inspection {
     id: u64,
     path: String,
-    enter: Option<Instant>,
+    /// Time of the latest Enter and number of separators for continued text.
+    enter: Option<(Instant, usize)>,
 }
 
 impl std::fmt::Debug for Files {
@@ -52,15 +53,14 @@ impl Files {
         self.inspection.is_some()
     }
 
-    pub(super) fn checking_enter(&self) -> bool {
-        self.inspection
-            .as_ref()
-            .is_some_and(|check| check.enter.is_some())
+    pub(super) fn pending_breaks(&self) -> Option<usize> {
+        self.inspection.as_ref()?.enter.map(|(_, count)| count)
     }
 
     pub(super) fn wait_for_path(&mut self, at: Instant) {
         if let Some(check) = &mut self.inspection {
-            check.enter = Some(at);
+            let count = check.enter.map_or(1, |(_, count)| count + 1);
+            check.enter = Some((at, count));
         }
     }
 
@@ -150,7 +150,7 @@ impl App {
         self.files.inspection = Some(Inspection {
             id,
             path: path.to_owned(),
-            enter,
+            enter: enter.map(|at| (at, 1)),
         });
         fx.push(request(FileRequest::Inspect {
             id,
@@ -169,7 +169,7 @@ impl App {
         {
             if !files::check_on_paste(path)
                 && self.input.pace().came_fast()
-                && self.confirm_input(line.to_owned(), at, text::NETWORK_PATH_RETRY, fx)
+                && self.confirm_input(line.to_owned(), (at, 1), text::NETWORK_PATH_RETRY, fx)
             {
                 return true;
             }
@@ -216,13 +216,14 @@ impl App {
         };
         self.files.kept_path = Some(draft.clone());
         if !files::path_token(&draft) {
-            if let Some(at) = check.enter {
-                self.resume_message(draft, at, fx);
+            if let Some(enter) = check.enter {
+                self.resume_message(draft, enter, fx);
             }
             return;
         }
-        if let Some(at) = check.enter {
-            self.confirm_input(draft, at, &format!("{failure}\n{}", text::PATH_RETRY), fx);
+        if let Some(enter) = check.enter {
+            let hint = format!("{failure}\n{}", text::PATH_RETRY);
+            self.confirm_input(draft, enter, &hint, fx);
         } else {
             self.note(failure, self.theme.warning(), fx);
         }
@@ -230,9 +231,9 @@ impl App {
     }
 
     /// Complete the user's separate Enter on the unchanged text.
-    fn resume_message(&mut self, draft: String, at: Instant, fx: &mut Vec<AppEffect>) {
+    fn resume_message(&mut self, draft: String, enter: (Instant, usize), fx: &mut Vec<AppEffect>) {
         if self.input.pace().came_fast() {
-            self.confirm_input(draft, at, text::MESSAGE_RETRY, fx);
+            self.confirm_input(draft, enter, text::MESSAGE_RETRY, fx);
         } else if let InputAction::Submit(message) = self.input.submit() {
             self.submit_noted(message, fx);
         }

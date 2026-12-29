@@ -19,7 +19,7 @@ use crate::text;
 pub use crate::text::REPL_PROMPT;
 
 mod screen;
-pub use screen::question;
+pub use screen::{Prompt, question};
 #[cfg(test)]
 mod tests;
 
@@ -125,16 +125,20 @@ impl Editor {
                 return Ok(Some(Input::Suspend));
             }
             KeyCode::Char(c) if ctrl && self.eof(c) => return Ok(Some(Input::End)),
-            KeyCode::Delete => {
+            KeyCode::Delete if !self.text.at_end() => {
                 self.text.delete_forward();
                 self.after_delete(at);
             }
-            KeyCode::Char('w' | 'W') if ctrl => {
+            KeyCode::Char('w' | 'W') if ctrl && self.text.cursor() > 0 => {
                 self.text.delete_space_word_back();
                 self.after_delete(at);
             }
-            KeyCode::Char('u' | 'U') if ctrl => self.clear(),
-            KeyCode::Backspace => {
+            KeyCode::Char('u' | 'U') if ctrl => {
+                let redraw = self.dirty || !self.text.is_empty();
+                self.clear();
+                self.dirty = redraw;
+            }
+            KeyCode::Backspace if self.text.cursor() > 0 => {
                 let erased = prompt.is_empty()
                     && !self.dirty
                     && self.text.at_end()
@@ -169,6 +173,7 @@ impl Editor {
     }
 
     fn navigate(&mut self, code: KeyCode, prompt: &str) {
+        let cursor = self.text.cursor();
         match code {
             KeyCode::Left => self.text.move_left(),
             KeyCode::Right => self.text.move_right(),
@@ -181,6 +186,7 @@ impl Editor {
                     self.history.newer()
                 };
                 let Some(field) = recalled else { return };
+                self.dirty |= self.text.text() != field.text();
                 self.text = field;
                 self.marked = !self.text.is_empty();
                 self.escape = false;
@@ -188,7 +194,7 @@ impl Editor {
             _ => return,
         }
         self.text.pace.break_run();
-        self.dirty = true;
+        self.dirty |= cursor != self.text.cursor();
     }
 
     fn changed(&mut self) {
@@ -272,7 +278,7 @@ impl Editor {
         if self.text.pace.needs_confirmation(text, command)
             && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
-            self.breaks += 1;
+            self.breaks += usize::from(self.text.at_end());
             writeln!(out, "{}\r", text::PASTE_RETRY)?;
             self.dirty = true;
             self.render(prompt, out)?;
@@ -355,7 +361,7 @@ fn echo() -> Box<dyn Write + Send> {
 pub async fn read(
     lines: &UnboundedSender<io::Result<Submission>>,
     interrupts: &UnboundedSender<()>,
-    mut prompts: tokio::sync::watch::Receiver<String>,
+    mut prompts: tokio::sync::watch::Receiver<Prompt>,
     suspend: fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = Reader::new();
@@ -367,10 +373,10 @@ pub async fn read(
         let prompt = prompts.borrow_and_update();
         if prompt.has_changed() {
             field.screen.reset();
-            field.dirty |= !prompt.is_empty() && !field.text.is_empty();
+            field.dirty |= !prompt.text.is_empty() && !field.text.is_empty();
         }
         while let Some(input) = pass.next_input(&mut None)? {
-            match field.handle(input, pass.context, &prompt, &mut out)? {
+            match field.handle(input, pass.context, &prompt.text, &mut out)? {
                 Some(Input::End) => return Ok(()),
                 Some(Input::Interrupt) => _ = interrupts.send(()),
                 Some(Input::Suspend) => {
@@ -387,8 +393,9 @@ pub async fn read(
                 None => {}
             }
         }
-        field.render(&prompt, &mut out)?;
+        field.render(&prompt.text, &mut out)?;
         out.flush()?;
+        prompt.record(&field.screen);
         if field.hint == Some(pass.at) {
             field.hint = Some(super::now());
         }
