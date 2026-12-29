@@ -74,6 +74,8 @@ fn exec_accepts_search_terms_and_project_paths() {
         "cd ~/naparnik && cargo build",
         "grep -rn naparnik .",
         "ls -la ~/naparnik",
+        "echo naparnik | python3 count.py",
+        "tmux has-session -t naparnik",
     ] {
         let sb = Sandbox::new();
         let server = MockServer::start();

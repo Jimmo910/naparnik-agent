@@ -14,6 +14,15 @@ pub(super) fn windows_command(line: &str) -> bool {
             .any(in_arguments)
 }
 
+pub(super) fn windows_env(args: &[Word]) -> bool {
+    cfg!(windows)
+        && args.iter().any(|w| {
+            w.quoted
+                && (w.raw.contains("\\\"") || w.raw.contains(['‘', '’', '“', '”']))
+                && in_arguments(&w.raw)
+        })
+}
+
 /// Only search operands that can supply a command, script or executable option.
 pub(super) fn argument_launch(name: &str, args: &[Word], bindings: &Bindings<'_>) -> bool {
     let option = |flags: &[&str]| {
@@ -29,7 +38,10 @@ pub(super) fn argument_launch(name: &str, args: &[Word], bindings: &Bindings<'_>
         })
     };
     match name {
-        "script" => option(&["-c", "--command"]),
+        "less" => args
+            .iter()
+            .any(|w| w.text.strip_prefix("+!").is_some_and(in_arguments)),
+        "sort" => option(&["--compress-program"]),
         "ruby" | "perl" | "node" | "nodejs" => option(&["-e", "--eval"]),
         _ if name.starts_with("python") => option(&["-c"]),
         "rg" => option(&["--pre"]),
@@ -52,9 +64,6 @@ pub(super) fn argument_launch(name: &str, args: &[Word], bindings: &Bindings<'_>
                 && args
                     .iter()
                     .any(|w| w.text.starts_with("alias.") && in_arguments(&w.text))
-        }
-        "where" | "%" | "foreach-object" | "where-object" => {
-            args.iter().any(|w| w.text.starts_with('{')) && launch_args(args, bindings)
         }
         "ionice" | "stdbuf" | "caffeinate" | "screen" | "systemd-run" | "flock" | "watch"
         | "chrt" | "taskset" | "trap" | "start-job" | "start-process" | "pkexec" | "setsid"
@@ -147,7 +156,7 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
         "ionice" => operands(args, "t", "cn", &["--class", "--classdata"]),
         "stdbuf" => operands(args, "", "ioe", &["--input", "--output", "--error"]),
         "builtin" | "coproc" => Some(args),
-        "screen" => operands(args, "dm", "S", &[]),
+        "screen" => screen(args),
         "flock" | "chrt" => operands(args, "", "", &[])?.get(1..),
         "taskset" => operands(args, "c", "", &[])?.get(1..),
         "caffeinate" => operands(args, "dimsu", "tw", &[]),
@@ -199,6 +208,21 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
     }
 }
 
+fn screen(mut args: &[Word]) -> Option<&[Word]> {
+    while let Some((flag, rest)) = args.split_first() {
+        match flag.text.as_str() {
+            "-r" | "-X" | "-ls" => return Some(&[]),
+            "--" => return Some(rest),
+            value if value.starts_with('-') => {
+                let separate = separate_value(&value[1..], "dm", "S")?;
+                args = rest.get(usize::from(separate)..)?;
+            }
+            _ => break,
+        }
+    }
+    Some(args)
+}
+
 /// Whether WSL executes a program directly, and the command after its own options.
 fn wsl(mut args: &[Word]) -> Option<(bool, &[Word])> {
     while let Some((word, rest)) = args.split_first() {
@@ -216,6 +240,14 @@ fn wsl(mut args: &[Word]) -> Option<(bool, &[Word])> {
 }
 
 fn start_process(mut args: &[Word]) -> Option<&[Word]> {
+    if args.iter().any(|w| {
+        w.text.split_once(':').is_some_and(|(flag, _)| {
+            flag.trim_start_matches(['-', '–', '—'])
+                .eq_ignore_ascii_case("filepath")
+        })
+    }) {
+        return None;
+    }
     if let Some(i) = args
         .iter()
         .position(|w| w.text.eq_ignore_ascii_case("-filepath"))
@@ -245,11 +277,40 @@ fn start_process(mut args: &[Word]) -> Option<&[Word]> {
 fn tmux(args: &[Word]) -> Option<&[Word]> {
     let (action, rest) = operands(args, "", "LSf", &[])?.split_first()?;
     match action.text.as_str() {
-        "new" | "new-session" | "neww" | "new-window" | "splitw" | "split-window" | "send-keys" => {
+        "has" | "has-session" | "capturep" | "capture-pane" | "attach" | "attach-session" => {
+            Some(&[])
+        }
+        "new" | "new-session" => operands(rest, "dAPD", "snctexyF", &[]),
+        "neww" | "new-window" | "splitw" | "split-window" | "send-keys" => {
             operands(rest, "d", "snctexyF", &[])
         }
         _ => None,
     }
+}
+
+/// The command is either the value of -c or follows the output file.
+fn script_command(args: &[Word]) -> Option<String> {
+    for (i, word) in args.iter().enumerate() {
+        let flag = word.text.as_str();
+        if let Some(line) = flag.strip_prefix("--command=") {
+            return Some(line.to_owned());
+        }
+        if flag == "--command" {
+            return Some(args.get(i + 1)?.raw.clone());
+        }
+        if !flag.starts_with('-') || flag == "--" {
+            break;
+        }
+        if let Some((_, value)) = flag.strip_prefix('-')?.split_once('c') {
+            return Some(if value.is_empty() {
+                args.get(i + 1)?.raw.clone()
+            } else {
+                value.to_owned()
+            });
+        }
+    }
+    let rest = operands(args, "adefpqr", "", &[])?;
+    Some(joined(rest.get(1..)?))
 }
 
 pub(super) fn script(
@@ -264,6 +325,7 @@ pub(super) fn script(
             operands(args, "", "", &[]).unwrap_or_else(|| after(args, 1))
         }
         "tmux" => tmux(args)?,
+        "script" => return Some(check(&script_command(args)?, depth + 1, bindings)),
         "watch" => operands(args, "bcdgptx", "n", &["--interval"])?,
         "trap" => args.get(..1)?,
         "ssh" => {
@@ -293,7 +355,10 @@ pub(super) fn script(
     let line = joined(script);
     Some(
         check(bindings.resolve(&line), depth + 1, bindings)
-            || (matches!(name, "cmd" | "pwsh" | "powershell") && launch_args(script, bindings)),
+            || (name == "cmd"
+                && line.split_whitespace().any(|word| {
+                    !super::is_naparnik(&super::normalize(word)) && in_arguments(word)
+                })),
     )
 }
 

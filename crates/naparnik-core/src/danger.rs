@@ -30,6 +30,7 @@ use std::fmt;
 use crate::text;
 
 mod launch;
+mod literal;
 use launch::Redirect;
 pub use launch::naparnik_launch;
 
@@ -814,7 +815,7 @@ enum Env<'a> {
 }
 
 fn env(args: &[Word], depth: usize) -> Parsed<Verdict> {
-    match launch::env_args(args) {
+    match literal::env_args(args) {
         Env::Words(words) => simple(words, depth),
         Env::Split(Some(line)) => reparse("env", &line.text, depth),
         Env::Split(None) => Verdict::of("env", None),

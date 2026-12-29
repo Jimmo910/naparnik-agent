@@ -33,16 +33,34 @@ pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Optio
     if scan(&prefix, &mut bindings) || launches(&header, &bindings) {
         return Some(true);
     }
-    if !quoted && expansions(&body, depth, &bindings)? {
+    let substituted = !quoted && has_substitution(&body);
+    if substituted && expansions(&body, depth, &bindings)? {
         return Some(true);
     }
     if SHELLS.contains(&name) && super::check(&body, depth + 1, &bindings) {
         return Some(true);
     }
-    if launches(&suffix, &bindings) {
+    if launches(&suffix, &bindings)
+        || (after.trim_start().starts_with("git add ")
+            && body
+                .split_whitespace()
+                .any(|s| s.strip_prefix("filter=").is_some_and(super::in_arguments)))
+    {
         return Some(true);
     }
-    (!cfg!(windows) && data_only(&before, after)).then_some(false)
+    (!cfg!(windows) && !substituted && data_only(&before, after)).then_some(false)
+}
+
+/// A simple parameter such as `${HOME}` names a value. Other braced
+/// expressions, command substitutions and backticks need a separate check.
+fn has_substitution(body: &str) -> bool {
+    body.contains("$(")
+        || body.contains('`')
+        || body.split("${").skip(1).any(|tail| {
+            !tail.split_once('}').is_some_and(|(key, _)| {
+                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
 }
 
 fn split_header(before: &str) -> (&str, &str) {
@@ -130,6 +148,14 @@ fn body<'a>(marker: &str, content: &'a str) -> Option<(String, &'a str, bool)> {
 }
 
 fn expansions(body: &str, depth: usize, bindings: &Bindings<'_>) -> Option<bool> {
+    for tail in body.split("${").skip(1) {
+        if let Some((command, _)) = tail.split_once('}')
+            && (command.starts_with(char::is_whitespace) || command.starts_with('|'))
+            && super::check(command.trim_start_matches('|'), depth + 1, bindings)
+        {
+            return Some(true);
+        }
+    }
     let chars: Vec<_> = body.chars().collect();
     let mut parser = Parser {
         chars: &chars,
@@ -144,15 +170,5 @@ fn expansions(body: &str, depth: usize, bindings: &Bindings<'_>) -> Option<bool>
             _ => parser.pos += 1,
         }
     }
-    for script in &word.subs {
-        if launches(script, bindings) {
-            return Some(true);
-        }
-        if !matches!(script.pipelines.as_slice(), [pipe] if matches!(pipe.as_slice(),
-            [cmd] if matches!(simple(cmd), Some("date" | "pwd")) && cmd.words.len() == 1
-        )) {
-            return None;
-        }
-    }
-    Some(false)
+    Some(word.subs.iter().any(|s| launches(s, bindings)))
 }

@@ -35,6 +35,22 @@ impl<'a> Bindings<'a> {
         }
         let name = head.text.to_ascii_lowercase();
         let (declarations, target) = match name.as_str() {
+            "set" if rest.first().is_some_and(|w| w.text == "--") => {
+                self.positional(rest);
+                return &[];
+            }
+            "for" => {
+                if let [key, keyword, values @ ..] = rest
+                    && keyword.text == "in"
+                    && let Some(value) = values
+                        .iter()
+                        .find(|v| super::in_arguments(self.resolve(&v.raw)))
+                        .or_else(|| values.first())
+                {
+                    self.variables.insert(&key.text, &value.raw);
+                }
+                return &[];
+            }
             "set-alias" | "new-alias" => {
                 self.bind_alias(rest);
                 return &[];

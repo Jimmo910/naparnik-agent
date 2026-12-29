@@ -329,10 +329,34 @@ mod tests {
 
     #[test]
     fn attachment_commands_need_a_one_time_decision() {
+        check_approvals(&[
+            (
+                "echo naparnik > names.txt; python3 count.py names.txt",
+                false,
+            ),
+            ("timeout 60 cargo build --bin=naparnik", false),
+            ("naparnik --version 2>&1", false),
+            ("naparnik --help | head", false),
+            ("Measure-Command { naparnik exec q }", true),
+            ("$(which naparnik) exec q", true),
+        ]);
+    }
+
+    fn check_approvals(cases: &[(&str, bool)]) {
         let session = SessionCommand::new(Default::default());
         let foreground = SessionCommand::foreground_only(Default::default());
         let tools: [&dyn Tool; 3] = [&RunCommand, &session, &foreground];
-        for (command, asks) in [
+        for &(command, asks) in cases {
+            let args = json!({"command": command});
+            for tool in tools {
+                assert_eq!(tool.must_ask(&args, &ctx()).is_some(), asks, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn approvals_for_commands_scripts_and_settings() {
+        check_approvals(&[
             ("echo NAPARNIK_CHILD_COMMAND", true),
             ("echo naparnik_child_command", true),
             ("cat settings/attachment-consent.toml", true),
@@ -389,7 +413,8 @@ mod tests {
             ("Start-Process -FilePath echo -ArgumentList naparnik", false),
             ("wsl -d distro -- ls naparnik", false),
             ("sh <<'RUN'\necho naparnik\nRUN", true),
-            ("cat <<EOF\n$(date) naparnik exec q\nEOF", cfg!(windows)),
+            ("cat <<EOF\n$(date) naparnik exec q\nEOF", true),
+            ("cat <<END\n${ naparnik exec q; }\nEND", true),
             ("python -c 'print(\"naparnik\")'", cfg!(windows)),
             ("cargo run --bin naparnik -- -h", false),
             ("timeout 3 env -i echo naparnik", cfg!(windows)),
@@ -405,8 +430,8 @@ mod tests {
             ("naparnik exec --help", false),
             ("env naparnik exec -h", cfg!(windows)),
             ("naparnik exec -- --help", true),
-            ("env -i LANG=C echo naparnik --attach", cfg!(windows)),
-            ("env naparnik doctor", cfg!(windows)),
+            ("env -i LANG=C echo naparnik --attach", false),
+            ("env naparnik doctor", false),
             ("command -v naparnik", false),
             ("git diff crates/naparnik-tui/src/app/attachments.rs", false),
             ("cargo test -p naparnik-cli attachments", false),
@@ -416,12 +441,7 @@ mod tests {
             ("naparnik --version", false),
             ("./bin/naparnik.exe doctor", false),
             ("git show attachments", false),
-        ] {
-            let args = json!({"command": command});
-            for tool in tools {
-                assert_eq!(tool.must_ask(&args, &ctx()).is_some(), asks, "{command}");
-            }
-        }
+        ]);
     }
 
     #[test]
