@@ -40,7 +40,8 @@ pub const VALUE_SESSION: &str = "СЕССИЯ";
 pub const VALUE_PARAMS: &str = "ключ=значение;...";
 pub const ARG_SKILL: &str = "Навык из .workmate, .agents или .claude (skills/<ID>/SKILL.md): его текст уходит перед задачей";
 pub const ARG_PARAMS: &str = "Значения ${имя} навыка: \"ключ=значение;ключ=значение\"";
-pub const ARG_PROMPT: &str = "Текст задачи; \"-\" - прочитать из stdin";
+pub const ARG_PROMPT: &str =
+    "Текст задачи или \"-\" для чтения из stdin. С --attach текст можно опустить";
 pub const VALUE_FILE: &str = "ФАЙЛ";
 pub const ARG_OUTPUT_SCHEMA: &str = "Ответ по JSON Schema из файла (подмножество, см. README). \
     В stdout идёт одна строка JSON, а с --json ответ приходит в поле structured события turn_completed. \

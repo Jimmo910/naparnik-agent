@@ -136,7 +136,10 @@ impl Workspace {
         let mut litter = Litter::default();
         let made = store.finish(&self.tree).await;
         let saved = made.and_then(|patch| {
-            let partial = *status != Status::Done;
+            let partial = !matches!(
+                status,
+                Status::Done | Status::NoFinalAnswer { early: false }
+            );
             let saved = if patch.files.is_empty() {
                 Saved::Empty
             } else {

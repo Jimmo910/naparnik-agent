@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::Notify;
 
-use super::{Client, read_response};
+use super::{Client, response};
 use crate::{ApiError, TimeoutKind, text};
 
 /// The server checks the declared size of the entire multipart body.
@@ -129,10 +129,11 @@ impl Client {
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::CONTENT_LENGTH, length)
                 .body(body);
+            let upload = response::Body::Ordinary.read(request);
             let response = active
-                .while_progressing(self.request_timeout, read_response(request))
+                .while_progressing(self.request_timeout, upload)
                 .await?;
-            let (status, delay, bytes) = response.map_err(|e| self.transport_error(&e))?;
+            let (status, delay, bytes) = response.map_err(|e| self.response_error(&e))?;
             retry_after = delay;
             if !status.is_success() {
                 return Err(self.http_error(status.as_u16(), &bytes));

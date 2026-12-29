@@ -326,7 +326,7 @@ impl Repl {
         }
         if input == "\x1b" {
             if self.session.handle.sending_attachments() {
-                let _ = self.session.handle.ops.send(Op::Interrupt);
+                let _ = self.send(Op::Interrupt);
             }
             return true;
         }

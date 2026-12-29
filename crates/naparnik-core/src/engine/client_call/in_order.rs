@@ -148,19 +148,24 @@ impl State {
                 started.record(&run.call_id);
                 Some(run.tool.run(std::mem::take(&mut run.args), &ctx).await)
             })
-            .await?;
-        let Some(output) = output else {
-            return Ok(false);
+            .await;
+        // The tool can have finished even if its after_tool hook was interrupted.
+        let outcome = match &output {
+            Ok(Some(done)) => Some(done.status),
+            Ok(None) => return Ok(false),
+            Err(_) => started.outcome_in_hook(&run.call_id),
         };
-        if let Some(edit) = &run.edit {
+        if let (Some(edit), Some(status)) = (&run.edit, outcome) {
             self.config.support.written(&edit.targets);
             // A competing write can itself cause an atomic edit to fail. A patch,
             // on the other hand, may have changed some of its files before failing.
-            if output.status == ToolOutcome::Ok || !edit.atomic {
-                self.note_after(&before, output.status).await;
+            if status == ToolOutcome::Ok || !edit.atomic {
+                self.note_after(&before, status).await;
             }
         }
-        self.finish_run(&run.call_id, output, stats);
+        if let Some(output) = output? {
+            self.finish_run(&run.call_id, output, stats);
+        }
         Ok(true)
     }
 

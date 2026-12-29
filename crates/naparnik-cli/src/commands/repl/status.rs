@@ -7,6 +7,7 @@ use naparnik_core::slash::{AGENTS_USAGE, AgentsCommand, STATUS_USAGE, View};
 use naparnik_tui::host::StatusSnapshot;
 
 use super::{Repl, now};
+use crate::commands::budget;
 use crate::status::StatusFacts;
 
 /// The columns to print in. Lines for a file or another program are not wrapped.
@@ -20,6 +21,15 @@ fn width() -> u16 {
 }
 
 impl Repl {
+    pub(super) async fn show_reset_time(&self, event: &Event) {
+        if let Event::Error { kind, message } = event
+            && budget::wants_reset_time(*kind, message)
+            && let Some(note) = budget::reset_note(&self.session.client).await
+        {
+            eprintln!("{note}");
+        }
+    }
+
     /// `None`: an unknown argument.
     pub(super) async fn status(&mut self, view: Option<View>) {
         let Some(view) = view else {

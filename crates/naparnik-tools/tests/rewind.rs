@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +15,7 @@ use naparnik_api::{
 };
 use naparnik_core::config::{PermissionMode, PermissionRules};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ResumeState};
+use naparnik_core::hooks::HookRunner;
 use naparnik_core::permissions::PermissionPolicy;
 use naparnik_core::protocol::{CallStatus, Event, Op, Risk};
 use naparnik_core::rewind::{Backups, Choice, FileState, Mark, Offer, Point, plan, points};
@@ -34,8 +37,14 @@ struct Session {
     turns: usize,
 }
 
-fn start(root: &Path, journal: &Path, script: &ScriptedBackend) -> EngineHandle {
+fn start(
+    root: &Path,
+    journal: &Path,
+    script: &ScriptedBackend,
+    hooks: Option<Arc<dyn HookRunner>>,
+) -> EngineHandle {
     let mut config = EngineConfig::new(root.to_owned(), root.to_owned());
+    config.hooks = hooks;
     config.preamble = PreambleSource::Text("ENV".into());
     config.backups = Some(Arc::new(Backups::beside(journal)));
     config.resume = ResumeState::from_journal(&read_journal(journal).unwrap());
@@ -51,6 +60,10 @@ fn start(root: &Path, journal: &Path, script: &ScriptedBackend) -> EngineHandle 
 
 impl Session {
     fn new() -> Self {
+        Self::with_hooks(None)
+    }
+
+    fn with_hooks(hooks: Option<Arc<dyn HookRunner>>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let root = base.join("project");
@@ -66,7 +79,7 @@ impl Session {
                 weekly: None,
             },
         }));
-        let engine = start(&root, &journal, &script);
+        let engine = start(&root, &journal, &script, hooks);
         Self {
             _tmp: tmp,
             root,
@@ -188,7 +201,7 @@ impl Session {
         if resumed {
             self.script.expect_get_conversation(Ok(()));
         }
-        self.engine = start(&self.root, &self.journal, &self.script);
+        self.engine = start(&self.root, &self.journal, &self.script, None);
         // As the front ends do: ops before it belong to the check of the conversation.
         self.until(|e| matches!(e, Event::SessionStarted { .. }))
             .await;
@@ -262,6 +275,34 @@ impl Tool for FakeCommand {
         std::fs::write(path, format!("my {text}")).unwrap();
         ToolOutput::ok("saved")
     }
+}
+
+#[tokio::test]
+async fn rewind_restores_a_write_when_its_after_tool_hook_was_interrupted() {
+    let mut s = Session::with_hooks(Some(Arc::new(common::AfterTool("write_file"))));
+    let calls = [("c1", "write_file", r#"{"path":"a.txt","content":"new"}"#)];
+    s.script
+        .expect_create("conv-1")
+        .expect_send(
+            SseBuilder::new()
+                .user_echo("u1", None)
+                .assistant_start("a1", "u1")
+                .assistant_final("a1", "u1", "", &calls, "tool_calls", None),
+        )
+        .expect_send(SseBuilder::new().tool_message("t1", "a1", "c1", "write_file", "ok", None));
+    s.engine
+        .ops
+        .send(Op::UserInput {
+            text: "write".into(),
+        })
+        .unwrap();
+    s.until(|e| matches!(e, Event::Notice { message } if message == common::WAITING))
+        .await;
+    s.engine.ops.send(Op::Interrupt).unwrap();
+    s.until(|e| matches!(e, Event::TurnInterrupted)).await;
+    assert_eq!(s.text("a.txt"), "new");
+    s.rewind("write", Choice::Files).await;
+    assert!(!s.file("a.txt").exists());
 }
 
 /// All calls come in one answer. Only the last may fail or be interrupted.

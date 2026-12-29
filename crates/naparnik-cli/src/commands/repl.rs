@@ -278,6 +278,8 @@ struct Repl {
     loops: naparnik_core::loops::Scheduler,
     signals: LineSignals,
     deliveries: naparnik_core::queue::Deliveries,
+    /// The interrupt can reach the engine after it has already sent the end event.
+    interrupting: bool,
     watch: background::Watch,
 }
 
@@ -396,6 +398,7 @@ pub(super) async fn run(
         eof: false,
         git: None,
         deliveries: naparnik_core::queue::Deliveries::default(),
+        interrupting: false,
     };
     let result = repl.run().await;
     repl.session.close().await;
@@ -428,7 +431,8 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
 }
 
 impl Repl {
-    fn send(&self, op: Op) -> anyhow::Result<()> {
+    fn send(&mut self, op: Op) -> anyhow::Result<()> {
+        self.interrupting |= matches!(op, Op::Interrupt);
         if self.session.handle.ops.send(op).is_err() {
             bail!(text::ENGINE_GONE);
         }
@@ -658,6 +662,8 @@ impl Repl {
         let mut progress = crate::attachments::Progress::default();
         loop {
             tokio::select! {
+                biased;
+                () = self.term.interrupts.next() => self.send(Op::Interrupt)?,
                 event = self.session.handle.events.recv() => {
                     let Some(event) = event else {
                         bail!(text::ENGINE_GONE);
@@ -669,18 +675,13 @@ impl Repl {
                     self.observe(&event);
                     self.renderer.event(&event)?;
                     self.file_event(&event, &mut progress).await?;
-                    self.queue_event(&event)?;
-                    if let Event::Error { kind, message } = &event
-                        && budget::wants_reset_time(*kind, message)
-                        && let Some(note) = budget::reset_note(&self.session.client).await
-                    {
-                        eprintln!("{note}");
-                    }
-                    if done(&event) {
+                    self.show_reset_time(&event).await;
+                    let done = done(&event);
+                    let event = self.queue_event(event, done)?;
+                    if done {
                         return Ok(event);
                     }
                 }
-                () = self.term.interrupts.next() => self.send(Op::Interrupt)?,
                 Some(line) = self.term.lines.recv(), if self.term.lines.drop_typeahead => {
                     self.typed_in_turn(&line)?;
                 }
