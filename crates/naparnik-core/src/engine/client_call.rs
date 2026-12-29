@@ -83,11 +83,14 @@ fn with_own_question(decision: PolicyDecision, why: Option<String>) -> PolicyDec
     }
 }
 
-fn escalation_reason(why: &str, notice: Option<&str>) -> String {
+fn escalation_reason(why: &str, decision: &PolicyDecision) -> String {
     let reason = text::unsandboxed_reason(why);
-    match notice {
-        Some(notice) => format!("{notice}\n{reason}"),
-        None => reason,
+    match decision {
+        PolicyDecision::Ask {
+            reason: Some(notice),
+            ..
+        } => format!("{notice}\n{reason}"),
+        _ => reason,
     }
 }
 
@@ -157,11 +160,11 @@ impl State {
         let decision = self.decide_call(name, risk, &summary, &paths);
         let own_question = tool.must_ask(&args, ctx);
         let must_ask = own_question.is_some();
-        let escalation = tool
-            .escalation(&args)
-            .map(|why| escalation_reason(&why, own_question.as_deref()));
         let decision = with_own_question(decision, own_question);
         let decision = self.with_vendor_lock(decision, &locked);
+        let escalation = tool
+            .escalation(&args)
+            .map(|why| escalation_reason(&why, &decision));
         let parent = self.agent_approval(&decision, risk);
         let unsandboxed = escalation.is_some();
         let asked = Asked {

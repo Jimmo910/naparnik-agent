@@ -228,6 +228,8 @@ fn an_unavailable_lock_suspends_saved_consent() {
     let other_session = consent_for(&dirs, "https://example.org", &key);
     assert!(other_session.is_granted().is_err());
     drop(held);
+    assert!(consent.status().unwrap().saved);
+    assert!(!consent.checked_grant(true).unwrap());
     assert!(!consent.is_granted().unwrap());
     consent.withdraw().unwrap();
     assert!(!other_session.is_granted().unwrap());

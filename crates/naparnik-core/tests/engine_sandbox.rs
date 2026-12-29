@@ -321,7 +321,8 @@ async fn an_ask_rule_still_asks_an_escalation_under_yolo() {
         matches!(
             events.last(),
             Some(Event::ApprovalRequested { kind: ApprovalKind::Unsandboxed, reason: Some(r), .. })
-                if r == REASON
+                if r.starts_with("нужно подтверждение по правилу run_command(npm *)")
+                    && r.ends_with(REASON)
         ),
         "{events:?}"
     );

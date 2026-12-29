@@ -66,13 +66,16 @@ impl Question {
             self.shown.set(None);
         }
         visible.push(actions);
-        visible.push(Line::from(if self.refused {
-            text::TEXT_REFUSED
+        visible.push(if self.refused {
+            Line::from(vec![
+                Span::raw(text::TEXT_REFUSED),
+                Span::raw(text::FILE_ARROWS),
+            ])
         } else if offset < self.last.get() {
-            text::FILE_MORE
+            Line::from(text::FILE_MORE)
         } else {
-            text::FILE_KEYS
-        }));
+            Line::from(text::FILE_KEYS)
+        });
         visible
     }
 
@@ -89,8 +92,9 @@ impl Question {
                     .is_some_and(|when| at.saturating_duration_since(when) >= ANSWER_DELAY) =>
             {
                 if key == KeyCode::Enter {
-                    return true;
+                    return !self.refused;
                 }
+                self.refused = false;
                 self.allow = key == KeyCode::Left;
             }
             _ => {}
@@ -125,7 +129,6 @@ impl App {
                 || (key.code == KeyCode::Enter && self.paste_guard.dialog_char.is_some());
             return;
         }
-        question.refused = false;
         if !cancel && (!key.modifiers.is_empty() || !question.key(key.code, at)) {
             return;
         }

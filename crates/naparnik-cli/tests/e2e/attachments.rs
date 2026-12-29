@@ -34,6 +34,7 @@ fn line_dialog_keeps_files_and_never_grants_consent_from_a_pipe() {
     assert!(!both.contains("private-folder"), "{both}");
     assert!(both.contains("Добавьте вопрос"), "{both}");
     assert!(both.contains("бессрочно"), "{both}");
+    assert!(both.contains("Черновик сохранён в этом диалоге."), "{both}");
     assert!(both.contains("Вложений нет"), "{both}");
     assert!(server.received().is_empty());
 }

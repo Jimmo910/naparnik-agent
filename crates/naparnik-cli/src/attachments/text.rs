@@ -34,6 +34,7 @@ pub(crate) const LIMITS: &str =
 pub(crate) const FORGOTTEN: &str =
     "Согласие отозвано. Перед следующей загрузкой программа спросит снова.";
 pub(crate) const CANCELLED: &str = "Загрузка отменена. Файлы остались в черновике.";
+pub(crate) const UPLOAD_CANCELLED: &str = "Загрузка отменена.";
 pub(crate) const DETACH: &str =
     "Укажите номер вложения в /detach N или уберите все командой /detach all.";
 pub(crate) const LIST: &str = "Введите /attachments или /attachments forget.";
@@ -47,6 +48,19 @@ pub(crate) const CLIPBOARD: &str = "Прикрепить картинку из �
 
 pub(crate) fn confirm(question: &str, code: &str) -> String {
     format!("{question}\nРазрешить — наберите {code}. Отмена — Enter > ")
+}
+
+pub(crate) const SEND_PATH: &str = "/text";
+
+pub(crate) fn path_choice(question: &str, code: &str) -> String {
+    format!(
+        "{question}\nЧтобы прикрепить файл, наберите {code}.\n\
+         Отправить путь как текст без вложений — {SEND_PATH}.\nОтмена — Enter > "
+    )
+}
+
+pub(crate) fn path_error(reason: &str) -> String {
+    format!("{reason} Чтобы выбрать файл, введите /attach.")
 }
 
 pub(crate) fn shot(n: usize) -> String {

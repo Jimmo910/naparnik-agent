@@ -774,6 +774,12 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         assert!(!fx.contains(&request(FileRequest::Answer(true))));
         press(&mut ui, KeyCode::Enter, now + ANSWER_DELAY);
         let fx = ui.handle(AppInput::Tick(now + ANSWER_DELAY * 2));
+        assert!(fx.is_empty());
+        assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
+        let later = now + ANSWER_DELAY * 3;
+        press(&mut ui, KeyCode::Right, later);
+        press(&mut ui, KeyCode::Enter, later + ANSWER_GAP);
+        let fx = ui.handle(AppInput::Tick(later + ANSWER_GAP * 2));
         assert!(fx.contains(&request(FileRequest::Answer(false))));
         let mut ui = app();
         reply(&mut ui, FileReply::Question(question.into()));
@@ -784,6 +790,11 @@ fn neither_question_takes_pasted_text_or_defaults_to_yes() {
         press(&mut ui, KeyCode::Char('y'), now);
         press(&mut ui, KeyCode::Enter, now);
         assert!(format!("{:?}", dialog_lines(&ui, 80, 20)).contains(text::TEXT_REFUSED));
+        let later = now + ANSWER_DELAY;
+        press(&mut ui, KeyCode::Left, later);
+        press(&mut ui, KeyCode::Enter, later + ANSWER_GAP);
+        let fx = ui.handle(AppInput::Tick(later + ANSWER_GAP * 2));
+        assert!(fx.contains(&request(FileRequest::Answer(true))));
     }
 }
 

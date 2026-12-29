@@ -135,7 +135,7 @@ impl Consent {
                 unavailable: None,
             });
         }
-        match self.checked_grant() {
+        match self.checked_grant(false) {
             Ok(saved) => Ok(Status {
                 saved,
                 unavailable: None,
@@ -154,15 +154,16 @@ impl Consent {
         {
             return Ok(false);
         }
-        Ok(self.checked_grant()? && !self.withdrawing.load(Ordering::Acquire))
+        self.checked_grant(true)
     }
 
-    fn checked_grant(&self) -> Result<bool, ConsentError> {
+    fn checked_grant(&self, for_upload: bool) -> Result<bool, ConsentError> {
         let dir = self.path.parent().ok_or(ConsentError::Io(FILE))?;
-        let _lock = lock(&dir.join(LOCK))?;
+        let _lock = update_lock(dir, true)?;
         // Withdrawal replaces the file through a temporary file in the same directory.
         let _staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(FILE, &e))?;
-        Ok(self.saved(true)?.grants.contains(&self.entry))
+        let saved = self.saved(true)?.grants.contains(&self.entry);
+        Ok(saved && (!for_upload || !self.withdrawing.load(Ordering::Acquire)))
     }
 
     pub fn question(&self, files: &[Arc<CheckedAttachment>]) -> Option<Question<'_>> {
