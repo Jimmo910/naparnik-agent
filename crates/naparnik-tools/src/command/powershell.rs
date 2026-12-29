@@ -2,34 +2,41 @@
 /// of `Invoke-WebRequest`): with stderr redirected, Windows PowerShell may write them there as
 /// CLIXML (`#< CLIXML <Objs …>`), which would reach the screen and the model. Then PowerShell's
 /// own output in UTF-8 (native programs keep their code page; see `output::decode`); that part
-/// fails quietly where there is no console. A pipeline resolves its commands before
-/// running them. Save the code and most recent error at lookup, leaving both intact.
+/// fails quietly where there is no console.
 #[cfg(any(windows, test))]
 const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
      try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-     $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n\
-     $global:__naparnikCmdlet = $false\n\
-     try {\n\
-         if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {\n\
-             $ExecutionContext.InvokeCommand.PostCommandLookupAction = {\n\
-                 param($sender, $lookup)\n\
-                 $global:__naparnikCode = $global:LASTEXITCODE\n\
-                 $global:__naparnikError = $global:Error[0]\n\
-                 $global:__naparnikCmdlet = $lookup.Command.CommandType -in 'Cmdlet','Alias'\n\
-             }\n\
-         }\n\
-     } catch {}\n";
+     $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n";
 
-/// After the model's command: `-Command` turns a failing last statement into exit code 1, also
-/// when a program or script set a more specific code. Discard a stale code only
-/// for a cmdlet with a new error and an unchanged code. Without the lookup hook,
-/// or when a program fed a successful cmdlet, keep the program's code.
+/// A failed cmdlet does not reset the code of an earlier program. Check the
+/// reported command position against the last pipeline in the single -Command
+/// argument. The final statement is this epilogue, so the user's is at -2.
+/// If the source is unavailable, keep the native or script exit code.
 #[cfg(any(windows, test))]
-const POWERSHELL_EPILOGUE: &str = "\nif (-not $?) {\n\
-     if (-not $LASTEXITCODE) { exit 1 }\n\
-     if ($global:__naparnikCmdlet -and $LASTEXITCODE -eq $global:__naparnikCode -and \
-         $global:Error[0] -ne $global:__naparnikError) { exit 1 }\n\
-     exit $LASTEXITCODE\n}\n";
+const POWERSHELL_EPILOGUE: &str = "
+if (-not $?) {
+    if (-not $LASTEXITCODE) { exit 1 }
+    try {
+        if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {
+            $source = [Environment]::GetCommandLineArgs()[-1]
+            $failure = $Error[0].InvocationInfo
+            if ($failure -and !$failure.ScriptName -and $failure.MyCommand.CommandType -eq 'Cmdlet') {
+                $tokens = $null
+                $issues = $null
+                $ast = [System.Management.Automation.Language.Parser]::ParseInput(
+                    $source, [ref]$tokens, [ref]$issues)
+                $last = $ast.EndBlock.Statements[-2]
+                foreach ($element in $last.PipelineElements) {
+                    $pos = $element.Extent
+                    if ($failure.ScriptLineNumber -eq $pos.StartLineNumber -and
+                        $failure.OffsetInLine -eq $pos.StartColumnNumber) { exit 1 }
+                }
+            }
+        }
+    } catch {}
+    exit $LASTEXITCODE
+}
+";
 
 /// The arguments of `powershell` for a model command: no profile, no prompts, plain text on the
 /// redirected streams, and the script (prelude, command, epilogue) as `-Command`.
@@ -64,13 +71,13 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn unavailable_lookup_still_passes_the_program_exit_code() {
+    fn unavailable_source_still_passes_the_program_exit_code() {
         let mut args = powershell_args("cmd.exe /c exit 7");
         args[5] = args[5].replace(
-            "$ExecutionContext.InvokeCommand.PostCommandLookupAction = {",
-            "throw 'lookup unavailable'; $unused = {",
+            "$source = [Environment]::GetCommandLineArgs()[-1]",
+            "throw 'source unavailable'",
         );
-        assert!(args[5].contains("throw 'lookup unavailable'"));
+        assert!(args[5].contains("throw 'source unavailable'"));
         let output = std::process::Command::new("powershell")
             .args(args)
             .output()
@@ -111,7 +118,8 @@ mod tests {
             script.contains("}\ngit status; dir \"C:\\Program Files\\\"\nif (-not $?)"),
             "{script}"
         );
-        assert!(script.contains("PostCommandLookupAction"), "{script}");
+        assert!(!script.contains("PostCommandLookupAction"), "{script}");
+        assert!(script.contains("Parser]::ParseInput"), "{script}");
         assert!(script.ends_with(POWERSHELL_EPILOGUE), "{script}");
         assert_eq!(
             *script,
