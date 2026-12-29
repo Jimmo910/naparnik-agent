@@ -50,6 +50,9 @@ pub struct Cli {
     #[arg(skip)]
     pub(crate) child_command: bool,
 
+    #[arg(skip)]
+    pub(crate) marker_warning: Arc<naparnik_core::sandbox::MarkerWarning>,
+
     // The key from the pipe of the restart (`keypipe.rs`); not an argument.
     #[arg(skip)]
     pub piped_key: crate::keypipe::PipedKey,

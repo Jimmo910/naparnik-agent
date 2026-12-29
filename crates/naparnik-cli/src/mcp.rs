@@ -8,13 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use naparnik_core::config::{McpServerConfig, McpSource, McpTransport, SystemEnv};
-use naparnik_core::permissions::PermissionPolicy;
+use naparnik_core::engine::EngineHandle;
 use naparnik_core::sandbox::CommandSandbox;
 use naparnik_core::workmate::Catalog;
 use naparnik_mcp::{
     DEFINITIONS_WARN_CHARS, McpManager, McpServerState, McpServerStatus, McpStartOptions,
 };
-use tokio::sync::watch;
 
 use crate::context::Context;
 use crate::errors::EXIT_OK;
@@ -132,6 +131,7 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     };
     let waited_for = Arc::clone(&sandbox);
     let options = start_options(ctx, sandbox);
+    let mark = marker(ctx);
     async move {
         let start = async {
             let mut manager =
@@ -149,8 +149,18 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     }
 }
 
-fn mark() -> Box<dyn Send + Sync> {
-    Box::new(naparnik_tools::command::Activity::start())
+fn marker(ctx: &Context) -> impl Fn() -> Box<dyn Send + Sync> + use<> {
+    let report = marker_reporter(ctx);
+    move || {
+        Box::new(naparnik_tools::command::Activity::with_report(
+            report.clone(),
+        ))
+    }
+}
+
+fn marker_reporter(ctx: &Context) -> impl Fn() + Clone + use<> {
+    let warning = Arc::clone(&ctx.marker_warning);
+    move || crate::ancestry::report(&warning)
 }
 
 fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions {
@@ -190,9 +200,10 @@ async fn told_when_slow<T>(
     start.await
 }
 
-/// Keeps the roots of the MCP servers as the session's policy has its added directories
-/// (`--add-dir`, `/add-dir`), until the session ends.
-pub fn follow_roots(manager: &Arc<McpManager>, mut policy: watch::Receiver<PermissionPolicy>) {
+/// Route marker warnings to this session and keep MCP roots in sync with its policy.
+pub fn follow_session(manager: &Arc<McpManager>, ctx: &Context, handle: &EngineHandle) {
+    ctx.marker_warning.session(&handle.tool_events);
+    let mut policy = handle.policy.clone();
     let manager = Arc::downgrade(manager);
     tokio::spawn(async move {
         loop {
@@ -315,6 +326,22 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_server_restart_reports_to_the_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(dir.path(), "https://example.org", "test-only").unwrap();
+        let report = marker_reporter(&ctx);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        ctx.marker_warning.session(&tx);
+        report();
+        report();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(naparnik_core::protocol::Event::Warning { .. })
+        ));
+        assert!(events.try_recv().is_err());
+    }
 
     fn server(
         name: &str,

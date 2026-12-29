@@ -25,7 +25,6 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use naparnik_core::background::Job;
-#[cfg(windows)]
 use naparnik_core::tool::ToolContext;
 use naparnik_core::winpath::resolve_windows_command;
 #[cfg(unix)]
@@ -91,6 +90,7 @@ pub(crate) struct Request<'a> {
     pub(crate) session_dir: Option<&'a Path>,
     /// The timeout does not apply while this is in the background.
     pub(crate) job: Option<&'a Job>,
+    pub(crate) context: Option<&'a ToolContext>,
     /// Continue watching a wrapped command if its children outlive the deadline.
     #[cfg(windows)]
     pub(crate) watch: Option<&'a ToolContext>,
@@ -247,7 +247,7 @@ pub(crate) async fn run(
         });
     }
     let (reader, writer) = io::pipe().map_err(RunError::Pipe)?;
-    let activity = Activity::start();
+    let activity = req.context.map_or_else(Activity::start, Activity::command);
     let child = match req.program {
         Program::Shell(command) => spawn_shell(command, &req, &writer)?,
         Program::Argv(argv) => spawn_argv(argv, &req, &writer)?,
@@ -626,6 +626,7 @@ mod tests {
             launcher_env: &[],
             session_dir: None,
             job: None,
+            context: None,
             #[cfg(windows)]
             watch: None,
             streams: None,
@@ -831,6 +832,7 @@ mod tests {
                     launcher_env: &[],
                     session_dir: None,
                     job: None,
+                    context: None,
                     streams: None,
                 };
                 let finished = run(req, &CancellationToken::new(), &mut |_| {})

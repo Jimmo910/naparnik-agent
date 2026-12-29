@@ -41,6 +41,7 @@ impl Choice {
 pub enum ConsentError {
     WrongKey,
     Locked,
+    WithdrawalLocked,
     Damaged,
     Access(&'static str),
     NotPrivate(&'static str),
@@ -281,12 +282,18 @@ fn load(path: &Path, for_update: bool) -> Result<Saved, ConsentError> {
     toml::from_str(&raw).map_err(|_| ConsentError::Damaged)
 }
 
-fn update_lock(dir: &Path, grant: bool) -> Result<File, ConsentError> {
-    match lock(&dir.join(LOCK)) {
-        // Only withdrawals use the alternate lock. Never compete with a live writer.
-        Err(ConsentError::Locked) => Err(ConsentError::Locked),
-        Err(_) if !grant => lock_file(&dir.join(RECOVERY), RECOVERY),
-        result => result,
+/// Acquire in a fixed order. Reads and grants hold both locks. A withdrawal
+/// holds at least one and waits for each busy file.
+fn update_lock(dir: &Path, require_both: bool) -> Result<(File, Option<File>), ConsentError> {
+    let primary = match lock(&dir.join(LOCK)) {
+        Ok(file) => file,
+        Err(error) if require_both || error == ConsentError::Locked => return Err(error),
+        Err(_) => return Ok((lock_file(&dir.join(RECOVERY), RECOVERY)?, None)),
+    };
+    match lock_file(&dir.join(RECOVERY), RECOVERY) {
+        Ok(file) => Ok((primary, Some(file))),
+        Err(error) if require_both || error == ConsentError::WithdrawalLocked => Err(error),
+        Err(_) => Ok((primary, None)),
     }
 }
 
@@ -311,7 +318,11 @@ fn lock_file(path: &Path, name: &'static str) -> Result<File, ConsentError> {
             Err(TryLockError::Error(e)) => return Err(store_error(name, &e)),
         }
     }
-    Err(ConsentError::Locked)
+    Err(if name == RECOVERY {
+        ConsentError::WithdrawalLocked
+    } else {
+        ConsentError::Locked
+    })
 }
 
 fn persist(dir: &Path, path: &Path, body: &str) -> io::Result<()> {

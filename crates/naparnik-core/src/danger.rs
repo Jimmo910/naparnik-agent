@@ -30,6 +30,8 @@ use std::fmt;
 use crate::text;
 
 mod launch;
+mod literal;
+use launch::Redirect;
 pub use launch::naparnik_launch;
 
 /// Nesting levels of substitutions, subshells and re-parsed scripts (`sh -c`, `eval`) that are
@@ -238,6 +240,8 @@ type Parsed<T> = Result<T, Uncertain>;
 /// One word: the text as the shell passes it, and the substitutions inside it.
 #[derive(Debug, Default)]
 struct Word {
+    /// Original spelling, including quotes around values and block delimiters.
+    source: String,
     /// Quotes removed, backslash escapes applied (POSIX).
     text: String,
     /// Quotes removed, backslashes kept (a Windows path: `C:\tools\rm.exe`).
@@ -250,6 +254,7 @@ struct Word {
 #[derive(Debug, Default)]
 struct Command {
     words: Vec<Word>,
+    redirects: Vec<(Redirect, String)>,
     /// Subshells `( … )` and substitutions in redirection targets.
     nested: Vec<Script>,
 }
@@ -340,7 +345,7 @@ impl Parser<'_> {
                     if self.peek() == Some('>') {
                         self.pos += 1;
                     }
-                    self.redirect_target(&mut command, depth)?;
+                    self.redirect_target(&mut command, depth, Redirect::Write)?;
                 }
                 '&' => {
                     self.pos += if self.peek_at(1) == Some('&') { 2 } else { 1 };
@@ -384,18 +389,16 @@ impl Parser<'_> {
                         });
                         continue;
                     }
-                    if c == '<' && self.peek_at(1) == Some('<') {
+                    let kind = Redirect::kind(c, self.peek_at(1));
+                    if kind == Redirect::Here {
                         if self.peek_at(2) != Some('<') {
                             // A here-document: its body is not parsed.
                             return Err(Uncertain);
                         }
                         self.pos += 3;
                     } else {
-                        let descriptor = word_end == Some(self.pos)
-                            && command.words.last().is_some_and(|w| {
-                                !w.text.is_empty() && w.text.chars().all(|d| d.is_ascii_digit())
-                            });
-                        if descriptor {
+                        let last = command.words.last();
+                        if word_end == Some(self.pos) && last.is_some_and(descriptor) {
                             command.words.pop();
                         }
                         self.pos += 1;
@@ -403,7 +406,7 @@ impl Parser<'_> {
                             self.pos += 1;
                         }
                     }
-                    self.redirect_target(&mut command, depth)?;
+                    self.redirect_target(&mut command, depth, kind)?;
                 }
                 _ => {
                     let word = self.word(depth)?;
@@ -417,22 +420,22 @@ impl Parser<'_> {
     }
 
     /// The file of a redirection: not a word of the command, but its substitutions run.
-    fn redirect_target(&mut self, command: &mut Command, depth: usize) -> Parsed<()> {
+    fn redirect_target(&mut self, cmd: &mut Command, depth: usize, kind: Redirect) -> Parsed<()> {
         while matches!(self.peek(), Some(' ' | '\t')) {
             self.pos += 1;
         }
-        match self.peek() {
-            Some(c) if !ends_word(c) => {
-                let target = self.word(depth)?;
-                command.nested.extend(target.subs);
-                Ok(())
-            }
-            _ => Err(Uncertain),
+        if self.peek().is_none_or(ends_word) {
+            return Err(Uncertain);
         }
+        let target = self.word(depth)?;
+        cmd.nested.extend(target.subs);
+        cmd.redirects.push((kind, target.text));
+        Ok(())
     }
 
     fn word(&mut self, depth: usize) -> Parsed<Word> {
         let mut word = Word::default();
+        let start = self.pos;
         while let Some(c) = self.peek() {
             match c {
                 c if ends_word(c) => break,
@@ -475,6 +478,7 @@ impl Parser<'_> {
                 }
             }
         }
+        word.source = self.chars[start..self.pos].iter().collect();
         Ok(word)
     }
 
@@ -559,6 +563,10 @@ impl Parser<'_> {
         word.raw.push_str(&source);
         Ok(())
     }
+}
+
+fn descriptor(word: &Word) -> bool {
+    !word.text.is_empty() && word.text.bytes().all(|d| d.is_ascii_digit())
 }
 
 // ---------------------------------------------------------------- analysis
@@ -808,7 +816,7 @@ enum Env<'a> {
 }
 
 fn env(args: &[Word], depth: usize) -> Parsed<Verdict> {
-    match launch::env_args(args) {
+    match literal::env_args(args) {
         Env::Words(words) => simple(words, depth),
         Env::Split(Some(line)) => reparse("env", &line.text, depth),
         Env::Split(None) => Verdict::of("env", None),

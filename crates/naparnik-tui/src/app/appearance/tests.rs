@@ -85,8 +85,10 @@ fn a_line_ending_in_text_keeps_the_theme_preview_open() {
     at += Duration::from_millis(40);
     assert!(app.handle(AppInput::Key(enter, at)).is_empty());
     assert!(text(&screen(&app)).contains("Тема оформления"));
+    assert!(text(&screen(&app)).contains(crate::text::LIST_RETRY));
     let fx = press(&mut app, KeyCode::Enter, &mut at);
     assert_eq!(saved(&fx), Some(ThemeName::Light));
+    assert!(!text(&screen(&app)).contains(crate::text::LIST_RETRY));
 }
 
 #[test]

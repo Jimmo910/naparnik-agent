@@ -14,6 +14,8 @@ use crate::context::Context;
 pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
     let key = ctx.dirs.default_key_file();
     let mut protected = vec![ctx.dirs.config.clone()];
+    #[cfg(target_os = "macos")]
+    protected.extend(naparnik_tools::command::Activity::directory());
     if let Ok((target, staging)) = key_file_paths(&key) {
         protected.push(target.with_added_extension("naparnik-lock"));
         if target != key {
@@ -54,10 +56,9 @@ pub(crate) fn command_sandbox(
     }
     // Last: a closed place is not shown.
     shown.into_iter().for_each(|dir| policy.show_dir(dir));
-    Arc::new(naparnik_tools::command::command_sandbox(
-        settings.mode,
-        policy,
-    ))
+    let mut sandbox = naparnik_tools::command::command_sandbox(settings.mode, policy);
+    sandbox.marker_warning = Arc::clone(&ctx.marker_warning);
+    Arc::new(sandbox)
 }
 
 /// For work in a copy of the repository `original` (its top): it is read-only, also inside the
@@ -132,6 +133,25 @@ pub(crate) fn sandbox_policy(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_includes_the_private_command_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(root.path(), "https://example.org", "test-only").unwrap();
+        let protected = protected_files(&ctx);
+        let policy = sandbox_policy(
+            &ctx.dirs,
+            &ctx.config.settings.sandbox,
+            &protected,
+            &ctx.cwd,
+        );
+        assert!(
+            policy
+                .read_deny
+                .contains(&naparnik_tools::command::Activity::directory().unwrap())
+        );
+    }
+
     use super::*;
     use naparnik_core::permissions::PolicyDecision;
     use naparnik_core::protocol::Risk;

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CommandSandbox, SandboxError, SandboxNotice, SandboxPolicy, bwrap};
+use super::{CommandSandbox, SandboxError, SandboxNotice, SandboxPolicy, bwrap, windows};
 use crate::model_text;
 
 impl SandboxError {
@@ -52,6 +52,40 @@ fn is_hidden(policy: &SandboxPolicy, real: &Path) -> bool {
 }
 
 impl CommandSandbox {
+    /// The refusal a trial start of the session left behind: it did not end in time, or bwrap does
+    /// not start with its view or its socket filter, or has no filter for this processor. A
+    /// [`Self::writes_only`] sandbox has no such start, and its preflight walks the project.
+    fn trial_refusal(&self) -> Option<SandboxError> {
+        if self.writes_only() {
+            return None;
+        }
+        let err = self.backend.preflight(&self.policy()).err()?;
+        let trial = matches!(
+            err,
+            SandboxError::StartHangs(_)
+                | SandboxError::ViewFails(_)
+                | SandboxError::SocketFilterFails(_)
+                | SandboxError::NoSocketFilter(_)
+        );
+        trial.then_some(err)
+    }
+
+    /// Warnings for the start of a session: the `writable` directories that are not opened
+    /// ([`SandboxPolicy::led_out`]), the backend's own ([`SandboxBackend::start_warning`]) and a
+    /// trial start that left every command refused.
+    pub fn start_warnings(&self) -> Vec<String> {
+        if !self.is_active() {
+            return Vec::new();
+        }
+        let (policy, trial) = (self.policy(), self.trial_refusal());
+        let led_out = policy.led_out.iter();
+        led_out
+            .map(|(path, target)| windows::led_out(path, target))
+            .chain(self.backend.start_warning())
+            .chain(trial.as_ref().map(SandboxError::refuses_line))
+            .collect()
+    }
+
     /// Commands can read `path` (resolved) as the program does: they run without the sandbox, or
     /// it shows the path and hides neither it nor anything below it. Secret names are not looked
     /// at: the path guard refuses them.

@@ -21,6 +21,25 @@ pub(crate) fn check_finished(head: &str) -> String {
 
 pub(crate) const CHECK_SPAWN_FAILED: &str = "exit code: нет - не удалось запустить проверку";
 
+pub(crate) fn command_marker() -> String {
+    let message = "Напарник не смог поставить или проверить метку процесса. \
+        Дочерним командам нельзя загружать вложения. Напарник распознаёт их по метке в окружении. \
+        Если вы не прикрепляете файлы, ничего делать не нужно. \
+        Если прикрепляете, включите песочницу и проверяйте запросы на запуск команд.";
+    #[cfg(target_os = "macos")]
+    {
+        let uid = rustix::process::geteuid().as_raw();
+        format!(
+            "{message} Для работы с вложениями также проверьте, что каталог /private/var/tmp/naparnik-{uid} \
+             принадлежит вам и права на него есть только у вас (0700)."
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        message.to_owned()
+    }
+}
+
 /// First line when a check's timeout fired.
 pub(crate) fn check_timed_out_line(secs: u64) -> String {
     format!(
@@ -131,7 +150,7 @@ pub(crate) const CHILDREN_RUNNING: &str = "Время ожидания исте�
 // ---- Background commands ------------------------------------------------------------------------
 
 pub(crate) const ATTACHMENT_COMMAND: &str =
-    "Команда запускает Напарник или затрагивает настройки вложений. Проверьте её.";
+    "Команда может запустить Напарник или затрагивает настройки вложений. Проверьте её.";
 
 /// In the question about a command.
 pub(crate) const RUNS_IN_BACKGROUND: &str =

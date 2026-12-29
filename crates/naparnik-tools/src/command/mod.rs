@@ -329,10 +329,46 @@ mod tests {
 
     #[test]
     fn attachment_commands_need_a_one_time_decision() {
+        check_approvals(&[
+            (
+                "cp target/release/naparnik ~/.local/bin/naparnik && ~/.local/bin/naparnik --version",
+                false,
+            ),
+            ("cp naparnik np && ./np --help", false),
+            ("cp naparnik np && ./np acp", true),
+            ("tmux kill-session -t naparnik", false),
+            ("tmux split-window -h -t naparnik", false),
+            ("screen -S naparnik -p 0 -X stuff 'ls'", false),
+            ("tmux new -s x 'naparnik acp'", true),
+            ("naparnik doctor --help", false),
+            ("Measure-Command { naparnik exec q; echo done }", true),
+            (
+                "echo naparnik > names.txt; python3 count.py names.txt",
+                false,
+            ),
+            ("timeout 60 cargo build --bin=naparnik", false),
+            ("naparnik --version 2>&1", false),
+            ("naparnik --help | head", false),
+            ("Measure-Command { naparnik exec q }", true),
+            ("$(which naparnik) exec q", true),
+        ]);
+    }
+
+    fn check_approvals(cases: &[(&str, bool)]) {
         let session = SessionCommand::new(Default::default());
         let foreground = SessionCommand::foreground_only(Default::default());
         let tools: [&dyn Tool; 3] = [&RunCommand, &session, &foreground];
-        for (command, asks) in [
+        for &(command, asks) in cases {
+            let args = json!({"command": command});
+            for tool in tools {
+                assert_eq!(tool.must_ask(&args, &ctx()).is_some(), asks, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn approvals_for_commands_scripts_and_settings() {
+        check_approvals(&[
             ("echo NAPARNIK_CHILD_COMMAND", true),
             ("echo naparnik_child_command", true),
             ("cat settings/attachment-consent.toml", true),
@@ -347,9 +383,75 @@ mod tests {
             ("sh -c 'naparnik --no-tui'", true),
             ("env -i command ./bin/naparnik acp", true),
             ("env -S 'naparnik acp'", true),
+            (r#"env -S"naparnik acp""#, true),
+            ("env --split-string='naparnik acp'", true),
+            ("setsid -f pkexec --user demo naparnik acp", true),
+            ("N=naparnik; $N acp", true),
+            ("CMD='naparnik exec q'; sh -c \"$CMD\"", true),
+            ("tool=./bin/naparnik; \"${tool}\" exec q", true),
+            ("alias agent=naparnik; agent exec q", true),
+            ("cargo run -p naparnik-cli -- exec q", true),
+            ("schtasks /Create /TN check /TR 'naparnik exec q'", true),
+            ("$r = naparnik exec q", true),
+            ("$r=naparnik exec q", true),
+            ("$app = 'naparnik'; & $app acp", true),
+            ("iex 'naparnik exec q'", true),
+            ("Invoke-Expression -Command 'naparnik acp'", true),
+            ("Start-Job { naparnik acp }", true),
+            ("tmux new-session -d 'naparnik exec q'", true),
+            (
+                "python -c 'import os; os.system(\"naparnik exec q\")'",
+                true,
+            ),
+            ("node -e 'child.execSync(\"naparnik acp\")'", true),
+            ("sh <<'RUN'\nnaparnik acp\nRUN", true),
+            ("cat <<END\n$(naparnik acp)\nEND", true),
+            ("cat <<EOF\nnotes\nEOF\nnaparnik exec q", true),
             ("pwsh -Command 'naparnik acp'", true),
             ("find . -exec naparnik exec q +", true),
+            (
+                "find . -exec cp naparnik bin \\; -exec naparnik acp +",
+                true,
+            ),
             ("find . -name naparnik", false),
+            (
+                "cat > notes.md <<EOF\nrun naparnik exec q\nEOF",
+                cfg!(windows),
+            ),
+            ("cat <<-'END'\n\t$(naparnik exec q)\n\tEND", cfg!(windows)),
+            ("cd ~/naparnik && python - <<EOF\nprint(1)\nEOF", true),
+            ("sudo cp target/release/naparnik /usr/local/bin", false),
+            ("time ls naparnik", false),
+            ("Start-Process -FilePath echo -ArgumentList naparnik", false),
+            ("wsl -d distro -- ls naparnik", false),
+            ("sh <<'RUN'\necho naparnik\nRUN", true),
+            ("cat <<EOF\n$(date) naparnik exec q\nEOF", true),
+            ("cat <<END\n${ naparnik exec q; }\nEND", true),
+            ("python -c 'print(\"naparnik\")'", cfg!(windows)),
+            ("cargo run --bin naparnik -- -h", false),
+            ("timeout 3 env -i echo naparnik", cfg!(windows)),
+            ("find . -exec echo naparnik +", false),
+            ("xargs -n 1 echo naparnik", false),
+            ("N=naparnik; echo $N", false),
+            ("echo naparnik | wc", false),
+            ("cd ~/naparnik && cargo build", false),
+            ("grep -rn naparnik .", false),
+            ("ls -la ~/naparnik", false),
+            ("naparnik -h", false),
+            ("naparnik -V", false),
+            ("naparnik exec --help", false),
+            ("naparnik --help > help.txt", false),
+            ("naparnik exec --help > help.txt", true),
+            ("naparnik exec 2>&1-- --help", true),
+            ("naparnik exec > 'log'-- --help", true),
+            ("naparnik -h | HEAD", true),
+            ("naparnik -h | Select-Object -First 1", false),
+            ("env naparnik exec -h", true),
+            ("naparnik exec \r--help", true),
+            ("cd PATH && naparnik exec --help", false),
+            ("naparnik exec --help | busybox sh", true),
+            ("script log -q -c 'naparnik exec q'", true),
+            ("naparnik exec -- --help", true),
             ("env -i LANG=C echo naparnik --attach", false),
             ("env naparnik doctor", false),
             ("command -v naparnik", false),
@@ -361,12 +463,15 @@ mod tests {
             ("naparnik --version", false),
             ("./bin/naparnik.exe doctor", false),
             ("git show attachments", false),
-        ] {
-            let args = json!({"command": command});
-            for tool in tools {
-                assert_eq!(tool.must_ask(&args, &ctx()).is_some(), asks, "{command}");
-            }
-        }
+        ]);
+    }
+
+    #[test]
+    fn the_question_covers_a_name_in_a_longer_command() {
+        let args = json!({"command": "cd ~/naparnik && naparnik acp"});
+        let message = RunCommand.must_ask(&args, &ctx()).unwrap();
+        assert!(message.contains("может запустить"));
+        assert!(message.contains("настройки вложений"));
     }
 
     #[test]

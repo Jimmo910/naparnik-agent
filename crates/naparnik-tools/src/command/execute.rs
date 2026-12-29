@@ -144,6 +144,7 @@ async fn drive(
         launcher_env: launch.launcher_env(),
         session_dir: launch.session_dir(),
         job: Some(&job),
+        context: Some(&ctx),
         #[cfg(windows)]
         watch: launch.is_sandboxed().then_some(&ctx),
         streams: None,
