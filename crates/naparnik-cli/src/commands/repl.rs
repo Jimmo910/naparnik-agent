@@ -41,7 +41,6 @@ use crate::commands::budget;
 use crate::context::Context;
 use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error};
 use crate::history;
-use crate::render::Renderer;
 use crate::retention::Retention;
 use crate::session::{self, Session, Setup, Source};
 use crate::signals::Interrupts;
@@ -206,7 +205,7 @@ impl Terminal {
             () = self.interrupts.next() => Read::Interrupted,
             () = loops::sleep_until(due) => Read::Due,
         };
-        self.lines.set_prompt(text::REPL_PROMPT);
+        self.lines.set_prompt("");
         Ok(read)
     }
 
@@ -264,7 +263,7 @@ struct Repl {
     session: Session,
     retention: Retention,
     term: Terminal,
-    renderer: Renderer<std::io::Stdout, std::io::Stderr>,
+    renderer: typed::LineRenderer,
     mode: PermissionMode,
     /// The server conversation of the session, as the engine reported it.
     conversation: Option<String>,
@@ -384,10 +383,12 @@ pub(super) async fn run(
         setup,
         session,
         retention,
-        term,
-        renderer: Renderer::new(std::io::stdout(), std::io::stderr())
+        renderer: term
+            .lines
+            .renderer()
             .with_dim(std::io::stderr().is_terminal())
             .with_confirmations(confirmations),
+        term,
         mode,
         conversation: None,
         status: None,
@@ -409,7 +410,7 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
     let Some(question) = trust_text(&ctx.config) else {
         return Ok(true);
     };
-    eprint!("{question}");
+    eprint!("{}", term.lines.question(&question));
     loop {
         let Read::Line(line) = term.ask(text::TRUST_QUESTION).await? else {
             term.lines.check()?;

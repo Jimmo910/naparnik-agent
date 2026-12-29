@@ -9,6 +9,7 @@ pub mod kinds;
 pub mod metadata;
 mod object_file;
 pub mod outline;
+mod queries;
 mod render;
 
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ use kinds::Kind;
 use metadata::{Category, Depth, Node, ObjectScan};
 use object_file::object_file;
 use outline::{Method, MethodKind};
-use render::render_object;
+use queries::{metadata_list, metadata_object};
 
 /// Most object lines `metadata_list` returns.
 pub const MAX_LIST_LINES: usize = 200;
@@ -361,107 +362,6 @@ impl Tool for MetadataList {
     }
 }
 
-fn metadata_list(
-    roots: &[OnecRoot],
-    kind: Option<Kind>,
-    pattern: Option<&str>,
-    ctx: &ToolContext,
-) -> Result<String, String> {
-    let pattern = pattern.map(kinds::fold);
-    let mut out = String::new();
-    let mut shown = 0usize;
-    let mut rest = 0usize;
-    for root in roots {
-        let mut listed = list_root(root, ctx)?;
-        if let Some(kind) = kind {
-            listed.retain(|l| l.kind == kind);
-        }
-        // The order of the kinds table, then file order.
-        listed.sort_by_key(|l| {
-            kinds::KINDS
-                .iter()
-                .position(|k| *k == l.kind)
-                .unwrap_or(usize::MAX)
-        });
-        let mut lines = Vec::new();
-        for item in listed {
-            if ctx.cancel.is_cancelled() {
-                return Err(mt::CANCELLED.to_owned());
-            }
-            let name_hit = pattern
-                .as_ref()
-                .is_none_or(|p| kinds::fold(&item.name).contains(p.as_str()));
-            // Past the cap a line is only counted: the file is read only when the pattern
-            // has to be matched against the synonym.
-            if name_hit && shown >= MAX_LIST_LINES {
-                rest += 1;
-                continue;
-            }
-            let header = item.inline.map(|node| *node).or_else(|| {
-                let abs = object_file(root, item.kind, &item.name, ctx, false)?;
-                object_header(ctx, &abs, root.format)
-            });
-            let synonym = header.as_ref().and_then(|h| h.synonym.clone());
-            if !name_hit {
-                let synonym_hit = synonym.as_deref().is_some_and(|s| {
-                    pattern
-                        .as_ref()
-                        .is_some_and(|p| kinds::fold(s).contains(p.as_str()))
-                });
-                if !synonym_hit {
-                    continue;
-                }
-            }
-            if shown >= MAX_LIST_LINES {
-                rest += 1;
-                continue;
-            }
-            shown += 1;
-            let adopted = header
-                .as_ref()
-                .and_then(|h| h.belonging.as_deref())
-                .is_some_and(|b| b == "Adopted");
-            lines.push(object_line(
-                item.kind,
-                &item.name,
-                synonym.as_deref(),
-                adopted,
-            ));
-        }
-        if !lines.is_empty() {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(&mt::list_root_header(&root.describe_for_model()));
-            for line in lines {
-                out.push('\n');
-                out.push_str(&line);
-            }
-        }
-    }
-    if shown == 0 {
-        return Ok(mt::NOTHING_FOUND.to_owned());
-    }
-    if rest > 0 {
-        out.push_str("\n\n");
-        out.push_str(&mt::list_more(rest));
-    }
-    Ok(out)
-}
-
-/// `Справочник.Номенклатура "Номенклатура"` (+ a mark for an adopted extension object).
-fn object_line(kind: Kind, name: &str, synonym: Option<&str>, adopted: bool) -> String {
-    let mut line = format!("{}.{}", kind.russian, label(name));
-    if let Some(synonym) = synonym.filter(|s| *s != name) {
-        line.push_str(&format!(" \"{}\"", label(synonym)));
-    }
-    if adopted {
-        line.push(' ');
-        line.push_str(mt::ADOPTED);
-    }
-    line
-}
-
 /// `metadata_object(name)`.
 #[derive(Debug, Clone)]
 pub struct MetadataObject {
@@ -669,25 +569,6 @@ fn modules(
     out
 }
 
-fn metadata_object(
-    roots: &[OnecRoot],
-    kind: Kind,
-    name: &str,
-    ctx: &ToolContext,
-) -> Result<String, String> {
-    let mut sections = Vec::new();
-    for root in roots {
-        if let Some(found) = read_object(root, kind, name, ctx)? {
-            let support = ctx.support.object(&ctx.project_root.join(&found.file));
-            sections.push(render_object(root, kind, &found, support));
-        }
-    }
-    if sections.is_empty() {
-        return Err(mt::object_not_found(kind.russian, name));
-    }
-    Ok(sections.join("\n\n"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -749,6 +630,25 @@ mod tests {
         FILE_READS.with(|reads| reads.set(0));
         let out = metadata_list(roots, None, pattern, ctx).unwrap();
         (out, FILE_READS.with(Cell::get))
+    }
+
+    #[test]
+    fn a_one_line_utf8_header_keeps_its_synonym_at_a_split_character() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let roots = [generated(
+            &dir,
+            1,
+            "<StandardAttributes>GAP</StandardAttributes>",
+        )];
+        let path = dir.join("Catalogs/Объект0000.xml");
+        let xml = fs::read_to_string(&path).unwrap();
+        let gap = "x".repeat(HEADER_BYTES as usize - xml.find("GAP").unwrap() - 1);
+        fs::write(path, xml.replace("GAP", &format!("{gap}я"))).unwrap();
+        let ctx = ToolContext::new(dir.clone(), dir);
+        let (list, reads) = list_counting(&roots, Some("особый"), &ctx);
+        assert!(list.contains("Особый 0"), "{list}");
+        assert_eq!(reads, 2);
     }
 
     #[test]

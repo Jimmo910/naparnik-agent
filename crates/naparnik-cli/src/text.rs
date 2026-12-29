@@ -227,7 +227,7 @@ pub const STATUS_UNKNOWN: &str = "?";
 pub const BUDGET_RESET_NOTE: &str = "Лимиты ключа:";
 
 // The dialogue (REPL).
-pub const REPL_PROMPT: &str = "> ";
+pub use naparnik_tui::terminal::line::REPL_PROMPT;
 pub const REPL_CONTINUATION: &str = ". ";
 pub const REPL_GREETING: &str =
     "Напарник (независимый клиент, не продукт фирмы \"1С\"). Каталог проекта:";

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Delivered, Rules, model_text, real_paths};
+use super::{Delivered, Extent, Rules, Sent, model_text, real_paths};
 use crate::permissions::{components_under, resolve_path};
 use crate::preamble::{
     AGENTS_FILE, INSTRUCTIONS_MAX_CHARS, InstructionFile, InstructionFiles, InstructionKind,
@@ -16,6 +16,7 @@ use crate::workmate::{self, Level};
 pub(crate) struct Below {
     /// For the result of the call; `None`: nothing new.
     pub(crate) text: Option<String>,
+    pub(crate) repeated_read: Option<String>,
     pub(crate) references_output: bool,
     pub(crate) files: Vec<PathBuf>,
     pub(crate) warnings: Vec<String>,
@@ -36,7 +37,11 @@ impl Rules {
             return Below::default();
         };
         let guard = self.tree_guard();
-        let known = sent.base.iter().chain(&sent.below);
+        let known = sent
+            .base
+            .iter()
+            .chain(&sent.below)
+            .filter(|file| file.extent != Extent::Gone);
         let mut seen = real_paths(known.clone().map(|file| &file.path));
         let used: usize = known.map(|file| file.chars).sum();
         let mut found = InstructionFiles::default();
@@ -56,8 +61,10 @@ impl Rules {
             }
         }
         let warnings = sent.news(found.warnings);
+        let repeated_read = repeated_read(&sent.below, &paths, read);
         if found.files.is_empty() {
             return Below {
+                repeated_read,
                 warnings,
                 ..Below::default()
             };
@@ -71,11 +78,15 @@ impl Rules {
             .collect();
         let reference = reference_read(&mut found.files, &delivered, budget, &paths, read);
         let budget = reference.unwrap_or(budget);
-        sent.below.extend(delivered);
-        let text = model_text::below(&render_instructions(&found.files, budget));
+        let mut instructions = render_instructions(&found.files, budget);
+        for file in delivered {
+            sent.include_below(file, &mut instructions);
+        }
+        let text = model_text::below(&instructions);
         let files = found.files.iter().map(|file| file.path.clone()).collect();
         Below {
             text: Some(text),
+            repeated_read,
             references_output: reference.is_some(),
             files,
             warnings,
@@ -103,6 +114,35 @@ impl Rules {
     }
 }
 
+impl Sent {
+    /// Restored files keep their original position in the next refresh.
+    fn include_below(&mut self, mut file: Delivered, instructions: &mut String) {
+        let previous = self.below.iter_mut().find(|old| old.path == file.path);
+        let Some(previous) = previous else {
+            self.below.push(file);
+            return;
+        };
+        if file.chars == 0 {
+            file.extent = Extent::NoRoom;
+            instructions.push_str("\n\n");
+            instructions.push_str(&model_text::changed(&file.path, Some(&file.prefix), 0));
+        }
+        *previous = file;
+    }
+}
+
+fn repeated_read(known: &[Delivered], paths: &[PathBuf], read: Option<&str>) -> Option<String> {
+    let ([path], Some(output)) = (paths, read) else {
+        return None;
+    };
+    let file = known.iter().find(|file| {
+        file.extent == Extent::Whole
+            && same_file(&file.path, path)
+            && complete_read(output, &file.prefix)
+    })?;
+    Some(model_text::already_read(&file.path))
+}
+
 /// A complete numbered read can stand in for the same file under its instruction header.
 /// Charge the original text against the budget even when the reference is shorter.
 fn reference_read(
@@ -116,7 +156,10 @@ fn reference_read(
         return None;
     };
     for (file, visible) in files.iter_mut().zip(delivered) {
-        if !visible.cut && same_file(&file.path, path) && complete_read(output, &file.text) {
+        if visible.extent == Extent::Whole
+            && same_file(&file.path, path)
+            && complete_read(output, &file.text)
+        {
             file.text = model_text::read_reference(output.lines().count());
             return Some(budget - visible.chars + file.text.chars().count());
         }
