@@ -296,7 +296,7 @@ pub(super) fn read_bytes(
 }
 
 /// The text of `abs` like [`read_decoded`], but at most the first `head` bytes of it (cut at
-/// the last whole line; a UTF-16 head at a whole code unit). `complete` tells whether the whole
+/// the last whole line or character; a UTF-16 head at a whole code unit). `complete` tells whether the whole
 /// file was read.
 pub(crate) fn read_head(abs: &Path, path: &str, head: u64) -> Result<(String, bool), String> {
     let before = fs::metadata(abs).map_err(|e| match e.kind() {
@@ -322,6 +322,10 @@ pub(crate) fn read_head(abs: &Path, path: &str, head: u64) -> Result<(String, bo
             bytes.truncate(bytes.len() & !1);
         } else if let Some(last) = bytes.iter().rposition(|&b| b == b'\n') {
             bytes.truncate(last + 1);
+        } else if let Err(error) = std::str::from_utf8(&bytes)
+            && error.error_len().is_none()
+        {
+            bytes.truncate(error.valid_up_to());
         }
     }
     let decoded = decode(&bytes).map_err(|Binary| model_text::binary(path))?;
