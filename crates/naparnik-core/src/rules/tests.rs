@@ -431,7 +431,8 @@ fn a_returning_link_keeps_the_other_directory_in_force() {
     let y = project.path("y/AGENTS.md");
     assert!(call(&rules, project.path("y/file")).contains("shared rules"));
     fs::remove_file(&y).unwrap();
-    assert_eq!(rules.refresh(false).changed, [y.clone()]);
+    let removed = rules.refresh(false);
+    assert_eq!(removed.changed.as_slice(), std::slice::from_ref(&y));
     rules.taken();
     assert!(call(&rules, project.path("x/file")).contains("shared rules"));
     std::os::unix::fs::symlink(project.path("common/AGENTS.md"), &y).unwrap();
