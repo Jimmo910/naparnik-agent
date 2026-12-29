@@ -38,7 +38,7 @@ pub(crate) enum PasteKind {
 pub(crate) struct Editor {
     text: String,
     /// The pace belongs to the draft, including while a question or history hides it.
-    pub(super) pace: super::Pace,
+    pub(crate) pace: super::Pace,
     /// Started with a key or the paste of a path in an empty field.
     pub(super) direct_path: bool,
     cache: Cache,
@@ -179,7 +179,7 @@ impl Editor {
 
     /// Append the original text, giving each large pasted part a fresh placeholder.
     pub(super) fn append(&mut self, other: &Self, mut label: impl FnMut(&str) -> Option<String>) {
-        if other.pace.needs_confirmation(false) {
+        if other.pace.came_fast() {
             self.pace.require_confirmation();
         }
         self.move_to_end();
@@ -258,6 +258,10 @@ impl Editor {
     /// whole, the ones after the change move with it. Of a pasted part what is left stays pasted;
     /// `with` is not.
     fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
+        self.pace.kept_path = None;
+        if start < end {
+            self.pace.clear_tail();
+        }
         self.cache.invalidate();
         for fold in &self.folds {
             if fold.start < end && fold.end > start {

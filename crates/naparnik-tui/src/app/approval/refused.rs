@@ -3,6 +3,8 @@
 //! may have moved the highlight (`j` is also `о`), so the highlight goes, and only the arrows
 //! bring it back.
 
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
 use ratatui::text::{Line, Span};
@@ -10,8 +12,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use super::ApprovalPrompt;
+use crate::app::field::line_break;
 use crate::app::lines::truncate;
-use crate::input::clean;
+use crate::input::{Pace, clean};
 use crate::text;
 use crate::theme::Theme;
 
@@ -50,10 +53,92 @@ fn comment_tail(field: &str, room: usize) -> String {
     format!("…{}", &tail[first..])
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Hint {
+    #[default]
+    Typing,
+    Wait,
+    Retry,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CommentPace {
+    pace: Pace,
+    hint: Hint,
+}
+
+impl CommentPace {
+    pub(super) fn hint(&self, field: &str, usual: &'static str) -> &'static str {
+        if field.is_empty() {
+            return usual;
+        }
+        match self.hint {
+            Hint::Typing => usual,
+            Hint::Wait => text::COMMENT_WAIT,
+            Hint::Retry => text::COMMENT_RETRY,
+        }
+    }
+
+    /// A second separate Enter confirms only the same draft.
+    fn review(&mut self, field: &str) -> bool {
+        let first = self.hint != Hint::Retry && self.pace.needs_confirmation(field, true);
+        self.hint = if first { Hint::Retry } else { Hint::Typing };
+        first
+    }
+
+    fn edit(&mut self, field: &mut String, key: KeyEvent, at: Instant) {
+        let previous = std::mem::take(&mut self.hint);
+        if previous == Hint::Retry && (plain_character(key) || line_break(key)) {
+            field.push('\n');
+            self.pace.require_confirmation();
+        }
+        if plain_character(key) {
+            self.pace.insert(at, false);
+            return;
+        }
+        if line_break(key) {
+            if self.pace.together(at) {
+                self.pace.require_confirmation();
+            }
+            self.hint = Hint::Wait;
+        } else if key.code == KeyCode::Backspace {
+            self.pace.clear_tail();
+        }
+        self.pace.break_run();
+    }
+}
+
 impl ApprovalPrompt {
+    /// The same field holds a comment, a plan revision or a free-text answer.
+    /// Return true when this key only shows the hint or adds a line break.
+    pub(in crate::app) fn guard_comment(
+        &mut self,
+        key: KeyEvent,
+        at: Instant,
+        burst: bool,
+    ) -> bool {
+        let Some(field) = &mut self.comment else {
+            self.comment_pace = CommentPace::default();
+            return false;
+        };
+        if field.is_empty() {
+            self.comment_pace = CommentPace::default();
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() && !burst {
+            return self.comment_pace.review(field);
+        }
+        self.comment_pace.edit(field, key, at);
+        if line_break(key) {
+            self.burst_key(key);
+            return true;
+        }
+        false
+    }
+
     /// A clipped dialog can only edit or close an open field, never answer.
     pub(in crate::app) fn clipped_key(&mut self, key: KeyCode) {
         self.pending = None;
+        self.comment_pace.hint = Hint::Typing;
         match key {
             KeyCode::Esc => self.comment = None,
             KeyCode::Backspace => {
@@ -68,23 +153,20 @@ impl ApprovalPrompt {
     /// A key of a burst (a paste typed by the terminal): it answers nothing; in the comment field
     /// the text is typed; keep line boundaries until local-only commands have been filtered.
     pub(crate) fn burst_key(&mut self, key: KeyEvent) {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let plain = plain_character(key);
         if let Some(comment) = &mut self.comment {
             match key.code {
                 KeyCode::Char(c) if plain => comment.push(c),
                 KeyCode::Enter => comment.push('\n'),
+                KeyCode::Char('j' | 'J') if key.modifiers == KeyModifiers::CONTROL => {
+                    comment.push('\n');
+                }
                 KeyCode::Backspace => {
                     comment.pop();
                 }
                 _ => {}
             }
-        } else if (plain && matches!(key.code, KeyCode::Char(_)))
-            || key.code == KeyCode::Enter
-            || (key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('j' | 'J')))
-        {
+        } else if plain || line_break(key) {
             self.refuse_text();
         }
     }
@@ -92,6 +174,11 @@ impl ApprovalPrompt {
     /// A paste goes into the comment field, cleaned as in the input field; otherwise it is not taken.
     pub(crate) fn paste(&mut self, pasted: &str) {
         if let Some(comment) = &mut self.comment {
+            if comment.is_empty() {
+                self.comment_pace = CommentPace::default();
+            }
+            self.comment_pace.hint = Hint::Typing;
+            self.comment_pace.pace.after_paste(None);
             comment.push_str(&clean(pasted));
         } else {
             self.refuse_text();
@@ -136,4 +223,11 @@ impl ApprovalPrompt {
         out.push(truncate(notice, width));
         out
     }
+}
+
+fn plain_character(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }

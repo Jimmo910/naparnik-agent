@@ -134,6 +134,72 @@ fn a_paste_that_begins_with_a_line_break_does_not_trust() {
 }
 
 #[test]
+fn a_line_break_after_text_keeps_the_trust_question_open() {
+    for gap in [40, 199] {
+        let mut ui = Ui::new(60, 20);
+        ui.ask("Доверять настройкам?", None);
+        ui.key(KeyCode::Down);
+        for code in [KeyCode::Char('x'), KeyCode::Enter] {
+            ui.at += Duration::from_millis(gap);
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+        }
+        assert!(
+            ui.app
+                .handle(AppInput::Tick(ui.at + Duration::from_secs(1)))
+                .is_empty()
+        );
+        assert!(ui.sees("Доверять настройкам?"));
+    }
+}
+
+#[test]
+fn tabs_and_repeated_line_breaks_in_text_leave_trust_open() {
+    for gap in [40, 199] {
+        for middle in [KeyCode::Enter, KeyCode::Tab] {
+            let mut ui = Ui::new(60, 20);
+            ui.ask("Доверять настройкам?", None);
+            assert!(ui.key(KeyCode::Down).is_empty());
+            for code in [KeyCode::Char('x'), middle, KeyCode::Enter] {
+                ui.at += Duration::from_millis(gap);
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+                let tick = AppInput::Tick(ui.at + Duration::from_millis(32));
+                assert!(ui.app.handle(tick).is_empty());
+            }
+            assert!(ui.sees("Доверять настройкам?"));
+            for code in [KeyCode::Down, KeyCode::Enter] {
+                ui.at += Duration::from_millis(40);
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+            }
+            let fx = ui
+                .app
+                .handle(AppInput::Tick(ui.at + Duration::from_secs(1)));
+            assert_eq!(requests(&fx), [&HostRequest::TrustAnswer(false)]);
+        }
+    }
+}
+
+#[test]
+fn consecutive_line_breaks_leave_the_trust_question_open() {
+    let mut ui = Ui::new(60, 20);
+    ui.ask("Доверять настройкам?", None);
+    ui.key(KeyCode::Down);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for _ in 0..2 {
+        ui.at += Duration::from_millis(40);
+        assert!(ui.app.handle(AppInput::Key(enter, ui.at)).is_empty());
+    }
+    assert!(
+        ui.app
+            .handle(AppInput::Tick(ui.at + Duration::from_secs(1)))
+            .is_empty()
+    );
+    assert!(ui.sees("Доверять настройкам?"));
+}
+
+#[test]
 fn the_text_forms_of_the_command_stay() {
     let mut ui = Ui::new(60, 20);
     for arg in ["yes", "no"] {

@@ -303,7 +303,8 @@ fn an_unavailable_drive_keeps_the_draft_editable() {
         assert_eq!(ui.input.expanded_text(), path);
         assert!(apply(&mut ui, pass(enter + ANSWER_DELAY * 2, keys("!"))).is_empty());
         assert!(inspected(&mut ui, Some("scan.pdf")).is_empty());
-        assert_eq!(ui.input.expanded_text(), format!("{path}!"));
+        let separator = if cancel { "" } else { "\n" };
+        assert_eq!(ui.input.expanded_text(), format!("{path}{separator}!"));
     }
 }
 
@@ -346,6 +347,78 @@ fn text_with_a_line_break_is_refused_in_the_open_file_offer() {
 }
 
 #[test]
+fn a_fast_path_keeps_the_break_during_and_after_inspection() {
+    for (path, failure) in [
+        ("~/docs/scan.pdf", false),
+        ("~/docs/scan.pdf", true),
+        ("~/docs/file read this.pdf", true),
+        (r"\\disk.invalid\docs\a.pdf", false),
+    ] {
+        let mut ui = app();
+        let at = Instant::now();
+        assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+        let first = apply(&mut ui, pass(at + ANSWER_DELAY, keys("\n")));
+        assert!(!first.is_empty());
+        if failure {
+            assert_eq!(first, [inspection(path)]);
+            assert!(matches!(
+                &inspected(&mut ui, None)[..],
+                [AppEffect::InsertHistory(_)]
+            ));
+        }
+        assert!(apply(&mut ui, pass(at + ANSWER_DELAY * 2, keys("y"))).is_empty());
+        let fx = apply(&mut ui, pass(at + ANSWER_DELAY * 3, keys("\n")));
+        assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]));
+        assert_eq!(ui.input.expanded_text(), format!("{path}\ny"));
+        assert!(ui.input.history().is_empty());
+    }
+}
+
+#[test]
+fn a_returned_path_waits_half_a_second_before_submission() {
+    let path = "~/docs/scan.pdf";
+    for close in [KeyCode::Enter, KeyCode::Esc] {
+        let mut ui = app();
+        let at = Instant::now();
+        assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+        let open = check_fast_path(&mut ui, path, at + ANSWER_DELAY);
+        show_offer(&mut ui, open);
+        let choice = open + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(choice, [key(close)])).is_empty());
+        assert!(
+            ui.handle(AppInput::Tick(choice + Duration::from_millis(40)))
+                .is_empty()
+        );
+        assert_eq!(ui.input.expanded_text(), path);
+        let returned = if close == KeyCode::Enter {
+            choice + Duration::from_millis(40)
+        } else {
+            choice
+        };
+        let early = returned + Duration::from_millis(470);
+        assert!(apply(&mut ui, pass(early, keys("\n"))).is_empty());
+        assert_eq!(ui.input.expanded_text(), path);
+        let fx = apply(&mut ui, pass(returned + ANSWER_DELAY, keys("\n")));
+        assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: path.into() })));
+    }
+}
+
+#[test]
+fn a_second_line_break_leaves_the_file_question_open() {
+    let mut ui = app();
+    let at = Instant::now();
+    let path = "~/docs/scan.pdf";
+    assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+    let open = check_fast_path(&mut ui, path, at + ANSWER_DELAY);
+    show_offer(&mut ui, open);
+    let first = open + ANSWER_DELAY;
+    assert!(apply(&mut ui, pass(first, keys("\n"))).is_empty());
+    assert!(apply(&mut ui, pass(first + Duration::from_millis(40), keys("\n"))).is_empty());
+    assert!(ui.handle(AppInput::Tick(first + ANSWER_DELAY)).is_empty());
+    assert!(ui.dialog_open());
+}
+
+#[test]
 fn the_file_offer_refuses_text_for_marked_and_hand_typed_paths() {
     let path = "~/docs/a.png";
     for marked in [false, true] {
@@ -379,6 +452,70 @@ fn the_file_offer_refuses_text_for_marked_and_hand_typed_paths() {
         let back = joined + ANSWER_DELAY * 2;
         assert!(apply(&mut ui, pass(back, [key(KeyCode::Esc)])).is_empty());
         assert_eq!(ui.input.expanded_text(), path);
+    }
+}
+
+#[test]
+fn a_fast_path_keeps_its_line_break_after_browsing_history() {
+    let path = "~/docs/scan.pdf";
+    let mut ui = app();
+    ui.input.set_history(vec!["old".into()]);
+    let mut at = Instant::now();
+    assert!(apply(&mut ui, pass(at, keys(path))).is_empty());
+    for (code, expected) in [(KeyCode::Up, "old"), (KeyCode::Down, path)] {
+        at += ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(at, [key(code)])).is_empty());
+        assert_eq!(ui.input.expanded_text(), expected);
+    }
+    at += ANSWER_DELAY;
+    assert_eq!(apply(&mut ui, pass(at, keys("\n"))), [inspection(path)]);
+    assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("next"))).is_empty());
+    assert!(inspected(&mut ui, Some("scan.pdf")).is_empty());
+    assert_eq!(ui.input.expanded_text(), format!("{path}\nnext"));
+    assert!(!ui.dialog_open());
+    assert_eq!(ui.input.history(), ["old"]);
+}
+
+#[test]
+fn a_returned_path_keeps_its_origin_when_extended() {
+    let path = "~/docs/scan.pdf";
+    for close in [KeyCode::Esc, KeyCode::Enter] {
+        for origin in ["typed", "marked", "fast"] {
+            let mut ui = app();
+            let mut at = Instant::now();
+            if origin == "marked" {
+                let paste = TermEvent::Paste(path.into());
+                assert_eq!(apply(&mut ui, pass(at, [paste])), [inspection(path)]);
+            } else {
+                for event in keys(path) {
+                    if origin == "typed" {
+                        at += Duration::from_millis(80);
+                    }
+                    assert!(apply(&mut ui, pass(at, [event])).is_empty());
+                }
+                assert_eq!(
+                    apply(&mut ui, pass(at + ANSWER_DELAY, keys("\n"))),
+                    [inspection(path)]
+                );
+            }
+            let open = at + ANSWER_DELAY;
+            show_offer(&mut ui, open);
+            let later = open + ANSWER_DELAY;
+            assert!(apply(&mut ui, pass(later, [key(close)])).is_empty());
+            assert!(ui.handle(AppInput::Tick(later + ANSWER_DELAY)).is_empty());
+            assert_eq!(ui.input.expanded_text(), path);
+            assert!(apply(&mut ui, pass(later + ANSWER_DELAY * 2, keys("x"))).is_empty());
+            let fx = apply(&mut ui, pass(later + ANSWER_DELAY * 3, keys("\n")));
+            if origin == "typed" {
+                assert!(fx.contains(&AppEffect::SendOp(Op::UserInput {
+                    text: format!("{path}x")
+                })));
+                continue;
+            }
+            assert!(matches!(&fx[..], [AppEffect::InsertHistory(_)]), "{fx:?}");
+            assert_eq!(ui.input.expanded_text(), format!("{path}x"));
+            assert!(ui.input.history().is_empty());
+        }
     }
 }
 

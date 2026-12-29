@@ -19,7 +19,7 @@
 //! where Enter in the input field is a line break and nothing answers a dialog; the approval
 //! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
 //! after it was first seen, so keys in flight when it opened are dropped (not given to the input
-//! field either). An answer is sent once no key follows it within [`ANSWER_GAP`], and so are the
+//! field either). Answers wait for quiet after the key, as do the
 //! answers to the deletion question of `/resume`, to `/trust` and to `/rewind`.
 
 mod appearance;
@@ -65,7 +65,7 @@ use ratatui::text::Line;
 pub use approval::{ApprovalPrompt, Choice, approval_diff};
 pub use commands::next_mode;
 pub use draw::{Areas, dialog_lines, draw, layout, wanted_rows};
-pub(crate) use field::PassContext;
+pub(crate) use field::{LETTER_GAP, PassContext};
 pub use history::LayoutHistoryLine;
 pub(crate) use keys::relabel;
 pub use naparnik_core::slash::{COMMANDS, Command};
@@ -249,7 +249,7 @@ pub struct App {
     /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
     typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
-    /// once no key follows it within [`ANSWER_GAP`].
+    /// once no key follows it within the quiet interval for that key.
     held: Option<(KeyEvent, Instant)>,
     loops: loops::Loops,
     queue: queue::Queue,

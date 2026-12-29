@@ -3,6 +3,8 @@
 //! placeholder `[вставка 1, 120 строк]` and are sent in full. A paste arrives as one bracketed paste, or
 //! (Windows) as keys typed in a burst: what a burst typed is a paste when it ends.
 
+use std::time::Instant;
+
 use naparnik_core::queue::BETWEEN;
 
 use super::complete::{Kind, Popup};
@@ -46,18 +48,18 @@ impl InputState {
         draft
     }
 
-    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_as_text: bool) {
-        if chosen_as_text {
-            draft.pace = Default::default();
-        } else if draft.paste_in(0..draft.text().len()).is_some() {
+    /// Only a deliberate return to the field records a choice to keep this exact text.
+    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_at: Option<Instant>) {
+        if draft.paste_in(0..draft.text().len()).is_some() {
             draft.pace.require_confirmation();
         }
+        draft.pace.kept_path = chosen_at;
         if self.is_empty() {
             self.editor = draft;
             self.edited();
         } else {
             self.paste(&draft.expanded());
-            if draft.pace.needs_confirmation(false) {
+            if draft.pace.came_fast() {
                 self.editor.pace.require_confirmation();
             }
         }
@@ -130,8 +132,17 @@ impl InputState {
 
     /// A Tab in text is indentation, even when a popup would take the key.
     pub(crate) fn burst_tab(&mut self) {
+        self.insert_separator("\t");
+    }
+
+    pub(crate) fn continue_lines(&mut self, count: usize) {
+        self.insert_separator(&"\n".repeat(count));
+        self.editor.pace.require_confirmation();
+    }
+
+    fn insert_separator(&mut self, text: &str) {
         if self.search.is_none() {
-            self.insert("\t");
+            self.insert(text);
             self.preferred_col = None;
             self.refresh_popup();
         }

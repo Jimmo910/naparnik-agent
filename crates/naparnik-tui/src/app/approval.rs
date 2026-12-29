@@ -9,7 +9,7 @@
 //! It opens with nothing highlighted: Enter does nothing until a choice is highlighted. When keys
 //! count as an answer at all (on screen, after [`ANSWER_DELAY`](super::ANSWER_DELAY), not in a
 //! burst) is the app's decision ([`App`](super::App)); an answer is held in
-//! [`ApprovalPrompt::pending`] until no key follows it within [`ANSWER_GAP`](super::ANSWER_GAP).
+//! [`ApprovalPrompt::pending`] until the quiet interval for its key has passed.
 //! The keys count, not the letters: with the Russian layout on, the keys y / a / n / j / k type
 //! н / ф / т / о / л, and they answer and move the same ([`crate::input::answer_key`], so `н` is
 //! "yes", the key of `y`, never "нет"); the comment field keeps them as text. "Всегда" is not
@@ -109,6 +109,7 @@ pub struct ApprovalPrompt {
     pub selected: Option<usize>,
     /// `Some` while the comment of "Нет, с пояснением" is typed.
     pub comment: Option<String>,
+    comment_pace: refused::CommentPace,
     slash_input: bool,
     /// Text was pasted or typed in a burst and not taken ([`refused`]).
     text_refused: bool,
@@ -117,8 +118,8 @@ pub struct ApprovalPrompt {
     /// When the dialog was first seen on screen: the time of the first key or tick after a frame
     /// that showed it (reset when a frame cannot show it).
     pub(crate) shown_at: Cell<Option<Instant>>,
-    /// An answer and the time of its key, sent once no key follows within the burst gap.
-    pub pending: Option<(Decision, Instant)>,
+    /// The decision, its key and the time it was read.
+    pub pending: Option<(Decision, KeyCode, Instant)>,
     /// The scrolled window of the question ([`ApprovalPrompt::scroll_key`]).
     pub(crate) scroll: Scroll,
 }
@@ -279,6 +280,7 @@ impl ApprovalPrompt {
             asked: None,
             selected: None,
             comment: None,
+            comment_pace: refused::CommentPace::default(),
             slash_input: false,
             text_refused: false,
             on_screen: Cell::new(false),
@@ -518,7 +520,7 @@ impl ApprovalPrompt {
                     theme,
                 ));
                 lines.push(Line::from(Span::styled(
-                    text::APPROVAL_COMMENT_KEYS,
+                    self.comment_pace.hint(comment, text::APPROVAL_COMMENT_KEYS),
                     theme.dim(),
                 )));
             }

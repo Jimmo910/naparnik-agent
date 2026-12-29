@@ -14,7 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::events::{Reader, Record};
 use crate::app::{ANSWER_DELAY, AppInput, PassContext};
-use crate::input::{Editor as Field, History, Pace};
+use crate::input::{Editor as Field, History};
 use crate::text;
 pub use crate::text::REPL_PROMPT;
 
@@ -65,9 +65,9 @@ pub(super) struct Editor {
     screen: screen::Screen,
     dirty: bool,
     escape: bool,
-    pace: Pace,
     marked: bool,
     hint: Option<Instant>,
+    breaks: usize,
 }
 
 impl Editor {
@@ -82,7 +82,8 @@ impl Editor {
             AppInput::Paste(value) => {
                 self.marked = true;
                 self.hint = None;
-                self.pace.after_paste(pass.text_at);
+                self.breaks = 0;
+                self.text.pace.after_paste(pass.text_at);
                 self.text.insert(&value);
                 self.changed();
                 return Ok(None);
@@ -98,10 +99,20 @@ impl Editor {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Enter {
-            let together = self.pace.together(at) || pass.text_at.is_some();
+            let together = self.text.pace.together(at) || pass.text_at.is_some();
+            if together {
+                self.continue_lines(at, prompt, out)?;
+            }
             return self.enter(at, together, prompt, out);
         }
         self.hint = None;
+        if key.code == KeyCode::Tab
+            || matches!(key.code, KeyCode::Char(c) if !ctrl && !c.is_control())
+        {
+            self.continue_lines(at, prompt, out)?;
+        } else {
+            self.breaks = 0;
+        }
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
                 self.clear();
@@ -115,24 +126,21 @@ impl Editor {
             }
             KeyCode::Char(c) if ctrl && self.eof(c) => return Ok(Some(Input::End)),
             KeyCode::Delete => {
-                self.pace.break_run();
                 self.text.delete_forward();
-                self.after_delete();
+                self.after_delete(at);
             }
             KeyCode::Char('w' | 'W') if ctrl => {
-                self.pace.break_run();
                 self.text.delete_space_word_back();
-                self.after_delete();
+                self.after_delete(at);
             }
             KeyCode::Char('u' | 'U') if ctrl => self.clear(),
             KeyCode::Backspace => {
-                self.pace.break_run();
                 let erased = prompt.is_empty()
                     && !self.dirty
                     && self.text.at_end()
                     && self.screen.erase_last(out, self.text.text())?;
                 self.text.delete_back();
-                self.after_delete();
+                self.after_delete(at);
                 self.dirty = !erased;
             }
             KeyCode::Esc if self.text.is_empty() => self.escape = true,
@@ -149,10 +157,13 @@ impl Editor {
             && (matches!(c, 'd' | 'D') || cfg!(windows) && matches!(c, 'z' | 'Z'))
     }
 
-    fn after_delete(&mut self) {
+    fn after_delete(&mut self, at: Instant) {
         if self.text.is_empty() {
             self.clear();
         } else {
+            if !self.text.pace.continuing(at) {
+                self.text.pace.break_run();
+            }
             self.changed();
         }
     }
@@ -176,7 +187,7 @@ impl Editor {
             }
             _ => return,
         }
-        self.pace.break_run();
+        self.text.pace.break_run();
         self.dirty = true;
     }
 
@@ -221,12 +232,24 @@ impl Editor {
         prompt: &str,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        self.pace.insert(at, c == '\n');
+        self.text.pace.insert(at, c == '\n');
         self.text.push(c);
         let append = !self.dirty && self.text.at_end();
         self.changed();
         if append {
             self.dirty = !self.screen.append(out, prompt, self.text.text(), c)?;
+        }
+        Ok(())
+    }
+
+    fn continue_lines(
+        &mut self,
+        at: Instant,
+        prompt: &str,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        for _ in 0..std::mem::take(&mut self.breaks) {
+            self.insert('\n', at, prompt, out)?;
         }
         Ok(())
     }
@@ -246,9 +269,10 @@ impl Editor {
         self.finish(prompt, out)?;
         let text = self.text.text();
         let command = text.trim_start().starts_with('/') || text.starts_with('!');
-        if self.pace.needs_confirmation(command)
+        if self.text.pace.needs_confirmation(text, command)
             && at.saturating_duration_since(*self.hint.get_or_insert(at)) < ANSWER_DELAY
         {
+            self.breaks += 1;
             writeln!(out, "{}\r", text::PASTE_RETRY)?;
             self.dirty = true;
             self.render(prompt, out)?;
@@ -264,7 +288,7 @@ impl Editor {
         let submission = Submission {
             text: if self.escape { "\x1b" } else { text }.to_owned(),
             // A short answer or a code follows the same rules as a command.
-            pasted: self.marked || self.pace.needs_confirmation(true),
+            pasted: self.marked || self.text.pace.needs_confirmation(text, true),
         };
         self.clear();
         self.dirty = false;

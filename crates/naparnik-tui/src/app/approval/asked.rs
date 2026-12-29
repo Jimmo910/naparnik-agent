@@ -176,7 +176,9 @@ impl ApprovalPrompt {
                 width,
                 theme,
             ));
-            text::ASKED_FIELD_KEYS.to_owned()
+            self.comment_pace
+                .hint(field, text::ASKED_FIELD_KEYS)
+                .to_owned()
         } else {
             text::asked_keys(question.leave())
         };

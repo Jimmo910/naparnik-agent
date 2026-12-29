@@ -295,7 +295,7 @@ impl InputState {
 
     /// Inserts pasted text at the cursor. A paste never sends, whatever it contains.
     pub fn paste(&mut self, text: &str) {
-        self.editor.pace.break_run();
+        self.editor.pace.after_paste(None);
         if self.search.is_some() {
             return self.extend_query(text);
         }
@@ -467,6 +467,10 @@ impl InputState {
 
     /// The text changed by the user: it is no longer a history entry being browsed.
     fn edited(&mut self) {
+        if self.is_empty() {
+            self.editor.pace = Pace::default();
+            self.burst = None;
+        }
         self.history.reset();
         self.dismissed = false;
     }

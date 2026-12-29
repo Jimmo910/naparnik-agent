@@ -572,8 +572,7 @@ pub const KEPT_SAVED: &str = "сохранены";
 /// After `/copy` and `/export`, one line: the invisible characters the text has and the control
 /// characters taken out of it; `None` when there are neither.
 pub fn text_warning(written: &AsWritten, kept: &str) -> Option<String> {
-    let invisible = &written.invisible;
-    let removed = &written.removed;
+    let (invisible, removed) = (&written.invisible, &written.removed);
     let invisible = (!invisible.is_empty()).then(|| {
         let (count, codes) = (invisible.len(), codes(invisible));
         format!("В тексте есть невидимые знаки ({count}): {codes}. Они {kept} как есть.")
