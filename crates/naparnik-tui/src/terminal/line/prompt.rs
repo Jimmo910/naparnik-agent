@@ -149,8 +149,10 @@ impl Saved {
             self.pending = false;
             return false;
         }
-        // Erasing an answer never goes on into the draft.
+        // Erasing an answer never goes on into the draft, but keys pressed
+        // during the pause still count as typing before the answer.
         if self.edits == Edits::Answer && !enter_key && command_key(input) {
+            self.after_text = true;
             return false;
         }
         self.restart(at);

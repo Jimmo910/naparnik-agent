@@ -471,6 +471,36 @@ fn erasing_an_answer_never_reaches_the_draft() {
 }
 
 #[test]
+fn an_answer_after_repeated_erasing_is_asked_again() {
+    for count in [2, 5] {
+        let mut state = State::default();
+        let mut out = Vec::new();
+        let typed = Instant::now() - Duration::from_secs(10);
+        for c in "не надо, нет".chars() {
+            press(&mut state, KeyCode::Char(c), typed, &mut out);
+        }
+        state.show(&mut out, "Pick? ", true).unwrap();
+        let saved = state.saved.as_ref().unwrap();
+        assert!(!saved.after_text);
+        let mut at = saved.shown + Duration::from_secs(2);
+        for _ in 0..count {
+            at += Duration::from_millis(30);
+            press(&mut state, KeyCode::Backspace, at, &mut out);
+        }
+        at += Duration::from_millis(1500);
+        for c in "да".chars() {
+            press(&mut state, KeyCode::Char(c), at, &mut out);
+            at += Duration::from_millis(90);
+        }
+        let sent = press(&mut state, KeyCode::Enter, at + ANSWER_DELAY, &mut out);
+        assert!(matches!(sent, Some(Input::Submit(s)) if s.text == "да"));
+        // The consumer asks to repeat an answer that follows other typing.
+        assert!(state.dismiss(&mut out).unwrap());
+        assert_eq!(state.field.text.text(), "не надо, нет");
+    }
+}
+
+#[test]
 fn keys_after_ctrl_d_or_a_late_enter_leave_the_draft_alone() {
     let back = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
     for first in [
