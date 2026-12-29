@@ -23,6 +23,7 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Ask, WRAPPED),
     (Ask, SEPARATORS),
     (Ask, COMMAND_POSITIONS),
+    (Ask, INFORMATION_REDIRECTS),
     (Ask, INFORMATION_WITH_SHELL_SYNTAX),
     (Ordinary, QUOTED_VALUES),
     (Ordinary, PROGRAM_ARGUMENTS),
@@ -395,7 +396,39 @@ const COMMAND_POSITIONS: &[&str] = &[
     "Measure-Command { ForEach-Object { naparnik acp } }",
 ];
 
+const INFORMATION_REDIRECTS: &[&str] = &[
+    "naparnik exec 2>&1-- --help",
+    "naparnik exec > 'log'-- --help",
+    r#"naparnik exec 2>&1"--yolo"'--' --help"#,
+    r#"naparnik exec > "log"'--skill'"NAME"'--params'"TEXT"'--' --help"#,
+    "naparnik exec 2>&1exec --help",
+    r"naparnik exec > log\ '--' --help",
+    "naparnik exec > 'a''b' --help",
+    "naparnik exec --help 2>&1",
+    "naparnik -h > help.txt",
+    "PATH/naparnik exec --help > help.txt",
+    r#"naparnik -h > "help file.txt""#,
+    "naparnik -h 2>&1 | head",
+    "naparnik -h > help.txt 2>&1",
+    "naparnik exec --help > help.txt",
+    "naparnik exec --help < input",
+    "naparnik -V | head > output",
+    "cd src && naparnik exec --help | cat < input",
+    "naparnik -h | grep '>'",
+    "naparnik -h | grep '<'",
+];
+
 const INFORMATION_WITH_SHELL_SYNTAX: &[&str] = &[
+    "naparnik -h &",
+    "naparnik -h | grep '&'",
+    "naparnik -h |& head",
+    "cd PATH &&& naparnik -h",
+    "naparnik -h | HEAD",
+    "naparnik -h | Tail",
+    "naparnik -h | GREP usage",
+    "naparnik -h | Cat",
+    "naparnik -h | WC",
+    "naparnik -h | FINDSTR usage",
     "naparnik exec \r--help",
     "naparnik --no-tui\rexec --help",
     r#"naparnik -h > "a\"; naparnik exec q; echo "\""#,
@@ -627,6 +660,9 @@ const INFORMATION: &[&str] = &[
     "naparnik --help 2>&1",
     "naparnik --version > version.txt",
     "naparnik --help > help.txt",
+    "naparnik --help < input",
+    "naparnik doctor > report.txt",
+    "naparnik --version 2>&1 | head",
     "naparnik --version | head",
     "which naparnik && naparnik --version",
     "cargo run --bin naparnik -- --help | head",
@@ -686,11 +722,11 @@ const INFORMATION_LINES: &[&str] = &[
     "cd PATH && naparnik exec --help",
     "cd 'demo dir' && bin/naparnik -h | head",
     "cd PATH&&naparnik -V",
-    "naparnik exec --help 2>&1",
-    "naparnik -h > help.txt",
+    "cd PATH && & naparnik exec --help",
     "naparnik exec --help | tail -n 2 | grep usage | cat | wc -l",
     "naparnik -h | findstr usage",
     "naparnik -h | Select-String usage | Select-Object -First 1 | Out-String",
+    "naparnik -h | SELECT-STRING usage | select-object -First 1 | OUT-string",
     "'bin/naparnik' exec --help",
     "naparnik exec --help | head -n 5",
     "naparnik -h | head",
@@ -703,7 +739,6 @@ const INFORMATION_LINES: &[&str] = &[
     "PATH/naparnik acp --help",
     "naparnik exec --json --help",
     "naparnik --no-tui --version",
-    "PATH/naparnik exec --help > help.txt",
     "PATH/naparnik -V",
     r#"& "C:\Program Files\naparnik.exe" mcp --help"#,
     "naparnik help",
@@ -751,10 +786,39 @@ const OTHER_FORMS: &[&str] = &[
 ];
 
 #[test]
+fn redirected_queries_follow_the_literal_rule() {
+    for query in [
+        "naparnik exec --help",
+        "naparnik -h",
+        "PATH/naparnik exec --help",
+        "naparnik --help",
+        "naparnik --version",
+        "naparnik doctor",
+    ] {
+        for redirect in [
+            "2>&1",
+            "> help.txt",
+            "> 'log'",
+            r#"> "help file.txt""#,
+            "< input",
+        ] {
+            for suffix in ["", "--", "'--'", r#""--""#] {
+                let line = format!("{query} {redirect}{suffix}");
+                assert_eq!(
+                    naparnik_launch(&line),
+                    literal::naparnik_launch(&line),
+                    "{line}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn information_lines_with_inserted_characters_follow_the_literal_rule() {
-    let mut insertions = Vec::new();
+    let mut insertions = vec!['&'];
     for c in '\0'..=char::MAX {
-        if c.is_alphanumeric() || " \t-._/\\:~=,\"'|&<>".contains(c) {
+        if c.is_alphanumeric() || " \t-._/\\:~=,\"'|&".contains(c) {
             continue;
         }
         assert!(!super::data::information_character(c), "{c:?}");
@@ -773,6 +837,15 @@ fn information_lines_with_inserted_characters_follow_the_literal_rule() {
             for &c in &insertions {
                 let mut changed = line.to_owned();
                 changed.insert(at, c);
+                // A call operator may precede the program, including after cd.
+                if c == '&'
+                    && (at == 0 || line[..at].ends_with("&& "))
+                    && !line[at..].starts_with("cd ")
+                    && !line[at..].starts_with('&')
+                {
+                    decision(&changed, Data);
+                    continue;
+                }
                 assert_eq!(
                     naparnik_launch(&changed),
                     literal::naparnik_launch(&changed),

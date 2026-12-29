@@ -3242,9 +3242,11 @@ on_error = "deny"
 
 Команды `naparnik --help`, `bin/naparnik --version` и `naparnik doctor` обходятся
 без этого разрешения. Для справки по подкоманде Напарник учитывает всю строку.
-Например, модель может выполнить `naparnik exec --help`, сохранить вывод в файл
-или прочитать первые строки с помощью `cd src && naparnik exec --help | head`.
-Для `cargo build && target/debug/naparnik exec --help` Напарник спросит разрешение.
+Например, модель может выполнить `naparnik exec --help` или прочитать первые строки
+справки с помощью `cd src && naparnik exec --help | head` без вопроса.
+Для `naparnik exec --help > help.txt` и `cargo build && target/debug/naparnik exec --help`
+Напарник спросит разрешение. Сохранить общую справку командой `naparnik --help > help.txt`
+можно без него.
 
 Разрешение также нужно для изменения метки дочерней команды. Если в тексте команды есть
 `attachment-consent.toml`, Напарник отклоняет её даже при поиске текста и при наличии

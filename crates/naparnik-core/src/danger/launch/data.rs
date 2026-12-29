@@ -68,22 +68,18 @@ fn plain_information(exe: &Word, args: &[Word]) -> bool {
 }
 
 pub(super) fn information_character(c: char) -> bool {
-    c.is_alphanumeric() || " \t-._/\\:~=,\"'|&<>".contains(c)
+    c.is_alphanumeric() || " \t-._/\\:~=,\"'|&".contains(c)
 }
 
-const FILTERS: &[&str] = &[
-    "head",
-    "tail",
-    "grep",
-    "cat",
-    "wc",
-    "findstr",
-    "select-object",
-    "select-string",
-    "out-string",
-];
+fn information_filter(word: &Word) -> bool {
+    let name = word.source.as_str();
+    matches!(name, "head" | "tail" | "grep" | "cat" | "wc" | "findstr")
+        || ["Select-Object", "Select-String", "Out-String"]
+            .iter()
+            .any(|cmdlet| name.eq_ignore_ascii_case(cmdlet))
+}
 
-/// Only a plain Naparnik query with optional cd PATH &&, redirects and listed filters.
+/// Only a plain Naparnik query with optional cd PATH && and filters, without redirection.
 fn information_only(line: &str, script: &Script) -> bool {
     if !line.chars().all(information_character)
         || line.ends_with('\\')
@@ -94,7 +90,7 @@ fn information_only(line: &str, script: &Script) -> bool {
     }
     let (start, pipeline) = match (line.split_once("&&"), script.pipelines.as_slice()) {
         (None, [pipeline]) => (line, pipeline),
-        (Some((prefix, tail)), [dir, pipeline]) => {
+        (Some((prefix, tail)), [dir, pipeline]) if !tail.starts_with('&') => {
             let [cmd] = dir.as_slice() else { return false };
             let [cd, path] = cmd.words.as_slice() else {
                 return false;
@@ -122,15 +118,11 @@ fn information_only(line: &str, script: &Script) -> bool {
     command.starts_with(&exe.source)
         && is_naparnik(&normalize(&exe.raw))
         && plain_information(exe, args)
-        && command.matches('&').count() == command.matches("2>&1").count()
+        && !command.contains('&')
         && command.matches('|').count() == filters.len()
-        && filters.iter().all(|stage| {
-            stage.words.first().is_some_and(|word| {
-                FILTERS
-                    .iter()
-                    .any(|name| word.source.eq_ignore_ascii_case(name))
-            })
-        })
+        && filters
+            .iter()
+            .all(|stage| stage.words.first().is_some_and(information_filter))
 }
 
 pub(super) fn only(line: &str, script: &Script) -> bool {
