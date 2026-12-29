@@ -100,6 +100,14 @@ impl State {
         }
     }
 
+    /// Deliver file contents and directory instructions together after an unconfirmed batch.
+    pub(super) fn forget_unconfirmed_reads(&self) {
+        self.config.read_tracker.clear();
+        if let Some(rules) = &self.config.rules {
+            rules.forget();
+        }
+    }
+
     /// The session goes on from an earlier run ([`crate::rules::Rules::resumed`]).
     pub(super) fn rules_resumed(&self) {
         if let Some(rules) = &self.config.rules {
@@ -139,6 +147,10 @@ impl State {
         for warning in below.warnings {
             self.warn(warning);
         }
+        let (content, screen) = match below.repeated_read {
+            Some(reference) => (reference, screen.or(Some(content))),
+            None => (content, screen),
+        };
         let Some(text) = below.text else {
             return (content, screen);
         };
