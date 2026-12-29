@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::{CONFIGURATION_XML, DumpFormat, display_path, label};
 use crate::names::file_key;
-use crate::permissions::shown_root;
+use crate::permissions::{resolve_path, shown_root};
 
 pub(super) const EXT: &str = "Ext";
 
@@ -235,8 +235,10 @@ pub(super) fn is_embedded(dir: &Path, format: DumpFormat) -> bool {
 
 /// The resolved dump root relative to the resolved project, shared by all names of the dump.
 pub(super) fn relative(root: &Path, project: &Path) -> PathBuf {
-    let resolved = root.canonicalize();
-    let root = resolved.as_deref().unwrap_or(root);
+    let resolved = root
+        .canonicalize()
+        .unwrap_or_else(|_| resolve_path(root, project));
+    let root = resolved.as_path();
     if let Ok(inside) = root.strip_prefix(project) {
         return inside.to_owned();
     }
