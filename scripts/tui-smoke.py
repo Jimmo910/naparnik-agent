@@ -790,8 +790,8 @@ def line_edit(cfg):
     cfg["args"] = ["--no-tui", "--trust-project"]
     tui = Tui(cfg, 32, 40)
 
-    def field(value):
-        check(tui.wait_until(lambda: tui.text().rstrip().endswith(("> " + value).rstrip()), 5),
+    def field(value, timeout=5):
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(("> " + value).rstrip()), timeout),
               f"expected current draft {value!r}")
 
     def stopped():
@@ -802,8 +802,8 @@ def line_edit(cfg):
         return pid != 0
 
     try:
-        tui.wait_for("/help", 20)
-        field("")
+        # A long project path can wrap the banner in the middle of "/help".
+        field("", timeout=20)
         draft = "x" * 29
         tui.keys(draft.encode() + "界".encode())
         tui.wait_for("界", 5)
