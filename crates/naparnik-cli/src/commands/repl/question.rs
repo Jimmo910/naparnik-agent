@@ -288,7 +288,7 @@ impl Repl {
         agent: Option<AgentQuestion>,
     ) -> anyhow::Result<Answered> {
         self.renderer.close_line()?;
-        eprintln!("{question}");
+        eprintln!("{}", self.term.lines.question(question));
         let prompt = approval_prompt(kind, always);
         self.keep_typeahead()?;
         // Set again with every prompt, so that of lines pasted together no later one answers.
