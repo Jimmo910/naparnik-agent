@@ -73,9 +73,9 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
-struct Repo {
+pub(super) struct Repo {
     _home: TempDir,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     parent: PathBuf,
     token: CancellationToken,
 }
@@ -96,7 +96,7 @@ impl Repo {
         }
     }
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let repo = Self::empty();
         let r = &repo.root;
         git(r, &["init", "-q"]);

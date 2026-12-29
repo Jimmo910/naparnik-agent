@@ -136,6 +136,7 @@ pub struct InputState {
     /// [`Self::take_typed`].
     typed: Option<String>,
     sink: Sink,
+    history_warnings: Option<std::sync::mpsc::Receiver<&'static str>>,
 }
 
 impl InputState {
@@ -275,6 +276,23 @@ impl InputState {
     /// Every message sent from now on is also given to `sink`.
     pub fn set_history_sink(&mut self, sink: Box<dyn FnMut(&str) + Send>) {
         self.sink = Sink(Some(sink));
+    }
+
+    pub fn set_history_warnings(&mut self, warnings: std::sync::mpsc::Receiver<&'static str>) {
+        self.history_warnings = Some(warnings);
+    }
+
+    /// Report a write failure once per session, even if the disk stays full.
+    pub(crate) fn history_warning(&mut self) -> Option<&'static str> {
+        let warning = self.history_warnings.as_ref()?.try_recv().ok()?;
+        self.history_warnings = None;
+        Some(warning)
+    }
+
+    /// Flush outstanding writes before the final transcript.
+    pub fn finish_history(&mut self) -> Option<&'static str> {
+        self.sink = Sink::default();
+        self.history_warning()
     }
 
     /// Sets the width of the field area (prompt included) Up/Down use to find wrapped rows.

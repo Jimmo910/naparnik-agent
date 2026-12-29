@@ -8,7 +8,7 @@ use naparnik_api::{ApiKey, ClientBuilder, ErrorKind, RetryPolicy};
 use naparnik_core::display::sanitize;
 use naparnik_core::proxy::ProxyChoice;
 
-use crate::errors::describe_api_error;
+use crate::errors::describe_api_error_at;
 use crate::proxy::through;
 use crate::text as common;
 
@@ -44,8 +44,10 @@ pub(super) async fn ask(base_url: &str, key: ApiKey, proxy: &Arc<ProxyChoice>) -
     };
     match client.budget().await {
         Ok(_) => Check::Accepted,
-        Err(e) if e.kind() == ErrorKind::Unauthorized => Check::Refused(describe_api_error(&e)),
-        Err(e) => Check::Unchecked(describe_api_error(&e)),
+        Err(e) if e.kind() == ErrorKind::Unauthorized => {
+            Check::Refused(describe_api_error_at(&e, base_url))
+        }
+        Err(e) => Check::Unchecked(describe_api_error_at(&e, base_url)),
     }
 }
 

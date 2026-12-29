@@ -2,7 +2,7 @@
 
 use naparnik_api::{OutgoingMessage, ToolCall, ToolContent, ToolStatus};
 
-use super::{Planned, State, Stop, TurnStats, server_summary};
+use super::{Planned, Run, State, Stop, TurnStats, server_summary};
 use crate::prompts::typed_words;
 use crate::protocol::{Event, ToolKind};
 use crate::queue::{self, Message, MessageQueue};
@@ -119,9 +119,37 @@ impl State {
         result
     }
 
+    pub(super) async fn plan_calls(
+        &mut self,
+        calls: &[ToolCall],
+        ctx: &ToolContext,
+        stats: &mut TurnStats,
+    ) -> Result<(Vec<Run>, Vec<Planned>), Stop> {
+        let mut ids = std::collections::HashSet::new();
+        let repeated =
+            self.config.agent_parent.is_some() && calls.iter().any(|call| !ids.insert(&call.id));
+        let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
+        for call in calls {
+            // The agent report pairs start and finish by id. Even a refusal
+            // during approval must finish before the next command starts.
+            if repeated
+                && call.name == "run_command"
+                && let Some(tool) = self.tools.get(&call.name)
+            {
+                in_order.push(Planned::Later(call.clone(), tool));
+                continue;
+            }
+            match self.plan_call(call, ctx, stats).await? {
+                Some(Planned::Allowed(run)) if run.parallel => parallel.push(run),
+                planned => in_order.extend(planned),
+            }
+        }
+        Ok((parallel, in_order))
+    }
+
     /// Use the current implementation of the name sent with the message. A tool that
     /// temporarily stops offering itself can explain why (for example, a sign-in is due).
-    pub(super) async fn plan_call(
+    async fn plan_call(
         &mut self,
         call: &ToolCall,
         ctx: &ToolContext,

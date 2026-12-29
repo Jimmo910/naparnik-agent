@@ -554,7 +554,7 @@ impl Live {
 
     fn failed(&mut self, kind: ErrorKind, message: &str) {
         self.close_calls();
-        let message = errors::describe_error(kind, message);
+        let message = errors::describe_with_hint(kind, message, Some(&self.ctx.network_hint()));
         let message = sanitize(&message).into_owned();
         match self.turn.take_if(|turn| !turn.cancelled) {
             Some(turn) => {

@@ -10,7 +10,7 @@ use naparnik_core::sandbox::CommandSandbox;
 use super::budget::limit_line;
 use super::doctor_bsl;
 use crate::context::Context;
-use crate::errors::{EXIT_ERROR, EXIT_OK, describe_api_error};
+use crate::errors::{EXIT_ERROR, EXIT_OK, describe_api_error_at};
 use crate::proxy;
 use crate::session;
 use crate::text;
@@ -48,7 +48,8 @@ pub async fn run(ctx: &Context) -> anyhow::Result<u8> {
             }
             Err(e) => {
                 ok = false;
-                println!("{}: {}", text::DOCTOR_REACHABLE, describe_api_error(&e));
+                let reason = describe_api_error_at(&e, client.base_url());
+                println!("{}: {reason}", text::DOCTOR_REACHABLE);
             }
         }
     } else {

@@ -395,12 +395,6 @@ pub fn trust_changed(sections: &str) -> String {
 pub const TRUST_UNPINNED: &str = "Каталог добавлен в доверенные прежней версией naparnik, которая \
      не запоминала содержимое файла настроек: подтвердите доверие ещё раз.";
 pub const SESSION_SAVED: &str = "Сессия:";
-/// The history file of the input field and the external editor (Ctrl+G).
-pub const HISTORY_FAILED: &str = "история ввода недоступна";
-pub const EDITOR_FILE_FAILED: &str = "не удалось создать или прочитать файл для редактора";
-pub const EDITOR_EMPTY: &str = "в $VISUAL или $EDITOR не указана программа";
-pub const EDITOR_NOT_STARTED: &str = "не удалось запустить редактор";
-pub const EDITOR_FAILED: &str = "редактор завершился с ошибкой, текст не изменён";
 pub const JOURNAL_OFF: &str = "журнал сессии не ведётся";
 pub const SESSION_NOT_FOUND: &str = "сессия не найдена:";
 /// "режим сеанса <saved> шире разрешённого настройками, используется <mode>".

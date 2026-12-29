@@ -1078,13 +1078,7 @@ impl State {
         }
         let mut ctx = self.tool_context(cancel.clone());
         ctx.read_tracker = self.config.read_tracker.for_answer();
-        let (mut parallel, mut in_order) = (Vec::new(), Vec::new());
-        for call in calls {
-            match self.plan_call(call, &ctx, stats).await? {
-                Some(Planned::Allowed(run)) if run.parallel => parallel.push(run),
-                planned => in_order.extend(planned),
-            }
-        }
+        let (parallel, in_order) = self.plan_calls(calls, &ctx, stats).await?;
 
         let mut remaining = self
             .run_parallel(parallel, &ctx, stats)

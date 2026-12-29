@@ -2,6 +2,7 @@
 
 mod create;
 mod diff;
+mod replace;
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -40,12 +41,13 @@ fn fresh_record(
 }
 
 /// Replace by rename or publish a new file without clobbering another writer.
-/// `planned` is the metadata from the read, or `None` for a new file.
+/// `planned` is the file from the read, or `None` for a new file.
 /// `false` means the existing file no longer matches the plan.
 fn atomic_write(
+    ctx: &ToolContext,
     target: &Path,
     bytes: &[u8],
-    planned: Option<&fs::Metadata>,
+    planned: Option<&Existing>,
 ) -> std::io::Result<bool> {
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -64,19 +66,8 @@ fn atomic_write(
     let Some(old) = planned else {
         return create::persist(tmp, target, bytes);
     };
-    tmp.as_file().set_permissions(old.permissions())?;
-    if !still_current(target, old) {
-        return Ok(false);
-    }
-    tmp.persist(target).map_err(|e| e.error)?;
-    Ok(true)
-}
-
-fn still_current(target: &Path, old: &fs::Metadata) -> bool {
-    let (Ok(now), Ok(time)) = (fs::symlink_metadata(target), old.modified()) else {
-        return false;
-    };
-    now.is_file() && now.len() == old.len() && now.modified().ok() == Some(time)
+    let lock = replace::lock(&ctx.sandbox.policy().data_dir, target);
+    replace::persist(tmp, old, lock)
 }
 
 /// The temporary file of a file that does not exist yet, opened the way any program creates a
@@ -142,12 +133,11 @@ fn write_and_track(
     canonical: &Path,
     new_text: &str,
     form: (TextEncoding, bool, LineEnding),
-    planned: Option<&fs::Metadata>,
-    old: Option<&Decoded>,
+    planned: Option<&Existing>,
 ) -> Result<(), String> {
-    let bytes = encode_for(new_text, form, old)?;
-    let saved =
-        atomic_write(canonical, &bytes, planned).map_err(|e| model_text::write_failed(path, &e))?;
+    let bytes = encode_for(new_text, form, planned.map(|file| &file.old))?;
+    let saved = atomic_write(ctx, canonical, &bytes, planned)
+        .map_err(|e| model_text::write_failed(path, &e))?;
     if !saved {
         return Err(model_text::STALE.to_owned());
     }
@@ -291,15 +281,7 @@ impl Existing {
     }
 
     fn write(&self, ctx: &ToolContext, path: &str, content: &str) -> Result<(), String> {
-        write_and_track(
-            ctx,
-            path,
-            &self.canonical,
-            content,
-            self.form(),
-            Some(&self.meta),
-            Some(&self.old),
-        )
+        write_and_track(ctx, path, &self.canonical, content, self.form(), Some(self))
     }
 
     fn form(&self) -> (TextEncoding, bool, LineEnding) {
@@ -542,7 +524,6 @@ fn apply_write(
                 content,
                 (TextEncoding::Utf8, bom, LineEnding::Lf),
                 None,
-                None,
             )?;
             Ok((
                 model_text::created(path),
@@ -591,6 +572,74 @@ mod tests {
         let error = apply_write(&ctx, "f.txt", "new", plan).unwrap_err();
         assert_eq!(error, model_text::STALE);
         assert_eq!(fs::read_to_string(path).unwrap(), "mine");
+    }
+
+    #[test]
+    fn competing_replacements_cannot_both_publish_the_same_plan() {
+        use naparnik_core::config::SandboxMode;
+        use naparnik_core::sandbox::SandboxPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let data = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy {
+            data_dir: data.path().to_owned(),
+            ..SandboxPolicy::default()
+        };
+        let mut ctx = ToolContext::new(root.clone(), root.clone());
+        ctx.sandbox = crate::command::command_sandbox(SandboxMode::Off, policy).into();
+        write_file(&ctx, "f.txt", "one").unwrap();
+        let path = root.join("f.txt");
+        let plan = plan_write(&ctx, "f.txt").unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let held = replace::lock(data.path(), &canonical).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let result = apply_write(&ctx, "f.txt", "two", plan);
+        drop(held);
+        assert_eq!(result.unwrap_err(), model_text::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+
+        let other = plan_write(&ctx, "f.txt").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        // An idle lock file remains usable even after an unclean shutdown.
+        let locks = data.path().join("edit-locks");
+        let mut entries = fs::read_dir(&locks).unwrap();
+        let idle = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        #[cfg(unix)]
+        let foreign = fs::File::open(&path).unwrap();
+        #[cfg(unix)]
+        foreign.try_lock().unwrap();
+        write_file(&ctx, "f.txt", "two").unwrap();
+        assert!(idle.is_file());
+        assert_eq!(fs::read_dir(locks).unwrap().count(), 1);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let result = apply_write(&ctx, "f.txt", "new", other);
+        assert_eq!(result.unwrap_err(), model_text::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unsupported_locks_still_require_a_current_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        write_file(&ctx, "f.txt", "one").unwrap();
+        let WritePlan::Existing(old) = plan_write(&ctx, "f.txt").unwrap() else {
+            panic!("missing file");
+        };
+        let publish = |bytes: &[u8]| {
+            let mut tmp = tempfile::NamedTempFile::new_in(&root).unwrap();
+            std::io::Write::write_all(&mut tmp, bytes).unwrap();
+            let error = fs::TryLockError::Error(ErrorKind::Unsupported.into());
+            replace::persist(tmp, &old, Err(error)).unwrap()
+        };
+        assert!(publish(b"two"));
+        assert!(!publish(b"three"));
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"two");
     }
 
     #[test]

@@ -533,6 +533,7 @@ mod tests {
         assert_eq!(cmd("/help"), Command::Help);
         assert_eq!(cmd(" /help "), Command::Help);
         assert_eq!(cmd("/?"), Command::Help);
+        assert!(include_str!("../../../README.md").contains("`/?`"));
         assert_eq!(cmd("  /new  "), Command::New);
         assert_eq!(
             cmd("/mode auto-edit"),
