@@ -986,6 +986,47 @@ async fn the_support_state_is_read_again_right_before_an_edit() {
     assert_eq!(results[1].0, ToolStatus::Ok, "{results:?}");
 }
 
+#[tokio::test]
+async fn a_shared_directory_names_the_locked_catalog_in_the_question() {
+    let (tmp, root) = dump();
+    let shared = tmp.path().join("shared");
+    fs::create_dir_all(shared.join("Ext")).unwrap();
+    let catalogs = tmp.path().join("Catalogs");
+    for (source, name) in [("Склады", "StockLocations"), ("Товары", "Products")] {
+        let xml = fs::read_to_string(catalogs.join(format!("{source}.xml"))).unwrap();
+        let dir = catalogs.join(name);
+        naparnik_testkit::link_dir(&shared, &dir).unwrap();
+        fs::write(dir.with_extension("xml"), xml.replace(source, name)).unwrap();
+    }
+    let module = "Catalogs/StockLocations/Ext/Module.bsl";
+    assert_support_question(&root, module, "Catalogs/Products").await;
+    #[cfg(windows)]
+    {
+        let short = catalog_alias(&catalogs);
+        let module = format!("{short}/Ext/Module.bsl");
+        assert_support_question(&root, &module, "Catalogs/Products").await;
+    }
+}
+
+/// Use a junction with the same spelling on volumes without native short names.
+#[cfg(windows)]
+fn catalog_alias(catalogs: &Path) -> &'static str {
+    let short = catalogs.join("STOCKL~1");
+    let dir = catalogs.join("StockLocations");
+    if !short.exists() {
+        naparnik_testkit::link_dir(&dir, &short).unwrap();
+        let xml = fs::read_to_string(dir.with_extension("xml")).unwrap();
+        assert!(!short.with_extension("xml").exists());
+        fs::write(
+            short.with_extension("xml"),
+            xml.replace("StockLocations", "STOCKL~1"),
+        )
+        .unwrap();
+    }
+    assert_eq!(short.canonicalize().unwrap(), dir.canonicalize().unwrap());
+    "Catalogs/STOCKL~1"
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn a_short_directory_name_identifies_the_editable_catalog() {
@@ -1011,13 +1052,12 @@ async fn check_catalog_name(linked: bool) {
         xml.replace("Склады", "StockLocations"),
     )
     .unwrap();
-    let short = root.join("Catalogs/STOCKL~1");
-    let mut names = vec!["stocklocations"];
-    if short.canonicalize().ok() == Some(dir.canonicalize().unwrap()) {
-        names.push("STOCKL~1");
-    }
+    let names = [
+        "Catalogs/stocklocations",
+        catalog_alias(dir.parent().unwrap()),
+    ];
     for (n, name) in names.iter().enumerate() {
-        let module = format!("Catalogs/{name}/Ext/Module{n}.bsl");
+        let module = format!("{name}/Ext/Module{n}.bsl");
         let (_, results) = write(&root, &exec(), &[&module], &Decision::Allow).await;
         assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
         assert!(dir.join(format!("Ext/Module{n}.bsl")).is_file());

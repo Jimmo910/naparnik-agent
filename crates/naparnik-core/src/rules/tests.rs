@@ -1,5 +1,7 @@
 //! Rule files during a session: changes, subdirectories, limits, `/memory`.
 
+use std::fs;
+
 use super::*;
 use crate::workmate::Level;
 
@@ -409,8 +411,7 @@ fn a_restored_directory_file_is_delivered_once_during_the_turn() {
 }
 
 #[cfg(unix)]
-#[test]
-fn two_links_supply_the_same_rules_after_an_unconfirmed_batch() {
+fn linked_rules() -> Project {
     let project = project();
     let shared = project.path("common/AGENTS.md");
     write(&shared, "shared rules");
@@ -419,6 +420,99 @@ fn two_links_supply_the_same_rules_after_an_unconfirmed_batch() {
         write(&dir.join("file"), "data");
         std::os::unix::fs::symlink(&shared, dir.join("AGENTS.md")).unwrap();
     }
+    project
+}
+
+#[cfg(unix)]
+#[test]
+fn a_returning_link_keeps_the_other_directory_in_force() {
+    let project = linked_rules();
+    let rules = project.started();
+    let y = project.path("y/AGENTS.md");
+    assert!(call(&rules, project.path("y/file")).contains("shared rules"));
+    fs::remove_file(&y).unwrap();
+    let removed = rules.refresh(false);
+    assert_eq!(removed.changed.as_slice(), std::slice::from_ref(&y));
+    rules.taken();
+    assert!(call(&rules, project.path("x/file")).contains("shared rules"));
+    std::os::unix::fs::symlink(project.path("common/AGENTS.md"), &y).unwrap();
+    let fresh = rules.refresh(false);
+    assert_eq!(fresh.changed, [y]);
+    let update = fresh.update.unwrap();
+    assert!(update.contains("shared rules") && !update.contains("gone"));
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_delivered_files_can_join_and_separate_again() {
+    let project = project();
+    let x = project.path("x/AGENTS.md");
+    let y = project.path("y/AGENTS.md");
+    write(&x, "first rules");
+    write(&y, "other rules");
+    let rules = project.started();
+    assert!(call(&rules, x.clone()).contains("first rules"));
+    assert!(call(&rules, y.clone()).contains("other rules"));
+    fs::remove_file(&y).unwrap();
+    std::os::unix::fs::symlink(&x, &y).unwrap();
+    let update = rules.refresh(false).update.unwrap();
+    assert!(!update.contains("gone"), "{update}");
+    assert!(update.contains(&x.display().to_string()));
+    assert!(update.contains(&y.display().to_string()));
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+    let left = INSTRUCTIONS_MAX_CHARS - "root rules".len() - "first rules".len();
+    write(&project.path("z/AGENTS.md"), &"z".repeat(left));
+    assert!(call(&rules, project.path("z/AGENTS.md")).contains(&"z".repeat(left)));
+    fs::remove_file(&y).unwrap();
+    write(&y, "separate again");
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("separate again"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retry_through_another_link_keeps_watching_the_first_path() {
+    let project = linked_rules();
+    let rules = project.started();
+    let x = project.path("x/AGENTS.md");
+    assert!(call(&rules, project.path("x/file")).contains("shared rules"));
+    rules.taken();
+    rules.unconfirmed();
+    assert!(call(&rules, project.path("y/file")).contains("shared rules"));
+    fs::remove_file(&x).unwrap();
+    let fresh = rules.refresh(false);
+    assert_eq!(fresh.changed, [x]);
+    assert!(fresh.update.unwrap().contains("gone"));
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_rules_in_the_preamble_can_become_one() {
+    let project = project();
+    let mut place = project.place();
+    place.cwd = project.path("sub");
+    let (rules, _) = Rules::open(place);
+    rules.refresh(true);
+    rules.taken();
+    let y = project.path("sub/AGENTS.md");
+    fs::remove_file(&y).unwrap();
+    std::os::unix::fs::symlink(project.path("AGENTS.md"), &y).unwrap();
+    assert!(!rules.refresh(false).update.unwrap().contains("gone"));
+    rules.taken();
+    fs::remove_file(&y).unwrap();
+    assert_eq!(rules.refresh(false).changed, [y]);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_links_supply_the_same_rules_after_an_unconfirmed_batch() {
+    let project = linked_rules();
+    let shared = project.path("common/AGENTS.md");
     let rules = project.started();
     assert!(call(&rules, project.path("x/file")).contains("shared rules"));
     rules.taken();

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::{State, Stop};
 use crate::config::SupportMode;
 use crate::engine::PreambleSource;
-use crate::onec::support::LockedObject;
 use crate::onec::support::text::vendor_lock;
+use crate::onec::support::{LockedObject, object_link};
 use crate::permissions::protected::{opened, resolve_links};
 use crate::permissions::{PolicyDecision, resolve_path};
 use crate::refusal::{DenyReason, Note};
@@ -49,24 +49,29 @@ fn owner_path(link: &Path, rest: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A literal entry identifies one junction. For a short name check every matching owner.
-#[cfg(windows)]
+/// Collect the names of objects sharing a directory, including Windows junctions.
 fn junction_names(link: &Path, to: &Path) -> Option<Vec<PathBuf>> {
     let name = link.file_name()?.to_string_lossy();
-    if !name.contains('~') {
+    let object = object_link(link);
+    let short = cfg!(windows) && name.contains('~');
+    if !object && !short {
         return Some(vec![link.to_owned()]);
     }
+    let target = link.canonicalize().ok();
     let mut found = Vec::new();
     for entry in link.parent()?.read_dir().ok()? {
         let path = entry.ok()?.path();
-        if path
-            .file_name()?
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&name)
+        if !object
+            && path
+                .file_name()?
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&name)
         {
             return Some(vec![path]);
         }
-        if path.read_link().is_ok_and(|other| other == to) {
+        if path.read_link().is_ok_and(|other| {
+            other == to || target.is_some() && path.canonicalize().ok() == target
+        }) {
             found.push(path);
         }
     }
@@ -92,14 +97,10 @@ fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> Option<Path
                 ));
             }
         });
-        let Some((link, rest, expanded, _to)) = next else {
+        let Some((link, rest, expanded, to)) = next else {
             return Some(target);
         };
-        #[cfg(windows)]
-        let links = junction_names(&link, &_to)?;
-        #[cfg(not(windows))]
-        let links = [link];
-        for link in links {
+        for link in junction_names(&link, &to)? {
             if let Some(name) = owner_path(&link, &rest)
                 && !other.contains(&name)
             {
@@ -207,6 +208,27 @@ fn a_chain_of_directory_names_keeps_the_owner_of_the_module() {
     let target = edit_target(&path, &root, &mut names);
     assert!(names.contains(&module.join("Module.bsl")));
     assert_eq!(target, Some(root.join("Module.bsl")));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn object_links_can_use_relative_and_absolute_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shared = root.join("shared");
+    let catalogs = root.join("Catalogs");
+    std::fs::create_dir(&catalogs).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink("../shared", catalogs.join("Stock")).unwrap();
+    std::os::unix::fs::symlink(&shared, catalogs.join("Products")).unwrap();
+    let mut names = Vec::new();
+    let target = edit_target(Path::new("Catalogs/Stock/file"), &root, &mut names);
+    assert_eq!(target, Some(shared.join("file")));
+    names.sort();
+    assert_eq!(
+        names,
+        [catalogs.join("Products/file"), catalogs.join("Stock/file")]
+    );
 }
 
 #[cfg(all(test, windows))]
