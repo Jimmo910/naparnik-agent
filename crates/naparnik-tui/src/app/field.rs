@@ -283,13 +283,10 @@ impl App {
         } else {
             text::MESSAGE_RETRY
         };
-        let waiting = self.confirm_input(line, at, hint, fx);
-        if let Some(retry) = &mut self.paste_guard.retry {
-            retry.breaks += 1;
-        }
-        waiting
+        self.confirm_line(line, at, hint, 1, fx)
     }
 
+    /// The file check consumed the Enter. Its retries belong to the check.
     pub(super) fn confirm_input(
         &mut self,
         line: String,
@@ -297,10 +294,24 @@ impl App {
         hint: &str,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
-        if let Some(retry) = &self.paste_guard.retry
+        self.confirm_line(line, at, hint, 0, fx)
+    }
+
+    fn confirm_line(
+        &mut self,
+        line: String,
+        at: Instant,
+        hint: &str,
+        breaks: usize,
+        fx: &mut Vec<AppEffect>,
+    ) -> bool {
+        if let Some(retry) = &mut self.paste_guard.retry
             && retry.line == line
         {
             if at.saturating_duration_since(retry.shown) < super::ANSWER_DELAY {
+                if retry.breaks > 0 {
+                    retry.breaks += breaks;
+                }
                 return true;
             }
             self.paste_guard.retry = None;
@@ -309,7 +320,7 @@ impl App {
         self.paste_guard.retry = Some(Retry {
             line,
             shown: at,
-            breaks: 0,
+            breaks,
         });
         self.paste_guard.drawing_hint = true;
         self.note(hint, self.theme.warning(), fx);
