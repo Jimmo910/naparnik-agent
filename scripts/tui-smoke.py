@@ -6,7 +6,7 @@ Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which st
 mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
-     "line-lf" | "line-edit" | "line-interrupt" | "field"}
+     "line-lf" | "line-edit" | "line-missing" | "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -35,6 +35,7 @@ Scenarios:
 - line-trust: the same paste at the trust question of the line dialogue.
 - line-lf: sendline-style writes and separate line feeds in the line dialogue.
 - line-edit: edit wrapped input, resize a suspended job, send a file path as plain text.
+- line-missing: send a quoted path as text after the file check.
 - line-interrupt: Ctrl+Z without job control, Ctrl+D and Ctrl+C during a turn.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
@@ -815,6 +816,39 @@ def line_lf(cfg):
         raise
 
 
+def send_path_text(tui):
+    tui.wait_for("Отправить путь как текст", 5)
+    tui.pump(0.8)
+    for ch in "/text":
+        tui.keys(ch.encode())
+        tui.pump(0.08)
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Строка принята.", 20)
+    tui.pump(0.8)
+    tui.keys(b"\x04")
+    check(tui.wait_exit(10) == 0, "expected a normal exit")
+    return {"screen": tui.text()}
+
+
+def line_missing(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    cfg["args"] = ["--no-tui", "--trust-project"]
+    tui = Tui(cfg, 100, 40)
+    try:
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith(">"), 20), "expected prompt")
+        path = os.path.join(cfg["cwd"], "новый отчёт.png")
+        tui.keys(b'\x1b[200~"' + path.encode() + b'"\x1b[201~')
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Файл не найден", 5)
+        tui.wait_for("/attach", 5)
+        check("Чтобы прикрепить файл, наберите" not in tui.text(), "expected only the text choice")
+        return send_path_text(tui)
+    finally:
+        if tui.status is None:
+            tui.show("failure")
+            tui.kill()
+
+
 def line_edit(cfg):
     check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     cfg["args"] = ["--no-tui", "--trust-project"]
@@ -856,23 +890,17 @@ def line_edit(cfg):
         tui.enter(SUBMIT_GAP)
         tui.wait_for("Файл не найден", 5)
         tui.wait_for("/attach", 5)
+        tui.wait_for("/text", 5)
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Вложений нет.", 5)
+        field("")
         path = os.path.join(cfg["cwd"], "пример.png")
         with open(path, "wb") as f:
             f.write(b"sample")
         tui.keys(b"\x1b[200~" + path.encode() + b"\x1b[201~")
         tui.enter(SUBMIT_GAP)
         tui.wait_for("Прикрепить файл пример.png к\nвопросу?", 5)
-        tui.wait_for("Отправить путь как текст", 5)
-        tui.pump(0.8)
-        for ch in "/text":
-            tui.keys(ch.encode())
-            tui.pump(0.08)
-        tui.enter(SUBMIT_GAP)
-        tui.wait_for("Строка принята.", 20)
-        tui.pump(0.8)
-        tui.keys(b"\x04")
-        check(tui.wait_exit(10) == 0, "expected a normal exit")
-        return {"screen": tui.text()}
+        return send_path_text(tui)
     finally:
         if tui.status is None:
             tui.show("failure")
@@ -1046,7 +1074,8 @@ def main():
     scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
-                 "line-lf": line_lf, "line-edit": line_edit, "line-interrupt": line_interrupt,
+                 "line-lf": line_lf, "line-edit": line_edit, "line-missing": line_missing,
+                 "line-interrupt": line_interrupt,
                  "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)

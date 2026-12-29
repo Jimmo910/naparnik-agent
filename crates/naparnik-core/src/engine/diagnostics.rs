@@ -190,6 +190,7 @@ impl State {
         closing: Option<Note>,
     ) -> Result<(), Stop> {
         if !super::results::limit_batch(&mut message, self.pending.as_ref()) {
+            self.config.read_tracker.clear();
             // No delivery at all. Offer nested rules again on the next touch.
             if let Some(rules) = &self.config.rules
                 && self

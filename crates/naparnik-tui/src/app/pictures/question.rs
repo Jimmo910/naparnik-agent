@@ -66,14 +66,31 @@ impl Question {
             self.shown.set(None);
         }
         visible.push(actions);
-        visible.push(Line::from(if self.refused {
-            text::TEXT_REFUSED
-        } else if offset < self.last.get() {
-            text::FILE_MORE
-        } else {
-            text::FILE_KEYS
-        }));
+        visible.push(self.hint(width, offset < self.last.get()));
         visible
+    }
+
+    fn hint(&self, width: u16, more: bool) -> Line<'static> {
+        let (keys, notice, compact) = match (more, self.refused) {
+            (true, false) => return Line::from(text::FILE_MORE),
+            (false, false) => return Line::from(text::FILE_KEYS),
+            (true, true) => (
+                text::FILE_MORE,
+                text::FILE_REFUSED,
+                text::FILE_SCROLL_REFUSED,
+            ),
+            (false, true) => (
+                text::FILE_ARROWS,
+                text::TEXT_REFUSED,
+                text::FILE_CHOICE_REFUSED,
+            ),
+        };
+        let hint = Line::from(format!("{keys} · {notice}"));
+        if hint.width() <= usize::from(width) {
+            hint
+        } else {
+            Line::from(compact)
+        }
     }
 
     fn key(&mut self, key: KeyCode, at: Instant) -> bool {
@@ -89,8 +106,9 @@ impl Question {
                     .is_some_and(|when| at.saturating_duration_since(when) >= ANSWER_DELAY) =>
             {
                 if key == KeyCode::Enter {
-                    return true;
+                    return !self.refused;
                 }
+                self.refused = false;
                 self.allow = key == KeyCode::Left;
             }
             _ => {}
@@ -119,13 +137,12 @@ impl App {
             }
             return;
         };
-        if burst && !cancel {
+        if !cancel && (burst || matches!(key.code, KeyCode::Char(_))) {
             question.allow = false;
             question.refused |= matches!(key.code, KeyCode::Char(_))
                 || (key.code == KeyCode::Enter && self.paste_guard.dialog_char.is_some());
             return;
         }
-        question.refused = false;
         if !cancel && (!key.modifiers.is_empty() || !question.key(key.code, at)) {
             return;
         }

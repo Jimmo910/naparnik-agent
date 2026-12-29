@@ -131,9 +131,6 @@ pub struct InputState {
     search: Option<Search>,
     /// The cursor and the length of the text where the typing not yet checked for a paste began.
     burst: Option<(usize, usize)>,
-    /// Started with a key or a single pasted path in an empty field. History, the editor,
-    /// restored messages and model events do not start file inspections.
-    pub(crate) direct_path: bool,
     /// Big pastes so far, for their numbers.
     pastes: u32,
     /// [`Self::take_typed`].
@@ -197,7 +194,6 @@ impl InputState {
 
     /// Empties the field (e.g. Ctrl+C on an idle app with text); history browsing stops.
     pub fn clear(&mut self) {
-        self.direct_path = false;
         self.search = None;
         self.burst = None;
         self.editor.clear();
@@ -221,7 +217,6 @@ impl InputState {
     }
 
     fn change_text(&mut self, change: impl FnOnce(&mut Editor)) {
-        self.direct_path = false;
         self.search = None;
         self.burst = None;
         change(&mut self.editor);
@@ -301,10 +296,10 @@ impl InputState {
     /// Inserts pasted text at the cursor. A paste never sends, whatever it contains.
     pub fn paste(&mut self, text: &str) {
         self.editor.pace.after_paste(None);
-        self.direct_path = false;
         if self.search.is_some() {
             return self.extend_query(text);
         }
+        self.editor.direct_path = false;
         let start = self.editor.cursor();
         self.editor.insert(text);
         self.burst = None;
@@ -456,7 +451,7 @@ impl InputState {
 
     fn insert(&mut self, text: &str) {
         if self.is_empty() {
-            self.direct_path = true;
+            self.mark_path();
             self.editor.pace = Pace::default();
         }
         self.burst
@@ -525,7 +520,6 @@ impl InputState {
             self.history.newer()
         };
         if let Some(field) = recalled {
-            self.direct_path = false;
             self.editor = field;
             self.burst = None;
             self.preferred_col = None;

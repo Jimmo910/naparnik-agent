@@ -54,6 +54,7 @@ fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
         );
         assert!(result.stderr.contains("NAPARNIK_CHILD_COMMAND"));
         assert!(result.stderr.contains("новый терминал"));
+        assert!(result.stderr.contains("SSH или tmux, начните новый сеанс"));
     }
     let result = run_with_stdin(
         nested(),
@@ -74,6 +75,21 @@ fn child_commands_refuse_files_even_with_saved_consent_and_piped_input() {
     assert!(server.received().is_empty());
     if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
         super::launch::hosted_cases();
+    }
+}
+
+#[test]
+fn the_attachment_guide_names_the_child_commands() {
+    let guide = include_str!("../../../../../README.md")
+        .split_once("## Вложения к вопросу")
+        .unwrap()
+        .1
+        .split("### В диалоге")
+        .next()
+        .unwrap();
+    for term in ["`!`", "проверок", "хуков", "локальных серверов MCP"]
+    {
+        assert!(guide.contains(term), "{term}");
     }
 }
 
@@ -301,8 +317,56 @@ fn a_failed_upload_even_on_http_200_never_sends_text_alone() {
     let r = run(sb.command(Some(&server.url()), true), &args);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert!(r.stderr.contains("form.pdf") && r.stderr.contains("page 1.png"));
+    assert!(!r.stderr.contains("Черновик сохранён"));
     assert!(r.stdout.is_empty());
     server.verify();
+}
+
+#[test]
+fn the_line_dialog_reports_a_recovered_draft_after_a_failed_upload() {
+    let (sb, server) = setup();
+    grant(&sb, &server);
+    upload(&server, SHEET, "failed");
+    let r = run_with_stdin(
+        sb.command(Some(&server.url()), true),
+        &["--no-tui", "--trust-project"],
+        "/attach form.pdf\nСравни\n/quit\n",
+    );
+    assert!(
+        r.stdout.contains("Черновик сохранён"),
+        "{} {}",
+        r.stdout,
+        r.stderr
+    );
+    assert!(r.stdout.contains("Сравни"));
+    server.verify();
+}
+
+#[test]
+fn status_reports_the_saved_choice_separately_from_upload_availability() {
+    let (sb, server) = setup();
+    grant(&sb, &server);
+    let lock = sb.config_dir().join("attachment-consent.toml.lock");
+    std::fs::rename(&lock, sb.config_dir().join("original")).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let other = MockServer::start();
+    for (address, expected) in [
+        (&server, "Согласие сохранено"),
+        (&other, "Согласие не сохранено"),
+    ] {
+        let r = run(
+            sb.command(Some(&address.url()), true),
+            &["attachments", "status"],
+        );
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        assert!(r.stdout.contains(expected), "{}", r.stdout);
+        assert!(
+            r.stderr.contains("Загрузка сейчас невозможна"),
+            "{}",
+            r.stderr
+        );
+        assert!(address.received().is_empty());
+    }
 }
 
 #[test]

@@ -34,22 +34,28 @@ fn paste_label(pasted: &str, pastes: &mut u32) -> Option<String> {
 }
 
 impl InputState {
+    pub(crate) fn direct_path(&self) -> bool {
+        self.editor.direct_path
+    }
+
+    pub(crate) fn mark_path(&mut self) {
+        self.editor.direct_path = true;
+    }
+
     pub(crate) fn take_path(&mut self) -> Editor {
         let draft = std::mem::take(&mut self.editor);
         self.clear();
         draft
     }
 
-    /// Returns whether the original text came in a burst of keys.
-    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_at: Option<Instant>) -> bool {
-        let fast = draft.pace.came_fast();
+    /// Only a deliberate return to the field records a choice to keep this exact text.
+    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_at: Option<Instant>) {
         if draft.paste_in(0..draft.text().len()).is_some() {
             draft.pace.require_confirmation();
         }
         draft.pace.kept_path = chosen_at;
         if self.is_empty() {
             self.editor = draft;
-            self.direct_path = true;
             self.edited();
         } else {
             self.paste(&draft.expanded());
@@ -57,7 +63,6 @@ impl InputState {
                 self.editor.pace.require_confirmation();
             }
         }
-        fast
     }
 
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing

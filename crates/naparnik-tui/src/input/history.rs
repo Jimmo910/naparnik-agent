@@ -53,6 +53,7 @@ impl History {
             .retain(|f| f.expanded() != entry || f.typed() != typed);
         let mut sent = field.clone();
         sent.pace = Default::default();
+        sent.direct_path = false;
         self.fields.push(sent);
         if self.entries.last() != Some(&entry) {
             self.entries.push(entry);

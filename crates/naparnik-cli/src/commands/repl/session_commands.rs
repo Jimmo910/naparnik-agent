@@ -9,10 +9,28 @@ use naparnik_core::slash::{self, Command, CopyWhat};
 use naparnik_tui::host::Copied;
 
 use super::Repl;
+use super::switch::{open_for_switch, until_interrupt};
 use crate::clipboard;
-use crate::history;
 use crate::journal_commands::{self, Export};
+use crate::signals::Interrupts;
 use crate::text;
+
+/// Report the saved branch even if opening it fails or is interrupted.
+async fn wait_for_fork(
+    interrupts: &mut Interrupts,
+    copying: impl Future<Output = Result<journal_commands::Forked, String>>,
+    report: impl FnOnce(&str),
+) -> Option<journal_commands::Forked> {
+    match until_interrupt(interrupts, copying).await {
+        Some(Ok(branch)) => {
+            report(&branch.note);
+            return Some(branch);
+        }
+        Some(Err(e)) => eprintln!("{}: {e}", text::ERROR),
+        None => report(text::REPL_FORK_INTERRUPTED),
+    }
+    None
+}
 
 impl Repl {
     pub(super) async fn session_command(&mut self, command: Command) -> anyhow::Result<()> {
@@ -56,22 +74,16 @@ impl Repl {
     /// Switches to a new branch of this session.
     async fn fork(&mut self) -> anyhow::Result<()> {
         let journal = self.session.journal();
-        let forked = match journal_commands::fork(&self.ctx.dirs.data, &journal).await {
-            Ok(forked) => forked,
-            Err(e) => {
-                eprintln!("{}: {e}", text::ERROR);
-                return Ok(());
-            }
+        let forking = journal_commands::fork(&self.ctx.dirs.data, &journal);
+        let report = |line: &str| println!("{line}");
+        let copying = wait_for_fork(&mut self.term.interrupts, forking, report);
+        let Some(forked) = copying.await else {
+            return Ok(());
         };
         self.retention.protect(&forked.session_id);
-        let locked = match history::open(&forked.path) {
-            Ok(locked) => locked,
-            Err(e) => {
-                eprintln!("{}: {}: {e}", text::ERROR, text::REPL_RESUME_FAILED);
-                return Ok(());
-            }
+        let Some(locked) = open_for_switch(&mut self.term.interrupts, &forked.path).await else {
+            return Ok(());
         };
-        println!("{}", forked.note);
         // The branch goes on in the mode this session is in now.
         let asked = self.setup.mode;
         self.setup.mode = Some(self.mode);
@@ -131,6 +143,27 @@ fn copy_result(copied: Copied, terminal: bool, warning: Option<&str>) -> (Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fork_reports_the_branch_before_open_and_explains_an_interrupted_copy() {
+        let mut interrupts = crate::signals::Interrupts::new().unwrap();
+        let keys = interrupts.keyboard();
+        let mut notices = Vec::new();
+        let branch = journal_commands::Forked {
+            session_id: "branch".into(),
+            path: "branch.jsonl".into(),
+            note: "saved branch".into(),
+        };
+        let ready = std::future::ready(Ok(branch));
+        let saved = wait_for_fork(&mut interrupts, ready, |s| notices.push(s.to_owned())).await;
+        assert!(saved.is_some());
+        assert_eq!(notices, ["saved branch"]);
+        keys.send(()).unwrap();
+        let pending = std::future::pending();
+        let stopped = wait_for_fork(&mut interrupts, pending, |s| notices.push(s.to_owned())).await;
+        assert!(stopped.is_none());
+        assert!(notices[1].contains("/resume"));
+    }
 
     #[test]
     fn the_terminal_takes_the_text_only_when_it_is_one() {

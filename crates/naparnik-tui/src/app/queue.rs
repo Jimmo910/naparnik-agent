@@ -4,7 +4,7 @@
 //! returns to the input field when the turn (or the command) was stopped.
 
 use naparnik_core::display::sanitize;
-use naparnik_core::protocol::Event;
+use naparnik_core::protocol::{Event, Op};
 use naparnik_core::queue::{Deliveries, MessageQueue, Queued};
 use naparnik_core::session::shown;
 use naparnik_core::slash::{AgentsCommand, shell_command};
@@ -24,6 +24,8 @@ pub(super) struct Queue {
     deliveries: Deliveries,
     /// A turn was started from the queue, the engine has not begun it yet.
     starting: bool,
+    /// The user stopped the running turn, possibly after its last engine event was sent.
+    interrupting: bool,
 }
 
 impl App {
@@ -77,6 +79,23 @@ impl App {
         };
         self.input.bring_back(&[entry.shown().to_owned()]);
         true
+    }
+
+    pub(super) fn track_interrupt(&mut self, fx: &[AppEffect]) {
+        self.queue.interrupting = self.is_busy()
+            && (self.queue.interrupting || fx.contains(&AppEffect::SendOp(Op::Interrupt)));
+    }
+
+    /// Preserve the actual answer or error on screen. Only the queue and scheduler
+    /// need to know that the user stopped automatic follow-up.
+    pub(super) fn follow_up_event<'a>(&self, event: &'a Event) -> &'a Event {
+        if self.queue.interrupting
+            && matches!(event, Event::TurnCompleted { .. } | Event::Error { .. })
+        {
+            &Event::TurnInterrupted
+        } else {
+            event
+        }
     }
 
     /// After the app handled `event`.

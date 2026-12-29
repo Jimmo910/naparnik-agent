@@ -374,6 +374,14 @@ fn editing_suspending_and_sending_a_path_as_text() {
     });
 }
 
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn a_missing_path_can_be_sent_with_its_quotes() {
+    check_line_message("line-missing", |sb| {
+        format!("\"{}\"", sb.project().join("новый отчёт.png").display())
+    });
+}
+
 fn check_line_message(scenario: &str, expected: impl FnOnce(&Sandbox) -> String) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;

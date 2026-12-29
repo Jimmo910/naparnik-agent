@@ -16,6 +16,7 @@ pub const PATH_HINT: &str =
     "Файл не прикреплён. Проверьте путь и формат файла. Для выбора файла введите /attach.";
 pub const KEEP: &str = "Оставить текстом";
 pub const ADD: &str = "Прикрепить";
+pub const DRAFT_SAVED: &str = "Черновик сохранён в этом диалоге.";
 
 pub fn offer(name: &str) -> String {
     format!("Прикрепить файл {} к вопросу?", sanitize(name))

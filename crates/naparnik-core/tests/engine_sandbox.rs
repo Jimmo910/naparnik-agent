@@ -131,6 +131,41 @@ async fn an_escalation_is_asked_in_full_auto_despite_allow_rules() {
 }
 
 #[tokio::test]
+async fn an_escalation_shows_the_tool_notice_and_the_reason_together() {
+    let script = ScriptedBackend::new();
+    let args = r#"{"command":"npm ci","unsandboxed":true,"reason":"нужна сеть","must_ask":"Проверьте настройки вложений."}"#;
+    script
+        .expect_create("conv-1")
+        .expect_send(call_turn("u1", "a1", "c1", args))
+        .expect_send(after("t1", "a1", "c1", "a2"))
+        .always_budget(Ok(budget()));
+    let log = Log::default();
+    let mut h = Harness::start(
+        script,
+        commands(&log),
+        policy_with(PermissionMode::FullAuto, allow_all())
+            .with_confirmations(Confirmations::SkipAll),
+        config(),
+    )
+    .await;
+    h.input("поставь");
+    let events = h.until(is_approval).await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::ApprovalRequested {
+            kind: ApprovalKind::Unsandboxed, reason: Some(reason), always: None, ..
+        }) if reason.starts_with("Проверьте настройки вложений.") && reason.contains(REASON)
+    ));
+    h.send(Op::Approval {
+        request_id: Harness::request_id(&events),
+        decision: Decision::Deny { comment: None },
+    });
+    h.turn().await;
+    assert!(log.lines().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_denied_escalation_does_not_run() {
     let script = ScriptedBackend::new();
     script
@@ -286,7 +321,8 @@ async fn an_ask_rule_still_asks_an_escalation_under_yolo() {
         matches!(
             events.last(),
             Some(Event::ApprovalRequested { kind: ApprovalKind::Unsandboxed, reason: Some(r), .. })
-                if r == REASON
+                if r.starts_with("нужно подтверждение по правилу run_command(npm *)")
+                    && r.ends_with(REASON)
         ),
         "{events:?}"
     );

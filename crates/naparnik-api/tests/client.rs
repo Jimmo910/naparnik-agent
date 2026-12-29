@@ -112,6 +112,23 @@ async fn list_conversations() {
 }
 
 #[tokio::test]
+async fn conversation_size_is_limited_even_without_content_length() {
+    let server = MockServer::start();
+    let mut chunks = vec![vec![b' '; 1024 * 1024]; 64];
+    chunks.push(vec![b' ']);
+    server.expect_request(
+        Expectation::get(&path(&format!("/conversations/{C}")))
+            .respond(MockResponse::sse_chunks(chunks, Duration::ZERO)),
+    );
+    let (client, sleeps) = client(&server);
+    let err = client.get_conversation(C).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Decode);
+    assert!(err.to_string().contains("диалог больше 64 МиБ"), "{err}");
+    assert!(sleeps.lock().unwrap().is_empty());
+    server.verify();
+}
+
+#[tokio::test]
 async fn get_conversation_parses_the_typo_fix_fixture() {
     let server = MockServer::start();
     server.expect_request(
