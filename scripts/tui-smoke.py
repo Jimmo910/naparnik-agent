@@ -4,7 +4,7 @@ the `pyte` terminal emulator (which answers cursor position queries, `ESC[6n`, a
 
 Driven by the ignored Rust test `crates/naparnik-cli/tests/tui_pty.rs`, which starts the scripted
 mock server and passes a JSON file:
-    {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "no-cursor-reply" | "no-key" |
+    {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "comment-tab" | "no-cursor-reply" | "no-key" |
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
      "line-lf" | "line-edit" | "line-missing" | "line-interrupt" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
@@ -20,6 +20,7 @@ Scenarios:
   idle, at most one empty row between the history and the input field (the viewport shrinks to
   what it shows); `/status`; Ctrl+D ends with exit code 0 and the viewport cleared. After
   start-up the program must never ask for the cursor position.
+- comment-tab: after refused text, one separate Tab opens the empty command comment.
 - no-cursor-reply: the adaptive screen starts and exits without any cursor query or reply;
   cooked mode and the main screen are restored, and the transcript survives.
 - no-key: a clean machine without a key opens the local wizard; /exit returns 0 with the
@@ -483,6 +484,36 @@ def answer_approval(tui):
         tui.log("the answer was not taken: sending y once more")
         tui.keys(b"y")
         check(tui.wait_gone("Разрешить?", 5), "the approval dialog did not take a second y")
+
+
+def comment_tab(cfg):
+    check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
+    tui = Tui(cfg, 100, 32)
+    try:
+        choose_trust(tui, True)
+        command(tui, "проверь")
+        tui.wait_for("Разрешить?", 20)
+        tui.wait_spinner_moves(APPROVAL_TOOL_LINE, 2, 10)
+        tui.pump(0.6)
+        tui.keys(b"y\r")
+        tui.wait_for("текст не принят", 5)
+        tui.pump(2.5)
+        check("Разрешить?" in tui.text() and "Пояснение:" not in tui.text(), tui.text())
+        tui.keys(b"\t")
+        tui.wait_for("Пояснение: ▏", 5)
+        tui.keys(b"n")
+        tui.wait_for("Пояснение: n▏", 5)
+        tui.enter(0.8)
+        tui.wait_for("Команда отменена.", 20)
+        tui.pump(1.0)
+        tui.keys(b"\x04")
+        code = tui.wait_exit(10)
+        check(code == 0, f"exit code {code}, expected 0")
+        return {"exit_code": code}
+    except Failure:
+        tui.show("failure")
+        tui.kill()
+        raise
 
 
 def no_cursor_reply(cfg):
@@ -1079,7 +1110,8 @@ def field(cfg):
 def main():
     with open(sys.argv[1], encoding="utf-8") as f:
         cfg = json.load(f)
-    scenarios = {"turn": turn, "no-cursor-reply": no_cursor_reply, "no-key": no_key,
+    scenarios = {"turn": turn, "comment-tab": comment_tab,
+                 "no-cursor-reply": no_cursor_reply, "no-key": no_key,
                  "phrases": phrases, "scroll": scroll, "scroll-sigterm": scroll,
                  "mouse-off": mouse_off, "line-queue": line_queue, "line-trust": line_trust,
                  "line-lf": line_lf, "line-edit": line_edit, "line-missing": line_missing,

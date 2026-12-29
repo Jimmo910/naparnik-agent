@@ -161,6 +161,81 @@ fn a_short_paste_shows_the_refusal_below_the_open_permission_question() {
 }
 
 #[test]
+fn the_first_separate_tab_after_refused_text_opens_an_empty_comment() {
+    for text in ["y\n", "xy", "y\n\t", "y\t"] {
+        let shown = Instant::now();
+        let mut ui = permission_question(shown);
+        let at = shown + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(at, keys(text))).is_empty());
+        assert!(ui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+        let tab = at + ANSWER_DELAY * 5;
+        assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
+        assert!(ui.handle(AppInput::Tick(tab + ANSWER_DELAY)).is_empty());
+        assert_eq!(ui.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+        assert!(screen(&ui).contains(crate::text::APPROVAL_COMMENT));
+    }
+}
+
+#[test]
+fn tabs_with_pasted_text_keep_the_permission_question_open() {
+    let shown = Instant::now();
+    let at = shown + ANSWER_DELAY;
+    let later = at + ANSWER_DELAY * 2;
+    let tab = key(KeyCode::Tab);
+    let paste = TermEvent::Paste("draft\tmore".into());
+    for batch in [
+        pass(at + Duration::from_millis(1), keys("\t")),
+        pass(at + Duration::from_millis(100), keys("\t")),
+        pass(later, keys("y\t")),
+        pass(later, keys("\ttext")),
+        pass(later, [tab.clone(), paste.clone()]),
+        pass(later, [paste, tab]),
+    ] {
+        let mut ui = permission_question(shown);
+        assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
+        assert!(apply(&mut ui, batch).is_empty());
+        assert!(ui.handle(AppInput::Tick(later + ANSWER_DELAY)).is_empty());
+        assert!(ui.approval.as_ref().unwrap().comment.is_none());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+    }
+}
+
+#[test]
+fn text_continuing_in_the_next_read_cancels_a_comment_tab() {
+    let shown = Instant::now();
+    let at = shown + ANSWER_DELAY;
+    let tab = at + ANSWER_DELAY * 2;
+    let next = tab + Duration::from_millis(1);
+    for batch in [
+        pass(next, keys("y\n")),
+        pass(next, [TermEvent::Paste("draft".into())]),
+    ] {
+        let mut ui = permission_question(shown);
+        assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
+        assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
+        assert!(ui.handle(AppInput::Tick(tab)).is_empty());
+        assert!(apply(&mut ui, batch).is_empty());
+        assert!(ui.handle(AppInput::Tick(next + ANSWER_DELAY)).is_empty());
+        assert!(ui.approval.as_ref().unwrap().comment.is_none());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+    }
+}
+
+#[test]
+fn a_tab_just_after_a_letter_stays_with_the_text() {
+    let shown = Instant::now();
+    let mut ui = permission_question(shown);
+    let at = shown + ANSWER_DELAY;
+    assert!(apply(&mut ui, pass(at, keys("y"))).is_empty());
+    let tab = at + Duration::from_millis(50);
+    assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
+    assert!(ui.handle(AppInput::Tick(tab + ANSWER_DELAY)).is_empty());
+    assert!(ui.approval.as_ref().unwrap().comment.is_none());
+    assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+}
+
+#[test]
 fn history_search_only_reports_line_breaks_inserted_into_the_draft() {
     let mut ui = app();
     ui.input.set_history(vec!["draft".into()]);

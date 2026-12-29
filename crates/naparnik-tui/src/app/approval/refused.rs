@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
+use naparnik_core::protocol::ApprovalKind;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -173,9 +174,22 @@ impl ApprovalPrompt {
                 }
                 _ => {}
             }
-        } else if plain || line_break(key) {
+        } else if plain || line_break(key) || self.comment_tab(key) {
             self.refuse_text();
         }
+    }
+
+    /// In a tool permission prompt this key only opens an empty field.
+    pub(in crate::app) fn comment_tab(&self, key: KeyEvent) -> bool {
+        key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+            && self.comment.is_none()
+            && self.asked.is_none()
+            && matches!(self.kind, ApprovalKind::Tool | ApprovalKind::Unsandboxed)
+    }
+
+    pub(in crate::app) fn comment_tab_after_refusal(&self, key: KeyEvent) -> bool {
+        self.text_refused && self.comment_tab(key)
     }
 
     /// A paste goes into the comment field, cleaned as in the input field; otherwise it is not taken.

@@ -158,6 +158,17 @@ impl App {
                 || self.resume.as_ref().is_some_and(|list| list.deleting))
     }
 
+    fn tab_in_text(&self, key: KeyEvent, gap: Duration, burst: bool) -> bool {
+        let Some(prompt) = &self.approval else {
+            return burst;
+        };
+        if prompt.comment_tab_after_refusal(key) {
+            // After a pause, App::held checks for text following Tab.
+            return gap < ANSWER_DELAY;
+        }
+        burst || (prompt.comment_tab(key) && self.after_dialog_text(gap))
+    }
+
     fn continue_draft(&mut self, key: KeyEvent, pass: PassContext) {
         if self.dialog_open() || self.input.cursor() != self.input.text().len() {
             return;
@@ -225,7 +236,7 @@ impl App {
             KeyCode::Left | KeyCode::Right if self.files.asking() => {
                 gap < ANSWER_GAP || pass.text_at.is_some()
             }
-            KeyCode::Tab => burst || pass.text_at.is_some(),
+            KeyCode::Tab => pass.text_at.is_some() || self.tab_in_text(key, gap, burst),
             KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
             KeyCode::Enter => burst || pass.text_at.is_some() || self.input.pace().together(at),
