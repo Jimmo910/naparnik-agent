@@ -597,6 +597,53 @@ fn questions_keep_words_and_split_only_an_oversized_path() {
 }
 
 #[test]
+fn a_short_file_question_window_shows_how_to_continue_after_a_paste() {
+    let mut ui = app();
+    let body = "first\nsecond\nthird\nlast";
+    reply(&mut ui, FileReply::Question(body.into()));
+    let mut at = Instant::now();
+    ui.handle(AppInput::Tick(at));
+    assert!(ui.handle(AppInput::Paste("y\n".into())).is_empty());
+    for _ in 0..2 {
+        let wide = dialog_lines(&ui, 80, 5);
+        assert!(wide.last().unwrap().to_string().contains(text::FILE_MORE));
+        let rows = dialog_lines(&ui, 40, 5);
+        assert!(rows.last().unwrap().width() <= 40);
+        let hint = rows.last().unwrap().to_string();
+        assert!(hint.contains("PgDn") && hint.contains("Esc"), "{hint}");
+        assert!(hint.contains("текст не принят"), "{hint}");
+        assert!(!hint.contains('←'));
+        at += ANSWER_DELAY;
+        assert!(press(&mut ui, KeyCode::PageDown, at).is_empty());
+        ui.handle(AppInput::Tick(at));
+    }
+    let rows = dialog_lines(&ui, 40, 5);
+    assert_eq!(rows[1].to_string(), "last");
+    let hint = rows.last().unwrap();
+    assert!(hint.width() <= 40);
+    let hint = hint.to_string();
+    assert!(hint.contains("← →") && hint.contains("Enter"), "{hint}");
+    assert!(hint.contains("текст не принят"), "{hint}");
+    let narrow = dialog_lines(&ui, 20, 5);
+    let start: String = narrow
+        .last()
+        .unwrap()
+        .to_string()
+        .chars()
+        .take(20)
+        .collect();
+    assert!(start.contains("← →") && start.contains("Enter"), "{start}");
+    at += ANSWER_DELAY;
+    assert!(press(&mut ui, KeyCode::Enter, at).is_empty());
+    assert!(ui.handle(AppInput::Tick(at + ANSWER_GAP)).is_empty());
+    at += ANSWER_DELAY;
+    press(&mut ui, KeyCode::Left, at);
+    press(&mut ui, KeyCode::Enter, at + ANSWER_GAP);
+    let fx = ui.handle(AppInput::Tick(at + ANSWER_GAP * 2));
+    assert!(fx.contains(&request(FileRequest::Answer(true))));
+}
+
+#[test]
 fn a_paste_during_a_turn_goes_through_the_normal_queue() {
     use naparnik_core::queue::{MessageQueue, Queued};
 

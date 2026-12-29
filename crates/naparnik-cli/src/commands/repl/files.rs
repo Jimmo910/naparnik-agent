@@ -133,11 +133,16 @@ impl<'a> FilePrompts<'a> {
     }
 }
 
+enum PathOffer {
+    File(String),
+    TextOnly(&'static str),
+}
+
 async fn check_line_path(
     path: &str,
     check: impl Future<Output = Result<String, &'static str>>,
     status: impl FnOnce(&'static str),
-) -> Result<Option<String>, String> {
+) -> Option<PathOffer> {
     tokio::pin!(check);
     let result = tokio::select! {
         biased;
@@ -148,9 +153,9 @@ async fn check_line_path(
         result = &mut check => result,
     };
     match result {
-        Ok(name) => Ok(Some(name)),
-        Err(reason) if files::path_token(path) => Err(text::path_error(reason)),
-        Err(_) => Ok(None),
+        Ok(name) => Some(PathOffer::File(name)),
+        Err(reason) if files::path_token(path) => Some(PathOffer::TextOnly(reason)),
+        Err(_) => None,
     }
 }
 
@@ -160,11 +165,22 @@ enum PathAnswer {
     Cancel,
 }
 
-fn path_answer(input: &str, answer: Option<&str>, code: &str) -> PathAnswer {
-    match answer {
-        Some(text::SEND_PATH) => PathAnswer::Text(input.to_owned()),
-        Some(answer) if answer == code => PathAnswer::Attach(FileCommand::attach(input)),
-        _ => PathAnswer::Cancel,
+impl PathOffer {
+    fn prompt(&self, code: &str) -> String {
+        match self {
+            Self::File(name) => text::path_choice(&files::text::offer(name), Some(code)),
+            Self::TextOnly(reason) => text::path_choice(reason, None),
+        }
+    }
+
+    fn answer(&self, input: &str, answer: Option<&str>, code: &str) -> PathAnswer {
+        match (self, answer) {
+            (_, Some(text::SEND_PATH)) => PathAnswer::Text(input.to_owned()),
+            (Self::File(_), Some(answer)) if answer == code => {
+                PathAnswer::Attach(FileCommand::attach(input))
+            }
+            _ => PathAnswer::Cancel,
+        }
     }
 }
 
@@ -284,22 +300,21 @@ impl Repl {
             return Ok(false);
         };
         let check = crate::attachments::path::inspect(path);
-        match check_line_path(path, check, |line| eprintln!("{line}")).await {
-            Ok(Some(name)) => self.choose_path(input, &name).await?,
-            Ok(None) => return Ok(false),
-            Err(reason) => eprintln!("{reason}"),
-        }
+        let Some(offer) = check_line_path(path, check, |line| eprintln!("{line}")).await else {
+            return Ok(false);
+        };
+        self.choose_path(input, &offer).await?;
         Ok(true)
     }
 
-    async fn choose_path(&mut self, input: &str, name: &str) -> anyhow::Result<()> {
+    async fn choose_path(&mut self, input: &str, offer: &PathOffer) -> anyhow::Result<()> {
         loop {
             let id = new_session_id();
             let code = &id[id.len() - 4..];
-            let prompt = text::path_choice(&files::text::offer(name), code);
+            let prompt = offer.prompt(code);
             let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
             let read = prompts.term.ask(&prompt).await?;
-            match path_answer(input, prompts.line(read).as_deref(), code) {
+            match offer.answer(input, prompts.line(read).as_deref(), code) {
                 PathAnswer::Text(message) => return self.send_message(message).await,
                 PathAnswer::Attach(file) => {
                     if self.apply_file_command(file).await? || self.eof {
@@ -447,11 +462,11 @@ mod tests {
         ] {
             let offer = crate::attachments::path::offer_with(line, |_| false, |_| panic!());
             let check = std::future::ready(offer);
-            let name = check_line_path(line, check, |_| {}).await.unwrap().unwrap();
-            let prompt = text::path_choice(&files::text::offer(&name), "1234");
+            let choice = check_line_path(line, check, |_| {}).await.unwrap();
+            let prompt = choice.prompt("1234");
             assert!(prompt.contains(line) && prompt.contains(text::SEND_PATH));
             assert!(matches!(
-                path_answer(line, Some("/text"), "1234"),
+                choice.answer(line, Some("/text"), "1234"),
                 PathAnswer::Text(message) if message == line
             ));
         }
@@ -460,18 +475,19 @@ mod tests {
     #[test]
     fn only_the_displayed_code_selects_the_file() {
         let line = r#""Z:\my docs\scan.pdf""#;
+        let choice = PathOffer::File("scan.pdf".into());
         for answer in [None, Some(""), Some("yes"), Some("text"), Some("123")] {
             assert!(matches!(
-                path_answer(line, answer, "1234"),
+                choice.answer(line, answer, "1234"),
                 PathAnswer::Cancel
             ));
         }
         assert!(matches!(
-            path_answer(line, Some("1234"), "1234"),
+            choice.answer(line, Some("1234"), "1234"),
             PathAnswer::Attach(file) if file == FileCommand::attach(line)
         ));
         assert!(matches!(
-            path_answer(line, Some("/text"), "1234"),
+            choice.answer(line, Some("/text"), "1234"),
             PathAnswer::Text(message) if message == line
         ));
     }
@@ -486,7 +502,11 @@ mod tests {
         let sentence = "/docs/project найди отчёт.docx";
         let result = check_line_path(sentence, check, |line| status.push(line)).await;
         assert_eq!(status, [files::text::CHECKING_PATH]);
-        assert_eq!(result, Ok(None));
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_single_unavailable_path_offers_only_text_or_cancel() {
         for path in [
             r"C:\docs\scan.pdf",
             r#""C:\docs\my scan.pdf""#,
@@ -494,9 +514,20 @@ mod tests {
         ] {
             for reason in [files::text::PATH_TIMEOUT, files::text::PATH_UNAVAILABLE] {
                 let check = std::future::ready(Err(reason));
-                let error = check_line_path(path, check, |_| {}).await.unwrap_err();
-                assert!(error.contains(reason) && error.contains("/attach"));
-                assert!(error.contains("добавьте перед ним несколько слов"));
+                let choice = check_line_path(path, check, |_| {}).await.unwrap();
+                let prompt = choice.prompt("1234");
+                assert!(prompt.contains(reason) && prompt.contains("/attach"));
+                assert!(prompt.contains("/text") && !prompt.contains("1234"));
+                for answer in [None, Some(""), Some("1234"), Some("yes")] {
+                    assert!(matches!(
+                        choice.answer(path, answer, "1234"),
+                        PathAnswer::Cancel
+                    ));
+                }
+                assert!(matches!(
+                    choice.answer(path, Some("/text"), "1234"),
+                    PathAnswer::Text(message) if message == path
+                ));
             }
         }
     }

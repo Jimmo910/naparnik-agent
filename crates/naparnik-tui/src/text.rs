@@ -263,7 +263,10 @@ pub(crate) const PASTE_BUSY: &str =
 pub(crate) const PASTE_WITHOUT_TEXT: &str =
     "В буфере обмена нет текста. Для картинки выполните /attach --clipboard.";
 pub(crate) const FILE_KEYS: &str = "← → выбор · Enter подтвердить · Esc отмена";
-pub(crate) const FILE_ARROWS: &str = " (← →, затем Enter)";
+pub(crate) const FILE_ARROWS: &str = "← →, затем Enter";
+pub(crate) const FILE_REFUSED: &str = "текст не принят";
+pub(crate) const FILE_SCROLL_REFUSED: &str = "PgDn далее · Esc · текст не принят";
+pub(crate) const FILE_CHOICE_REFUSED: &str = "← →, затем Enter · текст не принят";
 pub(crate) const FILE_MORE: &str = "PgDn далее · PgUp назад · Esc отмена";
 pub(crate) const FILE_WAIT: &str = "Проверяю вложения… Esc отменяет отправку.";
 pub(crate) const FILE_PATH: &str = "Введите путь к файлу. Tab дополнит имя, Enter прикрепит файл.";

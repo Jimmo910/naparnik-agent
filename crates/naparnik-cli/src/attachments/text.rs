@@ -52,17 +52,14 @@ pub(crate) fn confirm(question: &str, code: &str) -> String {
 
 pub(crate) const SEND_PATH: &str = "/text";
 
-pub(crate) fn path_choice(question: &str, code: &str) -> String {
+pub(crate) fn path_choice(question: &str, code: Option<&str>) -> String {
+    let select = match code {
+        Some(code) => format!("Чтобы прикрепить файл, наберите {code}."),
+        None => "После отмены можно выбрать файл через /attach.".to_owned(),
+    };
     format!(
-        "{question}\nЧтобы прикрепить файл, наберите {code}.\n\
+        "{question}\n{select}\n\
          Отправить путь как текст без вложений — {SEND_PATH}.\nОтмена — Enter > "
-    )
-}
-
-pub(crate) fn path_error(reason: &str) -> String {
-    format!(
-        "{reason} Выбрать файл можно через /attach. \
-         Чтобы отправить путь как текст, добавьте перед ним несколько слов."
     )
 }
 

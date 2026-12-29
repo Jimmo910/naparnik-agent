@@ -66,17 +66,31 @@ impl Question {
             self.shown.set(None);
         }
         visible.push(actions);
-        visible.push(if self.refused {
-            Line::from(vec![
-                Span::raw(text::TEXT_REFUSED),
-                Span::raw(text::FILE_ARROWS),
-            ])
-        } else if offset < self.last.get() {
-            Line::from(text::FILE_MORE)
-        } else {
-            Line::from(text::FILE_KEYS)
-        });
+        visible.push(self.hint(width, offset < self.last.get()));
         visible
+    }
+
+    fn hint(&self, width: u16, more: bool) -> Line<'static> {
+        let (keys, notice, compact) = match (more, self.refused) {
+            (true, false) => return Line::from(text::FILE_MORE),
+            (false, false) => return Line::from(text::FILE_KEYS),
+            (true, true) => (
+                text::FILE_MORE,
+                text::FILE_REFUSED,
+                text::FILE_SCROLL_REFUSED,
+            ),
+            (false, true) => (
+                text::FILE_ARROWS,
+                text::TEXT_REFUSED,
+                text::FILE_CHOICE_REFUSED,
+            ),
+        };
+        let hint = Line::from(format!("{keys} · {notice}"));
+        if hint.width() <= usize::from(width) {
+            hint
+        } else {
+            Line::from(compact)
+        }
     }
 
     fn key(&mut self, key: KeyCode, at: Instant) -> bool {
