@@ -138,7 +138,7 @@ pub fn points(records: &[JournalRecord]) -> Vec<Point> {
             JournalRecord::Event {
                 event:
                     Event::ToolCallFinished {
-                        status: CallStatus::Error,
+                        status: CallStatus::Error | CallStatus::Rejected,
                         ..
                     },
                 ..
@@ -219,8 +219,8 @@ impl<'a> Turn<'a> {
         }
     }
 
-    /// Edits run in order. A reported failure leaves only confirmed changes (including
-    /// partial patches). A journal interrupted before the result still counts the attempt.
+    /// Edits run in order. A failed or interrupted call leaves only confirmed changes
+    /// (including partial patches). A journal cut before the result still counts the attempt.
     fn failed(&mut self) {
         self.0.retain(|_, (_, after)| after.is_some());
     }
