@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use naparnik_core::user_question::BAR;
+use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::input::{Editor, layout};
@@ -37,10 +38,19 @@ pub(super) fn wrapped(text: &str, width: u16) -> String {
 pub(super) struct Screen {
     size: Option<(u16, u16)>,
     cursor_row: u16,
-    pub(super) streaming: bool,
+    /// During a reply only the columns echoed since its last chunk are ours.
+    column: Option<usize>,
+    own_row: bool,
+    pub(super) dumb: bool,
 }
 
 impl Screen {
+    pub(super) fn refresh_size(&mut self) {
+        if let Ok(size) = crossterm::terminal::size() {
+            self.resize(size);
+        }
+    }
+
     pub(super) fn resize(&mut self, size: (u16, u16)) {
         if size.0 > 0 && size.1 > 0 {
             self.size = Some(size);
@@ -49,6 +59,66 @@ impl Screen {
 
     pub(super) fn reset(&mut self) {
         self.cursor_row = 0;
+        self.column = None;
+        self.own_row = false;
+    }
+
+    /// The last column needs an explicit wrap even on terminals that delay it.
+    pub(super) fn append(
+        &mut self,
+        out: &mut impl Write,
+        prompt: &str,
+        text: &str,
+        c: char,
+    ) -> io::Result<bool> {
+        if c == '\n' {
+            if self.dumb {
+                writeln!(out, "\r")?;
+            }
+            return Ok(self.dumb);
+        }
+        let col = self
+            .column
+            .unwrap_or_else(|| prompt.rsplit('\n').next().unwrap_or_default().width());
+        let end = match c {
+            '\t' => col + 4,
+            c if c.is_ascii() => col + 1,
+            _ => {
+                // A combining mark or a joiner can change the preceding glyph.
+                let last = text.graphemes(true).next_back().unwrap_or_default();
+                let before = last.strip_suffix(c).unwrap_or_default();
+                let Some(start) = col.checked_sub(before.width()) else {
+                    return Ok(false);
+                };
+                start + last.width()
+            }
+        };
+        if end >= usize::from(self.size.unwrap_or((80, 24)).0) && !self.dumb {
+            return Ok(false);
+        }
+        self.column = Some(end);
+        if c == '\t' {
+            out.write_all(b"    ")?;
+        } else {
+            write!(out, "{c}")?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn erase_last(&mut self, out: &mut impl Write, text: &str) -> io::Result<bool> {
+        let width = match text.graphemes(true).next_back() {
+            Some("\t") => 4,
+            Some("\n") | None => return Ok(false),
+            Some(g) => g.width(),
+        };
+        if self.dumb || width == 0 || self.column.unwrap_or_default() < width {
+            return Ok(false);
+        }
+        self.column = self.column.map(|col| col - width);
+        for _ in 0..width {
+            out.write_all(b"\x08 \x08")?;
+        }
+        Ok(true)
     }
 
     pub(super) fn draw(
@@ -57,9 +127,7 @@ impl Screen {
         prompt: &str,
         field: &Editor,
     ) -> io::Result<()> {
-        // The renderer can print between keystrokes during a turn. Append ordinary
-        // typing to the stream and start edits on a fresh row, never erase a reply.
-        if self.streaming {
+        if self.dumb || (prompt.is_empty() && !self.own_row) {
             writeln!(out, "\r")?;
             self.reset();
         }
@@ -68,8 +136,13 @@ impl Screen {
         text.push_str(&field.text()[..field.cursor()].replace('\t', "    "));
         let cursor = text.len();
         text.push_str(&field.text()[field.cursor()..].replace('\t', "    "));
+        if self.dumb {
+            return out.write_all(text.replace('\n', "\r\n").as_bytes());
+        }
         let rows = layout::rows(&text, width.into());
         let (row, column) = layout::locate(&text, &rows, cursor);
+        self.column = Some(column);
+        self.own_row = true;
         // A paste can exceed the height of the entire terminal.
         let first = rows.len().saturating_sub(height.into()).min(row);
         let visible = &rows[first..rows.len().min(first + usize::from(height))];

@@ -20,6 +20,10 @@ impl Dialogue {
         self.press(KeyEvent::new(code, KeyModifiers::NONE), "> ")
     }
 
+    fn during_turn(&mut self, code: KeyCode) {
+        self.press(KeyEvent::new(code, KeyModifiers::NONE), "");
+    }
+
     fn ctrl(&mut self, c: char) {
         self.press(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL), "> ");
     }
@@ -142,7 +146,68 @@ fn questions_wrap_words_preserve_paragraphs_and_repeat_the_model_bar() {
 fn typing_during_a_turn_does_not_erase_the_response() {
     let mut d = Dialogue::default();
     for c in ['a', 'b'] {
-        d.press(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), "");
+        d.during_turn(KeyCode::Char(c));
         assert_eq!(d.echo, [c as u8]);
     }
+    d.during_turn(KeyCode::Char('界'));
+    d.during_turn(KeyCode::Backspace);
+    assert_eq!(d.echo, b"\x08 \x08\x08 \x08");
+    d.during_turn(KeyCode::Backspace);
+    assert_eq!(d.echo, b"\x08 \x08");
+    d.during_turn(KeyCode::Left);
+    assert!(d.echo.starts_with(b"\r\n"));
+    for key in [KeyCode::Char('x'), KeyCode::Left, KeyCode::Right] {
+        d.during_turn(key);
+        assert!(!d.echo.contains(&b'\n'));
+    }
+    // A reply chunk has taken over this row. The next edit must leave it intact.
+    d.editor.screen.reset();
+    d.during_turn(KeyCode::Backspace);
+    assert!(d.echo.starts_with(b"\r\n"));
+    assert_eq!(d.editor.text.text(), "a");
+}
+
+#[test]
+fn append_echoes_only_the_key_until_the_right_edge() {
+    let mut d = Dialogue::default();
+    d.editor.screen.resize((6, 10));
+    d.key(KeyCode::Char('a'));
+    assert_eq!(d.echo, b"a");
+    d.key(KeyCode::Char('界'));
+    assert_eq!(d.echo, "界".as_bytes());
+    d.key(KeyCode::Char('b'));
+    assert!(d.echo.ends_with("> a界b\r\n".as_bytes()));
+    d.key(KeyCode::Char('c'));
+    assert_eq!(d.echo, b"c");
+    d.key(KeyCode::Backspace);
+    assert!(d.echo.starts_with(b"\r\x1b[1A"));
+}
+
+#[test]
+fn dumb_terminal_edits_reprint_the_draft_without_cursor_commands() {
+    let mut d = Dialogue::default();
+    d.editor.screen.dumb = true;
+    d.key(KeyCode::Char('a'));
+    assert_eq!(d.echo, b"a");
+    d.key(KeyCode::Left);
+    assert_eq!(d.echo, b"\r\n> a");
+    d.key(KeyCode::Char('b'));
+    assert_eq!(d.echo, b"\r\n> ba");
+    d.ctrl('u');
+    assert_eq!(d.echo, b"\r\n> ");
+}
+
+#[test]
+fn history_includes_queued_lines_but_skips_private_input() {
+    let mut d = Dialogue::default();
+    for line in ["queued", "/status", "/find x", "/attach", "/docs/drop.png"] {
+        for c in line.chars() {
+            d.during_turn(KeyCode::Char(c));
+        }
+        d.during_turn(KeyCode::Enter);
+    }
+    d.key(KeyCode::Up);
+    assert_eq!(d.editor.text.text(), "/status");
+    d.key(KeyCode::Up);
+    assert_eq!(d.editor.text.text(), "queued");
 }

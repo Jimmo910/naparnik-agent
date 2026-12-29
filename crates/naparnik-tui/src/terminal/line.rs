@@ -9,6 +9,7 @@ use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use naparnik_core::config::{EnvSource as _, SystemEnv};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::events::{Reader, Record};
@@ -77,7 +78,6 @@ impl Editor {
         prompt: &str,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
-        self.screen.streaming = prompt.is_empty();
         let (key, at) = match input {
             AppInput::Paste(value) => {
                 self.marked = true;
@@ -127,12 +127,17 @@ impl Editor {
             KeyCode::Char('u' | 'U') if ctrl => self.clear(),
             KeyCode::Backspace => {
                 self.pace.break_run();
+                let erased = prompt.is_empty()
+                    && !self.dirty
+                    && self.text.at_end()
+                    && self.screen.erase_last(out, self.text.text())?;
                 self.text.delete_back();
                 self.after_delete();
+                self.dirty = !erased;
             }
             KeyCode::Esc if self.text.is_empty() => self.escape = true,
-            KeyCode::Tab => self.insert('\t', at, out)?,
-            KeyCode::Char(c) if !ctrl && !c.is_control() => self.insert(c, at, out)?,
+            KeyCode::Tab => self.insert('\t', at, prompt, out)?,
+            KeyCode::Char(c) if !ctrl && !c.is_control() => self.insert(c, at, prompt, out)?,
             code => self.navigate(code, prompt),
         }
         Ok(None)
@@ -209,14 +214,19 @@ impl Editor {
         writeln!(out, "\r")
     }
 
-    fn insert(&mut self, c: char, at: Instant, out: &mut impl Write) -> io::Result<()> {
-        self.pace.insert(at, false);
+    fn insert(
+        &mut self,
+        c: char,
+        at: Instant,
+        prompt: &str,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        self.pace.insert(at, c == '\n');
         self.text.push(c);
-        let append = self.screen.streaming && !self.dirty && self.text.at_end();
+        let append = !self.dirty && self.text.at_end();
         self.changed();
         if append {
-            self.dirty = false;
-            write!(out, "{c}")?;
+            self.dirty = !self.screen.append(out, prompt, self.text.text(), c)?;
         }
         Ok(())
     }
@@ -229,10 +239,8 @@ impl Editor {
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
         if together {
-            self.pace.insert(at, true);
             self.hint = None;
-            self.text.push('\n');
-            self.changed();
+            self.insert('\n', at, prompt, out)?;
             return Ok(None);
         }
         self.finish(prompt, out)?;
@@ -246,7 +254,7 @@ impl Editor {
             self.render(prompt, out)?;
             return Ok(None);
         }
-        if prompt == REPL_PROMPT
+        if (prompt.is_empty() || prompt == REPL_PROMPT)
             && !text.trim().is_empty()
             && !crate::input::private(text)
             && naparnik_core::slash::files::dropped(text.trim()).is_none()
@@ -328,15 +336,14 @@ pub async fn read(
 ) -> io::Result<()> {
     let mut reader = Reader::new();
     let mut field = Editor::default();
-    if let Ok(size) = crossterm::terminal::size() {
-        field.screen.resize(size);
-    }
+    field.screen.dumb = SystemEnv.var("TERM").as_deref() == Some("dumb");
+    field.screen.refresh_size();
     let mut out = echo();
-    let mut prompt = prompts.borrow_and_update().clone();
     while let Some(mut pass) = reader.next_line_pass().await {
-        if prompts.has_changed().unwrap_or(false) {
-            prompt.clone_from(&prompts.borrow_and_update());
+        let prompt = prompts.borrow_and_update();
+        if prompt.has_changed() {
             field.screen.reset();
+            field.dirty |= !prompt.is_empty() && !field.text.is_empty();
         }
         while let Some(input) = pass.next_input(&mut None)? {
             match field.handle(input, pass.context, &prompt, &mut out)? {
@@ -345,6 +352,7 @@ pub async fn read(
                 Some(Input::Suspend) => {
                     out.flush()?;
                     suspend()?;
+                    field.screen.refresh_size();
                     field.dirty = true;
                 }
                 Some(Input::Submit(line)) => {

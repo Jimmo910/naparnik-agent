@@ -364,15 +364,17 @@ impl Repl {
     ) -> anyhow::Result<()> {
         if let Some(progress) = progress.update(event) {
             self.renderer.close_line()?;
-            eprintln!("{progress}");
+            writeln!(self.term.lines.output(io::stderr()), "{progress}")?;
         }
         match event {
             Event::UserMessage { attachments, .. } if !attachments.is_empty() => {
                 self.renderer.close_line()?;
                 let mut uploads = self.session.uploads.lock().await;
                 uploads.delivered(attachments);
+                let mut out = self.term.lines.output(io::stdout());
                 for (i, file) in attachments.iter().enumerate() {
-                    println!("{}", files::text::mark(i, &file.filename, file.size_bytes));
+                    let mark = files::text::mark(i, &file.filename, file.size_bytes);
+                    writeln!(out, "{mark}")?;
                 }
             }
             Event::TurnCompleted { .. } | Event::TurnInterrupted | Event::Error { .. } => {
@@ -380,7 +382,8 @@ impl Repl {
                 if let Some(question) = uploads.recover(&self.session.handle.attachment_sender()) {
                     uploads.keep_question(&question);
                     self.renderer.close_line()?;
-                    println!("{}", uploads.summary());
+                    let mut out = self.term.lines.output(io::stdout());
+                    writeln!(out, "{}", uploads.summary())?;
                 }
             }
             _ => {}
@@ -414,6 +417,7 @@ mod tests {
                 let check = std::future::ready(Err(reason));
                 let error = check_line_path(path, check, |_| {}).await.unwrap_err();
                 assert!(error.contains(reason) && error.contains("/attach"));
+                assert!(error.contains("добавьте перед ним несколько слов"));
             }
         }
     }
