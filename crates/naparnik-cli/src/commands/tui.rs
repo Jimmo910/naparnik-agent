@@ -85,9 +85,7 @@ pub async fn run(
     let mode = session.mode;
     let mut options = TuiOptions::from_env(mode, ctx.config.project_trusted);
     options.confirmations = session.confirmations;
-    let mut app = session_app(options);
-    app.set_network_hint(ctx.network_hint());
-    app.set_mouse(ctx.config.settings.tui.mouse);
+    let mut app = configured_app(&ctx, options);
     app.set_startup_header(
         &format!("Naparnik v{}", naparnik_core::VERSION),
         text::STARTUP_PROVIDER,
@@ -140,6 +138,13 @@ fn startup_notices(ctx: &Context, app: &mut App, warnings_before_trust: usize) {
     if let Some(line) = crate::proxy::start_line(&ctx.proxy, &ctx.config.settings.base_url) {
         app.append_transcript_text(&line);
     }
+}
+
+fn configured_app(ctx: &Context, options: TuiOptions) -> App {
+    let mut app = session_app(options);
+    app.set_network_hint(ctx.network_hint());
+    app.set_mouse(ctx.config.settings.tui.mouse);
+    app
 }
 
 /// The app of a session: on the adaptive screen, its errors with what to do about them.
@@ -799,6 +804,18 @@ mod tests {
         app.handle(AppInput::Engine(Event::Error { kind, message }));
         let lines: Vec<String> = app.transcript().map(ToString::to_string).collect();
         lines.join("\n")
+    }
+
+    #[test]
+    fn the_session_screen_uses_the_proxy_exception_on_network_errors() {
+        if !crate::proxy::testing::in_proxy_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(dir.path(), "http://127.0.0.1:9", "fake-key").unwrap();
+        let mut app = configured_app(&ctx, TuiOptions::from_env(PermissionMode::Ask, true));
+        let screen = show_error_in(&mut app, ErrorKind::Network);
+        assert!(screen.contains("напрямую, без прокси"), "{screen}");
     }
 
     #[test]

@@ -300,22 +300,25 @@ pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
         Ok((target, _)) => target.clone(),
         Err(_) => path.with_file_name(link),
     });
-    let staged = paths.and_then(|(_, staging)| {
-        if lock.is_some() {
-            return remove_if_present(&staging);
-        }
-        // Another login may still be writing it.
-        match staging.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-            Ok(_) => Err(io::Error::other(text::staging_unlocked(&staging))),
-        }
-    });
+    let staged = paths.and_then(|(_, staging)| clean_staging(&staging, lock.is_some()));
     Ok(KeyRemoval {
         removed: remove_if_present(path)?,
         link_target,
         staged,
     })
+}
+
+fn clean_staging(staging: &Path, locked: bool) -> io::Result<bool> {
+    let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", staging.display()));
+    if locked {
+        return remove_if_present(staging).map_err(failed);
+    }
+    // Another login may still be writing it.
+    match staging.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed(e)),
+        Ok(_) => Err(io::Error::other(text::staging_unlocked(staging))),
+    }
 }
 
 fn remove_if_present(path: &Path) -> io::Result<bool> {
@@ -529,6 +532,13 @@ mod tests {
         assert!(remove_key_file(&path).unwrap());
         assert!(!path.exists());
         assert!(!remove_key_file(&path).unwrap());
+    }
+
+    #[test]
+    fn staging_inspection_errors_identify_the_path() {
+        let bad = Path::new("staging-name\0");
+        let error = clean_staging(bad, false).unwrap_err();
+        assert!(error.to_string().contains("staging-name"), "{error}");
     }
 
     #[test]

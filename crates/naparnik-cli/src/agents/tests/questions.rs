@@ -837,6 +837,14 @@ async fn a_blank_conclusion_identifies_the_previous_message() {
 }
 
 #[tokio::test]
+async fn a_blank_conclusion_is_final_even_if_the_stream_stays_open() {
+    let last = Reply::HangAfter(vec![answer("last", " ".into(), Vec::new())]);
+    let (result, events) = finish_after_blank(last).await;
+    check_previous_message(&result, &events);
+    assert!(!text_of(&result).contains("90 seconds"));
+}
+
+#[tokio::test]
 async fn a_blank_message_before_finish_does_not_erase_the_timeout_fallback() {
     let (result, events) = finish_after_blank(Reply::Hang).await;
     let text = text_of(&result);

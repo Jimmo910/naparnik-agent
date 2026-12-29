@@ -263,9 +263,7 @@ async fn an_oversized_saved_conversation_is_reported_alongside_the_cut() {
     script
         .expect_create("conv-1")
         .expect_send(cut.cut_after(2))
-        .expect_get_conversation(Err(ApiError::Decode {
-            message: "Сохранённый диалог больше 64 МиБ".into(),
-        }));
+        .expect_get_conversation(Err(ApiError::ConversationTooLarge));
     let mut h = start(script, &Log::default(), config()).await;
     h.input("вопрос");
     let events = h.turn().await;
@@ -295,6 +293,13 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
         ),
         (2, Ok(vec![saved_question("раз")]), Some("u1")),
         (2, Err(refused), Some("u1")),
+        (
+            2,
+            Err(ApiError::Decode {
+                message: "raw detail".into(),
+            }),
+            Some("u1"),
+        ),
     ];
     for (packets, answer, parent) in cases {
         let found_question = answer.is_ok() && parent.is_some();
@@ -320,6 +325,10 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
             "{events:?}"
         );
         assert_eq!(notices(&events), usize::from(found_question), "{events:?}");
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Warning { message }
+            if message.contains("raw detail")))
+        );
         if found_question {
             assert!(events.iter().any(|e| matches!(e, Event::Notice { message }
                 if message.contains("сохранил сообщение") && message.contains("ответ"))));

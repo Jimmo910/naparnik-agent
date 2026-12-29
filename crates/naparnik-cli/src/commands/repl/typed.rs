@@ -787,6 +787,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
         let keys = repl.term.interrupts.keyboard();
+        let (input, lines) = unbounded_channel();
+        repl.term.lines = Lines::new(lines, true);
         let (ops, mut sent) = unbounded_channel();
         let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
         let (events, rx) = unbounded_channel();
@@ -807,6 +809,7 @@ mod tests {
                     .goal_command(GoalCommand::Set("goal".into()), now());
                 assert!(repl.loops.has_goal());
                 repl.typed_in_turn("next")?;
+                input.send(Ok("also ready".into()))?;
                 // Ctrl+C and the engine's final event can both be ready.
                 if interrupt {
                     keys.send(())?;
@@ -814,6 +817,7 @@ mod tests {
                 events.send(end.clone())?;
                 let wait = repl.wait(|e| RunOutcome::of(e).is_some());
                 let outcome = tokio::time::timeout(Duration::from_secs(5), wait).await??;
+                assert!(!repl.term.lines.buffered());
                 if interrupt {
                     assert_eq!(sent.try_recv()?, Op::Interrupt);
                     assert_eq!(outcome, Event::TurnInterrupted);
@@ -829,6 +833,80 @@ mod tests {
                 }
             }
         }
+        repl.session.handle.ops = engine;
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_during_a_reset_lookup_stops_the_goal() -> anyhow::Result<()> {
+        use naparnik_core::loops::{GoalCommand, RunOutcome};
+        use naparnik_testkit::{Expectation, MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir()?;
+        let server = MockServer::start();
+        let response = MockResponse::empty(200).delay(Duration::from_secs(3));
+        server.expect_request(Expectation::get("/public/v1/budget").respond(response));
+        let mut repl = dialogue_at(&tmp.path().canonicalize()?, &server.url()).await?;
+        let keys = repl.term.interrupts.keyboard();
+        repl.loops
+            .goal_command(GoalCommand::Set("goal".into()), now());
+        let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+        repl.session.handle.events = rx;
+        events.send(Event::Error {
+            kind: naparnik_api::ErrorKind::BudgetExceeded,
+            message: "budget".into(),
+        })?;
+        let press = async {
+            while server.received().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            keys.send(()).unwrap();
+        };
+        let wait = repl.wait(|e| RunOutcome::of(e).is_some());
+        let (event, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(wait, press) })
+                .await?;
+        assert_eq!(event?, Event::TurnInterrupted);
+        assert!(!repl.loops.has_goal());
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shell_keeps_ctrl_c_until_the_turn_ends() -> anyhow::Result<()> {
+        use naparnik_core::protocol::CallStatus;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        let (ops, mut sent) = unbounded_channel();
+        let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
+        let (events, rx) = unbounded_channel();
+        repl.session.handle.events = rx;
+        repl.typed_in_turn("next")?;
+        repl.term.interrupts.keyboard().send(())?;
+        events.send(Event::ToolCallFinished {
+            call_id: "shell".into(),
+            status: CallStatus::Ok,
+            output_preview: "done".into(),
+            missing: false,
+        })?;
+        events.send(Event::TurnCompleted {
+            last_message_uuid: None,
+            denied_calls: 0,
+            executed_calls: 1,
+            stopped_by_user: false,
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), repl.shell("!echo done")).await??;
+        assert!(matches!(sent.try_recv()?, Op::UserCommand { .. }));
+        assert_eq!(sent.try_recv()?, Op::Interrupt);
+        assert!(repl.next_queued().is_none());
+        assert!(!repl.interrupting);
         repl.session.handle.ops = engine;
         repl.session.close().await;
         repl.retention.finish().await;

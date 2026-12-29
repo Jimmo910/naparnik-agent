@@ -49,31 +49,63 @@ fn owner_path(link: &Path, rest: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// A junction keeps the object's name even when reached by a short directory name.
+#[cfg(windows)]
+fn junction_name(link: &Path, to: &Path) -> Option<PathBuf> {
+    let name = link.file_name()?.to_string_lossy();
+    if !name.contains('~') {
+        return Some(link.to_owned());
+    }
+    let mut found = None;
+    let mut ambiguous = false;
+    for entry in link.parent()?.read_dir().ok()? {
+        let path = entry.ok()?.path();
+        if path
+            .file_name()?
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&name)
+        {
+            return Some(path);
+        }
+        if path.read_link().is_ok_and(|other| other == to) {
+            ambiguous |= found.replace(path).is_some();
+        }
+    }
+    if ambiguous { None } else { found }
+}
+
 /// Expand one link per pass, including links in the path it names. Ordinary name
 /// normalization (case, Windows short names) already gives the object's spelling.
-fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> PathBuf {
+fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let mut path = opened(file, cfg!(windows));
-    for _ in 0..40 {
+    for _ in 0..crate::onec::support::LINK_STEPS {
         let mut next = None;
         let target = resolve_links(&path, cwd, |link, rest| {
             if next.is_none()
                 && let Ok(to) = link.read_link()
                 && let Some(dir) = link.parent()
             {
-                if let Some(name) = owner_path(link, rest)
-                    && !other.contains(&name)
-                {
-                    other.push(name);
-                }
-                next = Some(dir.join(to).join(rest));
+                next = Some((
+                    link.to_owned(),
+                    rest.to_owned(),
+                    dir.join(&to).join(rest),
+                    to,
+                ));
             }
         });
-        let Some(expanded) = next else {
-            return target;
+        let Some((link, rest, expanded, _to)) = next else {
+            return Some(target);
         };
+        #[cfg(windows)]
+        let link = junction_name(&link, &_to)?;
+        if let Some(name) = owner_path(&link, &rest)
+            && !other.contains(&name)
+        {
+            other.push(name);
+        }
         path = expanded;
     }
-    resolve_path(&path, cwd)
+    None
 }
 
 impl State {
@@ -90,9 +122,9 @@ impl State {
         dirs
     }
 
-    pub(super) async fn look_at(&mut self, files: Vec<PathBuf>) -> Result<Seen, Stop> {
+    pub(super) async fn look_at(&mut self, files: Vec<PathBuf>) -> Result<Option<Seen>, Stop> {
         if files.is_empty() {
-            return Ok(Seen::default());
+            return Ok(Some(Seen::default()));
         }
         let (support, cwd) = (Arc::clone(&self.config.support), self.config.cwd.clone());
         let project = cwd.join(&self.config.project_root);
@@ -102,21 +134,23 @@ impl State {
             let root = resolve_path(&project, &cwd);
             let mut other = Vec::new();
             let targets = files.iter().map(|file| edit_target(file, &cwd, &mut other));
-            let mut paths: Vec<_> = targets.collect();
+            let mut paths = targets.collect::<Option<Vec<_>>>()?;
             paths.extend(other);
             let checked = support.check_in(&root, &paths, &dirs, &added);
             // Only the resolved targets take part in the comparison before writing.
             paths.truncate(files.len());
-            (paths, checked)
+            Some((paths, checked))
         });
-        let (targets, checked) = self.race(check).await?.unwrap_or_default();
+        let Ok(Some((targets, checked))) = self.race(check).await? else {
+            return Ok(None);
+        };
         for warning in checked.warnings {
             self.warn(warning);
         }
-        Ok(Seen {
+        Ok(Some(Seen {
             targets,
             locked: checked.locked,
-        })
+        }))
     }
 
     /// The decision of the policy with the question about `locked` added.
@@ -156,9 +190,37 @@ pub(super) fn refused_texts(comment: Option<String>, locked: &[LockedObject]) ->
     }
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn a_chain_of_directory_names_keeps_the_owner_of_the_module() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let module = root.join("Catalogs/Stock/Ext");
+    std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(".", root.join("here")).unwrap();
+    std::os::unix::fs::symlink(&root, &module).unwrap();
+    let path = PathBuf::from("here/".repeat(41)).join("Catalogs/Stock/Ext/Module.bsl");
+    let mut names = Vec::new();
+    let target = edit_target(&path, &root, &mut names);
+    assert!(names.contains(&module.join("Module.bsl")));
+    assert_eq!(target, Some(root.join("Module.bsl")));
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_object_name_comes_from_the_junction_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let target = dir.join("shared");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.join("StockLocations");
+        naparnik_testkit::link_dir(&target, &link).unwrap();
+        let to = link.read_link().unwrap();
+        assert_eq!(junction_name(&dir.join("STOCKL~1"), &to), Some(link));
+    }
 
     #[test]
     fn normalizing_a_directory_name_produces_one_owner_path() {
@@ -169,7 +231,7 @@ mod tests {
         let mut other = Vec::new();
         let path = Path::new("Catalogs/stocklocations/file");
         let target = edit_target(path, &root, &mut other);
-        assert_eq!(target, dir.join("file"));
+        assert_eq!(target, Some(dir.join("file")));
         assert!(other.is_empty(), "{other:?}");
     }
 }

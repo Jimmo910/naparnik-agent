@@ -562,6 +562,9 @@ impl Repl {
             tokio::select! {
                 biased;
                 () = self.term.interrupts.next() => self.send(Op::Interrupt)?,
+                Some(line) = self.term.lines.recv(), if self.term.lines.drop_typeahead => {
+                    self.typed_in_turn(&line)?;
+                }
                 event = self.session.handle.events.recv() => {
                     let Some(event) = event else {
                         bail!(text::ENGINE_GONE);
@@ -579,9 +582,6 @@ impl Repl {
                     if done {
                         return Ok(event);
                     }
-                }
-                Some(line) = self.term.lines.recv(), if self.term.lines.drop_typeahead => {
-                    self.typed_in_turn(&line)?;
                 }
             }
         }

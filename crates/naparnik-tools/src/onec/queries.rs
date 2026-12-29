@@ -6,7 +6,7 @@ use super::{
     object_file, object_header, read_object,
 };
 
-/// An EDT language is part of its root descriptor. Keep other roots' answers with the
+/// An EDT list comes from its root descriptor. Keep other roots' answers with the
 /// file diagnostics, and report an error if there is no answer.
 fn with_diagnostics(mut answer: String, errors: &[String]) -> Result<String, String> {
     if answer.is_empty() {
@@ -33,9 +33,7 @@ pub(super) fn metadata_list(
     for root in roots {
         let mut listed = match list_root(root, ctx) {
             Ok(listed) => listed,
-            Err(error)
-                if root.format == DumpFormat::Edt && kind.is_none_or(|k| k == kinds::LANGUAGE) =>
-            {
+            Err(error) if root.format == DumpFormat::Edt => {
                 errors.push(error);
                 continue;
             }

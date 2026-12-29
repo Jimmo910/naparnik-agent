@@ -8,27 +8,50 @@ use std::sync::{Arc, PoisonError};
 
 use super::{EXT, SUPPORT_FILE, Support, SupportLock, edt, occupied};
 use crate::names::file_key;
+use crate::onec::{CONFIGURATION_XML, EDT_PROJECT_FILE, ProbeLimits, RealFs, classify, probe};
 use crate::permissions::resolve_path;
+
+fn probe_roots(dir: &Path) -> Option<Vec<PathBuf>> {
+    let listing = probe(&mut RealFs::new(dir), &ProbeLimits::default());
+    listing.dirs.first()?;
+    let report = classify(&listing);
+    let mut roots: Vec<_> = report
+        .roots()
+        .iter()
+        .map(|root| dir.join(root.source_dir()))
+        .collect();
+    // Descriptor names also identify the places to check. Keep the probe's read policy.
+    for listed in listing.dirs {
+        for entry in listed.entries {
+            match entry.name.as_str() {
+                CONFIGURATION_XML => roots.push(dir.join(&listed.path)),
+                EDT_PROJECT_FILE => roots.push(dir.join(&listed.path).join("src")),
+                _ => {}
+            }
+        }
+    }
+    Some(roots)
+}
 
 impl SupportLock {
     pub(super) fn remember_input(&self, path: &Path) {
         self.memory().inputs.insert(path.to_owned());
     }
 
-    /// Probe each added directory once, independently of the parsed support files.
-    fn include_added(&self, dir: &Path, dirs: &mut BTreeSet<PathBuf>) {
-        let mut added = self
-            .added_roots
+    /// Remember a successful probe independently of the parsed support files.
+    fn include_roots(&self, dir: &Path, dirs: &mut BTreeSet<PathBuf>) {
+        let mut probed = self
+            .probed_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let roots = added.entry(dir.to_owned()).or_insert_with(|| {
-            let report = crate::onec::detect(dir);
-            let roots = report.detection.roots().iter();
-            roots.map(|root| dir.join(root.source_dir())).collect()
-        });
         dirs.insert(dir.to_owned());
         dirs.insert(dir.join("src"));
-        dirs.extend(roots.iter().cloned());
+        if let Some(roots) = probed.get(dir) {
+            dirs.extend(roots.iter().cloned());
+        } else if let Some(roots) = probe_roots(dir) {
+            dirs.extend(roots.iter().cloned());
+            probed.insert(dir.to_owned(), roots);
+        }
     }
 
     /// Match the edit targets to the support files of the known dumps.
@@ -39,10 +62,11 @@ impl SupportLock {
         roots: &[PathBuf],
         added: &[PathBuf],
     ) -> Vec<PathBuf> {
-        let mut dirs = BTreeSet::from([project.to_owned(), project.join("src")]);
+        let mut dirs = BTreeSet::new();
+        self.include_roots(project, &mut dirs);
         dirs.extend(roots.iter().cloned());
         for dir in added {
-            self.include_added(dir, &mut dirs);
+            self.include_roots(dir, &mut dirs);
         }
         for file in files {
             dirs.extend(file.ancestors().skip(1).map(Path::to_owned));
@@ -128,7 +152,7 @@ fn source(path: &Path) -> Option<PathBuf> {
 /// Follow both directory and file links when the final name is still to be created.
 fn future_source(path: &Path, dir: &Path) -> Option<PathBuf> {
     let mut path = path.to_owned();
-    for _ in 0..40 {
+    for _ in 0..super::LINK_STEPS {
         let link = path
             .ancestors()
             .find_map(|p| p.read_link().ok().map(|to| (p, to)));

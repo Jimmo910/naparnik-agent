@@ -23,7 +23,7 @@ use naparnik_core::session::{
     Journal, JournalRecord, JournalWriter, SessionMeta, fork_journal, last_answer, markdown,
     read_journal, recap, remove_journal_files, summarize,
 };
-use naparnik_core::tool::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
+use naparnik_core::tool::{PathAccess, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec};
 use naparnik_testkit::{ScriptedBackend, SseBuilder};
 use serde_json::{Value, json};
 
@@ -254,8 +254,23 @@ impl Tool for FakeCommand {
         }
     }
 
-    fn risk(&self, _: &Value, _: &ToolContext) -> Risk {
-        Risk::Execute
+    fn risk(&self, args: &Value, _: &ToolContext) -> Risk {
+        if args["command"] == "patch" {
+            Risk::Edit
+        } else {
+            Risk::Execute
+        }
+    }
+
+    fn paths(&self, args: &Value, _: &ToolContext) -> Vec<PathAccess> {
+        if args["command"] == "patch" {
+            vec![
+                PathAccess::Write("a.txt".into()),
+                PathAccess::Write("b.txt".into()),
+            ]
+        } else {
+            Vec::new()
+        }
     }
 
     fn summary(&self, args: &Value, _: &ToolContext) -> String {
@@ -263,7 +278,10 @@ impl Tool for FakeCommand {
     }
 
     async fn run(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        if args["command"] == "wait" {
+        if args["command"] == "patch" {
+            std::fs::write(ctx.cwd.join("a.txt"), "first").unwrap();
+        }
+        if args["command"] == "wait" || args["command"] == "patch" {
             ctx.emit(Event::Notice {
                 message: "waiting".into(),
             });
@@ -426,6 +444,18 @@ async fn a_reread_does_not_replace_the_record_of_a_later_edit() {
     s.turn("again", &[edit("a.txt", "two", "three")]).await;
     assert_eq!(s.text("a.txt"), "three");
     s.script.verify();
+}
+
+#[tokio::test]
+async fn rewind_tracks_the_files_written_by_an_interrupted_patch() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    let calls = [("test_command", json!({"command": "patch"}))];
+    batch(&mut s, &calls, ToolStatus::Rejected).await;
+    assert_eq!(s.text("a.txt"), "first");
+    assert_eq!(s.offer("batch").point.changed, 1);
+    s.rewind("batch", Choice::Files).await;
+    assert!(!s.file("a.txt").exists());
 }
 
 #[tokio::test]

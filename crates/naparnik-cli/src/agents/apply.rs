@@ -142,6 +142,7 @@ impl Delivery {
 
     fn finish(mut self, agent: &str, output: ToolOutput) -> (ToolOutput, Self) {
         self.ctx.sandbox.files_changed();
+        self.ctx.support.refresh_after_patch();
         let message = output.display.as_ref().unwrap_or(&output.text);
         self.event = Some(match output.status {
             ToolOutcome::Ok => Event::Notice {
@@ -444,6 +445,38 @@ mod tests {
         assert!(patches.settled(|_| {}).await.is_none());
         let closing = patches.start().unwrap_err();
         assert_eq!(closing.display.as_deref(), Some(text::CLOSING));
+    }
+
+    #[tokio::test]
+    async fn patch_delivery_refreshes_the_support_data() {
+        use naparnik_core::onec::support::ObjectSupport;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        crate::agents::tests::support::write_dump(&root);
+        let ctx = ToolContext::new(root.clone(), root.clone());
+        let support = Arc::clone(&ctx.support);
+        let file = root.join("Catalogs/Stores.xml");
+        assert_eq!(support.object(&file), Some(ObjectSupport::Editable));
+        let patches = Arc::new(Patches::default());
+        let delivery = Delivery {
+            event: None,
+            always_warn: false,
+            ctx,
+            patches: Arc::clone(&patches),
+            active: patches.start().unwrap(),
+        };
+        let path = root.join("Ext/ParentConfigurations.bin");
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let updated = original.replace(",1,0,00000000-", ",0,0,00000000-");
+        assert_eq!(updated.len(), original.len());
+        std::fs::write(&path, updated).unwrap();
+        let opened = std::fs::File::options().write(true).open(&path).unwrap();
+        opened.set_modified(time).unwrap();
+        drop(opened);
+        drop(delivery.finish("agent-7", ToolOutput::ok("applied")));
+        assert_eq!(support.object(&file), Some(ObjectSupport::Locked));
     }
 
     #[tokio::test]

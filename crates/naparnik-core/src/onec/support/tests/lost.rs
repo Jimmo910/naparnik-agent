@@ -160,6 +160,64 @@ fn support_paths_stay_known_when_the_rules_are_read_again() {
     );
 }
 
+#[test]
+fn an_added_directory_is_probed_when_it_becomes_available() {
+    let (tmp, root) = place();
+    let added = root.join("added");
+    let shared = root.join("shared");
+    let targets = [shared.join("ParentConfigurations.bin")];
+    let lock = SupportLock::default();
+    let check = || lock.check_in(&root, &targets, &[], std::slice::from_ref(&added));
+    assert!(check().locked.is_empty());
+    let nested = added.join("nested");
+    dump(&nested, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    fs::rename(nested.join("Ext"), &shared).unwrap();
+    let link = tmp.path().join("added").join("nested").join("Ext");
+    naparnik_testkit::link_dir(&tmp.path().join("shared"), &link).unwrap();
+    let found = check().locked;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "added/nested/Ext/ParentConfigurations.bin");
+}
+
+#[test]
+fn a_nested_edt_project_names_its_shared_configuration_directory() {
+    let (tmp, root) = place();
+    let (other, shared) = place();
+    let nested = tmp.path().join("nested");
+    put(
+        &nested,
+        ".project",
+        "<projectDescription><natures><nature>com._1c.g5.v8.dt.core.V8ConfigurationNature</nature></natures></projectDescription>",
+    );
+    fs::create_dir(nested.join("src")).unwrap();
+    put(&shared, "Configuration.mdo", "<Configuration/>");
+    naparnik_testkit::link_dir(other.path(), &nested.join("src").join("Configuration")).unwrap();
+    let target = shared.join("Configuration.distr");
+    let found = SupportLock::default().check(&root, &[target]).locked;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].name,
+        "nested/src/Configuration/Configuration.distr"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chain_of_file_names_identifies_the_new_support_source() {
+    let (_tmp, root) = place();
+    let ext = root.join("Ext");
+    fs::create_dir(&ext).unwrap();
+    std::os::unix::fs::symlink("../file0", ext.join("ParentConfigurations.bin")).unwrap();
+    for n in 0..41 {
+        std::os::unix::fs::symlink(format!("file{}", n + 1), root.join(format!("file{n}")))
+            .unwrap();
+    }
+    assert_eq!(
+        locked(&SupportLock::default(), &root, "file41"),
+        ["Ext/ParentConfigurations.bin"]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn support_uses_the_current_contents_of_its_source() {

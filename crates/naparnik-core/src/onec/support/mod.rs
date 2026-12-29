@@ -37,6 +37,7 @@ use places::{EXT, configuration_file, full_name, in_metadata, is_named, own_dir,
 pub use places::{METADATA_DIRS, class_of};
 
 const SUPPORT_FILE: &str = "ParentConfigurations.bin";
+pub(crate) const LINK_STEPS: usize = 64;
 /// A support file counts as a locked object of its own: an edit of it could unlock all others.
 const SUPPORT_FILES: [&str; 2] = [SUPPORT_FILE, edt::DISTR];
 const FORMATS: [DumpFormat; 2] = [DumpFormat::Configurator, DumpFormat::Edt];
@@ -144,7 +145,7 @@ pub(crate) struct Checked {
 pub struct SupportLock {
     mode: SupportMode,
     memory: Mutex<Memory>,
-    added_roots: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
+    probed_roots: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Default)]
@@ -186,7 +187,7 @@ impl SupportLock {
         Self {
             mode,
             memory: Mutex::default(),
-            added_roots: Mutex::default(),
+            probed_roots: Mutex::default(),
         }
     }
 
@@ -260,6 +261,11 @@ impl SupportLock {
     pub(crate) fn agree(&self, objects: &[LockedObject]) {
         let keys = objects.iter().map(|object| object.key.clone());
         self.memory().agreed.extend(keys);
+    }
+
+    /// A background patch finished. Keep the known paths and read their contents anew.
+    pub fn refresh_after_patch(&self) {
+        self.memory().files.clear();
     }
 
     /// `files` (resolved paths) have just been written. A support file among them is read again even

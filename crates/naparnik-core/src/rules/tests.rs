@@ -409,6 +409,51 @@ fn a_restored_directory_file_is_delivered_once_during_the_turn() {
 }
 
 #[test]
+fn a_withdrawn_file_can_return_after_an_unconfirmed_batch() {
+    let project = project();
+    let rules = project.started();
+    let path = project.path("sub/AGENTS.md");
+    call(&rules, path.clone());
+    fs::remove_file(&path).unwrap();
+    rules.refresh(false);
+    rules.taken();
+    rules.unconfirmed();
+    write(
+        &project.path("AGENTS.md"),
+        &"x".repeat(INSTRUCTIONS_MAX_CHARS),
+    );
+    write(&path, "new rules");
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("no room"), "{update}");
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+}
+
+#[test]
+fn a_full_read_of_a_restored_file_keeps_the_current_output_distinct() {
+    let project = project();
+    let rules = project.started();
+    let path = project.path("sub/AGENTS.md");
+    call(&rules, path.clone());
+    fs::remove_file(&path).unwrap();
+    write(
+        &project.path("AGENTS.md"),
+        &"x".repeat(INSTRUCTIONS_MAX_CHARS),
+    );
+    rules.refresh(false);
+    rules.taken();
+    write(&path, "restored");
+    rules.touch("read", vec![path]);
+    let result = rules.for_call("read", Some("1\trestored"));
+    assert!(result.repeated_read.is_none());
+    let note = result.text.unwrap();
+    assert!(
+        note.contains("no room") && note.contains("previous versions"),
+        "{note}"
+    );
+}
+
+#[test]
 fn a_directory_file_can_return_during_a_turn_with_a_full_budget() {
     let project = project();
     let rules = project.started();

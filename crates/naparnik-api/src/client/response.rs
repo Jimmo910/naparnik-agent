@@ -6,7 +6,7 @@ use bytes::Bytes;
 use reqwest::{RequestBuilder, Response, StatusCode};
 
 /// Room for several large messages, including the one that ended the stream.
-pub(super) const LIMIT_MIB: usize = 64;
+pub(crate) const LIMIT_MIB: usize = 64;
 const LIMIT: usize = LIMIT_MIB * 1024 * 1024;
 
 #[derive(Clone, Copy)]

@@ -198,7 +198,7 @@ impl State {
                     .as_ref()
                     .is_some_and(|p| !p.rules_from.is_empty())
             {
-                rules.forget();
+                rules.unconfirmed();
             }
             // Like a permanent refusal, keep the note for the next question.
             self.commit_results();

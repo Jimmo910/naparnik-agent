@@ -104,7 +104,7 @@ impl State {
     pub(super) fn forget_unconfirmed_reads(&self) {
         self.config.read_tracker.clear();
         if let Some(rules) = &self.config.rules {
-            rules.forget();
+            rules.unconfirmed();
         }
     }
 

@@ -131,14 +131,14 @@ pub fn logout(dirs: &Dirs, env: &dyn EnvSource) -> anyhow::Result<u8> {
         (true, None) => println!("{} {}", text::LOGOUT_DONE, path.display()),
         (false, _) => println!("{} {}", text::LOGOUT_NONE, path.display()),
     }
-    if result.staged.context(text::LOGOUT_STAGING_FAILED)? {
-        println!("{}", text::LOGOUT_STAGING_DONE);
-    }
     if env
         .var("NAPARNIK_API_KEY")
         .is_some_and(|v| !v.trim().is_empty())
     {
         eprintln!("{}: {}", common::WARNING, text::LOGOUT_ENV_STILL_SET);
+    }
+    if result.staged.context(text::LOGOUT_STAGING_FAILED)? {
+        println!("{}", text::LOGOUT_STAGING_DONE);
     }
     Ok(EXIT_OK)
 }

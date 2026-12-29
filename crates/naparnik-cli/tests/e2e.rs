@@ -526,8 +526,10 @@ fn login_warns_and_logout_works_when_the_lock_cannot_be_created() {
     let staged = sb.key_file().with_added_extension("naparnik-new");
     std::fs::write(sb.key_file(), FAKE_KEY).unwrap();
     std::fs::write(&staged, "fake-partial").unwrap();
-    let r = run(sb.command(None, false), &["logout"]);
+    let r = run(sb.command(None, true), &["logout"]);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("NAPARNIK_API_KEY"), "{}", r.stderr);
+    assert!(!r.stderr.contains(FAKE_KEY));
     assert!(!sb.key_file().exists());
     assert_eq!(std::fs::read_to_string(&staged).unwrap(), "fake-partial");
     let path = staged.display().to_string();
@@ -548,12 +550,17 @@ fn logout_reports_staging_cleanup_separately() {
     assert!(r.stdout.contains("Удалён временный файл"), "{}", r.stdout);
     assert!(!staged.exists());
 
-    std::fs::create_dir(staged).unwrap();
+    std::fs::create_dir(&staged).unwrap();
     std::fs::write(sb.key_file(), FAKE_KEY).unwrap();
     let r = run(sb.command(None, false), &["logout"]);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert!(r.stdout.contains("Ключ удалён"), "{}", r.stdout);
     assert!(r.stderr.contains("временный файл"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&staged.display().to_string()),
+        "{}",
+        r.stderr
+    );
     assert!(!sb.key_file().exists());
 }
 

@@ -262,6 +262,24 @@ fn paused_answer(release: &Arc<Notify>) -> MockResponse {
 }
 
 #[tokio::test]
+async fn a_prompt_error_uses_the_session_proxy_exception() {
+    if !crate::proxy::testing::in_proxy_child() {
+        return;
+    }
+    let place = Place::new();
+    let load = place.load("http://127.0.0.1:9");
+    connect(&place, load, async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        let reply = client.reply().await;
+        assert_eq!(reply["id"], 3, "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("напрямую, без прокси"), "{message}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_prompt_streams_thoughts_and_text() {
     let place = Place::new();
     let server = MockServer::start();

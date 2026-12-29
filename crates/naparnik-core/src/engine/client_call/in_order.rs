@@ -140,27 +140,31 @@ impl State {
         ctx.unsandboxed_asks = !self.policy.skips_confirmations();
         let started = self.started.clone();
         let policy = self.host.policy_changes();
+        let mut running = false;
         let output = self
             .race(async {
                 if !run.checked.current(&policy.borrow()) {
                     return None;
                 }
                 started.record(&run.call_id);
+                running = true;
                 Some(run.tool.run(std::mem::take(&mut run.args), &ctx).await)
             })
             .await;
         // The tool can have finished even if its after_tool hook was interrupted.
         let outcome = match &output {
-            Ok(Some(done)) => Some(done.status),
+            Ok(Some(done)) => done.status,
             Ok(None) => return Ok(false),
-            Err(_) => started.outcome_in_hook(&run.call_id),
+            Err(_) => started
+                .outcome_in_hook(&run.call_id)
+                .unwrap_or(ToolOutcome::Error),
         };
-        if let (Some(edit), Some(status)) = (&run.edit, outcome) {
+        if let Some(edit) = run.edit.as_ref().filter(|_| running) {
             self.config.support.written(&edit.targets);
             // A competing write can itself cause an atomic edit to fail. A patch,
-            // on the other hand, may have changed some of its files before failing.
-            if status == ToolOutcome::Ok || !edit.atomic {
-                self.note_after(&before, status).await;
+            // on the other hand, may have changed files before a failure or interrupt.
+            if outcome == ToolOutcome::Ok || !edit.atomic {
+                self.note_after(&before, outcome).await;
             }
         }
         if let Some(output) = output? {
@@ -173,7 +177,9 @@ impl State {
         let checked = &run.checked;
         if let Some(edit) = &run.edit {
             let files = written_files(Risk::Edit, checked.tool.paths(&run.args, ctx));
-            let now = self.look_at(files).await?;
+            let Some(now) = self.look_at(files).await? else {
+                return Ok(false);
+            };
             if !now.locked.is_empty() || now.targets != edit.targets {
                 return Ok(false);
             }

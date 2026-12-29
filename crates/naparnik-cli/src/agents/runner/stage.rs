@@ -62,7 +62,7 @@ impl Conclusion {
                 perhaps_cut,
                 ..
             } => {
-                self.complete = tool_calls.is_empty() && !*perhaps_cut && !text.trim().is_empty();
+                self.complete = tool_calls.is_empty() && !*perhaps_cut;
                 self.streamed.clear();
                 if *perhaps_cut {
                     self.streamed.push_str(text);
@@ -70,6 +70,10 @@ impl Conclusion {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn ended_blank(&self, answered: bool) -> bool {
+        self.expired && self.complete && !answered
     }
 
     /// Called after shutdown so a final message already in the queue takes precedence.
