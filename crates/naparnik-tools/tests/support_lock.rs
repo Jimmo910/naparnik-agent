@@ -285,6 +285,13 @@ async fn turn(
         policy.add_root(dir, None, &[]).unwrap();
     }
     let mut config = EngineConfig::new(root.to_path_buf(), root.to_path_buf());
+    let mut facts =
+        naparnik_core::preamble::PreambleFacts::detect(root, root, setup.mode, tools.names());
+    facts.onec_roots = naparnik_core::onec::detect(root).detection.roots().to_vec();
+    config.preamble = naparnik_core::engine::PreambleSource::Build {
+        facts: Box::new(facts),
+        files: Vec::new(),
+    };
     config.session_id = "s1".to_owned();
     config.non_interactive = setup.non_interactive;
     config.support = Arc::clone(&setup.support);
@@ -626,7 +633,12 @@ async fn each_link_to_the_modules_identifies_the_catalog() {
     let shared = link_modules(&root);
     std::os::unix::fs::symlink("Catalogs/Товары", root.join("goods")).unwrap();
     std::os::unix::fs::symlink(root.join("Catalogs/Товары/Ext"), root.join("modules")).unwrap();
-    let paths = ["goods/Ext/ObjectModule.bsl", "modules/ObjectModule.bsl"];
+    std::os::unix::fs::symlink("goods/Ext", root.join("a")).unwrap();
+    let paths = [
+        "goods/Ext/ObjectModule.bsl",
+        "modules/ObjectModule.bsl",
+        "a/ObjectModule.bsl",
+    ];
     let (_, results) = write(&root, &exec(), &paths, &Decision::Allow).await;
     assert_eq!(results.len(), paths.len());
     for (status, reason) in results {
@@ -654,6 +666,106 @@ async fn support_sources_are_named_by_their_place_in_the_dump() {
         assert_eq!(questions.len(), 1, "{questions:?}");
         assert!(questions[0].0.contains(name), "{questions:?}");
     }
+}
+
+const SHARED_FILE: &str = "shared/ParentConfigurations.bin";
+
+fn share_support(dir: &Path, dump: &Path) {
+    let shared = dir.join("shared");
+    let ext = dump.join("Ext");
+    fs::rename(&ext, &shared).unwrap();
+    naparnik_testkit::link_dir(&shared, &ext).unwrap();
+}
+
+async fn assert_refused(root: &Path, setup: &Setup, target: &str, name: &str) {
+    let (questions, results) = write(root, setup, &[target], &Decision::Allow).await;
+    assert!(questions.is_empty());
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(results[0].1.contains(name), "{results:?}");
+}
+
+#[tokio::test]
+async fn exec_keeps_the_support_file_in_a_shared_directory() {
+    let (tmp, root) = dump();
+    share_support(tmp.path(), tmp.path());
+    let source = root.join(SHARED_FILE);
+    let original = fs::read(&source).unwrap();
+    assert_refused(&root, &exec(), SHARED_FILE, SUPPORT_FILE).await;
+    assert_eq!(fs::read(&source).unwrap(), original);
+    fs::rename(&source, root.join("saved.bin")).unwrap();
+    assert_refused(&root, &exec(), SHARED_FILE, SUPPORT_FILE).await;
+    assert!(!source.exists());
+}
+
+#[tokio::test]
+async fn exec_uses_nested_dumps_in_the_project_and_in_added_directories() {
+    for added in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let nested = tmp.path().join("src/cf");
+        dump_at(&nested);
+        share_support(tmp.path(), &nested);
+        let source = dir.join(SHARED_FILE);
+        let original = fs::read(&source).unwrap();
+        let mut setup = exec();
+        let (root, target) = if added {
+            setup.added = Some(dir);
+            (
+                project.path(),
+                naparnik_core::permissions::shown_root(&source),
+            )
+        } else {
+            (dir.as_path(), SHARED_FILE.to_owned())
+        };
+        assert_refused(root, &setup, &target, &format!("src/cf/{SUPPORT_FILE}")).await;
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+}
+
+async fn assert_support_question(root: &Path, target: &str, name: &str) {
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let deny = Decision::Deny { comment: None };
+    let (questions, results) = write(root, &setup, &[target], &deny).await;
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert_eq!(questions[0].0.matches(name).count(), 1, "{questions:?}");
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert!(!root.join(target).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_support_source_is_named_by_its_place_in_the_dump() {
+    use std::os::unix::fs::symlink;
+
+    let (_tmp, root) = dump();
+    fs::rename(root.join("Ext"), root.join("saved")).unwrap();
+    symlink("shared", root.join("Ext")).unwrap();
+    assert_support_question(&root, SHARED_FILE, SUPPORT_FILE).await;
+
+    let (_tmp, root) = dump();
+    fs::rename(root.join(SUPPORT_FILE), root.join("saved.bin")).unwrap();
+    symlink("../a.bin", root.join(SUPPORT_FILE)).unwrap();
+    symlink("b.bin", root.join("a.bin")).unwrap();
+    assert_support_question(&root, "b.bin", SUPPORT_FILE).await;
+}
+
+#[tokio::test]
+async fn a_new_distribution_file_uses_the_edt_spelling() {
+    let (tmp, root) = edt_project();
+    let shared = tmp.path().join("shared");
+    let configuration = tmp.path().join("src/Configuration");
+    fs::rename(&configuration, &shared).unwrap();
+    naparnik_testkit::link_dir(&shared, &configuration).unwrap();
+    fs::rename(shared.join("Configuration.distr"), root.join("saved")).unwrap();
+    let rules = support(&[&[(1, CONFIGURATION), (0, LOCKED)]]);
+    fs::write(shared.join("ParentConfigurations.bin"), rules).unwrap();
+    assert_support_question(
+        &root,
+        "shared/configuration.distr",
+        "src/Configuration/Configuration.distr",
+    )
+    .await;
 }
 
 #[cfg(unix)]

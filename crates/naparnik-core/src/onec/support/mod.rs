@@ -21,7 +21,7 @@ mod parts;
 mod places;
 pub(crate) mod text;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
@@ -144,10 +144,13 @@ pub(crate) struct Checked {
 pub struct SupportLock {
     mode: SupportMode,
     memory: Mutex<Memory>,
+    added_roots: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Default)]
 struct Memory {
+    /// The names stay with the session when the contents are read again.
+    inputs: BTreeSet<PathBuf>,
     /// By the support file.
     files: HashMap<PathBuf, Cached>,
     /// The objects the user let change.
@@ -183,6 +186,7 @@ impl SupportLock {
         Self {
             mode,
             memory: Mutex::default(),
+            added_roots: Mutex::default(),
         }
     }
 
@@ -196,18 +200,25 @@ impl SupportLock {
 
     #[cfg(test)]
     fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
-        self.check_in(project, files, &[])
+        self.check_in(project, files, &[], &[])
     }
 
     /// The locked objects along the paths in `files`, without those the user agreed to. Reads files.
-    pub(crate) fn check_in(&self, project: &Path, files: &[PathBuf], roots: &[PathBuf]) -> Checked {
+    pub(crate) fn check_in(
+        &self,
+        project: &Path,
+        files: &[PathBuf],
+        roots: &[PathBuf],
+        added: &[PathBuf],
+    ) -> Checked {
         let mut out = Checked::default();
         if self.mode == SupportMode::Off {
             return out;
         }
-        let inputs = self.linked_inputs(project, files, roots);
+        let inputs = self.linked_inputs(project, files, roots, added);
         for file in files.iter().chain(&inputs) {
             let object = support_input(file, project)
+                .inspect(|_| self.remember_input(file))
                 .or_else(|| self.guarded_object(file, files, project, &mut out.warnings));
             let Some(object) = object else {
                 continue;
@@ -353,6 +364,7 @@ impl SupportLock {
     }
 
     fn support(&self, path: &Path) -> Arc<Support> {
+        self.remember_input(path);
         let resolved = path.canonicalize();
         self.support_at(path, resolved.as_deref().unwrap_or(path))
     }

@@ -389,6 +389,51 @@ fn a_file_that_returns_without_room_gets_one_notice_then_its_text() {
 }
 
 #[test]
+fn a_restored_directory_file_is_delivered_once_during_the_turn() {
+    let project = project();
+    let path = project.path("sub/AGENTS.md");
+    let rules = project.started();
+    let touch = || call(&rules, project.path("sub/deep/a.rs"));
+    assert!(touch().contains("sub rules"));
+    fs::rename(&path, project.path("saved.md")).unwrap();
+    let withdrawal = rules.refresh(false).update.unwrap();
+    assert!(withdrawal.contains("no longer apply"));
+    rules.taken();
+    write(&path, "restored instructions");
+    let result = touch();
+    assert_eq!(result.matches("restored instructions").count(), 1);
+    assert!(!result.contains("sub workmate"));
+    assert_eq!(touch(), "");
+    assert_eq!(rules.refresh(false).update, None);
+    assert_eq!(rules.sent().below.len(), 2);
+}
+
+#[test]
+fn a_directory_file_can_return_during_a_turn_with_a_full_budget() {
+    let project = project();
+    let rules = project.started();
+    let touch = || call(&rules, project.path("sub/deep/a.rs"));
+    assert!(touch().contains("sub rules"));
+    let path = project.path("sub/AGENTS.md");
+    fs::rename(&path, project.path("saved.md")).unwrap();
+    let root = project.path("AGENTS.md");
+    write(&root, &"x".repeat(INSTRUCTIONS_MAX_CHARS));
+    rules.refresh(false);
+    rules.taken();
+    write(&path, "restored instructions");
+    let result = touch();
+    assert!(result.contains("AGENTS.md"));
+    assert_eq!(result.matches("no room").count(), 1);
+    assert!(!result.contains("restored instructions"));
+    assert_eq!(touch(), "");
+    assert_eq!(rules.refresh(false).update, None);
+    rules.taken();
+    write(&root, "short");
+    let update = rules.refresh(false).update.unwrap();
+    assert_eq!(update.matches("restored instructions").count(), 1);
+}
+
+#[test]
 fn a_cut_in_a_tool_result_is_remembered_until_more_rules_fit() {
     let project = project();
     let root = project.path("AGENTS.md");

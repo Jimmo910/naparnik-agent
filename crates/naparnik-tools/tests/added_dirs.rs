@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use naparnik_api::{Budget, BudgetLimits, OutgoingContent, ToolStatus};
+use naparnik_api::{ApiError, Budget, BudgetLimits, OutgoingContent, ToolStatus};
 use naparnik_core::config::{PermissionMode, PermissionRules, SandboxMode};
 use naparnik_core::engine::{Engine, EngineConfig, EngineHandle, PreambleSource, ResumeState};
 use naparnik_core::permissions::{PermissionPolicy, shown_root};
@@ -19,7 +19,7 @@ use naparnik_core::sandbox::{
     Availability, CommandSandbox, ProbeRunner, SandboxBackend, SandboxError, SandboxPolicy,
 };
 use naparnik_core::tool::ToolRegistry;
-use naparnik_testkit::{ScriptedBackend, SseBuilder};
+use naparnik_testkit::{ScriptedBackend, ScriptedStream, SseBuilder};
 use serde_json::json;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -253,6 +253,55 @@ async fn a_later_complete_read_refers_to_the_subdirectory_rules() {
     assert!(content.contains("AGENTS.md") && content.contains("already supplied"));
     assert!(session.result(5).1.starts_with("1\tSUB-RULES"));
     session.stop().await;
+}
+
+#[tokio::test]
+async fn the_next_read_supplies_the_rules_after_an_unconfirmed_batch() {
+    for interrupted in [false, true] {
+        let script = ScriptedBackend::new();
+        let read = [("c1", "read_file", r#"{"path":"sub/a.txt"}"#)];
+        script.expect_create("conv-1").expect_send(
+            SseBuilder::new()
+                .user_echo("u1", None)
+                .assistant_start("a1", "u1")
+                .assistant_final("a1", "u1", "", &read, "tool_calls", None),
+        );
+        if interrupted {
+            script.expect_send(ScriptedStream::new(Vec::<u8>::new()).hang());
+        } else {
+            // The first attempt and the closing attempt on the next input.
+            for _ in 0..2 {
+                script.expect_send_err(ApiError::Http {
+                    status: 413,
+                    error_type: None,
+                    message: "too large".into(),
+                });
+            }
+        }
+        calls(&script, 2, "read_file", &json!({"path": "sub/AGENTS.md"}));
+        let mut session = Session::start(script, None, false);
+        session.input("read a");
+        if interrupted {
+            tokio::time::timeout(WAIT, async {
+                while session.script.sent().len() < 2 || session.script.open_streams() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            session.engine.ops.send(Op::Interrupt).unwrap();
+            session.until(|e| matches!(e, Event::TurnInterrupted)).await;
+        } else {
+            session.until(|e| matches!(e, Event::Error { .. })).await;
+        }
+        assert!(session.result(1).1.contains("SUB-RULES"));
+        session.turn("read rules").await;
+        let (status, content) = session.result(session.script.sent().len() - 1);
+        assert_eq!(status, ToolStatus::Ok);
+        assert!(content.starts_with("1\tSUB-RULES"), "{content}");
+        assert_eq!(content.matches("SUB-RULES").count(), 1);
+        session.stop().await;
+    }
 }
 
 #[tokio::test]

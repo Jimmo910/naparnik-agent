@@ -87,10 +87,6 @@ impl State {
                     .map(|root| project.join(root.source_dir())),
             );
         }
-        for extra in self.policy.guard().extra_roots() {
-            dirs.push(extra.clone());
-            dirs.push(extra.join("src"));
-        }
         dirs
     }
 
@@ -101,13 +97,14 @@ impl State {
         let (support, cwd) = (Arc::clone(&self.config.support), self.config.cwd.clone());
         let project = cwd.join(&self.config.project_root);
         let dirs = self.dump_dirs(&project);
+        let added = self.policy.guard().extra_roots().to_vec();
         let check = tokio::task::spawn_blocking(move || {
             let root = resolve_path(&project, &cwd);
             let mut other = Vec::new();
             let targets = files.iter().map(|file| edit_target(file, &cwd, &mut other));
             let mut paths: Vec<_> = targets.collect();
             paths.extend(other);
-            let checked = support.check_in(&root, &paths, &dirs);
+            let checked = support.check_in(&root, &paths, &dirs, &added);
             // Only the resolved targets take part in the comparison before writing.
             paths.truncate(files.len());
             (paths, checked)

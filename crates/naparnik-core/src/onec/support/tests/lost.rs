@@ -142,6 +142,26 @@ fn a_support_file_that_was_written_is_read_again() {
 
 #[cfg(unix)]
 #[test]
+fn support_paths_stay_known_when_the_rules_are_read_again() {
+    let (_tmp, root) = place();
+    let nested = root.join("nested");
+    dump(&nested, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    fs::rename(nested.join("Ext"), root.join("shared")).unwrap();
+    std::os::unix::fs::symlink("../shared", nested.join("Ext")).unwrap();
+    let lock = SupportLock::default();
+    assert_eq!(
+        locked(&lock, &root, "nested/Catalogs/Товары.xml"),
+        ["nested/Catalogs/Товары"]
+    );
+    lock.written(&[nested.join("Ext/ParentConfigurations.bin")]);
+    assert_eq!(
+        locked(&lock, &root, "shared/ParentConfigurations.bin"),
+        ["nested/Ext/ParentConfigurations.bin"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn support_uses_the_current_contents_of_its_source() {
     let (_tmp, root) = place_with(&[(1, CATALOG)]);
     let path = root.join("Ext/ParentConfigurations.bin");
