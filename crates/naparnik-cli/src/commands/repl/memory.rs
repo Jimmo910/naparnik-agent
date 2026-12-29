@@ -7,7 +7,6 @@ use naparnik_core::rules::ADD_DIR_USAGE;
 
 use super::Repl;
 use crate::commands::tui_host::tools_text;
-use crate::text;
 
 impl Repl {
     pub(super) fn memory(&self, words: &str) -> std::io::Result<()> {
