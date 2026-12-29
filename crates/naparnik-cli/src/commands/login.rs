@@ -4,7 +4,7 @@ use std::io::{IsTerminal as _, Read as _};
 
 use anyhow::Context as _;
 use naparnik_api::ApiKey;
-use naparnik_core::config::{Dirs, EnvSource, remove_key_files, write_key_file};
+use naparnik_core::config::{Dirs, EnvSource, remove_key_files, write_key_file_with_warning};
 
 use crate::context::Context;
 use crate::errors::{EXIT_ERROR, EXIT_OK};
@@ -37,8 +37,10 @@ pub(super) async fn save(ctx: &Context, key: &ApiKey) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let path = ctx.dirs.default_key_file();
-    write_key_file(&path, key)
-        .with_context(|| format!("{} {}", common::LOGIN_SAVE_FAILED, path.display()))?;
+    write_key_file_with_warning(&path, key, || {
+        eprintln!("{}: {}", common::WARNING, text::LOGIN_UNLOCKED);
+    })
+    .with_context(|| format!("{} {}", common::LOGIN_SAVE_FAILED, path.display()))?;
     println!("{} {}", common::LOGIN_SAVED, path.display());
     check.report();
     if ctx

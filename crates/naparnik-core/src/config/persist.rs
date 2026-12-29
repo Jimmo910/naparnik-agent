@@ -171,6 +171,12 @@ fn lock(path: &Path) -> Result<File, PersistError> {
 }
 
 pub(super) fn lock_companion(path: &Path, companion: &Path) -> Result<File, PersistError> {
+    let file = open_companion(path, companion)?;
+    wait_for_lock(path, || file.try_lock())?;
+    Ok(file)
+}
+
+pub(super) fn open_companion(path: &Path, companion: &Path) -> Result<File, PersistError> {
     if let Some(dir) = companion.parent() {
         std::fs::create_dir_all(dir).map_err(|e| io_error(path, &e))?;
     }
@@ -191,29 +197,34 @@ pub(super) fn lock_companion(path: &Path, companion: &Path) -> Result<File, Pers
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let file = options
-        .open(companion)
-        .map_err(|e| io_error(companion, &e))?;
-    wait_for_lock(path, || file.try_lock())?;
-    Ok(file)
+    options.open(companion).map_err(|e| io_error(companion, &e))
 }
 
 fn wait_for_lock(
     path: &Path,
-    mut attempt: impl FnMut() -> Result<(), TryLockError>,
+    attempt: impl FnMut() -> Result<(), TryLockError>,
 ) -> Result<(), PersistError> {
+    match retry_lock(attempt) {
+        Ok(()) => Ok(()),
+        Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
+        Err(TryLockError::Error(e)) => Err(io_error(path, &e)),
+        Err(TryLockError::WouldBlock) => Err(PersistError::Io {
+            path: path.to_owned(),
+            message: text::PERSIST_BUSY.into(),
+        }),
+    }
+}
+
+pub(super) fn retry_lock(
+    mut attempt: impl FnMut() -> Result<(), TryLockError>,
+) -> Result<(), TryLockError> {
     for _ in 0..LOCK_TRIES {
         match attempt() {
-            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => return Ok(()),
-            Err(TryLockError::Error(e)) => return Err(io_error(path, &e)),
+            result => return result,
         }
     }
-    Err(PersistError::Io {
-        path: path.to_owned(),
-        message: text::PERSIST_BUSY.into(),
-    })
+    Err(TryLockError::WouldBlock)
 }
 
 /// `{ path = "<root>", config_sha256 = "<hex>", sections = { <key> = "<hex>", ... } }`, with

@@ -12,7 +12,7 @@ use naparnik_core::session::{
     JournalSink as _, JournalWriter, LockError, SessionLock, SessionMeta, journal_path,
     list_sessions,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc::Sender, oneshot};
 
 use super::*;
 use crate::commands::acp::live;
@@ -54,6 +54,117 @@ fn saved_session(place: &Place, load: &Load) -> String {
         .event(&Event::user("вопрос".into()))
         .unwrap();
     meta.session_id
+}
+
+fn queue_requests(input: &Sender<rpc::Line>, request: Value) {
+    let init = json!({"method":"initialize", "id":1, "params":{"protocolVersion":1}});
+    for mut request in [init, request] {
+        request["jsonrpc"] = json!("2.0");
+        let line = rpc::Line::Text(serde_json::to_vec(&request).unwrap());
+        input.try_send(line).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closing_input_after_session_list_still_delivers_the_reply() {
+    let place = Place::new();
+    let load = place.load("https://example.invalid");
+    let id = saved_session(&place, &load);
+    let (input, lines) = channel(2);
+    let list = json!({"method":"session/list", "id":2, "params":{}});
+    queue_requests(&input, list);
+    drop(input);
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    let reading = std::thread::spawn(move || std::io::read_to_string(reader).unwrap());
+    let out = Box::new(writer);
+    let stop = std::future::pending();
+    let serving = serve(lines, out, rpc::STALL, load, place.data(), stop);
+    tokio::time::timeout(WAIT, serving).await.unwrap();
+    let output = reading.join().unwrap();
+    let replies: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{output}");
+    assert_eq!(replies[1]["id"], 2);
+    let sessions = &replies[1]["result"]["sessions"];
+    assert_eq!(sessions[0]["sessionId"], id.as_str());
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_the_server_while_a_load_waits_for_disk() {
+    let place = Place::new();
+    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+    let id = saved_session(&place, &load);
+    let (input, lines) = channel(2);
+    let params = json!({"cwd":place.project(), "sessionId":id});
+    let open = json!({"method":"session/load", "id":2, "params":params});
+    queue_requests(&input, open);
+    let stop = async { blocked.recv().await.unwrap() };
+    let out = Box::new(std::io::sink());
+    let serving = serve(lines, out, rpc::STALL, load, place.data(), stop);
+    let result = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    release.send(()).unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_stops_waiting_for_a_list_and_an_already_closed_load() {
+    let place = Place::new();
+    let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
+    let id = saved_session(&place, &load);
+    let (out, mut replies) = unbounded_channel();
+    let mut server = super::super::Server::new(rpc::Peer::new(out), load, place.data());
+    let (listed, started) = oneshot::channel();
+    let (finish, disk) = mpsc::channel();
+    let local = tokio::task::LocalSet::new();
+    let serving = local.run_until(async move {
+        let params = json!({"cwd":place.project(), "sessionId":id});
+        server.open(json!(1), &params, Some(id)).unwrap();
+        blocked.recv().await.unwrap();
+        server.close_session(json!(2), &params);
+        let answer = replies.recv().await.unwrap();
+        assert!(answer.contains(text::LOAD_CANCELLED));
+        server
+            .list_sessions(json!(3), &json!({}), move |_, _| {
+                listed.send(()).unwrap();
+                disk.recv_timeout(WAIT).unwrap();
+                json!({"sessions":[]})
+            })
+            .unwrap();
+        started.await.unwrap();
+        server.close().await;
+    });
+    let ended = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    release.send(()).unwrap();
+    finish.send(()).unwrap();
+    ended.unwrap();
+}
+
+#[tokio::test]
+async fn loading_yields_with_the_journal_locked_before_starting_the_session() {
+    let place = Place::new();
+    let root = place.root();
+    // With this key a session start would fail immediately.
+    let load: Load =
+        Arc::new(move |_| Context::fixture(&root, "https://example.invalid", "bad key"));
+    let id = saved_session(&place, &load);
+    let path = journal_path(&place.data(), &id).unwrap();
+    let cwd = place.project();
+    {
+        let mut start = pin!(live::start(&load, &cwd, Some(&id), Default::default()));
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("session started before the cancellation point"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(matches!(
+            SessionLock::acquire(&path),
+            Err(LockError::Held { .. })
+        ));
+    }
+    SessionLock::acquire(&path).unwrap();
 }
 
 #[tokio::test]
@@ -105,6 +216,7 @@ async fn closing_a_load_with_the_lock_held_preserves_the_journal() {
     let (out, mut written) = unbounded_channel();
     let (client, commands) = unbounded_channel();
     let (end, _ended) = oneshot::channel();
+    let (_keep_open, stopping) = tokio::sync::watch::channel(());
     let mut serving = pin!(live::run(live::Opening {
         peer: Rc::new(rpc::Peer::new(out)),
         load,
@@ -114,6 +226,7 @@ async fn closing_a_load_with_the_lock_held_preserves_the_journal() {
         name: Rc::default(),
         commands,
         end,
+        stopping,
     }));
     tokio::select! {
         () = &mut serving => panic!("served before the start"),
@@ -268,6 +381,7 @@ mod left {
         let (out, _written) = unbounded_channel();
         let (client, commands) = unbounded_channel();
         let (end, _ended) = oneshot::channel();
+        let (_keep_open, stopping) = tokio::sync::watch::channel(());
         let mut serving = pin!(live::run(live::Opening {
             peer: Rc::new(rpc::Peer::new(out)),
             load,
@@ -277,6 +391,7 @@ mod left {
             name: Rc::default(),
             commands,
             end,
+            stopping,
         }));
         // The start waits for its settings.
         tokio::select! {
@@ -312,7 +427,8 @@ mod left {
             let _held = manager;
             std::future::pending().await
         });
-        live::abandon(starting, servers, Duration::from_millis(100)).await;
+        let wait = tokio::time::sleep(Duration::from_millis(100));
+        live::abandon(starting, servers, wait).await;
         gone(&pid_file).await;
     }
 }

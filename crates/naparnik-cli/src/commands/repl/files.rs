@@ -34,7 +34,7 @@ pub(in crate::commands) async fn attachments(
             }
             let question = consent.advance_question();
             let signal = crate::signals::terminated();
-            let mut term = Terminal::new()?;
+            let mut term = Terminal::new(crate::signals::Interrupts::new()?)?;
             let mut eof = false;
             let mut prompts = FilePrompts::new(&mut term, &mut eof);
             let allowed = tokio::select! {

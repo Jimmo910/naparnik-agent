@@ -440,6 +440,8 @@ pub const REPL_RESUME_BAD_NUMBER: &str = "Нет сессии с таким но
 pub const REPL_RESUME_REMOVED: &str =
     "Эта сессия устарела и сейчас удаляется (sessions.keep_days); выберите другую.";
 pub const REPL_RESUME_FAILED: &str = "не удалось открыть сессию";
+pub const REPL_FORK_INTERRUPTED: &str =
+    "Копирование может завершиться позже. Проверьте список веток в /resume.";
 /// Before each line about the 1C roots in `naparnik doctor`.
 pub const ONEC_STATUS: &str = "1С:";
 pub const PROJECT_TRUSTED: &str = "доверенный";
