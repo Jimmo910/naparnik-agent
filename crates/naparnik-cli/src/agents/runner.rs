@@ -554,9 +554,10 @@ impl Child {
 
 /// Preserve a limit refusal when a request to finish is ready at the same time.
 fn at_finish(decision: Decision, finish: impl Future<Output = ()>) -> Decision {
-    use futures_util::FutureExt as _;
+    use std::task::{Context, Waker};
 
-    if decision.allows() && finish.now_or_never().is_some() {
+    let mut cx = Context::from_waker(Waker::noop());
+    if decision.allows() && std::pin::pin!(finish).poll(&mut cx).is_ready() {
         Decision::FinishAgent
     } else {
         decision
