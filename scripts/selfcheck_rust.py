@@ -428,6 +428,17 @@ def without_safety_comment(rel):
             yield no
 
 
+# The streams themselves are also needed for is_terminal() and as inputs to
+# the editor's writer. Match direct writes, including calls split over lines.
+STD_STREAM = r"(?:(?:std\s*::\s*)?io\s*::\s*)?std(?:out|err)\s*\(\s*\)"
+DIRECT_OUTPUT = re.compile(
+    r"\be?print(?:ln)?\s*!|"
+    r"\bwrite(?:ln)?\s*!\s*[(\[{]\s*(?:&\s*(?:mut\s+)?)?(?:::\s*)?" + STD_STREAM +
+    r"|\b" + STD_STREAM + r"\s*(?:\.\s*lock\s*\(\s*\)\s*)?\.\s*write(?:_all|_fmt)?\s*\("
+)
+LINE_OUTPUT = {"src/commands/repl.rs", "src/mcp.rs", "src/ancestry.rs", "src/session/shutdown.rs"}
+
+
 def check_flags(crate, flags, srcs, out):
     pure_dirs = [f.split(":", 1)[1].strip("/") for f in flags if f.startswith("pure-ui:")]
     for s in srcs:
@@ -439,6 +450,10 @@ def check_flags(crate, flags, srcs, out):
             if "noexec" in flags and EXEC.search(line):
                 out.append(f"[noexec] {s.rel}:{no}: starts a process in crate \"{crate}\" (flag noexec): {line.strip()}")
         in_crate = s.rel.split("/", 2)[2]  # crates/<dir>/src/... -> src/...
+        if "program" in flags and (in_crate in LINE_OUTPUT or in_crate.startswith("src/commands/repl/")):
+            for hit in DIRECT_OUTPUT.finditer(s.code):
+                no = s.code.count("\n", 0, hit.start()) + 1
+                out.append(f"[line-output] {s.rel}:{no}: use the line dialogue writer")
         for d in pure_dirs:
             if in_crate.startswith(d + "/"):
                 for no, line in s.prod_lines():
@@ -514,7 +529,8 @@ def main():
         print("FINDING: " + line)
     tags = {o.split("]")[0] + "]" for o in out}
     names = {"[size]": "size", "[global]": "global", "[env]": "env", "[clock]": "clock", "[panic]": "panic",
-             "[ru]": "ru", "[model-text]": "model-text", "[unsafe]": "unsafe", "[noexec]": "noexec", "[pure-ui]": "pure-ui", "[allow]": "allow"}
+             "[ru]": "ru", "[model-text]": "model-text", "[unsafe]": "unsafe", "[noexec]": "noexec", "[pure-ui]": "pure-ui",
+             "[line-output]": "line-output", "[allow]": "allow"}
     counts = {k: len(v) for k, v in allow.items()}
     for tag, name in names.items():
         if tag not in tags:

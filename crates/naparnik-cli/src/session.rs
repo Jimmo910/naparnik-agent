@@ -38,7 +38,7 @@ use naparnik_tools::Checks;
 use crate::agents::{self, Agents};
 use crate::context::Context;
 use crate::history::Locked;
-use crate::mcp::{Starting, StartingServers};
+use crate::mcp::{self, Starting, StartingServers};
 use crate::text;
 pub(crate) use isolation::{
     close_original, command_sandbox, protected_files, sandbox_policy, server_sandbox,
@@ -154,7 +154,7 @@ pub enum Mcp {
     /// Start the servers of the settings, in parallel with the rest of the setup.
     Start,
     /// Start while the line editor is active. Display key warnings through the engine.
-    StartLine,
+    StartLine(mcp::StartupNotice),
     /// [`Mcp::Start`] with the servers within reach while the session still starts (`acp`).
     StartInto(StartingServers),
     /// Keep the servers of the session this one replaces (`/resume` in the same project).
@@ -168,13 +168,13 @@ impl Mcp {
         ctx: &Context,
         non_interactive: bool,
     ) -> Result<Arc<McpManager>, Starting<Arc<McpManager>>> {
-        let reach = match self {
-            Self::Reuse(manager) => return Ok(manager),
-            Self::Start if non_interactive => return Err(crate::mcp::spawn_for_exec(ctx)),
-            Self::Start | Self::StartLine => StartingServers::default(),
-            Self::StartInto(reach) => reach,
-        };
-        Err(crate::mcp::spawn_into(ctx, reach))
+        match self {
+            Self::Reuse(manager) => Ok(manager),
+            Self::Start if non_interactive => Err(mcp::spawn_for_exec(ctx)),
+            Self::Start => Err(mcp::spawn_into(ctx, StartingServers::default())),
+            Self::StartLine(notice) => Err(mcp::spawn_with_notice(ctx, Default::default(), notice)),
+            Self::StartInto(reach) => Err(mcp::spawn_into(ctx, reach)),
+        }
     }
 }
 
@@ -470,7 +470,7 @@ pub async fn start(
     mcp: Mcp,
 ) -> anyhow::Result<Session> {
     let on_worker = matches!(mcp, Mcp::StartInto(_));
-    let editor_active = matches!(mcp, Mcp::StartLine | Mcp::Reuse(_));
+    let editor_active = matches!(mcp, Mcp::StartLine(_) | Mcp::Reuse(_));
     let starting = mcp.begin(ctx, setup.non_interactive);
     let settings = &ctx.config.settings;
     let root = ctx.config.project_root.clone();

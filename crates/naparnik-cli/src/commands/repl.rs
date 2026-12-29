@@ -302,6 +302,7 @@ pub(super) async fn run(
         None => Source::New { journal: true },
     };
     // Ctrl+C while the MCP servers start: as in `exec`.
+    let mcp = session::Mcp::StartLine(term.lines.startup_notice());
     let session = tokio::select! {
         biased;
         () = term.interrupts.next() => {
@@ -309,7 +310,7 @@ pub(super) async fn run(
             return Ok(EXIT_INTERRUPTED);
         }
         _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
-        session = session::start(&ctx, setup, source, session::Mcp::StartLine) => session?,
+        session = session::start(&ctx, setup, source, mcp) => session?,
     };
     let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);
@@ -351,7 +352,9 @@ pub(super) async fn run(
         interrupting: false,
     };
     let result = repl.run().await;
-    repl.session.close().await;
+    repl.session
+        .close_with_output(repl.term.lines.output(io::stderr()), || ())
+        .await;
     if result.is_ok() {
         repl.retention.finish().await;
     }

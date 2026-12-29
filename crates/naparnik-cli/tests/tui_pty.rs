@@ -403,6 +403,12 @@ fn a_draft_continues_across_the_prompt_and_returns_with_its_last_letters() {
     line_permission("line-burst");
 }
 
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn draft_corrections_get_a_notice_without_enter() {
+    line_permission("line-correct");
+}
+
 fn line_permission(scenario: &str) {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;

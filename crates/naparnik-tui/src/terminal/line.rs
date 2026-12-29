@@ -11,7 +11,7 @@ use crossterm::event::{
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::events::{Reader, Record};
+use super::events::{Pass, Reader, Record};
 use crate::app::{ANSWER_DELAY, AppInput, PassContext};
 use crate::input::{Editor as Field, History};
 use crate::text;
@@ -363,6 +363,25 @@ fn echo() -> Box<dyn Write + Send> {
     }
 }
 
+/// Keep the same read alive across the timeout. It may already hold part
+/// of a pass, including an Enter waiting for the rest of a pasted line.
+async fn next_pass(
+    reader: &mut Reader,
+    prompts: &Prompt,
+    terminal: &mut impl Write,
+) -> io::Result<Option<Pass>> {
+    let mut read = std::pin::pin!(reader.next_line_pass());
+    let deadline = prompts.lock()?.hint_deadline();
+    if let Some(due) = deadline {
+        tokio::select! {
+            biased;
+            pass = &mut read => return Ok(pass),
+            () = tokio::time::sleep_until(due.into()) => prompts.lock()?.hint_if_due(super::now(), terminal)?,
+        }
+    }
+    Ok(read.await)
+}
+
 pub async fn read(
     lines: &UnboundedSender<io::Result<Submission>>,
     interrupts: &UnboundedSender<()>,
@@ -371,7 +390,7 @@ pub async fn read(
 ) -> io::Result<()> {
     let mut reader = Reader::new();
     let mut terminal = echo();
-    while let Some(mut pass) = reader.next_line_pass().await {
+    while let Some(mut pass) = next_pass(&mut reader, prompts, &mut terminal).await? {
         let mut state = prompts.lock()?;
         while let Some(input) = pass.next_input(&mut None)? {
             match state.handle(input, pass.context, pass.at, &mut terminal)? {

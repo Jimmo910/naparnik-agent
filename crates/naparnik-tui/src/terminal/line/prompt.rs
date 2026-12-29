@@ -3,9 +3,9 @@
 
 use std::io::{self, IsTerminal as _, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use naparnik_core::config::{EnvSource as _, SystemEnv};
 
 use super::{ANSWER_DELAY, AppInput, Editor, Input, PassContext, echo, text};
@@ -43,7 +43,8 @@ impl Prompt {
         state.show(&mut echo(), "", question)
     }
 
-    pub fn dismiss(&self) -> io::Result<()> {
+    /// Whether the consumer should treat the line as following other text.
+    pub fn dismiss(&self) -> io::Result<bool> {
         self.lock()?.dismiss(&mut echo())
     }
 }
@@ -53,48 +54,106 @@ pub(super) struct State {
     pub(super) field: Editor,
     label: String,
     saved: Option<Saved>,
+    last_key: Option<Instant>,
 }
+
+// A word, a correction or the next part of a paste can follow a short pause.
+// Wait for a longer pause both after showing a question over a draft and
+// after each key of the draft. An idle, empty prompt keeps ANSWER_DELAY.
+const DRAFT_QUIET: Duration = Duration::from_millis(1500);
 
 struct Saved {
     draft: Editor,
     shown: Instant,
-    quiet_since: Instant,
+    ready: Instant,
+    // Carried to Terminal::reply on dismissal, even after an isolated Enter.
+    after_text: bool,
+    // An isolated Enter still belongs to the last run of draft edits.
     pending: bool,
+    hint_due: bool,
+}
+
+fn editor_key(input: &AppInput) -> bool {
+    matches!(
+        input,
+        AppInput::Key(..) | AppInput::Paste(_) | AppInput::LostKey(_)
+    )
+}
+
+fn control(input: &AppInput) -> Option<char> {
+    if let AppInput::Key(key, _) = input
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && let KeyCode::Char(c) = key.code
+    {
+        return Some(c.to_ascii_lowercase());
+    }
+    None
 }
 
 impl Saved {
-    fn new(draft: Editor) -> Self {
+    fn new(draft: Editor, last_key: Option<Instant>) -> Self {
         let shown = super::super::now();
+        let recent = last_key.is_some_and(|at| shown.saturating_duration_since(at) < DRAFT_QUIET);
+        let delay = if recent || !draft.text.is_empty() {
+            DRAFT_QUIET
+        } else {
+            ANSWER_DELAY
+        };
         Self {
+            after_text: recent,
             draft,
             shown,
-            quiet_since: shown,
+            ready: shown + delay,
             pending: false,
+            hint_due: false,
         }
     }
 
-    /// Keep a run of text with its editor, including separators read with it.
-    fn continues(&mut self, at: Instant, pass: PassContext, input: &AppInput) -> bool {
-        let text = match input {
-            AppInput::Paste(_) => true,
-            AppInput::Key(key, _) => match key.code {
-                KeyCode::Char(_) => {
-                    !key.modifiers.contains(KeyModifiers::CONTROL)
-                        || key.modifiers.contains(KeyModifiers::ALT)
-                }
-                KeyCode::Tab => true,
-                KeyCode::Enter => pass.text_at.is_some(),
-                _ => false,
-            },
-            _ => false,
-        };
-        if text {
-            self.pending = at.saturating_duration_since(self.quiet_since) < ANSWER_DELAY;
-            if self.pending {
-                self.quiet_since = self.quiet_since.max(at);
-            }
+    fn guarding_draft(&self) -> bool {
+        self.after_text || !self.draft.text.is_empty()
+    }
+
+    fn restart(&mut self, at: Instant) {
+        self.ready = self.shown.max(at) + DRAFT_QUIET;
+    }
+
+    /// An isolated Enter ends a run in the draft, even if it arrives much later.
+    /// An Enter read with text stays a line break in that text.
+    fn continues(&mut self, input: &AppInput, pass: PassContext, at: Instant) -> bool {
+        let enter = matches!(input, AppInput::Key(k, _) if k.code == KeyCode::Enter)
+            && pass.text_at.is_none()
+            && !self.draft.text.pace.together(at);
+        // With no draft or text in flight, keep ordinary question controls
+        // (including an empty Enter) available immediately.
+        if at > self.shown
+            && !self.guarding_draft()
+            && pass.text_at.is_none()
+            && let AppInput::Key(k, _) = input
+            && (!matches!(k.code, KeyCode::Char(_) | KeyCode::Tab) || control(input).is_some())
+        {
+            return false;
         }
-        at <= self.shown || (text && self.pending)
+        if at >= self.ready && !(enter && self.pending) {
+            self.pending = false;
+            return false;
+        }
+        self.restart(at);
+        self.after_text = true;
+        self.hint_due |= enter && !self.pending && !self.draft.text.is_empty();
+        self.pending = !enter;
+        true
+    }
+
+    fn edit(&mut self, mut input: AppInput, pass: PassContext) -> io::Result<()> {
+        if let AppInput::Key(key, _) = &mut input
+            && key.kind == KeyEventKind::Repeat
+        {
+            key.kind = KeyEventKind::Press;
+        }
+        self.draft.handle(input, pass, "", &mut io::sink())?;
+        self.hint_due = !self.draft.text.is_empty();
+        Ok(())
     }
 }
 
@@ -114,26 +173,57 @@ impl State {
         at: Instant,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
-        if let Some(saved) = &mut self.saved {
-            let enter = pass.text_at.is_none()
-                && matches!(&input, AppInput::Key(k, _) if k.code == KeyCode::Enter);
-            if saved.continues(at, pass, &input) {
-                if enter {
-                    return Ok(None);
-                }
-                return saved.draft.handle(input, pass, "", &mut io::sink());
-            }
-            if enter && saved.pending {
-                if saved.draft.text.pace.together(at) {
-                    saved.quiet_since = at;
-                    return saved.draft.handle(input, pass, "", &mut io::sink());
-                }
-                saved.pending = false;
-                self.write_output(out, text::DRAFT_CONTINUED.as_bytes())?;
-                return Ok(None);
-            }
+        self.hint_if_due(at, out)?;
+        if !editor_key(&input) {
+            return self.field.handle(input, pass, &self.label, out);
         }
-        self.field.handle(input, pass, &self.label, out)
+        let Some(saved) = &mut self.saved else {
+            let action = self.field.handle(input, pass, &self.label, out)?;
+            self.last_key = action.is_none().then_some(at);
+            return Ok(action);
+        };
+        if self.field.text.is_empty()
+            && !matches!(control(&input), Some('c' | 'd' | 'z'))
+            && saved.continues(&input, pass, at)
+        {
+            if saved.pending {
+                saved.edit(input, pass)?;
+            } else if at > saved.shown {
+                self.hint(out)?;
+            }
+            return Ok(None);
+        }
+        let action = self.field.handle(input, pass, &self.label, out)?;
+        // A cursor key or deleting the entire answer leaves the first
+        // character of the answer still to come.
+        if self.field.text.is_empty() && saved.guarding_draft() {
+            saved.restart(at);
+        }
+        if matches!(action, Some(Input::End)) && !saved.draft.text.is_empty() {
+            return Ok(None);
+        }
+        Ok(action)
+    }
+
+    pub(super) fn hint_deadline(&self) -> Option<Instant> {
+        let saved = self.saved.as_ref()?;
+        saved.hint_due.then_some(saved.ready)
+    }
+
+    pub(super) fn hint_if_due(&mut self, at: Instant, out: &mut impl Write) -> io::Result<()> {
+        if self.hint_deadline().is_some_and(|due| at >= due) {
+            self.hint(out)?;
+        }
+        Ok(())
+    }
+
+    fn hint(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if let Some(saved) = &mut self.saved
+            && std::mem::take(&mut saved.hint_due)
+        {
+            self.write_output(out, text::DRAFT_CONTINUED.as_bytes())?;
+        }
+        Ok(())
     }
 
     pub(super) fn render(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -164,19 +254,21 @@ impl State {
         out.write_all(label.as_bytes())?;
         self.field.screen.prompt(label);
         self.redraw(out)?;
-        self.saved = draft.map(Saved::new);
+        self.saved = draft.map(|draft| Saved::new(draft, self.last_key.take()));
         Ok(())
     }
 
-    pub(super) fn dismiss(&mut self, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn dismiss(&mut self, out: &mut impl Write) -> io::Result<bool> {
         self.field.screen.erase(out)?;
         self.label.clear();
+        let after_text = self.saved.as_ref().is_some_and(|saved| saved.after_text);
         if let Some(Saved { mut draft, .. }) = self.saved.take() {
             std::mem::swap(&mut self.field.screen, &mut draft.screen);
             draft.dirty = false;
             self.field = draft;
         }
-        self.redraw(out)
+        self.redraw(out)?;
+        Ok(after_text)
     }
 
     fn redraw(&mut self, out: &mut impl Write) -> io::Result<()> {

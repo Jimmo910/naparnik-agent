@@ -116,6 +116,13 @@ impl Lines {
         LineRenderer::new(self.output(io::stdout()), self.output(io::stderr()))
     }
 
+    pub(super) fn startup_notice(&self) -> crate::mcp::StartupNotice {
+        let Output(_, prompt) = self.output(io::stderr());
+        std::sync::Arc::new(move |message| {
+            writeln!(Output(io::stderr(), prompt.clone()), "{message}").is_ok()
+        })
+    }
+
     pub(super) fn new(rx: UnboundedReceiver<io::Result<Submission>>, drop_typeahead: bool) -> Self {
         Self {
             rx,
@@ -171,11 +178,10 @@ impl Lines {
         Ok(())
     }
 
-    fn dismiss_prompt(&self) -> io::Result<()> {
-        if let Some(current) = &self.prompt {
-            current.dismiss()?;
-        }
-        Ok(())
+    fn dismiss_prompt(&self) -> io::Result<bool> {
+        self.prompt
+            .as_ref()
+            .map_or(Ok(false), line::Prompt::dismiss)
     }
 
     fn show_prompt(&self, prompt: &str, question: bool) -> io::Result<()> {
@@ -290,7 +296,7 @@ impl Terminal {
             () = self.interrupts.next() => Read::Interrupted,
             () = super::loops::sleep_until(due) => Read::Due,
         };
-        self.lines.dismiss_prompt()?;
+        self.paste_open |= self.lines.dismiss_prompt()?;
         Ok(read)
     }
 
@@ -648,8 +654,14 @@ mod tests {
             yolo: false,
         };
         let source = Source::New { journal: false };
-        let session = session::start(&ctx, setup, source, Mcp::StartLine).await?;
         let term = terminal(true);
+        let session = session::start(
+            &ctx,
+            setup,
+            source,
+            Mcp::StartLine(term.lines.startup_notice()),
+        )
+        .await?;
         Ok(Repl {
             trust: TrustCommand::new(&ctx),
             loops: loops::scheduler(&ctx, &session),
