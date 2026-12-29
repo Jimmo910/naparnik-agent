@@ -303,7 +303,7 @@ fn an_unavailable_drive_keeps_the_draft_editable() {
         assert_eq!(ui.input.expanded_text(), path);
         assert!(apply(&mut ui, pass(enter + ANSWER_DELAY * 2, keys("!"))).is_empty());
         assert!(inspected(&mut ui, Some("scan.pdf")).is_empty());
-        let separator = if cancel { "" } else { "\n" };
+        let separator = if cancel { "" } else { "\n\n" };
         assert_eq!(ui.input.expanded_text(), format!("{path}{separator}!"));
     }
 }
@@ -343,6 +343,30 @@ fn text_with_a_line_break_is_refused_in_the_open_file_offer() {
                 assert!(ui.input.history().is_empty());
             }
         }
+    }
+}
+
+#[test]
+fn early_enter_after_a_path_hint_keeps_only_fast_input_separators() {
+    let path = "~/docs/scan.pdf";
+    for fast in [false, true] {
+        let mut ui = app();
+        let mut at = Instant::now();
+        for event in keys(path) {
+            if !fast {
+                at += Duration::from_millis(80);
+            }
+            assert!(apply(&mut ui, pass(at, [event])).is_empty());
+        }
+        let first = check_fast_path(&mut ui, path, at + ANSWER_DELAY);
+        assert!(!inspected(&mut ui, None).is_empty());
+        let early = first + Duration::from_millis(100);
+        assert!(apply(&mut ui, pass(early, keys("\n"))).is_empty());
+        assert_eq!(ui.input.expanded_text(), path);
+        assert!(apply(&mut ui, pass(early + ANSWER_DELAY, keys("x"))).is_empty());
+        let breaks = if fast { "\n\n" } else { "" };
+        assert_eq!(ui.input.expanded_text(), format!("{path}{breaks}x"));
+        assert!(ui.input.history().is_empty());
     }
 }
 

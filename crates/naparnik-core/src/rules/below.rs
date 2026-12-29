@@ -79,8 +79,12 @@ impl Rules {
         let reference = reference_read(&mut found.files, &delivered, budget, &paths, read);
         let budget = reference.unwrap_or(budget);
         let mut instructions = render_instructions(&found.files, budget);
+        let read_path = match (paths.as_slice(), read) {
+            ([path], Some(_)) => Some(path.as_path()),
+            _ => None,
+        };
         for file in delivered {
-            sent.include_below(file, &mut instructions);
+            sent.include_below(file, &mut instructions, read_path);
         }
         let text = model_text::below(&instructions);
         let files = found.files.iter().map(|file| file.path.clone()).collect();
@@ -116,8 +120,16 @@ impl Rules {
 
 impl Sent {
     /// Restored files keep their original position in the next refresh.
-    fn include_below(&mut self, mut file: Delivered, instructions: &mut String) {
-        let previous = self.below.iter_mut().find(|old| old.path == file.path);
+    fn include_below(
+        &mut self,
+        mut file: Delivered,
+        instructions: &mut String,
+        read: Option<&Path>,
+    ) {
+        // A retry through another link takes the place of the unconfirmed delivery.
+        let previous = self.below.iter_mut().find(|old| {
+            old.path == file.path || (old.unconfirmed && same_file(&old.path, &file.path))
+        });
         let Some(previous) = previous else {
             self.below.push(file);
             return;
@@ -125,7 +137,8 @@ impl Sent {
         if file.chars == 0 {
             file.extent = Extent::NoRoom;
             instructions.push_str("\n\n");
-            instructions.push_str(&model_text::changed(&file.path, Some(&file.prefix), 0));
+            let just_read = read.is_some_and(|path| same_file(&file.path, path));
+            instructions.push_str(&model_text::no_room(&file.path, just_read));
         }
         *previous = file;
     }

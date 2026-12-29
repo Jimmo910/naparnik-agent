@@ -21,6 +21,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ThemeList {
     selected: usize,
+    retry: bool,
     /// The theme Esc returns.
     before: ThemeName,
 }
@@ -40,7 +41,11 @@ impl ThemeList {
             .collect();
         let mut out = vec![Line::from(Span::styled(text::THEME_TITLE, theme.bold()))];
         out.extend(pick_rows(&rows, self.selected, theme));
-        out.push(Line::from(Span::styled(text::THEME_KEYS, theme.dim())));
+        out.push(Line::from(if self.retry {
+            Span::styled(text::LIST_RETRY, theme.warning())
+        } else {
+            Span::styled(text::THEME_KEYS, theme.dim())
+        }));
         if theme.no_color {
             out.push(Line::from(text::THEME_NO_COLOR));
         }
@@ -100,6 +105,7 @@ impl App {
             let selected = ThemeName::ALL.into_iter().position(|name| name == now);
             self.themes = Some(ThemeList {
                 selected: selected.unwrap_or_default(),
+                retry: false,
                 before: now,
             });
             return;
@@ -140,13 +146,13 @@ impl App {
     }
 
     pub(super) fn theme_key(&mut self, key: KeyEvent, burst: bool, fx: &mut Vec<AppEffect>) {
-        // Enter in a burst is a line break of pasted text.
-        if burst && key.code == KeyCode::Enter {
-            return;
-        }
         let Some(list) = &mut self.themes else {
             return;
         };
+        list.retry = burst && key.code == KeyCode::Enter;
+        if list.retry {
+            return;
+        }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         let step = if ctrl_c {

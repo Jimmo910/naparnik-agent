@@ -13,7 +13,7 @@ use super::{Run, State, Stop, TurnStats, parse_arguments, written_files};
 use crate::config::PermissionMode;
 use crate::permissions::{PermissionPolicy, PolicyDecision};
 use crate::protocol::Risk;
-use crate::tool::{Tool, ToolContext, ToolOutcome};
+use crate::tool::{Tool, ToolContext};
 
 /// A client call after the look at all calls of its message.
 pub(in crate::engine) enum Planned {
@@ -153,19 +153,13 @@ impl State {
             .await;
         // The tool can have finished even if its after_tool hook was interrupted.
         let outcome = match &output {
-            Ok(Some(done)) => done.status,
+            Ok(Some(done)) => Some(done.status),
             Ok(None) => return Ok(false),
-            Err(_) => started
-                .outcome_in_hook(&run.call_id)
-                .unwrap_or(ToolOutcome::Error),
+            Err(_) => started.outcome_in_hook(&run.call_id),
         };
         if let Some(edit) = run.edit.as_ref().filter(|_| running) {
             self.config.support.written(&edit.targets);
-            // A competing write can itself cause an atomic edit to fail. A patch,
-            // on the other hand, may have changed files before a failure or interrupt.
-            if outcome == ToolOutcome::Ok || !edit.atomic {
-                self.note_after(&before, outcome).await;
-            }
+            self.note_after(&before, outcome, edit.atomic).await;
         }
         if let Some(output) = output? {
             self.finish_run(&run.call_id, output, stats);

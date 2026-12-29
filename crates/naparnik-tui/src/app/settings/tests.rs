@@ -60,7 +60,9 @@ fn enter_asks_for_the_next_value_of_a_changeable_row_only() {
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     at += Duration::from_millis(40);
     assert!(app.handle(AppInput::Key(enter, at)).is_empty());
+    assert!(screen(&app).contains(crate::text::LIST_RETRY));
     let fx = press(&mut app, KeyCode::Enter, &mut at);
+    assert!(!screen(&app).contains(crate::text::LIST_RETRY));
     let set = Some(("tui.theme".to_owned(), "light".to_owned()));
     let asked = HostRequest::Config {
         set: set.clone(),

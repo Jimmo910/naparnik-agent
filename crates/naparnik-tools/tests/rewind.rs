@@ -42,6 +42,7 @@ fn start(
     journal: &Path,
     script: &ScriptedBackend,
     hooks: Option<Arc<dyn HookRunner>>,
+    fake: &'static str,
 ) -> EngineHandle {
     let mut config = EngineConfig::new(root.to_owned(), root.to_owned());
     config.hooks = hooks;
@@ -50,8 +51,10 @@ fn start(
     config.resume = ResumeState::from_journal(&read_journal(journal).unwrap());
     config.journal = Some(Box::new(JournalWriter::append(journal).unwrap()));
     let mut tools = ToolRegistry::new();
-    naparnik_tools::register_file_tools(&mut tools).unwrap();
-    tools.register(Arc::new(FakeCommand)).unwrap();
+    if fake == "test_command" {
+        naparnik_tools::register_file_tools(&mut tools).unwrap();
+    }
+    tools.register(Arc::new(FakeCommand(fake))).unwrap();
     let mode = PermissionMode::FullAuto;
     let policy =
         PermissionPolicy::new(mode, &PermissionRules::default(), root, Vec::new()).unwrap();
@@ -64,6 +67,10 @@ impl Session {
     }
 
     fn with_hooks(hooks: Option<Arc<dyn HookRunner>>) -> Self {
+        Self::with_fake(hooks, "test_command")
+    }
+
+    fn with_fake(hooks: Option<Arc<dyn HookRunner>>, fake: &'static str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let root = base.join("project");
@@ -79,7 +86,7 @@ impl Session {
                 weekly: None,
             },
         }));
-        let engine = start(&root, &journal, &script, hooks);
+        let engine = start(&root, &journal, &script, hooks, fake);
         Self {
             _tmp: tmp,
             root,
@@ -201,7 +208,13 @@ impl Session {
         if resumed {
             self.script.expect_get_conversation(Ok(()));
         }
-        self.engine = start(&self.root, &self.journal, &self.script, None);
+        self.engine = start(
+            &self.root,
+            &self.journal,
+            &self.script,
+            None,
+            "test_command",
+        );
         // As the front ends do: ops before it belong to the check of the conversation.
         self.until(|e| matches!(e, Event::SessionStarted { .. }))
             .await;
@@ -242,20 +255,20 @@ fn edit(path: &str, old: &str, new: &str) -> (&'static str, Value) {
 }
 
 /// A point between edits where the user saves a file or interrupts the turn.
-struct FakeCommand;
+struct FakeCommand(&'static str);
 
 #[async_trait]
 impl Tool for FakeCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "test_command".into(),
+            name: self.0.into(),
             description: "Simulate a command".into(),
             parameters: json!({"type": "object"}),
         }
     }
 
     fn risk(&self, args: &Value, _: &ToolContext) -> Risk {
-        if args["command"] == "patch" {
+        if self.0 != "test_command" || args["command"] == "patch" {
             Risk::Edit
         } else {
             Risk::Execute
@@ -263,7 +276,9 @@ impl Tool for FakeCommand {
     }
 
     fn paths(&self, args: &Value, _: &ToolContext) -> Vec<PathAccess> {
-        if args["command"] == "patch" {
+        if self.0 != "test_command" {
+            vec![PathAccess::Write("a.txt".into())]
+        } else if args["command"] == "patch" {
             vec![
                 PathAccess::Write("a.txt".into()),
                 PathAccess::Write("b.txt".into()),
@@ -444,6 +459,23 @@ async fn a_reread_does_not_replace_the_record_of_a_later_edit() {
     s.turn("again", &[edit("a.txt", "two", "three")]).await;
     assert_eq!(s.text("a.txt"), "three");
     s.script.verify();
+}
+
+#[tokio::test]
+async fn an_interrupted_edit_counts_a_changed_file_and_keeps_the_conflict() {
+    for name in ["edit_file", "write_file"] {
+        for (command, changed) in [("patch", 1), ("wait", 0)] {
+            let mut s = Session::with_fake(None, name);
+            s.script.expect_create("conv-1");
+            std::fs::write(s.file("a.txt"), "original").unwrap();
+            let calls = [(name, json!({"command": command}))];
+            batch(&mut s, &calls, ToolStatus::Rejected).await;
+            let offer = s.offer("batch");
+            assert_eq!(offer.point.changed, changed, "{name} {command}");
+            assert_eq!(offer.plan.conflicts.len(), changed);
+            assert!(offer.plan.changes.is_empty());
+        }
+    }
 }
 
 #[tokio::test]

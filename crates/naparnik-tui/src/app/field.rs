@@ -44,7 +44,6 @@ pub(super) struct Retry {
     shown: Instant,
     /// Separators to restore if the next part of the text arrives.
     breaks: usize,
-    path: bool,
 }
 
 impl App {
@@ -334,10 +333,10 @@ impl App {
         } else {
             text::MESSAGE_RETRY
         };
-        self.confirm_line(line, at, hint, None, fx)
+        self.confirm_line(line, at, hint, 1, fx)
     }
 
-    /// A file check remembers the original separators, independently of retries.
+    /// Only fast input carries separators from the file check into the retry.
     pub(super) fn confirm_input(
         &mut self,
         line: String,
@@ -350,7 +349,7 @@ impl App {
         } else {
             0
         };
-        self.confirm_line(line, at, hint, Some(breaks), fx)
+        self.confirm_line(line, at, hint, breaks, fx)
     }
 
     fn confirm_line(
@@ -358,14 +357,15 @@ impl App {
         line: String,
         at: Instant,
         hint: &str,
-        path_breaks: Option<usize>,
+        breaks: usize,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
         if let Some(retry) = &mut self.paste_guard.retry
             && retry.line == line
         {
             if at.saturating_duration_since(retry.shown) < super::ANSWER_DELAY {
-                if !retry.path {
+                // A hand-typed path starts with no separators and stays editable in place.
+                if retry.breaks > 0 {
                     retry.breaks += 1;
                 }
                 return true;
@@ -376,8 +376,7 @@ impl App {
         self.paste_guard.retry = Some(Retry {
             line,
             shown: at,
-            breaks: path_breaks.unwrap_or(1),
-            path: path_breaks.is_some(),
+            breaks,
         });
         self.paste_guard.drawing_hint = true;
         self.note(hint, self.theme.warning(), fx);

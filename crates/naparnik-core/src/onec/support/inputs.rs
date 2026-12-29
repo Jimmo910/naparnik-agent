@@ -39,18 +39,31 @@ impl SupportLock {
     }
 
     /// Remember a successful probe independently of the parsed support files.
-    fn include_roots(&self, dir: &Path, dirs: &mut BTreeSet<PathBuf>) {
-        let mut probed = self
-            .probed_roots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    fn include_roots(
+        &self,
+        dir: &Path,
+        dirs: &mut BTreeSet<PathBuf>,
+        discover: impl FnOnce(&Path) -> Option<Vec<PathBuf>>,
+    ) {
         dirs.insert(dir.to_owned());
         dirs.insert(dir.join("src"));
+        let cache = || {
+            self.probed_roots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(roots) = cache().get(dir) {
+            dirs.extend(roots.iter().cloned());
+            return;
+        }
+        // Agents share the cache. Keep directory access outside the critical section.
+        let found = discover(dir);
+        let mut probed = cache();
+        if let Some(roots) = found {
+            probed.entry(dir.to_owned()).or_insert(roots);
+        }
         if let Some(roots) = probed.get(dir) {
             dirs.extend(roots.iter().cloned());
-        } else if let Some(roots) = probe_roots(dir) {
-            dirs.extend(roots.iter().cloned());
-            probed.insert(dir.to_owned(), roots);
         }
     }
 
@@ -63,10 +76,10 @@ impl SupportLock {
         added: &[PathBuf],
     ) -> Vec<PathBuf> {
         let mut dirs = BTreeSet::new();
-        self.include_roots(project, &mut dirs);
+        self.include_roots(project, &mut dirs, probe_roots);
         dirs.extend(roots.iter().cloned());
         for dir in added {
-            self.include_roots(dir, &mut dirs);
+            self.include_roots(dir, &mut dirs, probe_roots);
         }
         for file in files {
             dirs.extend(file.ancestors().skip(1).map(Path::to_owned));
@@ -121,6 +134,22 @@ impl SupportLock {
             _ => Arc::new(Support::Unknown),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_root_cache_is_available_during_a_probe() {
+    let lock = SupportLock::default();
+    let dir = Path::new("project");
+    let mut dirs = BTreeSet::new();
+    lock.include_roots(dir, &mut dirs, |path| {
+        assert!(lock.probed_roots.try_lock().is_ok());
+        Some(vec![path.join("nested")])
+    });
+    assert!(dirs.contains(&dir.join("nested")));
+    dirs.clear();
+    lock.include_roots(dir, &mut dirs, |_| None);
+    assert!(dirs.contains(&dir.join("nested")));
 }
 
 /// Compare future names component by component, keeping non-Unicode names intact.
