@@ -260,7 +260,8 @@ pub struct App {
     /// The numbers of the last answer in the current context (for `/context`).
     context_usage: Option<naparnik_core::context_report::LastUsage>,
     /// The host's wording of an engine event, applied before the app takes it.
-    reword: fn(Event) -> Event,
+    reword: fn(Event, Option<&str>) -> Event,
+    network_hint: Option<String>,
 }
 
 impl App {
@@ -321,13 +322,9 @@ impl App {
             transcript: history::Transcript::default(),
             mouse: history::Mouse::default(),
             context_usage: None,
-            reword: std::convert::identity,
+            reword: |event, _| event,
+            network_hint: None,
         }
-    }
-
-    /// Every engine event passes `reword` first: the host adds to an error what to do about it.
-    pub fn set_event_wording(&mut self, reword: fn(Event) -> Event) {
-        self.reword = reword;
     }
 
     pub fn width(&self) -> u16 {
@@ -361,7 +358,7 @@ impl App {
         self.loops.see(at, matches!(input, AppInput::Tick(_)));
         match input {
             AppInput::Engine(event) => {
-                let event = (self.reword)(event);
+                let event = (self.reword)(event, self.network_hint.as_deref());
                 self.loops_event(&event);
                 self.file_event(&event, &mut fx);
                 naparnik_core::context_report::LastUsage::track(&mut self.context_usage, &event);

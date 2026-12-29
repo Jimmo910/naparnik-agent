@@ -86,6 +86,7 @@ pub async fn run(cli: &Cli, args: &SessionArgs, start: Start) -> anyhow::Result<
     let mut options = TuiOptions::from_env(mode, ctx.config.project_trusted);
     options.confirmations = session.confirmations;
     let mut app = session_app(options);
+    app.set_network_hint(ctx.network_hint());
     app.set_mouse(ctx.config.settings.tui.mouse);
     app.set_startup_header(
         &format!("Naparnik v{}", naparnik_core::VERSION),
@@ -789,11 +790,49 @@ mod tests {
     /// What the screen shows for an engine error of `kind` with the text "detail".
     fn shown_error(kind: ErrorKind) -> String {
         let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, true));
+        show_error_in(&mut app, kind)
+    }
+
+    fn show_error_in(app: &mut App, kind: ErrorKind) -> String {
         app.handle(AppInput::Resize(1000, 40));
         let message = "detail".to_owned();
         app.handle(AppInput::Engine(Event::Error { kind, message }));
         let lines: Vec<String> = app.transcript().map(ToString::to_string).collect();
         lines.join("\n")
+    }
+
+    #[test]
+    fn a_network_event_names_the_session_proxy_or_a_direct_connection() {
+        let env = std::collections::HashMap::<String, String>::from([
+            ("HTTPS_PROXY".into(), "http://proxy.example.com:3128".into()),
+            ("HTTP_PROXY".into(), "http://other.example.com:3128".into()),
+            ("NO_PROXY".into(), "127.0.0.1".into()),
+        ]);
+        for (server, expected) in [
+            (
+                "https://api.example.com",
+                "HTTPS_PROXY=http://proxy.example.com:3128",
+            ),
+            ("http://127.0.0.1:8000", "напрямую, без прокси"),
+        ] {
+            let hint = crate::proxy::advice(&env, Some(server));
+            let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, true));
+            app.set_network_hint(hint.clone());
+            let screen = show_error_in(&mut app, ErrorKind::Network);
+            assert!(screen.contains(expected), "{screen}");
+
+            let mut stderr = Vec::new();
+            let mut renderer =
+                crate::render::Renderer::new(Vec::new(), &mut stderr).with_network_hint(hint);
+            renderer
+                .event(&Event::Error {
+                    kind: ErrorKind::Network,
+                    message: "detail".to_owned(),
+                })
+                .unwrap();
+            let err = String::from_utf8(stderr).unwrap();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     /// Every advice `describe_error` gives is on the TUI's screen, for every kind of error.

@@ -2,25 +2,34 @@
 /// of `Invoke-WebRequest`): with stderr redirected, Windows PowerShell may write them there as
 /// CLIXML (`#< CLIXML <Objs …>`), which would reach the screen and the model. Then PowerShell's
 /// own output in UTF-8 (native programs keep their code page; see `output::decode`); that part
-/// fails quietly where there is no console. Remember the command type without
-/// changing the value of `$LASTEXITCODE` visible to the script.
+/// fails quietly where there is no console. A pipeline resolves its commands before
+/// running them. Save the code and most recent error at lookup, leaving both intact.
 #[cfg(any(windows, test))]
 const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
      try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
      $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n\
-     $ExecutionContext.InvokeCommand.PostCommandLookupAction = {\n\
-         param($sender, $lookup)\n\
-         $global:__naparnikNative = $lookup.Command.CommandType -eq 'Application'\n\
-     }\n";
+     $global:__naparnikCmdlet = $false\n\
+     try {\n\
+         if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {\n\
+             $ExecutionContext.InvokeCommand.PostCommandLookupAction = {\n\
+                 param($sender, $lookup)\n\
+                 $global:__naparnikCode = $global:LASTEXITCODE\n\
+                 $global:__naparnikError = $global:Error[0]\n\
+                 $global:__naparnikCmdlet = $lookup.Command.CommandType -in 'Cmdlet','Alias'\n\
+             }\n\
+         }\n\
+     } catch {}\n";
 
 /// After the model's command: `-Command` turns a failing last statement into exit code 1, also
-/// when it is a program that exited with its own code (`git` with 128); that code is passed
-/// through only for a native command. A failing cmdlet gives 1. A successful end
-/// gives 0 and an explicit `exit N` wins.
+/// when a program or script set a more specific code. Discard a stale code only
+/// for a cmdlet with a new error and an unchanged code. Without the lookup hook,
+/// or when a program fed a successful cmdlet, keep the program's code.
 #[cfg(any(windows, test))]
 const POWERSHELL_EPILOGUE: &str = "\nif (-not $?) {\n\
-     if ($global:__naparnikNative -and $LASTEXITCODE) { exit $LASTEXITCODE }\n\
-     exit 1\n}\n";
+     if (-not $LASTEXITCODE) { exit 1 }\n\
+     if ($global:__naparnikCmdlet -and $LASTEXITCODE -eq $global:__naparnikCode -and \
+         $global:Error[0] -ne $global:__naparnikError) { exit 1 }\n\
+     exit $LASTEXITCODE\n}\n";
 
 /// The arguments of `powershell` for a model command: no profile, no prompts, plain text on the
 /// redirected streams, and the script (prelude, command, epilogue) as `-Command`.
@@ -52,6 +61,23 @@ fn powershell_script(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_lookup_still_passes_the_program_exit_code() {
+        let mut args = powershell_args("cmd.exe /c exit 7");
+        args[5] = args[5].replace(
+            "$ExecutionContext.InvokeCommand.PostCommandLookupAction = {",
+            "throw 'lookup unavailable'; $unused = {",
+        );
+        assert!(args[5].contains("throw 'lookup unavailable'"));
+        let output = std::process::Command::new("powershell")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
 
     /// Real Windows runs: `dir` printed `#< CLIXML` and the progress record "Preparing modules
     /// for first use."; with `-EncodedCommand` (and `-OutputFormat Text`) `Get-Item nope` still

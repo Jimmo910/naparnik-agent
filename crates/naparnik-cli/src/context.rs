@@ -145,6 +145,11 @@ impl Context {
         }
     }
 
+    /// Advice for errors from the engine, which carry no destination address.
+    pub fn network_hint(&self) -> String {
+        crate::proxy::advice(&self.env(), Some(&self.config.settings.base_url))
+    }
+
     /// The environment for the key: `NAPARNIK_API_KEY` is the one the program started with, also
     /// after the restart without it.
     pub fn env(&self) -> ProgramEnv<'_> {

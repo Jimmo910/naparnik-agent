@@ -380,14 +380,15 @@ pub(super) async fn run(
         loops: loops::scheduler(&ctx, &session),
         signals: signals::start(&ctx),
         watch,
-        ctx,
         setup,
         session,
         retention,
         term,
         renderer: Renderer::new(std::io::stdout(), std::io::stderr())
+            .with_network_hint(ctx.network_hint())
             .with_dim(std::io::stderr().is_terminal())
             .with_confirmations(confirmations),
+        ctx,
         mode,
         conversation: None,
         status: None,

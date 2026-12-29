@@ -40,6 +40,12 @@ enum Cleanup {
     Interrupted(Duration),
 }
 
+enum Registration {
+    Missing,
+    Unlocked,
+    Initializing,
+}
+
 /// Whether the half-made copy at `root` holds nothing but files of its commit.
 pub(super) async fn untouched(program: &Program, root: &Path) -> bool {
     safe_to_remove(program, root, Cleanup::Restart).await
@@ -300,6 +306,26 @@ impl Named {
         git.run(&args).await.map(|_| ())
     }
 
+    /// Git marks its own unfinished registration with the reason "initializing".
+    async fn removable_registration(&self, git: &Git<'_>) -> Result<Registration> {
+        let parent = self.root.parent().ok_or(Error::Ownership)?;
+        let name = self.root.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(Error::Ownership)?;
+        let registered = registration(git, &parent.canonicalize()?, name).await?;
+        let Some((_, about)) = registered else {
+            return Ok(Registration::Missing);
+        };
+        let branch = format!("branch {}", reference(&self.branch));
+        if !about.contains(&branch) {
+            return Err(Error::Unfinished(self.root.clone()));
+        }
+        match about.iter().find(|line| line.starts_with("locked")) {
+            None => Ok(Registration::Unlocked),
+            Some(line) if line == "locked initializing" => Ok(Registration::Initializing),
+            Some(_) => Err(Error::Unfinished(self.root.clone())),
+        }
+    }
+
     /// Keep the lock across the check and the removal, even for an absent directory.
     async fn check_removal<'a>(
         &self,
@@ -308,16 +334,11 @@ impl Named {
     ) -> Result<(SessionLock, Git<'a>, Option<Files>)> {
         let removing = self.lock_removal().await?;
         let git = self.source(cancel).await?;
-        let parent = self.root.parent().ok_or(Error::Ownership)?;
-        let name = self.root.file_name().and_then(|name| name.to_str());
-        let name = name.ok_or(Error::Ownership)?;
-        let registered = registration(&git, &parent.canonicalize()?, name).await?;
-        let Some((_, about)) = registered else {
+        if matches!(
+            self.removable_registration(&git).await?,
+            Registration::Missing
+        ) {
             return Ok((removing, git, None));
-        };
-        let branch = format!("branch {}", reference(&self.branch));
-        if !about.contains(&branch) || about.iter().any(|line| line.starts_with("locked")) {
-            return Err(Error::Unfinished(self.root.clone()));
         }
         let files = Files::list(&self.root).await?;
         if !safe_to_remove(&git.program, &self.root, cleanup).await {
@@ -328,6 +349,15 @@ impl Named {
 
     async fn remove_checked(&self, git: &Git<'_>, files: Files) -> Result<()> {
         files.remove(&self.root).await?;
+        // Recheck the reason before unlocking. A user lock must stay in place.
+        match self.removable_registration(git).await? {
+            Registration::Missing => return Ok(()),
+            Registration::Unlocked => {}
+            Registration::Initializing => {
+                let _one_at_a_time = REGISTRATIONS.lock().await;
+                git.run(&["worktree", "unlock", self.path()?]).await?;
+            }
+        }
         // Only the registration remains. Git need not discard any worktree files.
         self.take_away(git).await
     }

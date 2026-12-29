@@ -83,8 +83,16 @@ fn watched_project(root: &Path) -> ToolContext {
 async fn the_last_command_decides_the_exit_code() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = ToolContext::new(dir.path().to_owned(), dir.path().to_owned());
+    std::fs::write(dir.path().join("build.ps1"), "Write-Host 'done'\nexit 3\n").unwrap();
     for (command, expected) in [
+        ("cmd.exe /c exit 7 | Out-String", 7),
+        ("cmd.exe /c exit 7; cmd.exe /c exit 7 | Out-String", 7),
+        (
+            "Set-ExecutionPolicy RemoteSigned -Scope Process -Force; .\\build.ps1",
+            3,
+        ),
         ("cmd.exe /c exit 7; Get-Item missing", 1),
+        ("cmd.exe /c exit 7; Write-Output missing | Get-Item", 1),
         ("Get-Item missing; cmd.exe /c exit 7", 7),
         ("cmd.exe /c exit 7; Write-Output $LASTEXITCODE", 0),
         ("cmd.exe /c exit 7; exit 3", 3),

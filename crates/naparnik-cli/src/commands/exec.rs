@@ -164,7 +164,7 @@ async fn drive(
     leave: &Leave,
 ) -> anyhow::Result<u8> {
     let retention = session::start_retention(ctx, session);
-    let mut out = Output::new(opts.json, session.confirmations, structured.is_some());
+    let mut out = Output::new(opts.json, session.confirmations, structured.is_some(), ctx);
     let started = tokio::select! {
         started = startup(session, &mut out, &mut prompt, opts) => started,
         () = interrupts.next() => exit_now(leave, interrupts).await,
@@ -519,7 +519,7 @@ enum Output {
 impl Output {
     /// `schema`: stdout of the text mode is left for the JSON answer, the model's text goes to
     /// stderr.
-    fn new(json: bool, confirmations: Confirmations, schema: bool) -> Self {
+    fn new(json: bool, confirmations: Confirmations, schema: bool, ctx: &Context) -> Self {
         if json {
             Self::Json
         } else {
@@ -530,6 +530,7 @@ impl Output {
             };
             Self::Text(Box::new(
                 Renderer::new(answer, std::io::stderr())
+                    .with_network_hint(ctx.network_hint())
                     .with_dim(std::io::stderr().is_terminal())
                     .with_server_progress(false)
                     .with_confirmations(confirmations),

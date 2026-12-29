@@ -11,7 +11,7 @@ use naparnik_core::permissions::{Confirmations, mode_label};
 use naparnik_core::protocol::{ApprovalKind, CallStatus, Event, PlanItem, PlanStatus, ToolKind};
 use naparnik_core::server_tools;
 
-use crate::errors::describe_error;
+use crate::errors::describe_with_hint;
 use crate::text;
 
 /// `Event::Status` without its tag: context, 5 hours, week, mode.
@@ -24,6 +24,7 @@ type BudgetFields = [(f64, Option<f64>); 2];
 pub struct Renderer<O: Write, E: Write> {
     out: O,
     err: E,
+    network_hint: Option<String>,
     /// The last character written to `out` was not a newline.
     line_open: bool,
     /// Text deltas of the assistant message being streamed.
@@ -50,6 +51,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
         Self {
             out,
             err,
+            network_hint: None,
             line_open: false,
             streamed: String::new(),
             calls: HashMap::new(),
@@ -61,6 +63,11 @@ impl<O: Write, E: Write> Renderer<O, E> {
             server_progress: true,
             confirmations: Confirmations::Normal,
         }
+    }
+
+    pub fn with_network_hint(mut self, hint: String) -> Self {
+        self.network_hint = Some(hint);
+        self
     }
 
     /// Dims the status line with SGR 2 (for a terminal).
@@ -220,7 +227,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 self.note(&format!(
                     "{}: {}",
                     text::ERROR,
-                    describe_error(*kind, message)
+                    describe_with_hint(*kind, message, self.network_hint.as_deref())
                 ))?;
             }
             Event::Status {

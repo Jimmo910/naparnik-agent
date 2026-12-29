@@ -162,6 +162,28 @@ async fn a_logged_base_no_longer_on_the_branch_keeps_the_copy_and_its_log() {
 }
 
 #[tokio::test]
+async fn restarting_unlocks_only_an_interrupted_git_initialization() {
+    for reason in ["initializing", "mine"] {
+        let repo = Repo::new();
+        let (root, mark) = repo.half_made();
+        let path = root.to_str().unwrap();
+        git(&repo.root, &["worktree", "lock", "--reason", reason, path]);
+        let copy = repo.look(&repo.root, "fix").await.unwrap();
+        let result = copy.make(pending()).await;
+        if reason == "initializing" {
+            result.unwrap();
+            assert!(!mark.exists() && root.join("src dir/code").is_file());
+            assert_eq!(copy.left().await.unwrap(), NOTHING);
+        } else {
+            assert!(matches!(result, Err(Error::Unfinished(dir)) if dir == root));
+            assert!(mark.is_file() && root.join("other").is_file());
+            let list = git(&repo.root, &["worktree", "list", "--porcelain"]);
+            assert!(String::from_utf8(list).unwrap().contains("locked mine"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_missing_half_made_directory_can_be_created_again() {
     let repo = Repo::new();
     let (root, mark) = repo.half_made();
