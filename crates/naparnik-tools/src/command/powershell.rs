@@ -9,8 +9,9 @@ const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
      $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n";
 
 /// A failed cmdlet does not reset the code of an earlier program. Check the
-/// reported command position against the last pipeline in the single -Command
-/// argument. The final statement is this epilogue, so the user's is at -2.
+/// reported position against commands and their immediate arguments in the
+/// last pipeline. Parameter errors can point at the parameter itself. Do not
+/// descend into nested expressions. The final statement is this epilogue.
 /// If the source is unavailable, keep the native or script exit code.
 #[cfg(any(windows, test))]
 const POWERSHELL_EPILOGUE: &str = "
@@ -26,10 +27,13 @@ if (-not $?) {
                 $ast = [System.Management.Automation.Language.Parser]::ParseInput(
                     $source, [ref]$tokens, [ref]$issues)
                 $last = $ast.EndBlock.Statements[-2]
-                foreach ($element in $last.PipelineElements) {
-                    $pos = $element.Extent
-                    if ($failure.ScriptLineNumber -eq $pos.StartLineNumber -and
-                        $failure.OffsetInLine -eq $pos.StartColumnNumber) { exit 1 }
+                foreach ($command in $last.PipelineElements) {
+                    if ($command -isnot [System.Management.Automation.Language.CommandAst]) { continue }
+                    foreach ($part in @($command) + @($command.CommandElements)) {
+                        $pos = $part.Extent
+                        if ($failure.ScriptLineNumber -eq $pos.StartLineNumber -and
+                            $failure.OffsetInLine -eq $pos.StartColumnNumber) { exit 1 }
+                    }
                 }
             }
         }

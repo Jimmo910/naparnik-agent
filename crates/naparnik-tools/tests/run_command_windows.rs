@@ -92,6 +92,7 @@ async fn the_last_command_decides_the_exit_code() {
             3,
         ),
         ("cmd.exe /c exit 7; Get-Item missing", 1),
+        ("cmd.exe /c exit 7; Get-Item -Bogus x", 1),
         ("cmd.exe /c exit 7; Write-Output missing | Get-Item", 1),
         ("cmd.exe /c exit 7\nGet-Item missing", 1),
         ("Get-Item missing; cmd.exe /c exit 7", 7),

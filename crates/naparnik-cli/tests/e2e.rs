@@ -635,6 +635,31 @@ fn login_refuses_a_bad_key_and_saves_an_unchecked_one() {
     assert_eq!(server.received().len(), 2);
 }
 
+#[test]
+fn exec_and_line_dialogue_show_the_proxy_exception_on_a_failed_turn() {
+    let sb = Sandbox::new();
+    let command = || {
+        let mut cmd = sb.command(Some("http://127.0.0.1:9"), true);
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1");
+        cmd
+    };
+    let exec = run(command(), &["exec", "hello"]);
+    assert_eq!(exec.code, Some(1), "{}", exec.stderr);
+    let dialogue = run_with_stdin(command(), &["--no-tui"], "n\nhello\n/quit\n");
+    assert_eq!(dialogue.code, Some(0), "{}", dialogue.stderr);
+    for output in [exec, dialogue] {
+        assert!(
+            output.stderr.lines().any(|line| {
+                line.contains("Проверьте подключение к сети")
+                    && line.contains("напрямую, без прокси")
+            }),
+            "{}",
+            output.stderr
+        );
+    }
+}
+
 /// The network error and `doctor` agree that this server is reached directly.
 #[test]
 fn a_network_error_respects_the_proxy_exception() {
