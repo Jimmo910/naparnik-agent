@@ -110,6 +110,51 @@ fn sent(effects: &[AppEffect]) -> Option<&Request> {
 }
 
 #[test]
+fn a_letter_and_line_ending_leave_the_rewind_offer_open() {
+    for letter in ['о', 'j', 'k', 'x'] {
+        for gap in [40, 199] {
+            for end in [
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ] {
+                let mut s = Screen::new();
+                s.reply(offer(Vec::new()));
+                if letter == 'x' {
+                    assert!(s.key(KeyCode::Down).is_empty());
+                }
+                assert!(s.key(KeyCode::Char(letter)).is_empty());
+                s.now += Duration::from_millis(gap);
+                assert!(s.app.handle(AppInput::Key(end, s.now)).is_empty());
+                assert!(
+                    s.app
+                        .handle(AppInput::Tick(s.now + ANSWER_DELAY))
+                        .is_empty()
+                );
+                assert!(s.app.dialog_open());
+                assert!(s.shown().contains(text::TEXT_REFUSED));
+                assert!(s.key(KeyCode::Enter).is_empty());
+                assert!(s.key(KeyCode::Down).is_empty());
+                assert!(!s.shown().contains(text::TEXT_REFUSED));
+                assert!(sent(&s.key_after(KeyCode::Enter, ANSWER_GAP)).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn consecutive_line_breaks_leave_the_rewind_offer_open() {
+    let mut s = Screen::new();
+    s.reply(offer(Vec::new()));
+    assert!(s.key_only(KeyCode::Enter, ANSWER_DELAY).is_empty());
+    assert!(
+        s.key_after(KeyCode::Enter, Duration::from_millis(40))
+            .is_empty()
+    );
+    assert!(s.app.dialog_open());
+    assert!(!s.shown().contains(text::TEXT_REFUSED));
+}
+
+#[test]
 fn esc_twice_opens_the_list_only_on_an_empty_idle_field() {
     let mut s = Screen::new();
     assert!(!asks_for_list(&s.key(KeyCode::Esc)));

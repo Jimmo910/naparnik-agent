@@ -47,9 +47,10 @@ impl Dialog {
     }
 
     /// `true`: the key belongs to text that is not taken.
-    fn drops(&mut self, key: KeyEvent, burst: bool) -> bool {
+    fn drops(&mut self, key: KeyEvent, burst: bool, after_text: bool) -> bool {
         match key.code {
             KeyCode::Char(_) if burst => self.refuse_text(),
+            KeyCode::Enter if burst && after_text => self.refuse_text(),
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => self.text_refused = false,
             _ => {}
         }
@@ -236,7 +237,7 @@ impl App {
             self.rewind.close();
             return;
         }
-        if dialog.drops(key, burst) || dialog.paths.key(key) {
+        if dialog.drops(key, burst, self.paste_guard.dialog_text) || dialog.paths.key(key) {
             return;
         }
         if key.code == KeyCode::Enter {

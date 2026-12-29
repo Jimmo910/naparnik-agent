@@ -136,6 +136,7 @@ pub struct InputState {
     /// [`Self::take_typed`].
     typed: Option<String>,
     sink: Sink,
+    history_warnings: Option<std::sync::mpsc::Receiver<&'static str>>,
 }
 
 impl InputState {
@@ -277,6 +278,23 @@ impl InputState {
         self.sink = Sink(Some(sink));
     }
 
+    pub fn set_history_warnings(&mut self, warnings: std::sync::mpsc::Receiver<&'static str>) {
+        self.history_warnings = Some(warnings);
+    }
+
+    /// Report a write failure once per session, even if the disk stays full.
+    pub(crate) fn history_warning(&mut self) -> Option<&'static str> {
+        let warning = self.history_warnings.as_ref()?.try_recv().ok()?;
+        self.history_warnings = None;
+        Some(warning)
+    }
+
+    /// Flush outstanding writes before the final transcript.
+    pub fn finish_history(&mut self) -> Option<&'static str> {
+        self.sink = Sink::default();
+        self.history_warning()
+    }
+
     /// Sets the width of the field area (prompt included) Up/Down use to find wrapped rows.
     /// Rendering sets it too, so the app only needs this before the first frame.
     pub fn set_width(&mut self, width: u16) {
@@ -295,7 +313,7 @@ impl InputState {
 
     /// Inserts pasted text at the cursor. A paste never sends, whatever it contains.
     pub fn paste(&mut self, text: &str) {
-        self.editor.pace.break_run();
+        self.editor.pace.after_paste(None);
         if self.search.is_some() {
             return self.extend_query(text);
         }
@@ -467,6 +485,10 @@ impl InputState {
 
     /// The text changed by the user: it is no longer a history entry being browsed.
     fn edited(&mut self) {
+        if self.is_empty() {
+            self.editor.pace = Pace::default();
+            self.burst = None;
+        }
         self.history.reset();
         self.dismissed = false;
     }

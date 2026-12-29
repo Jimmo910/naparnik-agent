@@ -313,6 +313,15 @@ impl Transcript {
 }
 
 impl App {
+    /// Every engine event passes `reword` first: the host adds to an error what to do about it.
+    pub fn set_event_wording(&mut self, reword: fn(Event, Option<&str>) -> Event) {
+        self.reword = reword;
+    }
+
+    pub fn set_network_hint(&mut self, hint: String) {
+        self.network_hint = Some(hint);
+    }
+
     pub(super) fn render_options(&self) -> RenderOptions {
         RenderOptions {
             no_color: self.theme.no_color,

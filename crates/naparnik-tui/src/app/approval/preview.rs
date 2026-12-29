@@ -77,7 +77,7 @@ impl ApprovalPrompt {
             self.scroll.first.set(0);
             self.scroll.seen.set(0);
         }
-        let approving = self.pending.as_ref().is_some_and(|(d, _)| d.allows());
+        let approving = self.pending.as_ref().is_some_and(|(d, ..)| d.allows());
         !approving || self.can_approve()
     }
 

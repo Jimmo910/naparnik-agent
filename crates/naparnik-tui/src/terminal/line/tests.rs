@@ -58,6 +58,71 @@ impl Dialogue {
         };
         value
     }
+
+    fn burst(&mut self, text: &str) {
+        let at = self.clock.unwrap_or_else(Instant::now) + ANSWER_DELAY;
+        for c in text.chars() {
+            self.clock = Some(at);
+            assert!(self.key(KeyCode::Char(c)).is_none());
+        }
+    }
+}
+
+#[test]
+fn continued_text_redraws_both_rows_from_the_prompt() {
+    let mut d = Dialogue::default();
+    d.burst("first");
+    assert!(d.key(KeyCode::Enter).is_none());
+    d.key(KeyCode::Char('x'));
+    assert_eq!(d.echo, b"\r\x1b[J> first\r\nx");
+    d.key(KeyCode::Backspace);
+    assert!(d.echo.starts_with(b"\r\x1b[1A"));
+    assert_eq!(d.editor.text.text(), "first\n");
+}
+
+#[test]
+fn editing_after_the_hint_drops_the_pending_break() {
+    for delete in [true, false] {
+        let mut d = Dialogue::default();
+        d.burst("one two");
+        if delete {
+            d.key(KeyCode::Left);
+        }
+        assert!(d.key(KeyCode::Enter).is_none());
+        if delete {
+            d.key(KeyCode::Delete);
+        } else {
+            d.ctrl('w');
+        }
+        d.key(KeyCode::Char('x'));
+        assert_eq!(
+            d.editor.text.text(),
+            if delete { "one twx" } else { "one x" }
+        );
+        assert!(d.key(KeyCode::Enter).is_none());
+    }
+}
+
+#[test]
+fn history_and_draft_keep_their_own_pace_without_pending_breaks() {
+    for restore in [false, true] {
+        let mut d = Dialogue::default();
+        d.paste("old");
+        d.submit();
+        d.burst("draft");
+        assert!(d.key(KeyCode::Enter).is_none());
+        d.key(KeyCode::Up);
+        if restore {
+            d.key(KeyCode::Down);
+        }
+        d.key(KeyCode::Char('x'));
+        if restore {
+            assert!(d.key(KeyCode::Enter).is_none());
+        }
+        let line = d.submit();
+        assert_eq!(line.text, if restore { "draftx" } else { "oldx" });
+        assert!(line.pasted);
+    }
 }
 
 #[test]

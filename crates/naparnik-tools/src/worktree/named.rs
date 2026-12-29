@@ -3,6 +3,7 @@
 //! nothing is merged, and no file in it is deleted here. The caller holds a lock for the name.
 
 mod making;
+mod partial;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -338,10 +339,8 @@ impl Named {
         self.root.to_str().ok_or(Error::Ownership)
     }
 
-    async fn take_away(&self, git: &Git<'_>, force: &[&str]) -> Result<()> {
-        let mut args = vec!["worktree", "remove"];
-        args.extend(force);
-        args.push(self.path()?);
+    async fn take_away(&self, git: &Git<'_>) -> Result<()> {
+        let args = ["worktree", "remove", self.path()?];
         let _one_at_a_time = REGISTRATIONS.lock().await;
         git.run(&args).await.map(|_| ())
     }
@@ -460,7 +459,7 @@ impl Named {
             Some(commit) => !self.can_drop_branch(&git, commit).await?,
             None => false,
         };
-        self.take_away(&git, &[]).await?;
+        self.take_away(&git).await?;
         Ok(match tip {
             Some(commit) if keep => Removal::LastBranch(commit),
             Some(tip) if self.delete_branch(&git, &tip).await.is_err() => Removal::BranchLeft,

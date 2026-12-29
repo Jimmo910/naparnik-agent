@@ -1084,7 +1084,9 @@ async fn a_stopped_agent_lists_patch_files_before_the_ignored_files() {
         extra.contains("generated") && !extra.contains("src/b.rs"),
         "{message}"
     );
-    session.no_copies().await;
+    assert!(extra.contains("сохранил копию"), "{extra}");
+    assert!(copy.with_extension("unsaved").is_file());
+    assert!(copy.join("generated").is_file());
 }
 
 #[tokio::test]

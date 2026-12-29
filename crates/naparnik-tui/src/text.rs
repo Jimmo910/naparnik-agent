@@ -147,6 +147,7 @@ pub(crate) const KEYS: &str = "Клавиши:
   Shift+Tab             режим: ask -> auto-edit -> plan -> ask
   !команда              выполнить команду самому, без вопроса; вывод увидит и модель
   Ctrl+R                поиск по истории ввода; ещё раз - раньше
+  Ctrl+U                стереть от курсора до начала строки, в начале строки убрать перенос
   Ctrl+G                править сообщение в редакторе ($VISUAL, $EDITOR)
   PageUp, PageDown      прокрутить диалог на страницу
   Shift+↑, Shift+↓      прокрутить диалог на строку
@@ -235,6 +236,8 @@ pub(crate) const APPROVAL_COMMENT_KEYS: &str =
     "Enter - отказать с пояснением; Esc - отказать без него";
 /// Under a question while text was pasted or typed in a burst.
 pub(crate) const TEXT_REFUSED: &str = "Открыт вопрос, текст не принят: сначала ответьте";
+pub(crate) const COMMENT_WAIT: &str = "Сделайте паузу и нажмите Enter";
+pub(crate) const COMMENT_RETRY: &str = "Проверьте текст и после паузы нажмите Enter ещё раз";
 
 /// Where the window of a plan that does not fit is.
 pub(crate) fn asked_scroll(first: usize, last: usize, total: usize) -> String {

@@ -669,10 +669,34 @@ fn login_refuses_a_bad_key_and_saves_an_unchecked_one() {
     assert_eq!(server.received().len(), 2);
 }
 
-/// No answer: the key is saved unchecked. The network error and `doctor` name the proxy without
-/// its user name and password.
 #[test]
-fn a_network_error_names_the_proxy_without_its_password() {
+fn exec_and_line_dialogue_show_the_proxy_exception_on_a_failed_turn() {
+    let sb = Sandbox::new();
+    let command = || {
+        let mut cmd = sb.command(Some("http://127.0.0.1:9"), true);
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1");
+        cmd
+    };
+    let exec = run(command(), &["exec", "hello"]);
+    assert_eq!(exec.code, Some(1), "{}", exec.stderr);
+    let dialogue = run_with_stdin(command(), &["--no-tui"], "n\nhello\n/quit\n");
+    assert_eq!(dialogue.code, Some(0), "{}", dialogue.stderr);
+    for output in [exec, dialogue] {
+        assert!(
+            output.stderr.lines().any(|line| {
+                line.contains("Проверьте подключение к сети")
+                    && line.contains("напрямую, без прокси")
+            }),
+            "{}",
+            output.stderr
+        );
+    }
+}
+
+/// The network error and `doctor` agree that this server is reached directly.
+#[test]
+fn a_network_error_respects_the_proxy_exception() {
     let sb = Sandbox::new();
     // Nothing listens there, and `NO_PROXY` keeps the requests from the proxy, so nothing leaves. A fixed
     // port below the range the system hands out: a port that was bound and released can go to the
@@ -691,8 +715,8 @@ fn a_network_error_names_the_proxy_without_its_password() {
     let said = format!("stdout: {}\nstderr: {}", login.stdout, login.stderr);
     assert_eq!(login.code, Some(0), "{said}");
     assert!(login.stderr.contains("не проверен"), "not warned\n{said}");
-    let named = "Прокси: HTTPS_PROXY=http://proxy.example.com:3128";
-    assert!(login.stderr.contains(named), "proxy not named\n{said}");
+    assert!(login.stderr.contains("напрямую, без прокси"), "{said}");
+    assert!(!login.stderr.contains("HTTPS_PROXY"), "{said}");
     assert!(
         sb.key_file().exists(),
         "no key file, the directory holds {:?}\n{said}",

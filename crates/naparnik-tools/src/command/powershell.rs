@@ -8,13 +8,39 @@ const POWERSHELL_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
      try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
      $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n";
 
-/// After the model's command: `-Command` turns a failing last statement into exit code 1, also
-/// when it is a program that exited with its own code (`git` with 128); that code is passed
-/// through instead. A failing cmdlet can inherit a previous program's nonzero `$LASTEXITCODE`,
-/// otherwise it gives 1. A successful end gives 0 and an explicit `exit N` wins.
+/// A failed cmdlet does not reset the code of an earlier program. Check the
+/// reported position against commands and their immediate arguments in the
+/// last pipeline. Parameter errors can point at the parameter itself. Do not
+/// descend into nested expressions. The final statement is this epilogue.
+/// If the source is unavailable, keep the native or script exit code.
 #[cfg(any(windows, test))]
-const POWERSHELL_EPILOGUE: &str =
-    "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n";
+const POWERSHELL_EPILOGUE: &str = "
+if (-not $?) {
+    if (-not $LASTEXITCODE) { exit 1 }
+    try {
+        if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {
+            $source = [Environment]::GetCommandLineArgs()[-1]
+            $failure = $Error[0].InvocationInfo
+            if ($failure -and !$failure.ScriptName -and $failure.MyCommand.CommandType -eq 'Cmdlet') {
+                $tokens = $null
+                $issues = $null
+                $ast = [System.Management.Automation.Language.Parser]::ParseInput(
+                    $source, [ref]$tokens, [ref]$issues)
+                $last = $ast.EndBlock.Statements[-2]
+                foreach ($command in $last.PipelineElements) {
+                    if ($command -isnot [System.Management.Automation.Language.CommandAst]) { continue }
+                    foreach ($part in @($command) + @($command.CommandElements)) {
+                        $pos = $part.Extent
+                        if ($failure.ScriptLineNumber -eq $pos.StartLineNumber -and
+                            $failure.OffsetInLine -eq $pos.StartColumnNumber) { exit 1 }
+                    }
+                }
+            }
+        }
+    } catch {}
+    exit $LASTEXITCODE
+}
+";
 
 /// The arguments of `powershell` for a model command: no profile, no prompts, plain text on the
 /// redirected streams, and the script (prelude, command, epilogue) as `-Command`.
@@ -47,6 +73,23 @@ fn powershell_script(command: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_source_still_passes_the_program_exit_code() {
+        let mut args = powershell_args("cmd.exe /c exit 7");
+        args[5] = args[5].replace(
+            "$source = [Environment]::GetCommandLineArgs()[-1]",
+            "throw 'source unavailable'",
+        );
+        assert!(args[5].contains("throw 'source unavailable'"));
+        let output = std::process::Command::new("powershell")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
     /// Real Windows runs: `dir` printed `#< CLIXML` and the progress record "Preparing modules
     /// for first use."; with `-EncodedCommand` (and `-OutputFormat Text`) `Get-Item nope` still
     /// came as CLIXML. The command goes as plain `-Command` text after a prelude that switches
@@ -76,15 +119,12 @@ mod tests {
         );
         assert!(script.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
         assert!(
-            script.contains("} catch {}\ngit status; dir \"C:\\Program Files\\\"\nif (-not $?)"),
+            script.contains("}\ngit status; dir \"C:\\Program Files\\\"\nif (-not $?)"),
             "{script}"
         );
-        assert!(
-            script.ends_with(
-                "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n"
-            ),
-            "{script}"
-        );
+        assert!(!script.contains("PostCommandLookupAction"), "{script}");
+        assert!(script.contains("Parser]::ParseInput"), "{script}");
+        assert!(script.ends_with(POWERSHELL_EPILOGUE), "{script}");
         assert_eq!(
             *script,
             powershell_script("git status; dir \"C:\\Program Files\\\"")

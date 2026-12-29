@@ -38,7 +38,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::cli::SessionArgs;
 use crate::commands::budget;
 use crate::context::Context;
-use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error};
+use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error_at};
 use crate::history;
 use crate::retention::Retention;
 use crate::session::{self, Session, Setup, Source};
@@ -338,6 +338,7 @@ pub(super) async fn run(
     if let Some(recap) = recap {
         eprint!("{}", session.terminal_recap(recap));
     }
+    let renderer = term.lines.renderer().with_network_hint(ctx.network_hint());
     let mut repl = Repl {
         trust: super::trust::TrustCommand::new(&ctx),
         loops: loops::scheduler(&ctx, &session),
@@ -347,9 +348,7 @@ pub(super) async fn run(
         setup,
         session,
         retention,
-        renderer: term
-            .lines
-            .renderer()
+        renderer: renderer
             .with_dim(std::io::stderr().is_terminal())
             .with_confirmations(confirmations),
         term,
@@ -490,7 +489,10 @@ impl Repl {
                     self.send(Op::BudgetRead(b))?;
                     self.wait(|e| matches!(e, Event::Status { .. })).await?;
                 }
-                Err(e) => eprintln!("{}: {}", text::ERROR, describe_api_error(&e)),
+                Err(e) => {
+                    let reason = describe_api_error_at(&e, self.session.client.base_url());
+                    eprintln!("{}: {reason}", text::ERROR);
+                }
             },
             Command::Compact(instruction) => {
                 self.send(Op::Compact { instruction })?;

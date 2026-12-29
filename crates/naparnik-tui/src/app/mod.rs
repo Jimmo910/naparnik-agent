@@ -19,7 +19,7 @@
 //! where Enter in the input field is a line break and nothing answers a dialog; the approval
 //! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
 //! after it was first seen, so keys in flight when it opened are dropped (not given to the input
-//! field either). An answer is sent once no key follows it within [`ANSWER_GAP`], and so are the
+//! field either). Answers wait for quiet after the key, as do the
 //! answers to the deletion question of `/resume`, to `/trust` and to `/rewind`.
 
 mod appearance;
@@ -65,7 +65,7 @@ use ratatui::text::Line;
 pub use approval::{ApprovalPrompt, Choice, approval_diff};
 pub use commands::next_mode;
 pub use draw::{Areas, dialog_lines, draw, layout, wanted_rows};
-pub(crate) use field::PassContext;
+pub(crate) use field::{LETTER_GAP, PassContext};
 pub use history::LayoutHistoryLine;
 pub(crate) use keys::relabel;
 pub use naparnik_core::slash::{COMMANDS, Command};
@@ -249,7 +249,7 @@ pub struct App {
     /// The typed words of the message being sent, if a part of it was pasted (`typed.rs`).
     typed: Option<String>,
     /// A key that would answer the question of a window and when it was read: given to the window
-    /// once no key follows it within [`ANSWER_GAP`].
+    /// once no key follows it within the quiet interval for that key.
     held: Option<(KeyEvent, Instant)>,
     loops: loops::Loops,
     queue: queue::Queue,
@@ -260,7 +260,8 @@ pub struct App {
     /// The numbers of the last answer in the current context (for `/context`).
     context_usage: Option<naparnik_core::context_report::LastUsage>,
     /// The host's wording of an engine event, applied before the app takes it.
-    reword: fn(Event) -> Event,
+    reword: fn(Event, Option<&str>) -> Event,
+    network_hint: Option<String>,
 }
 
 impl App {
@@ -321,13 +322,9 @@ impl App {
             transcript: history::Transcript::default(),
             mouse: history::Mouse::default(),
             context_usage: None,
-            reword: std::convert::identity,
+            reword: |event, _| event,
+            network_hint: None,
         }
-    }
-
-    /// Every engine event passes `reword` first: the host adds to an error what to do about it.
-    pub fn set_event_wording(&mut self, reword: fn(Event) -> Event) {
-        self.reword = reword;
     }
 
     pub fn width(&self) -> u16 {
@@ -357,7 +354,7 @@ impl App {
         self.loops.see(at, matches!(input, AppInput::Tick(_)));
         match input {
             AppInput::Engine(event) => {
-                let event = (self.reword)(event);
+                let event = (self.reword)(event, self.network_hint.as_deref());
                 let follow_up = self.follow_up_event(&event);
                 self.loops_event(follow_up);
                 self.file_event(&event, &mut fx);
@@ -390,8 +387,7 @@ impl App {
                 self.last_tick = Some(now);
                 self.mouse_tick();
                 self.tick_startup(now);
-                self.send_pending(now, false, &mut fx);
-                self.end_burst(now);
+                self.tick_field(now, &mut fx);
                 if let Some(approval) = &self.approval
                     && approval.on_screen.get()
                     && approval.shown_at.get().is_none()

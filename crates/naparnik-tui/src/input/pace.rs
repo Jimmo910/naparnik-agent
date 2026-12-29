@@ -6,23 +6,33 @@ use super::paste::MIN_BURST_CHARS;
 const FAST_CHAR_GAP: Duration = Duration::from_millis(25);
 const PASTE_ENTER_GAP: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pace {
     last: Option<Instant>,
     run: usize,
     inserted: usize,
     fast: usize,
     burst: bool,
+    fast_tail: bool,
+    /// The choice applies to the exact text returned by the file prompt.
+    pub(super) kept_path: Option<Instant>,
 }
 
 impl Pace {
     pub(crate) fn break_run(&mut self) {
-        self.after_paste(None);
+        self.last = None;
+        self.run = 0;
     }
 
     pub(crate) fn after_paste(&mut self, at: Option<Instant>) {
         self.last = at;
         self.run = 0;
+        self.clear_tail();
+    }
+
+    /// An edit can remove the final pair while the same burst is still arriving.
+    pub(crate) fn clear_tail(&mut self) {
+        self.fast_tail = false;
     }
 
     fn gap(&self, at: Instant) -> Duration {
@@ -48,14 +58,33 @@ impl Pace {
             self.run = 1;
         }
         self.last = Some(at);
+        self.fast_tail = self.run > 1;
         self.burst |= joined_enter || self.run >= MIN_BURST_CHARS;
     }
 
     pub(crate) fn require_confirmation(&mut self) {
+        self.kept_path = None;
         self.burst = true;
     }
 
-    pub(crate) fn needs_confirmation(&self, command: bool) -> bool {
-        self.burst || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))
+    pub(crate) fn came_fast(&self) -> bool {
+        self.burst && self.kept_path.is_none()
+    }
+
+    pub(crate) fn just_returned(&self, at: Instant) -> bool {
+        self.kept_path
+            .is_some_and(|then| at.saturating_duration_since(then) < crate::app::ANSWER_DELAY)
+    }
+
+    pub(crate) fn needs_confirmation(&self, text: &str, command: bool) -> bool {
+        if self.kept_path.is_some() {
+            return false;
+        }
+        self.burst
+            || (self.fast_tail
+                && (text.starts_with('!')
+                    || text.trim_start().starts_with('/')
+                    || text.chars().nth(3).is_none()))
+            || (command && self.fast > 0 && self.fast >= self.inserted.div_ceil(2))
     }
 }

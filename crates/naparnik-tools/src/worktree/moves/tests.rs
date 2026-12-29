@@ -8,7 +8,8 @@ fn a_possible_move_over_the_byte_limit_is_named_without_indexing_it() {
     let path = dir.path().join("large.skip");
     let file = std::fs::File::create(path).unwrap();
     file.set_len(MAX_BYTES + 1).unwrap();
-    let found = candidates(dir.path(), b"large.skip\0", &BTreeSet::from([MAX_BYTES]));
+    let sizes = BTreeSet::from([MAX_BYTES]);
+    let found = candidates(dir.path(), b"large.skip\0", &sizes, true);
     assert!(found.paths.is_empty());
     assert_eq!(found.report.unchecked, ["large.skip"]);
 }

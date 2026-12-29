@@ -148,6 +148,11 @@ impl Context {
         }
     }
 
+    /// Advice for errors from the engine, which carry no destination address.
+    pub fn network_hint(&self) -> String {
+        crate::proxy::advice(&self.env(), Some(&self.config.settings.base_url))
+    }
+
     /// The environment for the key: `NAPARNIK_API_KEY` is the one the program started with, also
     /// after the restart without it.
     pub fn env(&self) -> ProgramEnv<'_> {
@@ -213,6 +218,41 @@ pub(crate) fn load_config(
 mod tests {
     use super::*;
     use crate::proxy::testing::RefusingProxy;
+
+    #[test]
+    fn network_hint_uses_the_session_address() {
+        // Give only this test its own proxy environment.
+        const CHILD: &str = "NAPARNIK_TEST_PROXY_CONTEXT";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "context::tests::network_hint_uses_the_session_address",
+                ])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", "http://proxy.example.com:3128")
+                .env("HTTPS_PROXY", "http://other.example.com:3128")
+                .env("NO_PROXY", "localhost")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(dir.path(), "http://127.0.0.1:9", "fake-key").unwrap();
+        let hint = ctx.network_hint();
+        assert!(
+            hint.contains("HTTP_PROXY=http://proxy.example.com:3128"),
+            "{hint}"
+        );
+        ctx.config.settings.base_url = "http://localhost:9".to_owned();
+        let hint = ctx.network_hint();
+        assert!(hint.contains("напрямую, без прокси"), "{hint}");
+    }
 
     #[tokio::test]
     async fn the_client_goes_through_the_proxy_of_the_system() {

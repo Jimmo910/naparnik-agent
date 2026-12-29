@@ -9,6 +9,7 @@ use std::time::Duration;
 use naparnik_core::session::SessionLock;
 use tokio_util::sync::CancellationToken;
 
+use super::partial::Files;
 use super::{Git, Named, Program, TIMEOUT, open_unfinished, reference, tip};
 use crate::worktree::{Error, REGISTRATIONS, Result, fields, make_project, registration, utf8};
 
@@ -37,6 +38,12 @@ pub(super) fn begun(mark: &Path) -> Result<Option<String>> {
 enum Cleanup {
     Restart,
     Interrupted(Duration),
+}
+
+enum Registration {
+    Missing,
+    Unlocked,
+    Initializing,
 }
 
 /// Whether the half-made copy at `root` holds nothing but files of its commit.
@@ -299,26 +306,60 @@ impl Named {
         git.run(&args).await.map(|_| ())
     }
 
+    /// Git marks its own unfinished registration with the reason "initializing".
+    async fn removable_registration(&self, git: &Git<'_>) -> Result<Registration> {
+        let parent = self.root.parent().ok_or(Error::Ownership)?;
+        let name = self.root.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(Error::Ownership)?;
+        let registered = registration(git, &parent.canonicalize()?, name).await?;
+        let Some((_, about)) = registered else {
+            return Ok(Registration::Missing);
+        };
+        let branch = format!("branch {}", reference(&self.branch));
+        if !about.contains(&branch) {
+            return Err(Error::Unfinished(self.root.clone()));
+        }
+        match about.iter().find(|line| line.starts_with("locked")) {
+            None => Ok(Registration::Unlocked),
+            Some(line) if line == "locked initializing" => Ok(Registration::Initializing),
+            Some(_) => Err(Error::Unfinished(self.root.clone())),
+        }
+    }
+
     /// Keep the lock across the check and the removal, even for an absent directory.
     async fn check_removal<'a>(
         &self,
         cleanup: Cleanup,
         cancel: &'a CancellationToken,
-    ) -> Result<(SessionLock, Git<'a>, bool)> {
+    ) -> Result<(SessionLock, Git<'a>, Option<Files>)> {
         let removing = self.lock_removal().await?;
         let git = self.source(cancel).await?;
-        let parent = self.root.parent().ok_or(Error::Ownership)?;
-        let name = self.root.file_name().and_then(|name| name.to_str());
-        let name = name.ok_or(Error::Ownership)?;
-        let registered = registration(&git, &parent.canonicalize()?, name).await?;
-        if let Some((_, about)) = &registered {
-            let branch = format!("branch {}", reference(&self.branch));
-            if !about.contains(&branch) || !safe_to_remove(&git.program, &self.root, cleanup).await
-            {
-                return Err(Error::Unfinished(self.root.clone()));
+        if matches!(
+            self.removable_registration(&git).await?,
+            Registration::Missing
+        ) {
+            return Ok((removing, git, None));
+        }
+        let files = Files::list(&self.root).await?;
+        if !safe_to_remove(&git.program, &self.root, cleanup).await {
+            return Err(Error::Unfinished(self.root.clone()));
+        }
+        Ok((removing, git, Some(files)))
+    }
+
+    async fn remove_checked(&self, git: &Git<'_>, files: Files) -> Result<()> {
+        files.remove(&self.root).await?;
+        // Recheck the reason before unlocking. A user lock must stay in place.
+        match self.removable_registration(git).await? {
+            Registration::Missing => return Ok(()),
+            Registration::Unlocked => {}
+            Registration::Initializing => {
+                let _one_at_a_time = REGISTRATIONS.lock().await;
+                git.run(&["worktree", "unlock", self.path()?]).await?;
             }
         }
-        Ok((removing, git, registered.is_some()))
+        // Only the registration remains. Git need not discard any worktree files.
+        self.take_away(git).await
     }
 
     /// Returns whether to create the worktree on a branch that must survive cleanup.
@@ -329,15 +370,14 @@ impl Named {
         let cancel = CancellationToken::new();
         let check = self.check_removal(cleanup, &cancel);
         // Never interrupt removal itself. On timeout the next start sees the original mark.
-        let (_removing, git, registered) = match cleanup {
+        let (_removing, git, files) = match cleanup {
             Cleanup::Restart => check.await,
             Cleanup::Interrupted(limit) => tokio::time::timeout(limit, check)
                 .await
                 .map_err(|_| Error::CheckTimeout(limit))?,
         }?;
-        if registered {
-            // The second `--force` is for a copy that Git was still registering.
-            self.take_away(&git, &["--force", "--force"]).await?;
+        if let Some(files) = files {
+            self.remove_checked(&git, files).await?;
         }
         if let Some(commit) = tip(&git, &self.branch).await? {
             if commit != base || !self.can_drop_branch(&git, &base).await? {
@@ -361,5 +401,26 @@ impl Named {
         let mut args = vec!["rev-list", "--count", "--stdin", tip, "--not", "HEAD"];
         args.extend([own.as_str(), "--branches", "--remotes"]);
         Ok(original.fed(&args, &log).await? == b"0\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree::tests::Repo;
+
+    #[tokio::test]
+    async fn a_new_ignored_file_after_the_cleanup_check_survives() {
+        let repo = Repo::new();
+        let copy = repo.named(&repo.root).await;
+        copy.write_mark(&copy.head).await.unwrap();
+        let cancel = CancellationToken::new();
+        let (_lock, git, files) = copy.check_removal(Cleanup::Restart, &cancel).await.unwrap();
+        let late = copy.root.join("src dir/late.skip");
+        fs::write(&late, "mine").unwrap();
+        let result = copy.remove_checked(&git, files.unwrap()).await;
+        assert!(matches!(result, Err(Error::Unfinished(_))));
+        assert_eq!(fs::read(late).unwrap(), b"mine");
+        assert!(copy.root.join(".git").is_file() && copy.mark.is_file());
     }
 }

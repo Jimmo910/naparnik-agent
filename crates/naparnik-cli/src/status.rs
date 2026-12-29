@@ -30,7 +30,7 @@ use tokio::sync::watch;
 
 use crate::commands::budget::{RESET_FETCH_TIMEOUT, reset_text};
 use crate::context::Context;
-use crate::errors::describe_api_error;
+use crate::errors::describe_api_error_at;
 use crate::render::percent;
 use crate::session::Session;
 use crate::session::consent::{ConsentStatus, Free};
@@ -116,7 +116,7 @@ impl StatusFacts {
     pub(crate) async fn report(&self, now: &StatusSnapshot) -> (String, Option<Budget>) {
         let limits = match tokio::time::timeout(RESET_FETCH_TIMEOUT, self.client.budget()).await {
             Ok(Ok(budget)) => Ok(budget),
-            Ok(Err(e)) => Err(describe_api_error(&e)),
+            Ok(Err(e)) => Err(describe_api_error_at(&e, self.client.base_url())),
             Err(_) => Err(common::EXEC_DELETE_TIMEOUT.to_owned()),
         };
         let mut about = self.now();

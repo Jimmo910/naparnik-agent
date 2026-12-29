@@ -45,9 +45,18 @@ pub fn describe_api_error(e: &ApiError) -> String {
     display_message(&describe_error(e.kind(), &e.to_string()))
 }
 
+pub fn describe_api_error_at(e: &ApiError, server: &str) -> String {
+    let hint = proxy::advice(&SystemEnv, Some(server));
+    display_message(&describe_with_hint(e.kind(), &e.to_string(), Some(&hint)))
+}
+
 /// An error of `kind` with the text `e` and what to do about it (also for the engine's
 /// `Event::Error`, which carries the kind and the text).
 pub fn describe_error(kind: ErrorKind, e: &str) -> String {
+    describe_with_hint(kind, e, None)
+}
+
+pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> String {
     match kind {
         ErrorKind::Unauthorized => format!("{} ({e}). {}", text::KEY_REJECTED, text::LOGIN_HINT),
         ErrorKind::BudgetExceeded => format!("{e}. {}", text::BUDGET_EXCEEDED_HINT),
@@ -58,7 +67,7 @@ pub fn describe_error(kind: ErrorKind, e: &str) -> String {
         ErrorKind::NotFound => format!("{} ({e})", text::NOT_FOUND_HINT),
         ErrorKind::Conflict => format!("{} ({e})", text::CONFLICT_HINT),
         ErrorKind::Network | ErrorKind::Timeout => {
-            let proxy = proxy::advice(&SystemEnv);
+            let proxy = hint.map_or_else(|| proxy::advice(&SystemEnv, None), str::to_owned);
             format!("{e}. {}. {proxy}", text::NETWORK_HINT)
         }
         _ => e.to_owned(),
@@ -66,12 +75,12 @@ pub fn describe_error(kind: ErrorKind, e: &str) -> String {
 }
 
 /// The TUI shows the text of an error event as it is, so the advice goes into the event. The line
-/// dialogue, `exec` and ACP call [`describe_error`] themselves.
-pub fn with_advice(event: Event) -> Event {
+/// dialogue, `exec` and ACP call [`describe_with_hint`] themselves.
+pub fn with_advice(event: Event, hint: Option<&str>) -> Event {
     match event {
         Event::Error { kind, message } => Event::Error {
             kind,
-            message: describe_error(kind, &message),
+            message: describe_with_hint(kind, &message, hint),
         },
         other => other,
     }

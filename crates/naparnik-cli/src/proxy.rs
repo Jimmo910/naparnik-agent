@@ -60,8 +60,7 @@ pub fn start_line(choice: &ProxyChoice, server: &str) -> Option<String> {
 pub fn doctor_lines(env: &dyn EnvSource, choice: &ProxyChoice, server: &str) -> Vec<String> {
     let scheme = scheme(server);
     if let Some(proxy) = variable(env, scheme) {
-        let past = named(env, NO_PROXY).is_some_and(|(_, hosts)| variables_except(&hosts, server));
-        return proxy_lines(&proxy, !past);
+        return proxy_lines(&proxy, !bypassed(env, server));
     }
     if let Some(name) = choice.variable() {
         return vec![text::other_variable(scheme, name)];
@@ -108,14 +107,22 @@ fn unread_line(system: &SystemProxy) -> Option<String> {
     Some(text::system_unread(&sanitize(why)))
 }
 
-/// For a network error, which does not know what was chosen at the start.
-pub fn advice(env: &dyn EnvSource) -> String {
+fn bypassed(env: &dyn EnvSource, server: &str) -> bool {
+    named(env, NO_PROXY).is_some_and(|(_, hosts)| variables_except(&hosts, server))
+}
+
+/// Some error events do not carry the server address.
+pub fn advice(env: &dyn EnvSource, server: Option<&str>) -> String {
+    let Some(server) = server else {
+        return text::SEE_DOCTOR.to_owned();
+    };
     let is_set = || {
         ProxyChoice::new(env, SystemProxy::default)
             .variable()
             .is_some()
     };
-    match variable(env, HTTPS) {
+    match variable(env, scheme(server)) {
+        Some(_) if bypassed(env, server) => text::SERVER_DIRECTLY.to_owned(),
         Some(proxy) => text::proxy(&proxy),
         None if system::IS_READ && !is_set() => text::SEE_DOCTOR.to_owned(),
         None => text::PROXY_NONE.to_owned(),
@@ -473,6 +480,10 @@ mod tests {
         let https = ("HTTPS_PROXY", "http://s.example.com:1");
         let named = "Прокси: HTTP_PROXY=http://h.example.com:1";
         assert_eq!(lines(&[http, https]), [named]);
+        assert_eq!(advice(&env(&[http, https]), Some(near)), named);
+        let bypass = env(&[http, https, ("NO_PROXY", "127.0.0.1")]);
+        assert_eq!(advice(&bypass, Some(near)), text::SERVER_DIRECTLY);
+        assert_eq!(advice(&bypass, None), text::SEE_DOCTOR);
         let other = text::other_variable(HTTP, "HTTPS_PROXY");
         assert_eq!(lines(&[https]), [other]);
         let direct = lines(&[http, ("NO_PROXY", "127.0.0.1")]);
@@ -484,11 +495,12 @@ mod tests {
     fn a_network_error_names_the_variable_or_where_to_look() {
         let set = [("ALL_PROXY", "http://ivan:hidden-word@v.example.com:1")];
         assert_eq!(
-            advice(&env(&set)),
+            advice(&env(&set), Some(SERVER)),
             "Прокси: ALL_PROXY=http://v.example.com:1"
         );
-        assert_eq!(advice(&env(&[("HTTPS_PROXY", "")])), text::PROXY_NONE);
-        let none = advice(&env(&[]));
+        let empty = env(&[("HTTPS_PROXY", "")]);
+        assert_eq!(advice(&empty, Some(SERVER)), text::PROXY_NONE);
+        let none = advice(&env(&[]), Some(SERVER));
         assert_eq!(none.contains("naparnik doctor"), system::IS_READ, "{none}");
     }
 
