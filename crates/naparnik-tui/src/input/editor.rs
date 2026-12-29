@@ -169,7 +169,7 @@ impl Editor {
 
     /// Append the original text, giving each large pasted part a fresh placeholder.
     pub(super) fn append(&mut self, other: &Self, mut label: impl FnMut(&str) -> Option<String>) {
-        if other.pace.needs_confirmation(false) {
+        if other.pace.came_fast() {
             self.pace.require_confirmation();
         }
         self.move_to_end();
@@ -240,8 +240,9 @@ impl Editor {
     /// whole, the ones after the change move with it. Of a pasted part what is left stays pasted;
     /// `with` is not.
     fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
-        if self.pace.kept_path {
-            self.pace.require_confirmation();
+        self.pace.kept_path = None;
+        if start < end {
+            self.pace.after_edit(None);
         }
         self.cache.invalidate();
         for fold in &self.folds {

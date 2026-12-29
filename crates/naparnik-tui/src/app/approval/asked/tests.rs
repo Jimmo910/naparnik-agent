@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use naparnik_core::config::PermissionMode;
 use ratatui::Terminal;
@@ -59,11 +59,15 @@ impl Ui {
 
     /// A key, a frame and the tick that sends an answer.
     fn press(&mut self, code: KeyCode) -> Vec<AppEffect> {
-        self.at += ANSWER_GAP;
+        self.at += if code == KeyCode::Enter {
+            ANSWER_DELAY
+        } else {
+            ANSWER_GAP
+        };
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         let mut fx = self.app.handle(AppInput::Key(key, self.at));
         self.screen();
-        self.at += ANSWER_GAP;
+        self.at += Duration::from_millis(200);
         fx.extend(self.app.handle(AppInput::Tick(self.at)));
         fx
     }
@@ -265,6 +269,62 @@ fn a_long_plan_scrolls_and_may_be_answered_from_any_place() {
     assert_ne!(ui.screen(), second);
     let fx = ui.press(KeyCode::Char('1'));
     assert_eq!(fx.last(), Some(&approved(PermissionMode::Ask)));
+}
+
+#[test]
+fn a_model_choice_waits_for_the_digit_to_stand_alone() {
+    for gap in [40, 199] {
+        let mut ui = Ui::settled(choice(), 24);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let digit = key(KeyCode::Char('1'));
+        assert!(ui.app.handle(AppInput::Key(digit, ui.at)).is_empty());
+        ui.at += Duration::from_millis(gap);
+        assert!(ui.app.handle(AppInput::Tick(ui.at)).is_empty());
+        assert!(
+            ui.app
+                .handle(AppInput::Key(key(KeyCode::Enter), ui.at))
+                .is_empty()
+        );
+        assert!(
+            ui.app
+                .handle(AppInput::Tick(ui.at + ANSWER_DELAY))
+                .is_empty()
+        );
+        assert!(ui.screen().contains(text::TEXT_REFUSED));
+    }
+}
+
+#[test]
+fn free_text_keeps_line_breaks_after_fast_input_and_slow_continuations() {
+    for (parts, expected) in [
+        (vec!["abc", "\n", "\n"], "abc\n\n"),
+        (vec!["a\nb", "\n", "\n"], "a\nb\n\n"),
+        (vec!["ab", "c", "d", "\n"], "abcd\n"),
+    ] {
+        let mut ui = Ui::settled(choice(), 24);
+        assert!(ui.press(KeyCode::Tab).is_empty());
+        for part in parts {
+            ui.at += Duration::from_millis(600);
+            for c in part.chars() {
+                let code = if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                };
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+                assert!(ui.app.handle(AppInput::Tick(ui.at)).is_empty());
+            }
+            assert!(
+                ui.app
+                    .handle(AppInput::Tick(ui.at + Duration::from_millis(100)))
+                    .is_empty()
+            );
+        }
+        let prompt = ui.app.approval.as_ref().unwrap();
+        assert_eq!(prompt.comment.as_deref(), Some(expected));
+        assert!(ui.screen().contains(text::COMMENT_RETYPE));
+    }
 }
 
 #[test]

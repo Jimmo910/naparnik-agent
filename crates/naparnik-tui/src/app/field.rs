@@ -26,8 +26,6 @@ pub(super) struct PasteGuard {
     dialog_burst: bool,
     /// A line break following text is distinct from a repeating Enter key.
     pub(super) dialog_char: Option<char>,
-    /// In a comment a trailing character can have its own line break.
-    comment_tail: bool,
     /// A line break in the draft can explain the next step without arming a retry.
     line_hint: Option<&'static str>,
     drawing_hint: bool,
@@ -41,6 +39,7 @@ pub(super) struct Retry {
     shown: Instant,
     /// Separators to restore if the next part of the text arrives.
     breaks: usize,
+    path: bool,
 }
 
 impl App {
@@ -62,7 +61,7 @@ impl App {
         if let Some((_, at)) = &mut self.held {
             *at += work;
         }
-        if let Some((_, at)) = self.approval.as_mut().and_then(|a| a.pending.as_mut()) {
+        if let Some((_, _, at)) = self.approval.as_mut().and_then(|a| a.pending.as_mut()) {
             *at += work;
         }
     }
@@ -78,6 +77,8 @@ impl App {
         self.paste_guard.retry = None;
         if let Some(at) = at {
             self.last_key = Some(at);
+        } else if self.approval.as_ref().is_some_and(|a| a.comment.is_some()) {
+            self.last_key = self.last_key.max(self.last_tick);
         }
         self.held = None;
         if let Some(approval) = &mut self.approval {
@@ -103,30 +104,38 @@ impl App {
         self.last_key = Some(at);
         self.input.burst_key(burst);
         self.send_pending(at, burst, fx);
+        // A new key also ends the wait for a letter that is still too early to release.
+        self.held = None;
+        if let Some(approval) = &mut self.approval {
+            approval.pending = None;
+        }
         burst
     }
 
-    fn pending_line_break(&mut self, key: KeyEvent) -> bool {
-        let newline = key.code == KeyCode::Enter
-            || (key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('j' | 'J')));
-        let Some(approval) = &mut self.approval else {
-            return false;
-        };
-        if !newline || approval.pending.take().is_none() {
+    /// More text belongs to the same input. Check before a key can release a waiting answer.
+    fn pending_text(&mut self, key: KeyEvent) -> bool {
+        let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let printable = matches!(key.code, KeyCode::Char(c) if !c.is_control())
+            && (!key.modifiers.intersects(chord) || key.modifiers.contains(chord));
+        if !printable && !line_break(key) {
             return false;
         }
-        if let Some(comment) = &mut approval.comment {
-            comment.push('\n');
+        if let Some(approval) = &mut self.approval
+            && let Some((_, code, _)) = approval.pending.take()
+        {
+            if code == KeyCode::Enter
+                && let Some(comment) = &mut approval.comment
+            {
+                comment.push('\n');
+            }
+            self.held = None;
+            return true;
         }
-        true
+        self.held.take().is_some()
     }
 
     fn continue_draft(&mut self, key: KeyEvent, pass: PassContext) {
-        let Some(retry) = &self.paste_guard.retry else {
-            return;
-        };
-        if retry.breaks == 0 || self.dialog_open() {
+        if self.dialog_open() {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -136,7 +145,15 @@ impl App {
             KeyCode::Enter | KeyCode::Tab => pass.text_at.is_some(),
             _ => false,
         };
-        if text && retry.line == self.input.expanded_text() {
+        if !text {
+            return;
+        }
+        if self.files.checking_enter() && self.input.pace().came_fast() {
+            self.input.continue_lines(1);
+        } else if let Some(retry) = &self.paste_guard.retry
+            && retry.breaks > 0
+            && retry.line == self.input.expanded_text()
+        {
             self.input.continue_lines(retry.breaks);
             self.paste_guard.retry = None;
         }
@@ -161,8 +178,8 @@ impl App {
             self.files.wait_for_path(at);
             return;
         }
-        self.files.stop_inspection();
         self.continue_draft(key, pass);
+        self.files.stop_inspection();
         if self.last_key.is_none() {
             self.input.pace().break_run();
         }
@@ -173,12 +190,8 @@ impl App {
             at.saturating_duration_since(previous)
         });
         let continuing = self.input.pace().continuing(at);
-        let continued = self.pending_line_break(key);
+        let continued = self.pending_text(key);
         let burst = self.key_read(at, fx) || continued;
-        let comment = self.approval.as_ref().is_some_and(|a| a.comment.is_some());
-        let comment_tail = comment && self.paste_guard.comment_tail;
-        self.paste_guard.comment_tail =
-            comment && burst && gap >= ANSWER_GAP && matches!(key.code, KeyCode::Char(_));
         self.paste_guard.dialog_burst = gap < ANSWER_GAP
             && self.dialog_open()
             && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab);
@@ -189,10 +202,13 @@ impl App {
             KeyCode::Tab => burst || pass.text_at.is_some(),
             KeyCode::Enter if self.paste_guard.retry.is_some() => pass.text_at.is_some(),
             KeyCode::Enter if pass.enter_after_edit && !self.dialog_open() => continuing,
-            KeyCode::Enter => {
-                burst || comment_tail || pass.text_at.is_some() || self.input.pace().together(at)
-            }
+            KeyCode::Enter => burst || pass.text_at.is_some() || self.input.pace().together(at),
             _ => burst,
+        };
+        let burst = if let Some(prompt) = &mut self.approval {
+            prompt.guard_comment(key, gap, burst, self.paste_guard.dialog_char.is_some())
+        } else {
+            burst
         };
         let before = self.input.text().len();
         if burst && key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.dialog_open() {
@@ -204,6 +220,9 @@ impl App {
         }
         self.paste_guard.dialog_char = match key.code {
             KeyCode::Char(c) if self.dialog_open() => Some(c),
+            KeyCode::Enter if self.approval.as_ref().is_some_and(|a| a.comment.is_some()) => {
+                Some('\n')
+            }
             _ => None,
         };
         self.record_insert(key, before, at, burst, continuing);
@@ -257,7 +276,9 @@ impl App {
             return false;
         }
         let line = self.input.expanded_text();
-        if key.code == KeyCode::Enter && self.path_enter(&line, at, fx) {
+        if key.code == KeyCode::Enter
+            && (self.input.pace().just_returned(at) || self.path_enter(&line, at, fx))
+        {
             return true;
         }
         if self.input.pasted_command() == Some(PasteKind::Marked)
@@ -274,7 +295,7 @@ impl App {
                 && !naparnik_core::slash::files::slash_message(&line, &self.workmate.catalog));
         if key.code == KeyCode::Tab
             || line.trim().is_empty()
-            || !self.input.pace().needs_confirmation(command)
+            || !self.input.pace().needs_confirmation(&line, command)
         {
             return false;
         }
@@ -283,10 +304,10 @@ impl App {
         } else {
             text::MESSAGE_RETRY
         };
-        self.confirm_line(line, at, hint, 1, fx)
+        self.confirm_line(line, at, hint, false, fx)
     }
 
-    /// The file check consumed the Enter. Its retries belong to the check.
+    /// A file check remembers the original separator, independently of retries.
     pub(super) fn confirm_input(
         &mut self,
         line: String,
@@ -294,7 +315,7 @@ impl App {
         hint: &str,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
-        self.confirm_line(line, at, hint, 0, fx)
+        self.confirm_line(line, at, hint, true, fx)
     }
 
     fn confirm_line(
@@ -302,15 +323,15 @@ impl App {
         line: String,
         at: Instant,
         hint: &str,
-        breaks: usize,
+        path: bool,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
         if let Some(retry) = &mut self.paste_guard.retry
             && retry.line == line
         {
             if at.saturating_duration_since(retry.shown) < super::ANSWER_DELAY {
-                if retry.breaks > 0 {
-                    retry.breaks += breaks;
+                if !retry.path {
+                    retry.breaks += 1;
                 }
                 return true;
             }
@@ -320,7 +341,8 @@ impl App {
         self.paste_guard.retry = Some(Retry {
             line,
             shown: at,
-            breaks,
+            breaks: usize::from(!path || self.input.pace().came_fast()),
+            path,
         });
         self.paste_guard.drawing_hint = true;
         self.note(hint, self.theme.warning(), fx);
@@ -420,4 +442,9 @@ impl App {
             command: command.to_owned(),
         }));
     }
+}
+
+pub(super) fn line_break(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        || (key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('j' | 'J')))
 }

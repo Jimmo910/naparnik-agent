@@ -356,7 +356,7 @@ mod tests {
             at += *gap;
             effects.extend(app.handle(key_input(codes, *key, at).unwrap()));
         }
-        effects.extend(app.handle(AppInput::Tick(at + ANSWER_GAP)));
+        effects.extend(app.handle(AppInput::Tick(at + ANSWER_DELAY)));
         let allow = |effect: &AppEffect| {
             matches!(
                 effect,

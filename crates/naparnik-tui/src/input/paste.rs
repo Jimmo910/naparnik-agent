@@ -3,6 +3,8 @@
 //! placeholder `[вставка 1, 120 строк]` and are sent in full. A paste arrives as one bracketed paste, or
 //! (Windows) as keys typed in a burst: what a burst typed is a paste when it ends.
 
+use std::time::Instant;
+
 use naparnik_core::queue::BETWEEN;
 
 use super::complete::{Kind, Popup};
@@ -38,22 +40,24 @@ impl InputState {
         draft
     }
 
-    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_as_text: bool) {
-        if chosen_as_text {
-            draft.pace.kept_path = true;
-        } else if draft.paste_in(0..draft.text().len()).is_some() {
+    /// Returns whether the original text came in a burst of keys.
+    pub(crate) fn restore_path(&mut self, mut draft: Editor, chosen_at: Option<Instant>) -> bool {
+        let fast = draft.pace.came_fast();
+        if draft.paste_in(0..draft.text().len()).is_some() {
             draft.pace.require_confirmation();
         }
+        draft.pace.kept_path = chosen_at;
         if self.is_empty() {
             self.editor = draft;
             self.direct_path = true;
             self.edited();
         } else {
             self.paste(&draft.expanded());
-            if draft.pace.needs_confirmation(false) {
+            if draft.pace.came_fast() {
                 self.editor.pace.require_confirmation();
             }
         }
+        fast
     }
 
     /// The words the user typed in the message just sent, without the pasted ones; `None`: nothing

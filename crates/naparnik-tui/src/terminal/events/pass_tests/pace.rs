@@ -129,6 +129,92 @@ fn one_fast_pair_in_ordinary_typing_needs_one_enter() {
 }
 
 #[test]
+fn ordinary_messages_with_a_fast_last_pair_take_one_enter() {
+    for pair in [0, 15] {
+        for line in ["обычный текст", "abcd"] {
+            let mut ui = app();
+            let mut editor = Editor::default();
+            let mut at = Instant::now();
+            for (i, event) in keys(line).enumerate() {
+                let last = i + 1 == line.chars().count();
+                at += Duration::from_millis(if last { pair } else { 80 });
+                assert!(apply(&mut ui, pass(at, [event.clone()])).is_empty());
+                assert!(line_input(&mut editor, pass(at, [event])).is_none());
+            }
+            at += Duration::from_millis(80);
+            let fx = apply(&mut ui, pass(at, keys("\n")));
+            assert!(fx.contains(&AppEffect::SendOp(Op::UserInput { text: line.into() })));
+            assert!(matches!(line_input(&mut editor, pass(at, keys("\n"))),
+                Some(Input::Submit(s)) if s.text == line));
+        }
+    }
+}
+
+#[test]
+fn the_last_pair_is_cleared_by_deletion_or_a_marked_paste() {
+    for (edit, expected) in [
+        (key(KeyCode::Backspace), "а"),
+        (TermEvent::Paste("в".into()), "абв"),
+    ] {
+        let mut ui = app();
+        let mut editor = Editor::default();
+        let at = Instant::now();
+        let gap = Duration::from_millis(80);
+        assert!(apply(&mut ui, pass(at, keys("аб"))).is_empty());
+        assert!(line_input(&mut editor, pass(at, keys("аб"))).is_none());
+        assert!(apply(&mut ui, pass(at + gap, [edit.clone()])).is_empty());
+        assert!(line_input(&mut editor, pass(at + gap, [edit])).is_none());
+        let enter = || pass(at + gap * 2, keys("\n"));
+        assert!(
+            apply(&mut ui, enter()).contains(&AppEffect::SendOp(Op::UserInput {
+                text: expected.into()
+            }))
+        );
+        assert!(matches!(line_input(&mut editor, enter()),
+            Some(Input::Submit(s)) if s.text == expected));
+    }
+}
+
+#[test]
+fn cursor_keys_keep_a_short_pair_and_deletion_keeps_a_long_burst() {
+    for (draft, edit) in [("ab", KeyCode::End), ("abcd", KeyCode::Backspace)] {
+        let mut ui = app();
+        let mut editor = Editor::default();
+        let at = Instant::now();
+        let gap = Duration::from_millis(80);
+        assert!(apply(&mut ui, pass(at, keys(draft))).is_empty());
+        assert!(line_input(&mut editor, pass(at, keys(draft))).is_none());
+        assert!(apply(&mut ui, pass(at + gap, [key(edit)])).is_empty());
+        assert!(line_input(&mut editor, pass(at + gap, [key(edit)])).is_none());
+        let enter = || pass(at + gap * 2, keys("\n"));
+        assert!(matches!(
+            &apply(&mut ui, enter())[..],
+            [AppEffect::InsertHistory(_)]
+        ));
+        assert!(line_input(&mut editor, enter()).is_none());
+    }
+}
+
+#[test]
+fn navigation_clears_separators_but_keeps_the_line_for_review() {
+    let mut editor = Editor::default();
+    let mut at = Instant::now();
+    for batch in [
+        keys("hello").collect(),
+        keys("\n").collect(),
+        vec![key(KeyCode::End)],
+        keys("x").collect(),
+    ] {
+        at += Duration::from_millis(100);
+        assert!(line_input(&mut editor, pass(at, batch)).is_none());
+    }
+    at += crate::app::ANSWER_DELAY;
+    assert!(line_input(&mut editor, pass(at, keys("\n"))).is_none());
+    let submit = line_input(&mut editor, pass(at + crate::app::ANSWER_DELAY, keys("\n")));
+    assert!(matches!(submit, Some(Input::Submit(s)) if s.text == "hellox"));
+}
+
+#[test]
 fn tab_completes_a_command_and_enter_selects_a_file() {
     let at = Instant::now();
     let later = at + Duration::from_millis(100);
@@ -161,6 +247,8 @@ fn short_pieces_keep_the_draft_for_review() {
     for (prefix, piece) in [
         ("", "hi"),
         ("", "abc"),
+        ("а", "бв"),
+        ("/research argument", "xy"),
         ("!echo argument", "xy"),
         ("!echo argument", "end"),
     ] {

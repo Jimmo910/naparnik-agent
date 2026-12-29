@@ -134,6 +134,24 @@ fn a_paste_that_begins_with_a_line_break_does_not_trust() {
 }
 
 #[test]
+fn consecutive_line_breaks_leave_the_trust_question_open() {
+    let mut ui = Ui::new(60, 20);
+    ui.ask("Доверять настройкам?", None);
+    ui.key(KeyCode::Down);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for _ in 0..2 {
+        ui.at += Duration::from_millis(40);
+        assert!(ui.app.handle(AppInput::Key(enter, ui.at)).is_empty());
+    }
+    assert!(
+        ui.app
+            .handle(AppInput::Tick(ui.at + Duration::from_secs(1)))
+            .is_empty()
+    );
+    assert!(ui.sees("Доверять настройкам?"));
+}
+
+#[test]
 fn the_text_forms_of_the_command_stay() {
     let mut ui = Ui::new(60, 20);
     for arg in ["yes", "no"] {

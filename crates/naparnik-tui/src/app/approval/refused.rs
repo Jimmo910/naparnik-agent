@@ -3,6 +3,8 @@
 //! may have moved the highlight (`j` is also `о`), so the highlight goes, and only the arrows
 //! bring it back.
 
+use std::time::Duration;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
 use ratatui::text::{Line, Span};
@@ -10,7 +12,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use super::ApprovalPrompt;
+use crate::app::field::line_break;
 use crate::app::lines::truncate;
+use crate::app::{ANSWER_DELAY, ANSWER_GAP};
 use crate::input::clean;
 use crate::text;
 use crate::theme::Theme;
@@ -50,7 +54,62 @@ fn comment_tail(field: &str, room: usize) -> String {
     format!("…{}", &tail[first..])
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CommentPace {
+    #[default]
+    Typing,
+    Wait,
+    Fast,
+}
+
+impl CommentPace {
+    pub(super) fn hint(self, field: &str, usual: &'static str) -> &'static str {
+        if field.is_empty() {
+            return usual;
+        }
+        match self {
+            Self::Typing => usual,
+            Self::Wait => text::COMMENT_WAIT,
+            Self::Fast => text::COMMENT_RETYPE,
+        }
+    }
+}
+
 impl ApprovalPrompt {
+    /// The same field holds a comment, a plan revision or a free-text answer.
+    /// Keep the origin of a burst across ticks, pauses and further input.
+    pub(in crate::app) fn guard_comment(
+        &mut self,
+        key: KeyEvent,
+        gap: Duration,
+        burst: bool,
+        after_char: bool,
+    ) -> bool {
+        let Some(field) = &self.comment else {
+            self.comment_pace = CommentPace::Typing;
+            return burst;
+        };
+        if field.is_empty() {
+            self.comment_pace = CommentPace::Typing;
+        } else if after_char && gap < ANSWER_GAP && (line_break(key) || plain_character(key)) {
+            self.comment_pace = CommentPace::Fast;
+        }
+        if line_break(key) {
+            if self.comment_pace == CommentPace::Fast {
+                return true;
+            }
+            if burst
+                || gap < ANSWER_DELAY
+                || key.code != KeyCode::Enter
+                || !key.modifiers.is_empty()
+            {
+                self.comment_pace = CommentPace::Wait;
+                return true;
+            }
+        }
+        burst
+    }
+
     /// A clipped dialog can only edit or close an open field, never answer.
     pub(in crate::app) fn clipped_key(&mut self, key: KeyCode) {
         self.pending = None;
@@ -68,9 +127,7 @@ impl ApprovalPrompt {
     /// A key of a burst (a paste typed by the terminal): it answers nothing; in the comment field
     /// the text is typed; keep line boundaries until local-only commands have been filtered.
     pub(crate) fn burst_key(&mut self, key: KeyEvent) {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let plain = plain_character(key);
         if let Some(comment) = &mut self.comment {
             match key.code {
                 KeyCode::Char(c) if plain => comment.push(c),
@@ -83,11 +140,7 @@ impl ApprovalPrompt {
                 }
                 _ => {}
             }
-        } else if (plain && matches!(key.code, KeyCode::Char(_)))
-            || key.code == KeyCode::Enter
-            || (key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('j' | 'J')))
-        {
+        } else if plain || line_break(key) {
             self.refuse_text();
         }
     }
@@ -95,6 +148,9 @@ impl ApprovalPrompt {
     /// A paste goes into the comment field, cleaned as in the input field; otherwise it is not taken.
     pub(crate) fn paste(&mut self, pasted: &str) {
         if let Some(comment) = &mut self.comment {
+            if comment.is_empty() {
+                self.comment_pace = CommentPace::Typing;
+            }
             comment.push_str(&clean(pasted));
         } else {
             self.refuse_text();
@@ -139,4 +195,11 @@ impl ApprovalPrompt {
         out.push(truncate(notice, width));
         out
     }
+}
+
+fn plain_character(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }

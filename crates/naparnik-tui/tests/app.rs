@@ -134,8 +134,15 @@ fn settle(app: &mut App) {
 
 /// A key that answers the dialog and the tick that sends the answer.
 fn answer(app: &mut App, code: KeyCode) -> Vec<String> {
+    if code == KeyCode::Enter && app.approval.as_ref().is_some_and(|p| p.comment.is_some()) {
+        advance(ANSWER_DELAY);
+    }
     let mut fx = press(app, KeyEvent::new(code, KeyModifiers::NONE));
-    advance(TYPING);
+    advance(if matches!(code, KeyCode::Char(_)) {
+        Duration::from_millis(200)
+    } else {
+        TYPING
+    });
     fx.extend(tick_now(app));
     show(&fx)
 }
@@ -1185,7 +1192,9 @@ fn keys_delivered_right_after_the_approval_request_do_not_answer() {
         KeyCode::Down,
         KeyCode::Enter,
     ] {
-        assert!(answer(&mut app, code).is_empty(), "{code:?}");
+        assert!(key(&mut app, code).is_empty(), "{code:?}");
+        advance(TYPING);
+        assert!(tick_now(&mut app).is_empty());
     }
     assert!(app.approval.is_some());
     assert_eq!(app.approval.as_ref().unwrap().selected, None);
@@ -2370,6 +2379,32 @@ fn a_paste_does_not_answer_the_question_about_a_deletion() {
                 answer(&mut app, KeyCode::Char('y')),
                 ["host DeleteSession(\"/data/s1.jsonl\")"]
             );
+        }
+    }
+}
+
+#[test]
+fn a_line_break_or_more_text_keeps_the_deletion_question_open() {
+    for next in [
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    ] {
+        for tick in [false, true] {
+            let mut app = app(60);
+            submit(&mut app, "/resume");
+            reply(&mut app, HostReply::ResumeList(entries(3)));
+            key(&mut app, KeyCode::Delete);
+            assert!(key(&mut app, KeyCode::Char('y')).is_empty());
+            advance(TYPING);
+            if tick {
+                assert!(tick_now(&mut app).is_empty());
+            }
+            assert!(app.handle(AppInput::Key(next, now())).is_empty());
+            advance(ANSWER_DELAY);
+            assert!(tick_now(&mut app).is_empty());
+            assert!(!app.removal_pending());
+            assert!(screen(&app, 60, 12).contains("Удалить сессию 1?"));
         }
     }
 }

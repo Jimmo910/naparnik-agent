@@ -107,7 +107,7 @@ fn keep_and_escape_only_paste_even_with_a_draft_ready_for_upload() {
         assert_eq!(app.input.expanded_text(), path);
         assert_eq!(app.files.marks.len(), 1);
         assert!(app.input.history().is_empty());
-        let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+        let fx = press(&mut app, KeyCode::Enter, at + ANSWER_GAP + ANSWER_DELAY);
         assert!(
             matches!(&fx[..], [AppEffect::Host(HostRequest::FilesForMessage(
             FileRequest::Send { message, .. }
@@ -196,7 +196,7 @@ fn keep_only_applies_to_the_exact_unquoted_path() {
         if edit {
             app.input.set_text("/exit");
         }
-        let fx = press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+        let fx = press(&mut app, KeyCode::Enter, at + ANSWER_GAP + ANSWER_DELAY);
         assert_eq!(fx.contains(&AppEffect::Quit), edit);
         assert_eq!(
             fx.contains(&AppEffect::SendOp(Op::UserInput { text: path.into() })),
@@ -233,7 +233,7 @@ fn kept_paths_wait_in_the_message_queue_and_commands_never_take_the_draft() {
             assert_eq!(app.files.marks.len(), 1);
         } else {
             app.handle(AppInput::Engine(Event::TurnStarted));
-            press(&mut app, KeyCode::Enter, at + ANSWER_DELAY);
+            press(&mut app, KeyCode::Enter, at + ANSWER_GAP + ANSWER_DELAY);
             assert_eq!(queue.snapshot(), [Queued::Message(path.into())]);
         }
     }

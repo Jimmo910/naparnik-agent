@@ -1,6 +1,6 @@
 //! Keyboard routing for the approval dialog, the trust question and the session picker.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::protocol::{Event, Op};
@@ -12,20 +12,27 @@ use crate::host::HostRequest;
 #[cfg(test)]
 mod timing;
 
+/// A letter or digit may be the first character of a longer piece of text.
+const LETTER_GAP: Duration = Duration::from_millis(200);
+
 /// An early tick leaves the answer in place. A second press in the gap or a
 /// hidden dialog cancels it before the key can be consumed by e.g. scrolling.
-pub(super) fn take_answer<T>(
-    pending: &mut Option<(T, Instant)>,
+fn take_answer<T>(
+    pending: &mut Option<T>,
     now: Instant,
     cancel: bool,
+    timing: impl FnOnce(&T) -> (KeyCode, Instant),
 ) -> Option<T> {
     if cancel {
         *pending = None;
         return None;
     }
-    pending
-        .take_if(|(_, at)| now.saturating_duration_since(*at) >= ANSWER_GAP)
-        .map(|(answer, _)| answer)
+    let (code, at) = timing(pending.as_ref()?);
+    let wait = match code {
+        KeyCode::Char(c) if c.is_alphanumeric() => LETTER_GAP,
+        _ => ANSWER_GAP,
+    };
+    pending.take_if(|_| now.saturating_duration_since(at) >= wait)
 }
 
 impl App {
@@ -115,12 +122,9 @@ impl App {
 
     /// Gives the key held back to its window once no other key followed it at once.
     fn send_held(&mut self, now: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
-        let Some((_, at)) = self.held else {
-            return;
-        };
-        let typed = take_answer(&mut self.held, now, burst);
+        let typed = take_answer(&mut self.held, now, burst, |(key, at)| (key.code, *at));
         // The question may be gone or under an approval by now.
-        if let Some(key) = typed
+        if let Some((key, at)) = typed
             && self.approval.is_none()
             && self.may_answer(key)
         {
@@ -141,7 +145,7 @@ impl App {
             let chord = key.modifiers & alt_gr;
             if matches!(key.code, KeyCode::Char(c) if !c.is_control())
                 && (chord.is_empty() || chord == alt_gr)
-                && self.keep_offer()
+                && self.keep_offer(true)
             {
                 return false;
             }
@@ -186,7 +190,11 @@ impl App {
             return;
         };
         let cancel = burst || !approval.on_screen.get();
-        if let Some(decision) = take_answer(&mut approval.pending, now, cancel) {
+        if let Some((decision, ..)) =
+            take_answer(&mut approval.pending, now, cancel, |(_, code, at)| {
+                (*code, *at)
+            })
+        {
             self.answer_dialog(decision, fx);
         }
     }
@@ -236,7 +244,7 @@ impl App {
             return;
         }
         if let Outcome::Decided(decision) = approval.key(key) {
-            approval.pending = Some((decision, at));
+            approval.pending = Some((decision, key.code, at));
         }
     }
 

@@ -55,11 +55,11 @@ impl Asked {
         let tail = self.burst;
         self.burst = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
             && before.is_some_and(|before| at.saturating_duration_since(before) < ANSWER_GAP);
-        self.enter = None;
+        let waiting = self.enter.take().is_some();
         if key.code != KeyCode::Enter {
             return self.dialog.key(key);
         }
-        self.enter = (!tail && !self.burst).then_some(key);
+        self.enter = (!waiting && !tail && !self.burst).then_some(key);
         Answer::Open
     }
 
@@ -192,6 +192,11 @@ mod tests {
             }
             assert_eq!(asked.quiet(), Answer::Open);
         }
+    }
+
+    #[test]
+    fn a_second_enter_cancels_a_waiting_enter() {
+        assert_eq!(answers(&[KeyCode::Enter; 2], Duration::from_millis(40)), []);
     }
 
     #[test]

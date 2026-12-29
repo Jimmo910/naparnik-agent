@@ -52,6 +52,12 @@ impl Files {
         self.inspection.is_some()
     }
 
+    pub(super) fn checking_enter(&self) -> bool {
+        self.inspection
+            .as_ref()
+            .is_some_and(|check| check.enter.is_some())
+    }
+
     pub(super) fn wait_for_path(&mut self, at: Instant) {
         if let Some(check) = &mut self.inspection {
             check.enter = Some(at);
@@ -118,7 +124,7 @@ impl App {
             self.held = None;
             question.allow = false;
             question.refused = true;
-            if !self.keep_offer() {
+            if !self.keep_offer(false) {
                 return;
             }
         }
@@ -164,7 +170,7 @@ impl App {
             && let Some(path) = files::path_in_draft(line, &self.workmate.catalog)
         {
             if !files::check_on_paste(path)
-                && self.input.pace().needs_confirmation(false)
+                && self.input.pace().came_fast()
                 && self.confirm_input(line.to_owned(), at, text::NETWORK_PATH_RETRY, fx)
             {
                 return true;
@@ -217,17 +223,17 @@ impl App {
             }
             return;
         }
-        self.input.pace().require_confirmation();
         if let Some(at) = check.enter {
             self.confirm_input(draft, at, &format!("{failure}\n{}", text::PATH_RETRY), fx);
         } else {
             self.note(failure, self.theme.warning(), fx);
         }
+        self.input.pace().require_confirmation();
     }
 
     /// Complete the user's separate Enter on the unchanged text.
     fn resume_message(&mut self, draft: String, at: Instant, fx: &mut Vec<AppEffect>) {
-        if self.input.pace().needs_confirmation(false) {
+        if self.input.pace().came_fast() {
             self.confirm_input(draft, at, text::MESSAGE_RETRY, fx);
         } else if let InputAction::Submit(message) = self.input.submit() {
             self.submit_noted(message, fx);
@@ -235,21 +241,23 @@ impl App {
     }
 
     /// Continue editing an offered path. Permission questions have no paste.
-    pub(super) fn keep_offer(&mut self) -> bool {
+    pub(super) fn keep_offer(&mut self, continued: bool) -> bool {
         let Some(paste) = self.files.question.as_mut().and_then(|q| q.paste.take()) else {
             return false;
         };
         self.files.question = None;
         self.held = None;
-        self.input.restore_path(paste, false);
+        if self.input.restore_path(paste, None) && continued {
+            self.input.continue_lines(1);
+        }
         true
     }
 
     pub(super) fn reset_files(&mut self) {
         self.paste_guard.retry = None;
-        self.keep_offer();
+        self.keep_offer(false);
         if let Some(paste) = self.files.adding_paste.take() {
-            self.input.restore_path(paste, false);
+            self.input.restore_path(paste, None);
         }
         self.files = Files::default();
     }
@@ -325,7 +333,7 @@ impl App {
                 if let Some(paste) = self.files.adding_paste.take()
                     && report.is_err()
                 {
-                    self.input.restore_path(paste, false);
+                    self.input.restore_path(paste, None);
                 }
                 match report {
                     Ok(Some(body)) => self.note_text(&body, fx),

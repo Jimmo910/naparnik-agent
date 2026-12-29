@@ -37,6 +37,8 @@ fn send(tui: &mut App, at: Instant, key: KeyCode) {
 
 const EARLY: Duration = Duration::from_millis(1);
 const LATE: Duration = Duration::from_millis(101);
+const TYPING: Duration = Duration::from_millis(40);
+const LETTER: Duration = Duration::from_millis(200);
 
 fn parent(tui: &mut App) {
     let request = Event::ApprovalRequested {
@@ -67,9 +69,11 @@ fn parent_choice(key: char, decision: Decision) {
     let mut tui = app();
     parent(&mut tui);
     let at = press(&mut tui, Instant::now(), KeyCode::Char(key));
-    assert!(tui.handle(AppInput::Tick(at + EARLY)).is_empty());
+    for gap in [EARLY, ANSWER_GAP, LATE, LETTER - EARLY] {
+        assert!(tui.handle(AppInput::Tick(at + gap)).is_empty());
+    }
     assert_eq!(
-        tui.handle(AppInput::Tick(at + LATE)),
+        tui.handle(AppInput::Tick(at + LETTER)),
         [AppEffect::SendOp(Op::Approval {
             request_id: 41,
             decision
@@ -102,21 +106,26 @@ fn a_comment_keeps_the_line_break_after_a_delayed_last_character() {
         let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
         let stall = Duration::from_millis(ms);
         send(&mut tui, at, KeyCode::Char('a'));
+        assert!(tui.handle(AppInput::Tick(at)).is_empty());
         send(&mut tui, at + EARLY, KeyCode::Char('b'));
+        assert!(tui.handle(AppInput::Tick(at + TYPING)).is_empty());
         send(&mut tui, at + stall, KeyCode::Char('c'));
+        assert!(tui.handle(AppInput::Tick(at + stall + TYPING)).is_empty());
         let end = at + stall * 2;
         send(&mut tui, end, KeyCode::Enter);
-        assert!(tui.handle(AppInput::Tick(end + LATE)).is_empty());
+        assert!(tui.handle(AppInput::Tick(end + TYPING)).is_empty());
         let prompt = tui.approval.as_ref().unwrap();
         assert_eq!(prompt.comment.as_deref(), Some("abc\n"));
         send(&mut tui, end + ANSWER_DELAY, KeyCode::Enter);
-        assert!(matches!(
-            &tui.handle(AppInput::Tick(end + ANSWER_DELAY + LATE))[..],
-            [AppEffect::SendOp(Op::Approval {
-                decision: Decision::Deny { .. },
-                ..
-            })]
-        ));
+        assert!(
+            tui.handle(AppInput::Tick(end + ANSWER_DELAY + LATE))
+                .is_empty()
+        );
+        assert_eq!(
+            tui.approval.as_ref().unwrap().comment.as_deref(),
+            Some("abc\n\n")
+        );
+        assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETYPE));
     }
 }
 
@@ -140,7 +149,7 @@ fn a_paste_typed_one_key_at_a_time_cannot_answer_a_question() {
             let at = press(&mut tui, Instant::now(), KeyCode::Char(first));
             assert!(tui.handle(AppInput::Tick(at + gap)).is_empty());
             send(&mut tui, at + gap, KeyCode::Char(second));
-            assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+            assert!(tui.handle(AppInput::Tick(at + gap + LETTER)).is_empty());
             assert!(draw_screen(&tui).contains("parent-question"));
         }
     }
@@ -155,7 +164,8 @@ fn line_endings_return_a_pending_choice_to_the_prompt() {
         let mut tui = app();
         parent(&mut tui);
         let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
-        assert!(tui.handle(AppInput::Key(end, at + LATE)).is_empty());
+        assert!(tui.handle(AppInput::Tick(at + ANSWER_GAP)).is_empty());
+        assert!(tui.handle(AppInput::Key(end, at + TYPING)).is_empty());
         assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
         assert!(draw_screen(&tui).contains(crate::text::TEXT_REFUSED));
     }
@@ -167,11 +177,97 @@ fn successive_line_breaks_stay_in_the_open_comment() {
     parent(&mut tui);
     let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
     send(&mut tui, at, KeyCode::Char('a'));
-    send(&mut tui, at + LATE, KeyCode::Enter);
-    send(&mut tui, at + LATE * 2, KeyCode::Enter);
+    send(&mut tui, at + TYPING, KeyCode::Enter);
+    assert!(
+        tui.handle(AppInput::Tick(at + TYPING + ANSWER_GAP))
+            .is_empty()
+    );
+    send(&mut tui, at + TYPING * 2, KeyCode::Enter);
     assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
     let prompt = tui.approval.as_ref().unwrap();
     assert_eq!(prompt.comment.as_deref(), Some("a\n\n"));
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_WAIT));
+}
+
+#[test]
+fn a_typed_comment_waits_for_a_separate_enter_after_half_a_second() {
+    for delay in [ANSWER_DELAY - EARLY, ANSWER_DELAY] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+        send(&mut tui, at, KeyCode::Char('a'));
+        assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+        send(&mut tui, at + delay, KeyCode::Enter);
+        let fx = tui.handle(AppInput::Tick(at + delay + ANSWER_GAP));
+        if delay < ANSWER_DELAY {
+            assert!(fx.is_empty());
+            assert_eq!(
+                tui.approval.as_ref().unwrap().comment.as_deref(),
+                Some("a\n")
+            );
+        } else {
+            assert_eq!(
+                fx,
+                [AppEffect::SendOp(Op::Approval {
+                    request_id: 41,
+                    decision: Decision::Deny {
+                        comment: Some("a".into())
+                    }
+                })]
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_waiting_enter_contributes_a_line_break() {
+    for (first, expected) in [(KeyCode::Esc, "a\n"), (KeyCode::Enter, "a\n\n")] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+        send(&mut tui, at, KeyCode::Char('a'));
+        send(&mut tui, at + ANSWER_DELAY, first);
+        send(&mut tui, at + ANSWER_DELAY + TYPING, KeyCode::Enter);
+        assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY * 2)).is_empty());
+        assert_eq!(
+            tui.approval.as_ref().unwrap().comment.as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn clearing_a_comment_starts_fresh() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+    send(&mut tui, at, KeyCode::Char('a'));
+    send(&mut tui, at, KeyCode::Char('b'));
+    send(&mut tui, at + ANSWER_DELAY, KeyCode::Enter);
+    assert!(
+        tui.handle(AppInput::Tick(at + ANSWER_DELAY + LATE))
+            .is_empty()
+    );
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETYPE));
+    for i in 1..=3 {
+        send(
+            &mut tui,
+            at + ANSWER_DELAY * 2 + TYPING * i,
+            KeyCode::Backspace,
+        );
+    }
+    assert!(!draw_screen(&tui).contains(crate::text::COMMENT_RETYPE));
+    send(&mut tui, at + ANSWER_DELAY * 3, KeyCode::Char('c'));
+    send(&mut tui, at + ANSWER_DELAY * 4, KeyCode::Enter);
+    assert_eq!(
+        tui.handle(AppInput::Tick(at + ANSWER_DELAY * 4 + ANSWER_GAP)),
+        [AppEffect::SendOp(Op::Approval {
+            request_id: 41,
+            decision: Decision::Deny {
+                comment: Some("c".into())
+            },
+        })]
+    );
 }
 
 #[test]
@@ -193,37 +289,29 @@ fn a_stalled_tail_of_a_burst_does_not_answer() {
         send(&mut tui, at + EARLY, KeyCode::Char('x'));
         let tail = at + Duration::from_millis(ms);
         send(&mut tui, tail, KeyCode::Char('y'));
-        assert!(tui.handle(AppInput::Tick(tail + LATE)).is_empty());
+        assert!(tui.handle(AppInput::Tick(tail + LETTER)).is_empty());
         assert!(tui.approval.is_some());
         send(&mut tui, tail + ANSWER_DELAY, KeyCode::Char('y'));
         assert!(
-            !tui.handle(AppInput::Tick(tail + ANSWER_DELAY + LATE))
+            !tui.handle(AppInput::Tick(tail + ANSWER_DELAY + LETTER))
                 .is_empty()
         );
     }
 }
 
 #[test]
-fn a_new_key_at_the_exact_gap_delivers_before_handling_the_key() {
-    let mut tui = app();
-    parent(&mut tui);
-    let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
-    assert!(
-        tui.handle(AppInput::Tick(at + ANSWER_GAP - EARLY))
-            .is_empty()
-    );
-    let fx = tui.handle(AppInput::Key(
-        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-        at + ANSWER_GAP,
-    ));
-    assert_eq!(
-        fx,
-        [AppEffect::SendOp(Op::Approval {
-            request_id: 41,
-            decision: Decision::Allow
-        })]
-    );
-    assert_eq!(tui.input.text(), "d");
+fn text_after_an_answer_key_stays_in_the_question() {
+    for gap in [ANSWER_GAP, TYPING, LETTER - EARLY] {
+        let mut tui = app();
+        parent(&mut tui);
+        let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
+        assert!(tui.handle(AppInput::Tick(at + gap - EARLY)).is_empty());
+        send(&mut tui, at + gap, KeyCode::Char('e'));
+        send(&mut tui, at + gap + TYPING, KeyCode::Char('s'));
+        assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+        assert!(draw_screen(&tui).contains(crate::text::TEXT_REFUSED));
+        assert!(tui.input.is_empty());
+    }
 }
 
 #[test]
@@ -231,10 +319,10 @@ fn work_between_two_parts_of_a_paste_cannot_release_an_answer() {
     let mut tui = app();
     parent(&mut tui);
     let at = press(&mut tui, Instant::now(), KeyCode::Char('y'));
-    tui.exclude_input_work(LATE);
-    assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
-    send(&mut tui, at + LATE, KeyCode::Enter);
-    assert!(tui.handle(AppInput::Tick(at + LATE * 2)).is_empty());
+    tui.exclude_input_work(LETTER);
+    assert!(tui.handle(AppInput::Tick(at + LETTER)).is_empty());
+    send(&mut tui, at + LETTER, KeyCode::Enter);
+    assert!(tui.handle(AppInput::Tick(at + LETTER * 2)).is_empty());
     assert!(draw_screen(&tui).contains("parent-question"));
 }
 
@@ -264,7 +352,7 @@ fn a_second_press_cancels_the_answer_even_after_a_tick() {
                 assert!(tui.handle(AppInput::Tick(at + EARLY)).is_empty());
             }
             send(&mut tui, at + EARLY * 2, second);
-            assert!(tui.handle(AppInput::Tick(at + LATE)).is_empty());
+            assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
             assert!(draw_screen(&tui).contains("parent-question"));
         }
     }

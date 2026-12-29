@@ -142,7 +142,8 @@ impl App {
             self.files.adding_paste = Some(pasted);
         } else {
             self.files.kept_path = Some(pasted.expanded());
-            self.input.restore_path(pasted, true);
+            let returned = self.last_key.max(self.last_tick).unwrap_or(at).max(at);
+            self.input.restore_path(pasted, Some(returned));
         }
     }
 }

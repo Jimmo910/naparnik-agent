@@ -110,6 +110,18 @@ fn sent(effects: &[AppEffect]) -> Option<&Request> {
 }
 
 #[test]
+fn consecutive_line_breaks_leave_the_rewind_offer_open() {
+    let mut s = Screen::new();
+    s.reply(offer(Vec::new()));
+    assert!(s.key_only(KeyCode::Enter, ANSWER_DELAY).is_empty());
+    assert!(
+        s.key_after(KeyCode::Enter, Duration::from_millis(40))
+            .is_empty()
+    );
+    assert!(s.app.dialog_open());
+}
+
+#[test]
 fn esc_twice_opens_the_list_only_on_an_empty_idle_field() {
     let mut s = Screen::new();
     assert!(!asks_for_list(&s.key(KeyCode::Esc)));
