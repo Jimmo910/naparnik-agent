@@ -29,6 +29,8 @@ pub(super) struct PasteGuard {
     dialog_burst: bool,
     /// A line break following text is distinct from a repeating Enter key.
     pub(super) dialog_char: Option<char>,
+    /// Text can continue through several line breaks or tabs.
+    pub(super) dialog_text: bool,
     /// A line break in the draft can explain the next step without arming a retry.
     line_hint: Option<&'static str>,
     drawing_hint: bool,
@@ -77,6 +79,7 @@ impl App {
     ) {
         self.paste_guard.line_hint = None;
         self.paste_guard.dialog_char = None;
+        self.paste_guard.dialog_text = false;
         self.paste_guard.retry = None;
         if let Some(at) = at {
             self.last_key = Some(at);
@@ -138,8 +141,8 @@ impl App {
     }
 
     /// A character may have moved a highlight even when no answer is pending.
-    fn after_dialog_char(&self, gap: Duration) -> bool {
-        self.paste_guard.dialog_char.is_some()
+    fn after_dialog_text(&self, gap: Duration) -> bool {
+        self.paste_guard.dialog_text
             && gap < LETTER_GAP
             && (self.approval.is_some()
                 || self.trust.is_some()
@@ -219,13 +222,14 @@ impl App {
             KeyCode::Enter => burst || pass.text_at.is_some() || self.input.pace().together(at),
             _ => burst,
         };
+        let after_text = self.after_dialog_text(gap);
         let burst = if !line_break(key) {
             burst
         } else if self.approval.as_ref().is_some_and(|a| a.comment.is_some()) {
             // After a quiet interval, a separate Enter reviews even a fast run of text.
             continued || pass.text_at.is_some() || gap < ANSWER_DELAY
         } else {
-            burst || self.after_dialog_char(gap)
+            burst || after_text
         };
         let before = self.input.text().len();
         if burst && key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.dialog_open() {
@@ -239,6 +243,8 @@ impl App {
             KeyCode::Char(c) if self.dialog_open() && !line_break(key) => Some(c),
             _ => None,
         };
+        self.paste_guard.dialog_text = self.paste_guard.dialog_char.is_some()
+            || (after_text && (line_break(key) || key.code == KeyCode::Tab));
         self.record_insert(key, before, at, burst, continuing);
     }
 

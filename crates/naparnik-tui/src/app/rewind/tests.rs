@@ -111,7 +111,7 @@ fn sent(effects: &[AppEffect]) -> Option<&Request> {
 
 #[test]
 fn a_letter_and_line_ending_leave_the_rewind_offer_open() {
-    for letter in ['о', 'j', 'x'] {
+    for letter in ['о', 'j', 'k', 'x'] {
         for gap in [40, 199] {
             for end in [
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -131,6 +131,11 @@ fn a_letter_and_line_ending_leave_the_rewind_offer_open() {
                         .is_empty()
                 );
                 assert!(s.app.dialog_open());
+                assert!(s.shown().contains(text::TEXT_REFUSED));
+                assert!(s.key(KeyCode::Enter).is_empty());
+                assert!(s.key(KeyCode::Down).is_empty());
+                assert!(!s.shown().contains(text::TEXT_REFUSED));
+                assert!(sent(&s.key_after(KeyCode::Enter, ANSWER_GAP)).is_some());
             }
         }
     }
@@ -146,6 +151,7 @@ fn consecutive_line_breaks_leave_the_rewind_offer_open() {
             .is_empty()
     );
     assert!(s.app.dialog_open());
+    assert!(!s.shown().contains(text::TEXT_REFUSED));
 }
 
 #[test]

@@ -57,7 +57,8 @@ impl Asked {
         let before = self.last_key.replace(at);
         let after_char = self.after_char
             && before.is_some_and(|prev| at.saturating_duration_since(prev) < LETTER_GAP);
-        self.after_char = matches!(key.code, KeyCode::Char(_));
+        self.after_char = matches!(key.code, KeyCode::Char(_))
+            || (after_char && matches!(key.code, KeyCode::Enter | KeyCode::Tab));
         let tail = self.burst;
         self.burst = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
             && before.is_some_and(|before| at.saturating_duration_since(before) < ANSWER_GAP);
@@ -219,6 +220,22 @@ mod tests {
         assert_eq!(asked.quiet(), Answer::Open);
         asked.key(key(KeyCode::Enter), tail + Duration::from_millis(500));
         assert_eq!(asked.quiet(), Answer::Given(false));
+    }
+
+    #[test]
+    fn line_breaks_and_tabs_in_text_leave_first_start_open() {
+        let letter = KeyCode::Char('x');
+        for gap in [40, 199] {
+            let gap = Duration::from_millis(gap);
+            for middle in [KeyCode::Enter, KeyCode::Tab] {
+                let text = [letter, middle, KeyCode::Enter];
+                assert_eq!(answers(&text, gap), []);
+                let selected = [KeyCode::Up, letter, middle, KeyCode::Enter];
+                assert_eq!(answers(&selected, gap), []);
+                let chosen = [letter, middle, KeyCode::Up, KeyCode::Enter];
+                assert_eq!(answers(&chosen, gap), [Answer::Given(true)]);
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::*;
 use crate::app::{ANSWER_DELAY, ANSWER_GAP, AppInput, AppOptions, BURST_GAP, dialog_lines};
 use crate::host::HostReply;
 use naparnik_core::config::PermissionMode;
+use std::time::Duration;
 
 fn app() -> App {
     App::new(AppOptions {
@@ -689,8 +690,6 @@ fn a_fast_file_command_waits_for_another_separate_enter() {
 
 #[test]
 fn a_fast_file_command_waits_for_the_delay_from_the_first_hint() {
-    use std::time::Duration;
-
     let mut app = app();
     let line = "/attach a.pdf";
     let at = Instant::now();
@@ -804,6 +803,33 @@ fn marks_are_not_message_text_and_delete_removes_the_selection() {
     press(&mut app, KeyCode::Up, now);
     let fx = press(&mut app, KeyCode::Delete, now + BURST_GAP);
     assert!(fx.contains(&request(FileRequest::Command(FileCommand::Remove(0)))));
+}
+
+#[test]
+fn tabs_and_repeated_line_breaks_leave_upload_permission_open() {
+    for gap in [40, 199] {
+        for middle in [KeyCode::Enter, KeyCode::Tab] {
+            let mut ui = app();
+            reply(&mut ui, FileReply::Question("Store files?".into()));
+            let mut at = show(&mut ui);
+            assert!(press(&mut ui, KeyCode::Left, at).is_empty());
+            for code in [KeyCode::Char('x'), middle, KeyCode::Enter] {
+                at += Duration::from_millis(gap);
+                assert!(press(&mut ui, code, at).is_empty());
+                assert!(ui.held.is_none());
+                assert!(ui.handle(AppInput::Tick(at + ANSWER_GAP)).is_empty());
+            }
+            assert!(ui.files.asking());
+            assert!(ui.files.question.as_ref().unwrap().refused);
+            at += ANSWER_GAP;
+            assert!(press(&mut ui, KeyCode::Left, at).is_empty());
+            assert!(press(&mut ui, KeyCode::Enter, at + ANSWER_GAP).is_empty());
+            assert_eq!(
+                ui.handle(AppInput::Tick(at + ANSWER_GAP * 2)),
+                [request(FileRequest::Answer(true))]
+            );
+        }
+    }
 }
 
 #[test]
