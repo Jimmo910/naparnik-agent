@@ -434,3 +434,97 @@ fn an_idle_empty_question_keeps_its_regular_keys_and_delay() {
     );
     assert!(matches!(sent, Some(Input::Submit(s)) if s.text.is_empty()));
 }
+
+#[test]
+fn erasing_an_answer_never_reaches_the_draft() {
+    use KeyCode::{Backspace, Char, Delete};
+    let back = KeyEvent::new(Backspace, KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(Char(c), KeyModifiers::CONTROL);
+    let delete = KeyEvent::new(Delete, KeyModifiers::NONE);
+    for (typed, event, count) in [
+        (true, back, 10),
+        (true, ctrl('u'), 2),
+        (true, ctrl('w'), 2),
+        (false, back, 2),
+        (false, ctrl('u'), 2),
+        (false, ctrl('w'), 2),
+        (false, delete, 2),
+    ] {
+        let (mut state, shown) = question("abc def");
+        // Delete would find a character to its right at the start of the draft.
+        state.saved.as_mut().unwrap().draft.text.set_cursor(3);
+        let mut at = shown + Duration::from_millis(1500);
+        if typed {
+            press(&mut state, Char('x'), at, &mut Vec::new());
+            assert_eq!(state.field.text.text(), "x");
+        }
+        for _ in 0..count {
+            at += Duration::from_millis(30);
+            key(&mut state, event, at);
+        }
+        assert!(state.field.text.is_empty());
+        let saved = state.saved.as_ref().unwrap();
+        assert_eq!(saved.draft.text.text(), "abc def");
+        assert!(state.hint_deadline().is_none());
+        finish_draft(state, at + Duration::from_millis(600), "y", "abcy def");
+    }
+}
+
+#[test]
+fn keys_after_ctrl_d_or_a_late_enter_leave_the_draft_alone() {
+    let back = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    for first in [
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ] {
+        let (mut state, shown) = question("draft");
+        let typed = shown + Duration::from_millis(100);
+        press(&mut state, KeyCode::Char('x'), typed, &mut Vec::new());
+        let at = shown + Duration::from_secs(5);
+        key(&mut state, first, at);
+        for ms in [500, 1000] {
+            key(&mut state, back, at + Duration::from_millis(ms));
+        }
+        state.dismiss(&mut Vec::new()).unwrap();
+        assert_eq!(state.field.text.text(), "draftx");
+    }
+}
+
+#[test]
+fn corrections_of_new_draft_text_still_reach_the_draft() {
+    let (mut state, shown) = question("draft");
+    let mut out = Vec::new();
+    let at = shown + Duration::from_secs(2);
+    press(&mut state, KeyCode::Backspace, at, &mut out);
+    for (code, ms) in [(KeyCode::Char('x'), 600), (KeyCode::Backspace, 900)] {
+        press(&mut state, code, at + Duration::from_millis(ms), &mut out);
+    }
+    finish_draft(state, at + Duration::from_millis(1500), "y", "drafty");
+}
+
+#[test]
+fn a_late_enter_repeats_the_notice() {
+    let hint = text::DRAFT_CONTINUED.trim();
+    for timer in [true, false] {
+        let (mut state, shown) = question("");
+        let mut out = Vec::new();
+        let typed = shown + Duration::from_millis(100);
+        press(&mut state, KeyCode::Char('x'), typed, &mut out);
+        if timer {
+            state
+                .hint_if_due(typed + Duration::from_millis(1500), &mut out)
+                .unwrap();
+            assert!(String::from_utf8_lossy(&out).contains(hint));
+            out.clear();
+        }
+        let enter = shown + Duration::from_secs(5);
+        assert!(press(&mut state, KeyCode::Enter, enter, &mut out).is_none());
+        assert_eq!(String::from_utf8_lossy(&out).matches(hint).count(), 1);
+        assert!(state.hint_deadline().is_none());
+        let answer = enter + Duration::from_millis(1500);
+        let sent = press(&mut state, KeyCode::Enter, answer, &mut out);
+        assert!(matches!(sent, Some(Input::Submit(s)) if s.text.is_empty()));
+        assert!(state.dismiss(&mut out).unwrap());
+        assert_eq!(state.field.text.text(), "x");
+    }
+}

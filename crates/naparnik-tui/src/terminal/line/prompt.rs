@@ -62,6 +62,14 @@ pub(super) struct State {
 // after each key of the draft. An idle, empty prompt keeps ANSWER_DELAY.
 const DRAFT_QUIET: Duration = Duration::from_millis(1500);
 
+/// The field that editing and cursor keys act on while a question is shown.
+#[derive(PartialEq)]
+enum Edits {
+    Draft,
+    /// The pause has passed since the last text of the draft.
+    Answer,
+}
+
 struct Saved {
     draft: Editor,
     shown: Instant,
@@ -71,6 +79,7 @@ struct Saved {
     // An isolated Enter still belongs to the last run of draft edits.
     pending: bool,
     hint_due: bool,
+    edits: Edits,
 }
 
 fn editor_key(input: &AppInput) -> bool {
@@ -91,6 +100,12 @@ fn control(input: &AppInput) -> Option<char> {
     None
 }
 
+/// Any key that inserts no character. Enter counts as one.
+fn command_key(input: &AppInput) -> bool {
+    matches!(input, AppInput::Key(k, _) if !matches!(k.code, KeyCode::Char(_) | KeyCode::Tab))
+        || control(input).is_some()
+}
+
 impl Saved {
     fn new(draft: Editor, last_key: Option<Instant>) -> Self {
         let shown = super::super::now();
@@ -107,6 +122,7 @@ impl Saved {
             ready: shown + delay,
             pending: false,
             hint_due: false,
+            edits: Edits::Draft,
         }
     }
 
@@ -121,16 +137,11 @@ impl Saved {
     /// An isolated Enter ends a run in the draft, even if it arrives much later.
     /// An Enter read with text stays a line break in that text.
     fn continues(&mut self, input: &AppInput, pass: PassContext, at: Instant) -> bool {
-        let enter = matches!(input, AppInput::Key(k, _) if k.code == KeyCode::Enter)
-            && pass.text_at.is_none()
-            && !self.draft.text.pace.together(at);
+        let enter_key = matches!(input, AppInput::Key(k, _) if k.code == KeyCode::Enter);
+        let enter = enter_key && pass.text_at.is_none() && !self.draft.text.pace.together(at);
         // With no draft or text in flight, keep ordinary question controls
         // (including an empty Enter) available immediately.
-        if at > self.shown
-            && !self.guarding_draft()
-            && pass.text_at.is_none()
-            && let AppInput::Key(k, _) = input
-            && (!matches!(k.code, KeyCode::Char(_) | KeyCode::Tab) || control(input).is_some())
+        if at > self.shown && !self.guarding_draft() && pass.text_at.is_none() && command_key(input)
         {
             return false;
         }
@@ -138,9 +149,13 @@ impl Saved {
             self.pending = false;
             return false;
         }
+        // Erasing an answer never goes on into the draft.
+        if self.edits == Edits::Answer && !enter_key && command_key(input) {
+            return false;
+        }
         self.restart(at);
         self.after_text = true;
-        self.hint_due |= enter && !self.pending && !self.draft.text.is_empty();
+        self.hint_due |= enter && !self.draft.text.is_empty();
         self.pending = !enter;
         true
     }
@@ -151,7 +166,12 @@ impl Saved {
         {
             key.kind = KeyEventKind::Press;
         }
+        let before = self.draft.text.text().len();
         self.draft.handle(input, pass, "", &mut io::sink())?;
+        // New text starts another run, and its corrections belong to the draft.
+        if self.draft.text.text().len() > before {
+            self.edits = Edits::Draft;
+        }
         self.hint_due = !self.draft.text.is_empty();
         Ok(())
     }
@@ -173,6 +193,7 @@ impl State {
         at: Instant,
         out: &mut impl Write,
     ) -> io::Result<Option<Input>> {
+        let hinted = self.hint_deadline().is_some_and(|due| at >= due);
         self.hint_if_due(at, out)?;
         if !editor_key(&input) {
             return self.field.handle(input, pass, &self.label, out);
@@ -182,6 +203,9 @@ impl State {
             self.last_key = action.is_none().then_some(at);
             return Ok(action);
         };
+        if at >= saved.ready {
+            saved.edits = Edits::Answer;
+        }
         if self.field.text.is_empty()
             && !matches!(control(&input), Some('c' | 'd' | 'z'))
             && saved.continues(&input, pass, at)
@@ -189,6 +213,8 @@ impl State {
             if saved.pending {
                 saved.edit(input, pass)?;
             } else if at > saved.shown {
+                // The same key may have just printed the notice of the timer.
+                saved.hint_due &= !hinted;
                 self.hint(out)?;
             }
             return Ok(None);
