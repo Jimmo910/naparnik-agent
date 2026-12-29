@@ -4,12 +4,13 @@ use std::collections::HashSet;
 
 use super::super::{Command, is_interpreter};
 use super::{
-    Bindings, Redirect, SHELLS, Word, check, in_arguments, launch_args, normalize, program,
-    wrappers,
+    Bindings, Redirect, SHELLS, Word, check, in_arguments, is_naparnik, joined, needs_approval,
+    normalize, parse, program, wrappers,
 };
 
 #[derive(Default)]
 pub(super) struct Inputs<'a> {
+    programs: HashSet<&'a str>,
     files: HashSet<&'a str>,
     pub(super) piped: bool,
 }
@@ -34,6 +35,8 @@ impl<'a> Inputs<'a> {
         let path = bindings.program(&exe.raw);
         let name = normalize(path);
         if self.files.contains(local(path))
+            || (self.programs.contains(local(path)) && needs_approval(args))
+            || (input && name == "ssh" && remote_stdin(args, depth, bindings))
             || (input && xargs && (path == "{}" || SHELLS.contains(&name.as_str())))
         {
             return true;
@@ -46,7 +49,7 @@ impl<'a> Inputs<'a> {
             _ => {}
         }
         if let Some(dest) = copy_target(&name, args, bindings) {
-            self.files.insert(local(dest));
+            self.programs.insert(local(dest));
         }
         // A filter may pass its input on to another stage of this pipeline.
         self.piped = input || emits_script(&name, exe, args, depth, bindings);
@@ -72,7 +75,7 @@ enum Source<'a> {
 
 /// Only the interpreter's script operand selects a file to execute.
 fn source<'a>(name: &str, args: &'a [Word]) -> Source<'a> {
-    if matches!(name, "iex" | "invoke-expression" | "ssh") {
+    if matches!(name, "iex" | "invoke-expression") {
         return Source::Stdin;
     }
     if !is_interpreter(name) && !matches!(name, "pwsh" | "powershell") {
@@ -99,7 +102,30 @@ fn source<'a>(name: &str, args: &'a [Word]) -> Source<'a> {
     words.next().map_or(Source::Stdin, |w| Source::File(&w.raw))
 }
 
+fn remote_stdin(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    let Some(command) = wrappers::ssh_command(args) else {
+        return false;
+    };
+    if command.is_empty() {
+        return true;
+    }
+    let Ok(script) = parse(&joined(command), depth + 1) else {
+        return false;
+    };
+    script
+        .pipelines
+        .iter()
+        .filter_map(|pipe| pipe.first())
+        .any(|cmd| {
+            consumer(&cmd.words, bindings).is_some_and(|(exe, args, _)| {
+                let name = normalize(bindings.program(&exe.raw));
+                matches!(source(&name, args), Source::Stdin)
+            })
+        })
+}
+
 fn copy_target<'a>(name: &str, args: &'a [Word], bindings: &Bindings<'_>) -> Option<&'a str> {
+    let program = |word: &Word| is_naparnik(&normalize(bindings.resolve(&word.raw)));
     if name == "new-item" {
         let value = |flag: &str| {
             args.windows(2)
@@ -110,7 +136,7 @@ fn copy_target<'a>(name: &str, args: &'a [Word], bindings: &Bindings<'_>) -> Opt
             let link = value("-Path")
                 .or_else(|| value("-Name"))
                 .or_else(|| args.first())?;
-            return launch_args(std::slice::from_ref(target), bindings).then_some(&link.raw);
+            return program(target).then_some(&link.raw);
         }
     }
     if !matches!(
@@ -120,7 +146,7 @@ fn copy_target<'a>(name: &str, args: &'a [Word], bindings: &Bindings<'_>) -> Opt
         return None;
     }
     let (dest, sources) = args.split_last()?;
-    launch_args(sources, bindings).then_some(&dest.raw)
+    sources.iter().any(program).then_some(&dest.raw)
 }
 
 fn emits_script(
@@ -130,25 +156,51 @@ fn emits_script(
     depth: usize,
     bindings: &Bindings<'_>,
 ) -> bool {
-    if exe.quoted && args.is_empty() && in_arguments(&exe.raw) {
+    if exe.source.starts_with(['\'', '"']) && args.is_empty() && in_arguments(&exe.raw) {
         return check(&exe.raw, depth + 1, bindings);
     }
     if !matches!(name, "echo" | "printf") {
         return false;
     }
-    let text = args
+    let mut words = args
         .iter()
         .skip_while(|w| name == "echo" && w.raw.starts_with('-'))
-        .map(|w| bindings.resolve(&w.raw))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\t", "\t");
-    if name == "printf" {
-        return in_arguments(&text) || launch_args(args, bindings);
+        .map(|w| bindings.resolve(&w.raw));
+    let runs = |text: &str| {
+        check(
+            &text
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t"),
+            depth + 1,
+            bindings,
+        )
+    };
+    if name == "echo" {
+        return runs(&words.collect::<Vec<_>>().join(" "));
     }
-    check(&text, depth + 1, bindings)
+    let Some(format) = words.next() else {
+        return false;
+    };
+    let format = format.replace("%b", "%s");
+    if !format.contains("%s") {
+        return runs(&format);
+    }
+    let mut values = words.peekable();
+    loop {
+        let mut pieces = format.split("%s");
+        let mut line = pieces.next().unwrap_or_default().to_owned();
+        for piece in pieces {
+            line.push_str(values.next().unwrap_or_default());
+            line.push_str(piece);
+        }
+        if runs(&line) {
+            return true;
+        }
+        if values.peek().is_none() {
+            return false;
+        }
+    }
 }
 
 fn consumer<'a>(

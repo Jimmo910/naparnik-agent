@@ -4,20 +4,10 @@ use super::{
     Bindings, Word, after, check, data, in_arguments, joined, launch_args, needs_approval,
 };
 
-/// PowerShell treats backslashes literally and accepts typographic quotes.
-pub(super) fn windows_command(line: &str) -> bool {
-    cfg!(windows)
-        && (line.contains("\\\"") || line.contains("\\\n") || line.contains(['‘', '’', '“', '”']))
-        && line
-            .split([';', '|', '&', '\n', '\r', '('])
-            .skip(1)
-            .any(in_arguments)
-}
-
 pub(super) fn windows_env(args: &[Word]) -> bool {
     cfg!(windows)
         && args.iter().any(|w| {
-            w.quoted
+            w.source.contains(['\'', '"'])
                 && (w.raw.contains("\\\"") || w.raw.contains(['‘', '’', '“', '”']))
                 && in_arguments(&w.raw)
         })
@@ -65,9 +55,10 @@ pub(super) fn argument_launch(name: &str, args: &[Word], bindings: &Bindings<'_>
                     .iter()
                     .any(|w| w.text.starts_with("alias.") && in_arguments(&w.text))
         }
-        "ionice" | "stdbuf" | "caffeinate" | "screen" | "systemd-run" | "flock" | "watch"
-        | "chrt" | "taskset" | "trap" | "start-job" | "start-process" | "pkexec" | "setsid"
-        | "su" | "runas" | "start" | "tmux" => launch_args(args, bindings),
+        "ionice" | "stdbuf" | "caffeinate" | "systemd-run" | "flock" | "watch" | "chrt"
+        | "taskset" | "trap" | "start-process" | "pkexec" | "setsid" | "su" | "runas" | "start" => {
+            launch_args(args, bindings)
+        }
         _ => false,
     }
 }
@@ -102,9 +93,9 @@ pub(super) fn environment(args: &[Word]) -> Result<&[Word], String> {
             } else {
                 (value, rest)
             };
-            return Err(format!("env {line} {}", joined(more)));
+            return Err(format!("env {line} {}", super::spelling(more)));
         }
-        return Err(joined(args));
+        return Err(super::spelling(args));
     }
     Ok(&[])
 }
@@ -161,7 +152,7 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
         "taskset" => operands(args, "c", "", &[])?.get(1..),
         "caffeinate" => operands(args, "dimsu", "tw", &[]),
         "systemd-run" => operands(args, "", "", &[]),
-        "nohup" | "start-job" => operands(args, "", "", &[]),
+        "nohup" => operands(args, "", "", &[]),
         "setsid" => operands(args, "cfw", "", &[]),
         "exec" => operands(args, "cl", "a", &[]),
         "time" => operands(args, "apv", "of", &["--output", "--format"]),
@@ -211,10 +202,10 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
 fn screen(mut args: &[Word]) -> Option<&[Word]> {
     while let Some((flag, rest)) = args.split_first() {
         match flag.text.as_str() {
-            "-r" | "-X" | "-ls" => return Some(&[]),
+            "-r" | "-x" | "-X" | "-ls" | "-list" | "-wipe" => return Some(&[]),
             "--" => return Some(rest),
             value if value.starts_with('-') => {
-                let separate = separate_value(&value[1..], "dm", "S")?;
+                let separate = separate_value(&value[1..], "dmL", "Sp")?;
                 args = rest.get(usize::from(separate)..)?;
             }
             _ => break,
@@ -274,18 +265,37 @@ fn start_process(mut args: &[Word]) -> Option<&[Word]> {
     Some(args)
 }
 
-fn tmux(args: &[Word]) -> Option<&[Word]> {
+fn tmux(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> Option<bool> {
     let (action, rest) = operands(args, "", "LSf", &[])?.split_first()?;
-    match action.text.as_str() {
-        "has" | "has-session" | "capturep" | "capture-pane" | "attach" | "attach-session" => {
-            Some(&[])
-        }
+    let command = match action.text.as_str() {
         "new" | "new-session" => operands(rest, "dAPD", "snctexyF", &[]),
-        "neww" | "new-window" | "splitw" | "split-window" | "send-keys" => {
-            operands(rest, "d", "snctexyF", &[])
+        "neww" | "new-window" | "splitw" | "split-window" => {
+            operands(rest, "abdfhIkPvZ", "lnpctexyF", &[])
         }
-        _ => None,
-    }
+        "respawnw" | "respawn-window" | "respawnp" | "respawn-pane" => {
+            operands(rest, "k", "cet", &[])
+        }
+        "send" | "send-keys" => {
+            let keys = operands(rest, "FHKlMRX", "Nt", &[])?;
+            return Some(check(&joined(keys), depth + 1, bindings));
+        }
+        "pipep" | "pipe-pane" => operands(rest, "IOo", "t", &[]),
+        "run" | "run-shell" => operands(rest, "bC", "cdt", &[]),
+        "if" | "if-shell" => {
+            let scripts = operands(rest, "bF", "t", &[])?;
+            return Some(scripts.iter().any(|w| check(&w.raw, depth + 1, bindings)));
+        }
+        _ => return None,
+    }?;
+    Some(match command {
+        [line] => check(&line.raw, depth + 1, bindings),
+        _ => depth < super::MAX_DEPTH && super::invokes(command, depth + 1, bindings),
+    })
+}
+
+pub(super) fn ssh_command(args: &[Word]) -> Option<&[Word]> {
+    let opts = operands(args, "46AaCfGgKkMNnqsTtVvXxYy", "piloFJLRDbcESW", &[])?;
+    opts.get(1..)
 }
 
 /// The command is either the value of -c or follows the output file.
@@ -298,10 +308,13 @@ fn script_command(args: &[Word]) -> Option<String> {
         if flag == "--command" {
             return Some(args.get(i + 1)?.raw.clone());
         }
-        if !flag.starts_with('-') || flag == "--" {
+        if flag == "--" {
             break;
         }
-        if let Some((_, value)) = flag.strip_prefix('-')?.split_once('c') {
+        if let Some(short) = flag.strip_prefix('-')
+            && !short.starts_with('-')
+            && let Some((_, value)) = short.split_once('c')
+        {
             return Some(if value.is_empty() {
                 args.get(i + 1)?.raw.clone()
             } else {
@@ -310,7 +323,7 @@ fn script_command(args: &[Word]) -> Option<String> {
         }
     }
     let rest = operands(args, "adefpqr", "", &[])?;
-    Some(joined(rest.get(1..)?))
+    Some(super::spelling(rest.get(1..)?))
 }
 
 pub(super) fn script(
@@ -324,14 +337,11 @@ pub(super) fn script(
         "iex" | "invoke-expression" => {
             operands(args, "", "", &[]).unwrap_or_else(|| after(args, 1))
         }
-        "tmux" => tmux(args)?,
+        "tmux" => return tmux(args, depth, bindings),
         "script" => return Some(check(&script_command(args)?, depth + 1, bindings)),
         "watch" => operands(args, "bcdgptx", "n", &["--interval"])?,
         "trap" => args.get(..1)?,
-        "ssh" => {
-            let opts = operands(args, "46AaCfGgKkMNnqsTtVvXxYy", "piloFJLRDbcESW", &[])?;
-            opts.get(1..)?
-        }
+        "ssh" => ssh_command(args)?,
         "cmd" | "pwsh" | "powershell" => {
             let at = args.iter().position(|w| {
                 matches!(
@@ -352,14 +362,14 @@ pub(super) fn script(
         }
         _ => return None,
     };
-    let line = joined(script);
-    Some(
-        check(bindings.resolve(&line), depth + 1, bindings)
-            || (name == "cmd"
-                && line.split_whitespace().any(|word| {
-                    !super::is_naparnik(&super::normalize(word)) && in_arguments(word)
-                })),
-    )
+    if matches!(name, "cmd" | "pwsh" | "powershell") {
+        return Some(super::native::script(name, script, depth, bindings));
+    }
+    Some(check(
+        bindings.resolve(&joined(script)),
+        depth + 1,
+        bindings,
+    ))
 }
 
 fn cargo_run(args: &[Word]) -> Option<bool> {
@@ -384,5 +394,5 @@ fn cargo_run(args: &[Word]) -> Option<bool> {
             "--bin=naparnik" | "--package=naparnik-cli" | "-p=naparnik-cli"
         )
     });
-    target.then(|| needs_approval(after(rest, end + 1).iter().map(|w| w.raw.as_str())))
+    target.then(|| needs_approval(after(rest, end + 1)))
 }

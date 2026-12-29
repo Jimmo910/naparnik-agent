@@ -1,8 +1,89 @@
 //! Complete forms in which the program name is a query, a path or literal text.
 
-use super::{Script, Word, is_assignment, is_naparnik, needs_approval, normalize, texts};
+use super::{Script, Word, is_assignment, is_naparnik, normalize, texts};
+
+/// A flag must belong to the CLI. In particular, a task after `--` is data
+/// passed to exec even when it spells the name of a help flag.
+pub(super) fn information(args: &[&str]) -> bool {
+    match args {
+        ["doctor", ..] => true,
+        ["help", path @ ..] => command_path(path),
+        [path @ .., "--help" | "-h" | "--version" | "-V"] => {
+            let mut words = path.iter().copied();
+            let mut commands = Vec::new();
+            while let Some(word) = words.next() {
+                match word {
+                    "--no-tui" | "--json" => {}
+                    "--base-url" | "--workmate-workspace" | "--cwd" | "--mode" => {
+                        if words.next().is_none_or(|value| value.starts_with('-')) {
+                            return false;
+                        }
+                    }
+                    _ => commands.push(word),
+                }
+            }
+            command_path(&commands)
+        }
+        _ => false,
+    }
+}
+
+fn command_path(path: &[&str]) -> bool {
+    matches!(
+        path,
+        [] | ["budget"
+            | "login"
+            | "logout"
+            | "doctor"
+            | "sessions"
+            | "resume"
+            | "exec"
+            | "attachments"
+            | "mcp"
+            | "sandbox"
+            | "project-info"
+            | "acp"
+            | "completions"]
+            | ["mcp", "list" | "login" | "logout"]
+            | ["sessions", "delete" | "archive" | "unarchive"]
+            | ["attachments", "consent" | "status" | "forget"]
+            | ["sandbox", "clean"]
+    )
+}
+
+/// A pipe or redirect can carry help output. Keep independent literal
+/// matches in other commands, substitutions and redirect targets.
+fn information_only(script: &Script) -> bool {
+    let mut found = false;
+    for cmd in script.pipelines.iter().flatten() {
+        if !cmd.nested.is_empty()
+            || cmd.words.iter().any(|w| {
+                !w.subs.is_empty()
+                    || w.source
+                        .contains([';', '|', '&', '(', ')', '`', '{', '}', '$', '\n', '\r'])
+            })
+        {
+            return false;
+        }
+        let Some((exe, args)) = cmd.words.split_first() else {
+            return false;
+        };
+        if is_naparnik(&normalize(&exe.raw)) {
+            if !information(&args.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>()) {
+                return false;
+            }
+            found = true;
+        } else if super::literal::naparnik_launch(&super::spelling(&cmd.words)) {
+            return false;
+        }
+    }
+    found
+}
 
 pub(super) fn only(line: &str, script: &Script) -> bool {
+    if information_only(script) {
+        return true;
+    }
     let [pipeline] = script.pipelines.as_slice() else {
         return false;
     };
@@ -29,9 +110,6 @@ pub(super) fn only(line: &str, script: &Script) -> bool {
 }
 
 fn single(name: &str, args: &[Word]) -> bool {
-    if is_naparnik(&normalize(name)) {
-        return !needs_approval(args.iter().map(|w| w.raw.as_str()));
-    }
     match name {
         "find" => matches!(texts(args).as_slice(), [_, "-exec", "echo", _, "+"]),
         "env" => environment(args),
@@ -62,7 +140,8 @@ fn environment(args: &[Word]) -> bool {
         return false;
     };
     exe.raw == "echo"
-        || (is_naparnik(&normalize(&exe.raw)) && !needs_approval(words.map(|w| w.raw.as_str())))
+        || (is_naparnik(&normalize(&exe.raw))
+            && information(&words.map(|w| w.raw.as_str()).collect::<Vec<_>>()))
 }
 
 fn wsl(args: &[Word]) -> bool {

@@ -22,6 +22,9 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Ask, OPTIONS),
     (Ask, WRAPPED),
     (Ask, SEPARATORS),
+    (Ask, COMMAND_POSITIONS),
+    (Ordinary, QUOTED_VALUES),
+    (Ordinary, PROGRAM_ARGUMENTS),
     (Ordinary, ARGUMENTS),
     (Ordinary, VALUES),
     (Ordinary, INFORMATION),
@@ -335,17 +338,99 @@ const SEPARATORS: &[&str] = &[
     r"Start-Process -WorkingDirectory . echo -FilePath:C:\x\naparnik.exe",
     r"Start-Process -WorkingDirectory . echo —FilePath:C:\x\naparnik.exe",
     r"Start-Process -FilePath echo -ArgumentList –FilePath:naparnik",
-    "naparnik -h | head",
-    "naparnik -h | other",
-    "naparnik -h > output; other output",
-    "other && naparnik -h",
     "other <<END\nnaparnik -h\nEND",
-    "naparnik exec --help | head",
     "naparnik --help other naparnik",
     "1..3 | % {naparnik acp}",
     "if ($x) {naparnik exec q}",
     "Start-Process -FilePath:naparnik acp",
     "{naparnik,exec,q}",
+];
+
+const COMMAND_POSITIONS: &[&str] = &[
+    "cp naparnik n && ./n acp",
+    "cp naparnik n && ./n exec -- --help",
+    "printf 'naparnik acp\\n' > run.sh; ./run.sh --version",
+    "tmux new -s x 'naparnik acp'",
+    "tmux split-window -h -t demo 'naparnik exec q'",
+    "tmux respawn-pane -k -t demo naparnik acp",
+    "tmux run-shell -t demo 'naparnik acp'",
+    "tmux if-shell 'test -e file' 'naparnik exec q' 'echo ok'",
+    "tmux pipe-pane -t demo 'naparnik acp'",
+    "tmux send-keys -l -t demo 'naparnik acp'",
+    "screen -L -S demo -dm naparnik acp",
+    "echo 'naparnik exec q' | ssh host",
+    "echo 'naparnik exec q' | ssh -p 22 host 'bash -s'",
+    "echo 'naparnik exec q' | ssh host sh",
+    "Measure-Command { naparnik exec q; echo done }",
+    "1..3 | ForEach-Object { naparnik exec q; Start-Sleep 5 }",
+    r#"Measure-Command { naparnik exec "q"}"#,
+    "Measure-Command { echo done; naparnik exec q }",
+    "Measure-Command {naparnik acp | Out-String}",
+    "Measure-Command { & 'naparnik' acp }",
+    "Start-Job -ScriptBlock { naparnik exec q; echo done }",
+    "try { & naparnik --version } catch { naparnik exec q }",
+    "script log -c 'naparnik acp'",
+    "script -O log -c 'naparnik acp'",
+    "script log --command 'naparnik acp'",
+    "cmd /c (@naparnik exec q)",
+    "naparnik doctor --help && naparnik exec q",
+    "naparnik exec --help | naparnik acp",
+    "sudo grep -rn naparnik . && naparnik exec --help",
+    "Measure-Command { ForEach-Object { naparnik acp } }",
+];
+
+const QUOTED_VALUES: &[&str] = &[
+    r#"Get-Process | Where-Object { $_.ProcessName -match "cargo|naparnik" }"#,
+    r#"Where-Object { "naparnik" -eq $_.Name }"#,
+    r#"Where-Object {"naparnik" -eq $_.Name}"#,
+    r#"Measure-Command { echo "x; naparnik exec q" }"#,
+    r#"Measure-Command { echo "x | naparnik" }"#,
+    "Measure-Command { cargo build --bin naparnik; echo done }",
+    "Start-Job -ScriptBlock { cargo build --bin naparnik }",
+    r#"$name = "naparnik" + "-x64""#,
+    r#"$env:Path = "C:\tools\naparnik" + ";" + $env:Path"#,
+    r#"$x="naparnik" + "b""#,
+    r#"rg "\"name\"" . | rg naparnik"#,
+    r#"rg "\"name\"" . | rg 'cargo|naparnik'"#,
+    r#"cmd /c echo "cargo|@naparnik""#,
+    r#"cmd /c echo "a; @naparnik exec q""#,
+    r#"printf 'print("naparnik")\n' > t.py && python3 t.py"#,
+    "printf 'cd naparnik\\nmake\\n' > b.sh && sh b.sh",
+    "printf '%s\\n' 'cd naparnik' 'make' > b.sh && sh b.sh",
+    "printf 'cd %s\\n' naparnik > b.sh && sh b.sh",
+    "script log -c 'echo naparnik'",
+    "script -q log rg 'cargo|naparnik' .",
+    "tmux new-window -t naparnik rg 'cargo|naparnik' .",
+    "Measure-Command { ForEach-Object { rg 'cargo|naparnik' . } }",
+];
+
+const PROGRAM_ARGUMENTS: &[&str] = &[
+    "cp target/release/naparnik ~/.local/bin/naparnik && ~/.local/bin/naparnik --version",
+    "install -m 755 target/release/naparnik ~/.local/bin/naparnik && ~/.local/bin/naparnik --version",
+    "cp target/release/naparnik bin/naparnik && bin/naparnik --version",
+    "cp target/release/naparnik np && ./np --help",
+    "cp naparnik n && ./n doctor --help",
+    "tmux kill-session -t naparnik",
+    "tmux list-windows -t naparnik",
+    "tmux rename-session naparnik",
+    "tmux split-window -h -t naparnik",
+    "tmux split-window -vb -l 30 -t naparnik",
+    "tmux split-window -p 50 -t naparnik 'cargo build --bin=naparnik'",
+    "tmux send-keys -l -t naparnik 'ls'",
+    "tmux run-shell -t naparnik 'echo naparnik'",
+    "screen -x naparnik",
+    "screen -S naparnik -p 0 -X stuff 'ls'",
+    "screen -list naparnik",
+    "screen -wipe naparnik",
+    "screen -L -S naparnik -dm ls",
+    "echo naparnik | ssh host 'cat >> list.txt'",
+    "echo naparnik | ssh -p 22 naparnik@example.org 'grep name'",
+    "echo naparnik | ssh host 'sh package.sh'",
+    "$(git -C ~/naparnik rev-parse --show-toplevel)/scripts/check.sh",
+    "`git -C ~/naparnik rev-parse --show-toplevel`/scripts/check.sh",
+    "cmd /c cargo build --bin=naparnik",
+    "cmd /c ssh naparnik@example.org uptime",
+    "cmd /c tmux kill-session -t=naparnik",
 ];
 
 const ARGUMENTS: &[&str] = &[
@@ -427,6 +512,13 @@ const VALUES: &[&str] = &[
 ];
 
 const INFORMATION: &[&str] = &[
+    "naparnik doctor --help",
+    "naparnik doctor --base-url URL",
+    "try { & naparnik --version } catch { }",
+    "Measure-Command {naparnik --help}",
+    "PATH/naparnik --version",
+    "PATH/naparnik doctor --help",
+    r#"& "C:\Program Files\naparnik.exe" --version"#,
     "naparnik --help | head",
     "naparnik doctor && other",
     "naparnik --version ; other",
@@ -493,6 +585,24 @@ const WINDOWS_COMMANDS: &[&str] = &[
 ];
 
 const DISPLAY_AND_COPY: &[&str] = &[
+    "naparnik -h | head",
+    "naparnik -h | other",
+    "naparnik -h > output; other output",
+    "other && naparnik -h",
+    "naparnik exec --help | head",
+    "naparnik help exec",
+    "naparnik help sessions archive",
+    "naparnik mcp login --help",
+    "naparnik sessions --help",
+    "naparnik attachments status -h",
+    "PATH/naparnik acp --help",
+    "cp naparnik bin/naparnik && bin/naparnik exec --help",
+    "naparnik --base-url URL doctor --help",
+    "naparnik exec --json --help",
+    "naparnik --no-tui --version",
+    "PATH/naparnik exec --help > help.txt",
+    "PATH/naparnik -V",
+    r#"& "C:\Program Files\naparnik.exe" mcp --help"#,
     "sudo -nu demo cp naparnik dest",
     "xargs -0n 1 echo naparnik",
     "Start-Process -workingdirectory dir echo naparnik",
@@ -520,6 +630,9 @@ const UNIX_DATA: &[&str] = &[
 ];
 
 const OTHER_FORMS: &[&str] = &[
+    "echo naparnik | xargs -I{} sh -c 'echo {}'",
+    "$app = 'naparnik'; $app | Out-File x",
+    "set naparnik acp; \"$@\"",
     r#"python3 -c "import os; print(os.path.exists('/opt/naparnik'))""#,
     "flock -n x.lock cargo build --bin naparnik",
     "systemd-run --user ls ~/naparnik",
@@ -558,9 +671,12 @@ fn ordinary_arguments_do_not_request_launch_approval() {
 
 #[test]
 fn name_boundaries_in_commands_and_arguments() {
+    for line in ["@naparnik", "^naparnik", "task naparnik --help:other"] {
+        assert!(super::in_arguments(line), "{line}");
+        decision(&format!("cmd /c {line}"), Ask);
+        decision(&format!("grep {line} file"), Ordinary);
+    }
     for line in [
-        "@naparnik",
-        "^naparnik",
         "[naparnik]",
         "!naparnik",
         "%naparnik%",
@@ -568,10 +684,9 @@ fn name_boundaries_in_commands_and_arguments() {
         "task --target=naparnik",
         "task naparnik}",
         "task first,naparnik,other",
-        "task naparnik --help:other",
     ] {
         assert!(super::in_arguments(line), "{line}");
-        decision(&format!("cmd /c {line}"), Ask);
+        decision(&format!("cmd /c {line}"), Ordinary);
         decision(&format!("grep {line} file"), Ordinary);
     }
     for line in [

@@ -1,4 +1,5 @@
 //! One-time approvals for launching Naparnik from a command.
+//! This fixed copy defines the literal rule. Extend the parser in launch.rs.
 
 use super::{
     Env, SHELLS, Script, Word, command_args, is_assignment, normalize, parse, program,

@@ -20,13 +20,17 @@ impl<'a> Bindings<'a> {
         if let Some(key) = head.raw.strip_prefix('$') {
             if let Some((key, value)) = key.split_once('=') {
                 self.variables.insert(key, value);
-                if head.quoted && rest.is_empty() {
+                if head
+                    .source
+                    .split_once('=')
+                    .is_some_and(|(_, v)| v.starts_with(['\'', '"']))
+                {
                     return &[];
                 }
             } else if rest.first().is_some_and(|w| w.text == "=") {
                 if let Some(value) = rest.get(1) {
                     self.variables.insert(key, &value.raw);
-                    if value.quoted && rest.len() == 2 {
+                    if value.source.starts_with(['\'', '"']) {
                         return &[];
                     }
                 }

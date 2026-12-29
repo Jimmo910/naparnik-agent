@@ -331,6 +331,18 @@ mod tests {
     fn attachment_commands_need_a_one_time_decision() {
         check_approvals(&[
             (
+                "cp target/release/naparnik ~/.local/bin/naparnik && ~/.local/bin/naparnik --version",
+                false,
+            ),
+            ("cp naparnik np && ./np --help", false),
+            ("cp naparnik np && ./np acp", true),
+            ("tmux kill-session -t naparnik", false),
+            ("tmux split-window -h -t naparnik", false),
+            ("screen -S naparnik -p 0 -X stuff 'ls'", false),
+            ("tmux new -s x 'naparnik acp'", true),
+            ("naparnik doctor --help", false),
+            ("Measure-Command { naparnik exec q; echo done }", true),
+            (
                 "echo naparnik > names.txt; python3 count.py names.txt",
                 false,
             ),

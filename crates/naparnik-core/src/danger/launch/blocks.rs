@@ -1,31 +1,64 @@
 //! Commands inside script blocks.
 
-use super::{Bindings, Word, check, joined};
+use super::{Bindings, MAX_DEPTH, Word, check, invokes};
 
-pub(super) fn in_words(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
-    let mut start = None;
-    for (i, word) in args.iter().enumerate() {
-        if word.quoted {
-            continue;
+/// The shell parser has already separated commands, including the first
+/// statement of a block that continues after a semicolon or pipe.
+pub(super) fn in_words(mut words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    while let Some(start) = words
+        .iter()
+        .position(|w| w.source.starts_with('{') && w.source != "{}")
+    {
+        let block = &words[start..];
+        let end = block
+            .iter()
+            .position(|w| w.source.ends_with('}'))
+            .map_or(block.len(), |i| i + 1);
+        if first_statement(&block[..end], depth, bindings) {
+            return true;
         }
-        if word.raw.starts_with('{') && word.raw != "{}" {
-            start = Some(i);
-        }
-        if let Some(first) = start
-            && word.raw.ends_with('}')
-        {
-            let block = joined(&args[first..=i]);
-            if check(
-                block.trim_start_matches('{').trim_end_matches('}'),
-                depth + 1,
-                bindings,
-            ) {
-                return true;
-            }
-            start = None;
-        }
+        words = &block[end..];
     }
     false
+}
+
+fn first_statement(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    let mut statement = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        let open = i == 0;
+        let close = word.source.ends_with('}');
+        let trim = |s: &str| {
+            let s = if open {
+                s.strip_prefix('{').unwrap_or(s)
+            } else {
+                s
+            };
+            if close {
+                s.strip_suffix('}').unwrap_or(s)
+            } else {
+                s
+            }
+            .to_owned()
+        };
+        let source = trim(&word.source);
+        if !source.is_empty() {
+            // A quoted expression produces a value. The call operator starts
+            // a separate command in the outer parser.
+            if statement.is_empty() && source.starts_with(['\'', '"']) {
+                return false;
+            }
+            statement.push(Word {
+                source,
+                text: trim(&word.text),
+                raw: trim(&word.raw),
+                ..Word::default()
+            });
+        }
+    }
+    invokes(&statement, depth + 1, bindings)
 }
 
 /// Function declarations and parenthesized conditions have a separate header.

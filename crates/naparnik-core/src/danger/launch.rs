@@ -10,6 +10,7 @@ mod blocks;
 mod data;
 mod documents;
 mod inputs;
+mod native;
 mod wrappers;
 
 use bindings::Bindings;
@@ -49,7 +50,7 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
     match parse(line, depth) {
         Ok(script) => {
             (written && !data::only(line, &script))
-                || wrappers::windows_command(line)
+                || native::windows_command(line, &script)
                 || launches(&script, bindings)
         }
         Err(_) => {
@@ -58,7 +59,9 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
             {
                 return answer;
             }
-            written || blocks::in_line(line, depth, bindings)
+            written
+                || blocks::in_line(line, depth, bindings)
+                || native::cmd_group(line, depth, bindings)
         }
     }
 }
@@ -108,7 +111,7 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
 fn direct(exe: &Word, raw: &str, name: &str, text: &str, bindings: &Bindings<'_>) -> bool {
     is_naparnik(name)
         || is_naparnik(text)
-        || ((!exe.subs.is_empty() || raw.contains("$(") || raw.contains('`')) && in_arguments(raw))
+        || (((raw.ends_with(')') && raw.contains("$(")) || raw.ends_with('`')) && in_arguments(raw))
         || is_naparnik(&normalize(&exe.raw))
         || bindings
             .embedded_program(&exe.raw)
@@ -122,7 +125,8 @@ fn command_options(args: &[Word]) -> bool {
 }
 
 fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
-    invocation(words, depth, bindings, false)
+    blocks::in_words(words, depth, bindings)
+        || invocation(words, depth, bindings, false)
         || (bindings.has_aliases() && invocation(words, depth, bindings, true))
 }
 
@@ -136,17 +140,17 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, raw, &name, &text, bindings) {
-            return needs_approval(args.iter().map(|w| w.raw.as_str()));
+            return needs_approval(args);
         }
         if raw != exe.raw && raw.contains(char::is_whitespace) {
-            let expanded = format!("{raw} {}", joined(args));
+            let expanded = format!("{raw} {}", spelling(args));
             return check(&expanded, depth + 1, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             if is_naparnik(&normalize(value)) {
-                return needs_approval(args.iter().map(|w| w.raw.as_str()));
+                return needs_approval(args);
             }
-            let expanded = format!("{value} {}", joined(args));
+            let expanded = format!("{value} {}", spelling(args));
             return check(&expanded, depth + 1, bindings);
         }
         if raw.starts_with('{') && raw.contains(',') && in_arguments(raw) {
@@ -157,9 +161,6 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         } else {
             &name
         };
-        if blocks::in_words(args, depth, bindings) {
-            return true;
-        }
         words = match name.as_str() {
             "env" if wrappers::windows_env(args) => return true,
             "." if cfg!(windows) => args,
@@ -229,6 +230,15 @@ fn launch_args(args: &[Word], bindings: &Bindings<'_>) -> bool {
         })
 }
 
+/// Keep word boundaries when a program receives a list of arguments.
+fn spelling(args: &[Word]) -> String {
+    args.iter()
+        .map(|w| w.source.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A program such as ssh builds a command string from the argument values.
 fn joined(args: &[Word]) -> String {
     args.iter()
         .map(|w| w.raw.as_str())
@@ -243,16 +253,18 @@ fn is_naparnik(name: &str) -> bool {
     )
 }
 
-fn needs_approval<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    !matches!(
-        (args.next(), args.next(), args.next()),
-        (
-            Some("--version" | "-V" | "--help" | "-h" | "doctor" | "help"),
-            None,
-            None
-        ) | (Some("doctor"), Some("--offline"), None)
-            | (Some("exec"), Some("--help" | "-h"), None)
-    )
+fn needs_approval(args: &[Word]) -> bool {
+    let mut values = Vec::new();
+    for word in args {
+        if word.source.ends_with('}') {
+            if let Some(value) = word.raw.strip_suffix('}').filter(|s| !s.is_empty()) {
+                values.push(value);
+            }
+            break;
+        }
+        values.push(word.raw.as_str());
+    }
+    !data::information(&values)
 }
 
 fn in_arguments(line: &str) -> bool {

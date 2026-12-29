@@ -240,7 +240,8 @@ type Parsed<T> = Result<T, Uncertain>;
 /// One word: the text as the shell passes it, and the substitutions inside it.
 #[derive(Debug, Default)]
 struct Word {
-    quoted: bool,
+    /// Original spelling, including quotes around values and block delimiters.
+    source: String,
     /// Quotes removed, backslash escapes applied (POSIX).
     text: String,
     /// Quotes removed, backslashes kept (a Windows path: `C:\tools\rm.exe`).
@@ -434,6 +435,7 @@ impl Parser<'_> {
 
     fn word(&mut self, depth: usize) -> Parsed<Word> {
         let mut word = Word::default();
+        let start = self.pos;
         while let Some(c) = self.peek() {
             match c {
                 c if ends_word(c) => break,
@@ -452,7 +454,6 @@ impl Parser<'_> {
                     }
                 },
                 '\'' => {
-                    word.quoted = true;
                     let start = self.pos + 1;
                     let len = self
                         .chars
@@ -465,7 +466,6 @@ impl Parser<'_> {
                     self.pos = start + len + 1;
                 }
                 '"' => {
-                    word.quoted = true;
                     self.pos += 1;
                     self.double_quoted(&mut word, depth)?;
                 }
@@ -478,6 +478,7 @@ impl Parser<'_> {
                 }
             }
         }
+        word.source = self.chars[start..self.pos].iter().collect();
         Ok(word)
     }
 
