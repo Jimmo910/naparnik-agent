@@ -156,6 +156,7 @@ struct Memory {
     warned_of_two: bool,
 }
 
+#[derive(Debug)]
 struct Cached {
     source: PathBuf,
     stamp: (u64, Option<SystemTime>),
