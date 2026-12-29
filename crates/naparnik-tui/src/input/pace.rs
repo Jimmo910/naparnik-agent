@@ -30,6 +30,11 @@ impl Pace {
         self.clear_tail();
     }
 
+    pub(crate) fn paste_comment(&mut self, text: &str) {
+        self.after_paste(None);
+        self.inserted += text.chars().count();
+    }
+
     /// An edit can remove the final pair while the same burst is still arriving.
     pub(crate) fn clear_tail(&mut self) {
         self.fast_tail = false;

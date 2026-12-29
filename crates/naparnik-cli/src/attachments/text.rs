@@ -51,6 +51,8 @@ pub(crate) fn confirm(question: &str, code: &str) -> String {
 }
 
 pub(crate) const SEND_PATH: &str = "/text";
+pub(crate) const PATH_ANSWER_RETRY: &str =
+    "Ответ не принят. Чтобы указать другой путь, нажмите Enter и введите путь заново.";
 
 pub(crate) fn path_choice(question: &str, code: Option<&str>) -> String {
     let select = match code {

@@ -154,6 +154,20 @@ fn a_line_break_after_text_keeps_the_trust_question_open() {
 }
 
 #[test]
+fn a_lost_character_and_its_line_ending_keep_trust_open() {
+    let mut ui = Ui::new(60, 20);
+    ui.ask("Доверять настройкам?", None);
+    assert!(ui.key(KeyCode::Down).is_empty());
+    assert!(ui.app.handle(AppInput::LostKey(ui.at)).is_empty());
+    ui.at += Duration::from_millis(80);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(ui.app.handle(AppInput::Key(enter, ui.at)).is_empty());
+    ui.at += Duration::from_secs(1);
+    assert!(ui.app.handle(AppInput::Tick(ui.at)).is_empty());
+    assert!(ui.sees("Доверять настройкам?"));
+}
+
+#[test]
 fn tabs_and_repeated_line_breaks_in_text_leave_trust_open() {
     for gap in [40, 199] {
         for middle in [KeyCode::Enter, KeyCode::Tab] {

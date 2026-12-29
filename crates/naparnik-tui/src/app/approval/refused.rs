@@ -109,6 +109,13 @@ impl CommentPace {
 }
 
 impl ApprovalPrompt {
+    pub(in crate::app) fn continue_comment(&mut self) {
+        if let Some(comment) = &mut self.comment {
+            comment.push('\n');
+            self.comment_pace.pace.require_confirmation();
+        }
+    }
+
     /// The same field holds a comment, a plan revision or a free-text answer.
     /// Return true when this key only shows the hint or adds a line break.
     pub(in crate::app) fn guard_comment(
@@ -178,8 +185,9 @@ impl ApprovalPrompt {
                 self.comment_pace = CommentPace::default();
             }
             self.comment_pace.hint = Hint::Typing;
-            self.comment_pace.pace.after_paste(None);
-            comment.push_str(&clean(pasted));
+            let text = clean(pasted);
+            self.comment_pace.pace.paste_comment(&text);
+            comment.push_str(&text);
         } else {
             self.refuse_text();
         }

@@ -216,11 +216,11 @@ fn typing_during_a_turn_does_not_erase_the_response() {
     }
     d.during_turn(KeyCode::Char('界'));
     d.during_turn(KeyCode::Backspace);
-    assert_eq!(d.echo, b"\x08 \x08\x08 \x08");
+    assert_eq!(d.echo, b"\r\n\r\x1b[Jab");
     d.during_turn(KeyCode::Backspace);
     assert_eq!(d.echo, b"\x08 \x08");
     d.during_turn(KeyCode::Left);
-    assert!(d.echo.starts_with(b"\r\n"));
+    assert_eq!(d.echo, b"\r\x1b[Ja\r");
     for key in [KeyCode::Char('x'), KeyCode::Left, KeyCode::Right] {
         d.during_turn(key);
         assert!(!d.echo.contains(&b'\n'));
@@ -230,6 +230,69 @@ fn typing_during_a_turn_does_not_erase_the_response() {
     d.during_turn(KeyCode::Backspace);
     assert!(d.echo.starts_with(b"\r\n"));
     assert_eq!(d.editor.text.text(), "a");
+}
+
+#[test]
+fn a_reply_resumes_below_the_visible_draft_once() {
+    for (size, expected) in [
+        ((20, 5), "\r\n"),
+        ((4, 5), "\x1b[2B\r\n"),
+        ((4, 2), "\x1b[1B\r\n"),
+    ] {
+        let mut d = Dialogue::default();
+        d.editor.screen.resize(size);
+        for c in "hello world".chars() {
+            d.during_turn(KeyCode::Char(c));
+        }
+        d.during_turn(KeyCode::Home);
+        let mut prompt = Prompt::default();
+        prompt.record(&d.editor.screen);
+        let mut bytes = Vec::new();
+        assert_eq!(prompt.write_output(&mut bytes, b"ok").unwrap(), 2);
+        assert_eq!(prompt.write_output(&mut bytes, b".").unwrap(), 1);
+        assert_eq!(bytes, format!("{expected}ok.").as_bytes());
+        assert_eq!(d.editor.text.cursor(), 0);
+        assert_eq!(d.editor.text.text(), "hello world");
+        d.editor.screen.reset();
+        d.during_turn(KeyCode::End);
+        prompt.record(&d.editor.screen);
+        assert_eq!(prompt.write_output(&mut bytes, b"!").unwrap(), 1);
+        assert_eq!(bytes, format!("{expected}ok.!").as_bytes());
+    }
+}
+
+#[test]
+fn keys_at_the_editing_boundary_leave_the_echo_alone() {
+    for (prompt, dumb) in [("", false), ("> ", true)] {
+        let mut d = Dialogue::default();
+        d.editor.screen.dumb = dumb;
+        for code in [
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+        ] {
+            d.press(KeyEvent::new(code, KeyModifiers::NONE), prompt);
+            assert!(d.echo.is_empty(), "{code:?}");
+        }
+        for c in ['w', 'u'] {
+            d.press(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+                prompt,
+            );
+            assert!(d.echo.is_empty());
+        }
+        d.press(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            prompt,
+        );
+        for code in [KeyCode::Delete, KeyCode::End, KeyCode::Right] {
+            d.press(KeyEvent::new(code, KeyModifiers::NONE), prompt);
+            assert!(d.echo.is_empty(), "{code:?}");
+        }
+    }
 }
 
 #[test]

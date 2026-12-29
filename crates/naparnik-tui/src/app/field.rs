@@ -118,21 +118,27 @@ impl App {
         burst
     }
 
+    pub(super) fn lost_key(&mut self, at: Instant, fx: &mut Vec<AppEffect>) {
+        self.continue_dialog_text();
+        self.key_read(at, fx);
+        self.paste_guard.dialog_char = Some(char::REPLACEMENT_CHARACTER);
+        self.paste_guard.dialog_text = true;
+    }
+
     /// More text belongs to the same input. Check before a key can release a waiting answer.
     fn pending_text(&mut self, key: KeyEvent) -> bool {
         let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let printable = matches!(key.code, KeyCode::Char(c) if !c.is_control())
             && (!key.modifiers.intersects(chord) || key.modifiers.contains(chord));
-        if !printable && !line_break(key) {
-            return false;
-        }
+        (printable || line_break(key)) && self.continue_dialog_text()
+    }
+
+    fn continue_dialog_text(&mut self) -> bool {
         if let Some(approval) = &mut self.approval
             && let Some((_, code, _)) = approval.pending.take()
         {
-            if code == KeyCode::Enter
-                && let Some(comment) = &mut approval.comment
-            {
-                comment.push('\n');
+            if code == KeyCode::Enter {
+                approval.continue_comment();
             }
             self.held = None;
             return true;
@@ -148,11 +154,13 @@ impl App {
                 || self.trust.is_some()
                 || self.rewind.is_open()
                 || self.files.asking()
+                || self.themes.is_some()
+                || self.config.is_some()
                 || self.resume.as_ref().is_some_and(|list| list.deleting))
     }
 
     fn continue_draft(&mut self, key: KeyEvent, pass: PassContext) {
-        if self.dialog_open() {
+        if self.dialog_open() || self.input.cursor() != self.input.text().len() {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -165,8 +173,10 @@ impl App {
         if !text {
             return;
         }
-        if self.files.checking_enter() && self.input.pace().came_fast() {
-            self.input.continue_lines(1);
+        if let Some(count) = self.files.pending_breaks()
+            && self.input.pace().came_fast()
+        {
+            self.input.continue_lines(count);
         } else if let Some(retry) = &self.paste_guard.retry
             && retry.breaks > 0
             && retry.line == self.input.expanded_text()
@@ -324,18 +334,23 @@ impl App {
         } else {
             text::MESSAGE_RETRY
         };
-        self.confirm_line(line, at, hint, false, fx)
+        self.confirm_line(line, at, hint, None, fx)
     }
 
-    /// A file check remembers the original separator, independently of retries.
+    /// A file check remembers the original separators, independently of retries.
     pub(super) fn confirm_input(
         &mut self,
         line: String,
-        at: Instant,
+        (at, count): (Instant, usize),
         hint: &str,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
-        self.confirm_line(line, at, hint, true, fx)
+        let breaks = if self.input.pace().came_fast() {
+            count
+        } else {
+            0
+        };
+        self.confirm_line(line, at, hint, Some(breaks), fx)
     }
 
     fn confirm_line(
@@ -343,7 +358,7 @@ impl App {
         line: String,
         at: Instant,
         hint: &str,
-        path: bool,
+        path_breaks: Option<usize>,
         fx: &mut Vec<AppEffect>,
     ) -> bool {
         if let Some(retry) = &mut self.paste_guard.retry
@@ -361,8 +376,8 @@ impl App {
         self.paste_guard.retry = Some(Retry {
             line,
             shown: at,
-            breaks: usize::from(!path || self.input.pace().came_fast()),
-            path,
+            breaks: path_breaks.unwrap_or(1),
+            path: path_breaks.is_some(),
         });
         self.paste_guard.drawing_hint = true;
         self.note(hint, self.theme.warning(), fx);

@@ -162,6 +162,7 @@ async fn check_line_path(
 enum PathAnswer {
     Attach(FileCommand),
     Text(String),
+    Retry,
     Cancel,
 }
 
@@ -178,6 +179,9 @@ impl PathOffer {
             (_, Some(text::SEND_PATH)) => PathAnswer::Text(input.to_owned()),
             (Self::File(_), Some(answer)) if answer == code => {
                 PathAnswer::Attach(FileCommand::attach(input))
+            }
+            (Self::TextOnly(_), Some(answer)) if !answer.is_empty() && answer != "\x1b" => {
+                PathAnswer::Retry
             }
             _ => PathAnswer::Cancel,
         }
@@ -316,6 +320,7 @@ impl Repl {
             let read = prompts.term.ask(&prompt).await?;
             match offer.answer(input, prompts.line(read).as_deref(), code) {
                 PathAnswer::Text(message) => return self.send_message(message).await,
+                PathAnswer::Retry => eprintln!("{}", text::PATH_ANSWER_RETRY),
                 PathAnswer::Attach(file) => {
                     if self.apply_file_command(file).await? || self.eof {
                         return Ok(());
@@ -518,10 +523,16 @@ mod tests {
                 let prompt = choice.prompt("1234");
                 assert!(prompt.contains(reason) && prompt.contains("/attach"));
                 assert!(prompt.contains("/text") && !prompt.contains("1234"));
-                for answer in [None, Some(""), Some("1234"), Some("yes")] {
+                for answer in [None, Some(""), Some("\x1b")] {
                     assert!(matches!(
                         choice.answer(path, answer, "1234"),
                         PathAnswer::Cancel
+                    ));
+                }
+                for answer in ["~/docs/other.pdf", "1234", "yes"] {
+                    assert!(matches!(
+                        choice.answer(path, Some(answer), "1234"),
+                        PathAnswer::Retry
                     ));
                 }
                 assert!(matches!(

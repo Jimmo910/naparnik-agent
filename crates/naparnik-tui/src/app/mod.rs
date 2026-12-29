@@ -365,7 +365,7 @@ impl App {
             AppInput::Key(key, at) if key.kind == KeyEventKind::Press => {
                 self.key_pressed(key, at, pass, &mut fx);
             }
-            AppInput::LostKey(at) if self.dialog_open() => _ = self.key_read(at, &mut fx),
+            AppInput::LostKey(at) if self.dialog_open() => self.lost_key(at, &mut fx),
             AppInput::Key(..) | AppInput::LostKey(_) => {}
             AppInput::Paste(text) => self.marked_paste(&text, pass.text_at, &mut fx),
             AppInput::PasteFailed(problem) => self.paste_failed(problem, &mut fx),

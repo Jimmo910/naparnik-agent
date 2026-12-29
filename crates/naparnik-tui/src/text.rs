@@ -237,7 +237,7 @@ pub(crate) const APPROVAL_COMMENT_KEYS: &str =
 /// Under a question while text was pasted or typed in a burst.
 pub(crate) const TEXT_REFUSED: &str = "Открыт вопрос, текст не принят: сначала ответьте";
 pub(crate) const COMMENT_WAIT: &str = "Сделайте паузу и нажмите Enter";
-pub(crate) const COMMENT_RETRY: &str = "Проверьте текст и после паузы нажмите Enter ещё раз";
+pub(crate) const COMMENT_RETRY: &str = "Проверьте текст. После паузы нажмите Enter";
 
 /// Where the window of a plan that does not fit is.
 pub(crate) fn asked_scroll(first: usize, last: usize, total: usize) -> String {

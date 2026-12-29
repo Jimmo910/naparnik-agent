@@ -129,6 +129,40 @@ fn assert_comment(tui: &mut App, at: Instant, text: &str) {
 }
 
 #[test]
+fn a_marked_comment_with_a_typed_suffix_takes_one_separate_enter() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+    assert!(tui.handle(AppInput::Paste("draft".into())).is_empty());
+    for c in ['a', 'b'] {
+        send(&mut tui, at, KeyCode::Char(c));
+    }
+    send(&mut tui, at + ANSWER_DELAY, KeyCode::Enter);
+    assert_comment(&mut tui, at + ANSWER_DELAY, "draftab");
+}
+
+#[test]
+fn a_continued_comment_is_reviewed_with_its_restored_line_break() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Tab) + LATE;
+    send(&mut tui, at, KeyCode::Char('a'));
+    let enter = at + ANSWER_DELAY;
+    send(&mut tui, enter, KeyCode::Enter);
+    send(&mut tui, enter + EARLY, KeyCode::Char('b'));
+    let review = enter + EARLY + ANSWER_DELAY;
+    send(&mut tui, review, KeyCode::Enter);
+    assert!(tui.handle(AppInput::Tick(review + ANSWER_GAP)).is_empty());
+    assert_eq!(
+        tui.approval.as_ref().unwrap().comment.as_deref(),
+        Some("a\nb")
+    );
+    assert!(draw_screen(&tui).contains(crate::text::COMMENT_RETRY));
+    send(&mut tui, review + ANSWER_DELAY, KeyCode::Enter);
+    assert_comment(&mut tui, review + ANSWER_DELAY, "a b");
+}
+
+#[test]
 fn repeated_line_breaks_leave_a_typed_comment_ready_to_send() {
     let mut tui = app();
     parent(&mut tui);
@@ -273,6 +307,17 @@ fn an_arrow_or_a_separate_navigation_letter_selects_for_enter() {
             })]
         );
     }
+}
+
+#[test]
+fn a_lost_character_and_its_line_ending_show_the_text_notice() {
+    let mut tui = app();
+    parent(&mut tui);
+    let at = press(&mut tui, Instant::now(), KeyCode::Down) + LATE;
+    assert!(tui.handle(AppInput::LostKey(at)).is_empty());
+    send(&mut tui, at + TYPING, KeyCode::Enter);
+    assert!(tui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+    assert!(draw_screen(&tui).contains(crate::text::TEXT_REFUSED));
 }
 
 #[test]

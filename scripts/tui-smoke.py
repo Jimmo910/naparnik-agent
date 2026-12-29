@@ -842,6 +842,14 @@ def line_missing(cfg):
         tui.wait_for("Файл не найден", 5)
         tui.wait_for("/attach", 5)
         check("Чтобы прикрепить файл, наберите" not in tui.text(), "expected only the text choice")
+        tui.pump(0.8)
+        for ch in "~/next.png":
+            tui.keys(ch.encode())
+            tui.pump(0.08)
+        tui.enter(SUBMIT_GAP)
+        tui.wait_for("Ответ не принят", 5)
+        check(tui.wait_until(lambda: tui.text().count("Файл не найден") == 2, 5),
+              "expected another choice for the original path")
         return send_path_text(tui)
     finally:
         if tui.status is None:

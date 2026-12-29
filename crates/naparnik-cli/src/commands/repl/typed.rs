@@ -53,7 +53,7 @@ pub(super) enum Typed {
 
 /// A renderer write ends the editor's use of the current row. The reader holds
 /// the other side of the prompt watch only while echoing a batch of keys.
-pub(super) struct Output<W>(W, Option<watch::Sender<String>>);
+pub(super) struct Output<W>(W, Option<watch::Sender<line::Prompt>>);
 
 impl<W: io::Write> io::Write for Output<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -64,8 +64,8 @@ impl<W: io::Write> io::Write for Output<W> {
             return self.0.write(buf);
         };
         let mut written = Ok(0);
-        prompt.send_modify(|_| {
-            written = self.0.write(buf).and_then(|n| self.0.flush().map(|()| n));
+        prompt.send_modify(|state| {
+            written = state.write_output(&mut self.0, buf);
         });
         written
     }
@@ -81,7 +81,7 @@ pub(super) type LineRenderer = crate::render::Renderer<Output<io::Stdout>, Outpu
 pub(super) struct Lines {
     rx: UnboundedReceiver<io::Result<Submission>>,
     /// Only a live terminal reader needs a prompt for redisplaying the draft.
-    prompt: Option<watch::Sender<String>>,
+    prompt: Option<watch::Sender<line::Prompt>>,
     pasted: bool,
     failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
@@ -125,7 +125,7 @@ impl Lines {
         // On Windows check before the thread starts reading the pipe.
         let mut lines = Self::new(rx, io::stdin().is_terminal());
         if lines.drop_typeahead {
-            let (prompt, prompts) = watch::channel(String::new());
+            let (prompt, prompts) = watch::channel(line::Prompt::default());
             Self::interactive(tx, interrupts, prompts)?;
             lines.prompt = Some(prompt);
         } else {
@@ -137,7 +137,7 @@ impl Lines {
     fn interactive(
         tx: UnboundedSender<io::Result<Submission>>,
         interrupts: &mut crate::signals::Interrupts,
-        prompts: watch::Receiver<String>,
+        prompts: watch::Receiver<line::Prompt>,
     ) -> io::Result<()> {
         let mode = line::Mode::start()?;
         // Keep the renderer's usual line endings where stty is available.
@@ -165,7 +165,7 @@ impl Lines {
 
     pub(super) fn set_prompt(&self, prompt: &str) {
         if let Some(current) = &self.prompt {
-            current.send_replace(prompt.to_owned());
+            current.send_replace(prompt.into());
         }
     }
 
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn only_rendered_text_invalidates_the_editing_row() -> io::Result<()> {
-        let (tx, mut rx) = watch::channel(String::new());
+        let (tx, mut rx) = watch::channel(line::Prompt::default());
         let mut out = Output(Vec::new(), Some(tx));
         io::Write::flush(&mut out)?;
         assert!(!rx.has_changed().unwrap());
