@@ -368,8 +368,9 @@ fn line_feeds_at_a_question_a_message_and_a_command() {
 #[test]
 #[ignore = "CI only, needs python3 with pyte"]
 fn editing_suspending_and_sending_a_path_as_text() {
+    // A Cyrillic filename keeps the automatic reply-language note out of the message.
     check_line_message("line-edit", |sb| {
-        sb.project().join("sample.png").display().to_string()
+        sb.project().join("пример.png").display().to_string()
     });
 }
 

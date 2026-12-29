@@ -827,12 +827,12 @@ def line_edit(cfg):
         tui.enter(SUBMIT_GAP)
         tui.wait_for("Файл не найден", 5)
         tui.wait_for("/attach", 5)
-        path = os.path.join(cfg["cwd"], "sample.png")
+        path = os.path.join(cfg["cwd"], "пример.png")
         with open(path, "wb") as f:
             f.write(b"sample")
         tui.keys(b"\x1b[200~" + path.encode() + b"\x1b[201~")
         tui.enter(SUBMIT_GAP)
-        tui.wait_for("Прикрепить файл sample.png к\nвопросу?", 5)
+        tui.wait_for("Прикрепить файл пример.png к\nвопросу?", 5)
         tui.wait_for("Отправить путь как текст", 5)
         tui.pump(0.8)
         for ch in "/text":
