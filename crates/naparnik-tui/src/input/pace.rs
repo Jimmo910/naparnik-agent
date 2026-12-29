@@ -24,9 +24,14 @@ impl Pace {
         self.run = 0;
     }
 
-    pub(crate) fn after_edit(&mut self, at: Option<Instant>) {
+    pub(crate) fn after_paste(&mut self, at: Option<Instant>) {
         self.last = at;
         self.run = 0;
+        self.clear_tail();
+    }
+
+    /// An edit can remove the final pair while the same burst is still arriving.
+    pub(crate) fn clear_tail(&mut self) {
         self.fast_tail = false;
     }
 

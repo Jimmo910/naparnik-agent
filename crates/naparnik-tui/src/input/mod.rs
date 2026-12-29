@@ -300,7 +300,7 @@ impl InputState {
 
     /// Inserts pasted text at the cursor. A paste never sends, whatever it contains.
     pub fn paste(&mut self, text: &str) {
-        self.editor.pace.after_edit(None);
+        self.editor.pace.after_paste(None);
         self.direct_path = false;
         if self.search.is_some() {
             return self.extend_query(text);

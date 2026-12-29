@@ -196,6 +196,31 @@ fn cursor_keys_keep_a_short_pair_and_deletion_keeps_a_long_burst() {
 }
 
 #[test]
+fn a_line_break_stays_with_a_burst_across_backspace() {
+    let mut ui = app();
+    let mut editor = Editor::default();
+    let at = Instant::now();
+    let gap = Duration::from_millis(20);
+    let draft = || pass(at, keys("draft!"));
+    assert!(apply(&mut ui, draft()).is_empty());
+    assert!(line_input(&mut editor, draft()).is_none());
+    let edit = || pass(at + gap, [key(KeyCode::Backspace)]);
+    assert!(apply(&mut ui, edit()).is_empty());
+    assert!(line_input(&mut editor, edit()).is_none());
+    let end = || pass(at + gap * 2, keys("\n"));
+    assert!(apply(&mut ui, end()).is_empty());
+    assert_eq!(ui.input.text(), "draft\n");
+    assert!(line_input(&mut editor, end()).is_none());
+    let later = at + crate::app::ANSWER_DELAY;
+    assert!(line_input(&mut editor, pass(later, keys("\n"))).is_none());
+    let submit = line_input(
+        &mut editor,
+        pass(later + crate::app::ANSWER_DELAY, keys("\n")),
+    );
+    assert!(matches!(submit, Some(Input::Submit(s)) if s.text == "draft\n" && s.pasted));
+}
+
+#[test]
 fn navigation_clears_separators_but_keeps_the_line_for_review() {
     let mut editor = Editor::default();
     let mut at = Instant::now();

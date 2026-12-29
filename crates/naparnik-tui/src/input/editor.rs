@@ -242,7 +242,7 @@ impl Editor {
     fn splice(&mut self, mut start: usize, mut end: usize, with: &str) {
         self.pace.kept_path = None;
         if start < end {
-            self.pace.after_edit(None);
+            self.pace.clear_tail();
         }
         self.cache.invalidate();
         for fold in &self.folds {

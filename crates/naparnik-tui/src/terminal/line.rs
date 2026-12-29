@@ -72,7 +72,7 @@ impl Editor {
                 self.marked = true;
                 self.hint = None;
                 self.breaks = 0;
-                self.pace.after_edit(pass.text_at);
+                self.pace.after_paste(pass.text_at);
                 let clean = crate::input::clean(&value);
                 self.text.push_str(&clean);
                 write!(out, "{}", clean.replace('\n', "\r\n"))?;
@@ -114,8 +114,11 @@ impl Editor {
                 writeln!(out, "\r")?;
             }
             KeyCode::Backspace => {
-                self.pace.after_edit(None);
+                if !self.pace.continuing(at) {
+                    self.pace.break_run();
+                }
                 if self.text.pop().is_some() {
+                    self.pace.clear_tail();
                     write!(out, "\x08 \x08")?;
                 }
                 if self.text.is_empty() {
