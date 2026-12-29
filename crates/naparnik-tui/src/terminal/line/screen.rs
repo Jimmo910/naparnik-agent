@@ -79,7 +79,7 @@ impl Screen {
             if index != 0 {
                 write!(out, "\r\n")?;
             }
-            out.write_all(text[part.start..part.end].as_bytes())?;
+            out.write_all(&text.as_bytes()[part.start..part.end])?;
         }
         self.cursor_row = (row - first) as u16;
         if !field.at_end() {
