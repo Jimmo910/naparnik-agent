@@ -256,7 +256,7 @@ fn set_env(command: &mut Command, start: &Start<'_>) {
 /// Its stderr is read from then on.
 pub(crate) fn spawn(
     start: &Start<'_>,
-    mark: crate::MarkCommand,
+    mark: &crate::SessionMarker,
 ) -> std::io::Result<(
     ChildGuard,
     tokio::process::ChildStdout,
@@ -400,7 +400,7 @@ mod tests {
             tools_deny: Vec::new(),
         };
         let context = StartContext {
-            mark: || Box::new(()),
+            mark: Box::new(|| Box::new(())),
             project_root: PathBuf::from("."),
             env: Arc::new(HashMap::<String, String>::new()),
             trusted_files: FilePins::new(),

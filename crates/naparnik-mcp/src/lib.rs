@@ -84,6 +84,8 @@ const MAX_NAMES_CHARS: usize = 300;
 /// The host marks each local command until its child guard is dropped.
 pub type MarkCommand = fn() -> Box<dyn Send + Sync>;
 
+type SessionMarker = dyn Fn() -> Box<dyn Send + Sync> + Send + Sync;
+
 /// What starting the servers needs besides their settings.
 pub struct McpStartOptions {
     /// Relative `cwd` of a server is resolved against it; the default `cwd` of a child.
@@ -280,7 +282,7 @@ impl McpManager {
         servers: &McpServers,
         options: McpStartOptions,
         sign_ins: Option<PathBuf>,
-        mark: MarkCommand,
+        mark: impl Fn() -> Box<dyn Send + Sync> + Send + Sync + 'static,
     ) -> Self {
         let sandbox = Arc::clone(&options.sandbox);
         let watch = sandbox
@@ -298,7 +300,7 @@ impl McpManager {
             records,
             &tools,
             &changes,
-            mark,
+            Box::new(mark),
         );
         // Under a name no server has: it belongs to them all.
         tools.replace("", vec![Arc::new(ResourceTool::new(servers.clone()))]);
@@ -462,7 +464,7 @@ fn not_started(
     records: Option<Records>,
     tools: &SharedTools,
     changes: &watch::Sender<()>,
-    mark: MarkCommand,
+    mark: Box<SessionMarker>,
 ) -> Vec<Arc<Server>> {
     let held: Vec<_> = servers.values().map(|s| held_back(s, &options)).collect();
     let context = Arc::new(StartContext {

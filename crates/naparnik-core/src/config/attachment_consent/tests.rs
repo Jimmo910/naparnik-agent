@@ -217,6 +217,53 @@ fn withdrawal_leaves_a_symbolic_link_and_its_target_alone() {
 }
 
 #[test]
+fn withdrawal_with_the_primary_lock_removes_the_saved_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("test-only").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    let recovery = dirs.config.join(RECOVERY);
+    let held = lock_file(&recovery, RECOVERY).unwrap();
+    assert_eq!(consent.withdraw(), Err(ConsentError::WithdrawalLocked));
+    drop(held);
+    fs::rename(&recovery, root.path().join("previous")).unwrap();
+    fs::create_dir(&recovery).unwrap();
+    assert!(consent.advance_question().answer(Choice::Allow).is_err());
+    consent.withdraw().unwrap();
+    fs::rename(&recovery, root.path().join("other")).unwrap();
+    let fresh = consent_for(&dirs, "https://example.org", &key);
+    assert!(!fresh.is_granted().unwrap());
+}
+
+#[test]
+fn updates_share_the_withdrawal_lock_across_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let first = consent_for(&dirs, "https://example.org", &key);
+    let second = consent_for(&dirs, "https://example.com", &key);
+    first.advance_question().answer(Choice::Allow).unwrap();
+    let path = dirs.config.join(LOCK);
+    fs::rename(&path, root.path().join("original")).unwrap();
+    fs::create_dir(&path).unwrap();
+    let withdrawal = update_lock(&dirs.config, false).unwrap();
+    fs::rename(&path, root.path().join("other")).unwrap();
+    let error = first.is_granted().unwrap_err();
+    assert_eq!(error, ConsentError::WithdrawalLocked);
+    assert!(error.to_string().contains(RECOVERY));
+    assert_eq!(
+        second.advance_question().answer(Choice::Allow),
+        Err(ConsentError::WithdrawalLocked)
+    );
+    drop(withdrawal);
+    first.withdraw().unwrap();
+    second.advance_question().answer(Choice::Allow).unwrap();
+    assert!(!first.is_granted().unwrap());
+    assert!(second.is_granted().unwrap());
+}
+
+#[test]
 fn an_unavailable_lock_suspends_saved_consent() {
     let root = tempfile::tempdir().unwrap();
     let dirs = Dirs::from_bases(root.path(), root.path());

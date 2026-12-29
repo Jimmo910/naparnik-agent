@@ -51,7 +51,7 @@ pub const MAX_RESTARTS: usize = 3;
 
 /// What every server of a session shares.
 pub(crate) struct StartContext {
-    pub(crate) mark: crate::MarkCommand,
+    pub(crate) mark: Box<crate::SessionMarker>,
     pub(crate) project_root: PathBuf,
     pub(crate) env: Arc<dyn EnvSource + Send + Sync>,
     pub(crate) proxy: Arc<ProxyChoice>,
@@ -586,8 +586,9 @@ impl Server {
                     launch::command_to_start(command, args, &expanded, &cwd, sandbox).await?;
                 // Last: preparing the sandbox walks the project, which takes seconds in a big one.
                 launch::check_files(self, &self.context)?;
-                let (child, stdout, stdin, stderr) = launch::spawn(&start, self.context.mark)
-                    .map_err(|e| format!("{} {command}: {e}", text::SPAWN_FAILED))?;
+                let (child, stdout, stdin, stderr) =
+                    launch::spawn(&start, self.context.mark.as_ref())
+                        .map_err(|e| format!("{} {command}: {e}", text::SPAWN_FAILED))?;
                 *self.stderr_slot() = Some(stderr);
                 *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = child.child.id();
                 // From here `kill_now` reaches the child; if the start fails or times out, the
@@ -632,7 +633,7 @@ mod tests {
 
     fn context(env: &HashMap<String, String>) -> Arc<StartContext> {
         Arc::new(StartContext {
-            mark: || Box::new(()),
+            mark: Box::new(|| Box::new(())),
             project_root: PathBuf::from("."),
             env: Arc::new(env.clone()),
             trusted_files: FilePins::new(),

@@ -78,13 +78,8 @@ fn main() -> ExitCode {
     // closed by now) are closed before anything can pass them on to a child (`fds`).
     fds::close_inherited();
     cli.child_command = ancestry::child_command();
-    if let Some(error) = naparnik_tools::command::Activity::start().error() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "{}: {} ({error})",
-            text::WARNING,
-            text::COMMAND_MARKER
-        );
+    if naparnik_tools::command::Activity::start().error().is_some() {
+        ancestry::report(&cli.marker_warning);
     }
     cli.proxy = std::sync::Arc::new(proxy::choose(&cli));
     let renewals = cli.renewals.clone();

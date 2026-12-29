@@ -94,9 +94,8 @@ pub(super) fn sandbox_for(
         if let Some(first) = dirs.copied_from(original) {
             session::close_original(&mut policy, &first, &[]);
         }
-        Arc::new(naparnik_tools::command::command_sandbox(
-            settings.mode,
-            policy,
-        ))
+        let mut sandbox = naparnik_tools::command::command_sandbox(settings.mode, policy);
+        sandbox.marker_warning = Arc::clone(&session.marker_warning);
+        Arc::new(sandbox)
     })
 }

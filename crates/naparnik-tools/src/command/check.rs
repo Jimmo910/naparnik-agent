@@ -65,6 +65,7 @@ pub(crate) async fn execute(
         launcher_env: launch.launcher_env(),
         session_dir: launch.session_dir(),
         job: None,
+        context: Some(ctx),
         #[cfg(windows)]
         watch: None,
         streams,
