@@ -22,12 +22,15 @@ pub(crate) fn check_finished(head: &str) -> String {
 pub(crate) const CHECK_SPAWN_FAILED: &str = "exit code: нет - не удалось запустить проверку";
 
 pub(crate) fn command_marker() -> String {
-    let message = "Напарник не смог поставить или проверить метку процесса.";
+    let message = "Напарник не смог поставить или проверить метку процесса. \
+        Дочерним командам нельзя загружать вложения. Напарник распознаёт их по метке в окружении. \
+        Если вы не прикрепляете файлы, ничего делать не нужно. \
+        Если прикрепляете, включите песочницу и проверяйте запросы на запуск команд.";
     #[cfg(target_os = "macos")]
     {
         let uid = rustix::process::geteuid().as_raw();
         format!(
-            "{message} Проверьте, что каталог /private/var/tmp/naparnik-{uid} \
+            "{message} Для работы с вложениями также проверьте, что каталог /private/var/tmp/naparnik-{uid} \
              принадлежит вам и права на него есть только у вас (0700)."
         )
     }

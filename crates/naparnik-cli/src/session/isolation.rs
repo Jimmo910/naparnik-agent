@@ -17,6 +17,7 @@ pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     protected.extend(naparnik_tools::command::Activity::directory());
     if let Ok((target, staging)) = key_file_paths(&key) {
+        protected.push(target.with_added_extension("naparnik-lock"));
         if target != key {
             protected.push(target);
         }
@@ -156,6 +157,90 @@ mod tests {
     use naparnik_core::protocol::Risk;
     use naparnik_core::refusal::DenyReason;
     use naparnik_core::tool::PathAccess;
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_key_paths_are_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let config = &ctx.dirs.config;
+        std::fs::create_dir_all(config).unwrap();
+        let root = &ctx.config.project_root;
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::os::unix::fs::symlink(root.join("nested"), config.join("dir")).unwrap();
+        std::os::unix::fs::symlink("dir/../personal", ctx.dirs.default_key_file()).unwrap();
+        let files = protected_files(&ctx);
+        let policy = sandbox_policy(&ctx.dirs, &ctx.config.settings.sandbox, &files, root);
+        let target = root.canonicalize().unwrap().join("personal");
+        assert!(policy.read_deny.contains(&target));
+        let staged = target.with_added_extension("naparnik-new");
+        assert!(policy.read_deny.contains(&staged));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_allows_cleanup_of_key_companions() {
+        use naparnik_core::sandbox::bwrap::Baseline;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let root = &ctx.config.project_root;
+        let target = root.join("personal");
+        let staged = target.with_added_extension("naparnik-new");
+        let lock = target.with_added_extension("naparnik-lock");
+        std::fs::create_dir_all(&ctx.dirs.config).unwrap();
+        let key = ctx.dirs.default_key_file();
+        std::os::unix::fs::symlink(&target, &key).unwrap();
+        std::fs::write(&staged, "fake-partial").unwrap();
+        std::fs::write(&lock, "").unwrap();
+        let files = protected_files(&ctx);
+        // As with a settings directory outside the project, only the target is in a write root.
+        let policy = SandboxPolicy::build(PolicyInputs {
+            project_root: root,
+            home: None,
+            dirs: &ctx.dirs,
+            protected_files: &files,
+            temp_dir: &root.join("tmp"),
+            settings: &ctx.config.settings.sandbox,
+        });
+        let baseline = Baseline::default();
+        baseline.record(&policy);
+        assert!(policy.read_deny.contains(&staged.canonicalize().unwrap()));
+        assert!(policy.read_deny.contains(&lock.canonicalize().unwrap()));
+        naparnik_core::config::remove_key_file(&key).unwrap();
+        assert!(!staged.exists() && !target.exists());
+        assert_eq!(baseline.check(&policy), Ok(()));
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(baseline.check(&policy), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_tracks_the_published_key_and_other_protected_files() {
+        use naparnik_core::sandbox::bwrap::Baseline;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let root = &ctx.config.project_root;
+        let target = root.join("personal");
+        let staged = target.with_added_extension("naparnik-new");
+        let other = root.join("separate.naparnik-new");
+        std::fs::create_dir_all(&ctx.dirs.config).unwrap();
+        std::os::unix::fs::symlink(&target, ctx.dirs.default_key_file()).unwrap();
+        std::fs::write(&staged, "fake-partial").unwrap();
+        std::fs::write(&other, "fake-other").unwrap();
+        ctx.config.settings.api_key_file = Some(other.clone());
+        let files = protected_files(&ctx);
+        let policy = sandbox_policy(&ctx.dirs, &ctx.config.settings.sandbox, &files, root);
+        let baseline = Baseline::default();
+        baseline.record(&policy);
+        assert!(policy.read_deny.contains(&staged.canonicalize().unwrap()));
+        std::fs::rename(&staged, &target).unwrap();
+        assert_eq!(baseline.check(&policy), Ok(()));
+        assert!(policy.read_deny.contains(&target.canonicalize().unwrap()));
+        std::fs::remove_file(other).unwrap();
+        assert!(baseline.check(&policy).is_err());
+    }
 
     #[test]
     fn a_command_naming_the_consent_file_is_denied_even_with_an_allow_rule() {

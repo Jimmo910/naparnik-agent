@@ -83,6 +83,17 @@ fn with_own_question(decision: PolicyDecision, why: Option<String>) -> PolicyDec
     }
 }
 
+fn escalation_reason(why: &str, decision: &PolicyDecision) -> String {
+    let reason = text::unsandboxed_reason(why);
+    match decision {
+        PolicyDecision::Ask {
+            reason: Some(notice),
+            ..
+        } => format!("{notice}\n{reason}"),
+        _ => reason,
+    }
+}
+
 impl State {
     /// Policy and approval for a client call; `Some` if it may run.
     pub(super) async fn decide_client(
@@ -151,8 +162,10 @@ impl State {
         let must_ask = own_question.is_some();
         let decision = with_own_question(decision, own_question);
         let decision = self.with_vendor_lock(decision, &locked);
+        let escalation = tool
+            .escalation(&args)
+            .map(|why| escalation_reason(&why, &decision));
         let parent = self.agent_approval(&decision, risk);
-        let escalation = tool.escalation(&args);
         let unsandboxed = escalation.is_some();
         let asked = Asked {
             call,
@@ -187,7 +200,7 @@ impl State {
                 self.reject(&call.id, Note::UnsandboxedNonInteractive.texts(), stats);
                 false
             }
-            (_, Some(why)) => self.ask_unsandboxed(&asked, &why, stats).await?,
+            (_, Some(reason)) => self.ask_unsandboxed(&asked, reason, stats).await?,
             (PolicyDecision::Allow, None) => true,
             (PolicyDecision::Ask { .. }, None) if mode == PermissionMode::Plan && same_rule => true,
             (PolicyDecision::Ask { .. }, None) if self.config.non_interactive => {
@@ -249,11 +262,11 @@ impl State {
         }
     }
 
-    /// The question about a run without the sandbox (`why`: the model's reason); no "always".
+    /// The question about a run without the sandbox has no "always" choice.
     async fn ask_unsandboxed(
         &mut self,
         asked: &Asked<'_>,
-        why: &str,
+        reason: String,
         stats: &mut TurnStats,
     ) -> Result<bool, Stop> {
         let preview = self
@@ -264,7 +277,7 @@ impl State {
                 Some(asked.call.id.clone()),
                 ToolQuestion {
                     risk: Some(asked.risk),
-                    reason: Some(text::unsandboxed_reason(why)),
+                    reason: Some(reason),
                     preview,
                     ..ToolQuestion::new(ApprovalKind::Unsandboxed, asked.summary.to_owned())
                 },

@@ -144,12 +144,13 @@ pub fn within_limit(mounts: &BwrapMounts, limit: usize) -> Result<(), SandboxErr
 }
 
 /// The protected paths of `policy` (read-deny, write-deny and home write-deny paths) that lie
-/// inside one of its write roots and exist now, without settings behind a link.
+/// inside one of its write roots and exist now, without linked settings or key companions.
 fn existing_protected(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let all = policy
         .read_deny
         .iter()
+        .filter(|path| !policy.key_companions.contains(path))
         .chain(&policy.write_deny)
         .chain(&policy.home_write_deny);
     for path in all {

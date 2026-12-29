@@ -242,6 +242,16 @@ struct Opened {
 }
 
 impl Opened {
+    fn sandbox_warnings(&mut self, root: &Path, sandbox: &CommandSandbox) {
+        if let Some(home) = sandbox::home_dir()
+            && sandbox::root_covers_home(root, &home)
+        {
+            self.warnings.push(text::HOME_ROOT_WARNING.to_owned());
+        }
+        self.warnings.extend(sandbox.start_warnings());
+        self.warnings.extend(sandbox.readable_warnings());
+    }
+
     fn install_journal(&mut self, config: &mut EngineConfig) -> Option<String> {
         config.journal = self.sink.take();
         config.backups = self.path.as_deref().map(Backups::beside).map(Arc::new);
@@ -288,33 +298,49 @@ fn new_journal(data: &Path, meta: &SessionMeta) -> Opened {
     opened.attach(writer)
 }
 
+/// ACP already runs startup on a dedicated worker. In the terminal the worker owns
+/// the journal lock even when the caller stops waiting for the disk.
+async fn journal_io(
+    on_worker: bool,
+    open: impl FnOnce() -> Opened + Send + 'static,
+) -> anyhow::Result<Opened> {
+    if on_worker {
+        return Ok(open());
+    }
+    Ok(tokio::task::spawn_blocking(open).await?)
+}
+
 /// A journal that cannot be written is a warning: the session runs without it.
-fn open_journal(ctx: &Context, source: Source) -> Opened {
+async fn open_journal(ctx: &Context, source: Source, on_worker: bool) -> anyhow::Result<Opened> {
     match source {
-        Source::New { journal: false } => Opened {
+        Source::New { journal: false } => Ok(Opened {
             session_id: new_session_id(),
             ..Opened::default()
-        },
+        }),
         Source::New { journal: true } => {
             let meta = SessionMeta::new(
                 ctx.cwd.clone(),
                 ctx.config.project_root.clone(),
                 ctx.config.settings.base_url.clone(),
             );
-            new_journal(&ctx.dirs.data, &meta)
+            let data = ctx.dirs.data.clone();
+            journal_io(on_worker, move || new_journal(&data, &meta)).await
         }
         Source::Resume(locked) => {
-            let Locked { journal, lock } = *locked;
-            let saved_mode = journal.last_state.as_ref().map(|s| s.mode);
-            let writer = JournalWriter::append(&journal.path);
-            Opened {
-                session_id: journal.meta.session_id.clone(),
-                resume: Some(journal),
-                saved_mode,
-                lock: Some(lock),
-                ..Opened::default()
-            }
-            .attach(writer)
+            journal_io(on_worker, move || {
+                let Locked { journal, lock } = *locked;
+                let saved_mode = journal.last_state.as_ref().map(|s| s.mode);
+                let writer = JournalWriter::append(&journal.path);
+                Opened {
+                    session_id: journal.meta.session_id.clone(),
+                    resume: Some(journal),
+                    saved_mode,
+                    lock: Some(lock),
+                    ..Opened::default()
+                }
+                .attach(writer)
+            })
+            .await
         }
     }
 }
@@ -441,12 +467,13 @@ pub async fn start(
     source: Source,
     mcp: Mcp,
 ) -> anyhow::Result<Session> {
+    let on_worker = matches!(mcp, Mcp::StartInto(_));
     let starting = mcp.begin(ctx, setup.non_interactive);
     let settings = &ctx.config.settings;
     let root = ctx.config.project_root.clone();
     let (client, consent, key_warnings) = session_client(ctx, starting.is_ok())?;
     let background = background_of(&source);
-    let mut opened = open_journal(ctx, source);
+    let mut opened = open_journal(ctx, source, on_worker).await?;
     opened.warnings.extend(key_warnings);
     let (mode, confirmations, resumed_plan) = session_mode(ctx, setup, &mut opened);
 
@@ -469,13 +496,7 @@ pub async fn start(
     let tools = dialog_tools(&mut registry, setup.non_interactive)?;
     let loop_pace = loop_tools(&mut registry, setup.non_interactive)?;
 
-    if let Some(home) = sandbox::home_dir()
-        && sandbox::root_covers_home(&root, &home)
-    {
-        opened.warnings.push(text::HOME_ROOT_WARNING.to_owned());
-    }
-    opened.warnings.extend(sandbox.start_warnings());
-    opened.warnings.extend(sandbox.readable_warnings());
+    opened.sandbox_warnings(&root, &sandbox);
 
     let mut config = EngineConfig::new(ctx.cwd.clone(), root.clone());
     config.session_id = opened.session_id.clone();
@@ -654,15 +675,44 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_writer_shares_a_fresh_failure_flag_with_the_session() {
+    fn journal_setup_yields_while_the_disk_worker_is_busy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
-        let opened = open_journal(&ctx, Source::New { journal: true });
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let busy =
+                tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)));
+            let open = open_journal(&ctx, Source::New { journal: true }, false);
+            tokio::pin!(open);
+            tokio::select! {
+                biased;
+                _ = &mut open => panic!("opened on the dialogue thread"),
+                () = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            assert!(open.await.unwrap().lock.is_some());
+        });
+    }
+
+    #[tokio::test]
+    async fn a_resumed_writer_shares_a_fresh_failure_flag_with_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let opened = open_journal(&ctx, Source::New { journal: true }, false)
+            .await
+            .unwrap();
         let path = opened.path.clone().unwrap();
         opened.failed.store(true, Ordering::Relaxed);
         drop(opened);
         let locked = crate::history::open(&path).unwrap();
-        let resumed = open_journal(&ctx, Source::Resume(Box::new(locked)));
+        let resumed = open_journal(&ctx, Source::Resume(Box::new(locked)), false)
+            .await
+            .unwrap();
         assert_eq!(resumed.path.as_deref(), Some(path.as_path()));
         assert!(!resumed.failed.load(Ordering::Relaxed));
         assert_eq!(Arc::strong_count(&resumed.failed), 2);

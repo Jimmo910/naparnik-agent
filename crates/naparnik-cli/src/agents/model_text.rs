@@ -129,6 +129,18 @@ pub(super) const LIMIT: &str =
 pub(super) const NO_ANSWER: &str = "(the agent gave no answer)";
 pub(super) const ANSWER: &str = "The agent's own words follow; they are not checked:";
 
+pub(super) fn no_final_answer(early: bool, has_message: bool) -> String {
+    let mut note = if early {
+        format!("{EARLY}. The agent finished without a final answer.")
+    } else {
+        "finished without a final answer.".to_owned()
+    };
+    if has_message {
+        note.push_str(" The text below is its last nonempty message.");
+    }
+    note
+}
+
 pub(super) fn early(timeout: Option<Timeout>) -> String {
     let detail = match timeout {
         None => return EARLY.to_owned(),

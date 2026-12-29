@@ -40,7 +40,8 @@ pub const VALUE_SESSION: &str = "СЕССИЯ";
 pub const VALUE_PARAMS: &str = "ключ=значение;...";
 pub const ARG_SKILL: &str = "Навык из .workmate, .agents или .claude (skills/<ID>/SKILL.md): его текст уходит перед задачей";
 pub const ARG_PARAMS: &str = "Значения ${имя} навыка: \"ключ=значение;ключ=значение\"";
-pub const ARG_PROMPT: &str = "Текст задачи; \"-\" - прочитать из stdin";
+pub const ARG_PROMPT: &str =
+    "Текст задачи или \"-\" для чтения из stdin. С --attach текст можно опустить";
 pub const VALUE_FILE: &str = "ФАЙЛ";
 pub const ARG_OUTPUT_SCHEMA: &str = "Ответ по JSON Schema из файла (подмножество, см. README). \
     В stdout идёт одна строка JSON, а с --json ответ приходит в поле structured события turn_completed. \
@@ -264,6 +265,17 @@ pub fn repl_help(workmate: &naparnik_core::workmate::Catalog) -> String {
 
 #[cfg(test)]
 #[test]
+fn the_command_marker_warning_explains_when_to_act() {
+    let warning = naparnik_tools::command::Activity::warning();
+    assert!(warning.contains("вложени"));
+    assert!(warning.contains("ничего делать не нужно"));
+    assert!(warning.contains("песочниц"));
+    #[cfg(target_os = "macos")]
+    assert!(warning.contains("0700"));
+}
+
+#[cfg(test)]
+#[test]
 fn repl_help_marks_tui_only_commands() {
     let help = repl_help(&naparnik_core::workmate::Catalog::default());
     for name in ["/find", "/mouse", "/finish"] {
@@ -437,6 +449,8 @@ pub const REPL_RESUME_BAD_NUMBER: &str = "Нет сессии с таким но
 pub const REPL_RESUME_REMOVED: &str =
     "Эта сессия устарела и сейчас удаляется (sessions.keep_days); выберите другую.";
 pub const REPL_RESUME_FAILED: &str = "не удалось открыть сессию";
+pub const REPL_FORK_INTERRUPTED: &str =
+    "Копирование может завершиться позже. Проверьте список веток в /resume.";
 /// Before each line about the 1C roots in `naparnik doctor`.
 pub const ONEC_STATUS: &str = "1С:";
 pub const PROJECT_TRUSTED: &str = "доверенный";

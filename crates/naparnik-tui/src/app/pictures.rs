@@ -118,9 +118,7 @@ impl App {
             self.held = None;
             question.allow = false;
             question.refused = true;
-            if !self.keep_offer() {
-                return;
-            }
+            return;
         }
         if self.dialog_open() {
             self.paste(pasted);
@@ -131,7 +129,7 @@ impl App {
             let empty = self.can_offer();
             self.paste(pasted);
             if empty && let Some(path) = files::path_in_draft(pasted, &self.workmate.catalog) {
-                self.input.direct_path = true;
+                self.input.mark_path();
                 if path == pasted && files::check_on_paste(path) {
                     self.inspect_paste(path, None, fx);
                 }
@@ -159,7 +157,7 @@ impl App {
         if self.files.kept_path.as_deref() == Some(line) {
             return false;
         }
-        if self.input.direct_path
+        if self.input.direct_path()
             && self.between_turns()
             && let Some(path) = files::path_in_draft(line, &self.workmate.catalog)
         {
@@ -234,20 +232,12 @@ impl App {
         }
     }
 
-    /// Continue editing an offered path. Permission questions have no paste.
-    pub(super) fn keep_offer(&mut self) -> bool {
-        let Some(paste) = self.files.question.as_mut().and_then(|q| q.paste.take()) else {
-            return false;
-        };
-        self.files.question = None;
-        self.held = None;
-        self.input.restore_path(paste, false);
-        true
-    }
-
     pub(super) fn reset_files(&mut self) {
         self.paste_guard.retry = None;
-        self.keep_offer();
+        if let Some(paste) = self.files.question.take().and_then(|q| q.paste) {
+            self.held = None;
+            self.input.restore_path(paste, false);
+        }
         if let Some(paste) = self.files.adding_paste.take() {
             self.input.restore_path(paste, false);
         }
@@ -321,6 +311,7 @@ impl App {
                 self.files.progress = None;
                 if let Some(message) = self.files.submitted.take() {
                     self.input.bring_back(&[message]);
+                    self.note_text(files::text::DRAFT_SAVED, fx);
                 }
                 if let Some(paste) = self.files.adding_paste.take()
                     && report.is_err()

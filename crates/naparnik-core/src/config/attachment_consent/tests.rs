@@ -136,6 +136,25 @@ fn malformed_data_and_non_files_fail_closed_without_disclosing_paths() {
 
 #[cfg(unix)]
 #[test]
+fn status_reads_the_grant_in_a_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::from_bases(root.path(), root.path());
+    let key = ApiKey::parse("invented").unwrap();
+    let consent = consent_for(&dirs, "https://example.org", &key);
+    consent.advance_question().answer(Choice::Allow).unwrap();
+    let original = dirs.config.metadata().unwrap().permissions();
+    fs::set_permissions(&dirs.config, fs::Permissions::from_mode(0o500)).unwrap();
+    let status = consent.status();
+    let upload = consent.is_granted();
+    fs::set_permissions(&dirs.config, original).unwrap();
+    let status = status.unwrap();
+    assert!(status.saved);
+    assert_eq!(status.unavailable, upload.err());
+}
+
+#[cfg(unix)]
+#[test]
 fn only_the_data_file_needs_a_single_name() {
     let root = tempfile::tempdir().unwrap();
     let dirs = Dirs::from_bases(root.path(), root.path());
@@ -256,6 +275,8 @@ fn an_unavailable_lock_suspends_saved_consent() {
     let other_session = consent_for(&dirs, "https://example.org", &key);
     assert!(other_session.is_granted().is_err());
     drop(held);
+    assert!(consent.status().unwrap().saved);
+    assert!(!consent.checked_grant(true).unwrap());
     assert!(!consent.is_granted().unwrap());
     consent.withdraw().unwrap();
     assert!(!other_session.is_granted().unwrap());
@@ -279,6 +300,9 @@ fn a_read_only_consent_file_suspends_uploads() {
     let mut restricted = original.clone();
     restricted.set_readonly(true);
     fs::set_permissions(&path, restricted).unwrap();
+    let status = consent.status().unwrap();
+    assert!(status.saved);
+    assert_eq!(status.unavailable, Some(ConsentError::Access(FILE)));
     assert_eq!(consent.is_granted(), Err(ConsentError::Access(FILE)));
     assert_eq!(consent.withdraw(), Err(ConsentError::Access(FILE)));
     fs::set_permissions(&path, original).unwrap();

@@ -125,6 +125,7 @@ fn policy(f: &Fixture, network: bool) -> SandboxPolicy {
         delete_deny: Vec::new(),
         secret_names: SECRET_NAMES,
         read_deny: vec![f.home.join(".ssh"), f.home.join(".netrc"), f.data.clone()],
+        key_companions: Vec::new(),
         write_roots: vec![f.project.clone(), f.temp.clone()],
         temp_dir: f.temp.clone(),
         write_deny: PROJECT_WRITE_DENY

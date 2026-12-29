@@ -220,7 +220,7 @@ pub enum Command {
         #[command(flatten)]
         session: SessionArgs,
     },
-    #[command(about = text::CMD_EXEC)]
+    #[command(about = text::CMD_EXEC, override_usage = help::text::EXEC_USAGE)]
     Exec(ExecArgs),
     #[command(about = files::COMMAND, subcommand)]
     Attachments(AttachmentsCommand),

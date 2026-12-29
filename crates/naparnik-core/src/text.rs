@@ -51,7 +51,6 @@ pub(crate) const PROJECT_NOT_TRUSTED: &str = "не применяются без
 pub(crate) const PROJECT_CHANGED_SINCE_TRUST: &str = "не применяются, файл настроек проекта \
      изменился или у прежней записи нет отпечатка. Подтвердите доверие заново.";
 
-pub(crate) const KEY_MISSING: &str = "ключ API не найден";
 /// What to do without a key (every user has an own key; no keys in builds or installers).
 /// Shown when no key is found (the dialogue, `exec`, `doctor`); the same lines, word for word,
 /// end `scripts/install.sh` and `scripts/install.ps1` when no key is there (checked by
@@ -61,16 +60,6 @@ pub const KEY_HELP: [&str; 3] = [
     "Ключ у каждого пользователя свой: получите его на portal.1c.ru, раздел \"Ключи доступа\".",
     "Тариф: code.1c.ai/tokens.",
 ];
-pub(crate) const KEY_FILE_MISSING: &str = "файл ключа из настройки api_key_file не найден";
-pub(crate) const KEY_INVALID: &str = "ключ API не подходит";
-pub(crate) const KEY_LOGIN_HINT: &str = "проверьте ключ и сохраните его заново: `naparnik login`";
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) const KEY_PERMISSIONS: &str =
-    "файл ключа доступен другим пользователям; выполните: chmod 600";
-
-pub(crate) const SOURCE_ENV: &str = "переменная NAPARNIK_API_KEY";
-pub(crate) const SOURCE_SETTINGS_FILE: &str = "файл из настройки api_key_file";
-pub(crate) const SOURCE_DEFAULT_FILE: &str = "файл ключа";
 
 // Permissions (`permissions.rs`, `refusal.rs`): reasons shown with an approval request or a refusal.
 pub(crate) const OUTSIDE_PROJECT: &str = "вне каталога проекта";
