@@ -110,7 +110,7 @@ fn only(ctx: &Context, name: &str) -> McpManager {
         &servers,
         options,
         Some(ctx.dirs.mcp_auth_dir()),
-        super::marker(ctx),
+        super::marker(ctx, Arc::new(crate::stderr_notice)),
     )
 }
 
