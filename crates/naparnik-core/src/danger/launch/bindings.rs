@@ -36,10 +36,7 @@ impl<'a> Bindings<'a> {
         let name = head.text.to_ascii_lowercase();
         let (declarations, target) = match name.as_str() {
             "set-alias" | "new-alias" => {
-                let mut values = rest.iter().filter(|w| !w.text.starts_with('-'));
-                if let (Some(key), Some(value)) = (values.next(), values.next()) {
-                    self.aliases.insert(&key.text, &value.raw);
-                }
+                self.bind_alias(rest);
                 return &[];
             }
             "alias" => (rest, &mut self.aliases),
@@ -60,6 +57,28 @@ impl<'a> Bindings<'a> {
             }
         }
         words
+    }
+
+    fn bind_alias(&mut self, args: &'a [Word]) {
+        let mut args = args.iter();
+        let (mut name, mut value) = (None, None);
+        while let Some(arg) = args.next() {
+            match arg.text.to_ascii_lowercase().as_str() {
+                "-name" => name = args.next(),
+                "-value" => value = args.next(),
+                _ if arg.text.starts_with('-') => {}
+                _ if name.is_none() => name = Some(arg),
+                _ if value.is_none() => value = Some(arg),
+                _ => {}
+            }
+        }
+        if let (Some(name), Some(value)) = (name, value) {
+            self.aliases.insert(&name.text, &value.raw);
+        }
+    }
+
+    pub(super) fn has_aliases(&self) -> bool {
+        !self.aliases.is_empty()
     }
 
     pub(super) fn resolve<'b>(&'b self, mut word: &'b str) -> &'b str {

@@ -1,7 +1,7 @@
 //! Read one complete here-document together with the surrounding commands.
 
 use super::super::{Command, Parser};
-use super::{Bindings, SHELLS, Script, Word, in_arguments, launches, parse, scan};
+use super::{Bindings, SHELLS, Script, Word, launches, parse, scan};
 
 pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Option<bool> {
     let chars: Vec<_> = line.chars().collect();
@@ -30,25 +30,19 @@ pub(super) fn check(line: &str, depth: usize, inherited: &Bindings<'_>) -> Optio
     let (body, suffix, quoted) = body(marker, content)?;
     let suffix = parse(suffix, depth).ok()?;
     let mut bindings = inherited.clone();
-    if scan(&prefix, &mut bindings) || launches(&header, &bindings) {
+    if scan(&prefix, &mut bindings, true) || launches(&header, &bindings) {
         return Some(true);
     }
     if !quoted && expansions(&body, depth, &bindings)? {
         return Some(true);
     }
-    if SHELLS.contains(&name) && suffix.pipelines.is_empty() {
-        return Some(super::check(&body, depth + 1, &bindings));
+    if SHELLS.contains(&name) && super::check(&body, depth + 1, &bindings) {
+        return Some(true);
     }
-    if name.starts_with("python") && suffix.pipelines.is_empty() && data_only(&prefix) {
-        return Some(in_arguments(&body));
+    if launches(&suffix, &bindings) {
+        return Some(true);
     }
-    if !matches!(name, "cat" | "tee" | "wc" | "grep" | "cd")
-        || !data_only(&prefix)
-        || !data_only(&suffix)
-    {
-        return None;
-    }
-    Some(launches(&suffix, &bindings))
+    (matches!(name, "cat" | "tee") && data_only(&prefix) && data_only(&suffix)).then_some(false)
 }
 
 fn split_header(before: &str) -> (&str, &str) {
@@ -79,7 +73,8 @@ fn data_only(script: &Script) -> bool {
         .flatten()
         .all(|cmd| match simple(cmd) {
             Some("cat" | "tee" | "wc" | "grep" | "cd") => true,
-            Some("git") => cmd.words.get(1).is_some_and(|w| w.text == "add"),
+            Some("git") => matches!(cmd.words.as_slice(), [_, verb, files @ ..]
+                if verb.raw == "add" && files.iter().all(|w| !w.raw.starts_with('-'))),
             _ => false,
         })
 }
@@ -140,5 +135,15 @@ fn expansions(body: &str, depth: usize, bindings: &Bindings<'_>) -> Option<bool>
             _ => parser.pos += 1,
         }
     }
-    Some(word.subs.iter().any(|s| launches(s, bindings)))
+    for script in &word.subs {
+        if launches(script, bindings) {
+            return Some(true);
+        }
+        if !matches!(script.pipelines.as_slice(), [pipe] if matches!(pipe.as_slice(),
+            [cmd] if matches!(simple(cmd), Some("date" | "pwd")) && cmd.words.len() == 1
+        )) {
+            return None;
+        }
+    }
+    Some(false)
 }

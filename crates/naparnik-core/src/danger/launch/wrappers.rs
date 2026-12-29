@@ -1,36 +1,6 @@
 //! Locate command operands and inline scripts.
 
-use super::{Bindings, Word, after, check, in_arguments, joined, launch_args, needs_approval};
-
-pub(super) fn data(name: &str, args: &[Word]) -> bool {
-    if name == "git" {
-        return args.first().is_some_and(|w| {
-            matches!(w.text.as_str(), "add" | "diff" | "show" | "status" | "grep")
-        });
-    }
-    matches!(
-        name,
-        "ls" | "cp"
-            | "mv"
-            | "cat"
-            | "echo"
-            | "grep"
-            | "test"
-            | "stat"
-            | "file"
-            | "install"
-            | "printf"
-            | "wc"
-            | "tee"
-            | "cd"
-            | "which"
-            | "where"
-            | "type"
-            | "get-process"
-            | "write-output"
-            | "test-path"
-    )
-}
+use super::{Bindings, Word, after, check, data, joined, launch_args, needs_approval};
 
 pub(super) fn environment(args: &[Word]) -> Result<&[Word], String> {
     let mut words = args;
@@ -137,12 +107,10 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
         ),
         "doas" => operands(args, "ns", "uC", &[]),
         "pkexec" => operands(args, "", "", &["--user"]),
-        "wsl" => operands(
-            args,
-            "e",
-            "du",
-            &["--distribution", "--user", "--cd", "--shell-type"],
-        ),
+        "wsl" => {
+            let (direct, rest) = wsl(args)?;
+            direct.then_some(rest)
+        }
         "start-process" => start_process(args),
         "timeout" => operands(args, "v", "sk", &["--signal", "--kill-after"])?.get(1..),
         "xargs" => operands(
@@ -162,10 +130,34 @@ pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
     }
 }
 
+/// Whether WSL executes a program directly, and the command after its own options.
+fn wsl(mut args: &[Word]) -> Option<(bool, &[Word])> {
+    while let Some((word, rest)) = args.split_first() {
+        match word.text.as_str() {
+            "-e" | "--exec" => return Some((true, rest)),
+            "--" => return Some((false, rest)),
+            "-d" | "-u" | "--distribution" | "--user" | "--cd" | "--shell-type" => {
+                args = rest.get(1..)?;
+            }
+            _ if word.text.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    Some((false, args))
+}
+
 fn start_process(mut args: &[Word]) -> Option<&[Word]> {
+    if let Some(i) = args
+        .iter()
+        .position(|w| w.text.eq_ignore_ascii_case("-filepath"))
+    {
+        return Some(&args[i + 1..]);
+    }
+    if args.iter().any(|w| w.text.ends_with(',')) {
+        return None;
+    }
     while let Some((word, rest)) = args.split_first() {
         args = match word.text.to_ascii_lowercase().as_str() {
-            "-filepath" => return Some(rest),
             "-workingdirectory"
             | "-verb"
             | "-windowstyle"
@@ -216,8 +208,8 @@ pub(super) fn script(
             })?;
             &args[at + 1..]
         }
-        "node" | "nodejs" | "ruby" | "perl" => return code(args, &["-e", "--eval"]),
-        _ if name.starts_with("python") => return code(args, &["-c"]),
+        "wsl" => wsl(args)?.1,
+        _ if data::prints_literal(name, args) => return Some(false),
         "cargo" => return cargo_run(args),
         "schtasks" => {
             let i = args
@@ -228,25 +220,10 @@ pub(super) fn script(
         _ => return None,
     };
     let line = joined(script);
-    Some(launch_args(args) || check(bindings.resolve(&line), depth + 1, bindings))
-}
-
-fn code(args: &[Word], flags: &[&str]) -> Option<bool> {
-    let pair = args
-        .windows(2)
-        .find(|pair| flags.contains(&pair[0].text.as_str()))?;
-    let script = &pair[1].text;
-    if let Some(literal) = script
-        .trim()
-        .strip_prefix("print(")
-        .and_then(|s| s.strip_suffix(')'))
-        && let Some(quote @ ('\'' | '"')) = literal.chars().next()
-        && let Some(value) = literal[1..].strip_suffix(quote)
-        && !value.contains([quote, '\\'])
-    {
-        return Some(false);
-    }
-    Some(in_arguments(script) || launch_args(args))
+    Some(
+        check(bindings.resolve(&line), depth + 1, bindings)
+            || (name != "wsl" && launch_args(args, bindings)),
+    )
 }
 
 fn cargo_run(args: &[Word]) -> Option<bool> {

@@ -6,6 +6,7 @@ use super::{
 };
 
 mod bindings;
+mod data;
 mod documents;
 mod wrappers;
 
@@ -36,62 +37,56 @@ pub fn naparnik_launch(line: &str) -> bool {
 }
 
 fn check(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
+    let mentioned = in_arguments(line);
     match parse(line, depth) {
-        Ok(script) => launches(&script, bindings),
-        Err(_) if depth <= MAX_DEPTH && line.contains("<<") => {
-            documents::check(line, depth, bindings).unwrap_or_else(|| in_arguments(line))
+        Ok(script) => {
+            // Only a complete, recognized form can exempt a word match.
+            let search_words = !data::only(&script);
+            let detected = scan(&script, &mut bindings.clone(), search_words);
+            detected || (mentioned && search_words)
         }
-        Err(_) => in_arguments(line),
+        Err(_) => {
+            if depth <= MAX_DEPTH
+                && line.contains("<<")
+                && let Some(answer) = documents::check(line, depth, bindings)
+            {
+                return answer;
+            }
+            mentioned || line.split('=').any(in_arguments)
+        }
     }
 }
 
 fn launches(script: &Script, inherited: &Bindings<'_>) -> bool {
-    scan(script, &mut inherited.clone())
+    scan(script, &mut inherited.clone(), true)
 }
 
-fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>) -> bool {
-    for pipeline in &script.pipelines {
-        for (i, command) in pipeline.iter().enumerate() {
-            let subs = command.words.iter().flat_map(|w| &w.subs);
-            if command
-                .nested
-                .iter()
-                .chain(subs)
-                .any(|s| launches(s, bindings))
-            {
-                return true;
-            }
-            let words = bindings.bind(&command.words);
-            if invokes(words, script.depth, bindings) {
-                return true;
-            }
-            if command
-                .here_strings
-                .iter()
-                .any(|s| in_arguments(s) || check(bindings.resolve(s), script.depth + 1, bindings))
-            {
-                return true;
-            }
-            if i > 0
-                && reads_script(words, bindings)
-                && pipeline[..i].iter().any(|input| launch_args(&input.words))
-            {
-                return true;
-            }
+fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>, search_words: bool) -> bool {
+    for command in script.pipelines.iter().flatten() {
+        let subs = command.words.iter().flat_map(|w| &w.subs);
+        if command
+            .nested
+            .iter()
+            .chain(subs)
+            .any(|s| launches(s, bindings))
+        {
+            return true;
+        }
+        let words = bindings.bind(&command.words);
+        if invokes(words, script.depth, bindings)
+            || (search_words && launch_args(&command.words, bindings))
+        {
+            return true;
+        }
+        if command
+            .here_strings
+            .iter()
+            .any(|s| in_arguments(s) || check(bindings.resolve(s), script.depth + 1, bindings))
+        {
+            return true;
         }
     }
     false
-}
-
-fn reads_script(words: &[Word], bindings: &Bindings<'_>) -> bool {
-    program(words).is_some_and(|(exe, _)| {
-        let name = normalize(bindings.program(&exe.text));
-        super::is_interpreter(&name)
-            || matches!(
-                name.as_str(),
-                "iex" | "invoke-expression" | "pwsh" | "powershell"
-            )
-    })
 }
 
 fn direct(exe: &Word, name: &str, text: &str, bindings: &Bindings<'_>) -> bool {
@@ -109,10 +104,19 @@ fn command_options(args: &[Word]) -> bool {
         .all(|w| w.text == "--" || w.text[1..].chars().all(|c| matches!(c, 'p' | 'v' | 'V')))
 }
 
-fn invokes(mut words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    invocation(words, depth, bindings, false)
+        || (bindings.has_aliases() && invocation(words, depth, bindings, true))
+}
+
+fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
     let original = words;
     while let Some((exe, args)) = program(words) {
-        let raw = bindings.program(&exe.raw);
+        let raw = if aliases {
+            bindings.program(&exe.raw)
+        } else {
+            bindings.resolve(&exe.raw)
+        };
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, &name, &text, bindings) {
@@ -120,11 +124,13 @@ fn invokes(mut words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
         }
         if raw != exe.raw && raw.contains(char::is_whitespace) {
             let expanded = format!("{raw} {}", joined(args));
-            return launch_args(original) || check(&expanded, depth + 1, bindings);
+            return launch_args(original, bindings) || check(&expanded, depth + 1, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
-            return is_naparnik(&normalize(value))
-                && needs_approval(args.iter().map(|w| w.text.as_str()));
+            if is_naparnik(&normalize(value)) {
+                return needs_approval(args.iter().map(|w| w.text.as_str()));
+            }
+            return launch_args(args, bindings);
         }
         let name = if raw == exe.raw && raw.contains('\\') && !super::is_known(&name) {
             &text
@@ -134,30 +140,37 @@ fn invokes(mut words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
         words = match name.as_str() {
             "env" => match wrappers::environment(args) {
                 Ok(rest) => rest,
-                Err(line) => return launch_args(args) || check(&line, depth + 1, bindings),
+                Err(line) => {
+                    return launch_args(args, bindings) || check(&line, depth + 1, bindings);
+                }
             },
             "command" if command_options(args) => match command_args(args) {
                 Some(rest) => rest,
                 None => return false,
             },
             "find" => return find_commands(args, depth, bindings),
-            _ if SHELLS.contains(&name.as_str()) => {
-                return shell_script(&texts(args)).map_or_else(
-                    || launch_args(args),
-                    |line| check(bindings.resolve(line), depth + 1, bindings),
-                );
-            }
-            _ if wrappers::data(name, args) => return false,
+            _ if SHELLS.contains(&name.as_str()) => return shell(args, depth, bindings),
+            _ if data::program(name, args) => return false,
             _ => match wrappers::command(name, args) {
                 Some(rest) if !rest.is_empty() => rest,
                 _ => {
                     return wrappers::script(name, args, depth, bindings)
-                        .unwrap_or_else(|| launch_args(original));
+                        .unwrap_or_else(|| launch_args(original, bindings));
                 }
             },
         };
     }
-    launch_args(original)
+    launch_args(original, bindings)
+}
+
+fn shell(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    let values = texts(args);
+    let Some(line) = shell_script(&values) else {
+        return launch_args(args, bindings);
+    };
+    let index = values.iter().position(|s| *s == line).unwrap_or(0);
+    check(bindings.resolve(line), depth + 1, bindings)
+        || launch_args(after(args, index + 1), bindings)
 }
 
 fn find_commands(mut args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
@@ -168,10 +181,13 @@ fn find_commands(mut args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bo
         let rest = &args[i + 1..];
         let end = rest
             .iter()
-            .position(|w| matches!(w.text.as_str(), ";" | "+"))
+            .enumerate()
+            .position(|(i, w)| {
+                w.text == ";" || (w.text == "+" && i > 0 && rest[i - 1].text == "{}")
+            })
             .unwrap_or(rest.len());
         if depth >= MAX_DEPTH {
-            return launch_args(rest);
+            return launch_args(rest, bindings);
         }
         if invokes(&rest[..end], depth + 1, bindings) {
             return true;
@@ -181,11 +197,13 @@ fn find_commands(mut args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bo
     false
 }
 
-fn launch_args(args: &[Word]) -> bool {
+fn launch_args(args: &[Word], bindings: &Bindings<'_>) -> bool {
     in_arguments(&joined(args))
-        || args
-            .iter()
-            .any(|w| w.raw != w.text && in_arguments(&w.text))
+        || args.iter().any(|word| {
+            let resolved = bindings.program(&word.raw);
+            (word.raw != word.text && in_arguments(&word.text))
+                || (word.raw != resolved && in_arguments(resolved))
+        })
 }
 
 fn joined(args: &[Word]) -> String {
