@@ -41,7 +41,7 @@ use rpc::{Failure, Line, Peer};
 /// How long the end of the program waits for the client to take what is queued for it.
 const FLUSH_WAIT: Duration = Duration::from_secs(10);
 
-/// How long the answer to `session/close` waits for the end of the session.
+/// Time allowed for `session/close` and for pending replies after EOF.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// The settings and the key for a working directory.
@@ -76,7 +76,7 @@ fn log(line: &str) {
 /// Serves the client until its lines end, it stops taking messages (`stall`: see [`rpc::writer`])
 /// or `stop`, then ends every session. `data`: the data directory with the saved sessions.
 async fn serve(
-    mut lines: Receiver<Line>,
+    lines: Receiver<Line>,
     out: Box<dyn Write + Send>,
     stall: Duration,
     load: Load,
@@ -87,18 +87,13 @@ async fn serve(
     let mut server = Server::new(Peer::new(out), load, data);
     let local = LocalSet::new();
     let served = local.run_until(async move {
-        let mut stop = std::pin::pin!(stop);
         let mut writing = tokio::task::spawn_local(writing);
-        let lost = loop {
-            tokio::select! {
-                line = lines.recv() => match line {
-                    Some(line) => server.line(line),
-                    None => break false,
-                },
-                () = &mut stop => break false,
-                // With the server's sender alive it ends only for a client that is gone.
-                _ = &mut writing => break true,
-            }
+        let lost = tokio::select! {
+            biased;
+            () = stop => false,
+            // With the server's sender alive it ends only for a client that is gone.
+            _ = &mut writing => true,
+            () = server.read_input(lines) => false,
         };
         // Also drops the sender, so what is queued gets written and `writing` ends.
         server.close().await;
@@ -107,6 +102,10 @@ async fn serve(
         }
     });
     served.await;
+}
+
+async fn join_tasks(tasks: &mut JoinSet<()>) {
+    while tasks.join_next().await.is_some() {}
 }
 
 /// A session as the server sees it; dropping it ends the session.
@@ -144,10 +143,19 @@ impl Server {
         }
     }
 
+    async fn read_input(&mut self, mut lines: Receiver<Line>) {
+        while let Some(line) = lines.recv().await {
+            self.line(line);
+        }
+        // A client can close stdin and still read the answer to `session/list`.
+        self.sessions.clear();
+        let _ = tokio::time::timeout(CLOSE_WAIT, join_tasks(&mut self.tasks)).await;
+    }
+
     async fn close(mut self) {
         drop(self.stopping);
         self.sessions.clear();
-        while self.tasks.join_next().await.is_some() {}
+        join_tasks(&mut self.tasks).await;
     }
 
     fn line(&mut self, line: Line) {
@@ -297,6 +305,7 @@ impl Server {
         let mut stopping = self.stopping.subscribe();
         self.tasks.spawn_local(async move {
             let listed = tokio::select! {
+                biased;
                 result = tokio::task::spawn_blocking(move || list(&data, cwd.as_deref())) => result,
                 _ = stopping.changed() => return,
             };

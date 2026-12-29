@@ -12,7 +12,7 @@ use naparnik_core::session::{
     JournalSink as _, JournalWriter, LockError, SessionLock, SessionMeta, journal_path,
     list_sessions,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc::Sender, oneshot};
 
 use super::*;
 use crate::commands::acp::live;
@@ -56,20 +56,51 @@ fn saved_session(place: &Place, load: &Load) -> String {
     meta.session_id
 }
 
+fn queue_requests(input: &Sender<rpc::Line>, request: Value) {
+    let init = json!({"method":"initialize", "id":1, "params":{"protocolVersion":1}});
+    for mut request in [init, request] {
+        request["jsonrpc"] = json!("2.0");
+        let line = rpc::Line::Text(serde_json::to_vec(&request).unwrap());
+        input.try_send(line).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closing_input_after_session_list_still_delivers_the_reply() {
+    let place = Place::new();
+    let load = place.load("https://example.invalid");
+    let id = saved_session(&place, &load);
+    let (input, lines) = channel(2);
+    let list = json!({"method":"session/list", "id":2, "params":{}});
+    queue_requests(&input, list);
+    drop(input);
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    let reading = std::thread::spawn(move || std::io::read_to_string(reader).unwrap());
+    let out = Box::new(writer);
+    let stop = std::future::pending();
+    let serving = serve(lines, out, rpc::STALL, load, place.data(), stop);
+    tokio::time::timeout(WAIT, serving).await.unwrap();
+    let output = reading.join().unwrap();
+    let replies: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{output}");
+    assert_eq!(replies[1]["id"], 2);
+    let sessions = &replies[1]["result"]["sessions"];
+    assert_eq!(sessions[0]["sessionId"], id.as_str());
+}
+
 #[tokio::test]
 async fn an_interrupt_ends_the_server_while_a_load_waits_for_disk() {
     let place = Place::new();
     let (load, mut blocked, release) = slow_after_the_first(place.load("https://example.invalid"));
     let id = saved_session(&place, &load);
     let (input, lines) = channel(2);
-    let init = json!({"method":"initialize", "id":1, "params":{"protocolVersion":1}});
     let params = json!({"cwd":place.project(), "sessionId":id});
     let open = json!({"method":"session/load", "id":2, "params":params});
-    for mut request in [init, open] {
-        request["jsonrpc"] = json!("2.0");
-        let line = rpc::Line::Text(serde_json::to_vec(&request).unwrap());
-        input.send(line).await.unwrap();
-    }
+    queue_requests(&input, open);
     let stop = async { blocked.recv().await.unwrap() };
     let out = Box::new(std::io::sink());
     let serving = serve(lines, out, rpc::STALL, load, place.data(), stop);

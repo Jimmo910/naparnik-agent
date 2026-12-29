@@ -308,7 +308,7 @@ pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
         match staging.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
-            Ok(_) => Err(io::Error::other(text::KEY_STAGING_UNLOCKED)),
+            Ok(_) => Err(io::Error::other(text::staging_unlocked(&staging))),
         }
     });
     Ok(KeyRemoval {
