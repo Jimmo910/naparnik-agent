@@ -95,7 +95,8 @@ impl SupportLock {
         files: &[PathBuf],
         roots: &[PathBuf],
         added: &[PathBuf],
-    ) -> Vec<PathBuf> {
+        unlisted: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, PathBuf> {
         let mut dirs = BTreeSet::new();
         let discover = |dir: &Path, retry| probe_roots(dir, &mut RealFs::new(dir), retry);
         self.include_roots(project, &mut dirs, discover);
@@ -103,7 +104,7 @@ impl SupportLock {
         for dir in added {
             self.include_roots(dir, &mut dirs, discover);
         }
-        for file in files {
+        for file in files.iter().chain(unlisted) {
             dirs.extend(file.ancestors().skip(1).map(Path::to_owned));
         }
         let mut inputs = self.memory().inputs.clone();
@@ -123,14 +124,14 @@ impl SupportLock {
             targets.contains(target.as_path())
                 || (!missing.is_empty() && !target.exists() && missing.contains(&folded(&target)))
         };
-        let mut related = self.shared_objects(&inputs, files);
+        let mut related = self.shared_objects(&inputs, files, unlisted)?;
         related.extend(
             inputs
                 .into_iter()
                 .filter(|path| !targets.contains(path.as_path()))
                 .filter(|path| source(path).is_some_and(matches)),
         );
-        related.into_iter().collect()
+        Ok(related.into_iter().collect())
     }
 
     /// Metadata queries use a support file within its own dump, also for a cached answer.

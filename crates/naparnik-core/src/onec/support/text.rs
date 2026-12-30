@@ -1,6 +1,19 @@
 //! What the user reads about vendor support.
 
-use super::{LockedObject, ObjectSupport, by_state};
+use std::path::Path;
+
+use super::{LockedObject, ObjectSupport, by_state, display_path, label};
+use crate::permissions::shown_root;
+
+pub(crate) fn ownership_unknown(dir: &Path, project: &Path) -> (String, String) {
+    let dir = match dir.strip_prefix(project) {
+        Ok(inside) => display_path(inside),
+        Err(_) => label(&shown_root(dir), usize::MAX),
+    };
+    let model = crate::model_text::ownership_unknown(&dir);
+    let user = format!("Правка отклонена. Не удалось проверить объекты 1С в каталоге {dir}.");
+    (model, user)
+}
 
 /// The question about an edit of `objects`, also what is shown after a "no".
 pub(crate) fn vendor_lock(objects: &[LockedObject]) -> String {

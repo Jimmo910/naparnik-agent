@@ -134,7 +134,99 @@ fn the_shared_form_directory_uses_the_form_rule() {
     fs::rename(&link, &shared).unwrap();
     assert!(locked(&lock, &root, module).is_empty());
     naparnik_testkit::link_dir(&shared, &link).unwrap();
+    lock.refresh_after_patch();
     assert_eq!(locked(&lock, &root, module), [form]);
+}
+
+#[test]
+fn only_edits_in_the_dump_build_its_directory_map() {
+    let (_tmp, root) = place();
+    let nested = root.join("dump");
+    dump(&nested, Some(&file(&[vendor(1, &[(0, CATALOG)])])));
+    let lock = SupportLock::default();
+    let reads = || lock.memory().directory_reads;
+    let dirs = [nested.clone()];
+    let check = |path: &str| {
+        lock.check_in(&root, &[root.join(path)], &dirs, &[], &[])
+            .unwrap()
+            .locked
+    };
+    assert!(check("README.md").is_empty());
+    assert_eq!(reads(), 0);
+    let first = "dump/Catalogs/Товары/Ext/Module.bsl";
+    let second = "dump/Catalogs/Товары.xml";
+    assert_eq!(check(first).len(), 1);
+    let once = reads();
+    assert!(once > 0);
+    lock.written(&[root.join(first)]);
+    assert_eq!(check(second).len(), 1);
+    assert_eq!(reads(), once);
+    let failed = [nested.join("Catalogs")];
+    let paths = [root.join(first)];
+    let error = lock
+        .check_in(&root, &paths, &dirs, &[], &failed)
+        .unwrap_err();
+    assert_eq!(error, failed[0]);
+    assert_eq!(reads(), once);
+    lock.written(&[nested.join("Ext/ParentConfigurations.bin")]);
+    assert_eq!(check(first).len(), 1);
+    assert_eq!(reads(), 2 * once);
+    lock.refresh_after_patch();
+    assert_eq!(check(second).len(), 1);
+    assert_eq!(reads(), 3 * once);
+}
+
+#[test]
+fn the_directory_limit_reports_where_the_search_stopped() {
+    let (_tmp, root) = place_with(&[(1, CATALOG)]);
+    let lock = SupportLock::default();
+    lock.memory().directory_limit = Some(1);
+    let files = [root.join(CATALOG_MODULE)];
+    let err = lock.check_in(&root, &files, &[], &[], &[]).unwrap_err();
+    assert_eq!(err.parent(), Some(root.as_path()));
+    assert_eq!(lock.memory().directory_reads, 1);
+    lock.memory().directory_limit = None;
+    assert!(lock.check_in(&root, &files, &[], &[], &[]).is_ok());
+    assert!(lock.memory().directory_reads > 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_incomplete_map_names_the_directory_and_can_be_retried() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = place_with(&[(1, CATALOG)]);
+    let dir = root.join("Catalogs/Товары/Forms");
+    let lock = SupportLock::default();
+    let files = [root.join(CATALOG_MODULE)];
+    fs::set_permissions(&dir, PermissionsExt::from_mode(0o311)).unwrap();
+    let restricted = dir.read_dir().is_err();
+    let result = lock.check_in(&root, &files, &[], &[], &[]);
+    fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+    if restricted {
+        assert_eq!(result.unwrap_err(), dir);
+    }
+    assert!(lock.check_in(&root, &files, &[], &[], &[]).is_ok());
+}
+
+#[test]
+fn a_cycle_lists_each_real_directory_once() {
+    let (tmp, root) = place();
+    put(
+        &root,
+        "Ext/ParentConfigurations.bin",
+        &file(&[vendor(1, &[])]),
+    );
+    let subsystems = tmp.path().join("Subsystems");
+    for name in ["Sales", "Stock"] {
+        let object = subsystems.join(name);
+        fs::create_dir_all(&object).unwrap();
+        naparnik_testkit::link_dir(&subsystems, &object.join("Subsystems")).unwrap();
+    }
+    let lock = SupportLock::default();
+    let files = [root.join("Subsystems/Sales/Ext/Module.bsl")];
+    assert!(lock.check_in(&root, &files, &[], &[], &[]).is_ok());
+    assert_eq!(lock.memory().directory_reads, 4);
 }
 
 #[test]
@@ -195,7 +287,10 @@ fn an_added_directory_is_probed_when_it_becomes_available() {
     let shared = root.join("shared");
     let targets = [shared.join("ParentConfigurations.bin")];
     let lock = SupportLock::default();
-    let check = || lock.check_in(&root, &targets, &[], std::slice::from_ref(&added));
+    let check = || {
+        lock.check_in(&root, &targets, &[], std::slice::from_ref(&added), &[])
+            .unwrap()
+    };
     assert!(check().locked.is_empty());
     let nested = added.join("nested");
     dump(&nested, Some(&file(&[vendor(1, &[(0, CATALOG)])])));

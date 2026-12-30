@@ -1048,6 +1048,75 @@ async fn a_linked_collection_keeps_the_names_of_both_catalogs() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn both_names_of_a_restricted_collection_report_the_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dump = root.join("dump");
+    dump_at(&dump);
+    let catalogs = root.join("shared/Catalogs");
+    fs::create_dir(root.join("shared")).unwrap();
+    fs::rename(dump.join("Catalogs"), &catalogs).unwrap();
+    symlink(&catalogs, dump.join("Catalogs")).unwrap();
+    let common = root.join("objects");
+    fs::create_dir_all(common.join("Ext")).unwrap();
+    for name in ["Склады", "Товары"] {
+        fs::rename(catalogs.join(name), root.join(name)).unwrap();
+        symlink(&common, catalogs.join(name)).unwrap();
+    }
+    fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o311)).unwrap();
+    if catalogs.read_dir().is_ok() {
+        fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o700)).unwrap();
+        return;
+    }
+    for dir in ["dump", "shared"] {
+        let path = format!("{dir}/Catalogs/Склады/Ext/Module.bsl");
+        let (_, results) = write(&root, &exec(), &[&path], &Decision::Allow).await;
+        fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+        assert!(results[0].1.contains("shared/Catalogs"), "{results:?}");
+        assert!(!common.join("Ext/Module.bsl").exists());
+        fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o311)).unwrap();
+    }
+    fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn a_shared_ext_directory_belongs_to_both_catalogs() {
+    let (tmp, root) = dump();
+    let shared = tmp.path().join("modules");
+    fs::create_dir(&shared).unwrap();
+    for name in ["Склады", "Товары"] {
+        let ext = tmp.path().join("Catalogs").join(name).join("Ext");
+        fs::rename(&ext, tmp.path().join(name)).unwrap();
+        naparnik_testkit::link_dir(&shared, &ext).unwrap();
+    }
+    for path in ["Catalogs/Склады/Ext/Module.bsl", "modules/Module.bsl"] {
+        assert_support_question(&root, path, "Catalogs/Товары").await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_real_file_of_a_linked_description_belongs_to_its_catalog() {
+    let (_tmp, root) = dump();
+    let link = root.join("Catalogs/Товары.xml");
+    let real = root.join("description.xml");
+    fs::rename(&link, &real).unwrap();
+    std::os::unix::fs::symlink(&real, link).unwrap();
+    let original = fs::read(&real).unwrap();
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let deny = Decision::Deny { comment: None };
+    let (questions, results) = write(&root, &setup, &["description.xml"], &deny).await;
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert!(questions[0].0.contains("Catalogs/Товары"), "{questions:?}");
+    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+    assert_eq!(fs::read(real).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_write_uses_the_full_link_name_in_a_searchable_directory() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 

@@ -152,6 +152,10 @@ pub struct SupportLock {
 
 #[derive(Debug, Default)]
 struct Memory {
+    #[cfg(test)]
+    directory_reads: usize,
+    #[cfg(test)]
+    directory_limit: Option<usize>,
     /// The names stay with the session when the contents are read again.
     inputs: BTreeSet<PathBuf>,
     /// By the support file.
@@ -167,6 +171,7 @@ struct Cached {
     source: PathBuf,
     stamp: (u64, Option<SystemTime>),
     support: Arc<Support>,
+    shared: Arc<shared::Cache>,
 }
 
 #[derive(Clone, Copy)]
@@ -197,32 +202,30 @@ impl SupportLock {
         self.mode
     }
 
-    pub(crate) fn in_supported_dump(&self, link: &Path) -> bool {
-        !self.dumps_of(link, Lookup::Edit).is_empty()
-    }
-
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
     fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
-        self.check_in(project, files, &[], &[])
+        self.check_in(project, files, &[], &[], &[]).unwrap()
     }
 
-    /// The locked objects along the paths in `files`, without those the user agreed to. Reads files.
+    /// The locked objects along the paths in `files`, or the directory where ownership
+    /// could not be determined. `unlisted` holds failed listings during path resolution.
     pub(crate) fn check_in(
         &self,
         project: &Path,
         files: &[PathBuf],
         roots: &[PathBuf],
         added: &[PathBuf],
-    ) -> Checked {
+        unlisted: &[PathBuf],
+    ) -> Result<Checked, PathBuf> {
         let mut out = Checked::default();
         if self.mode == SupportMode::Off {
-            return out;
+            return Ok(out);
         }
-        let inputs = self.linked_inputs(project, files, roots, added);
+        let inputs = self.linked_inputs(project, files, roots, added, unlisted)?;
         for file in files.iter().chain(&inputs) {
             let object = support_input(file, project)
                 .inspect(|_| self.remember_input(file))
@@ -235,7 +238,7 @@ impl SupportLock {
                 out.locked.push(object);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The object an edit of `file`, one of `files` that change together, is asked about.
@@ -399,6 +402,7 @@ impl SupportLock {
             source: source.to_owned(),
             stamp,
             support: Arc::clone(&support),
+            shared: Arc::default(),
         };
         memory.files.insert(path.to_owned(), entry);
         support

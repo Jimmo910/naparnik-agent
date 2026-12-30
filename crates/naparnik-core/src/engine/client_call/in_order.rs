@@ -176,7 +176,7 @@ impl State {
         let checked = &run.checked;
         if let Some(edit) = &run.edit {
             let files = written_files(Risk::Edit, checked.tool.paths(&run.args, ctx));
-            let Some(now) = self.look_at(files).await? else {
+            let Ok(now) = self.look_at(files).await? else {
                 return Ok(false);
             };
             if !now.locked.is_empty() || now.targets != edit.targets {

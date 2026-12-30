@@ -166,13 +166,12 @@ impl State {
         let name = decided_as.as_deref().unwrap_or(&call.name);
         let writes = paths.iter().any(|p| matches!(p, PathAccess::Write(_)));
         let changes = written_files(risk, paths.clone());
-        let Some(Seen { targets, locked }) = self.look_at(changes).await? else {
-            let reason = (
-                model_text::EDIT_PATH_UNKNOWN.into(),
-                text::EDIT_PATH_UNKNOWN.into(),
-            );
-            self.reject(&call.id, reason, stats);
-            return Ok(None);
+        let Seen { targets, locked } = match self.look_at(changes).await? {
+            Ok(seen) => seen,
+            Err(reason) => {
+                self.reject(&call.id, reason, stats);
+                return Ok(None);
+            }
         };
         // After what was waited for: the mode may have changed meanwhile.
         let mode = self.policy.mode();
