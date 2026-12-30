@@ -64,6 +64,24 @@ fn an_answer_that_fits_is_alone_on_stdout() {
 }
 
 #[test]
+fn one_fence_around_the_answer_is_taken_off_without_a_repair() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    put_schema(&sb, SCHEMA);
+    // The whole answer is one untagged code fence. The mock holds no reply to a repair request,
+    // so a repair would end this run with an error.
+    expect_turns(&server, &["```\n{\"verdict\": \"ok\"}\n```\n"]);
+    let r = exec_with_schema(&sb, &server, &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.stdout, "{\"verdict\":\"ok\"}\n");
+    assert!(!r.stderr.contains("повторный запрос"), "{}", r.stderr);
+    server.verify();
+    // One request to the model: taking the fence off costs no repair.
+    let sent = sent(&server);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[test]
 fn a_wrong_answer_is_repaired_by_the_next_turn() {
     let sb = Sandbox::new();
     let server = MockServer::start();
@@ -210,6 +228,31 @@ fn json_mode_adds_the_answer_to_the_last_event() {
     assert_eq!(ends[1]["denied_calls"], 0);
     assert_eq!(ends[1]["last_message_uuid"], "a1");
     server.verify();
+}
+
+#[test]
+fn json_mode_takes_the_fence_off_the_answer() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    put_schema(&sb, SCHEMA);
+    expect_turns(&server, &["```\n{\"verdict\": \"ok\"}\n```\n"]);
+    let r = exec_with_schema(&sb, &server, &["--json"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let events: Vec<Value> = r
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "turn_completed")
+        .collect();
+    assert_eq!(ends.len(), 1, "{}", r.stdout);
+    // The bare JSON, never the fence around it.
+    assert_eq!(ends[0]["structured"], json!({"verdict": "ok"}));
+    server.verify();
+    let sent = sent(&server);
+    assert_eq!(sent.len(), 1, "{sent:?}");
 }
 
 #[test]
