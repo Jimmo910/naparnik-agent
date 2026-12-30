@@ -161,32 +161,75 @@ fn a_short_paste_shows_the_refusal_below_the_open_permission_question() {
 }
 
 #[test]
+fn refused_text_with_a_slash_prompts_for_escape_before_a_choice() {
+    for end in [KeyCode::Esc, KeyCode::Enter] {
+        let shown = Instant::now();
+        let mut ui = permission_question(shown);
+        let mut at = shown + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(at, keys("src/main.rs"))).is_empty());
+        for code in [KeyCode::Char('y'), KeyCode::Tab] {
+            assert!(screen(&ui).contains("нажмите Esc, затем ответьте"));
+            at += ANSWER_DELAY * 2;
+            assert!(apply(&mut ui, pass(at, [key(code)])).is_empty());
+            assert!(ui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+            assert!(ui.approval.as_ref().unwrap().comment.is_none());
+            for width in [40, 60, 80] {
+                let hint = dialog_lines(&ui, width, 24).last().unwrap().to_string();
+                assert!(
+                    hint.contains("текст не принят") && hint.contains("Esc"),
+                    "{hint}"
+                );
+                assert!(!hint.contains("y/n") && !hint.contains("Tab"), "{hint}");
+            }
+        }
+        at += ANSWER_DELAY * 2;
+        assert!(apply(&mut ui, pass(at, [key(end)])).is_empty());
+        assert!(screen(&ui).contains("Tab — пояснение"));
+        assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("\t"))).is_empty());
+        assert_eq!(ui.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+        assert!(!screen(&ui).contains("текст не принят"));
+    }
+}
+
+#[test]
 fn the_permission_hint_stays_until_a_separate_choice() {
-    for choice in [KeyCode::Tab, KeyCode::Down, KeyCode::Char('n')] {
+    use naparnik_core::protocol::Decision;
+
+    for choice in [
+        KeyCode::Tab,
+        KeyCode::Down,
+        KeyCode::Char('n'),
+        KeyCode::Char('y'),
+    ] {
         let shown = Instant::now();
         let mut ui = permission_question(shown);
         let at = shown + ANSWER_DELAY;
-        let hint = "Tab ещё раз — пояснение";
+        let hint = "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз";
         assert!(!screen(&ui).contains(hint));
         assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
         assert!(screen(&ui).contains(hint));
-        let tab = at + ANSWER_DELAY * 5;
-        assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
+        let first = at + ANSWER_DELAY * 5;
+        assert!(apply(&mut ui, pass(first, [key(choice)])).is_empty());
         for gap in [ANSWER_GAP, Duration::from_millis(100), ANSWER_DELAY] {
-            assert!(ui.handle(AppInput::Tick(tab + gap)).is_empty());
+            assert!(ui.handle(AppInput::Tick(first + gap)).is_empty());
             assert!(ui.approval.as_ref().unwrap().comment.is_none());
             assert!(screen(&ui).contains(hint));
         }
-        let next = tab + ANSWER_DELAY * 2;
+        let next = first + ANSWER_DELAY * 2;
         assert!(apply(&mut ui, pass(next, [key(choice)])).is_empty());
         let fx = ui.handle(AppInput::Tick(next + ANSWER_DELAY));
         assert!(!screen(&ui).contains(hint));
-        if choice == KeyCode::Char('n') {
+        if let KeyCode::Char(c) = choice {
+            let decision = if c == 'y' {
+                Decision::Allow
+            } else {
+                Decision::Deny { comment: None }
+            };
             assert_eq!(
                 fx,
                 [AppEffect::SendOp(Op::Approval {
                     request_id: 42,
-                    decision: naparnik_core::protocol::Decision::Deny { comment: None },
+                    decision,
                 })]
             );
         } else {
@@ -215,7 +258,7 @@ fn the_one_line_paste_hint_names_only_available_keys() {
         let at = shown + ANSWER_DELAY;
         assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
         let comment = kind != ApprovalKind::ServerToolLimit;
-        for width in [40, 60, 80, 100] {
+        for width in [40, 60, 79, 80, 100] {
             let lines = dialog_lines(&ui, width, 24);
             let hint = lines.last().unwrap();
             assert!(hint.width() <= usize::from(width));
@@ -223,9 +266,15 @@ fn the_one_line_paste_hint_names_only_available_keys() {
             assert!(hint.contains("текст не принят"), "{hint}");
             assert!(hint.contains("y/n"), "{hint}");
             assert_eq!(hint.contains("Tab"), comment);
-            assert_eq!(hint.contains("ещё"), comment);
-            if width >= 80 {
-                assert_eq!(hint.contains("пояснение"), comment);
+            if width >= 60 {
+                assert_eq!(hint.contains("Tab — пояснение"), comment);
+                assert!(
+                    hint.ends_with("Не вышло? Повторите")
+                        || hint.ends_with("Не сработало? Нажмите ещё раз"),
+                    "{hint}"
+                );
+            } else {
+                assert!(hint.contains("повторите y/n"), "{hint}");
             }
         }
     }
@@ -274,7 +323,7 @@ fn the_hint_stays_with_text_across_separate_reads() {
         assert!(apply(&mut ui, batch).is_empty());
         assert!(ui.handle(AppInput::Tick(next + ANSWER_DELAY)).is_empty());
         assert!(ui.approval.as_ref().unwrap().comment.is_none());
-        assert!(screen(&ui).contains("Tab ещё раз — пояснение"));
+        assert!(screen(&ui).contains("Tab — пояснение"));
     }
 }
 
@@ -286,11 +335,11 @@ fn a_marked_paste_shows_the_hint_until_the_comment_opens() {
     let paste = TermEvent::Paste("y\ttext".into());
     assert!(apply(&mut ui, pass(at, [paste])).is_empty());
     assert!(ui.approval.as_ref().unwrap().comment.is_none());
-    assert!(screen(&ui).contains("Tab ещё раз — пояснение"));
+    assert!(screen(&ui).contains("Tab — пояснение. Не сработало? Нажмите ещё раз"));
     let tab = at + ANSWER_DELAY;
     assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
     assert_eq!(ui.approval.as_ref().unwrap().comment.as_deref(), Some(""));
-    assert!(!screen(&ui).contains("Tab ещё раз — пояснение"));
+    assert!(!screen(&ui).contains("текст не принят"));
 }
 
 #[test]

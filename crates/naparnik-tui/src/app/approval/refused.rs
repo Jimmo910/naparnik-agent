@@ -228,7 +228,9 @@ impl ApprovalPrompt {
             out.pop();
         }
         let hint = if self.asked.is_some() {
-            text::TEXT_REFUSED.to_owned()
+            text::ANSWER_FIRST.to_owned()
+        } else if self.slash_input {
+            text::slash_refused(width)
         } else {
             let comment = self.choices().contains(&super::Choice::DenyWithComment);
             text::approval_refused(width, comment)

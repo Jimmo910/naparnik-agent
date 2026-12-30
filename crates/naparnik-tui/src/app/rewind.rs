@@ -161,7 +161,7 @@ impl Rewind {
         out.push(dim(text::REWIND_KEYS));
         if dialog.text_refused {
             out.push(Line::from(Span::styled(
-                text::TEXT_REFUSED,
+                text::ANSWER_FIRST,
                 theme.warning(),
             )));
         }

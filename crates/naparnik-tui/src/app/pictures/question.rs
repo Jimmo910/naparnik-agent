@@ -76,12 +76,12 @@ impl Question {
             (false, false) => return Line::from(text::FILE_KEYS),
             (true, true) => (
                 text::FILE_MORE,
-                text::FILE_REFUSED,
+                text::TEXT_REFUSED,
                 text::FILE_SCROLL_REFUSED,
             ),
             (false, true) => (
                 text::FILE_ARROWS,
-                text::TEXT_REFUSED,
+                text::ANSWER_FIRST,
                 text::FILE_CHOICE_REFUSED,
             ),
         };

@@ -236,17 +236,26 @@ pub(crate) const APPROVAL_LINE_BREAK: &str = "↵";
 pub(crate) const APPROVAL_COMMENT: &str = "Пояснение:";
 pub(crate) const APPROVAL_COMMENT_KEYS: &str =
     "Enter - отказать с пояснением; Esc - отказать без него";
-/// Under a question while text was pasted or typed in a burst.
-pub(crate) const TEXT_REFUSED: &str = "Открыт вопрос, текст не принят: сначала ответьте";
+/// Shared by the short notice and the hints under open questions.
+pub(crate) const TEXT_REFUSED: &str = "текст не принят";
+pub(crate) const ANSWER_FIRST: &str = "Открыт вопрос, текст не принят: сначала ответьте";
+pub(crate) fn slash_refused(width: u16) -> String {
+    if width >= 45 {
+        format!("{TEXT_REFUSED} · нажмите Esc, затем ответьте")
+    } else {
+        format!("{TEXT_REFUSED} · сначала Esc")
+    }
+}
 /// The permission notice takes one row, including on a narrow screen.
 pub(crate) fn approval_refused(width: u16, comment: bool) -> String {
-    match (comment, width) {
-        (true, 80..) => format!("{TEXT_REFUSED} (y/n) · Tab ещё раз — пояснение"),
-        (true, 60..=79) => format!("{TEXT_REFUSED} y/n·ещё Tab"),
-        (true, _) => "текст не принят · y/n · Tab ещё раз".into(),
-        (false, 54..) => format!("{TEXT_REFUSED} (y/n)"),
-        (false, _) => "текст не принят · y/n".into(),
-    }
+    let keys = match (comment, width) {
+        (true, 80..) => "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз",
+        (true, 60..=79) => "y/n, Tab — пояснение. Не вышло? Повторите",
+        (true, _) => "повторите y/n или Tab",
+        (false, 60..) => "y/n — ответ. Не сработало? Нажмите ещё раз",
+        (false, _) => "повторите y/n",
+    };
+    format!("{TEXT_REFUSED} · {keys}")
 }
 pub(crate) const COMMENT_WAIT: &str = "Сделайте паузу и нажмите Enter";
 pub(crate) const COMMENT_RETRY: &str = "Проверьте текст. После паузы нажмите Enter";
@@ -279,7 +288,6 @@ pub(crate) const PASTE_WITHOUT_TEXT: &str =
     "В буфере обмена нет текста. Для картинки выполните /attach --clipboard.";
 pub(crate) const FILE_KEYS: &str = "← → выбор · Enter подтвердить · Esc отмена";
 pub(crate) const FILE_ARROWS: &str = "← →, затем Enter";
-pub(crate) const FILE_REFUSED: &str = "текст не принят";
 pub(crate) const FILE_SCROLL_REFUSED: &str = "PgDn далее · Esc · текст не принят";
 pub(crate) const FILE_CHOICE_REFUSED: &str = "← →, затем Enter · текст не принят";
 pub(crate) const FILE_MORE: &str = "PgDn далее · PgUp назад · Esc отмена";
