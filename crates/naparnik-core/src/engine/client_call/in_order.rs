@@ -135,7 +135,10 @@ impl State {
         stats: &mut TurnStats,
     ) -> Result<bool, Stop> {
         let atomic = run.edit.as_ref().is_some_and(|edit| edit.atomic);
-        let before = self.keep_before(&run.changes, atomic).await?;
+        let before = match &run.edit {
+            Some(edit) => self.keep_before(&edit.targets).await?,
+            None => Default::default(),
+        };
         let mut ctx = ctx.for_call(&run.call_id);
         ctx.unsandboxed = run.unsandboxed;
         ctx.unsandboxed_asks = !self.policy.skips_confirmations();

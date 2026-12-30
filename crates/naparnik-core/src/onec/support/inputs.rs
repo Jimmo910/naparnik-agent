@@ -14,11 +14,16 @@ use crate::permissions::resolve_path;
 #[derive(Debug, Default)]
 pub(super) struct Roots {
     dirs: BTreeSet<PathBuf>,
-    complete: bool,
+    retry: BTreeSet<PathBuf>,
 }
 
-fn probe_roots(dir: &Path, fs: &mut RealFs) -> Roots {
-    let listing = probe(fs, &ProbeLimits::default());
+fn probe_roots(dir: &Path, fs: &mut RealFs, retry: BTreeSet<PathBuf>) -> Roots {
+    let limits = ProbeLimits::default();
+    let listing = if retry.is_empty() {
+        probe(fs, &limits)
+    } else {
+        fs.retry(retry, &limits)
+    };
     let report = classify(&listing);
     let mut dirs: BTreeSet<_> = report
         .roots()
@@ -37,7 +42,7 @@ fn probe_roots(dir: &Path, fs: &mut RealFs) -> Roots {
     }
     Roots {
         dirs,
-        complete: !fs.incomplete,
+        retry: std::mem::take(&mut fs.incomplete),
     }
 }
 
@@ -51,7 +56,7 @@ impl SupportLock {
         &self,
         dir: &Path,
         dirs: &mut BTreeSet<PathBuf>,
-        discover: impl FnOnce(&Path) -> Roots,
+        discover: impl FnOnce(&Path, BTreeSet<PathBuf>) -> Roots,
     ) {
         dirs.insert(dir.to_owned());
         dirs.insert(dir.join("src"));
@@ -60,20 +65,30 @@ impl SupportLock {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        if let Some(roots) = cache().get(dir).filter(|r| r.complete) {
-            dirs.extend(roots.dirs.iter().cloned());
-            return;
-        }
+        let retry = match cache().get(dir) {
+            Some(roots) if roots.retry.is_empty() => {
+                dirs.extend(roots.dirs.iter().cloned());
+                return;
+            }
+            Some(roots) => roots.retry.clone(),
+            None => BTreeSet::new(),
+        };
         // Agents share the cache. Keep directory access outside the critical section.
-        let found = discover(dir);
+        let mut found = discover(dir, retry.clone());
         let mut probed = cache();
-        let roots = probed.entry(dir.to_owned()).or_default();
-        roots.dirs.extend(found.dirs);
-        roots.complete |= found.complete;
-        dirs.extend(roots.dirs.iter().cloned());
+        if let Some(known) = probed.remove(dir) {
+            found.dirs.extend(known.dirs);
+            if known.retry.is_empty() {
+                found.retry.clear();
+            } else if !found.retry.is_empty() {
+                found.retry.extend(known.retry.difference(&retry).cloned());
+            }
+        }
+        dirs.extend(found.dirs.iter().cloned());
+        probed.insert(dir.to_owned(), found);
     }
 
-    /// Match the edit targets to the support files of the known dumps.
+    /// Match the edit targets to the support files and object directories of known dumps.
     pub(super) fn linked_inputs(
         &self,
         project: &Path,
@@ -82,7 +97,7 @@ impl SupportLock {
         added: &[PathBuf],
     ) -> Vec<PathBuf> {
         let mut dirs = BTreeSet::new();
-        let discover = |dir: &Path| probe_roots(dir, &mut RealFs::new(dir));
+        let discover = |dir: &Path, retry| probe_roots(dir, &mut RealFs::new(dir), retry);
         self.include_roots(project, &mut dirs, discover);
         dirs.extend(roots.iter().cloned());
         for dir in added {
@@ -108,11 +123,14 @@ impl SupportLock {
             targets.contains(target.as_path())
                 || (!missing.is_empty() && !target.exists() && missing.contains(&folded(&target)))
         };
-        inputs
-            .into_iter()
-            .filter(|path| !targets.contains(path.as_path()))
-            .filter(|path| source(path).is_some_and(matches))
-            .collect()
+        let mut related = self.shared_objects(&inputs, files);
+        related.extend(
+            inputs
+                .into_iter()
+                .filter(|path| !targets.contains(path.as_path()))
+                .filter(|path| source(path).is_some_and(matches)),
+        );
+        related.into_iter().collect()
     }
 
     /// Metadata queries use a support file within its own dump, also for a cached answer.

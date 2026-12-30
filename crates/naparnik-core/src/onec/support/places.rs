@@ -151,7 +151,7 @@ pub(super) fn is_of_object(file: &Path, root: &Path, format: DumpFormat) -> bool
     ext || (described && single.is_empty() && is_named(file.extension(), "xml"))
 }
 
-fn is_part_collection(name: Option<&OsStr>) -> bool {
+pub(super) fn is_part_collection(name: Option<&OsStr>) -> bool {
     PARTS.iter().any(|part| is_named(name, part))
 }
 

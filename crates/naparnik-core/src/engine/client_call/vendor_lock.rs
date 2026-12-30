@@ -8,7 +8,7 @@ use super::{State, Stop};
 use crate::config::SupportMode;
 use crate::engine::PreambleSource;
 use crate::onec::support::text::vendor_lock;
-use crate::onec::support::{LockedObject, object_link};
+use crate::onec::support::{LockedObject, SupportLock, object_link};
 use crate::permissions::protected::{opened, resolve_links};
 use crate::permissions::{PolicyDecision, resolve_path};
 use crate::refusal::{DenyReason, Note};
@@ -49,16 +49,24 @@ fn owner_path(link: &Path, rest: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+fn short_name(name: &str) -> bool {
+    cfg!(windows) && name.contains('~')
+}
+
 /// Collect the names of objects sharing a directory, including Windows junctions.
 fn junction_names(link: &Path, to: &Path) -> Option<Vec<PathBuf>> {
     let name = link.file_name()?.to_string_lossy();
     let object = object_link(link);
-    let short = cfg!(windows) && name.contains('~');
+    let short = short_name(&name);
     if !object && !short {
         return Some(vec![link.to_owned()]);
     }
     let target = link.canonicalize().ok();
-    let mut found = Vec::new();
+    let mut found = if short {
+        Vec::new()
+    } else {
+        vec![link.to_owned()]
+    };
     for entry in link.parent()?.read_dir().ok()? {
         let path = entry.ok()?.path();
         if !object
@@ -69,18 +77,35 @@ fn junction_names(link: &Path, to: &Path) -> Option<Vec<PathBuf>> {
         {
             return Some(vec![path]);
         }
-        if path.read_link().is_ok_and(|other| {
-            other == to || target.is_some() && path.canonicalize().ok() == target
-        }) {
+        if (short || path != link)
+            && path.read_link().is_ok_and(|other| {
+                other == to || target.is_some() && path.canonicalize().ok() == target
+            })
+        {
             found.push(path);
         }
     }
     (!found.is_empty()).then_some(found)
 }
 
+fn owner_names(link: &Path, to: &Path, support: &SupportLock) -> Option<Vec<PathBuf>> {
+    if support.mode() == SupportMode::Off {
+        return Some(Vec::new());
+    }
+    junction_names(link, to).or_else(|| {
+        let name = link.file_name()?.to_string_lossy();
+        (!short_name(&name) && !support.in_supported_dump(link)).then(|| vec![link.to_owned()])
+    })
+}
+
 /// Expand one link per pass, including links in the path it names. Ordinary name
 /// normalization (case, Windows short names) already gives the object's spelling.
-fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> Option<PathBuf> {
+fn edit_target(
+    file: &Path,
+    cwd: &Path,
+    other: &mut Vec<PathBuf>,
+    support: &SupportLock,
+) -> Option<PathBuf> {
     let mut path = opened(file, cfg!(windows));
     for _ in 0..crate::onec::support::LINK_STEPS {
         let mut next = None;
@@ -100,7 +125,7 @@ fn edit_target(file: &Path, cwd: &Path, other: &mut Vec<PathBuf>) -> Option<Path
         let Some((link, rest, expanded, to)) = next else {
             return Some(target);
         };
-        for link in junction_names(&link, &to)? {
+        for link in owner_names(&link, &to, support)? {
             if let Some(name) = owner_path(&link, &rest)
                 && !other.contains(&name)
             {
@@ -137,7 +162,9 @@ impl State {
         let check = tokio::task::spawn_blocking(move || {
             let root = resolve_path(&project, &cwd);
             let mut other = Vec::new();
-            let targets = files.iter().map(|file| edit_target(file, &cwd, &mut other));
+            let targets = files
+                .iter()
+                .map(|file| edit_target(file, &cwd, &mut other, &support));
             let mut paths = targets.collect::<Option<Vec<_>>>()?;
             paths.extend(other);
             let checked = support.check_in(&root, &paths, &dirs, &added);
@@ -205,9 +232,25 @@ fn a_chain_of_directory_names_keeps_the_owner_of_the_module() {
     std::os::unix::fs::symlink(&root, &module).unwrap();
     let path = PathBuf::from("here/".repeat(41)).join("Catalogs/Stock/Ext/Module.bsl");
     let mut names = Vec::new();
-    let target = edit_target(&path, &root, &mut names);
+    let target = edit_target(&path, &root, &mut names, &SupportLock::default());
     assert!(names.contains(&module.join("Module.bsl")));
     assert_eq!(target, Some(root.join("Module.bsl")));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_full_link_name_stays_with_the_listed_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("Catalogs");
+    std::fs::create_dir(&dir).unwrap();
+    let to = Path::new("../shared");
+    let link = dir.join("Stock");
+    let other = dir.join("Products");
+    std::os::unix::fs::symlink(to, &other).unwrap();
+    let names = junction_names(&link, to).unwrap();
+    assert!(names.contains(&link));
+    assert!(names.contains(&other));
 }
 
 #[cfg(all(test, unix))]
@@ -222,7 +265,8 @@ fn object_links_can_use_relative_and_absolute_names() {
     std::os::unix::fs::symlink("../shared", catalogs.join("Stock")).unwrap();
     std::os::unix::fs::symlink(&shared, catalogs.join("Products")).unwrap();
     let mut names = Vec::new();
-    let target = edit_target(Path::new("Catalogs/Stock/file"), &root, &mut names);
+    let path = Path::new("Catalogs/Stock/file");
+    let target = edit_target(path, &root, &mut names, &SupportLock::default());
     assert_eq!(target, Some(shared.join("file")));
     names.sort();
     assert_eq!(
@@ -267,7 +311,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut other = Vec::new();
         let path = Path::new("Catalogs/stocklocations/file");
-        let target = edit_target(path, &root, &mut other);
+        let target = edit_target(path, &root, &mut other, &SupportLock::default());
         assert_eq!(target, Some(dir.join("file")));
         assert!(other.is_empty(), "{other:?}");
     }

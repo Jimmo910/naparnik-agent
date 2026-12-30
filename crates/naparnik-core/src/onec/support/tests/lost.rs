@@ -122,6 +122,32 @@ fn another_spelling_of_a_lost_object_is_that_object() {
     assert!(is_free(&root, "Tasks/Mast.xml"));
 }
 
+#[test]
+fn the_shared_form_directory_uses_the_form_rule() {
+    let (tmp, root) = place_with(&[(1, CATALOG), (0, FORM)]);
+    let lock = SupportLock::default();
+    let form = "Catalogs/Товары/Forms/Форма";
+    let module = "shared/Ext/Form/Module.bsl";
+    let shared = tmp.path().join("shared");
+    fs::rename(root.join(form), &shared).unwrap();
+    assert!(locked(&lock, &root, module).is_empty());
+    naparnik_testkit::link_dir(&shared, &tmp.path().join(form)).unwrap();
+    assert_eq!(locked(&lock, &root, module), [form]);
+}
+
+#[test]
+fn cache_invalidation_recognizes_the_input_by_name() {
+    let root = Path::new("project/alias/../dump");
+    let path = root.join("eXt/parentCONFIGURATIONS.bin");
+    assert_eq!(input_parts(&path), Some((root, "Ext", SUPPORT_FILE)));
+    let path = root.join("configuration/Configuration.distr");
+    assert_eq!(
+        input_parts(&path),
+        Some((root, "Configuration", "Configuration.distr"))
+    );
+    assert_eq!(input_parts(&root.join("other/Configuration.distr")), None);
+}
+
 /// A support file written over within the time and the size it had is read again.
 #[test]
 fn a_support_file_that_was_written_is_read_again() {

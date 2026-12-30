@@ -8,7 +8,6 @@ use std::sync::{Arc, PoisonError};
 
 use super::{State, Stop};
 use crate::model_text;
-use crate::permissions::resolve_path;
 use crate::protocol::Event;
 use crate::rewind::{Backups, FileChange, FileState, Mark, NotRestored, Place, Request, text};
 use crate::tool::ToolOutcome;
@@ -70,13 +69,17 @@ impl State {
     /// Keep one copy per turn, but check for intervening edits before every call.
     pub(super) async fn keep_before(
         &mut self,
-        changes: &[PathBuf],
-        atomic: bool,
+        targets: &[PathBuf],
     ) -> Result<BTreeMap<PathBuf, FileState>, Stop> {
         let Some(backups) = self.backups() else {
             return Ok(BTreeMap::new());
         };
-        let paths = self.real_paths(changes);
+        // still_allowed just verified these resolved targets. The journal needs UTF-8.
+        let paths: Vec<_> = targets
+            .iter()
+            .filter(|p| p.to_str().is_some())
+            .cloned()
+            .collect();
         let repeated: HashSet<_> = paths
             .iter()
             .filter(|path| self.kept.contains(*path))
@@ -84,14 +87,14 @@ impl State {
             .collect();
         let guard = self.policy.guard().clone();
         let copies = Arc::clone(&backups);
-        let mut before = states(paths, move |path| {
+        let copy = states(paths, move |path| {
             if repeated.contains(path) {
                 copies.state(path)
             } else {
                 copies.keep(path, &guard)
             }
-        })
-        .await;
+        });
+        let mut before = self.race(copy).await?;
         let mut uncovered = Vec::new();
         for (path, state) in &before {
             self.kept.insert(path.clone());
@@ -99,7 +102,7 @@ impl State {
                 path: path.clone(),
                 state: state.clone(),
             });
-            if atomic && *state == FileState::NotCovered {
+            if *state == FileState::NotCovered {
                 uncovered.push(path.clone());
             }
         }
@@ -141,12 +144,6 @@ impl State {
             };
             self.mark(&Mark::After { path, state });
         }
-    }
-
-    /// With the links followed. The journal is JSON: a path that is not UTF-8 is left out.
-    fn real_paths(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        let real = paths.iter().map(|p| resolve_path(p, &self.config.cwd));
-        real.filter(|p| p.to_str().is_some()).collect()
     }
 
     pub(super) async fn rewind(&mut self, request: Request) {
@@ -250,14 +247,4 @@ async fn states(
 }
 
 #[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn only_an_interrupted_call_has_a_deadline_for_the_last_read() {
-    let slow = || async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        BTreeMap::from([(PathBuf::from("file"), FileState::Absent)])
-    };
-    let start = tokio::time::Instant::now();
-    assert!(after_states(true, slow()).await.is_empty());
-    assert!(start.elapsed() <= std::time::Duration::from_millis(2100));
-    assert_eq!(after_states(false, slow()).await.len(), 1);
-}
+mod tests;

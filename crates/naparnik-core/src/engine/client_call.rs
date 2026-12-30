@@ -12,7 +12,7 @@ use std::sync::Arc;
 use naparnik_api::{ToolCall, ToolStatus};
 use serde_json::Value;
 
-use super::{QuestionKey, Run, State, Stop, ToolQuestion, TurnStats};
+use super::{QuestionKey, State, Stop, ToolQuestion, TurnStats};
 use crate::config::PermissionMode;
 use crate::onec::support::LockedObject;
 use crate::permissions::PolicyDecision;
@@ -20,8 +20,22 @@ use crate::protocol::{AgentQuestion, ApprovalKind, Decision, Event, Risk, ToolKi
 use crate::refusal::Note;
 use crate::tool::{PathAccess, Tool, ToolContext};
 use crate::{danger, model_text, text};
-pub(super) use in_order::{CheckedCall, Edit, Planned};
+pub(super) use in_order::Planned;
+use in_order::{CheckedCall, Edit};
 use vendor_lock::{Seen, refused_texts};
+
+/// An allowed client call waiting to run.
+pub(super) struct Run {
+    call_id: String,
+    tool: Arc<dyn Tool>,
+    args: Value,
+    checked: Box<CheckedCall>,
+    pub(super) parallel: bool,
+    /// The user approved running it without the sandbox ([`Tool::escalation`]).
+    unsandboxed: bool,
+    /// For the second look at an edit and its backup.
+    edit: Option<Edit>,
+}
 
 /// The call being decided, with what the tool said about it.
 struct Asked<'a> {
@@ -152,7 +166,7 @@ impl State {
         let name = decided_as.as_deref().unwrap_or(&call.name);
         let writes = paths.iter().any(|p| matches!(p, PathAccess::Write(_)));
         let changes = written_files(risk, paths.clone());
-        let Some(Seen { targets, locked }) = self.look_at(changes.clone()).await? else {
+        let Some(Seen { targets, locked }) = self.look_at(changes).await? else {
             let reason = (
                 model_text::EDIT_PATH_UNKNOWN.into(),
                 text::EDIT_PATH_UNKNOWN.into(),
@@ -242,7 +256,6 @@ impl State {
                 atomic: matches!(call.name.as_str(), "edit_file" | "write_file"),
             }),
             unsandboxed,
-            changes,
             tool: self.hooked(name, tool),
         }))
     }

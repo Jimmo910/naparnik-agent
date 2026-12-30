@@ -498,6 +498,35 @@ async fn an_interrupted_write_compares_the_file_without_a_backup() {
 }
 
 #[tokio::test]
+async fn an_interrupted_patch_counts_only_the_changed_file_over_the_copy_limit() {
+    let mut s = Session::new();
+    s.script.expect_create("conv-1");
+    for name in ["a.txt", "b.txt"] {
+        std::fs::File::create(s.file(name))
+            .unwrap()
+            .set_len(naparnik_core::rewind::MAX_FILE_BYTES + 1)
+            .unwrap();
+    }
+    let calls = [("test_command", json!({"command": "patch"}))];
+    batch(&mut s, &calls, ToolStatus::Rejected).await;
+    assert_eq!(s.text("a.txt"), "first");
+    assert_eq!(s.points()[0].changed, 1);
+    let after: Vec<_> = s
+        .read()
+        .records
+        .into_iter()
+        .filter_map(|record| match record {
+            JournalRecord::Mark {
+                mark: Mark::After { path, .. },
+                ..
+            } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after, [s.file("a.txt")]);
+}
+
+#[tokio::test]
 async fn a_write_after_the_interrupt_snapshot_requires_consent() {
     let mut s = Session::with_fake(None, "edit_file");
     s.script.expect_create("conv-1");

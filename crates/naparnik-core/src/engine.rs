@@ -80,7 +80,6 @@ use naparnik_api::{
     ApiError, AssistantMessage, Budget, BudgetLimit, ConversationParams, ErrorKind, SleepFn,
     StreamEvent, ToolCall, ToolContent, ToolStatus,
 };
-use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -99,7 +98,7 @@ use crate::refusal::Note;
 use crate::rules::Rules;
 use crate::sandbox::CommandSandbox;
 use crate::session::{JournalSink, PendingCall, SessionState};
-use crate::tool::{OfferedTools, ReadTracker, Tool, ToolLimits, ToolRegistry};
+use crate::tool::{OfferedTools, ReadTracker, ToolLimits, ToolRegistry};
 use crate::{server_tools, text};
 
 mod skill_tools;
@@ -107,12 +106,12 @@ mod tool_host;
 mod user_command;
 pub use agent_answers::{PersistAgentsFn, QuestionKey};
 pub use attachments::{AttachmentDraft, AttachmentSender, UploadFile};
-use client_call::{Edit, Planned};
+use client_call::{Planned, Run};
 pub use resume::ResumeState;
 pub use skill_tools::{SkillToolCall, SkillToolResults, SkillTools};
 pub use tool_host::{ToolHost, ToolQuestion};
 
-/// Read-only and [`Tool::parallel`] calls of one assistant message run at most this many at a time.
+/// Read-only and [`crate::tool::Tool::parallel`] calls run at most this many at a time.
 pub const MAX_PARALLEL_READS: usize = 8;
 /// The pause before the one retry of a send answered with 409 `conflict`.
 pub const CONFLICT_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -315,7 +314,19 @@ impl Engine {
         backend: Arc<dyn Backend>,
         tools: ToolRegistry,
         policy: PermissionPolicy,
+        config: EngineConfig,
+    ) -> EngineHandle {
+        Self::spawn_with(backend, tools, policy, config, |state| {
+            tokio::spawn(state.run())
+        })
+    }
+
+    fn spawn_with(
+        backend: Arc<dyn Backend>,
+        tools: ToolRegistry,
+        policy: PermissionPolicy,
         mut config: EngineConfig,
+        spawn: impl FnOnce(State) -> JoinHandle<()>,
     ) -> EngineHandle {
         let (ops_tx, ops_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -381,7 +392,7 @@ impl Engine {
             ops: ops_tx,
             events: events_rx,
             tool_events: tool_events_tx,
-            task: tokio::spawn(state.run()),
+            task: spawn(state),
             skill_tools,
             policy: live,
             queue,
@@ -459,21 +470,6 @@ enum Step<T> {
     ToolEvent(Event),
     Question(tool_host::Asked),
     Done(T),
-}
-
-/// An allowed client call waiting to run.
-struct Run {
-    call_id: String,
-    tool: Arc<dyn Tool>,
-    args: Value,
-    checked: Box<client_call::CheckedCall>,
-    parallel: bool,
-    /// The user approved running it without the sandbox ([`Tool::escalation`]).
-    unsandboxed: bool,
-    /// The files an edit writes, for `/rewind`.
-    changes: Vec<PathBuf>,
-    /// For the second look at an edit.
-    edit: Option<Edit>,
 }
 
 #[expect(clippy::struct_excessive_bools)] // gates: existing offender

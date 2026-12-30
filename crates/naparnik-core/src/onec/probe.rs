@@ -1,6 +1,6 @@
 //! The bounded directory probe behind [`super::detect`].
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read as _};
 use std::ops::ControlFlow;
@@ -64,30 +64,59 @@ pub trait ProbeFs {
 pub struct RealFs {
     root: PathBuf,
     /// A subsequent probe can complete a partial directory listing.
-    pub(super) incomplete: bool,
+    pub(super) incomplete: BTreeSet<PathBuf>,
 }
 
 impl RealFs {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
-            incomplete: false,
+            incomplete: BTreeSet::new(),
         }
+    }
+
+    /// Resume a bounded probe at the same depths and with one budget for all retries.
+    pub(super) fn retry(&mut self, dirs: BTreeSet<PathBuf>, limits: &ProbeLimits) -> Listing {
+        let mut queue: Vec<_> = dirs
+            .iter()
+            .map(|dir| (dir.clone(), dir.components().count()))
+            .collect();
+        queue.sort_by_key(|(_, depth)| *depth);
+        self.incomplete = dirs;
+        probe_from(self, limits, queue.into())
+    }
+
+    /// A saved branch is reached through ordinary directories, as in the initial probe.
+    fn check_branch(&self, dir: &Path) -> io::Result<()> {
+        let mut path = self.root.clone();
+        for part in dir {
+            path.push(part);
+            if !path.symlink_metadata()?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+        }
+        Ok(())
     }
 }
 
 impl ProbeFs for RealFs {
     fn read_dir(&mut self, dir: &Path, max: usize) -> io::Result<Vec<ProbeEntry>> {
         let mut entries = Vec::new();
-        let listing = fs::read_dir(self.root.join(dir)).inspect_err(|_| self.incomplete = true)?;
+        if self.incomplete.contains(dir) {
+            self.check_branch(dir)?;
+            self.incomplete.remove(dir);
+        }
+        let mut failed = |_: &io::Error| {
+            self.incomplete.insert(dir.to_owned());
+        };
+        let listing = fs::read_dir(self.root.join(dir)).inspect_err(&mut failed)?;
         for entry in listing.take(max) {
-            let Ok(entry) = entry else {
-                self.incomplete = true;
+            let Ok(entry) = entry.inspect_err(&mut failed) else {
                 continue;
             };
             let is_dir = entry
                 .file_type()
-                .inspect_err(|_| self.incomplete = true)
+                .inspect_err(&mut failed)
                 .is_ok_and(|t| t.is_dir());
             entries.push(ProbeEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
@@ -158,11 +187,22 @@ fn skipped(name: &str) -> bool {
 /// `<Name>.xml` next to a `<Name>` directory). A directory that is a root itself is not
 /// descended into (its subdirectories hold metadata objects, not other roots).
 pub fn probe(fs: &mut dyn ProbeFs, limits: &ProbeLimits) -> Listing {
+    probe_from(fs, limits, VecDeque::from([(PathBuf::new(), 0)]))
+}
+
+fn probe_from(
+    fs: &mut dyn ProbeFs,
+    limits: &ProbeLimits,
+    mut queue: VecDeque<(PathBuf, usize)>,
+) -> Listing {
     let mut listing = Listing::default();
-    let mut queue = VecDeque::from([(PathBuf::new(), 0_usize)]);
+    let mut visited = HashSet::new();
     let mut entries_left = limits.max_entries;
     let mut files_left = limits.max_files;
     while let Some((dir, depth)) = queue.pop_front() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
         if listing.dirs.len() >= limits.max_dirs || entries_left == 0 {
             listing.truncated = true;
             break;

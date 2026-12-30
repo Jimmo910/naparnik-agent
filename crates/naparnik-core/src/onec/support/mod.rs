@@ -19,6 +19,7 @@ mod owners;
 mod parse;
 mod parts;
 mod places;
+mod shared;
 pub(crate) mod text;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -196,6 +197,10 @@ impl SupportLock {
         self.mode
     }
 
+    pub(crate) fn in_supported_dump(&self, link: &Path) -> bool {
+        !self.dumps_of(link, Lookup::Edit).is_empty()
+    }
+
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -273,10 +278,7 @@ impl SupportLock {
     /// if it has kept its size and time.
     pub(crate) fn written(&self, files: &[PathBuf]) {
         let mut memory = self.memory();
-        if files
-            .iter()
-            .any(|file| support_input(file, Path::new("")).is_some())
-        {
+        if files.iter().any(|file| input_parts(file).is_some()) {
             memory.files.clear();
         } else {
             memory
@@ -481,17 +483,23 @@ fn title(root: &OnecRoot) -> String {
     display_path(&root.path)
 }
 
-/// `file` as an object of its own if the state of the support is read from there, in a dump of any
-/// format and also where there is no dump or no such file yet: written there, it would be read.
-fn support_input(file: &Path, project: &Path) -> Option<LockedObject> {
+/// Recognize a support input by its last two components, without file system access.
+fn input_parts(file: &Path) -> Option<(&Path, &'static str, &'static str)> {
     let dir = file.parent()?;
     let name = SUPPORT_FILES
-        .iter()
+        .into_iter()
         .find(|name| is_named(file.file_name(), name))?;
     let mut own = FORMATS.into_iter().map(own_dir);
     let own = own.find(|own| is_named(dir.file_name(), own))?;
+    Some((dir.parent()?, own, name))
+}
+
+/// `file` as an object of its own if the state of the support is read from there, in a dump of any
+/// format and also where there is no dump or no such file yet: written there, it would be read.
+fn support_input(file: &Path, project: &Path) -> Option<LockedObject> {
+    let (root, own, name) = input_parts(file)?;
     let name = format!("{own}/{name}");
-    let place = relative(dir.parent()?, project);
+    let place = relative(root, project);
     Some(LockedObject {
         name: full_name(&place, &name),
         key: (place, ObjectId::Named(name.into())),
