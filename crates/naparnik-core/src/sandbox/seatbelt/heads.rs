@@ -53,7 +53,7 @@ impl HeadDirs {
             Some(policy),
         );
         *state = match &result {
-            Err(SandboxError::ScanDirectory(_)) => None,
+            Err(error) if error.retry_scan() => None,
             _ => Some((result.clone(), SCAN_REUSES)),
         };
         result
@@ -132,6 +132,41 @@ pub fn rules(
 mod tests {
     use super::*;
     use crate::sandbox::seatbelt::{profile_arguments, profile_with};
+
+    #[test]
+    fn git_links_have_the_same_targets_above_and_inside_a_checkout() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let temp = fs::canonicalize(tmp.path()).unwrap();
+        let main = temp.join("main");
+        let sub = main.join("src");
+        let entry = main.join(".git");
+        let store = temp.join("store");
+        let pointer = temp.join("other/files/pointer");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        fs::write(&pointer, "gitdir: ../store\n").unwrap();
+        let check = |expected: &[PathBuf]| {
+            for root in [&main, &sub] {
+                let policy = SandboxPolicy {
+                    temp_dir: temp.clone(),
+                    write_roots: vec![temp.clone()],
+                    git_roots: vec![root.clone()],
+                    ..SandboxPolicy::default()
+                };
+                assert_eq!(HeadDirs::default().get(&policy).unwrap(), expected);
+            }
+        };
+        symlink(&store, &entry).unwrap();
+        check(&[]);
+        fs::create_dir(&store).unwrap();
+        check(std::slice::from_ref(&store));
+        fs::rename(&entry, temp.join("saved")).unwrap();
+        symlink(&pointer, &entry).unwrap();
+        check(std::slice::from_ref(&store));
+    }
 
     #[test]
     fn submodules_and_inner_worktrees_share_the_name_rules() {

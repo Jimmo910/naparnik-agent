@@ -211,7 +211,7 @@ impl SecretsCache {
         }
         self.scans.fetch_add(1, Ordering::Relaxed);
         let result = ProjectScan::walk_in(policy, limits, &search);
-        if matches!(result, Err(SandboxError::ScanDirectory(_))) {
+        if result.as_ref().is_err_and(SandboxError::retry_scan) {
             *state = None;
             return result;
         }

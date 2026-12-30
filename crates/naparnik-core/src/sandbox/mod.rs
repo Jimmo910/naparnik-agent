@@ -153,6 +153,14 @@ pub enum SandboxError {
 }
 
 impl SandboxError {
+    /// Check the path again on the next command, including after an external edit.
+    fn retry_scan(&self) -> bool {
+        matches!(
+            self,
+            Self::ScanDirectory(_) | Self::GitPathFile(_) | Self::GitSymlink(_)
+        )
+    }
+
     /// The reason in a tool result (English; the [`fmt::Display`] form is the Russian one for
     /// the screen). The free-form Russian details of `Unavailable` and `Other` stay on the
     /// screen and in `naparnik doctor`.

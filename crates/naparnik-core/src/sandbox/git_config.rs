@@ -345,13 +345,13 @@ pub fn git_dir_of(location: &Path) -> Option<PathBuf> {
     if meta.file_type().is_symlink() {
         return fs::canonicalize(location).ok().filter(|t| t.is_dir());
     }
-    gitfile_dir(location).ok().flatten()
+    gitfile_dir(location, location).ok().flatten()
 }
 
-/// The existing directory a `.git` file names. `Ok(None)`: there is no file, or it names none. An
-/// error: the file cannot be read as [`read_small_bytes`] reads.
-pub(super) fn gitfile_dir(path: &Path) -> Result<Option<PathBuf>, &'static str> {
-    let content = read_small_bytes(path)?;
+/// The directory named in `source`, relative to the `.git` entry at `path`.
+/// `Ok(None)` means the file or the directory is absent.
+pub(super) fn gitfile_dir(path: &Path, source: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let content = read_small_bytes(source)?;
     let named = content.and_then(|content| gitfile_target(&content));
     Ok(named.and_then(|named| existing_dir(&path.parent()?.join(named))))
 }

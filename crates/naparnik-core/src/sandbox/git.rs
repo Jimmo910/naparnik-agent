@@ -201,17 +201,15 @@ pub(super) fn profile_dirs(
         if let Some(policy) = policy
             && (git || name.eq_ignore_ascii_case(GIT_DIR))
         {
-            for path in git_paths(&entry.path())? {
-                if needs_rules(policy, &path) {
-                    found.insert(path);
-                }
-            }
+            profile_entry(policy, &entry.path(), &mut found)?;
         }
         Ok(())
     })?;
     if let Some(policy) = policy {
-        let linked = linked_dirs(&policy.linked_git)?;
-        for path in parent_entries(policy)?.into_iter().chain(linked) {
+        for entry in parent_paths(policy) {
+            profile_entry(policy, &entry, &mut found)?;
+        }
+        for path in linked_dirs(&policy.linked_git)? {
             if needs_rules(policy, &path) {
                 found.insert(path);
             }
@@ -219,6 +217,29 @@ pub(super) fn profile_dirs(
     }
     heads.extend(found);
     Ok(heads.into_iter().collect())
+}
+
+/// Seatbelt protects the link by name. Read its target and resolve a relative
+/// `gitdir:` from the checkout where Git found the link.
+fn profile_entry(
+    policy: &SandboxPolicy,
+    entry: &Path,
+    found: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<(), SandboxError> {
+    let target = if entry.is_symlink() {
+        let Ok(path) = fs::canonicalize(entry) else {
+            return Ok(());
+        };
+        Some(path)
+    } else {
+        None
+    };
+    for path in git_paths_at(entry, target.as_deref().unwrap_or(entry))? {
+        if needs_rules(policy, &path) {
+            found.insert(path);
+        }
+    }
+    Ok(())
 }
 
 fn needs_rules(policy: &SandboxPolicy, path: &Path) -> bool {
@@ -251,13 +272,13 @@ fn covered_by_git_name(path: &Path) -> bool {
 
 /// Git entries above the roots in shared temporary storage. Check only the direct
 /// path to each root, leaving the roots themselves to the walk.
-pub(super) fn parent_entries(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+fn parent_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let temp = &policy.temp_dir;
     let private = super::bwrap::PRIVATE_DIRS
         .iter()
         .any(|(_, p)| temp == Path::new(p));
     if private || !policy.write_roots.contains(temp) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut found = Vec::new();
@@ -266,12 +287,20 @@ pub(super) fn parent_entries(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, San
             if !dir.starts_with(temp) || !seen.insert(dir) {
                 break;
             }
-            let path = dir.join(GIT_DIR);
-            if path.is_symlink() {
-                return Err(SandboxError::GitSymlink(path));
-            }
-            found.extend(git_paths(&path)?);
+            found.push(dir.join(GIT_DIR));
         }
+    }
+    found
+}
+
+/// Bind mounts require a direct entry for each parent, as in the project walk.
+pub(super) fn parent_entries(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut found = Vec::new();
+    for path in parent_paths(policy) {
+        if path.is_symlink() {
+            return Err(SandboxError::GitSymlink(path));
+        }
+        found.extend(git_paths(&path)?);
     }
     Ok(found)
 }
@@ -295,16 +324,21 @@ pub(super) fn linked_dirs(links: &[PathBuf]) -> Result<Vec<PathBuf>, SandboxErro
 /// decides which of these paths are in its write roots. An error: the `.git` file or `commondir`
 /// is not one the sandbox can read ([`SandboxError::GitPathFile`]).
 fn git_paths(path: &Path) -> Result<impl Iterator<Item = PathBuf>, SandboxError> {
-    let own = if path.is_dir() {
+    git_paths_at(path, path)
+}
+
+fn git_paths_at(path: &Path, source: &Path) -> Result<impl Iterator<Item = PathBuf>, SandboxError> {
+    let own = if source.is_dir() {
         None
     } else {
-        git_config::gitfile_dir(path).map_err(|_| SandboxError::GitPathFile(path.to_path_buf()))?
+        git_config::gitfile_dir(path, source)
+            .map_err(|_| SandboxError::GitPathFile(path.to_path_buf()))?
     };
-    let git = own.as_deref().unwrap_or(path);
+    let git = own.as_deref().unwrap_or(source);
     let named = git_config::common_path(git)
         .map_err(|_| SandboxError::GitPathFile(git.join(git_config::COMMON_DIR)))?;
     let common = named.map(checked_directory).transpose()?;
-    Ok(fs::canonicalize(path).into_iter().chain(own).chain(common))
+    Ok(fs::canonicalize(source).into_iter().chain(own).chain(common))
 }
 
 fn checked_directory(path: PathBuf) -> Result<PathBuf, SandboxError> {

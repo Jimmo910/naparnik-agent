@@ -1654,7 +1654,35 @@ fn the_session_and_agent_check_git_above_an_added_subdirectory() {
     }
     fs::rename(&entry, temp.join("saved")).unwrap();
     std::os::unix::fs::symlink(&store, &entry).unwrap();
-    assert_eq!(scan(&session), Err(SandboxError::GitSymlink(entry)));
+    assert_eq!(scan(&session), Err(SandboxError::GitSymlink(entry.clone())));
+    let cache = SecretsCache::default();
+    let cached = || cache.scan(&session, ScanLimits::default());
+    assert_eq!(cached(), Err(SandboxError::GitSymlink(entry.clone())));
+    fs::rename(&entry, temp.join("link")).unwrap();
+    fs::rename(temp.join("saved"), &entry).unwrap();
+    assert!(cached().unwrap().git.contains(&store));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_next_command_reads_a_repaired_git_path_file() {
+    let s = sample();
+    let file = s.project.join(".git/commondir");
+    fs::create_dir(&file).unwrap();
+    let policy = policy_of(&s, &SandboxSettings::default());
+    let cache = SecretsCache::default();
+    let scan = || cache.scan(&policy, ScanLimits::default());
+    let backend = seatbelt::SeatbeltBackend::default();
+    let wrap = || backend.wrap(&policy, &[]);
+    let error = SandboxError::GitPathFile(file.clone());
+    assert_eq!(scan(), Err(error.clone()));
+    assert_eq!(wrap(), Err(error));
+    fs::rename(&file, s.base.join("saved")).unwrap();
+    let shared = s.project.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(&file, "../shared\n").unwrap();
+    assert!(scan().unwrap().git.contains(&shared));
+    assert!(wrap().is_ok());
 }
 
 /// A worktree outside the write roots, its main repository in the temp directory: the common git
