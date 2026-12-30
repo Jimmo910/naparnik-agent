@@ -7,6 +7,30 @@ use std::sync::Arc;
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn private_temp_and_read_only_git_mounts_must_be_compatible() {
+    let args = |path: &str| {
+        let mut mounts = BwrapMounts {
+            write_roots: vec![PathBuf::from("/var"), PathBuf::from("/var/tmp/project")],
+            read_only: vec![PathBuf::from(path)],
+            ..BwrapMounts::default()
+        };
+        super::super::private_tmp::apply(&mut mounts, Path::new("/s"));
+        bwrap_args(Path::new("/usr/bin/bwrap"), &mounts, &strings(&["true"]))
+    };
+    for path in ["/var", "/var/tmp", "/var/tmp/store"] {
+        assert!(matches!(args(path), Err(SandboxError::PrivateTmp { .. })));
+    }
+    let git = "/var/tmp/project/.git";
+    let ok = args(git).unwrap();
+    assert!(ok.windows(3).any(|a| a == ["--ro-bind", git, git]));
+    assert!(
+        ok.windows(3)
+            .any(|a| a == ["--bind", "/s/var-tmp", "/var/tmp"])
+    );
+}
+
 /// A write root that is `/tmp` is replaced by the session's directory; one below it is bound on
 /// top; a mount below `/tmp` that no write root holds is dropped; the binds go parents first.
 #[cfg(target_os = "linux")]

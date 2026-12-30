@@ -67,6 +67,8 @@ pub enum TmpProblem {
     /// The directory or one in it is not (any more) the real directory the session made: a
     /// symlink, a file, another directory.
     Replaced,
+    /// The private mount and this read-only bind require the same part of the tree.
+    Overlap(PathBuf),
     /// Making it failed (the OS error).
     Io(String),
 }
@@ -290,6 +292,24 @@ pub fn seen_at() -> Option<PathBuf> {
     let [(_, dest), _] = PRIVATE_DIRS;
     let dest = Path::new(dest);
     identity(dest).map(|_| dest.to_path_buf())
+}
+
+/// Host data below a private mount belongs to an explicit write root below it.
+/// Keep each private mount in place when applying the final read-only binds.
+pub(super) fn check_read_only(mounts: &BwrapMounts, path: &Path) -> Result<(), SandboxError> {
+    for (_, dest) in &mounts.private_tmp {
+        let explicit =
+            |root: &PathBuf| root != dest && root.starts_with(dest) && path.starts_with(root);
+        if dest.starts_with(path)
+            || (path.starts_with(dest) && !mounts.write_roots.iter().any(explicit))
+        {
+            return Err(SandboxError::PrivateTmp {
+                dir: dest.clone(),
+                problem: TmpProblem::Overlap(path.to_path_buf()),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `mounts` with the private `/tmp` and `/var/tmp` of the session's directory `session` (each

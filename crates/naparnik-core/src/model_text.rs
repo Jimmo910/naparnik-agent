@@ -383,6 +383,14 @@ pub(crate) fn sandbox_private_tmp(
     use crate::sandbox::bwrap::TmpProblem;
     let why = match problem {
         TmpProblem::NoDataDir => "the session has no data directory".to_owned(),
+        TmpProblem::Overlap(path) => {
+            return format!(
+                "the private temporary directory {} conflicts with the read-only mount {}. \
+                 Ask the user to check the sandbox and Git paths",
+                dir.display(),
+                path.display()
+            );
+        }
         TmpProblem::ReadOnly => "its file system is read-only".to_owned(),
         TmpProblem::NoExec => "its file system is mounted noexec".to_owned(),
         TmpProblem::Replaced => "it is no longer the directory the session made".to_owned(),
