@@ -71,11 +71,13 @@ impl Watch {
 
 impl Repl {
     /// A new conversation knows nothing of the commands: they end.
-    pub(super) fn stop_background(&self) {
-        if let Some(notice) = self.session.background.stop_notice() {
-            println!("{notice}");
-        }
+    pub(super) fn stop_background(&self) -> std::io::Result<()> {
+        let notice = self.session.background.stop_notice();
         self.session.background.stop_everything();
+        if let Some(notice) = notice {
+            self.term.lines.say(&notice)?;
+        }
+        Ok(())
     }
 
     /// Prints what came between two turns: that a background command has ended.

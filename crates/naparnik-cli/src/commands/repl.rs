@@ -22,7 +22,9 @@
 //! `/diff` runs the fixed read-only `git diff --stat` (no engine, no shell; sandboxed when the
 //! sandbox is active), hardened as described in [`super::diff`]; no permission table for it.
 
-use std::io::{self, IsTerminal as _};
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+use std::io::{self, IsTerminal as _, Write as _};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -36,9 +38,8 @@ use naparnik_tui::terminal::line::Submission;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cli::SessionArgs;
-use crate::commands::budget;
 use crate::context::Context;
-use crate::errors::{EXIT_INTERRUPTED, EXIT_OK, describe_api_error_at};
+use crate::errors::{EXIT_INTERRUPTED, EXIT_OK};
 use crate::history;
 use crate::retention::Retention;
 use crate::session::{self, Session, Setup, Source};
@@ -195,33 +196,19 @@ impl Terminal {
         })
     }
 
-    /// [`Self::read_line`] that gives up with [`Read::Due`] at `due`; a line or Ctrl+C that
-    /// came first wins.
-    async fn read_until(&mut self, prompt: &str, due: Option<Instant>) -> io::Result<Read> {
-        self.lines.show_prompt(prompt)?;
-        let read = tokio::select! {
-            biased;
-            line = self.lines.recv() => line.map_or(Read::Eof, Read::Line),
-            () = self.interrupts.next() => Read::Interrupted,
-            () = loops::sleep_until(due) => Read::Due,
-        };
-        self.lines.set_prompt("");
-        Ok(read)
-    }
-
     /// One input with `\` continuations; [`Typed::Due`] at `due` if nothing was typed by then.
     async fn read_input(&mut self, due: Option<Instant>) -> io::Result<Typed> {
         let mut acc = std::mem::take(&mut self.typed);
         let mut prompt = answers::prompt_after(&acc);
         loop {
             match self
-                .read_until(prompt, due.filter(|_| acc.is_empty()))
+                .read_until(prompt, due.filter(|_| acc.is_empty()), false)
                 .await?
             {
                 Read::Eof => return Ok(Typed::Eof),
                 Read::Due => return Ok(Typed::Due),
                 Read::Interrupted => {
-                    println!();
+                    self.lines.say("")?;
                     if !acc.is_empty() {
                         acc.clear();
                         prompt = text::REPL_PROMPT;
@@ -229,7 +216,7 @@ impl Terminal {
                         continue;
                     }
                     match self.presses.press() {
-                        Press::Hint => eprintln!("{}", text::REPL_CTRL_C_HINT),
+                        Press::Hint => self.lines.notice(text::REPL_CTRL_C_HINT)?,
                         Press::Quit => return Ok(Typed::Quit),
                     }
                 }
@@ -299,7 +286,7 @@ pub(super) async fn run(
     if !trusted {
         return Ok(EXIT_OK);
     }
-    ctx.print_warnings();
+    ctx.write_warnings(term.lines.output(io::stderr()))?;
     let setup = Setup {
         mode: args.mode,
         max_rounds: args.max_rounds,
@@ -315,28 +302,31 @@ pub(super) async fn run(
         None => Source::New { journal: true },
     };
     // Ctrl+C while the MCP servers start: as in `exec`.
+    let mcp = session::Mcp::StartLine(term.lines.startup_notice());
     let session = tokio::select! {
         biased;
         () = term.interrupts.next() => {
-            eprintln!("\n{}", text::INTERRUPTED);
+            term.lines.notice(&format!("\n{}", text::INTERRUPTED))?;
             return Ok(EXIT_INTERRUPTED);
         }
         _ = termination.wait() => return Ok(EXIT_INTERRUPTED),
-        session = session::start(&ctx, setup, source, session::Mcp::Start) => session?,
+        session = session::start(&ctx, setup, source, mcp) => session?,
     };
     let watch = background::Watch::over(&session, &ctx, termination);
     let retention = session::start_retention(&ctx, &session);
     let (mode, confirmations) = (session.mode, session.confirmations);
-    eprintln!(
+    term.lines.notice(&format!(
         "{} {}, {} {}. {}",
         text::REPL_GREETING,
         crate::copy::place(&ctx),
         text::REPL_GREETING_MODE,
         mode_label(mode, confirmations),
         text::REPL_GREETING_HINT
-    );
+    ))?;
     if let Some(recap) = recap {
-        eprint!("{}", session.terminal_recap(recap));
+        term.lines
+            .output(io::stderr())
+            .write_all(session.terminal_recap(recap).as_bytes())?;
     }
     let renderer = term.lines.renderer().with_network_hint(ctx.network_hint());
     let mut repl = Repl {
@@ -362,7 +352,9 @@ pub(super) async fn run(
         interrupting: false,
     };
     let result = repl.run().await;
-    repl.session.close().await;
+    repl.session
+        .close_with_output(repl.term.lines.output(io::stderr()), || ())
+        .await;
     if result.is_ok() {
         repl.retention.finish().await;
     }
@@ -374,7 +366,9 @@ async fn ask_trust(ctx: &mut Context, term: &mut Terminal) -> anyhow::Result<boo
     let Some(question) = trust_text(&ctx.config) else {
         return Ok(true);
     };
-    eprint!("{}", term.lines.question(&question));
+    term.lines
+        .output(io::stderr())
+        .write_all(term.lines.question(&question).as_bytes())?;
     loop {
         let Read::Line(line) = term.ask(text::TRUST_QUESTION).await? else {
             term.lines.check()?;
@@ -431,7 +425,7 @@ impl Repl {
         self.startup().await?;
         while !self.eof {
             self.signal_idle();
-            let typed = match self.next_queued() {
+            let typed = match self.next_queued()? {
                 Some(typed) => typed,
                 None => self.term.read_input(self.loops.next_due()).await?,
             };
@@ -468,32 +462,17 @@ impl Repl {
     }
 
     async fn command(&mut self, command: Command) -> anyhow::Result<()> {
+        let lines = &self.term.lines;
         match command {
             Command::Files(command) => self.file_command(command).await?,
-            Command::Help => println!("{}", text::repl_help(&self.session.workmate)),
+            Command::Help => lines.say(&text::repl_help(&self.session.workmate))?,
             Command::New => self.new_conversation()?,
-            Command::Trust(arg) => println!("{}", self.trust.run(&arg)),
-            Command::Mode(None) => println!("{}", text::REPL_MODE_USAGE),
-            Command::Mode(Some(mode)) => {
-                self.send(Op::SetMode { mode })?;
-                self.mode = mode;
-                println!(
-                    "{} {}",
-                    text::REPL_MODE_SET,
-                    mode_label(mode, self.session.confirmations)
-                );
+            Command::Trust(arg) => lines.say(&self.trust.run(&arg))?,
+            Command::Mode(mode) => {
+                let message = self.mode_in_turn(mode)?;
+                self.term.lines.say(&message)?;
             }
-            Command::Budget => match self.session.client.budget().await {
-                Ok(b) => {
-                    print!("{}", budget::render(&b));
-                    self.send(Op::BudgetRead(b))?;
-                    self.wait(|e| matches!(e, Event::Status { .. })).await?;
-                }
-                Err(e) => {
-                    let reason = describe_api_error_at(&e, self.session.client.base_url());
-                    eprintln!("{}: {reason}", text::ERROR);
-                }
-            },
+            Command::Budget => self.read_budget().await?,
             Command::Compact(instruction) => {
                 self.send(Op::Compact { instruction })?;
                 self.wait(|e| {
@@ -504,55 +483,62 @@ impl Repl {
                 })
                 .await?;
             }
-            Command::Tools => self.tools(),
-            Command::Memory(words) => self.memory(&words),
+            Command::Tools => self.tools()?,
+            Command::Memory(words) => self.memory(&words)?,
             Command::AddDir(dir) => self.add_dir(dir).await?,
-            Command::Mcp(command) => self.mcp(command).await,
-            Command::Hooks => println!("{}", crate::hooks::status_text(&self.session.hooks)),
+            Command::Mcp(command) => self.mcp(command).await?,
+            Command::Hooks => lines.say(&crate::hooks::status_text(&self.session.hooks))?,
             Command::Resume(number) => self.resume(&number).await?,
             Command::Rewind => self.rewind().await?,
             Command::Sessions => {
                 let data = self.ctx.dirs.data.clone();
                 let sessions = tokio::task::spawn_blocking(move || list_sessions(&data)).await?;
                 if sessions.is_empty() {
-                    println!("{}", text::SESSIONS_NONE);
+                    lines.say(text::SESSIONS_NONE)?;
                 } else {
-                    print!("{}", history::table(&sessions));
+                    lines
+                        .output(io::stdout())
+                        .write_all(history::table(&sessions).as_bytes())?;
                 }
             }
-            Command::Status(view) => self.status(view).await,
+            Command::Status(view) => self.status(view).await?,
             Command::Agents(command) => self.agents(command).await?,
-            Command::Diff(show) => self.diff(show).await,
+            Command::Diff(show) => self.diff(show).await?,
             command @ (Command::Rename(_)
             | Command::Fork
             | Command::Export(_)
             | Command::Copy(_)) => self.session_command(command).await?,
-            Command::Research(None) => println!("{}", naparnik_core::slash::RESEARCH_USAGE),
+            Command::Research(None) => lines.say(naparnik_core::slash::RESEARCH_USAGE)?,
             Command::Research(Some(m)) | Command::Prompt(m) => self.send_message(m).await?,
-            Command::Find(_) => println!("{}", naparnik_core::slash::FIND_UNAVAILABLE),
-            Command::Mouse => println!("{}", naparnik_core::slash::MOUSE_UNAVAILABLE),
-            Command::Theme(name) => super::look::print(&self.ctx, &name),
-            Command::Config(arg) => super::config_list::print(&self.ctx.config, &arg),
-            Command::Finish => println!("{}", naparnik_core::slash::FINISH_UNAVAILABLE),
-            Command::Context(view) => self.context(view).await,
-            Command::Ps(command) => println!("{}", self.session.background.command(command)),
+            Command::Find(_) => lines.say(naparnik_core::slash::FIND_UNAVAILABLE)?,
+            Command::Mouse => lines.say(naparnik_core::slash::MOUSE_UNAVAILABLE)?,
+            Command::Theme(name) => lines.say(&super::look::report(&self.ctx, &name))?,
+            Command::Config(arg) => {
+                let report = super::config_list::report(&self.ctx.config, &arg);
+                lines.output(io::stdout()).write_all(report.as_bytes())?;
+            }
+            Command::Finish => lines.say(naparnik_core::slash::FINISH_UNAVAILABLE)?,
+            Command::Context(view) => self.context(view).await?,
+            Command::Ps(command) => lines.say(&self.session.background.command(command))?,
             Command::Loop(command) => self.loop_command(command).await?,
             Command::Goal(command) => self.goal_command(command).await?,
             Command::Btw(question) => self.btw(question).await?,
             Command::Workmate(call) => self.workmate(&call).await?,
-            Command::Unknown(name) => println!("{} {name}", text::REPL_UNKNOWN_COMMAND),
+            Command::Unknown(name) => {
+                lines.say(&format!("{} {name}", text::REPL_UNKNOWN_COMMAND))?
+            }
             Command::Quit => {}
         }
         Ok(())
     }
 
     /// `/diff`: see [`changes`].
-    async fn diff(&mut self, show: Option<DiffShow>) {
+    async fn diff(&mut self, show: Option<DiffShow>) -> io::Result<()> {
         let Some(show) = show else {
-            return println!("{}", naparnik_core::slash::DIFF_USAGE);
+            return self.term.lines.say(naparnik_core::slash::DIFF_USAGE);
         };
         let path = std::env::var_os("PATH");
-        self.changes(path.as_deref(), show).await;
+        self.changes(path.as_deref(), show).await
     }
 
     /// Prints events until `done` matches one (returned); answers approval requests on the way.
@@ -576,7 +562,7 @@ impl Repl {
                     self.observe(&event);
                     self.renderer.event(&event)?;
                     self.file_event(&event, &mut progress).await?;
-                    self.show_reset_time(&event).await;
+                    self.show_reset_time(&event).await?;
                     let done = done(&event);
                     let event = self.queue_event(event, done)?;
                     if done {

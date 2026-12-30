@@ -11,11 +11,16 @@ use crate::names::file_key;
 use crate::onec::{CONFIGURATION_XML, EDT_PROJECT_FILE, ProbeLimits, RealFs, classify, probe};
 use crate::permissions::resolve_path;
 
-fn probe_roots(dir: &Path) -> Option<Vec<PathBuf>> {
-    let listing = probe(&mut RealFs::new(dir), &ProbeLimits::default());
-    listing.dirs.first()?;
+#[derive(Debug, Default)]
+pub(super) struct Roots {
+    dirs: BTreeSet<PathBuf>,
+    complete: bool,
+}
+
+fn probe_roots(dir: &Path, fs: &mut RealFs) -> Roots {
+    let listing = probe(fs, &ProbeLimits::default());
     let report = classify(&listing);
-    let mut roots: Vec<_> = report
+    let mut dirs: BTreeSet<_> = report
         .roots()
         .iter()
         .map(|root| dir.join(root.source_dir()))
@@ -23,14 +28,17 @@ fn probe_roots(dir: &Path) -> Option<Vec<PathBuf>> {
     // Descriptor names also identify the places to check. Keep the probe's read policy.
     for listed in listing.dirs {
         for entry in listed.entries {
-            match entry.name.as_str() {
-                CONFIGURATION_XML => roots.push(dir.join(&listed.path)),
-                EDT_PROJECT_FILE => roots.push(dir.join(&listed.path).join("src")),
-                _ => {}
+            if entry.name.eq_ignore_ascii_case(CONFIGURATION_XML) {
+                dirs.insert(dir.join(&listed.path));
+            } else if entry.name.eq_ignore_ascii_case(EDT_PROJECT_FILE) {
+                dirs.insert(dir.join(&listed.path).join("src"));
             }
         }
     }
-    Some(roots)
+    Roots {
+        dirs,
+        complete: !fs.incomplete,
+    }
 }
 
 impl SupportLock {
@@ -43,7 +51,7 @@ impl SupportLock {
         &self,
         dir: &Path,
         dirs: &mut BTreeSet<PathBuf>,
-        discover: impl FnOnce(&Path) -> Option<Vec<PathBuf>>,
+        discover: impl FnOnce(&Path) -> Roots,
     ) {
         dirs.insert(dir.to_owned());
         dirs.insert(dir.join("src"));
@@ -52,19 +60,17 @@ impl SupportLock {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        if let Some(roots) = cache().get(dir) {
-            dirs.extend(roots.iter().cloned());
+        if let Some(roots) = cache().get(dir).filter(|r| r.complete) {
+            dirs.extend(roots.dirs.iter().cloned());
             return;
         }
         // Agents share the cache. Keep directory access outside the critical section.
         let found = discover(dir);
         let mut probed = cache();
-        if let Some(roots) = found {
-            probed.entry(dir.to_owned()).or_insert(roots);
-        }
-        if let Some(roots) = probed.get(dir) {
-            dirs.extend(roots.iter().cloned());
-        }
+        let roots = probed.entry(dir.to_owned()).or_default();
+        roots.dirs.extend(found.dirs);
+        roots.complete |= found.complete;
+        dirs.extend(roots.dirs.iter().cloned());
     }
 
     /// Match the edit targets to the support files of the known dumps.
@@ -76,10 +82,11 @@ impl SupportLock {
         added: &[PathBuf],
     ) -> Vec<PathBuf> {
         let mut dirs = BTreeSet::new();
-        self.include_roots(project, &mut dirs, probe_roots);
+        let discover = |dir: &Path| probe_roots(dir, &mut RealFs::new(dir));
+        self.include_roots(project, &mut dirs, discover);
         dirs.extend(roots.iter().cloned());
         for dir in added {
-            self.include_roots(dir, &mut dirs, probe_roots);
+            self.include_roots(dir, &mut dirs, discover);
         }
         for file in files {
             dirs.extend(file.ancestors().skip(1).map(Path::to_owned));
@@ -137,20 +144,7 @@ impl SupportLock {
 }
 
 #[cfg(test)]
-#[test]
-fn the_root_cache_is_available_during_a_probe() {
-    let lock = SupportLock::default();
-    let dir = Path::new("project");
-    let mut dirs = BTreeSet::new();
-    lock.include_roots(dir, &mut dirs, |path| {
-        assert!(lock.probed_roots.try_lock().is_ok());
-        Some(vec![path.join("nested")])
-    });
-    assert!(dirs.contains(&dir.join("nested")));
-    dirs.clear();
-    lock.include_roots(dir, &mut dirs, |_| None);
-    assert!(dirs.contains(&dir.join("nested")));
-}
+mod tests;
 
 /// Compare future names component by component, keeping non-Unicode names intact.
 fn folded(path: &Path) -> Vec<OsString> {

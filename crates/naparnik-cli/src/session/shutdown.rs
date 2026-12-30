@@ -28,11 +28,19 @@ impl Session {
 
     /// Replay after the wait, before printing results, even on a failed terminal.
     pub async fn close_with_replay<T>(&mut self, replay: impl FnOnce() -> T) -> T {
+        self.close_with_output(std::io::stderr(), replay).await
+    }
+
+    pub(crate) async fn close_with_output<T>(
+        &mut self,
+        err: impl std::io::Write,
+        replay: impl FnOnce() -> T,
+    ) -> T {
         let (result, timed_out) = finish_on_exit(
             &mut self.handle,
             &self.agents,
             &self.background,
-            std::io::stderr(),
+            err,
             replay,
         )
         .await;
@@ -204,6 +212,25 @@ mod tests {
         server.verify();
         let journal = read_journal(session.journal_path.as_deref().unwrap()).unwrap();
         assert_eq!(journal.last_state.unwrap().mode, mode);
+    }
+
+    #[tokio::test]
+    async fn closing_routes_pending_notices_to_the_dialogue_writer() {
+        let (_tmp, server, mut session) = at_permission_question().await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::swap(&mut events, &mut session.handle.events);
+        tx.send(Event::Notice {
+            message: "pending update".into(),
+        })
+        .unwrap();
+        let mut output = Vec::new();
+        session.close_with_output(&mut output, || ()).await;
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("pending update")
+        );
+        server.verify();
     }
 
     #[tokio::test]

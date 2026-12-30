@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU16, Ordering};
 
 use naparnik_core::user_question::BAR;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -35,52 +34,11 @@ pub(super) fn wrapped(text: &str, width: u16) -> String {
     rows.join("\r\n")
 }
 
-/// The prompt watch serializes a batch of echoed keys with each renderer write.
-/// The reader records the cursor position while holding a shared watch guard.
-#[derive(Default)]
-pub struct Prompt {
-    pub(super) text: String,
-    rows_to_clear: AtomicU16,
-}
-
-impl From<&str> for Prompt {
-    fn from(text: &str) -> Self {
-        Self {
-            text: text.to_owned(),
-            ..Self::default()
-        }
-    }
-}
-
-impl Prompt {
-    pub(super) fn record(&self, screen: &Screen) {
-        if self.text.is_empty() {
-            self.rows_to_clear
-                .store(screen.rows_to_clear, Ordering::Relaxed);
-        }
-    }
-
-    /// Continue below the visible part of the draft when the cursor is inside it.
-    pub fn write_output(&mut self, out: &mut impl Write, buf: &[u8]) -> io::Result<usize> {
-        let rows = std::mem::take(self.rows_to_clear.get_mut());
-        if rows > 1 {
-            write!(out, "\x1b[{}B", rows - 1)?;
-        }
-        if rows > 0 {
-            writeln!(out, "\r")?;
-        }
-        let written = out.write(buf)?;
-        out.flush()?;
-        Ok(written)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Screen {
     size: Option<(u16, u16)>,
     cursor_row: u16,
-    rows_to_clear: u16,
-    /// During a reply only the columns echoed since its last chunk are ours.
+    tail: Tail,
     column: Option<usize>,
     own_row: bool,
     pub(super) dumb: bool,
@@ -101,9 +59,47 @@ impl Screen {
 
     pub(super) fn reset(&mut self) {
         self.cursor_row = 0;
-        self.rows_to_clear = 0;
         self.column = None;
         self.own_row = false;
+    }
+
+    pub(super) fn prompt(&mut self, label: &str) {
+        self.own_row = !label.is_empty();
+    }
+
+    pub(super) fn erase(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.own_row {
+            if self.dumb {
+                writeln!(out, "\r")?;
+            } else {
+                up(out, self.cursor_row)?;
+                out.write_all(b"\x1b[J")?;
+            }
+        }
+        self.reset();
+        Ok(())
+    }
+
+    /// Return true when the editor needs to repaint. The renderer closes
+    /// an unfinished answer with a newline before a notice or a question.
+    pub(super) fn output(&mut self, out: &mut impl Write, buf: &[u8]) -> io::Result<bool> {
+        let split = buf.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+        let (lines, rest) = buf.split_at(split);
+        if !self.own_row && !self.dumb {
+            self.tail.stream(out, lines, rest)?;
+            return Ok(false);
+        }
+        if lines.is_empty() {
+            self.tail.bytes.extend_from_slice(rest);
+            return Ok(false);
+        }
+        let redraw = self.own_row;
+        self.erase(out)?;
+        out.write_all(&self.tail.bytes)?;
+        out.write_all(lines)?;
+        self.tail.bytes.clear();
+        self.tail.bytes.extend_from_slice(rest);
+        Ok(redraw)
     }
 
     /// The last column needs an explicit wrap even on terminals that delay it.
@@ -114,6 +110,9 @@ impl Screen {
         text: &str,
         c: char,
     ) -> io::Result<bool> {
+        if prompt.is_empty() && !self.own_row {
+            return Ok(false);
+        }
         if c == '\n' {
             if self.dumb {
                 writeln!(out, "\r")?;
@@ -173,11 +172,17 @@ impl Screen {
         prompt: &str,
         field: &Editor,
     ) -> io::Result<()> {
-        if self.dumb || (prompt.is_empty() && !self.own_row) {
+        if prompt.is_empty() && field.is_empty() && !self.dumb {
+            self.erase(out)?;
+            return self.tail.stream(out, &[], &[]);
+        }
+        let (width, height) = self.size.unwrap_or((80, 24));
+        self.tail.cover(width);
+        if self.dumb {
             writeln!(out, "\r")?;
             self.reset();
         }
-        let (width, height) = self.size.unwrap_or((80, 24));
+        self.own_row = !prompt.is_empty() || !field.is_empty();
         let mut text = prompt.rsplit('\n').next().unwrap_or_default().to_owned();
         text.push_str(&field.text()[..field.cursor()].replace('\t', "    "));
         let cursor = text.len();
@@ -188,7 +193,6 @@ impl Screen {
         let rows = layout::rows(&text, width.into());
         let (row, column) = layout::locate(&text, &rows, cursor);
         self.column = Some(column);
-        self.own_row = true;
         // A paste can exceed the height of the entire terminal.
         let first = rows.len().saturating_sub(height.into()).min(row);
         let visible = &rows[first..rows.len().min(first + usize::from(height))];
@@ -201,15 +205,62 @@ impl Screen {
             out.write_all(&text.as_bytes()[part.start..part.end])?;
         }
         self.cursor_row = (row - first) as u16;
-        self.rows_to_clear = 0;
         if !field.at_end() {
-            self.rows_to_clear = visible.len() as u16 - self.cursor_row;
-            up(out, self.rows_to_clear - 1)?;
+            up(out, (visible.len() - 1) as u16 - self.cursor_row)?;
             if column > 0 {
                 write!(out, "\x1b[{column}C")?;
             }
         }
         Ok(())
+    }
+}
+
+/// Without a draft, stream immediately. If typing starts mid-line, the
+/// draft takes the current physical row. Replay just that part of the
+/// answer when the newline arrives, leaving earlier wrapped rows alone.
+#[derive(Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    visible: bool,
+}
+
+impl Tail {
+    fn stream(&mut self, out: &mut impl Write, lines: &[u8], rest: &[u8]) -> io::Result<()> {
+        if !self.visible {
+            out.write_all(&self.bytes)?;
+        }
+        out.write_all(lines)?;
+        out.write_all(rest)?;
+        if !lines.is_empty() {
+            self.bytes.clear();
+        }
+        self.bytes.extend_from_slice(rest);
+        self.visible = !self.bytes.is_empty();
+        Ok(())
+    }
+
+    fn cover(&mut self, width: u16) {
+        if !std::mem::take(&mut self.visible) {
+            return;
+        }
+        let Ok(line) = std::str::from_utf8(&self.bytes) else {
+            return;
+        };
+        let width = usize::from(width);
+        let (mut start, mut col) = (0, 0);
+        for (i, glyph) in line.grapheme_indices(true) {
+            let cells = if glyph == "\t" {
+                (8 - col % 8).min(width.saturating_sub(col + 1))
+            } else {
+                glyph.width()
+            };
+            if col > 0 && col + cells > width {
+                start = i;
+                col = 0;
+            }
+            col += cells;
+        }
+        self.bytes.drain(..start);
     }
 }
 

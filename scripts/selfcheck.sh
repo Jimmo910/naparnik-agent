@@ -24,6 +24,7 @@
 #   i. [model-text] no Cyrillic in model_text.rs modules (texts sent to the model) except "model-ru" words
 #   j. [changes] files of changes/ (texts for the release notes): name, section, list items, straight double quotes
 #                                                                                           (release_changes.py check)
+#   [line-output] no direct print or write to stdout or stderr in the line dialogue
 #   flags of scripts/layers.txt on sources: [unsafe] noUnsafe or unsafeFfi, [noexec] noexec, [pure-ui] pure-ui:<dir>
 #   [allow]      a malformed entry of scripts/allowlist.txt
 # cargo-deny is not part of this script (it needs cargo): scripts/check.sh runs it as its own step (scripts/deny.sh).
@@ -124,7 +125,7 @@ selftest() {
   local d
 
   d=$(fixture clean)
-  for tag in layers deps size global env clock panic ru model-text unsafe noexec pure-ui quotes changes allow; do
+  for tag in layers deps size global env clock panic ru model-text unsafe noexec pure-ui line-output quotes changes allow; do
     expect quiet "$tag" "clean fixture" "$d"
   done
 
@@ -245,6 +246,20 @@ selftest() {
   printf 'model-ru crates/lo/src/model_text.rs Справочник\n' >"$d/scripts/allowlist.txt"; expect fire allow "model-ru entry without a reason" "$d"
 
   # flags on sources
+  d=$(fixture direct); mkdir -p "$d/crates/hi/src/commands/repl"
+  printf 'fn f() { writeln!(\n    &mut std::io::stderr(), "warning"); }\n' >"$d/crates/hi/src/commands/repl/cmd.rs"
+  expect fire line-output "direct multiline stderr in a line command" "$d"
+  d=$(fixture plain); mkdir -p "$d/crates/hi/src/commands"
+  printf 'fn f() { write!(io::stdout(), "text"); }\n' >"$d/crates/hi/src/commands/repl.rs"
+  expect fire line-output "direct stdout in the line dialogue" "$d"
+  for module in mcp ancestry session/shutdown; do
+    d=$(fixture "notice_$module"); mkdir -p "$d/crates/hi/src/session"
+    printf 'fn f() { eprintln!("warning"); }\n' >"$d/crates/hi/src/$module.rs"
+    expect fire line-output "direct notice in $module" "$d"
+  done
+  d=$(fixture wrapped); mkdir -p "$d/crates/hi/src/commands"
+  printf 'fn f() { writeln!(lines.output(io::stderr()), "text"); }\n' >"$d/crates/hi/src/commands/repl.rs"
+  expect quiet line-output "stderr through the line writer" "$d"
   d=$(fixture u_bad); printf 'pub fn g(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n' >>"$d/crates/lo/src/lib.rs"; expect fire unsafe "unsafe in a noUnsafe crate" "$d"
   d=$(fixture u_ok); sed -i.bak 's/^lo 0 noUnsafe /lo 0 unsafeFfi /' "$d/scripts/layers.txt"
   printf 'pub fn g(p: *const u8) -> u8 {\n    // SAFETY: p is valid.\n    unsafe { *p }\n}\n' >>"$d/crates/lo/src/lib.rs"

@@ -44,7 +44,8 @@ pub enum FileState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
-    /// No verified version, including a change during an interrupted atomic edit.
+    /// No verified version. The path is not a regular file, is unreadable, is a secret,
+    /// exceeds a backup limit, or changed during an atomic edit with an unknown outcome.
     NotCovered,
 }
 
@@ -226,7 +227,11 @@ impl<'a> Turn<'a> {
     }
 
     fn changed(&self) -> usize {
-        self.0.values().filter(|(b, a)| *a != Some(*b)).count()
+        // An After mark can record a change even when neither version can be restored.
+        self.0
+            .values()
+            .filter(|(b, a)| **b == FileState::NotCovered || *a != Some(*b))
+            .count()
     }
 }
 

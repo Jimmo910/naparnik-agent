@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 
-use super::State;
+use super::{State, Stop};
 use crate::model_text;
 use crate::permissions::resolve_path;
 use crate::protocol::Event;
@@ -71,9 +71,10 @@ impl State {
     pub(super) async fn keep_before(
         &mut self,
         changes: &[PathBuf],
-    ) -> BTreeMap<PathBuf, FileState> {
+        atomic: bool,
+    ) -> Result<BTreeMap<PathBuf, FileState>, Stop> {
         let Some(backups) = self.backups() else {
-            return BTreeMap::new();
+            return Ok(BTreeMap::new());
         };
         let paths = self.real_paths(changes);
         let repeated: HashSet<_> = paths
@@ -82,22 +83,32 @@ impl State {
             .cloned()
             .collect();
         let guard = self.policy.guard().clone();
-        let before = states(paths, move |path| {
+        let copies = Arc::clone(&backups);
+        let mut before = states(paths, move |path| {
             if repeated.contains(path) {
-                backups.state(path)
+                copies.state(path)
             } else {
-                backups.keep(path, &guard)
+                copies.keep(path, &guard)
             }
         })
         .await;
+        let mut uncovered = Vec::new();
         for (path, state) in &before {
             self.kept.insert(path.clone());
             self.mark(&Mark::Before {
                 path: path.clone(),
                 state: state.clone(),
             });
+            if atomic && *state == FileState::NotCovered {
+                uncovered.push(path.clone());
+            }
         }
-        before
+        // Use a fingerprint only for this comparison. The journal still says there is no copy.
+        if !uncovered.is_empty() {
+            let read = states(uncovered, move |path| backups.state(path));
+            before.extend(self.race(read).await?);
+        }
+        Ok(before)
     }
 
     /// A patch may change some files even on failure. A competing write can itself
@@ -107,6 +118,7 @@ impl State {
         before: &BTreeMap<PathBuf, FileState>,
         status: Option<ToolOutcome>,
         atomic: bool,
+        interrupted: bool,
     ) {
         if atomic && status.is_some_and(|outcome| outcome != ToolOutcome::Ok) {
             return;
@@ -115,7 +127,8 @@ impl State {
             return;
         };
         let paths = before.keys().cloned().collect();
-        for (path, state) in states(paths, move |path| backups.state(path)).await {
+        let read = states(paths, move |path| backups.state(path));
+        for (path, state) in after_states(interrupted, read).await {
             if status != Some(ToolOutcome::Ok) && before.get(&path) == Some(&state) {
                 continue;
             }
@@ -203,6 +216,21 @@ impl State {
     }
 }
 
+/// One deadline for the entire edit, including a patch with several paths.
+/// Only the engine writes marks, so a late blocking read cannot journal a result.
+async fn after_states(
+    interrupted: bool,
+    read: impl Future<Output = BTreeMap<PathBuf, FileState>>,
+) -> BTreeMap<PathBuf, FileState> {
+    if interrupted {
+        tokio::time::timeout(std::time::Duration::from_secs(2), read)
+            .await
+            .unwrap_or_default()
+    } else {
+        read.await
+    }
+}
+
 /// `state` of each path, off the engine's task.
 async fn states(
     paths: Vec<PathBuf>,
@@ -219,4 +247,17 @@ async fn states(
         paths.into_iter().map(with_state).collect()
     };
     tokio::task::spawn_blocking(look).await.unwrap_or_default()
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn only_an_interrupted_call_has_a_deadline_for_the_last_read() {
+    let slow = || async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        BTreeMap::from([(PathBuf::from("file"), FileState::Absent)])
+    };
+    let start = tokio::time::Instant::now();
+    assert!(after_states(true, slow()).await.is_empty());
+    assert!(start.elapsed() <= std::time::Duration::from_millis(2100));
+    assert_eq!(after_states(false, slow()).await.len(), 1);
 }
