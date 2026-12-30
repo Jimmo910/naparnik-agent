@@ -183,8 +183,11 @@ fn the_pause_starts_again_with_each_new_part_of_the_draft() {
 }
 
 fn question(draft: &str) -> (State, Instant) {
+    question_with_draft_at(draft, Instant::now())
+}
+
+fn question_with_draft_at(draft: &str, at: Instant) -> (State, Instant) {
     let mut state = State::default();
-    let at = Instant::now();
     for c in draft.chars() {
         press(&mut state, KeyCode::Char(c), at, &mut Vec::new());
     }
@@ -389,7 +392,9 @@ fn idle_notice_needs_no_enter_and_is_shown_once_per_run() {
         assert!(state.hint_deadline().is_none());
         let hint = String::from_utf8(out).unwrap();
         assert_eq!(hint.matches(text::DRAFT_CONTINUED.trim()).count(), 1);
-        assert!(hint.contains("после последней клавиши"));
+        assert!(
+            hint.contains("Ответьте, когда пройдёт около двух секунд после последней клавиши.")
+        );
         assert!(hint.ends_with(label));
         assert!(state.field.text.is_empty());
         state.dismiss(&mut Vec::new()).unwrap();
@@ -662,6 +667,26 @@ fn a_late_enter_repeats_the_notice() {
         assert!(matches!(sent, Some(Input::Submit(s)) if s.text.is_empty()));
         assert!(state.dismiss(&mut out).unwrap());
         assert_eq!(state.field.text.text(), "x");
+    }
+}
+
+#[test]
+fn enter_in_flight_schedules_the_draft_notice() {
+    for ms in [30, 10, 0] {
+        // Leave a gap so Enter is separate from the last character of the draft.
+        let typed = Instant::now() - Duration::from_millis(200);
+        let (mut state, shown) = question_with_draft_at("draft", typed);
+        let mut out = Vec::new();
+        let enter = shown - Duration::from_millis(ms);
+        assert!(press(&mut state, KeyCode::Enter, enter, &mut out).is_none());
+        assert!(out.is_empty());
+        let due = shown + Duration::from_millis(1500);
+        assert_eq!(state.hint_deadline(), Some(due));
+        state.hint_if_due(due, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Текст остался в черновике"));
+        assert!(state.hint_deadline().is_none());
+        assert!(state.dismiss(&mut out).unwrap());
+        assert_eq!(state.field.text.text(), "draft");
     }
 }
 
