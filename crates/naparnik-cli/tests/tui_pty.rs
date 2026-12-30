@@ -250,7 +250,7 @@ fn check_approved(server: &MockServer) {
 
 #[test]
 #[ignore = "CI only, needs python3 with pyte"]
-fn one_separate_tab_opens_the_command_comment_after_refused_text() {
+fn the_permission_hint_guides_the_user_to_the_comment() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }

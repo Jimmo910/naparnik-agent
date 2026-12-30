@@ -21,7 +21,7 @@ Scenarios:
   idle, at most one empty row between the history and the input field (the viewport shrinks to
   what it shows); `/status`; Ctrl+D ends with exit code 0 and the viewport cleared. After
   start-up the program must never ask for the cursor position.
-- comment-tab: after refused text, one separate Tab opens the empty command comment.
+- comment-tab: the paste hint stays with the question until the comment opens.
 - no-cursor-reply: the adaptive screen starts and exits without any cursor query or reply;
   cooked mode and the main screen are restored, and the transcript survives.
 - no-key: a clean machine without a key opens the local wizard; /exit returns 0 with the
@@ -500,12 +500,19 @@ def comment_tab(cfg):
         tui.wait_for("Разрешить?", 20)
         tui.wait_spinner_moves(APPROVAL_TOOL_LINE, 2, 10)
         tui.pump(0.6)
+        hint = "Tab ещё раз — пояснение"
         tui.keys(b"y\r")
-        tui.wait_for("текст не принят", 5)
+        tui.wait_for(hint, 5)
+        check(any("текст не принят" in row and "y/n" in row and hint in row
+                  for row in tui.screen.display), tui.text())
         tui.pump(2.5)
-        check("Разрешить?" in tui.text() and "Пояснение:" not in tui.text(), tui.text())
+        tui.keys(b"\t")
+        tui.wait_spinner_moves(APPROVAL_TOOL_LINE, 2, 10)
+        tui.pump(0.6)
+        check(hint in tui.text() and "Пояснение:" not in tui.text(), tui.text())
         tui.keys(b"\t")
         tui.wait_for("Пояснение: ▏", 5)
+        check(tui.wait_gone(hint, 5), "the paste hint stayed in the comment")
         tui.keys(b"n")
         tui.wait_for("Пояснение: n▏", 5)
         tui.enter(0.8)

@@ -238,6 +238,16 @@ pub(crate) const APPROVAL_COMMENT_KEYS: &str =
     "Enter - отказать с пояснением; Esc - отказать без него";
 /// Under a question while text was pasted or typed in a burst.
 pub(crate) const TEXT_REFUSED: &str = "Открыт вопрос, текст не принят: сначала ответьте";
+/// The permission notice takes one row, including on a narrow screen.
+pub(crate) fn approval_refused(width: u16, comment: bool) -> String {
+    match (comment, width) {
+        (true, 80..) => format!("{TEXT_REFUSED} (y/n) · Tab ещё раз — пояснение"),
+        (true, 60..=79) => format!("{TEXT_REFUSED} y/n·ещё Tab"),
+        (true, _) => "текст не принят · y/n · Tab ещё раз".into(),
+        (false, 54..) => format!("{TEXT_REFUSED} (y/n)"),
+        (false, _) => "текст не принят · y/n".into(),
+    }
+}
 pub(crate) const COMMENT_WAIT: &str = "Сделайте паузу и нажмите Enter";
 pub(crate) const COMMENT_RETRY: &str = "Проверьте текст. После паузы нажмите Enter";
 

@@ -122,15 +122,11 @@ impl App {
     /// Gives the key held back to its window once no other key followed it at once.
     fn send_held(&mut self, now: Instant, burst: bool, fx: &mut Vec<AppEffect>) {
         let typed = take_answer(&mut self.held, now, burst, |(key, at)| (key.code, *at));
-        let Some((key, at)) = typed else {
-            return;
-        };
         // The question may be gone or under an approval by now.
-        if let Some(approval) = &mut self.approval {
-            if approval.on_screen.get() && approval.comment_tab_after_refusal(key) {
-                approval.key(key);
-            }
-        } else if self.may_answer(key) {
+        if let Some((key, at)) = typed
+            && self.approval.is_none()
+            && self.may_answer(key)
+        {
             self.window_key(key, at, false, fx);
         }
     }
@@ -238,9 +234,7 @@ impl App {
             }
             return;
         }
-        if approval.comment_tab_after_refusal(key) {
-            self.held = Some((key, at));
-        } else if let Outcome::Decided(decision) = approval.key(key) {
+        if let Outcome::Decided(decision) = approval.key(key) {
             approval.pending = Some((decision, key.code, at));
         }
     }
