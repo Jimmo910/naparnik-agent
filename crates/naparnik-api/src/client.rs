@@ -27,6 +27,7 @@ use crate::types::{
 };
 
 pub(crate) mod attachments;
+mod budget;
 pub(crate) mod response;
 
 use response::{Body, ReadError};
@@ -208,6 +209,7 @@ impl ClientBuilder {
         })?;
         Ok(Client {
             http,
+            on_budget: None,
             base,
             key: self.key,
             request_timeout: self.request_timeout,
@@ -236,6 +238,7 @@ fn auth_header(key: &ApiKey) -> Result<HeaderValue, BuildError> {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    on_budget: Option<budget::Observer>,
     base: Url,
     /// Redact echoed secrets and verify the key used for attachment consent.
     key: ApiKey,
@@ -276,6 +279,13 @@ struct CompactResult {
 }
 
 impl Client {
+    /// Observe each successful [`Self::budget`] call on this client or its clones.
+    /// Limits without a reported percentage are absent. The observer should not block.
+    pub fn on_budget(mut self, observe: impl Fn(&Budget) + Send + Sync + 'static) -> Self {
+        self.on_budget = Some(Arc::new(observe));
+        self
+    }
+
     /// A client with default settings for this key.
     pub fn new(key: ApiKey) -> Result<Self, BuildError> {
         ClientBuilder::new(key).build()
@@ -404,14 +414,6 @@ impl Client {
                 self.url(&["conversations", conversation, "context_tokens"], &query),
                 None,
             )
-            .await?;
-        self.parse(&bytes)
-    }
-
-    /// `GET /budget`.
-    pub async fn budget(&self) -> Result<Budget, ApiError> {
-        let bytes = self
-            .call(Method::GET, self.url(&["budget"], &[]), None)
             .await?;
         self.parse(&bytes)
     }

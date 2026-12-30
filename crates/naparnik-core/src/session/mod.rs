@@ -31,7 +31,9 @@ pub use archive::{
 pub use branch::{AnswerEnd, RECAP_USER_MESSAGES, Recap, recap, with_attachments};
 pub use check::check_journals;
 pub use export::{last_answer, last_code_block, markdown};
-pub use fork::{conversation_in_use, fork_journal, fork_journal_with_report};
+pub use fork::{
+    conversation_in_use, fork_journal, fork_journal_for_account, fork_journal_with_report,
+};
 pub use id::{
     JOURNAL_EXT, SESSIONS_DIR, is_session_id, journal_path, new_session_id, new_session_id_at,
     sessions_dir,
