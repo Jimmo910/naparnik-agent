@@ -30,10 +30,13 @@ impl<'a> Bindings<'a> {
 
     pub(super) fn additional_checks(&self) -> bool {
         #[cfg(test)]
-        if self.baseline {
-            return false;
+        {
+            !self.baseline
         }
-        true
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     /// Record declarations in order. PowerShell also allows a command
