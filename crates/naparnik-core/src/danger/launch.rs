@@ -1,8 +1,8 @@
 //! One-time approvals for launching Naparnik from a command.
 
 use super::{
-    MAX_DEPTH, SHELLS, Script, Word, after, command_args, is_assignment, literal, normalize, parse,
-    program, shell_script, texts,
+    Command, MAX_DEPTH, SHELLS, Script, Word, after, command_args, is_assignment, literal,
+    normalize, parse, program, shell_script, texts,
 };
 
 mod bindings;
@@ -32,6 +32,24 @@ impl Redirect {
     }
 }
 
+pub(super) fn record_redirect(
+    cmd: &mut Command,
+    kind: Redirect,
+    merge: bool,
+    target: Word,
+) -> bool {
+    let argument = cfg!(windows)
+        && kind == Redirect::Write
+        && native::redirect_argument(merge, &target.source);
+    if argument && let Some(previous) = cmd.words.last_mut() {
+        previous.redirect_argument = true;
+    }
+    let launch = argument && (in_arguments(&target.source) || in_arguments(&target.text));
+    cmd.nested.extend(target.subs);
+    cmd.redirects.push((kind, target.text));
+    launch
+}
+
 /// The literal check and the command parser make independent decisions.
 /// Only an entire data-only form can cancel a literal match.
 pub fn naparnik_launch(line: &str) -> bool {
@@ -47,12 +65,16 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
     if depth > MAX_DEPTH {
         return written;
     }
+    inspect(line, depth, bindings, written)
+        || (cfg!(windows)
+            && bindings.additional_checks()
+            && (native::separator_command(line, depth, bindings)
+                || native::quoted_command(line, depth, bindings)))
+}
+
+fn inspect(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) -> bool {
     match parse(line, depth) {
-        Ok(script) => {
-            (written && !data::only(line, &script))
-                || native::windows_command(line, &script)
-                || launches(&script, bindings)
-        }
+        Ok(script) => parsed(line, &script, bindings, written),
         Err(_) => {
             if line.contains("<<")
                 && let Some(answer) = documents::check(line, depth, bindings)
@@ -62,8 +84,22 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
             written
                 || blocks::in_line(line, depth, bindings)
                 || native::cmd_group(line, depth, bindings)
+                || (cfg!(windows)
+                    && depth == 0
+                    && bindings.check_powershell()
+                    && blocks::in_line(line, depth, &bindings.for_shell(true)))
         }
     }
+}
+
+fn parsed(line: &str, script: &Script, bindings: &Bindings<'_>, written: bool) -> bool {
+    (written && !data::only(line, script))
+        || native::windows_command(line, script)
+        || launches(script, bindings)
+        || (cfg!(windows)
+            && script.depth == 0
+            && bindings.check_powershell()
+            && scan(script, &mut bindings.for_shell(true)))
 }
 
 fn launches(script: &Script, inherited: &Bindings<'_>) -> bool {
@@ -75,8 +111,11 @@ fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>) -> bool {
 }
 
 fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut bool) -> bool {
+    if script.redirect_launch && bindings.additional_checks() {
+        return true;
+    }
     let mut inputs = inputs::Inputs::default();
-    for pipeline in &script.pipelines {
+    for (index, pipeline) in script.pipelines.iter().enumerate() {
         inputs.piped = false;
         for command in pipeline {
             for nested in &command.nested {
@@ -96,6 +135,14 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
             {
                 return true;
             }
+            if bindings.additional_checks()
+                && command.words.iter().any(|w| w.redirect_argument)
+                && launch_args(&command.words, bindings)
+            {
+                return true;
+            }
+            let next = script.pipelines.get(index + 1).and_then(|p| p.first());
+            bindings.bind_function(&command.words, next);
             let words = bindings.bind(&command.words);
             if invokes(words, script.depth, bindings)
                 || inputs.consumed(command, words, bindings, script.depth)
@@ -130,12 +177,19 @@ fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
 }
 
 fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
+    let mut checked = std::collections::HashSet::new();
     while let Some((exe, args)) = program(words) {
         let raw = if aliases {
             bindings.program(&exe.raw)
         } else {
             bindings.resolve(&exe.raw)
         };
+        if depth < MAX_DEPTH
+            && let Some(body) = bindings.function_once(raw, &mut checked)
+            && blocks::first_statement(body, depth, bindings)
+        {
+            return true;
+        }
         if raw != exe.raw && (raw.contains(char::is_whitespace) || raw.contains([';', '&', '|'])) {
             let expanded = format!("{raw} {}", spelling(args));
             if check(&expanded, depth + 1, bindings) {
@@ -145,11 +199,11 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, raw, &name, &text, bindings) {
-            return needs_approval(args);
+            return program_approval(exe, args, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             if is_naparnik(&normalize(value)) {
-                return needs_approval(args);
+                return program_approval(exe, args, bindings);
             }
             let expanded = format!("{value} {}", spelling(args));
             return check(&expanded, depth + 1, bindings);
@@ -193,7 +247,7 @@ fn shell(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
         return false;
     };
     let index = values.iter().position(|s| *s == line).unwrap_or(0);
-    let mut inner = bindings.clone();
+    let mut inner = bindings.for_shell(false);
     inner.positional(after(args, index + 1));
     check(inner.resolve(line), depth + 1, &inner)
 }
@@ -252,6 +306,10 @@ fn is_naparnik(name: &str) -> bool {
         name,
         "naparnik" | "naparnik.cmd" | "naparnik.bat" | "naparnik.ps1"
     )
+}
+
+fn program_approval(exe: &Word, args: &[Word], bindings: &Bindings<'_>) -> bool {
+    (exe.redirect_argument && bindings.additional_checks()) || needs_approval(args)
 }
 
 fn needs_approval(args: &[Word]) -> bool {

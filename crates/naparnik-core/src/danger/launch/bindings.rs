@@ -1,21 +1,118 @@
 //! Literal command names in the current script and its children.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{MAX_DEPTH, Word, after, is_assignment};
+use super::{Command, MAX_DEPTH, Word, after, is_assignment};
 
 // The outer scan checks the commands inside a substitution separately.
 fn expression(value: &str) -> bool {
     value.starts_with(['\'', '"']) || (value.starts_with("$(") && value.ends_with(')'))
 }
 
+/// Both lookups follow declaration order, including case-only reassignments.
+#[derive(Clone, Default)]
+struct Names<'a> {
+    exact: HashMap<&'a str, &'a str>,
+    folded: HashMap<String, &'a str>,
+}
+
+impl<'a> Names<'a> {
+    fn insert(&mut self, key: &'a str, value: &'a str) {
+        self.exact.insert(key, value);
+        self.folded.insert(key.to_uppercase(), value);
+    }
+
+    fn get(&self, key: &str, powershell: bool) -> Option<&'a str> {
+        if powershell && !self.folded.is_empty() {
+            self.folded.get(&key.to_uppercase()).copied()
+        } else {
+            self.exact.get(key).copied()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Bindings<'a> {
-    variables: HashMap<&'a str, &'a str>,
-    aliases: HashMap<&'a str, &'a str>,
+    variables: Names<'a>,
+    aliases: Names<'a>,
+    functions: HashMap<String, &'a [Word]>,
+    powershell: bool,
+    #[cfg(test)]
+    basic_only: bool,
 }
 
 impl<'a> Bindings<'a> {
+    /// Apply the literal and parser rules without additional checks,
+    /// including in nested commands.
+    #[cfg(test)]
+    pub(super) fn basic() -> Self {
+        Self {
+            basic_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn additional_checks(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.basic_only
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    pub(super) fn for_shell(&self, powershell: bool) -> Self {
+        Self {
+            powershell,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn check_powershell(&self) -> bool {
+        !self.powershell && self.additional_checks()
+    }
+
+    /// Store a simple PowerShell function body for evaluation at the call site.
+    /// A leading call operator puts its command in the next pipeline.
+    pub(super) fn bind_function(&mut self, words: &'a [Word], next: Option<&'a Command>) {
+        let [keyword, name, body @ ..] = words else {
+            return;
+        };
+        if !self.powershell
+            || (!keyword.text.eq_ignore_ascii_case("function")
+                && !keyword.text.eq_ignore_ascii_case("filter"))
+        {
+            return;
+        }
+        let body = match body {
+            [open] if open.source == "{" => {
+                let Some(command) = next else { return };
+                command.words.as_slice()
+            }
+            [open, ..] if open.source.starts_with('{') => body,
+            _ => return,
+        };
+        if body.last().is_some_and(|w| w.source.ends_with('}')) {
+            self.functions.insert(name.raw.to_uppercase(), body);
+        }
+    }
+
+    /// The same body sees the same bindings and depth throughout a wrapper chain.
+    pub(super) fn function_once(
+        &self,
+        name: &str,
+        checked: &mut HashSet<String>,
+    ) -> Option<&'a [Word]> {
+        if !self.powershell || self.functions.is_empty() {
+            return None;
+        }
+        let key = name.to_uppercase();
+        let &body = self.functions.get(&key)?;
+        checked.insert(key).then_some(body)
+    }
+
     /// Record declarations in order. PowerShell also allows a command
     /// on the right-hand side of an assignment.
     pub(super) fn bind(&mut self, words: &'a [Word]) -> &'a [Word] {
@@ -103,7 +200,7 @@ impl<'a> Bindings<'a> {
     }
 
     pub(super) fn has_aliases(&self) -> bool {
-        !self.aliases.is_empty()
+        !self.aliases.exact.is_empty()
     }
 
     /// In a shell's -c script the first operand is $0 and the next starts "$@".
@@ -127,7 +224,7 @@ impl<'a> Bindings<'a> {
                 .and_then(|s| s.strip_suffix('}'))
                 .or_else(|| word.strip_prefix('$'))
                 .or_else(|| word.strip_prefix('%')?.strip_suffix('%'));
-            let Some(value) = key.and_then(|k| self.variables.get(k)) else {
+            let Some(value) = key.and_then(|k| self.variables.get(k, self.powershell)) else {
                 break;
             };
             word = value;
@@ -136,7 +233,7 @@ impl<'a> Bindings<'a> {
     }
 
     pub(super) fn program<'b>(&'b self, word: &'b str) -> &'b str {
-        self.resolve(self.aliases.get(word).copied().unwrap_or(word))
+        self.resolve(self.aliases.get(word, self.powershell).unwrap_or(word))
     }
 
     /// A literal directory or extension may surround a variable in the program name.
@@ -144,13 +241,18 @@ impl<'a> Bindings<'a> {
         let (prefix, rest) = word.split_once('$')?;
         let len = if let Some(key) = rest.strip_prefix('{') {
             key.find('}')? + 2
+        } else if self.powershell {
+            rest.find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(rest.len())
         } else {
             rest.bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 .count()
         };
         let (key, suffix) = rest.split_at(len);
-        let value = self.variables.get(key.trim_matches(['{', '}']))?;
+        let value = self
+            .variables
+            .get(key.trim_matches(['{', '}']), self.powershell)?;
         Some(format!("{prefix}{}{suffix}", self.resolve(value)))
     }
 }

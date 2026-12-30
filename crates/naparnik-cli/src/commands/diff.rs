@@ -145,9 +145,6 @@ fn git_options() -> impl Iterator<Item = &'static str> {
     std::iter::once("--no-optional-locks").chain(fixed_settings().flat_map(|it| ["-c", it]))
 }
 
-/// How much of a name or a setting a message shows, in characters.
-const SHOWN_NAME: usize = 200;
-
 /// How long the common-directory check may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -358,17 +355,13 @@ fn listing(output: &Output) -> Result<&[u8], String> {
 
 /// The message about settings that cannot be switched off.
 fn refusal(error: &SettingsError) -> String {
-    let naming = |message: &str, name: &str| {
-        let name: String = name.chars().take(SHOWN_NAME).collect();
-        format!("{message} {}", sanitize(&name))
-    };
-    let placed = |message: &str, place: &Path| naming(message, &place.display().to_string());
+    let placed = |message: &str, place: &Path| text::naming(message, &place.to_string_lossy());
     match error {
         // Only the copies of a repository refuse a filter that can be switched off.
         SettingsError::Name(name) | SettingsError::Filter(name) => {
-            naming(text::REPL_DIFF_BAD_NAME, name)
+            text::naming(text::REPL_DIFF_BAD_NAME, name)
         }
-        SettingsError::Include(file) => naming(text::REPL_DIFF_INCLUDE, file),
+        SettingsError::Include(file) => text::include(file),
         SettingsError::ManyIncludes => text::many_includes(),
         // Only the copies of a repository refuse the temporary directory.
         SettingsError::Elsewhere(place) | SettingsError::Temporary(place) => {
@@ -383,11 +376,13 @@ fn refusal(error: &SettingsError) -> String {
             sanitize(error)
         ),
         SettingsError::NoWorktreeFile(file) => placed(text::REPL_DIFF_NO_WORKTREE_FILE, file),
-        SettingsError::Network(place) => placed(text::REPL_DIFF_NETWORK_SETTINGS, place),
+        SettingsError::Network(place) => text::network_settings(place),
+        SettingsError::UnknownDisk(place) => text::unknown_disk(place, None),
+        SettingsError::UnknownIncludeDisk { file, path } => text::unknown_disk(path, Some(file)),
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
         SettingsError::TooLong => text::REPL_DIFF_TOO_MANY_NAMES.to_owned(),
-        SettingsError::NotInForce(setting) => naming(text::REPL_DIFF_NOT_IN_FORCE, setting),
+        SettingsError::NotInForce(setting) => text::naming(text::REPL_DIFF_NOT_IN_FORCE, setting),
     }
 }
 

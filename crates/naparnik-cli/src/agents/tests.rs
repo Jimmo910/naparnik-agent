@@ -39,6 +39,21 @@ pub(super) mod support;
 const PARENT: &str = "PARENT-INPUT";
 const WAIT: Duration = Duration::from_secs(20);
 
+#[test]
+fn a_copy_refusal_shows_the_included_file_and_the_checked_path() {
+    use naparnik_tools::git_settings::SettingsError;
+    use naparnik_tools::worktree::Error;
+
+    let error = Error::Settings(SettingsError::UnknownIncludeDisk {
+        file: format!("~/{}shared.cfg", "other/".repeat(30)),
+        path: format!("{}storage", "store/".repeat(30)).into(),
+    });
+    let shown = tool::no_copy(&error).display.unwrap();
+    for part in ["include", "shared.cfg", "storage"] {
+        assert!(shown.contains(part), "{shown}");
+    }
+}
+
 enum Reply {
     /// The text and the calls `(id, tool, arguments)` of an assistant message.
     Say(String, Vec<(String, String, String)>),

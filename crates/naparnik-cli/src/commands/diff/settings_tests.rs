@@ -319,6 +319,45 @@ async fn a_repository_with_virtual_files_is_refused() {
 }
 
 #[test]
+fn an_unidentified_disk_message_explains_how_to_view_the_diff() {
+    let original = format!("~/{}shared.cfg", "other/".repeat(40));
+    let path = PathBuf::from("store/config");
+    let include = super::SettingsError::UnknownIncludeDisk {
+        file: original,
+        path: path.clone(),
+    };
+    let message = super::refusal(&include);
+    for part in ["include", "shared.cfg"] {
+        assert!(message.contains(part), "{message}");
+    }
+    for error in [include, super::SettingsError::UnknownDisk(path)] {
+        let message = super::refusal(&error);
+        for part in [
+            "локальный ли это диск",
+            "Включите песочницу",
+            "git diff",
+            "store/config",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert!(!message.contains("сетев"), "{message}");
+    }
+}
+
+#[test]
+fn disk_messages_keep_the_file_name_at_the_end_of_a_long_path() {
+    let path = format!("{}shared.cfg", "store/".repeat(40));
+    for error in [
+        super::SettingsError::Network(PathBuf::from(&path)),
+        super::SettingsError::UnknownDisk(PathBuf::from(&path)),
+        super::SettingsError::Include(path),
+    ] {
+        let message = super::refusal(&error);
+        assert!(message.contains("shared.cfg"), "{message}");
+    }
+}
+
+#[test]
 fn a_network_refusal_explains_how_to_view_the_diff() {
     for error in [
         super::SettingsError::Network(PathBuf::from("store/config")),

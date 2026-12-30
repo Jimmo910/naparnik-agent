@@ -162,6 +162,39 @@ fn program(error: &ProgramError) -> String {
     }
 }
 
+const UNKNOWN_DISK: &str = "не удалось определить, локальный ли это диск. Разместите \
+    настройки git на диске проекта или его оригинала. Напарник не делает копий такого \
+    репозитория и патчи в него не записывает. Если проект — связанная рабочая копия, после \
+    переноса выполните в основном репозитории git worktree repair с путём к копии. Если диск \
+    локальный, проверьте его тип в /proc/self/mountinfo. Напарник определяет, локальный ли \
+    диск FUSE, по точному имени типа. Путь";
+
+/// Keep both the start of an include and the file name within the display limit.
+pub(crate) fn settings_path(path: &str) -> String {
+    let len = path.chars().count();
+    if len <= SETTING {
+        return sanitize(path).into_owned();
+    }
+    let start: String = path.chars().take(SETTING / 2).collect();
+    let end: String = path.chars().skip(len - SETTING / 2 + 1).collect();
+    sanitize(&format!("{start}…{end}")).into_owned()
+}
+
+fn unknown_include_disk(file: &str, path: &Path) -> String {
+    let file = settings_path(file);
+    let path = settings_path(&path.to_string_lossy());
+    format!(
+        "настройки git подключают файл {file} (include). По пути к нему не удалось определить, \
+         локальный ли это диск. Напарник не делает копий такого репозитория и патчи в него \
+         не записывает. Храните файл на диске проекта или его оригинала, вне проекта и его \
+         копий. Укажите в настройках git абсолютный путь к файлу без \"..\". Место проверки: {path}"
+    )
+}
+
+fn at_path(message: &str, path: &str) -> String {
+    format!("{message}: {}", settings_path(path))
+}
+
 /// Why git is not started with the settings of the repository or the user.
 fn settings(error: &SettingsError) -> String {
     let naming = |message: &str, name: &str| {
@@ -179,7 +212,7 @@ fn settings(error: &SettingsError) -> String {
              настроек, а без фильтра git записал бы файлы в другом виде",
             name,
         ),
-        SettingsError::Include(file) => naming(
+        SettingsError::Include(file) => at_path(
             "не подходит файл, который подключают настройки git (include). Напарник не делает \
              копий такого репозитория и патчи в него не записывает. Если файл на сетевом диске, \
              на том же диске должен лежать проект или его оригинал. Файл может измениться после \
@@ -234,13 +267,15 @@ fn settings(error: &SettingsError) -> String {
              записывает. Перенесите основной репозиторий из этого каталога. Каталог git",
             &place.to_string_lossy(),
         ),
-        SettingsError::Network(place) => naming(
+        SettingsError::Network(place) => at_path(
             "для настроек git не подходит этот диск. Напарник не делает копий такого репозитория \
              и патчи в него не записывает. Перенесите проект и его репозиторий на один диск, \
              локальный или сетевой. Если проект — связанная рабочая копия, после переноса \
              выполните в основном репозитории git worktree repair с путём к копии. Путь",
             &place.to_string_lossy(),
         ),
+        SettingsError::UnknownDisk(place) => at_path(UNKNOWN_DISK, &place.to_string_lossy()),
+        SettingsError::UnknownIncludeDisk { file, path } => unknown_include_disk(file, path),
         SettingsError::VirtualFiles => {
             "в настройках репозитория есть core.virtualfilesystem. Это программа, которую запускает \
              git от Microsoft, а Напарник не запускает программы из этих настроек"

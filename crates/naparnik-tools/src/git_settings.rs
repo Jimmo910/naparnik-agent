@@ -115,6 +115,12 @@ pub enum SettingsError {
     /// A directory or file of the repository settings is on another network drive.
     #[error("git settings: they are on a network drive: {}", .0.display())]
     Network(PathBuf),
+    /// The disk holding the settings could not be confirmed as local.
+    #[error("git settings: could not confirm a local disk at {}", .0.display())]
+    UnknownDisk(PathBuf),
+    /// The include as written in the settings and the path checked along the way.
+    #[error("git settings: could not confirm a local disk at {} for include {file}", .path.display())]
+    UnknownIncludeDisk { file: String, path: PathBuf },
     /// The repository sets `core.virtualfilesystem`.
     #[error("git settings: the repository sets core.virtualfilesystem")]
     VirtualFiles,
