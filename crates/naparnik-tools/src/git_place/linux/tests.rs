@@ -1,5 +1,17 @@
 use super::*;
 
+impl Table {
+    fn near(
+        &self,
+        path: &Path,
+        projects: &[PathBuf],
+        id: impl Fn(&Path) -> Option<u64>,
+        device: impl Fn(&Path) -> Option<u64>,
+    ) -> bool {
+        self.check_with(path, projects, false, id, device).is_ok()
+    }
+}
+
 const MOUNTS: &str = "\
 1 0 8:1 / / rw - ext4 disk rw
 2 1 0:2 / /home rw shared:2 - nfs4 server.invalid:/home rw
@@ -8,6 +20,131 @@ const MOUNTS: &str = "\
 5 1 0:5 / /other\\040files rw - fuse.sshfs files rw
 6 1 0:6 / /local rw - fuse.gocryptfs files rw
 ";
+
+fn disk_check(kind: &str) -> Result<(), SettingsError> {
+    let project = [PathBuf::from("/work")];
+    let file = Path::new("/store/config");
+    let input = format!("{MOUNTS}7 1 0:7 / /store rw - {kind} store rw\n");
+    let table = Table::read(input.as_bytes());
+    let id = |path: &Path| Some(if path == file { 7 } else { 1 });
+    let by_id = table.check_with(file, &project, false, id, |_| None);
+    let by_path = table.check_with(file, &project, false, |_| None, |_| None);
+    assert_eq!(by_id, by_path, "{kind}");
+    assert!(table.near(file, &project, |_| Some(7), |_| None), "{kind}");
+    by_id
+}
+
+#[test]
+fn file_servers_and_cluster_disks_must_match_the_project() {
+    let expected = Err(SettingsError::Network(PathBuf::from("/store/config")));
+    for kind in [
+        "beegfs", "gpfs", "panfs", "wekafs", "orangefs", "pvfs2", "coda", "ncpfs", "ocfs2", "gfs2",
+    ] {
+        assert_eq!(disk_check(kind), expected, "{kind}");
+    }
+}
+
+#[test]
+fn fuse_subtypes_distinguish_local_disks_from_unknown_storage() {
+    for kind in ["fuse.cryfs", "fuse.securefs", "fuse.ext2", "fuse.apfs"] {
+        assert_eq!(disk_check(kind), Ok(()), "{kind}");
+    }
+    let expected = Err(SettingsError::UnknownDisk(PathBuf::from("/store/config")));
+    for kind in [
+        "fuse.bindfs",
+        "fuse.mergerfs",
+        "fuse.unionfs",
+        "fuse.rclone",
+    ] {
+        assert_eq!(disk_check(kind), expected, "{kind}");
+    }
+}
+
+#[test]
+fn a_path_under_autofs_uses_the_resolved_mount_or_the_device() {
+    let table = Table::read(
+        b"1 0 8:1 / / rw - ext4 disk rw\n\
+          2 1 0:2 / /auto rw - autofs map rw\n\
+          3 2 0:3 / /auto/local rw - ext4 disk rw\n\
+          4 2 0:4 / /auto/shared rw - nfs share rw\n"
+            .as_slice(),
+    );
+    let file = Path::new("/auto/new/config");
+    let project = [PathBuf::from("/auto/other")];
+    let by_path = |name| table.near(Path::new(name), &project, |_| None, |_| None);
+    assert!(by_path("/auto/local/config"));
+    assert!(!by_path("/auto/shared/config"));
+    assert!(!by_path("/auto/new/config"));
+    let trigger = Path::new("/auto");
+    assert!(
+        table
+            .check_with(trigger, &[], true, |_| None, |_| None)
+            .is_ok()
+    );
+    assert!(!table.near(trigger, &[], |_| None, |_| None));
+    assert!(table.near(file, &project, |_| None, |_| Some(7)));
+    assert!(table.near(trigger, &[], |_| Some(2), |_| None));
+    assert!(table.near(file, &[], |_| Some(3), |_| None));
+    assert!(!table.near(file, &[], |_| Some(8), |_| None));
+}
+
+#[test]
+fn the_visible_parent_selects_the_mount_tree_in_either_record_order() {
+    let layers = [
+        "1 1 8:1 / / rw - ext4 disk rw\n",
+        "2 1 0:2 / /store rw - ext4 disk rw\n",
+        "3 2 0:3 / /store/sub rw - ext4 disk rw\n",
+        "4 2 0:4 / /store rw - nfs share rw\n",
+        "5 4 8:5 / /store/local rw - ext4 disk rw\n",
+        "6 1 0:6 / /home/user rw - nfs share rw\n",
+        "7 1 8:7 / /home rw - ext4 disk rw\n",
+    ];
+    let reversed = layers.iter().rev().copied().collect::<String>();
+    for input in [layers.concat(), reversed] {
+        let table = Table::read(input.as_bytes());
+        let local = |name| table.near(Path::new(name), &[], |_| None, |_| None);
+        assert!(!local("/store/sub/config"));
+        assert!(!local("/store/config"));
+        assert!(local("/store/local/config"));
+        assert!(local("/home/user/config"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn path_lookup_distinguishes_byte_names_and_decodes_mountinfo_escapes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let table = Table::read(
+        b"1 0 8:1 / / rw - ext4 disk rw\n\
+          2 1 0:2 / /odd\xff\\040name rw - nfs share rw\n\
+          3 1 8:3 / /odd\xfe\\040name rw - ext4 disk rw\n"
+            .as_slice(),
+    );
+    let local = |name: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(name));
+        table.near(path, &[], |_| None, |_| None)
+    };
+    assert!(!local(b"/odd\xff name/config"));
+    assert!(local(b"/odd\xfe name/config"));
+    assert!(local("/odd\u{fffd} name/config".as_bytes()));
+}
+
+#[test]
+fn a_four_mib_snapshot_includes_the_last_mount() {
+    let last = "7 1 8:7 / /store rw - ext4 disk rw\n";
+    let mut input = format!("{MOUNTS}8 1 8:8 / /data rw - ext4 disk rw,");
+    let padding = 4 * 1024 * 1024 - input.len() - last.len() - 1;
+    input.push_str(&"x".repeat(padding));
+    input.push('\n');
+    input.push_str(last);
+    let file = Path::new("/store/config");
+    let local = |input: &str| Table::read(input.as_bytes()).near(file, &[], |_| None, |_| None);
+    assert!(local(&input));
+    input.insert(input.len() - 1, 'x');
+    assert!(!local(&input));
+}
 
 #[test]
 fn a_network_mount_is_shared_with_the_project_or_its_original_by_id() {
@@ -54,8 +191,8 @@ fn a_non_utf8_mount_point_keeps_the_other_entries() {
     let table = Table::read(
         b"1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 / /odd\xff rw - nfs share rw\n".as_slice(),
     );
-    assert_eq!(table.remote.get(&1), Some(&false));
-    assert_eq!(table.remote.get(&2), Some(&true));
+    assert_eq!(table.kinds.get(&1), Some(&Kind::Local));
+    assert_eq!(table.kinds.get(&2), Some(&Kind::Network));
 }
 
 #[test]
@@ -78,6 +215,10 @@ fn without_a_table_or_device_numbers_the_mount_ids_must_match() {
         assert!(table.near(file, &project, |_| Some(1), |_| None));
         assert!(!table.near(file, &project, other, |_| None));
         assert!(!table.near(file, &project, |_| None, |_| None));
+        assert_eq!(
+            table.check_with(file, &project, false, other, other),
+            Err(SettingsError::UnknownDisk(file.to_owned()))
+        );
     }
 }
 
@@ -98,16 +239,49 @@ mod layouts {
     use std::fs;
 
     use super::*;
+    use crate::git_include::{Includes, Repository};
     use crate::git_place::outside::{Found, Outside};
     use crate::git_place::{Mounts, check_with_mounts};
-    use crate::git_settings::SettingsError;
+    use crate::worktree::Closed;
+
+    #[test]
+    fn an_unidentified_disk_has_its_own_diagnostic_for_settings_and_includes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let top = base.join("project");
+        let git = top.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("config"), "").unwrap();
+        fs::write(base.join("shared"), "").unwrap();
+        let mounts = || Mounts {
+            table: Table::read(b"incomplete".as_slice()),
+        };
+        assert_eq!(
+            mounts().check(&git, &[]),
+            Err(SettingsError::UnknownDisk(git.clone()))
+        );
+        let repository = Repository {
+            top: &top,
+            common_dir: &git,
+            git_dir: &git,
+            closed: &Closed::default(),
+            projects: &[],
+            is_copied: false,
+        };
+        let listing = b"local\0file:.git/config\0include.path\n../../shared\0";
+        assert_eq!(
+            Includes::find(listing, repository, mounts()).map(drop),
+            Err(SettingsError::UnknownDisk(base))
+        );
+    }
 
     fn mounts(points: &[(&Path, &str, u64)]) -> Mounts {
         let mut table = Table::default();
         for (index, &(point, kind, device)) in points.iter().enumerate() {
             let id = index as u64 + 1;
-            table.points.insert(point.to_owned(), id);
-            table.remote.insert(id, remote(kind));
+            let parent = table.at(point).unwrap_or_default();
+            let point = point.as_os_str().as_encoded_bytes().to_vec();
+            table.insert(id, parent, point, classify(kind)).unwrap();
             table.devices.insert(id, device);
         }
         Mounts { table }
@@ -193,12 +367,12 @@ fn network_clients_and_local_fuse_drivers() {
         "lustre",
         "fuse.sshfs",
         "fuse.glusterfs",
-        "fuse.rclone",
         "fuse.s3fs",
-        "fuse",
-        "fuse.unknown",
     ] {
-        assert!(remote(kind), "{kind}");
+        assert_eq!(classify(kind), Kind::Network, "{kind}");
+    }
+    for kind in ["fuse.rclone", "fuse", "fuse.unknown"] {
+        assert_eq!(classify(kind), Kind::Unknown, "{kind}");
     }
     for kind in [
         "ext4",
@@ -209,6 +383,6 @@ fn network_clients_and_local_fuse_drivers() {
         "fuse.gocryptfs",
         "fuse.encfs",
     ] {
-        assert!(!remote(kind), "{kind}");
+        assert_eq!(classify(kind), Kind::Local, "{kind}");
     }
 }

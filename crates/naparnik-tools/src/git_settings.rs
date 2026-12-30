@@ -115,6 +115,9 @@ pub enum SettingsError {
     /// A directory or file of the repository settings is on another network drive.
     #[error("git settings: they are on a network drive: {}", .0.display())]
     Network(PathBuf),
+    /// The disk holding the settings or a component of an include path could not be identified.
+    #[error("git settings: could not determine the disk type at {}", .0.display())]
+    UnknownDisk(PathBuf),
     /// The repository sets `core.virtualfilesystem`.
     #[error("git settings: the repository sets core.virtualfilesystem")]
     VirtualFiles,

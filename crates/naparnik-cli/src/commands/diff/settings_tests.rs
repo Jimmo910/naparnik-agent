@@ -319,6 +319,21 @@ async fn a_repository_with_virtual_files_is_refused() {
 }
 
 #[test]
+fn an_unidentified_disk_message_explains_how_to_view_the_diff() {
+    let error = super::SettingsError::UnknownDisk(PathBuf::from("store/config"));
+    let message = super::refusal(&error);
+    for part in [
+        "определить тип диска",
+        "Включите песочницу",
+        "git diff",
+        "store/config",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("сетев"), "{message}");
+}
+
+#[test]
 fn a_network_refusal_explains_how_to_view_the_diff() {
     for error in [
         super::SettingsError::Network(PathBuf::from("store/config")),

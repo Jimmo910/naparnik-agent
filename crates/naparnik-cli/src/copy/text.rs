@@ -162,6 +162,10 @@ fn program(error: &ProgramError) -> String {
     }
 }
 
+const UNKNOWN_DISK: &str = "не удалось определить тип диска и проверить настройки git. \
+    Напарник не делает копий такого репозитория и патчи в него не записывает. Проверьте, \
+    доступны ли сведения о дисках в /proc/self/mountinfo. Путь";
+
 /// Why git is not started with the settings of the repository or the user.
 fn settings(error: &SettingsError) -> String {
     let naming = |message: &str, name: &str| {
@@ -241,6 +245,7 @@ fn settings(error: &SettingsError) -> String {
              выполните в основном репозитории git worktree repair с путём к копии. Путь",
             &place.to_string_lossy(),
         ),
+        SettingsError::UnknownDisk(place) => naming(UNKNOWN_DISK, &place.to_string_lossy()),
         SettingsError::VirtualFiles => {
             "в настройках репозитория есть core.virtualfilesystem. Это программа, которую запускает \
              git от Microsoft, а Напарник не запускает программы из этих настроек"

@@ -384,6 +384,7 @@ fn refusal(error: &SettingsError) -> String {
         ),
         SettingsError::NoWorktreeFile(file) => placed(text::REPL_DIFF_NO_WORKTREE_FILE, file),
         SettingsError::Network(place) => placed(text::REPL_DIFF_NETWORK_SETTINGS, place),
+        SettingsError::UnknownDisk(place) => placed(text::REPL_DIFF_UNKNOWN_DISK, place),
         SettingsError::VirtualFiles => text::REPL_DIFF_VIRTUAL_FILES.to_owned(),
         SettingsError::Listing => text::REPL_DIFF_BAD_LISTING.to_owned(),
         SettingsError::TooLong => text::REPL_DIFF_TOO_MANY_NAMES.to_owned(),

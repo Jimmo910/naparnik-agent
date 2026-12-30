@@ -524,6 +524,21 @@ fn the_screen_names_every_cause_of_a_failed_add() {
 }
 
 #[test]
+fn an_unidentified_disk_message_names_the_path_and_the_check() {
+    let file = SettingsError::UnknownDisk(PathBuf::from("store/config"));
+    let message = text::no_worktree(&Error::Settings(file));
+    for part in [
+        "определить тип диска",
+        "настройки git",
+        "/proc/self/mountinfo",
+        "store/config",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("сетев"), "{message}");
+}
+
+#[test]
 fn a_network_refusal_names_the_settings_path_and_the_project_disk() {
     let file = SettingsError::Network(PathBuf::from("store/config"));
     let message = text::no_worktree(&Error::Settings(file));

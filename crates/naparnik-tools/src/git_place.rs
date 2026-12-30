@@ -42,8 +42,13 @@ impl Mounts {
     }
 
     #[cfg(target_os = "linux")]
-    fn near(&self, path: &Path, projects: &[PathBuf]) -> bool {
-        self.table.allows(path, projects)
+    fn check_disk(
+        &self,
+        path: &Path,
+        projects: &[PathBuf],
+        through: bool,
+    ) -> Result<(), SettingsError> {
+        self.table.check(path, projects, through)
     }
 
     #[cfg(target_os = "macos")]
@@ -67,6 +72,16 @@ impl Mounts {
     }
 
     fn check(&self, path: &Path, projects: &[PathBuf]) -> Result<(), SettingsError> {
+        self.check_disk(path, projects, false)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn check_disk(
+        &self,
+        path: &Path,
+        projects: &[PathBuf],
+        _through: bool,
+    ) -> Result<(), SettingsError> {
         if self.near(path, projects) {
             Ok(())
         } else {

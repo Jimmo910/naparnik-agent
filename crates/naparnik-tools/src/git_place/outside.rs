@@ -41,6 +41,11 @@ pub(crate) enum Found {
     Nothing,
 }
 
+pub(crate) enum Refusal {
+    Path,
+    UnknownDisk(PathBuf),
+}
+
 impl Outside {
     /// The arguments are those of [`super::check`].
     pub(crate) fn new(
@@ -72,31 +77,42 @@ impl Outside {
     /// checked before. `None`: the way is not all outside, or there is something else than a file.
     /// How many names the file has is not looked at ([`super::check_names`]).
     pub(crate) fn find(&self, base: &Path, file: &Path) -> Option<Found> {
-        let mut way = Way::new(base, file)?;
-        self.leave_project(&mut way)?;
+        self.locate(base, file).ok()
+    }
+
+    /// Keep an inconclusive disk check distinct when reporting an include.
+    pub(crate) fn locate(&self, base: &Path, file: &Path) -> Result<Found, Refusal> {
+        let mut way = Way::new(base, file).ok_or(Refusal::Path)?;
+        self.leave_project(&mut way).ok_or(Refusal::Path)?;
         while let Some(step) = way.rest.pop() {
             let dir = self.directory(&way.at)?;
             let Step::Into(name) = step else {
-                way.up()?;
+                way.up().ok_or(Refusal::Path)?;
                 continue;
             };
-            let next = way.next(&name)?;
+            let next = way.next(&name).ok_or(Refusal::Path)?;
             match next.symlink_metadata() {
                 Ok(meta) if meta.is_symlink() => {
-                    self.near(&dir).then_some(())?;
-                    way.follow(&next)?;
+                    self.check_disk(&dir, false)?;
+                    way.follow(&next).ok_or(Refusal::Path)?;
                 }
                 Ok(_) => way.at = next,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return (self.near(&dir) && self.stays_closed(&way, &name))
-                        .then_some(Found::Nothing);
+                    self.check_disk(&dir, false)?;
+                    return self
+                        .stays_closed(&way, &name)
+                        .then_some(Found::Nothing)
+                        .ok_or(Refusal::Path);
                 }
-                Err(_) => return None,
+                Err(_) => return Err(Refusal::Path),
             }
         }
-        let is_file = way.at.metadata().is_ok_and(|meta| meta.is_file());
-        let real = self.closed_path(&way.at)?;
-        (is_file && self.near(&real)).then_some(Found::File(real))
+        if !way.at.is_file() {
+            return Err(Refusal::Path);
+        }
+        let real = self.closed_path(&way.at).ok_or(Refusal::Path)?;
+        self.check_disk(&real, false)?;
+        Ok(Found::File(real))
     }
 
     /// Takes the first steps of `way` when they lead up from settings that lie in the work tree or in
@@ -115,20 +131,29 @@ impl Outside {
     }
 
     /// A path may pass through a directory leading to a project.
-    fn directory(&self, path: &Path) -> Option<PathBuf> {
-        let dir = self.closed_path(path)?;
+    fn directory(&self, path: &Path) -> Result<PathBuf, Refusal> {
+        let dir = self.closed_path(path).ok_or(Refusal::Path)?;
         let above = self
             .projects
             .iter()
             .any(|project| project.starts_with(&dir));
-        (above || self.near(&dir)).then_some(dir)
+        if !above {
+            self.check_disk(&dir, true)?;
+        }
+        Ok(dir)
     }
 
-    /// Check the file system of the file itself or the directory holding a link or a missing name.
-    fn near(&self, real: &Path) -> bool {
+    /// A link or a missing name relies on its containing directory, even on an automount.
+    fn check_disk(&self, real: &Path, through: bool) -> Result<(), Refusal> {
         match &self.mounts {
-            Some(mounts) => mounts.near(real, &self.projects),
-            None => is_near(real, &self.projects),
+            Some(mounts) => mounts
+                .check_disk(real, &self.projects, through)
+                .map_err(|error| match error {
+                    SettingsError::UnknownDisk(path) => Refusal::UnknownDisk(path),
+                    _ => Refusal::Path,
+                }),
+            None if is_near(real, &self.projects) => Ok(()),
+            None => Err(Refusal::Path),
         }
     }
 
