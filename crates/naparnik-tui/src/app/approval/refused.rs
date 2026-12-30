@@ -11,9 +11,9 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::ApprovalPrompt;
+use super::{ApprovalKind, ApprovalPrompt};
 use crate::app::field::line_break;
-use crate::app::lines::truncate;
+use crate::app::lines::{CONTINUES, truncate, wrap};
 use crate::input::{Pace, clean};
 use crate::text;
 use crate::theme::Theme;
@@ -51,6 +51,12 @@ fn comment_tail(field: &str, room: usize) -> String {
         first = at;
     }
     format!("…{}", &tail[first..])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnreadHint {
+    Key,
+    Burst,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,9 +149,18 @@ impl ApprovalPrompt {
     }
 
     /// A clipped dialog can only edit or close an open field, never answer.
-    pub(in crate::app) fn clipped_key(&mut self, key: KeyCode) {
+    pub(in crate::app) fn clipped_key(&mut self, key: KeyCode, burst: bool) {
         self.pending = None;
         self.comment_pace.hint = Hint::Typing;
+        let edits_field =
+            self.comment.is_some() && matches!(key, KeyCode::Esc | KeyCode::Backspace);
+        if self.kind == ApprovalKind::Unsandboxed && !edits_field {
+            self.scroll.unread_hint.set(Some(if burst {
+                UnreadHint::Burst
+            } else {
+                UnreadHint::Key
+            }));
+        }
         match key {
             KeyCode::Esc => self.comment = None,
             KeyCode::Backspace => {
@@ -154,6 +169,37 @@ impl ApprovalPrompt {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Paint over the last logical line only. A marked paste already has its own notice.
+    pub(in crate::app) fn paint_unread_hint(
+        &self,
+        lines: &mut [Line<'static>],
+        width: u16,
+        theme: Theme,
+    ) {
+        let Some(hint) = self.scroll.unread_hint.get() else {
+            return;
+        };
+        let (first, end, total) = self.scroll.window.get();
+        if (self.text_refused && self.comment.is_none())
+            || self.scroll.complete()
+            || (first <= self.scroll.seen.get() && end == total)
+        {
+            return;
+        }
+        let Some(start) = lines.iter().rposition(|line| line.alignment != CONTINUES) else {
+            return;
+        };
+        let message = match hint {
+            UnreadHint::Key => text::scroll_command(width).to_owned(),
+            UnreadHint::Burst => text::scroll_refused(width, false),
+        };
+        let mut notice =
+            wrap(Line::from(Span::styled(message, theme.warning())), width).into_iter();
+        for row in &mut lines[start..] {
+            *row = notice.next().unwrap_or_default();
         }
     }
 

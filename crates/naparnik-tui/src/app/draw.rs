@@ -10,13 +10,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget as _};
 
-use super::App;
-use super::keys::relabel;
 use super::lines::{CONTINUES, truncate, wrap_all};
-use super::tools::spinner_frame;
-use crate::input::PROMPT_WIDTH;
-use crate::text;
-use crate::theme::Theme;
+use super::{App, keys::relabel, tools::spinner_frame};
+use crate::{input::PROMPT_WIDTH, text, theme::Theme};
 
 /// Where each part of the viewport goes; an empty part has height 0. Top to bottom: stream,
 /// tools, plan, approval, queue, separator, input, status.
@@ -257,13 +253,16 @@ pub fn draw(app: &App, frame: &mut Frame<'_>) {
 
 fn paint(app: &App, screen: Rect, buf: &mut Buffer) -> (Areas, Parts) {
     let Regions { history, live } = regions_in(app, screen);
-    let parts = parts(app, live);
+    let mut parts = parts(app, live);
     let areas = layout_parts(app, live, &parts);
     let theme = app.theme;
     render_transcript(app, history, buf);
     render_tail(&parts.stream, areas.stream, buf);
     render_tail(&parts.tools, areas.tools, buf);
     render_tail(&parts.plan, areas.plan, buf);
+    if let Some(approval) = &app.approval {
+        approval.paint_unread_hint(&mut parts.approval, areas.approval.width, theme);
+    }
     render_head(&parts.approval, areas.approval, buf);
     render_tail(&parts.queue, areas.queue, buf);
     if areas.separator.height > 0 {
