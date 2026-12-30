@@ -25,7 +25,7 @@ pub(super) fn in_words(mut words: &[Word], depth: usize, bindings: &Bindings<'_>
     false
 }
 
-fn first_statement(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+pub(super) fn first_statement(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
     let mut statement = Vec::new();
     for (i, word) in words.iter().enumerate() {
         let open = i == 0;
@@ -52,6 +52,7 @@ fn first_statement(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> boo
             }
             statement.push(Word {
                 source,
+                redirect_argument: word.redirect_argument,
                 text: trim(&word.text),
                 raw: trim(&word.raw),
                 ..Word::default()

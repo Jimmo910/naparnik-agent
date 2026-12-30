@@ -23,6 +23,10 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Ask, WRAPPED),
     (Ask, SEPARATORS),
     (Ask, COMMAND_POSITIONS),
+    (Ask, VARIABLE_COMMANDS),
+    (Ask, SCRIPT_OPERANDS),
+    (Ask, RECORDING_COMMANDS),
+    (Ask, NAMED_ARGUMENTS),
     (Ask, INFORMATION_REDIRECTS),
     (Ask, INFORMATION_WITH_SHELL_SYNTAX),
     (Ordinary, QUOTED_VALUES),
@@ -33,6 +37,10 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Ordinary, MANAGEMENT),
     (Ordinary, SCRIPT_DATA),
     (Windows, WINDOWS_COMMANDS),
+    (Windows, WINDOWS_REDIRECTS),
+    (Windows, WINDOWS_SEPARATORS),
+    (Windows, POWERSHELL_PATHS),
+    (Windows, POWERSHELL_NAMES),
     (Data, INFORMATION_LINES),
     (Data, DISPLAY_AND_COPY),
     (UnixData, UNIX_DATA),
@@ -48,11 +56,46 @@ fn launch_decisions_for_commands_and_arguments() {
     }
 }
 
+fn basic_approval(line: &str) -> bool {
+    let written = literal::naparnik_launch(line);
+    super::evaluate(line, 0, &super::Bindings::basic(), written)
+}
+
+#[test]
+fn command_tables_preserve_both_approval_rules() {
+    for &(expected, commands) in COMMANDS {
+        let data = matches!(expected, Data) || (matches!(expected, UnixData) && !cfg!(windows));
+        for &line in commands {
+            let basic = basic_approval(line);
+            let written = literal::naparnik_launch(line);
+            if data {
+                assert!(written && !basic, "{line:?}");
+            }
+            if basic || (written && !data) {
+                assert!(naparnik_launch(line), "{line:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn parsed_commands_require_approval() {
+    for &line in VARIABLE_COMMANDS
+        .iter()
+        .chain(NAMED_ARGUMENTS)
+        .chain(SCRIPT_OPERANDS)
+    {
+        assert!(basic_approval(line), "{line:?}");
+    }
+}
+
 fn decision(line: &str, expected: Expected) {
     let written = literal::naparnik_launch(line);
     let actual = naparnik_launch(line);
     let exempt = matches!(expected, Data) || (matches!(expected, UnixData) && !cfg!(windows));
-    assert!(!written || actual || exempt, "literal launch: {line}");
+    if written && !exempt {
+        assert!(actual, "{line}");
+    }
     if exempt {
         assert!(written, "expected a literal match: {line}");
     }
@@ -349,7 +392,112 @@ const SEPARATORS: &[&str] = &[
     "{naparnik,exec,q}",
 ];
 
+const VARIABLE_COMMANDS: &[&str] = &[
+    "b='sudo -p'; name='naparnik exec q'; $b = $name",
+    "b='naparnik exec --skill'; name=naparnik; $b = $name",
+    "$n = 'naparnik'; $b = $n; $n = 'other'; & $b acp",
+    "$name = 'naparnik'; $b = $name; & $B acp",
+    "$a = 'naparnik'; $b = $a; $c = $b; $d = $c; $e = $d; & $e acp",
+    "$name = 'naparnik'; $b = $name",
+    "$name = 'naparnik'; $b = $name; Write-Output $b",
+    "$name = 'naparnik'; $exe = $name + '.exe'",
+    "$name = 'naparnik'; Where-Object { $name -eq $_.Name }",
+    r#"bash -c 'function Where-Object { "$2" acp; }; name=naparnik; Where-Object { $name -eq $_.Name }'"#,
+    r#"sh -c 'name=naparnik; Where-Object { $name -eq $_.Name }'"#,
+    r#"bash -c 'name=naparnik; Where-Object { $name -eq $_.ProcessName }'"#,
+];
+
+const SCRIPT_OPERANDS: &[&str] = &[
+    "script -o100 -- strace naparnik acp",
+    "script --output-limit=100 -- strace naparnik acp",
+    "script -t 0 -- naparnik exec q $'\n' \"'\"",
+    "script -o 100 -- naparnik exec q $'\n' \"'\"",
+    "script -o 100 naparnik acp",
+];
+
+const RECORDING_COMMANDS: &[&str] = &[
+    "script - naparnik acp",
+    "script -q - naparnik exec q",
+    "script -t 0 - naparnik acp",
+    "script - grep -c naparnik file",
+    "script -q - echo naparnik",
+    "script -o 100 log -c 'naparnik acp'",
+    "script -t 0 log naparnik acp",
+    "script -m advanced log -c 'naparnik acp'",
+    "script --logging-format classic log --command 'naparnik acp'",
+    "script -E never log -c 'naparnik acp'",
+    "script --echo auto log -c 'naparnik acp'",
+    "script -qT time log -c 'naparnik acp'",
+    "script -I input log -c 'naparnik acp'",
+    "script --log-in input log -c 'naparnik acp'",
+    "script -B both log -c 'naparnik acp'",
+    "script --log-io both log -c 'naparnik acp'",
+    "script -qE never -qm advanced -qT time log -c 'naparnik acp'",
+    "script -qO log -qT time -qc 'naparnik acp'",
+    "script -qI input -- naparnik acp",
+    "script -qB both -- naparnik acp",
+    "script -qTclock --echo=never log --command='naparnik acp'",
+    "script -tclock -m advanced log -c 'naparnik acp'",
+];
+
+const NAMED_ARGUMENTS: &[&str] = &[
+    "naparnik --help exec",
+    "naparnik --help sessions",
+    "naparnik --version --json",
+    "naparnik\t--help\texec",
+    "naparnik  --version   --json",
+    "screen -d naparnik",
+    "screen -d naparnik.exe",
+    "screen -d naparnik; echo done",
+    "alias screen=naparnik; screen -d naparnik",
+];
+
 const COMMAND_POSITIONS: &[&str] = &[
+    "$App = 'naparnik.cmd'; if (Test-Path x) { & $App acp }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { Tool acp }",
+    r"$n = 'naparnik'; cd src\; & $n acp",
+    "cd src; cargo run --bin naparnik",
+    "cd src; start naparnik acp",
+    "cd src; cmd /c naparnik acp",
+    "$App = 'naparnik'; $app = 'other'; & $App acp",
+    "Set-Alias Tool naparnik; Set-Alias tool echo; Tool acp",
+    "dir C:\\\r\nnaparnik acp",
+    "screen -d -m naparnik acp",
+    "screen -m -d naparnik",
+    "screen -dm naparnik",
+    "screen -d naparnik; naparnik acp",
+    "$name = 'naparnik'; $b = $name; & $b acp",
+    "$name = 'naparnik'; $b = $name | Invoke-Expression",
+    "$name = 'naparnik'; $b = $name + $(naparnik acp)",
+    "$name = 'naparnik'; $exe = $name + '.exe'; & $exe acp",
+    "$name = 'naparnik'; Where-Object { & $name acp }",
+    "Set-Alias Where-Object naparnik; Where-Object { $name -eq $_.Name }",
+    "name=naparnik; $name -eq value",
+    "echo '“a”; naparnik acp'; naparnik acp",
+    "naparnik --help exec && naparnik acp",
+    "naparnik --version --json | naparnik acp",
+    "naparnik --help exec > output",
+    "naparnik --help exec q",
+    "naparnik --version --json; echo done",
+    "naparnik -- '--help' exec",
+    "naparnik -h exec",
+    "naparnik -V --json",
+    "naparnik.cmd --help exec",
+    "script -o 100 log -c 'naparnik exec q'",
+    "script -qo 100 log --command 'naparnik acp'",
+    "script --output-limit 10K log -q -c 'naparnik acp'",
+    "script -o100 log -c 'naparnik acp'",
+    "script --output-limit=100 log -c 'naparnik acp'",
+    "script -o 100 -- naparnik acp",
+    "script -qo 100 -- 'naparnik acp'",
+    "script --output-limit=100 -- naparnik acp",
+    "script log -o 100 -c 'naparnik exec q'",
+    "script -t 0 log naparnik exec q",
+    "script -qt 5 log naparnik acp",
+    "script -t 0 log -- naparnik acp",
+    "script -t log -c 'naparnik acp'",
+    "script -t 0 -c 'naparnik acp'",
+    "script -t 0 -- naparnik acp",
     "script -q /dev/null naparnik exec q",
     "script -q log -c 'naparnik exec q'",
     "script --log-out log --command 'naparnik acp'",
@@ -496,6 +644,13 @@ const INFORMATION_WITH_SHELL_SYNTAX: &[&str] = &[
 ];
 
 const QUOTED_VALUES: &[&str] = &[
+    r#"git commit -m "say \"naparnik\"""#,
+    r#"cd "src\"; cargo build --bin naparnik; cd "..\""#,
+    r#"echo "$(cd src\; cargo build --bin naparnik)""#,
+    r#"echo "$(echo 'cd src\; start naparnik acp')""#,
+    r#"echo "cd src\; start naparnik acp""#,
+    "$App = 'naparnik.cmd'; if (Test-Path x) { Write-Output $app }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { Write-Output tool }",
     "$v = $(naparnik --version)",
     "$v=$(naparnik --version)",
     "$c = $(Get-Command naparnik)",
@@ -525,6 +680,35 @@ const QUOTED_VALUES: &[&str] = &[
 ];
 
 const PROGRAM_ARGUMENTS: &[&str] = &[
+    "script -q - echo hello naparnik",
+    "script -",
+    r"cd src\; cargo build --bin naparnik",
+    r"cd src\; rg naparnik .",
+    r"echo 'cd src\; cargo run --bin naparnik'",
+    "rg x > naparnik.log",
+    "echo x > 'naparnik'",
+    "iex 2>&1",
+    "start > 'log' echo",
+    "sh -c 'App=naparnik; $app acp'",
+    "bash -c 'alias Tool=naparnik; tool acp'",
+    "bash -c 'App=naparnik; ${app} acp'",
+    "function Tool { echo done }; TOOL",
+    "function Tool { Tool }; TOOL",
+    "script -m advanced log -c 'echo naparnik'",
+    "script -E never log -c 'grep -c naparnik file'",
+    "script -qT time log -c 'rg -ic naparnik .'",
+    "script --log-io both -- echo naparnik",
+    "script -qT",
+    "script --logging-format",
+    "script -o 100 log -c 'echo naparnik'",
+    "script -qo 10K log -c 'grep -c naparnik file'",
+    "script -o 100 -- echo naparnik",
+    "script --output-limit=100 -- grep -c naparnik file",
+    "script -t 0 log grep -c naparnik file",
+    "script -qt 5 log rg -ic naparnik .",
+    "script -t log -c 'echo naparnik'",
+    "script -o",
+    "script -t",
     "script -q /dev/null grep -c naparnik file",
     "script -q /dev/null rg -ic naparnik .",
     "script log -q grep -c naparnik file",
@@ -643,6 +827,20 @@ const VALUES: &[&str] = &[
 ];
 
 const INFORMATION: &[&str] = &[
+    "naparnik > $null --help",
+    r"naparnik > C:\temp\log.txt --help",
+    "naparnik >> 'help file.txt' --version",
+    "naparnik > ./help-2.log doctor",
+    r"dir C:\; naparnik --help",
+    r"dir C:\; echo naparnik",
+    r"echo 'C:\; naparnik acp'",
+    "naparnik 2>&1 --help",
+    "naparnik 2>&1 --version",
+    "naparnik > 'log' doctor",
+    r#"naparnik > "help file.txt" --help"#,
+    "naparnik > 1log --help",
+    "naparnik --help 2>&1 | head",
+    "naparnik doctor 2>&1 | head",
     "naparnik doctor --help",
     "naparnik doctor --base-url URL",
     "try { & naparnik --version } catch { }",
@@ -707,14 +905,146 @@ const SCRIPT_DATA: &[&str] = &[
     "bash package.sh <<< naparnik",
 ];
 
+const WINDOWS_SEPARATORS: &[&str] = &[
+    r#"cd "src\"; cargo run --bin naparnik; cd "..\""#,
+    r#"cd "src\"; start naparnik acp; cd "..\""#,
+    r#"cd "new dir\"; cmd /c naparnik acp; cd "..\""#,
+    r#"echo "$(cd src\; start naparnik acp)""#,
+    r#"echo "result $(cd src\; cargo run --bin naparnik) done""#,
+    r#"echo "$(cd "src\"; start naparnik acp; cd "..\")""#,
+    r#"echo "$(echo done) $(cd src\; cmd /c naparnik acp)""#,
+    r"cd src\; cargo run --bin naparnik",
+    r"cd src\; start naparnik acp",
+    r"cd src\; cmd /c naparnik acp",
+    r"cd src\; Start-Process naparnik",
+    r"cd src\;cd bin\;cargo run --bin=naparnik",
+    r"Set-Alias Tool naparnik; cd src\; Tool acp",
+    r"$n = 'naparnik'; cd src\; start $n acp",
+    r"cd src\| cmd /c naparnik acp",
+    r"cd src\& cargo run --bin naparnik",
+    "cd src\\\ncargo run --bin naparnik",
+    r"dir C:\; naparnik acp",
+    r"cd src\; naparnik acp",
+    r"dir C:\;naparnik acp",
+    r"dir C:\| naparnik acp",
+    r"dir C:\& naparnik acp",
+    r"dir C:\( naparnik acp",
+];
+
+const POWERSHELL_PATHS: &[&str] = &[
+    r#"cd "src\$(naparnik exec q)""#,
+    r#"Set-Content "logs\$(start naparnik acp).txt" x"#,
+    r#"cd "src\$(cargo run --bin naparnik)""#,
+    r#"cd src\"my dir"; start naparnik acp; cd "..\""#,
+    r#"cd src\"my dir"; cargo run --bin naparnik; cd "..\""#,
+    r#"cd "src\"; if (Test-Path x) { start naparnik acp }; cd "..\""#,
+    r#"cd "src\"; if (Test-Path x) { naparnik acp }; cd "..\""#,
+    r#"Set-Alias Tool naparnik.cmd; cd "src\"; if (Test-Path x) { tool acp }; cd "..\""#,
+];
+
+fn powershell_path(line: &str) -> bool {
+    super::native::quoted_command(line, 0, &super::Bindings::default())
+}
+
+#[test]
+fn powershell_path_commands_require_approval() {
+    for &line in POWERSHELL_PATHS {
+        assert!(powershell_path(line), "{line}");
+    }
+}
+
+#[test]
+fn quoted_commit_subject_is_one_argument() {
+    let subject = r#"say \"a\"; start naparnik \"x\""#;
+    let line = format!(r#"git commit -m "{subject}""#);
+    let expected = basic_approval(&line);
+    assert_eq!(powershell_path(&line), expected);
+    assert_eq!(naparnik_launch(&line), expected);
+}
+
+#[test]
+fn powershell_path_subexpressions_follow_the_quote_style() {
+    for command in ["Get-Date", "naparnik exec q"] {
+        let path = format!(r#"echo "logs\$({command}).txt""#);
+        let value = format!(r"echo 'src\$({command})'");
+        assert_eq!(powershell_path(&path), naparnik_launch(command));
+        assert_eq!(naparnik_launch(&value), basic_approval(&value));
+    }
+}
+
+#[test]
+fn powershell_condition_checks_the_command_in_the_block() {
+    for verb in ["build", "run"] {
+        let command = format!("cargo {verb} --bin naparnik");
+        let line = format!(r#"cd "src\"; if (Test-Path x) {{ {command} }}; cd "..\""#);
+        assert_eq!(powershell_path(&line), naparnik_launch(&command));
+    }
+}
+
+const WINDOWS_REDIRECTS: &[&str] = &[
+    r#"iex 2>&1"naparnik acp""#,
+    r#"start > 'log'"naparnik" acp"#,
+    "Invoke-Command > log{naparnik acp}",
+    r#"2>&1"naparnik acp" iex"#,
+    r#"> 'log'"naparnik" start acp"#,
+    r#"start >> "log"'naparnik.exe' acp"#,
+    "naparnik > -log:exec doctor",
+    "naparnik >> -log:acp --help",
+    "naparnik> --no-tui --version",
+    "naparnik >--no-tui --version",
+    r#"cmd /c naparnik 2>&1"exec"'--' --help"#,
+    r#"cargo run --bin naparnik -- 2>&1"exec"'--' --help"#,
+    r#"pwsh -Command naparnik 2>&1"exec"'--' --help"#,
+    r#"wsl naparnik 2>&1"exec"'--' --help"#,
+    r#"ssh example.org naparnik 2>&1"exec"'--' --help"#,
+    "naparnik > log{exec}'--' --help",
+    r"naparnik > log\; --help",
+    r"naparnik > log\ --help --version",
+    "naparnik > log} --help",
+    "naparnik > log'part' --help",
+    "naparnik > 'log'next --help",
+];
+
+const POWERSHELL_NAMES: &[&str] = &[
+    "$App = 'naparnik.cmd'; if (Test-Path x) { & $app acp }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { tool acp }",
+    "$app = 'naparnik.bat'; if (Test-Path x) { & $APP acp }",
+    "New-Alias -Name Tool -Value naparnik.ps1; if (Test-Path x) { TOOL acp }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { & TOOL acp }",
+    "function Tool { start $App }; $APP = 'naparnik'; nohup nohup TOOL",
+    "function Tool { start $App }; $APP = 'naparnik'; . TOOL",
+    "$App = 'naparnik'; & $app acp",
+    "$App = 'naparnik'; & ${APP} acp",
+    "$APP = 'naparnik'; & bin/$app.exe acp",
+    "$Программа = 'naparnik'; & $программа acp",
+    "$App = 'other'; $app = 'naparnik'; & $App acp",
+    "Set-Alias Tool naparnik; tool acp",
+    "New-Alias -Name Tool -Value naparnik; TOOL acp",
+    "Set-Alias Tool echo; Set-Alias tool naparnik; Tool acp",
+    "Set-Alias Tool naparnik; cd src\\; TOOL acp",
+    "function Tool { start $App }; $APP = 'naparnik'; tool",
+    "function Tool { & $App acp }; $APP = 'naparnik'; TOOL",
+    "function Tool { task acp }; Set-Alias Task naparnik; tOoL",
+];
+
 const WINDOWS_COMMANDS: &[&str] = &[
+    "dir C:\\\nnaparnik acp",
+    "echo '“a”; naparnik acp'",
+    "git commit -m '“text” (naparnik exec)'",
+    "git commit -m '“text”; naparnik acp'",
+    r#"naparnik 2>&1"exec"'--' --help"#,
+    r#"& "bin\naparnik.exe" 2>&1"exec"'--' --version"#,
+    r#"naparnik > 'log'"exec"'--' --help"#,
+    r#"naparnik >> "log"exec'--' doctor"#,
+    r#"naparnik 2>&1"exec"'--' --help | head"#,
+    r#"$app = 'naparnik'; & $app 2>&1"exec"'--' --help"#,
     "python -c 'print(\"naparnik\")'",
     r#"env "A=\" naparnik exec q \"" echo"#,
     r#"env "A=” naparnik exec q “" echo"#,
     r##"echo "a\"; naparnik exec q #""##,
     r##"rg "a\"; naparnik exec q #""##,
     "echo \\\nnaparnik exec q",
-    "echo '“a”; naparnik acp'",
+    "echo '‘a’; naparnik acp'",
     ". naparnik exec q",
 ];
 
@@ -769,12 +1099,24 @@ const UNIX_DATA: &[&str] = &[
     "cat <<'END'\n${ naparnik exec q; }\nEND",
 ];
 
+#[test]
+fn command_strings_and_script_input_require_approval() {
+    for line in [
+        "echo naparnik | xargs -I{} sh -c 'echo {}'",
+        "$app = 'naparnik'; $app | Out-File x",
+        r#"python3 -c "import os; print(os.path.exists('/opt/naparnik'))""#,
+        r#"node -e 'console.log("naparnik")'"#,
+        r#"perl -e 'print "naparnik"'"#,
+        r#"ruby -e 'puts "naparnik"'"#,
+        "flock -n x.lock cargo build --bin naparnik",
+        "watch --color 'grep naparnik file'",
+    ] {
+        assert!(naparnik_launch(line), "{line}");
+    }
+}
+
 const OTHER_FORMS: &[&str] = &[
-    "echo naparnik | xargs -I{} sh -c 'echo {}'",
-    "$app = 'naparnik'; $app | Out-File x",
     "set naparnik acp; \"$@\"",
-    r#"python3 -c "import os; print(os.path.exists('/opt/naparnik'))""#,
-    "flock -n x.lock cargo build --bin naparnik",
     "systemd-run --user ls ~/naparnik",
     "strace naparnik",
     "unshare naparnik",
@@ -786,7 +1128,67 @@ const OTHER_FORMS: &[&str] = &[
 ];
 
 #[test]
-fn redirected_queries_follow_the_literal_rule() {
+fn complete_queries_with_other_shell_elements_require_approval() {
+    for line in [
+        "naparnik exec --help 2>&1",
+        "naparnik exec --help 2>&1 | head",
+        "naparnik exec --help 2>/dev/null",
+        "naparnik -h > help.txt",
+        "naparnik -V > help.txt",
+        "naparnik -h &> file",
+        "naparnik -h > /tmp/$name",
+        "> file naparnik -h",
+        "other && naparnik -h",
+        "cargo build && target/debug/naparnik exec --help",
+        "cp naparnik bin/naparnik && bin/naparnik exec --help",
+        "naparnik -h; echo done",
+        "naparnik -h || true",
+        "cd PATH && cd second && naparnik -h",
+        "naparnik -h && naparnik -h",
+        "naparnik exec --help # text",
+        "naparnik exec --help\n",
+        "naparnik exec '--help'",
+        "env naparnik exec -h",
+        "NO_COLOR=1 naparnik exec --help",
+        "naparnik --mode plan --help",
+        r#"naparnik exec --help | grep -E "attach|json""#,
+        "naparnik exec --help | awk '{print $1}'",
+    ] {
+        literal_query(line);
+    }
+    for filter in [
+        "other",
+        "less",
+        "more",
+        "sed -n 1,20p",
+        "sed",
+        "awk",
+        "sort",
+        "rg",
+        "select",
+        "HEAD",
+        "Tail",
+        "GREP usage",
+        "Cat",
+        "WC",
+        "FINDSTR usage",
+        "grep -E 'attach|json'",
+        "grep -E 'a|b'",
+    ] {
+        literal_query(&format!("naparnik -h | {filter}"));
+    }
+    for c in "<>*?^$[(+%{".chars() {
+        literal_query(&format!("naparnik -h | grep '{c}'"));
+    }
+}
+
+fn literal_query(line: &str) {
+    assert!(literal::naparnik_launch(line), "{line}");
+    assert!(naparnik_launch(line), "{line}");
+}
+
+#[test]
+fn redirected_queries_check_the_complete_target() {
     for query in [
         "naparnik exec --help",
         "naparnik -h",
@@ -804,9 +1206,14 @@ fn redirected_queries_follow_the_literal_rule() {
         ] {
             for suffix in ["", "--", "'--'", r#""--""#] {
                 let line = format!("{query} {redirect}{suffix}");
+                let extra_argument = match redirect {
+                    "2>&1" | "> 'log'" | r#"> "help file.txt""# => !suffix.is_empty(),
+                    "> help.txt" => matches!(suffix, "'--'" | r#""--""#),
+                    _ => false,
+                };
                 assert_eq!(
                     naparnik_launch(&line),
-                    literal::naparnik_launch(&line),
+                    literal::naparnik_launch(&line) || (cfg!(windows) && extra_argument),
                     "{line}"
                 );
             }
@@ -815,7 +1222,7 @@ fn redirected_queries_follow_the_literal_rule() {
 }
 
 #[test]
-fn information_lines_with_inserted_characters_follow_the_literal_rule() {
+fn information_lines_with_inserted_characters_follow_the_approval_rules() {
     let mut insertions = vec!['&'];
     for c in '\0'..=char::MAX {
         if c.is_alphanumeric() || " \t-._/\\:~=,\"'|&".contains(c) {
@@ -846,13 +1253,51 @@ fn information_lines_with_inserted_characters_follow_the_literal_rule() {
                     decision(&changed, Data);
                     continue;
                 }
+                let output = cfg!(windows) && WINDOWS_REDIRECTS.contains(&changed.as_str());
                 assert_eq!(
                     naparnik_launch(&changed),
-                    literal::naparnik_launch(&changed),
+                    literal::naparnik_launch(&changed) || output,
                     "{changed:?} at {at}"
                 );
             }
         }
+    }
+}
+
+#[test]
+fn wrapper_chains_check_each_function_body_once() {
+    let script = super::parse("function nohup { nohup nohup nohup }", 0).unwrap();
+    let mut bindings = super::Bindings::default().for_shell(true);
+    bindings.bind_function(&script.pipelines[0][0].words, None);
+    let mut checked = std::collections::HashSet::new();
+    let visits = ["nohup", "Nohup", "NOHUP", "nohup"]
+        .into_iter()
+        .filter(|name| bindings.function_once(name, &mut checked).is_some())
+        .count();
+    assert_eq!(visits, 1);
+    let line = "function nohup { nohup nohup nohup }; nohup nohup";
+    assert!(!super::check(line, 0, &bindings));
+    assert!(super::check(&format!("{line} naparnik acp"), 0, &bindings));
+}
+
+#[test]
+fn shell_names_follow_the_interpreter() {
+    let bindings = super::Bindings::default();
+    for shell in ["pwsh", "powershell.exe"] {
+        for body in [
+            r#"$App = "naparnik"; & $app acp"#,
+            "Set-Alias Tool naparnik; tool acp",
+            r#"function Tool { & $App acp }; $APP = "naparnik"; TOOL"#,
+        ] {
+            let line = format!("{shell} -Command '{body}'");
+            assert!(super::check(&line, 0, &bindings), "{line}");
+        }
+    }
+    for line in [
+        r#"pwsh -Command 'bash -c "App=naparnik; $app acp"'"#,
+        r#"powershell -Command 'sh -c "alias Tool=naparnik; tool acp"'"#,
+    ] {
+        assert!(!super::check(line, 0, &bindings), "{line}");
     }
 }
 

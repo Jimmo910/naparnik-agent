@@ -1,5 +1,7 @@
 //! Locate command operands and inline scripts.
 
+mod recording;
+
 use super::{
     Bindings, Word, after, check, data, in_arguments, joined, launch_args, needs_approval,
 };
@@ -304,6 +306,31 @@ pub(super) fn ssh_command(args: &[Word]) -> Option<&[Word]> {
     opts.get(1..)
 }
 
+/// Check the common form and the command positions specific to Linux and BSD.
+fn recorded_command(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    let shell = bindings.for_shell(false);
+    let runs = |line: &str| check(line, depth + 1, &shell);
+    let base = script_command(args);
+    if base.as_deref().is_some_and(runs) {
+        return true;
+    }
+    if !bindings.additional_checks() {
+        return false;
+    }
+    let linux = recording::linux(args);
+    let bsd = operands(args, "aeFfkqrw", "tT", &[]).and_then(script_command);
+    (linux != base && linux.as_deref().is_some_and(runs))
+        || (bsd != base && bsd != linux && bsd.as_deref().is_some_and(runs))
+        || dash_output(args).is_some_and(|command| runs(&super::spelling(command)))
+}
+
+/// BSD script accepts a single dash as the output file.
+fn dash_output(args: &[Word]) -> Option<&[Word]> {
+    let at = args.iter().position(|w| w.text == "-")?;
+    let rest = operands(&args[..at], "aeFfkqrw", "tT", &[])?;
+    rest.is_empty().then_some(&args[at + 1..])
+}
+
 /// Options may follow the output file, up to the first word of the inner command.
 fn script_command(args: &[Word]) -> Option<String> {
     let mut words = args;
@@ -357,8 +384,8 @@ pub(super) fn script(
         "iex" | "invoke-expression" => {
             operands(args, "", "", &[]).unwrap_or_else(|| after(args, 1))
         }
-        "tmux" => return tmux(args, depth, bindings),
-        "script" => return Some(check(&script_command(args)?, depth + 1, bindings)),
+        "tmux" => return tmux(args, depth, &bindings.for_shell(false)),
+        "script" => return Some(recorded_command(args, depth, bindings)),
         "watch" => operands(args, "bcdgptx", "n", &["--interval"])?,
         "trap" => args.get(..1)?,
         "ssh" => ssh_command(args)?,
@@ -384,6 +411,10 @@ pub(super) fn script(
     };
     if matches!(name, "cmd" | "pwsh" | "powershell") {
         return Some(super::native::script(name, script, depth, bindings));
+    }
+    if matches!(name, "wsl" | "ssh" | "watch" | "trap") {
+        let shell = bindings.for_shell(false);
+        return Some(check(shell.resolve(&joined(script)), depth + 1, &shell));
     }
     Some(check(
         bindings.resolve(&joined(script)),
