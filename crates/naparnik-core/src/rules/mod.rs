@@ -66,13 +66,16 @@ enum Extent {
     /// The file was named in an update but none of its text fit.
     NoRoom,
     /// Another path supplies the text and pays for it in the common budget.
-    Linked(PathBuf),
+    Linked {
+        path: PathBuf,
+        announced: bool,
+    },
     Gone,
 }
 
 impl Delivered {
     fn active(&self) -> bool {
-        !matches!(self.extent, Extent::Gone | Extent::Linked(_))
+        !matches!(self.extent, Extent::Gone | Extent::Linked { .. })
     }
 
     /// The model still has a valid prefix at least as long as the one that would fit now.
@@ -136,14 +139,27 @@ impl Delivered {
 }
 
 /// An unchanged copy delivered by another name confirms the same text on retry.
-fn linked(file: &Delivered, first: &mut Delivered) -> (Extent, Option<String>) {
-    let extent = Extent::Linked(first.path.clone());
+fn linked(
+    file: &Delivered,
+    first: &mut Delivered,
+    changed: &[PathBuf],
+) -> (Extent, Option<String>) {
     let same = file.extent == first.extent && file.prefix == first.prefix;
     if same {
         first.unconfirmed &= file.unconfirmed;
     }
-    let update =
-        (!same && file.extent != extent).then(|| model_text::linked(&file.path, &first.path));
+    // If both names supplied the same text, explain the link on the first update.
+    let (announced, notify) = match &file.extent {
+        Extent::Linked { path, announced } if *path == first.path => {
+            (*announced, !announced && changed.contains(path))
+        }
+        _ => (false, !same),
+    };
+    let extent = Extent::Linked {
+        path: first.path.clone(),
+        announced: announced || notify,
+    };
+    let update = notify.then(|| model_text::linked(&file.path, &first.path));
     (extent, update)
 }
 
@@ -163,7 +179,7 @@ fn withdrawals(
         }
         let first = paths.aliases.get(&file.path);
         let (extent, update) = match first.and_then(|p| now.iter_mut().find(|f| f.path == *p)) {
-            Some(first) => linked(file, first),
+            Some(first) => linked(file, first, changed),
             None => {
                 let gone = file.extent != Extent::Gone;
                 (

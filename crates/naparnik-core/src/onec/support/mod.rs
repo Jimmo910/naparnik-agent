@@ -12,6 +12,7 @@
 //! description that is there but cannot be read, or contradicts itself, does not switch the guard
 //! off.
 
+mod cache;
 mod distr;
 mod edt;
 mod inputs;
@@ -19,6 +20,7 @@ mod owners;
 mod parse;
 mod parts;
 mod places;
+mod shared;
 pub(crate) mod text;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -26,7 +28,6 @@ use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
 
 use super::{DumpFormat, OnecRoot, RootKind, display_path, label};
 use crate::config::SupportMode;
@@ -151,21 +152,17 @@ pub struct SupportLock {
 
 #[derive(Debug, Default)]
 struct Memory {
+    #[cfg(test)]
+    directory_reads: usize,
+    #[cfg(test)]
+    directory_limit: Option<usize>,
     /// The names stay with the session when the contents are read again.
     inputs: BTreeSet<PathBuf>,
-    /// By the support file.
-    files: HashMap<PathBuf, Cached>,
+    data: cache::Data,
     /// The objects the user let change.
     agreed: HashSet<ObjectKey>,
     warned: bool,
     warned_of_two: bool,
-}
-
-#[derive(Debug)]
-struct Cached {
-    source: PathBuf,
-    stamp: (u64, Option<SystemTime>),
-    support: Arc<Support>,
 }
 
 #[derive(Clone, Copy)]
@@ -202,23 +199,27 @@ impl SupportLock {
 
     #[cfg(test)]
     fn check(&self, project: &Path, files: &[PathBuf]) -> Checked {
-        self.check_in(project, files, &[], &[])
+        self.check_in(project, files, &[], &[], &[]).unwrap()
     }
 
-    /// The locked objects along the paths in `files`, without those the user agreed to. Reads files.
+    /// The locked objects along the paths in `files`, or the directory where ownership
+    /// could not be determined. `unlisted` holds failed listings during path resolution.
     pub(crate) fn check_in(
         &self,
         project: &Path,
         files: &[PathBuf],
         roots: &[PathBuf],
         added: &[PathBuf],
-    ) -> Checked {
+        unlisted: &[PathBuf],
+    ) -> Result<Checked, PathBuf> {
         let mut out = Checked::default();
         if self.mode == SupportMode::Off {
-            return out;
+            return Ok(out);
         }
-        let inputs = self.linked_inputs(project, files, roots, added);
-        for file in files.iter().chain(&inputs) {
+        let inputs = self.linked_inputs(project, files, roots, added, unlisted)?;
+        // When two paths identify the same object, show its name in the dump.
+        let remaining = files.iter().filter(|file| !inputs.contains(*file));
+        for file in inputs.iter().chain(remaining) {
             let object = support_input(file, project)
                 .inspect(|_| self.remember_input(file))
                 .or_else(|| self.guarded_object(file, files, project, &mut out.warnings));
@@ -230,7 +231,7 @@ impl SupportLock {
                 out.locked.push(object);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The object an edit of `file`, one of `files` that change together, is asked about.
@@ -262,27 +263,6 @@ impl SupportLock {
     pub(crate) fn agree(&self, objects: &[LockedObject]) {
         let keys = objects.iter().map(|object| object.key.clone());
         self.memory().agreed.extend(keys);
-    }
-
-    /// A background patch finished. Keep the known paths and read their contents anew.
-    pub fn refresh_after_patch(&self) {
-        self.memory().files.clear();
-    }
-
-    /// `files` (resolved paths) have just been written. A support file among them is read again even
-    /// if it has kept its size and time.
-    pub(crate) fn written(&self, files: &[PathBuf]) {
-        let mut memory = self.memory();
-        if files
-            .iter()
-            .any(|file| support_input(file, Path::new("")).is_some())
-        {
-            memory.files.clear();
-        } else {
-            memory
-                .files
-                .retain(|_, entry| !files.contains(&entry.source));
-        }
     }
 
     /// What is wrong with the support files of `dumps`, each problem once in a session.
@@ -369,38 +349,6 @@ impl SupportLock {
         found.retain(|(_, support)| **support != Support::Absent);
         found
     }
-
-    fn support(&self, path: &Path) -> Arc<Support> {
-        self.remember_input(path);
-        let resolved = path.canonicalize();
-        self.support_at(path, resolved.as_deref().unwrap_or(path))
-    }
-
-    /// The name in the dump selects the format. Cache by source, size and modification time.
-    fn support_at(&self, path: &Path, source: &Path) -> Arc<Support> {
-        let stamp = match fs::metadata(source) {
-            Ok(meta) if meta.is_file() => (meta.len(), meta.modified().ok()),
-            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(path) => {
-                return Arc::new(Support::Absent);
-            }
-            _ => return Arc::new(Support::Unknown),
-        };
-        let mut memory = self.memory();
-        if let Some(known) = memory.files.get(path)
-            && known.source == source
-            && known.stamp == stamp
-        {
-            return Arc::clone(&known.support);
-        }
-        let support = Arc::new(read(source, path.ends_with(edt::DISTR)));
-        let entry = Cached {
-            source: source.to_owned(),
-            stamp,
-            support: Arc::clone(&support),
-        };
-        memory.files.insert(path.to_owned(), entry);
-        support
-    }
 }
 
 /// Where the dump at `root` keeps its support.
@@ -481,17 +429,23 @@ fn title(root: &OnecRoot) -> String {
     display_path(&root.path)
 }
 
-/// `file` as an object of its own if the state of the support is read from there, in a dump of any
-/// format and also where there is no dump or no such file yet: written there, it would be read.
-fn support_input(file: &Path, project: &Path) -> Option<LockedObject> {
+/// Recognize a support input by its last two components, without file system access.
+fn input_parts(file: &Path) -> Option<(&Path, &'static str, &'static str)> {
     let dir = file.parent()?;
     let name = SUPPORT_FILES
-        .iter()
+        .into_iter()
         .find(|name| is_named(file.file_name(), name))?;
     let mut own = FORMATS.into_iter().map(own_dir);
     let own = own.find(|own| is_named(dir.file_name(), own))?;
+    Some((dir.parent()?, own, name))
+}
+
+/// `file` as an object of its own if the state of the support is read from there, in a dump of any
+/// format and also where there is no dump or no such file yet: written there, it would be read.
+fn support_input(file: &Path, project: &Path) -> Option<LockedObject> {
+    let (root, own, name) = input_parts(file)?;
     let name = format!("{own}/{name}");
-    let place = relative(dir.parent()?, project);
+    let place = relative(root, project);
     Some(LockedObject {
         name: full_name(&place, &name),
         key: (place, ObjectId::Named(name.into())),

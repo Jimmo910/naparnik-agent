@@ -1,5 +1,7 @@
 //! The support in a 1C:EDT project.
 
+mod links;
+
 use super::*;
 
 const TEMPLATE: u32 = 5;

@@ -2,6 +2,8 @@
 //! Edits of objects on vendor support through the engine, with the real file tools.
 
 mod common;
+#[path = "support_lock/shared.rs"]
+mod shared;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1000,11 +1002,156 @@ async fn a_shared_directory_names_the_locked_catalog_in_the_question() {
     }
     let module = "Catalogs/StockLocations/Ext/Module.bsl";
     assert_support_question(&root, module, "Catalogs/Products").await;
+    assert_support_question(&root, "shared/Ext/Real.bsl", "Catalogs/Products").await;
     #[cfg(windows)]
     {
         let short = catalog_alias(&catalogs);
         let module = format!("{short}/Ext/Module.bsl");
         assert_support_question(&root, &module, "Catalogs/Products").await;
+    }
+}
+
+#[tokio::test]
+async fn a_shared_directory_has_an_owner_in_each_collection() {
+    let (tmp, root) = dump();
+    let catalogs = tmp.path().join("Catalogs");
+    let stock = catalogs.join("Склады");
+    fs::rename(catalogs.join("Товары"), tmp.path().join("original")).unwrap();
+    naparnik_testkit::link_dir(&stock, &catalogs.join("Товары")).unwrap();
+    let module = "Catalogs/Склады/Ext/Module.bsl";
+    assert_support_question(&root, module, "Catalogs/Товары").await;
+    let reports = tmp.path().join("Reports");
+    fs::create_dir(&reports).unwrap();
+    naparnik_testkit::link_dir(&stock, &reports.join("Sales")).unwrap();
+    let xml = fs::read_to_string(catalogs.join("Склады.xml")).unwrap();
+    let xml = xml.replace("Catalog", "Report").replace("Склады", "Sales");
+    fs::write(reports.join("Sales.xml"), xml).unwrap();
+    assert_support_question(&root, "Reports/Sales/Ext/Other.bsl", "Catalogs/Товары").await;
+}
+
+#[tokio::test]
+async fn a_linked_collection_keeps_the_names_of_both_catalogs() {
+    let (tmp, root) = dump();
+    let project = tmp.path();
+    let objects = project.join("objects");
+    let shared = project.join("shared");
+    fs::rename(project.join("Catalogs"), &objects).unwrap();
+    naparnik_testkit::link_dir(&objects, &project.join("Catalogs")).unwrap();
+    for name in ["Склады", "Товары"] {
+        fs::rename(objects.join(name), project.join(name)).unwrap();
+    }
+    fs::create_dir_all(shared.join("Ext")).unwrap();
+    for name in ["Склады", "Товары"] {
+        naparnik_testkit::link_dir(&shared, &objects.join(name)).unwrap();
+    }
+    let path = "Catalogs/Склады/Ext/Module.bsl";
+    assert_support_question(&root, path, "Catalogs/Товары").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn both_names_of_a_restricted_collection_report_the_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dump = root.join("dump");
+    dump_at(&dump);
+    let catalogs = root.join("shared/Catalogs");
+    fs::create_dir(root.join("shared")).unwrap();
+    fs::rename(dump.join("Catalogs"), &catalogs).unwrap();
+    symlink(&catalogs, dump.join("Catalogs")).unwrap();
+    let common = root.join("objects");
+    fs::create_dir_all(common.join("Ext")).unwrap();
+    for name in ["Склады", "Товары"] {
+        fs::rename(catalogs.join(name), root.join(name)).unwrap();
+        symlink(&common, catalogs.join(name)).unwrap();
+    }
+    fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o311)).unwrap();
+    if catalogs.read_dir().is_ok() {
+        fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o700)).unwrap();
+        return;
+    }
+    for dir in ["dump", "shared"] {
+        let path = format!("{dir}/Catalogs/Склады/Ext/Module.bsl");
+        let (_, results) = write(&root, &exec(), &[&path], &Decision::Allow).await;
+        fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+        assert!(results[0].1.contains("shared/Catalogs"), "{results:?}");
+        assert!(!common.join("Ext/Module.bsl").exists());
+        fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o311)).unwrap();
+    }
+    fs::set_permissions(&catalogs, PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn a_shared_ext_directory_belongs_to_both_catalogs() {
+    let (tmp, root) = dump();
+    let shared = tmp.path().join("modules");
+    fs::create_dir(&shared).unwrap();
+    for name in ["Склады", "Товары"] {
+        let ext = tmp.path().join("Catalogs").join(name).join("Ext");
+        fs::rename(&ext, tmp.path().join(name)).unwrap();
+        naparnik_testkit::link_dir(&shared, &ext).unwrap();
+    }
+    for path in ["Catalogs/Склады/Ext/Module.bsl", "modules/Module.bsl"] {
+        assert_support_question(&root, path, "Catalogs/Товары").await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_real_file_of_a_linked_description_belongs_to_its_catalog() {
+    let (_tmp, root) = dump();
+    let link = root.join("Catalogs/Товары.xml");
+    let real = root.join("description.xml");
+    fs::rename(&link, &real).unwrap();
+    std::os::unix::fs::symlink(&real, link).unwrap();
+    let original = fs::read(&real).unwrap();
+    let setup = Setup::new(PermissionMode::FullAuto);
+    let deny = Decision::Deny { comment: None };
+    for path in ["description.xml", "Catalogs/Товары.xml"] {
+        let (questions, results) = write(&root, &setup, &[path], &deny).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].0.contains("Catalogs/Товары"), "{questions:?}");
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+        assert_eq!(fs::read(&real).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_uses_the_full_link_name_in_a_searchable_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for (supported, mode, status) in [
+        (false, SupportMode::Ask, ToolStatus::Ok),
+        (true, SupportMode::Off, ToolStatus::Ok),
+        (true, SupportMode::Ask, ToolStatus::Rejected),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        if supported {
+            dump_at(&root);
+        }
+        let dir = root.join("Documents");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(root.join("shared/Ext")).unwrap();
+        symlink("../shared", dir.join("Project")).unwrap();
+        fs::set_permissions(&dir, PermissionsExt::from_mode(0o311)).unwrap();
+        let restricted = dir.read_dir().is_err();
+        let setup = Setup {
+            support: Arc::new(SupportLock::new(mode)),
+            ..exec()
+        };
+        let path = "Documents/Project/Ext/Module.bsl";
+        let (_, results) = write(&root, &setup, &[path], &Decision::Allow).await;
+        fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(results[0].0, status, "restricted={restricted}, {results:?}");
+        assert_eq!(
+            root.join("shared/Ext/Module.bsl").exists(),
+            status == ToolStatus::Ok
+        );
     }
 }
 

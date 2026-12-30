@@ -424,6 +424,22 @@ fn linked_rules() -> Project {
 }
 
 #[cfg(unix)]
+fn check_shared_update(project: &Project, rules: &Rules) {
+    assert_eq!(rules.refresh(false).update, None);
+    rules.taken();
+    write(&project.path("common/AGENTS.md"), "updated rules");
+    let fresh = rules.refresh(false);
+    let update = fresh.update.unwrap();
+    assert_eq!(update.matches("updated rules").count(), 1);
+    for path in [project.path("x/AGENTS.md"), project.path("y/AGENTS.md")] {
+        assert!(fresh.changed.contains(&path));
+        assert!(update.contains(&path.display().to_string()), "{update}");
+    }
+    rules.taken();
+    assert_eq!(rules.refresh(false).update, None);
+}
+
+#[cfg(unix)]
 #[test]
 fn a_returning_link_keeps_the_other_directory_in_force() {
     let project = linked_rules();
@@ -441,7 +457,7 @@ fn a_returning_link_keeps_the_other_directory_in_force() {
     let update = fresh.update.unwrap();
     assert!(update.contains("shared rules") && !update.contains("gone"));
     rules.taken();
-    assert_eq!(rules.refresh(false).update, None);
+    check_shared_update(&project, &rules);
 }
 
 #[cfg(unix)]
@@ -512,7 +528,6 @@ fn two_rules_in_the_preamble_can_become_one() {
 #[test]
 fn two_links_supply_the_same_rules_after_an_unconfirmed_batch() {
     let project = linked_rules();
-    let shared = project.path("common/AGENTS.md");
     let rules = project.started();
     assert!(call(&rules, project.path("x/file")).contains("shared rules"));
     rules.taken();
@@ -523,9 +538,7 @@ fn two_links_supply_the_same_rules_after_an_unconfirmed_batch() {
     assert!(fresh.changed.is_empty());
     rules.taken();
     assert_eq!(call(&rules, project.path("x/file")), "");
-    write(&shared, "updated rules");
-    let update = rules.refresh(false).update.unwrap();
-    assert_eq!(update.matches("updated rules").count(), 1);
+    check_shared_update(&project, &rules);
 }
 
 #[test]
