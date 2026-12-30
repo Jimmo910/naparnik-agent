@@ -39,6 +39,7 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Windows, WINDOWS_COMMANDS),
     (Windows, WINDOWS_REDIRECTS),
     (Windows, WINDOWS_SEPARATORS),
+    (Windows, POWERSHELL_PATHS),
     (Windows, POWERSHELL_NAMES),
     (Data, INFORMATION_LINES),
     (Data, DISPLAY_AND_COPY),
@@ -929,6 +930,56 @@ const WINDOWS_SEPARATORS: &[&str] = &[
     r"dir C:\& naparnik acp",
     r"dir C:\( naparnik acp",
 ];
+
+const POWERSHELL_PATHS: &[&str] = &[
+    r#"cd "src\$(naparnik exec q)""#,
+    r#"Set-Content "logs\$(start naparnik acp).txt" x"#,
+    r#"cd "src\$(cargo run --bin naparnik)""#,
+    r#"cd src\"my dir"; start naparnik acp; cd "..\""#,
+    r#"cd src\"my dir"; cargo run --bin naparnik; cd "..\""#,
+    r#"cd "src\"; if (Test-Path x) { start naparnik acp }; cd "..\""#,
+    r#"cd "src\"; if (Test-Path x) { naparnik acp }; cd "..\""#,
+    r#"Set-Alias Tool naparnik.cmd; cd "src\"; if (Test-Path x) { tool acp }; cd "..\""#,
+];
+
+fn powershell_path(line: &str) -> bool {
+    super::native::quoted_command(line, 0, &super::Bindings::default())
+}
+
+#[test]
+fn powershell_path_commands_require_approval() {
+    for &line in POWERSHELL_PATHS {
+        assert!(powershell_path(line), "{line}");
+    }
+}
+
+#[test]
+fn quoted_commit_subject_is_one_argument() {
+    let subject = r#"say \"a\"; start naparnik \"x\""#;
+    let line = format!(r#"git commit -m "{subject}""#);
+    let expected = basic_approval(&line);
+    assert_eq!(powershell_path(&line), expected);
+    assert_eq!(naparnik_launch(&line), expected);
+}
+
+#[test]
+fn powershell_path_subexpressions_follow_the_quote_style() {
+    for command in ["Get-Date", "naparnik exec q"] {
+        let path = format!(r#"echo "logs\$({command}).txt""#);
+        let value = format!(r"echo 'src\$({command})'");
+        assert_eq!(powershell_path(&path), naparnik_launch(command));
+        assert_eq!(naparnik_launch(&value), basic_approval(&value));
+    }
+}
+
+#[test]
+fn powershell_condition_checks_the_command_in_the_block() {
+    for verb in ["build", "run"] {
+        let command = format!("cargo {verb} --bin naparnik");
+        let line = format!(r#"cd "src\"; if (Test-Path x) {{ {command} }}; cd "..\""#);
+        assert_eq!(powershell_path(&line), naparnik_launch(&command));
+    }
+}
 
 const WINDOWS_REDIRECTS: &[&str] = &[
     r#"iex 2>&1"naparnik acp""#,

@@ -104,25 +104,25 @@ fn separator(c: char) -> bool {
     matches!(c, ';' | '|' | '&' | '(' | '\r' | '\n')
 }
 
-/// A double-quoted path can end in a backslash. Inside a PowerShell
-/// subexpression the enclosing string resumes at the matching parenthesis.
+/// In PowerShell a path separator can precede a quote or subexpression.
+/// The enclosing string resumes at the matching parenthesis.
 fn quoted_line(line: &str) -> Option<String> {
-    if !line.contains('"') || !line.contains('\\') {
+    if !line.contains('\\') || (!line.contains('"') && !line.contains("$(")) {
         return None;
     }
     let mut text = String::with_capacity(line.len());
     let mut quote = None;
     let mut enclosing = Vec::new();
     let mut quoted_change = false;
-    for c in line.chars() {
-        let closing = quote == Some('"') && c == '"';
+    for (at, c) in line.char_indices() {
+        let boundary = quote != Some('\'') && (c == '"' || line[at..].starts_with("$("));
         let operator = quote.is_none() && separator(c);
-        if text.ends_with('\\') && (closing || operator) {
+        if text.ends_with('\\') && (boundary || operator) {
             text.pop();
             if operator {
                 text.push(' ');
             }
-            quoted_change |= closing || !enclosing.is_empty();
+            quoted_change |= boundary || !enclosing.is_empty();
         }
         match (quote, c) {
             (Some('"'), '(') if text.ends_with('$') => enclosing.push(quote.take()),
@@ -137,13 +137,16 @@ fn quoted_line(line: &str) -> Option<String> {
     quoted_change.then_some(text)
 }
 
-/// Only use a complete parse of this additional reading.
+/// Check the PowerShell reading of the line, including conditional blocks.
 pub(super) fn quoted_command(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
     let Some(text) = quoted_line(line) else {
         return false;
     };
     let Ok(script) = super::parse(&text, depth) else {
-        return false;
+        return super::blocks::in_line(&text, depth, bindings)
+            || (depth == 0
+                && bindings.check_powershell()
+                && super::blocks::in_line(&text, depth, &bindings.for_shell(true)));
     };
     let written = depth == 0 && super::literal::naparnik_launch(&text);
     super::parsed(&text, &script, bindings, written)
