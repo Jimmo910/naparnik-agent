@@ -80,6 +80,7 @@ fn catalog(project: &Path, names: &[&str]) -> Catalog {
 fn about(workmate: Catalog) -> About {
     About {
         version: "0.2.7",
+        account: "demo".into(),
         session_id: "20261222-101500-ab12".into(),
         journal: JournalStatus::Recording,
         confirmations: Confirmations::Normal,
@@ -175,6 +176,7 @@ fn the_short_screen_at_three_widths() {
 Версия     0.2.7
 Режим      ask
 Контекст   5 %
+Аккаунт    demo
 Лимиты     за 5 часов 0,7 %, за неделю 3,4 %
 Проект     /work/shop, доверенный
 Песочница  нет, команды выполняются с вашими правами
@@ -186,6 +188,7 @@ fn the_short_screen_at_three_widths() {
 Версия     0.2.7
 Режим      ask
 Контекст   5 %
+Аккаунт    demo
 Лимиты     за 5 часов 0,7 %, за неделю
            3,4 %
 Проект     /work/shop, доверенный
@@ -281,6 +284,7 @@ fn rows_without_content_are_not_shown() {
         short(&screen(&about, &now)),
         "Версия     0.2.7\n\
          Режим      ask\n\
+         Аккаунт    demo\n\
          Лимиты     за 5 часов 0,7 %, за неделю 3,4 %\n\
          Проект     /work/shop, доверенный\n\
          Песочница  нет, команды выполняются с вашими правами"

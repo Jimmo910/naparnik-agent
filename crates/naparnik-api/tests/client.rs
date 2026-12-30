@@ -369,6 +369,36 @@ async fn budget() {
     server.verify();
 }
 
+#[tokio::test]
+async fn only_successful_reads_notify_the_observer_before_applying_defaults() {
+    let server = MockServer::start();
+    let body = json!({"limits":{"sliding_5h":{"used_percent":null},
+                                "weekly":{"used_percent":0.0}}});
+    server
+        .expect_request(Expectation::get(&path("/budget")).respond(MockResponse::json(200, &body)));
+    server.expect_request(
+        Expectation::get(&path("/budget")).respond(MockResponse::json(
+            200,
+            &json!({"limits":{"weekly":{"used_percent":"bad"}}}),
+        )),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let (client, _) = client(&server);
+    let client = client.on_budget(move |b| log.lock().unwrap().push(b.clone()));
+    let normal = client.clone().budget().await.unwrap();
+    assert_eq!(normal.limits.sliding_5h.unwrap().used_percent, 0.0);
+    assert!(client.budget().await.is_err());
+    let readings = seen.lock().unwrap();
+    assert_eq!(readings.len(), 1);
+    assert!(readings[0].limits.sliding_5h.is_none());
+    assert_eq!(
+        readings[0].limits.weekly.as_ref().unwrap().used_percent,
+        0.0
+    );
+    server.verify();
+}
+
 // ---------- message stream ----------
 
 #[tokio::test]

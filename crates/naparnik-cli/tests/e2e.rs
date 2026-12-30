@@ -22,6 +22,8 @@ const VALIDATE: &str = "mcp__syntax-checker__validate";
 
 #[path = "e2e/attachments.rs"]
 mod attachments;
+#[path = "e2e/budget_json.rs"]
+mod budget_json;
 #[path = "e2e/cut_output.rs"]
 mod cut_output;
 #[path = "e2e/cut_stream.rs"]
@@ -349,6 +351,7 @@ fn budget_prints_both_limits() {
     );
     let r = run(sb.command(Some(&server.url()), true), &["budget"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(budget_json::saved(&sb)["limits"], budget_body()["limits"]);
     assert!(
         r.stdout
             .contains("за 5 часов: 12.5 % (сброс 2026-12-18 03:43)\n"),
@@ -468,6 +471,7 @@ fn login_saves_the_key_and_logout_removes_it() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(r.stdout.contains("Ключ сохранён"), "{}", r.stdout);
     assert!(r.stdout.contains("Сервер принял ключ"), "{}", r.stdout);
+    assert_eq!(budget_json::saved(&sb)["limits"], budget_body()["limits"]);
     assert_eq!(
         std::fs::read_to_string(sb.key_file()).unwrap(),
         format!("{FAKE_KEY}\n")
@@ -984,6 +988,7 @@ fn exec_says_how_much_of_a_limit_the_turn_took() {
     expect_budget(&server);
     let r = run(sb.command(Some(&server.url()), true), &["exec", "Привет"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(budget_json::saved(&sb)["limits"], budget_body()["limits"]);
     assert!(
         r.stderr.contains("лимиты: 5 ч 12.5 % (+0.4), неделя 3 %\n"),
         "{}",
@@ -3294,6 +3299,7 @@ fn exec_budget_stop_exits_3_with_the_reset_time_and_ignore_budget_runs() {
     );
     let r = run(sb.command(Some(&server.url()), true), &["exec", "q"]);
     assert_eq!(r.code, Some(3), "{}", r.stderr);
+    assert_eq!(budget_json::saved(&sb)["limits"], budget_at(98.0)["limits"]);
     assert!(r.stderr.contains("лимит почти исчерпан"), "{}", r.stderr);
     // The engine's stop names the reset time as `/status` does: local time, no offset.
     assert!(

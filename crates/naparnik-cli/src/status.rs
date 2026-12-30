@@ -59,6 +59,7 @@ enum JournalStatus {
 #[derive(Clone)]
 struct About {
     version: &'static str,
+    account: String,
     session_id: String,
     journal: JournalStatus,
     confirmations: Confirmations,
@@ -90,6 +91,7 @@ impl StatusFacts {
             journal_failed: Arc::clone(&session.journal_failed),
             about: About {
                 version: naparnik_core::VERSION,
+                account: session.account.clone(),
                 session_id: session.session_id.clone(),
                 journal: if session.journal_path.is_some() {
                     JournalStatus::Recording
@@ -210,6 +212,7 @@ impl Screen<'_> {
         if let Some(context) = self.now.context_percent {
             out.row(text::CONTEXT, format!("{} %", rounded(context)));
         }
+        out.row(common::ACCOUNT, &self.about.account);
         out.row(text::LIMITS, self.limits_short());
         if let Some(loops) = &self.now.loops {
             out.values(text::GOAL, loops.goal.iter().map(|g| g.0.clone()).collect());
@@ -313,6 +316,7 @@ impl Screen<'_> {
                 |p| format!("{} %", exact(p)),
             ),
         );
+        out.row(common::ACCOUNT, &self.about.account);
         out.values(text::LIMITS, self.limits());
         if let Some(loops) = &now.loops {
             out.values(text::GOAL, loops.goal.iter().map(|g| g.1.clone()).collect());
