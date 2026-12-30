@@ -88,6 +88,9 @@ impl Repl {
             };
             let answer = typed(question, &line);
             let after = now().saturating_duration_since(asked);
+            if let Some(Typed::Pick(Pick::Answer(decision))) = &answer {
+                self.term.guard_approval(decision);
+            }
             match self.term.reply(&line, answer, after) {
                 Reply::Answer(Typed::Pick(Pick::Answer(decision))) => break decision,
                 Reply::Answer(Typed::Leave) => return Ok(leave(question, request_id)),

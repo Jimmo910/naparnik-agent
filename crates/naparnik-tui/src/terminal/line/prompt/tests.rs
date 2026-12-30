@@ -389,6 +389,7 @@ fn idle_notice_needs_no_enter_and_is_shown_once_per_run() {
         assert!(state.hint_deadline().is_none());
         let hint = String::from_utf8(out).unwrap();
         assert_eq!(hint.matches(text::DRAFT_CONTINUED.trim()).count(), 1);
+        assert!(hint.contains("после последней клавиши"));
         assert!(hint.ends_with(label));
         assert!(state.field.text.is_empty());
         state.dismiss(&mut Vec::new()).unwrap();
@@ -665,6 +666,16 @@ fn a_late_enter_repeats_the_notice() {
 }
 
 #[test]
+fn enter_in_flight_leaves_the_empty_question_quiet() {
+    let (mut state, shown) = question("");
+    let mut out = Vec::new();
+    assert!(press(&mut state, KeyCode::Enter, shown - ANSWER_DELAY, &mut out).is_none());
+    assert!(state.hint_deadline().is_none());
+    assert!(out.is_empty());
+    finish_draft(state, shown + Duration::from_millis(1499), "y", "y");
+}
+
+#[test]
 fn enter_after_erasing_early_text_explains_how_to_answer() {
     let (mut state, shown) = question("");
     let mut out = Vec::new();
@@ -676,7 +687,7 @@ fn enter_after_erasing_early_text_explains_how_to_answer() {
     let enter = shown + Duration::from_secs(5);
     assert!(press(&mut state, KeyCode::Enter, enter, &mut out).is_none());
     let notice = String::from_utf8(out).unwrap();
-    assert!(notice.contains("около двух секунд"));
+    assert!(notice.contains("Поле ответа пусто. Подождите около двух секунд и повторите ввод."));
     assert!(!notice.contains("черновике"));
     assert!(notice.ends_with("Pick? "));
     assert!(state.hint_deadline().is_none());

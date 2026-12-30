@@ -3,10 +3,9 @@
 use naparnik_core::config::ThemeName;
 
 pub const REPL_PROMPT: &str = "> ";
-pub(crate) const DRAFT_CONTINUED: &str =
-    "Текст остался в черновике. Поле ответа пусто. Подождите около двух секунд и ответьте.\r\n";
+pub(crate) const DRAFT_CONTINUED: &str = "Текст остался в черновике. Поле ответа пусто. Пауза после последней клавиши — около двух секунд.\r\n";
 pub(crate) const ANSWER_EMPTY: &str =
-    "Поле ответа пусто. Подождите около двух секунд и ответьте или нажмите Enter.\r\n";
+    "Поле ответа пусто. Подождите около двух секунд и повторите ввод.\r\n";
 
 /// Shown before the final text of an answer when it differs from the streamed one (same wording
 /// as the line renderer).

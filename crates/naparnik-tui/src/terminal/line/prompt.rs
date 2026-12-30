@@ -160,7 +160,7 @@ impl Saved {
         }
         self.restart(at);
         self.after_text = true;
-        self.hint_due |= enter;
+        self.hint_due |= enter && at > self.shown;
         self.pending = !enter;
         true
     }
