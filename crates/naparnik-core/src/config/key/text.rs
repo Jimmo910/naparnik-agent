@@ -16,7 +16,7 @@ pub(super) const SOURCE_DEFAULT_FILE: &str = "файл ключа";
 
 pub(super) fn staging_unlocked(path: &std::path::Path) -> String {
     format!(
-        "{}\nБлокировка недоступна. Если вход в другом окне не идёт, удалите этот файл вручную.",
+        "Временный файл ключа {} уже существует.\nЕсли вход в другом окне не идёт, удалите этот файл вручную.",
         path.display()
     )
 }

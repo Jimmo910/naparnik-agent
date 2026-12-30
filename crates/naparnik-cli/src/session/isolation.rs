@@ -3,30 +3,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use naparnik_core::config::{Dirs, PermissionMode, SandboxSettings, key_file_paths};
+use naparnik_core::config::{Dirs, PermissionMode, SandboxSettings};
 use naparnik_core::permissions::Confirmations;
 use naparnik_core::sandbox::{self, CommandSandbox, PolicyInputs, SandboxPolicy};
 
 use super::permission_policy;
 use crate::context::Context;
 
-/// Protect user settings, the key and its staging file, and any custom key file.
+/// Protect user settings and the paths of both keys.
 pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
-    let key = ctx.dirs.default_key_file();
     let mut protected = vec![ctx.dirs.config.clone()];
     #[cfg(target_os = "macos")]
     protected.extend(naparnik_tools::command::Activity::directory());
-    if let Ok((target, staging)) = key_file_paths(&key) {
-        protected.push(target.with_added_extension("naparnik-lock"));
-        if target != key {
-            protected.push(target);
-        }
-        protected.push(staging);
-    }
-    protected.push(key);
-    if let Some(file) = &ctx.config.settings.api_key_file {
-        protected.push(file.clone());
-    }
+    let configured = ctx.config.settings.api_key_file.as_deref();
+    protected.extend(ctx.dirs.protected_key_files(configured));
     protected
 }
 
@@ -179,6 +169,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn the_session_protects_every_link_to_the_key() {
+        use naparnik_core::permissions::PathGuard;
+        use naparnik_core::sandbox::SandboxError;
+        use naparnik_core::sandbox::bwrap::refuse_protected_symlinks;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let root = ctx.config.project_root.canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("sub/second");
+        let target = root.join("personal");
+        std::fs::create_dir_all(&ctx.dirs.config).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        symlink(&first, ctx.dirs.default_key_file()).unwrap();
+        symlink("sub/second", &first).unwrap();
+        symlink("../personal", &second).unwrap();
+
+        for saved in [false, true] {
+            if saved {
+                std::fs::write(&target, "fake-saved").unwrap();
+            }
+            let files = protected_files(&ctx);
+            let guard = PathGuard::new(&root, &files);
+            let walk = guard.walk_check();
+            let policy = SandboxPolicy::build(PolicyInputs {
+                project_root: &root,
+                home: None,
+                dirs: &ctx.dirs,
+                protected_files: &files,
+                temp_dir: &root.join("tmp"),
+                settings: &ctx.config.settings.sandbox,
+            });
+            for link in [&first, &second] {
+                assert!(files.contains(link));
+                assert!(walk(link.strip_prefix(&root).unwrap()));
+                assert!(guard.is_protected(link, &root));
+                assert!(policy.symlink_free.contains(link));
+                assert!(policy.read_deny.contains(link));
+            }
+            assert!(policy.read_deny.contains(&target));
+            assert!(guard.is_protected(&target, &root));
+            assert!(!walk(Path::new("sub/other")));
+            assert!(matches!(
+                refuse_protected_symlinks(&policy),
+                Err(SandboxError::ProtectedSymlink(path)) if path == first
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_session_allows_cleanup_of_key_companions() {
         use naparnik_core::sandbox::bwrap::Baseline;
 
@@ -187,11 +229,13 @@ mod tests {
         let root = &ctx.config.project_root;
         let target = root.join("personal");
         let staged = target.with_added_extension("naparnik-new");
+        let pending = target.with_added_extension("naparnik-tmp");
         let lock = target.with_added_extension("naparnik-lock");
         std::fs::create_dir_all(&ctx.dirs.config).unwrap();
         let key = ctx.dirs.default_key_file();
         std::os::unix::fs::symlink(&target, &key).unwrap();
         std::fs::write(&staged, "fake-partial").unwrap();
+        std::fs::write(&pending, "fake-pending").unwrap();
         std::fs::write(&lock, "").unwrap();
         let files = protected_files(&ctx);
         // As with a settings directory outside the project, only the target is in a write root.
@@ -206,7 +250,10 @@ mod tests {
         let baseline = Baseline::default();
         baseline.record(&policy);
         assert!(policy.read_deny.contains(&staged.canonicalize().unwrap()));
+        assert!(policy.read_deny.contains(&pending.canonicalize().unwrap()));
         assert!(policy.read_deny.contains(&lock.canonicalize().unwrap()));
+        std::fs::remove_file(pending).unwrap();
+        assert_eq!(baseline.check(&policy), Ok(()));
         naparnik_core::config::remove_key_file(&key).unwrap();
         assert!(!staged.exists() && !target.exists());
         assert_eq!(baseline.check(&policy), Ok(()));

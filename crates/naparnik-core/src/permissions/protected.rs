@@ -12,6 +12,31 @@ pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
     resolve_links(path, cwd, |_, _| {})
 }
 
+/// The link's own directory entry, with its parent resolved as for a project walk.
+pub(crate) fn link_entry(path: &Path) -> Option<PathBuf> {
+    if !path.is_symlink() {
+        return None;
+    }
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+}
+
+/// Protect both the names a walk encounters and the destinations of direct access.
+pub(super) fn places(files: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    let mut places = Vec::with_capacity(files.len());
+    for file in files {
+        let resolved = resolve_path(file, root);
+        if !places.contains(&resolved) {
+            places.push(resolved);
+        }
+        if let Some(entry) = link_entry(&root.join(file))
+            && !places.contains(&entry)
+        {
+            places.push(entry);
+        }
+    }
+    places
+}
+
 /// `path` with every name as the OS takes it: on Windows (`windows`) `X.xml.`, `X.xml ` and the
 /// stream `X.xml::$DATA` are the file `X.xml`. A resolved path keeps such a name as it is typed.
 pub(crate) fn opened(path: &Path, windows: bool) -> PathBuf {
