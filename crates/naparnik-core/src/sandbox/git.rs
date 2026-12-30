@@ -43,7 +43,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::listing::DirectoryProbe;
-use super::{SandboxError, ScanLimits, git_config};
+use super::{SandboxError, SandboxPolicy, ScanLimits, git_config};
 
 pub(super) mod text;
 
@@ -98,7 +98,7 @@ pub const GIT_KEEP_TREES: &[&str] = &["refs", "logs"];
 /// that is a symlink ([`SandboxError::GitSymlink`]): bwrap can bind its target but not the
 /// link, which a command could replace with a repository of its own. And so it is for a `.git`
 /// file or a `commondir` that is not a regular file the program can read, of at most 256 KiB
-/// ([`SandboxError::GitPathFile`]).
+/// ([`SandboxError::GitPathFile`]). A named common directory must exist.
 pub fn git_entries(roots: &[PathBuf], limits: ScanLimits) -> Result<Vec<PathBuf>, SandboxError> {
     git_entries_with(roots, limits, None)
 }
@@ -175,49 +175,183 @@ pub(super) fn head_dirs_with(
     limits: ScanLimits,
     probe: Option<DirectoryProbe>,
 ) -> Result<Vec<PathBuf>, SandboxError> {
-    let mut found = Vec::new();
-    walk(roots, limits, probe, |dir, entry, kind, _| {
+    profile_dirs(roots, limits, probe, None)
+}
+
+/// The same walk supplies Seatbelt with explicit rules for Git directories
+/// named by the checkouts, including separate common directories.
+pub(super) fn profile_dirs(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+    policy: Option<&SandboxPolicy>,
+) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut heads = std::collections::BTreeSet::new();
+    let mut found = std::collections::BTreeSet::new();
+    walk(roots, limits, probe, |dir, entry, kind, git| {
         let name = entry.file_name();
-        if !kind.is_dir()
-            && name.to_string_lossy().eq_ignore_ascii_case(HEAD)
-            && !found.iter().any(|path| path == dir)
-        {
-            if found.len() == limits.max_found {
+        if !kind.is_dir() && name.eq_ignore_ascii_case(HEAD) {
+            heads.insert(dir.to_path_buf());
+            if heads.len() > limits.max_found {
                 return Err(SandboxError::TooManyHeadDirs {
                     limit: limits.max_found,
                 });
             }
-            found.push(dir.to_path_buf());
+        }
+        if let Some(policy) = policy
+            && (git || name.eq_ignore_ascii_case(GIT_DIR))
+        {
+            profile_entry(policy, &entry.path(), &mut found)?;
         }
         Ok(())
     })?;
-    found.sort();
+    if let Some(policy) = policy {
+        for entry in parent_paths(policy) {
+            profile_entry(policy, &entry, &mut found)?;
+        }
+        for path in linked_dirs(&policy.linked_git)? {
+            if needs_rules(policy, &path) {
+                found.insert(path);
+            }
+        }
+    }
+    heads.extend(found);
+    Ok(heads.into_iter().collect())
+}
+
+/// Seatbelt protects the link by name. Read its target and resolve a relative
+/// `gitdir:` from the checkout where Git found the link.
+fn profile_entry(
+    policy: &SandboxPolicy,
+    entry: &Path,
+    found: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<(), SandboxError> {
+    let target = if entry.is_symlink() {
+        let Ok(path) = fs::canonicalize(entry) else {
+            return Ok(());
+        };
+        Some(path)
+    } else {
+        None
+    };
+    for path in git_paths_at(entry, target.as_deref().unwrap_or(entry))? {
+        if needs_rules(policy, &path) {
+            found.insert(path);
+        }
+    }
+    Ok(())
+}
+
+fn needs_rules(policy: &SandboxPolicy, path: &Path) -> bool {
+    policy.write_roots.iter().any(|root| path.starts_with(root))
+        && !covered_by_git_name(path)
+        && path.is_dir()
+}
+
+/// Match the same whole path components as Seatbelt's case-insensitive Git rules.
+fn covered_by_git_name(path: &Path) -> bool {
+    let mut parts = path.iter();
+    while let Some(name) = parts.next() {
+        if !name.eq_ignore_ascii_case(GIT_DIR) {
+            continue;
+        }
+        if parts.as_path().as_os_str().is_empty() {
+            return true;
+        }
+        if GIT_WRITE_DENY.iter().any(|entry| {
+            let mut rest = parts.clone();
+            entry
+                .split('/')
+                .all(|part| rest.next().is_some_and(|s| s.eq_ignore_ascii_case(part)))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Git entries above the roots in shared temporary storage. Check only the direct
+/// path to each root, leaving the roots themselves to the walk.
+fn parent_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
+    let temp = &policy.temp_dir;
+    let private = super::bwrap::PRIVATE_DIRS
+        .iter()
+        .any(|(_, p)| temp == Path::new(p));
+    if private || !policy.write_roots.contains(temp) {
+        return Vec::new();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    for root in &policy.git_roots {
+        for dir in root.ancestors().skip(1) {
+            if !dir.starts_with(temp) || !seen.insert(dir) {
+                break;
+            }
+            found.push(dir.join(GIT_DIR));
+        }
+    }
+    found
+}
+
+/// Bind mounts require a direct entry for each parent, as in the project walk.
+pub(super) fn parent_entries(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut found = Vec::new();
+    for path in parent_paths(policy) {
+        if path.is_symlink() {
+            return Err(SandboxError::GitSymlink(path));
+        }
+        found.extend(git_paths(&path)?);
+    }
     Ok(found)
 }
 
 /// What the `.git` entries `links` ([`super::SandboxPolicy::linked_git`]) stand for, as
-/// [`git_entries`] gives it for the entries it finds. An entry that is missing or cannot be read
-/// gives nothing.
-pub(super) fn linked_dirs(links: &[PathBuf]) -> impl Iterator<Item = PathBuf> {
-    links
-        .iter()
-        .filter_map(|link| git_paths(link).ok())
-        .flatten()
+/// [`git_entries`] gives it for the entries it finds. Skip absent or unreadable entries.
+/// A path read from `commondir` must name an existing directory.
+pub(super) fn linked_dirs(links: &[PathBuf]) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut found = Vec::new();
+    for link in links {
+        match git_paths(link) {
+            Ok(paths) => found.extend(paths),
+            Err(SandboxError::GitPathFile(_)) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
 }
 
 /// The entry itself, the worktree's own directory and its common directory. Each backend
-/// decides which of these paths are in its write roots. An error: the `.git` file or `commondir`
-/// is not one the sandbox can read ([`SandboxError::GitPathFile`]).
+/// decides which of these paths are in its write roots. The sandbox checks that it can read
+/// the path files and that the named common directory exists.
 fn git_paths(path: &Path) -> Result<impl Iterator<Item = PathBuf>, SandboxError> {
-    let own = if path.is_dir() {
+    git_paths_at(path, path)
+}
+
+fn git_paths_at(path: &Path, source: &Path) -> Result<impl Iterator<Item = PathBuf>, SandboxError> {
+    let own = if source.is_dir() {
         None
     } else {
-        git_config::gitfile_dir(path).map_err(|_| SandboxError::GitPathFile(path.to_path_buf()))?
+        git_config::gitfile_dir(path, source)
+            .map_err(|_| SandboxError::GitPathFile(path.to_path_buf()))?
     };
-    let git = own.as_deref().unwrap_or(path);
-    let common = git_config::common_dir(git)
+    let git = own.as_deref().unwrap_or(source);
+    let named = git_config::common_path(git)
         .map_err(|_| SandboxError::GitPathFile(git.join(git_config::COMMON_DIR)))?;
-    Ok(fs::canonicalize(path).into_iter().chain(own).chain(common))
+    let common = named.map(|path| checked_directory(git, path)).transpose()?;
+    Ok(fs::canonicalize(source)
+        .into_iter()
+        .chain(own)
+        .chain(common))
+}
+
+fn checked_directory(git: &Path, path: PathBuf) -> Result<PathBuf, SandboxError> {
+    fs::canonicalize(&path)
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| SandboxError::GitCommonDir {
+            file: git.join(git_config::COMMON_DIR),
+            dir: path,
+        })
 }
 
 #[cfg(test)]
@@ -325,17 +459,20 @@ mod tests {
         fs::write(project.join("file"), "x").unwrap();
         let scan = |text: &str| {
             fs::write(git.join("commondir"), text).unwrap();
-            git_entries(std::slice::from_ref(&project), ScanLimits::default()).unwrap()
+            git_entries(std::slice::from_ref(&project), ScanLimits::default())
         };
-        for text in [
-            "",
-            "\n",
-            "\0../store",
-            "../missing",
-            "../file",
-            "../store\nother",
-        ] {
-            assert_eq!(scan(text), std::slice::from_ref(&git), "{text:?}");
+        for text in ["", "\n", "\0../store"] {
+            assert_eq!(scan(text).unwrap(), std::slice::from_ref(&git), "{text:?}");
+        }
+        for text in ["../missing", "../file", "../store\nother"] {
+            let file = git.join("commondir");
+            let dir = git.join(text);
+            let error = scan(text).unwrap_err();
+            for message in [error.to_string(), error.model()] {
+                assert!(message.contains(&file.display().to_string()));
+                assert!(message.contains(&dir.display().to_string()));
+            }
+            assert_eq!(error, SandboxError::GitCommonDir { file, dir });
         }
         let found = [git.clone(), project.join("store")];
         let long = format!("../store{}", "\n".repeat(8192));
@@ -349,7 +486,7 @@ mod tests {
             "../store\0x\n",
             long.as_str(),
         ] {
-            assert_eq!(scan(text), found, "{text:?}");
+            assert_eq!(scan(text).unwrap(), found, "{text:?}");
         }
     }
 

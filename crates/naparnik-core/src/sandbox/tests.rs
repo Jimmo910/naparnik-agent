@@ -1625,8 +1625,75 @@ fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
     assert!(private.write_deny.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn the_session_and_agent_check_git_above_an_added_subdirectory() {
+    let s = sample();
+    let temp = s.base.join("tmp");
+    let sub = temp.join("main/a/src");
+    let entry = temp.join("main/.git");
+    let store = temp.join("store");
+    let other = temp.join("other/.git");
+    for dir in [&sub, &store, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(&entry, "gitdir: ../store\n").unwrap();
+    let plain = policy_of(&s, &SandboxSettings::default());
+    let mut session = plain.clone();
+    session.add_root(&sub, None);
+    let mut agent = plain.clone();
+    agent.restrict_added(&sub);
+    assert_eq!(agent.write_roots, plain.write_roots);
+    let scan = |p: &SandboxPolicy| bwrap::resolve_mounts(p, ScanLimits::default(), &[]);
+    assert!(!scan(&plain).unwrap().read_only.contains(&entry));
+    for policy in [&session, &agent] {
+        let mounts = scan(policy).unwrap();
+        assert!(mounts.read_only.contains(&entry));
+        assert!(mounts.read_only.contains(&store));
+        assert!(!mounts.read_only.contains(&other));
+    }
+    fs::rename(&entry, temp.join("saved")).unwrap();
+    std::os::unix::fs::symlink(&store, &entry).unwrap();
+    assert_eq!(scan(&session), Err(SandboxError::GitSymlink(entry.clone())));
+    let cache = SecretsCache::default();
+    let cached = || cache.scan(&session, ScanLimits::default());
+    assert_eq!(cached(), Err(SandboxError::GitSymlink(entry.clone())));
+    fs::rename(&entry, temp.join("link")).unwrap();
+    fs::rename(temp.join("saved"), &entry).unwrap();
+    assert!(cached().unwrap().git.contains(&store));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_next_command_reads_a_repaired_git_path_file() {
+    let s = sample();
+    let file = s.project.join(".git/commondir");
+    fs::create_dir(&file).unwrap();
+    let policy = policy_of(&s, &SandboxSettings::default());
+    let cache = SecretsCache::default();
+    let scan = || cache.scan(&policy, ScanLimits::default());
+    let backend = seatbelt::SeatbeltBackend::default();
+    let wrap = || backend.wrap(&policy, &[]);
+    let error = SandboxError::GitPathFile(file.clone());
+    assert_eq!(scan(), Err(error.clone()));
+    assert_eq!(wrap(), Err(error));
+    fs::rename(&file, s.base.join("saved")).unwrap();
+    fs::write(&file, "../shared\n").unwrap();
+    let error = SandboxError::GitCommonDir {
+        file,
+        dir: s.project.join(".git/../shared"),
+    };
+    assert_eq!(scan(), Err(error.clone()));
+    assert_eq!(wrap(), Err(error));
+    let shared = s.project.join("shared");
+    fs::create_dir(&shared).unwrap();
+    assert!(scan().unwrap().git.contains(&shared));
+    assert!(wrap().is_ok());
+}
+
 /// A worktree outside the write roots, its main repository in the temp directory: the common git
-/// directory is read-only. A `commondir` that cannot be read refuses no command.
+/// directory is read-only. An unreadable optional entry is skipped. A path read from
+/// `commondir` must name an existing directory.
 #[cfg(unix)]
 #[test]
 fn the_common_git_directory_of_a_worktree_outside_the_write_roots_is_read_only() {
@@ -1654,6 +1721,21 @@ fn the_common_git_directory_of_a_worktree_outside_the_write_roots_is_read_only()
     let mounts = read_only(&policy);
     assert!(mounts.contains(&common), "{mounts:?}");
     assert!(!mounts.contains(&lib.join(".git")), "{mounts:?}");
+
+    let cache = SecretsCache::default();
+    let scan = || cache.scan(&policy, ScanLimits::default());
+    fs::write(&commondir, "../../shared\n").unwrap();
+    assert_eq!(
+        scan(),
+        Err(SandboxError::GitCommonDir {
+            file: commondir.clone(),
+            dir: own.join("../../shared"),
+        })
+    );
+    let shared = common.join("shared");
+    fs::create_dir(&shared).unwrap();
+    let checked = scan().unwrap().git;
+    assert!(checked.contains(&own) && checked.contains(&shared));
 
     fs::rename(&commondir, own.join("moved")).unwrap();
     fs::create_dir(&commondir).unwrap();

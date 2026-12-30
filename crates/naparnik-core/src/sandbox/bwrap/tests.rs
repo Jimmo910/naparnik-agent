@@ -392,6 +392,37 @@ fn mounts_are_resolved_from_the_file_system() {
 }
 
 #[test]
+fn a_submodule_keeps_the_enclosing_git_directory_read_only_in_a_write_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let project = base.join("lib");
+    let temp = base.join("temp");
+    let outer = temp.join("main/.git");
+    let module = outer.join("modules/lib");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir_all(&module).unwrap();
+    fs::write(
+        project.join(".git"),
+        "gitdir: ../temp/main/.git/modules/lib\n",
+    )
+    .unwrap();
+    let mut policy = SandboxPolicy {
+        project_root: project.clone(),
+        git_roots: vec![project.clone()],
+        write_roots: vec![project.clone()],
+        ..SandboxPolicy::default()
+    };
+    let resolve = |p: &SandboxPolicy| resolve_mounts(p, ScanLimits::default(), &[]).unwrap();
+    assert_eq!(resolve(&policy).read_only, [project.join(".git")]);
+    policy.write_roots.push(temp);
+    let mounts = resolve(&policy);
+    for path in [project.join(".git"), module, outer] {
+        assert!(mounts.read_only.contains(&path), "{mounts:?}");
+    }
+    assert_eq!(mounts.write_roots, policy.write_roots);
+}
+
+#[test]
 fn an_absolute_commondir_is_mounted_only_in_a_write_root() {
     let tmp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(tmp.path()).unwrap();
