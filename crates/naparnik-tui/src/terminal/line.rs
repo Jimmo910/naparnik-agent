@@ -115,12 +115,7 @@ impl Editor {
             self.breaks = 0;
         }
         match key.code {
-            KeyCode::Char('c' | 'C') if ctrl => {
-                self.screen.erase(out)?;
-                self.clear();
-                self.dirty = false;
-                return Ok(Some(Input::Interrupt));
-            }
+            KeyCode::Char('c' | 'C') if ctrl => return self.interrupt(out),
             KeyCode::Char('z' | 'Z') if ctrl && cfg!(unix) => {
                 self.finish(prompt, out)?;
                 return Ok(Some(Input::Suspend));
@@ -152,6 +147,13 @@ impl Editor {
             code => self.navigate(code, prompt),
         }
         Ok(None)
+    }
+
+    fn interrupt(&mut self, out: &mut impl Write) -> io::Result<Option<Input>> {
+        self.screen.erase(out)?;
+        self.clear();
+        self.dirty = false;
+        Ok(Some(Input::Interrupt))
     }
 
     fn eof(&self, c: char) -> bool {
