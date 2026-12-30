@@ -184,7 +184,7 @@ fn a_turn_with_an_approval_a_resize_and_status_in_a_pty() {
     check_approved(&server);
 }
 
-fn approval_turn() -> MockServer {
+fn approval_question() -> MockServer {
     let server = MockServer::start();
     server.expect_request(
         Expectation::post(&p("/conversations")).respond(MockResponse::json(
@@ -219,6 +219,11 @@ fn approval_turn() -> MockServer {
             .json_body_contains(json!({"parent_uuid": null, "role": "user"}))
             .respond(slow(&first, 60)),
     );
+    server
+}
+
+fn approval_turn() -> MockServer {
+    let server = approval_question();
     let done = "Команда выполнена: smoke-ok готов.";
     let second = SseBuilder::new()
         .tool_message("t1", "a1", "c1", "run_command", "ok", Some("..."))
@@ -407,6 +412,26 @@ fn a_draft_continues_across_the_prompt_and_returns_with_its_last_letters() {
 #[ignore = "CI only, needs python3 with pyte"]
 fn draft_corrections_get_a_notice_without_enter() {
     line_permission("line-correct");
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn escape_after_the_draft_hint_interrupts_the_turn() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let server = approval_question();
+    let echo = SseBuilder::new().tool_message("t1", "a1", "c1", "run_command", "rejected", None);
+    server.expect_request(
+        Expectation::post(&p(&format!("/conversations/{CONV}/messages")))
+            .json_body_contains(json!({"parent_uuid": "a1", "role": "tool", "no_generate": true}))
+            .respond(MockResponse::sse(echo.into_bytes())),
+    );
+    Sandbox::new().drive(&server, "line-escape");
+    server.verify();
+    let sent = server.received();
+    let closing = sent.last().unwrap().json();
+    assert_eq!(closing["content"][0]["status"], "rejected");
 }
 
 fn line_permission(scenario: &str) {

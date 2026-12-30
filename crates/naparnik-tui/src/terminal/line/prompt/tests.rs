@@ -109,6 +109,61 @@ fn a_fresh_key_after_the_pause_answers_with_a_saved_draft() {
     assert_eq!(state.field.text.text(), "x");
 }
 
+fn old_paste(marked: bool) -> State {
+    let mut state = State::default();
+    let at = Instant::now() - Duration::from_secs(10);
+    if marked {
+        state
+            .handle(
+                AppInput::Paste("text".into()),
+                PassContext::default(),
+                at,
+                &mut Vec::new(),
+            )
+            .unwrap();
+    } else {
+        for c in "text".chars() {
+            press(&mut state, KeyCode::Char(c), at, &mut Vec::new());
+        }
+    }
+    state
+}
+
+#[test]
+fn a_pasted_or_fast_draft_requests_one_repeat_after_a_pause() {
+    for marked in [true, false] {
+        let mut state = old_paste(marked);
+        let mut out = Vec::new();
+        for first in [true, false] {
+            assert_eq!(state.show(&mut out, "Pick? ", true).unwrap(), first);
+            let shown = state.saved.as_ref().unwrap().shown;
+            let answer = shown + Duration::from_secs(2);
+            press(&mut state, KeyCode::Char('y'), answer, &mut out);
+            let sent = press(&mut state, KeyCode::Enter, answer + ANSWER_DELAY, &mut out);
+            assert!(matches!(sent, Some(Input::Submit(s)) if s.text == "y" && !s.pasted));
+            assert!(!state.dismiss(&mut out).unwrap());
+            assert_eq!(state.field.text.text(), "text");
+            assert_eq!(state.field.marked, marked);
+            assert_eq!(state.field.text.pace.came_fast(), !marked);
+        }
+    }
+}
+
+#[test]
+fn a_repeated_question_waits_for_a_fresh_pause() {
+    let mut state = old_paste(true);
+    let mut out = Vec::new();
+    assert!(state.show(&mut out, "Pick? ", true).unwrap());
+    let at = state.saved.as_ref().unwrap().shown + Duration::from_secs(2);
+    press(&mut state, KeyCode::Char('a'), at, &mut out);
+    let sent = press(&mut state, KeyCode::Enter, at + ANSWER_DELAY, &mut out);
+    assert!(matches!(sent, Some(Input::Submit(_))));
+    assert!(!state.dismiss(&mut out).unwrap());
+    state.show(&mut out, "Pick? ", true).unwrap();
+    let shown = state.saved.as_ref().unwrap().shown;
+    finish_draft(state, shown + Duration::from_millis(1499), "y", "texty");
+}
+
 #[test]
 fn the_pause_starts_again_with_each_new_part_of_the_draft() {
     let mut state = State::default();
@@ -362,6 +417,56 @@ fn eof_respects_the_saved_line() {
 }
 
 #[test]
+fn escape_interrupts_a_question_with_a_draft_at_once() {
+    for ms in [100, 2000] {
+        let (mut state, shown) = question("draft");
+        let mut out = Vec::new();
+        let at = shown + Duration::from_millis(ms);
+        if ms == 2000 {
+            press(&mut state, KeyCode::Char('y'), at, &mut out);
+        }
+        let action = press(&mut state, KeyCode::Esc, at, &mut out);
+        assert!(matches!(action, Some(Input::Interrupt)));
+        assert!(state.field.text.is_empty());
+        assert!(press(&mut state, KeyCode::Enter, at + ANSWER_DELAY, &mut out).is_none());
+        let late = at + Duration::from_secs(2);
+        press(&mut state, KeyCode::Char('x'), late, &mut out);
+        assert!(press(&mut state, KeyCode::Enter, late + ANSWER_DELAY, &mut out).is_none());
+        assert!(state.hint_deadline().is_none());
+        state.dismiss(&mut out).unwrap();
+        assert_eq!(state.field.text.text(), "draftx");
+    }
+}
+
+#[test]
+fn escape_read_before_display_does_not_cancel_the_question() {
+    let (mut state, shown) = question("draft");
+    let mut out = Vec::new();
+    assert!(press(&mut state, KeyCode::Esc, shown - ANSWER_DELAY, &mut out).is_none());
+    finish_draft(state, shown + Duration::from_secs(1), "y", "drafty");
+}
+
+#[test]
+fn typing_after_submission_belongs_to_the_next_draft() {
+    let (mut state, shown) = question("");
+    let mut out = Vec::new();
+    let answer = shown + ANSWER_DELAY;
+    press(&mut state, KeyCode::Char('n'), answer, &mut out);
+    let enter = answer + ANSWER_DELAY;
+    let sent = press(&mut state, KeyCode::Enter, enter, &mut out);
+    assert!(matches!(sent, Some(Input::Submit(s)) if s.text == "n"));
+    let next = enter + Duration::from_millis(10);
+    press(&mut state, KeyCode::Char('x'), next, &mut out);
+    press(&mut state, KeyCode::Left, next, &mut out);
+    assert!(!state.dismiss(&mut out).unwrap());
+    assert_eq!(state.field.text.text(), "x");
+    assert_eq!(state.field.text.cursor(), 0);
+    state.show(&mut out, "Comment? ", true).unwrap();
+    let shown = state.saved.as_ref().unwrap().shown;
+    finish_draft(state, shown + Duration::from_millis(1499), "y", "yx");
+}
+
+#[test]
 fn a_resize_in_flight_applies_to_the_screen_that_returns() {
     let (mut state, shown) = question("abcdef");
     state
@@ -557,4 +662,23 @@ fn a_late_enter_repeats_the_notice() {
         assert!(state.dismiss(&mut out).unwrap());
         assert_eq!(state.field.text.text(), "x");
     }
+}
+
+#[test]
+fn enter_after_erasing_early_text_explains_how_to_answer() {
+    let (mut state, shown) = question("");
+    let mut out = Vec::new();
+    let at = shown + Duration::from_millis(100);
+    press(&mut state, KeyCode::Char('n'), at, &mut out);
+    press(&mut state, KeyCode::Backspace, at + ANSWER_DELAY, &mut out);
+    assert!(state.hint_deadline().is_none());
+    out.clear();
+    let enter = shown + Duration::from_secs(5);
+    assert!(press(&mut state, KeyCode::Enter, enter, &mut out).is_none());
+    let notice = String::from_utf8(out).unwrap();
+    assert!(notice.contains("около двух секунд"));
+    assert!(!notice.contains("черновике"));
+    assert!(notice.ends_with("Pick? "));
+    assert!(state.hint_deadline().is_none());
+    finish_draft(state, enter + Duration::from_millis(1499), "y", "y");
 }
