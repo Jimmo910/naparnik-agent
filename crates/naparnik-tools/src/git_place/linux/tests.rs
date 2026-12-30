@@ -409,9 +409,11 @@ mod layouts {
         let via_root = Path::new(&up).join(from_root);
         symlink(&via_root, home.join("directory")).unwrap();
         let relative = Path::new("..").join(via_root);
+        let process = Path::new("/proc/self/root").join(from_root);
         for (name, target, reaches_root) in [
             ("relative", relative.as_path(), true),
             ("chain", Path::new("../directory"), true),
+            ("process", process.as_path(), true),
             ("near", Path::new("../../srv/repo.git"), false),
             ("absolute", store.as_path(), false),
         ] {

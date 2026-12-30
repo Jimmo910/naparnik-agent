@@ -202,7 +202,7 @@ pub(super) fn check_git_link(top: &Path, link: &Path) -> Result<(), SettingsErro
             }
             continue;
         };
-        let next = way.at.join(name);
+        let next = way.next(&name).ok_or_else(unknown)?;
         if next.symlink_metadata().map_err(|_| unknown())?.is_symlink() {
             way.follow(&next).ok_or_else(unknown)?;
         } else {
