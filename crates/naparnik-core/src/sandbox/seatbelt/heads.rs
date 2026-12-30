@@ -11,7 +11,8 @@
 //! - it and every directory above it up to its write root cannot be renamed or removed (a
 //!   `literal` rule on a directory: its contents stay writable).
 //!
-//! The walk covers [`SandboxPolicy::git_roots`].
+//! The walk covers [`SandboxPolicy::git_roots`]. Separate Git directories in
+//! write roots get the same rules, including a worktree's common directory.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -35,7 +36,7 @@ pub struct HeadDirs {
 }
 
 impl HeadDirs {
-    /// The directories with a `HEAD` under the git roots of `policy` (none without git roots).
+    /// The directories with a `HEAD` and the separate Git directories of `policy`.
     pub fn get(&self, policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
         if policy.git_roots.is_empty() {
             return Ok(Vec::new());
@@ -45,13 +46,14 @@ impl HeadDirs {
             *uses_left -= 1;
             return result.clone();
         }
-        let result = git::head_dirs_with(
+        let result = git::profile_dirs(
             &policy.git_roots,
             ScanLimits::default(),
             policy.directory_probe,
+            Some(policy),
         );
         *state = match &result {
-            Err(SandboxError::ScanDirectory(_)) => None,
+            Err(error) if error.retry_scan() => None,
             _ => Some((result.clone(), SCAN_REUSES)),
         };
         result
@@ -129,6 +131,130 @@ pub fn rules(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::sandbox::seatbelt::{profile_arguments, profile_with};
+
+    #[test]
+    fn git_links_have_the_same_targets_above_and_inside_a_checkout() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let temp = fs::canonicalize(tmp.path()).unwrap();
+        let main = temp.join("main");
+        let sub = main.join("src");
+        let entry = main.join(".git");
+        let store = temp.join("store");
+        let pointer = temp.join("other/files/pointer");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        fs::write(&pointer, "gitdir: ../store\n").unwrap();
+        let check = |expected: &[PathBuf]| {
+            for root in [&main, &sub] {
+                let policy = SandboxPolicy {
+                    temp_dir: temp.clone(),
+                    write_roots: vec![temp.clone()],
+                    git_roots: vec![root.clone()],
+                    ..SandboxPolicy::default()
+                };
+                assert_eq!(HeadDirs::default().get(&policy).unwrap(), expected);
+            }
+        };
+        symlink(&store, &entry).unwrap();
+        check(&[]);
+        fs::create_dir(&store).unwrap();
+        check(std::slice::from_ref(&store));
+        fs::rename(&entry, temp.join("saved")).unwrap();
+        symlink(&pointer, &entry).unwrap();
+        check(std::slice::from_ref(&store));
+    }
+
+    #[test]
+    fn submodules_and_inner_worktrees_share_the_name_rules() {
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let policy = SandboxPolicy {
+            project_root: root.clone(),
+            git_roots: vec![root.clone()],
+            write_roots: vec![root.clone()],
+            ..SandboxPolicy::default()
+        };
+        let size = || {
+            let dirs = HeadDirs::default().get(&policy).unwrap();
+            let profile = profile_with(&policy, &dirs).unwrap();
+            let rules = profile.text.matches("(deny ").count();
+            let args = profile_arguments("sandbox-exec", profile, &[]);
+            let bytes = args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+            (dirs.len(), rules, args.len(), bytes)
+        };
+        let baseline = size();
+        assert_eq!(baseline.0, 0);
+        let checkout = |name: &str, dir: &str| {
+            let tree = root.join(name);
+            fs::create_dir(&tree).unwrap();
+            fs::create_dir_all(root.join(".git").join(dir)).unwrap();
+            fs::write(tree.join(".git"), format!("gitdir: ../.git/{dir}\n")).unwrap();
+        };
+        for i in 0..1_500 {
+            checkout(&format!("sub{i}"), &format!("modules/sub{i}"));
+        }
+        checkout("copy", "worktrees/topic");
+        fs::write(root.join(".git/worktrees/topic/commondir"), "../..\n").unwrap();
+        assert_eq!(size(), baseline);
+
+        checkout("other", "store");
+        let dirs = HeadDirs::default().get(&policy).unwrap();
+        assert_eq!(dirs, [root.join(".git/store")]);
+    }
+
+    #[test]
+    fn a_common_directory_in_the_write_roots_gets_git_rules() {
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let project = base.join("project");
+        let temp = base.join("tmp");
+        let shared = temp.join("shared");
+        let own = shared.join("worktrees/topic");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            project.join(".git"),
+            "gitdir: ../tmp/shared/worktrees/topic\n",
+        )
+        .unwrap();
+        let mut policy = SandboxPolicy {
+            git_roots: vec![project.clone()],
+            write_roots: vec![project],
+            ..SandboxPolicy::default()
+        };
+        let cache = HeadDirs::default();
+        assert!(cache.get(&policy).unwrap().is_empty());
+        policy.write_roots.push(temp);
+        cache.invalidate();
+        let dirs = cache.get(&policy).unwrap();
+        assert!(dirs.contains(&shared));
+        let limits = ScanLimits {
+            max_found: 0,
+            ..ScanLimits::default()
+        };
+        assert_eq!(
+            git::profile_dirs(&policy.git_roots, limits, None, Some(&policy)).unwrap(),
+            dirs
+        );
+        let mut params = Vec::new();
+        rules(&policy, &dirs, &mut params).unwrap();
+        let closed = |key: &str, path: &Path| {
+            params
+                .iter()
+                .any(|(k, v)| k.starts_with(key) && Path::new(v) == path)
+        };
+        assert!(closed(PARAM_HEAD_DENY, &shared.join("config")));
+        assert!(closed(PARAM_HEAD_KEEP, &shared));
+    }
 
     /// The rules of two fixtures: their git entries denied (with `info` on the way), each
     /// fixture and the directories above it up to the write root kept, once each.

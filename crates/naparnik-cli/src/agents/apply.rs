@@ -222,7 +222,7 @@ async fn put(
     patch: &[u8],
 ) -> Result<(), Error> {
     // Never cancelled.
-    let (closed, cancel) = (store.closed(), Default::default());
+    let (closed, cancel) = (store.closed().await?, Default::default());
     worktree::check_apply(root, top, patch, &closed, &cancel).await?;
     let applied = worktree::apply(root, top, patch, &closed, &cancel).await;
     if matches!(applied, Ok(()) | Err(Error::Unverified(_))) {
