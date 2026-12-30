@@ -288,7 +288,9 @@ impl Repl {
         agent: Option<AgentQuestion>,
     ) -> anyhow::Result<Answered> {
         self.renderer.close_line()?;
-        eprintln!("{}", self.term.lines.question(question));
+        self.term
+            .lines
+            .notice(&self.term.lines.question(question))?;
         let prompt = approval_prompt(kind, always);
         self.keep_typeahead()?;
         // Set again with every prompt, so that of lines pasted together no later one answers.
@@ -305,8 +307,8 @@ impl Repl {
             match self.term.reply(&line, decision, after) {
                 Reply::Answer(decision) => break decision,
                 Reply::Message => self.typed_in_turn(&line)?,
-                Reply::TooSoon => eprintln!("{}", text::ANSWER_TOO_SOON),
-                Reply::EndOfPaste => eprintln!("{}", text::ANSWER_AFTER_TEXT),
+                Reply::TooSoon => self.term.lines.notice(text::ANSWER_TOO_SOON)?,
+                Reply::EndOfPaste => self.term.lines.notice(text::ANSWER_AFTER_TEXT)?,
                 Reply::Again => {}
             }
             asked = now();
@@ -340,12 +342,12 @@ impl Terminal {
     /// A line of free text that answers a question; `/research` is not one.
     async fn read_comment(&mut self, prompt: &str) -> std::io::Result<Read> {
         loop {
-            let read = self.read_until(prompt, None).await?;
+            let read = self.read_until(prompt, None, true).await?;
             if !matches!(&read, Read::Line(line) if matches!(naparnik_core::slash::parse(line), Some(naparnik_core::slash::Command::Research(_))))
             {
                 return Ok(read);
             }
-            eprintln!("{}", text::RESEARCH_MODAL);
+            self.lines.notice(text::RESEARCH_MODAL)?;
         }
     }
 }

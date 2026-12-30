@@ -60,9 +60,8 @@ fn answer(user_file: &Path, arg: &str) -> String {
     }
 }
 
-/// Prints [`answer`].
-pub(super) fn print(ctx: &Context, arg: &str) {
-    println!("{}", sanitize(&answer(&ctx.config.user_file.path, arg)));
+pub(super) fn report(ctx: &Context, arg: &str) -> String {
+    sanitize(&answer(&ctx.config.user_file.path, arg)).into_owned()
 }
 
 #[cfg(test)]

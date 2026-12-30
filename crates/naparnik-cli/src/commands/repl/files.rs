@@ -10,7 +10,7 @@ use naparnik_core::session::new_session_id;
 use naparnik_core::slash::{Command, FileCommand, Input, files, parse_input_with, parse_with};
 use tokio::sync::Mutex;
 
-use super::{Read, Repl, Terminal};
+use super::{Read, Repl, Terminal, typed::Output};
 use crate::attachments::{Progress, client_with_consent, text};
 use crate::cli::AttachmentsCommand;
 use crate::context::Context;
@@ -25,7 +25,11 @@ pub(in crate::commands) async fn attachments(
         AttachmentsCommand::Status => {
             let status = consent.status()?;
             if let Some(error) = status.unavailable {
-                eprintln!("{} {error}", text::UPLOAD_UNAVAILABLE);
+                writeln!(
+                    Output::plain(io::stderr()),
+                    "{} {error}",
+                    text::UPLOAD_UNAVAILABLE
+                )?;
             }
             if status.saved {
                 text::GRANTED
@@ -52,14 +56,15 @@ pub(in crate::commands) async fn attachments(
             };
             term.lines.check()?;
             if !allowed {
-                eprintln!("{}", text::UNCHANGED);
+                term.lines.notice(text::UNCHANGED)?;
                 return Ok(EXIT_ERROR);
             }
             question.answer(Choice::Allow)?;
-            text::GRANTED
+            term.lines.say(text::GRANTED)?;
+            return Ok(EXIT_OK);
         }
     };
-    println!("{message}");
+    writeln!(Output::plain(io::stdout()), "{message}")?;
     Ok(EXIT_OK)
 }
 
@@ -89,7 +94,7 @@ impl<'a> FilePrompts<'a> {
                 None
             }
             Read::Interrupted | Read::Due => {
-                println!();
+                self.status = self.term.lines.say("");
                 None
             }
         }
@@ -117,9 +122,9 @@ impl<'a> FilePrompts<'a> {
     async fn ask_code(&mut self, question: &str, read: bool, buffered: bool) -> io::Result<bool> {
         if !self.interactive {
             if !read {
-                writeln!(io::stdout(), "{question}")?;
+                self.term.lines.say(question)?;
             }
-            eprintln!("{}", text::TERMINAL);
+            self.term.lines.notice(text::TERMINAL)?;
             return Ok(false);
         }
         let id = new_session_id();
@@ -180,7 +185,7 @@ impl PathOffer {
             (Self::File(_), Some(answer)) if answer == code => {
                 PathAnswer::Attach(FileCommand::attach(input))
             }
-            (Self::TextOnly(_), Some(answer)) if !answer.is_empty() && answer != "\x1b" => {
+            (Self::TextOnly(_), Some(answer)) if !answer.trim().is_empty() && answer != "\x1b" => {
                 PathAnswer::Retry
             }
             _ => PathAnswer::Cancel,
@@ -218,13 +223,13 @@ impl Repl {
 
     pub(super) async fn file_command(&mut self, mut command: FileCommand) -> io::Result<()> {
         if self.ctx.child_command && crate::attachments::selects_file(&command) {
-            eprintln!("{}", text::CHILD_COMMAND);
+            self.term.lines.notice(text::CHILD_COMMAND)?;
             return Ok(());
         }
         let mut prompts = FilePrompts::new(&mut self.term, &mut self.eof);
         if command == FileCommand::Pick {
             let prompt = format!("{} > ", files::text::ASK_PATH);
-            let read = prompts.term.read_until(&prompt, None).await?;
+            let read = prompts.term.read_until(&prompt, None, true).await?;
             let Some(path) = prompts.line(read) else {
                 return Ok(());
             };
@@ -242,7 +247,8 @@ impl Repl {
             if let Some(body) = question
                 && !prompts.choice(&body, true).await?
             {
-                println!("{}", self.session.uploads.lock().await.summary());
+                let summary = self.session.uploads.lock().await.summary();
+                self.term.lines.say(&summary)?;
                 return Ok(());
             }
         }
@@ -264,12 +270,12 @@ impl Repl {
         prompts.into_inner().status?;
         let applied = result.is_ok();
         match result {
-            Ok(Some(report)) => println!("{report}"),
+            Ok(Some(report)) => writeln!(self.term.lines.output(io::stdout()), "{report}")?,
             Ok(None) => {}
-            Err(error) => eprintln!("{error}"),
+            Err(error) => writeln!(self.term.lines.output(io::stderr()), "{error}")?,
         }
         if !list {
-            println!("{}", uploads.summary());
+            self.term.lines.say(&uploads.summary())?;
         }
         Ok(applied)
     }
@@ -277,7 +283,7 @@ impl Repl {
     /// Only an input from the main prompt takes the current draft, never loop
     /// tasks, queued messages or a slash command's expansion.
     pub(super) async fn file_input(&mut self, input: &str) -> anyhow::Result<bool> {
-        if self.offer_path(input).await? || self.path_hint(input) {
+        if self.offer_path(input).await? || self.path_hint(input)? {
             return Ok(true);
         }
         let command =
@@ -304,7 +310,11 @@ impl Repl {
             return Ok(false);
         };
         let check = crate::attachments::path::inspect(path);
-        let Some(offer) = check_line_path(path, check, |line| eprintln!("{line}")).await else {
+        let mut status = Ok(());
+        let offer =
+            check_line_path(path, check, |line| status = self.term.lines.notice(line)).await;
+        status?;
+        let Some(offer) = offer else {
             return Ok(false);
         };
         self.choose_path(input, &offer).await?;
@@ -320,15 +330,17 @@ impl Repl {
             let read = prompts.term.ask(&prompt).await?;
             match offer.answer(input, prompts.line(read).as_deref(), code) {
                 PathAnswer::Text(message) => return self.send_message(message).await,
-                PathAnswer::Retry => eprintln!("{}", text::PATH_ANSWER_RETRY),
+                PathAnswer::Retry => self.term.lines.notice(text::PATH_ANSWER_RETRY)?,
                 PathAnswer::Attach(file) => {
                     if self.apply_file_command(file).await? || self.eof {
                         return Ok(());
                     }
                 }
                 PathAnswer::Cancel => {
-                    println!("{}", naparnik_core::display::sanitize(input));
-                    println!("{}", self.session.uploads.lock().await.summary());
+                    let mut out = self.term.lines.output(io::stdout());
+                    writeln!(out, "{}", naparnik_core::display::sanitize(input))?;
+                    let summary = self.session.uploads.lock().await.summary();
+                    writeln!(out, "{summary}")?;
                     return Ok(());
                 }
             }
@@ -357,35 +369,36 @@ impl Repl {
                 if let Ok(draft) = prepared {
                     uploads.defer(draft);
                 }
-                show_saved_draft(text::CANCELLED, &uploads.summary());
+                show_saved_draft(&self.term, text::CANCELLED, &uploads.summary())?;
                 return Ok(());
             }
         }
         let sender = self.session.handle.attachment_sender();
         let result = prepared.and_then(|draft| uploads.send(&sender, draft, None));
         if let Err(error) = result {
-            show_saved_draft(&error, &uploads.summary());
+            show_saved_draft(&self.term, &error, &uploads.summary())?;
             return Ok(());
         }
         drop(uploads);
         self.wait_for_answer().await
     }
 
-    pub(super) fn file_in_turn(&mut self, input: &str) -> bool {
-        if self.path_hint(input) {
-            return true;
+    pub(super) fn file_in_turn(&mut self, input: &str) -> io::Result<bool> {
+        if self.path_hint(input)? {
+            return Ok(true);
         }
         if input == "\x1b" {
             if self.session.handle.sending_attachments() {
                 let _ = self.send(Op::Interrupt);
             }
-            return true;
+            return Ok(true);
         }
         let command =
             parse_with(input, &self.session.workmate).filter(|_| !self.path_sentence(input));
         if matches!(command, Some(Command::Files(_))) {
-            eprintln!("{}", files::text::BUSY);
-            return true;
+            self.renderer.close_line()?;
+            self.term.lines.notice(files::text::BUSY)?;
+            return Ok(true);
         }
         if command.is_none()
             && !input.starts_with('!')
@@ -393,19 +406,21 @@ impl Repl {
             && !uploads.is_empty()
         {
             uploads.keep_question(input);
-            eprintln!("{}", files::text::BUSY);
-            println!("{}", uploads.summary());
-            return true;
+            self.renderer.close_line()?;
+            self.term.lines.notice(files::text::BUSY)?;
+            self.term.lines.say(&uploads.summary())?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    fn path_hint(&self, input: &str) -> bool {
+    fn path_hint(&mut self, input: &str) -> io::Result<bool> {
         if self.path_sentence(input) || !files::bare_path(input, &self.session.workmate) {
-            return false;
+            return Ok(false);
         }
-        eprintln!("{}", files::text::PATH_HINT);
-        true
+        self.renderer.close_line()?;
+        self.term.lines.notice(files::text::PATH_HINT)?;
+        Ok(true)
     }
 
     pub(super) async fn file_event(
@@ -444,13 +459,14 @@ impl Repl {
     }
 }
 
-fn show_saved_draft(reason: &str, summary: &str) {
-    if reason == text::CANCELLED {
-        eprintln!("{}", text::UPLOAD_CANCELLED);
+fn show_saved_draft(term: &Terminal, reason: &str, summary: &str) -> io::Result<()> {
+    term.lines.notice(if reason == text::CANCELLED {
+        text::UPLOAD_CANCELLED
     } else {
-        eprintln!("{reason}");
-    }
-    println!("{}\n{summary}", files::text::DRAFT_SAVED);
+        reason
+    })?;
+    let mut out = term.lines.output(io::stdout());
+    writeln!(out, "{}\n{summary}", files::text::DRAFT_SAVED)
 }
 
 #[cfg(test)]
@@ -523,7 +539,7 @@ mod tests {
                 let prompt = choice.prompt("1234");
                 assert!(prompt.contains(reason) && prompt.contains("/attach"));
                 assert!(prompt.contains("/text") && !prompt.contains("1234"));
-                for answer in [None, Some(""), Some("\x1b")] {
+                for answer in [None, Some(""), Some("\x1b"), Some("  \t ")] {
                     assert!(matches!(
                         choice.answer(path, answer, "1234"),
                         PathAnswer::Cancel

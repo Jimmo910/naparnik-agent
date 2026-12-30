@@ -47,6 +47,11 @@ use std::process::ExitCode;
 /// How long the exit waits for blocking tasks still running after the command finished.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Startup notices outside the line editor.
+fn stderr_notice(message: &str) -> bool {
+    writeln!(std::io::stderr(), "{message}").is_ok()
+}
+
 fn main() -> ExitCode {
     // Session locks are OS locks: the OS releases them when the process ends, also by a panic
     // or a signal, so no panic hook is needed for them.
@@ -79,7 +84,7 @@ fn main() -> ExitCode {
     fds::close_inherited();
     cli.child_command = ancestry::child_command();
     if naparnik_tools::command::Activity::start().error().is_some() {
-        ancestry::report(&cli.marker_warning);
+        ancestry::report(&cli.marker_warning, stderr_notice);
     }
     cli.proxy = std::sync::Arc::new(proxy::choose(&cli));
     let renewals = cli.renewals.clone();

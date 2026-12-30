@@ -1,6 +1,6 @@
 //! `/new`, `/btw`, `/rename`, `/fork`, `/export` and `/copy` of the line dialogue.
 
-use std::io::IsTerminal as _;
+use std::io::{self, IsTerminal as _, Write};
 
 use naparnik_core::config::SystemEnv;
 use naparnik_core::loops::RunOutcome;
@@ -19,51 +19,54 @@ use crate::text;
 async fn wait_for_fork(
     interrupts: &mut Interrupts,
     copying: impl Future<Output = Result<journal_commands::Forked, String>>,
-    report: impl FnOnce(&str),
-) -> Option<journal_commands::Forked> {
-    match until_interrupt(interrupts, copying).await {
+    mut out: impl Write,
+    mut err: impl Write,
+) -> io::Result<Option<journal_commands::Forked>> {
+    match until_interrupt(interrupts, copying, &mut err).await? {
         Some(Ok(branch)) => {
-            report(&branch.note);
-            return Some(branch);
+            writeln!(out, "{}", branch.note)?;
+            return Ok(Some(branch));
         }
-        Some(Err(e)) => eprintln!("{}: {e}", text::ERROR),
-        None => report(text::REPL_FORK_INTERRUPTED),
+        Some(Err(e)) => writeln!(err, "{}: {e}", text::ERROR)?,
+        None => writeln!(out, "{}", text::REPL_FORK_INTERRUPTED)?,
     }
-    None
+    Ok(None)
 }
 
 impl Repl {
     pub(super) async fn session_command(&mut self, command: Command) -> anyhow::Result<()> {
         match command {
-            Command::Rename(title) if title.is_empty() => println!("{}", slash::RENAME_USAGE),
+            Command::Rename(title) if title.is_empty() => {
+                self.term.lines.say(slash::RENAME_USAGE)?
+            }
             Command::Rename(title) => {
                 self.send(Op::Rename { title })?;
                 self.wait(|e| matches!(e, Event::Notice { .. })).await?;
             }
             Command::Fork => self.fork().await?,
-            Command::Export(file) => self.export(&file).await,
+            Command::Export(file) => self.export(&file).await?,
             Command::Copy(Some(what)) => self.copy(what).await?,
-            Command::Copy(None) => println!("{}", slash::COPY_USAGE),
+            Command::Copy(None) => self.term.lines.say(slash::COPY_USAGE)?,
             _ => {}
         }
         Ok(())
     }
 
     pub(super) fn new_conversation(&mut self) -> anyhow::Result<()> {
-        self.stop_background();
-        self.stop_goal();
+        self.stop_background()?;
+        self.stop_goal()?;
         self.send(Op::NewConversation)?;
         self.conversation = None;
         super::signals::clear_context(&mut self.status);
         self.usage = None;
-        println!("{}", text::REPL_NEW);
+        self.term.lines.say(text::REPL_NEW)?;
         Ok(())
     }
 
     /// `/btw`: the engine answers it as a turn.
     pub(super) async fn btw(&mut self, question: String) -> anyhow::Result<()> {
         if question.is_empty() {
-            println!("{}", slash::BTW_USAGE);
+            self.term.lines.say(slash::BTW_USAGE)?;
             return Ok(());
         }
         self.send(Op::Btw { text: question })?;
@@ -75,13 +78,15 @@ impl Repl {
     async fn fork(&mut self) -> anyhow::Result<()> {
         let journal = self.session.journal();
         let forking = journal_commands::fork(&self.ctx.dirs.data, &journal);
-        let report = |line: &str| println!("{line}");
-        let copying = wait_for_fork(&mut self.term.interrupts, forking, report);
-        let Some(forked) = copying.await else {
+        let out = self.term.lines.output(io::stdout());
+        let mut err = self.term.lines.output(io::stderr());
+        let copying = wait_for_fork(&mut self.term.interrupts, forking, out, &mut err);
+        let Some(forked) = copying.await? else {
             return Ok(());
         };
         self.retention.protect(&forked.session_id);
-        let Some(locked) = open_for_switch(&mut self.term.interrupts, &forked.path).await else {
+        let Some(locked) = open_for_switch(&mut self.term.interrupts, &forked.path, err).await?
+        else {
             return Ok(());
         };
         // The branch goes on in the mode this session is in now.
@@ -92,7 +97,7 @@ impl Repl {
         switched
     }
 
-    async fn export(&mut self, file: &str) {
+    async fn export(&mut self, file: &str) -> io::Result<()> {
         let what = Export {
             file,
             cwd: &self.ctx.cwd,
@@ -100,8 +105,8 @@ impl Repl {
         };
         let guard = self.session.handle.policy.borrow().guard().clone();
         match journal_commands::export(&self.session.journal(), what, &guard).await {
-            Ok(line) => println!("{line}"),
-            Err(e) => eprintln!("{}: {e}", text::ERROR),
+            Ok(line) => self.term.lines.say(&line),
+            Err(e) => self.term.lines.error(e),
         }
     }
 
@@ -110,7 +115,7 @@ impl Repl {
         let (content, warning) = match journal_commands::copy_text(&journal, what).await {
             Ok(found) => found,
             Err(e) => {
-                println!("{e}");
+                self.term.lines.say(&e)?;
                 return Ok(());
             }
         };
@@ -120,7 +125,7 @@ impl Repl {
         if let Some(content) = sequence {
             naparnik_tui::terminal::terminal_copy(&content)?;
         }
-        println!("{line}");
+        self.term.lines.say(&line)?;
         Ok(())
     }
 }
@@ -155,14 +160,25 @@ mod tests {
             note: "saved branch".into(),
         };
         let ready = std::future::ready(Ok(branch));
-        let saved = wait_for_fork(&mut interrupts, ready, |s| notices.push(s.to_owned())).await;
+        let mut errors = Vec::new();
+        let saved = wait_for_fork(&mut interrupts, ready, &mut notices, &mut errors)
+            .await
+            .unwrap();
         assert!(saved.is_some());
-        assert_eq!(notices, ["saved branch"]);
+        assert_eq!(notices, b"saved branch\n");
+        assert!(errors.is_empty());
         keys.send(()).unwrap();
         let pending = std::future::pending();
-        let stopped = wait_for_fork(&mut interrupts, pending, |s| notices.push(s.to_owned())).await;
+        let stopped = wait_for_fork(&mut interrupts, pending, &mut notices, &mut errors)
+            .await
+            .unwrap();
         assert!(stopped.is_none());
-        assert!(notices[1].contains("/resume"));
+        assert!(String::from_utf8(notices).unwrap().contains("/resume"));
+        assert!(
+            String::from_utf8(errors)
+                .unwrap()
+                .contains(text::INTERRUPTED)
+        );
     }
 
     #[test]

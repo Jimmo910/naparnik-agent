@@ -14,7 +14,11 @@ const PRINTED_LINES: usize = 500;
 
 impl Repl {
     /// `path`: the value of `PATH`, where `git` is looked for. Ctrl+C stops git.
-    pub(super) async fn changes(&mut self, path: Option<&OsStr>, show: DiffShow) {
+    pub(super) async fn changes(
+        &mut self,
+        path: Option<&OsStr>,
+        show: DiffShow,
+    ) -> std::io::Result<()> {
         let of = diff::Project {
             path,
             cwd: &self.ctx.cwd,
@@ -34,15 +38,12 @@ impl Repl {
         let shown = tokio::select! {
             shown = shown => shown,
             // Dropping the future stops git, on Windows with all it has started.
-            () = self.term.interrupts.next() => {
-                println!();
-                return;
-            }
+            () = self.term.interrupts.next() => return self.term.lines.say(""),
         };
         match shown {
-            Ok(shown) => println!("{shown}"),
-            Err(Refused::NotGit) => println!("{}", text::REPL_DIFF_NOT_GIT),
-            Err(Refused::Error(message)) => eprintln!("{}: {message}", text::ERROR),
+            Ok(shown) => self.term.lines.say(&shown),
+            Err(Refused::NotGit) => self.term.lines.say(text::REPL_DIFF_NOT_GIT),
+            Err(Refused::Error(message)) => self.term.lines.error(message),
         }
     }
 }

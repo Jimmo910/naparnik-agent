@@ -4,7 +4,7 @@
 //! lines are read in order, by the questions too.
 
 use std::io::{self, Write as _};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use naparnik_core::config::PermissionMode;
 use naparnik_core::display::sanitize;
@@ -14,7 +14,6 @@ use naparnik_core::queue::{MessageQueue, Queued, join};
 use naparnik_core::slash::{AgentsCommand, Command, Input};
 use naparnik_tui::terminal::line::{self, Submission};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
 
 use super::{Read, Repl, Terminal, continue_line, now};
 use crate::status::StatusFacts;
@@ -51,9 +50,15 @@ pub(super) enum Typed {
     Due,
 }
 
-/// A renderer write ends the editor's use of the current row. The reader holds
-/// the other side of the prompt watch only while echoing a batch of keys.
-pub(super) struct Output<W>(W, Option<watch::Sender<line::Prompt>>);
+/// The two terminal streams share the editor. Redirected writes pass through.
+pub(super) struct Output<W>(W, Option<line::Prompt>);
+
+impl<W> Output<W> {
+    /// Startup and standalone commands run without an editor.
+    pub(super) fn plain(writer: W) -> Self {
+        Self(writer, None)
+    }
+}
 
 impl<W: io::Write> io::Write for Output<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -63,11 +68,14 @@ impl<W: io::Write> io::Write for Output<W> {
         let Some(prompt) = &self.1 else {
             return self.0.write(buf);
         };
-        let mut written = Ok(0);
-        prompt.send_modify(|state| {
-            written = state.write_output(&mut self.0, buf);
-        });
-        written
+        prompt.write_output(&mut self.0, buf)
+    }
+
+    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        if self.1.is_none() {
+            return self.0.write_fmt(args);
+        }
+        self.write_all(args.to_string().as_bytes())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -81,7 +89,7 @@ pub(super) type LineRenderer = crate::render::Renderer<Output<io::Stdout>, Outpu
 pub(super) struct Lines {
     rx: UnboundedReceiver<io::Result<Submission>>,
     /// Only a live terminal reader needs a prompt for redisplaying the draft.
-    prompt: Option<watch::Sender<line::Prompt>>,
+    prompt: Option<line::Prompt>,
     pasted: bool,
     failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
@@ -108,6 +116,13 @@ impl Lines {
         LineRenderer::new(self.output(io::stdout()), self.output(io::stderr()))
     }
 
+    pub(super) fn startup_notice(&self) -> crate::mcp::StartupNotice {
+        let Output(_, prompt) = self.output(io::stderr());
+        std::sync::Arc::new(move |message| {
+            writeln!(Output(io::stderr(), prompt.clone()), "{message}").is_ok()
+        })
+    }
+
     pub(super) fn new(rx: UnboundedReceiver<io::Result<Submission>>, drop_typeahead: bool) -> Self {
         Self {
             rx,
@@ -125,8 +140,8 @@ impl Lines {
         // On Windows check before the thread starts reading the pipe.
         let mut lines = Self::new(rx, io::stdin().is_terminal());
         if lines.drop_typeahead {
-            let (prompt, prompts) = watch::channel(line::Prompt::default());
-            Self::interactive(tx, interrupts, prompts)?;
+            let prompt = line::Prompt::terminal();
+            Self::interactive(tx, interrupts, prompt.clone())?;
             lines.prompt = Some(prompt);
         } else {
             std::thread::spawn(move || super::read_lines(io::stdin().lock(), &tx));
@@ -137,7 +152,7 @@ impl Lines {
     fn interactive(
         tx: UnboundedSender<io::Result<Submission>>,
         interrupts: &mut crate::signals::Interrupts,
-        prompts: watch::Receiver<line::Prompt>,
+        prompts: line::Prompt,
     ) -> io::Result<()> {
         let mode = line::Mode::start()?;
         // Keep the renderer's usual line endings where stty is available.
@@ -151,7 +166,7 @@ impl Lines {
             let result = runtime.block_on(async {
                 tokio::select! {
                     () = tx.closed() => Ok(()),
-                    result = line::read(&tx, &keys, prompts, suspend) => result,
+                    result = line::read(&tx, &keys, &prompts, suspend) => result,
                 }
             });
             // Restore signal handling before reporting the end of input or a read error.
@@ -163,20 +178,41 @@ impl Lines {
         Ok(())
     }
 
-    pub(super) fn set_prompt(&self, prompt: &str) {
-        if let Some(current) = &self.prompt {
-            current.send_replace(prompt.into());
-        }
+    fn dismiss_prompt(&self) -> io::Result<bool> {
+        self.prompt
+            .as_ref()
+            .map_or(Ok(false), line::Prompt::dismiss)
     }
 
-    pub(super) fn show_prompt(&self, prompt: &str) -> io::Result<()> {
+    fn show_prompt(&self, prompt: &str, question: bool) -> io::Result<()> {
         use std::io::IsTerminal as _;
 
         let prompt = line::question(prompt, self.drop_typeahead && io::stdout().is_terminal());
-        self.set_prompt(&prompt);
-        let mut stdout = io::stdout().lock();
+        if let Some(current) = &self.prompt {
+            return current.show(&prompt, question);
+        }
+        let mut stdout = self.output(io::stdout());
         stdout.write_all(prompt.as_bytes())?;
         stdout.flush()
+    }
+
+    pub(super) fn notice(&self, text: &str) -> io::Result<()> {
+        writeln!(self.output(io::stderr()), "{text}")
+    }
+
+    pub(super) fn error(&self, why: impl std::fmt::Display) -> io::Result<()> {
+        self.notice(&format!("{}: {why}", text::ERROR))
+    }
+
+    pub(super) fn say(&self, text: &str) -> io::Result<()> {
+        writeln!(self.output(io::stdout()), "{text}")
+    }
+
+    pub(super) fn print_not_sent(&self, queue: &MessageQueue) -> io::Result<()> {
+        if let Some(note) = not_sent(queue) {
+            self.notice(&note)?;
+        }
+        Ok(())
     }
 
     pub(super) fn question<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
@@ -208,6 +244,14 @@ impl Lines {
         self.drop_typeahead && !self.rx.is_empty()
     }
 
+    fn discard_typeahead(&mut self) -> io::Result<bool> {
+        let dropped = self.typeahead().len();
+        if dropped > 0 {
+            self.notice(&format!("{} {dropped}", text::TYPEAHEAD_DROPPED))?;
+        }
+        Ok(dropped > 0)
+    }
+
     /// Takes the lines that were read but not consumed yet: they were typed before the question
     /// was printed and meant for something else, so they must not answer it.
     /// The end of input is kept.
@@ -234,14 +278,36 @@ impl Lines {
 }
 
 impl Terminal {
+    /// A line or Ctrl+C that came before the deadline wins.
+    pub(super) async fn read_until(
+        &mut self,
+        prompt: &str,
+        due: Option<Instant>,
+        question: bool,
+    ) -> io::Result<Read> {
+        self.lines.show_prompt(prompt, question)?;
+        // Catch submissions between the earlier drain and opening the editor.
+        if question && self.lines.prompt.is_some() {
+            self.paste_open |= self.lines.discard_typeahead()?;
+        }
+        let read = tokio::select! {
+            biased;
+            line = self.lines.recv() => line.map_or(Read::Eof, Read::Line),
+            () = self.interrupts.next() => Read::Interrupted,
+            () = super::loops::sleep_until(due) => Read::Due,
+        };
+        self.paste_open |= self.lines.dismiss_prompt()?;
+        Ok(read)
+    }
+
     pub(super) async fn read_line(&mut self, prompt: &str) -> io::Result<Read> {
         loop {
-            let read = self.read_until(prompt, None).await?;
+            let read = self.read_until(prompt, None, true).await?;
             if !self.lines.pasted || !matches!(read, Read::Line(_)) {
                 return Ok(read);
             }
             self.paste_open = false;
-            eprintln!("{}", text::ANSWER_MANUALLY);
+            self.lines.notice(text::ANSWER_MANUALLY)?;
         }
     }
 
@@ -256,11 +322,7 @@ impl Terminal {
         prompt: &str,
         code: Option<&str>,
     ) -> io::Result<Read> {
-        let dropped = self.lines.typeahead().len();
-        if dropped > 0 {
-            eprintln!("{} {dropped}", text::TYPEAHEAD_DROPPED);
-            self.paste_open = true;
-        }
+        self.paste_open |= self.lines.discard_typeahead()?;
         loop {
             let asked = now();
             let read = self.read_line(prompt).await?;
@@ -268,7 +330,7 @@ impl Terminal {
                 return Ok(read);
             };
             match self.refusal_for(line, now().saturating_duration_since(asked), code) {
-                Some(why) => eprintln!("{why}"),
+                Some(why) => self.lines.notice(why)?,
                 None => return Ok(read),
             }
         }
@@ -369,7 +431,7 @@ impl Repl {
             return Ok(());
         }
         let input = std::mem::take(&mut self.term.typed);
-        if self.file_in_turn(&input) {
+        if self.file_in_turn(&input)? {
             return Ok(());
         }
         let entry = match self.parse_line(&input) {
@@ -387,7 +449,9 @@ impl Repl {
             }
         };
         self.renderer.close_line()?;
-        eprintln!("{} {}", text::QUEUED, first_line(entry.shown()));
+        self.term
+            .lines
+            .notice(&format!("{} {}", text::QUEUED, first_line(entry.shown())))?;
         self.session.handle.queue.push(entry);
         Ok(())
     }
@@ -414,11 +478,11 @@ impl Repl {
             _ => return Ok(false),
         };
         self.renderer.close_line()?;
-        println!("{answer}");
+        self.term.lines.say(&answer)?;
         Ok(true)
     }
 
-    fn mode_in_turn(&mut self, mode: Option<PermissionMode>) -> anyhow::Result<String> {
+    pub(super) fn mode_in_turn(&mut self, mode: Option<PermissionMode>) -> anyhow::Result<String> {
         let Some(mode) = mode else {
             return Ok(text::REPL_MODE_USAGE.to_owned());
         };
@@ -452,17 +516,20 @@ impl Repl {
             writeln!(out, "{} {}", text::QUEUE_SENT, first_line(text))?;
         }
         if matches!(event, Event::TurnInterrupted | Event::Error { .. }) {
-            print_not_sent(&self.session.handle.queue);
+            self.term.lines.print_not_sent(&self.session.handle.queue)?;
         }
-        self.own_turn_ended(&event);
+        self.own_turn_ended(&event)?;
         Ok(event)
     }
 
     /// The input that waited for the end of the turn, shown as if it were typed now.
-    pub(super) fn next_queued(&mut self) -> Option<Typed> {
-        let entry = self.session.handle.queue.take_next()?;
-        println!("{}{}", text::REPL_PROMPT, sanitize(entry.shown()));
-        Some(input_of(entry))
+    pub(super) fn next_queued(&mut self) -> io::Result<Option<Typed>> {
+        let Some(entry) = self.session.handle.queue.take_next() else {
+            return Ok(None);
+        };
+        let mut out = self.term.lines.output(io::stdout());
+        writeln!(out, "{}{}", text::REPL_PROMPT, sanitize(entry.shown()))?;
+        Ok(Some(input_of(entry)))
     }
 }
 
@@ -471,13 +538,6 @@ fn input_of(entry: Queued) -> Typed {
     match entry {
         Queued::Message(text) => Typed::Message(text),
         Queued::Command(text) => Typed::Input(text),
-    }
-}
-
-/// Empties `queue` and prints what was in it: the user sends it again or not.
-pub(super) fn print_not_sent(queue: &MessageQueue) {
-    if let Some(note) = not_sent(queue) {
-        eprintln!("{note}");
     }
 }
 
@@ -505,14 +565,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_rendered_text_invalidates_the_editing_row() -> io::Result<()> {
-        let (tx, mut rx) = watch::channel(line::Prompt::default());
-        let mut out = Output(Vec::new(), Some(tx));
+    fn startup_warnings_go_to_the_dialogue_writer() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = crate::context::Context::fixture(
+            &tmp.path().canonicalize()?,
+            "https://example.invalid",
+            "fake-key-repl",
+        )?;
+        ctx.config.warnings = vec!["first".into(), "last".into()];
+        let mut out = Output(Vec::new(), Some(line::Prompt::default()));
+        ctx.write_warnings(&mut out)?;
+        let label = text::WARNING;
+        assert_eq!(out.0, format!("{label}: first\n{label}: last\n").as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn flush_leaves_the_open_output_line_alone() -> io::Result<()> {
+        let mut out = Output(Vec::new(), Some(line::Prompt::default()));
         io::Write::flush(&mut out)?;
-        assert!(!rx.has_changed().unwrap());
+        assert!(out.0.is_empty());
         io::Write::write_all(&mut out, b"reply")?;
-        assert!(rx.borrow_and_update().has_changed());
+        io::Write::flush(&mut out)?;
         assert_eq!(out.0, b"reply");
+        io::Write::write_fmt(&mut out, format_args!(" {}\n", 2))?;
+        assert_eq!(out.0, b"reply 2\n");
         Ok(())
     }
 
@@ -577,8 +654,14 @@ mod tests {
             yolo: false,
         };
         let source = Source::New { journal: false };
-        let session = session::start(&ctx, setup, source, Mcp::Start).await?;
         let term = terminal(true);
+        let session = session::start(
+            &ctx,
+            setup,
+            source,
+            Mcp::StartLine(term.lines.startup_notice()),
+        )
+        .await?;
         Ok(Repl {
             trust: TrustCommand::new(&ctx),
             loops: loops::scheduler(&ctx, &session),
@@ -821,13 +904,13 @@ mod tests {
                 if interrupt {
                     assert_eq!(sent.try_recv()?, Op::Interrupt);
                     assert_eq!(outcome, Event::TurnInterrupted);
-                    assert!(repl.next_queued().is_none());
+                    assert!(repl.next_queued()?.is_none());
                     assert!(!repl.loops.has_goal());
                 } else {
                     assert_eq!(outcome, end);
                     assert!(repl.loops.has_goal());
                     assert_eq!(
-                        repl.next_queued().is_some(),
+                        repl.next_queued()?.is_some(),
                         matches!(end, Event::TurnCompleted { .. })
                     );
                 }
@@ -905,7 +988,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), repl.shell("!echo done")).await??;
         assert!(matches!(sent.try_recv()?, Op::UserCommand { .. }));
         assert_eq!(sent.try_recv()?, Op::Interrupt);
-        assert!(repl.next_queued().is_none());
+        assert!(repl.next_queued()?.is_none());
         assert!(!repl.interrupting);
         repl.session.handle.ops = engine;
         repl.session.close().await;

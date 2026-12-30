@@ -16,7 +16,6 @@ use naparnik_mcp::{
 };
 
 use crate::context::Context;
-use crate::errors::EXIT_OK;
 use crate::session;
 use crate::text as common;
 
@@ -36,6 +35,9 @@ pub(crate) use text::{LOGOUT_WAITING, logout_unconfirmed};
 
 /// The user is told after this time what the start of the servers waits for.
 const SLOW: Duration = Duration::from_secs(1);
+
+/// Where to display a complete notice until the session has its own events.
+pub(crate) type StartupNotice = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The servers that should run: those of the project file only in a trusted project.
 fn to_start(ctx: &Context) -> impl Iterator<Item = &McpServerConfig> {
@@ -100,18 +102,26 @@ impl StartingServers {
 /// (at most the longest `startup_timeout`). Servers of the project file start only in a trusted
 /// project.
 pub fn spawn(ctx: &Context) -> Starting<McpManager> {
-    Starting::of(start_of(ctx, false))
+    Starting::of(start_of(ctx, false, Arc::new(crate::stderr_notice)))
 }
 
 /// `exec` shares its manager like an interactive session but has no `/mcp` command.
 pub fn spawn_for_exec(ctx: &Context) -> Starting<Arc<McpManager>> {
-    let starting = start_of(ctx, false);
+    let starting = start_of(ctx, false, Arc::new(crate::stderr_notice));
     Starting::of(async move { Arc::new(starting.await) })
 }
 
 /// [`spawn`] for a session: the servers are also put into `reach` once they have started.
 pub fn spawn_into(ctx: &Context, reach: StartingServers) -> Starting<Arc<McpManager>> {
-    let starting = start_of(ctx, true);
+    spawn_with_notice(ctx, reach, Arc::new(crate::stderr_notice))
+}
+
+pub(crate) fn spawn_with_notice(
+    ctx: &Context,
+    reach: StartingServers,
+    notice: StartupNotice,
+) -> Starting<Arc<McpManager>> {
+    let starting = start_of(ctx, true, notice);
     Starting::of(async move {
         let servers = Arc::new(starting.await);
         reach.put(&servers);
@@ -120,7 +130,11 @@ pub fn spawn_into(ctx: &Context, reach: StartingServers) -> Starting<Arc<McpMana
 }
 
 /// The start [`spawn`] runs; the sandbox of the servers is probed here and now.
-fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager> + Send + use<> {
+fn start_of(
+    ctx: &Context,
+    interactive: bool,
+    notice: StartupNotice,
+) -> impl Future<Output = McpManager> + Send + use<> {
     let servers = ctx.config.settings.mcp_servers.clone();
     let sign_ins = ctx.dirs.mcp_auth_dir();
     // Its probe starts a process: only for a server that asks for it.
@@ -131,7 +145,7 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
     };
     let waited_for = Arc::clone(&sandbox);
     let options = start_options(ctx, sandbox);
-    let mark = marker(ctx);
+    let mark = marker(ctx, Arc::clone(&notice));
     async move {
         let start = async {
             let mut manager =
@@ -143,14 +157,12 @@ fn start_of(ctx: &Context, interactive: bool) -> impl Future<Output = McpManager
             }
             manager
         };
-        // On a line of its own: the TUI has left the cursor behind [`starting_text`].
-        let say = || eprintln!("\n{}", text::MCP_WAITS_FOR_RIGHTS);
-        told_when_slow(start, &waited_for, SLOW, say).await
+        told_when_slow(start, &waited_for, SLOW, &*notice).await
     }
 }
 
-fn marker(ctx: &Context) -> impl Fn() -> Box<dyn Send + Sync> + use<> {
-    let report = marker_reporter(ctx);
+fn marker(ctx: &Context, notice: StartupNotice) -> impl Fn() -> Box<dyn Send + Sync> + use<> {
+    let report = marker_reporter(ctx, notice);
     move || {
         Box::new(naparnik_tools::command::Activity::with_report(
             report.clone(),
@@ -158,9 +170,9 @@ fn marker(ctx: &Context) -> impl Fn() -> Box<dyn Send + Sync> + use<> {
     }
 }
 
-fn marker_reporter(ctx: &Context) -> impl Fn() + Clone + use<> {
+fn marker_reporter(ctx: &Context, notice: StartupNotice) -> impl Fn() + Clone + use<> {
     let warning = Arc::clone(&ctx.marker_warning);
-    move || crate::ancestry::report(&warning)
+    move || crate::ancestry::report(&warning, &*notice)
 }
 
 fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions {
@@ -178,14 +190,14 @@ fn start_options(ctx: &Context, sandbox: Arc<CommandSandbox>) -> McpStartOptions
 }
 
 /// Waits for `start`; calls `say` once when `sandbox` is still handing out rights for it after `every`,
-/// or after a later multiple of that. No screen is up during the start of a session, and the engine that
-/// has events is made after it. Only the sandbox of Windows is ever at work so long
+/// or after a later multiple of that. The line editor may already be active.
+/// Only the sandbox of Windows is ever at work so long
 /// ([`CommandSandbox::busy_text`]).
 async fn told_when_slow<T>(
     start: impl Future<Output = T>,
     sandbox: &CommandSandbox,
     every: Duration,
-    say: impl FnOnce(),
+    say: impl FnOnce(&str) -> bool,
 ) -> T {
     let mut start = std::pin::pin!(start);
     // Nothing is at work before the first look at `start`.
@@ -196,7 +208,8 @@ async fn told_when_slow<T>(
             () = tokio::time::sleep(every) => {}
         }
     }
-    say();
+    // The TUI has left the cursor behind the startup text.
+    say(&format!("\n{}", text::MCP_WAITS_FOR_RIGHTS));
     start.await
 }
 
@@ -305,17 +318,6 @@ pub fn has_failures(servers: &[McpServerStatus]) -> bool {
     })
 }
 
-/// `naparnik mcp list`: starts the servers, prints their status, stops them. Always exit 0.
-pub async fn list(ctx: &Context) -> anyhow::Result<u8> {
-    let manager = spawn(ctx).await?;
-    for warning in manager.warnings() {
-        eprintln!("{}: {warning}", common::WARNING);
-    }
-    print!("{}", whole_text(&manager).await);
-    manager.shutdown().await;
-    Ok(EXIT_OK)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -328,10 +330,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_marker_warning_before_the_session_uses_the_startup_output_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::fixture(dir.path(), "https://example.org", "test-only").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let report = marker_reporter(&ctx, Arc::new(move |line| tx.send(line.to_owned()).is_ok()));
+        report();
+        report();
+        let warning = rx.try_recv().unwrap();
+        assert!(warning.starts_with(common::WARNING));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn a_server_restart_reports_to_the_current_session() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Context::fixture(dir.path(), "https://example.org", "test-only").unwrap();
-        let report = marker_reporter(&ctx);
+        let report = marker_reporter(&ctx, Arc::new(|_| panic!("unexpected startup warning")));
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         ctx.marker_warning.session(&tx);
         report();
@@ -446,7 +461,11 @@ mod tests {
             "started"
         };
         let mut said = false;
-        let done = told_when_slow(slow, &sandbox, Duration::ZERO, || said = true).await;
+        let done = told_when_slow(slow, &sandbox, Duration::ZERO, |_| {
+            said = true;
+            true
+        })
+        .await;
         assert_eq!((done, said), ("started", false));
 
         // Ends only when the user has been told.
@@ -455,10 +474,13 @@ mod tests {
             backend.0.store(true, Ordering::SeqCst);
             heard.await
         };
-        let say = || told.send("told").unwrap();
+        let say = |message: &str| told.send(message.to_owned()).is_ok();
         let start = told_when_slow(waiting, &sandbox, Duration::ZERO, say);
         let done = tokio::time::timeout(Duration::from_secs(20), start).await;
-        assert_eq!(done.unwrap(), Ok("told"));
+        assert_eq!(
+            done.unwrap().unwrap(),
+            format!("\n{}", text::MCP_WAITS_FOR_RIGHTS)
+        );
     }
 
     /// Only the user's own settings open the working directory of a server in the sandbox.

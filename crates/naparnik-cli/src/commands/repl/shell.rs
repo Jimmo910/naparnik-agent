@@ -12,7 +12,7 @@ impl Repl {
     pub(super) async fn shell(&mut self, input: &str) -> anyhow::Result<()> {
         let command = shell_command(input).unwrap_or_default();
         if command.is_empty() {
-            println!("{}", text::REPL_SHELL_EMPTY);
+            self.term.lines.say(text::REPL_SHELL_EMPTY)?;
             return Ok(());
         }
         self.send(Op::UserCommand {
@@ -25,7 +25,7 @@ impl Repl {
             for line in output_preview.lines() {
                 // As a terminal shows a progress bar: what follows the last `\r`.
                 let shown = line.rsplit('\r').next().unwrap_or_default();
-                println!("{}", sanitize(shown));
+                self.term.lines.say(&sanitize(shown))?;
             }
         }
         self.wait(|e| {
