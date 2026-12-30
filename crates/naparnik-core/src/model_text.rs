@@ -327,10 +327,10 @@ pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     )
 }
 
-/// The refusal when too many Git directories need individual rules.
+/// The refusal when too many directories with a file named `HEAD` need individual rules.
 pub(crate) fn sandbox_too_many_head_dirs(limit: usize) -> String {
     format!(
-        "more than {limit} directories with HEAD or separate Git directories need individual \
+        "more than {limit} directories with a HEAD file need individual \
          sandbox rules. Tell the user to open a smaller project"
     )
 }
@@ -361,6 +361,16 @@ pub(crate) fn sandbox_git_path_file(path: &std::path::Path) -> String {
          does not know which git directory to protect and no sandboxed command runs while it is \
          there. The user can replace it with a regular file holding one line, as git writes it",
         path.display()
+    )
+}
+
+/// The common directory named in a worktree's `commondir` is unavailable.
+pub(crate) fn sandbox_git_common_dir(file: &std::path::Path, dir: &std::path::Path) -> String {
+    format!(
+        "cannot open the common Git directory {}. Ask the user to check the path in {} \
+         and the directory permissions",
+        dir.display(),
+        file.display()
     )
 }
 

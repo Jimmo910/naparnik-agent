@@ -94,7 +94,7 @@ pub enum SandboxError {
     /// what the user can do).
     #[error("{}", text::sandbox_too_many_entries(*limit))]
     TooManyEntries { limit: usize },
-    /// More Git directories than Seatbelt can give individual rules to.
+    /// Too many directories with a file named `HEAD` for individual Seatbelt rules.
     #[error("{}", text::sandbox_too_many_head_dirs(*limit))]
     TooManyHeadDirs { limit: usize },
     /// The backend would need more mounts than it allows (bwrap: [`bwrap::MAX_MOUNTS`]).
@@ -112,6 +112,9 @@ pub enum SandboxError {
     /// which directory git takes from it is not known, so it cannot be protected.
     #[error("{}", git::text::path_file(.0))]
     GitPathFile(PathBuf),
+    /// The path read from `commondir` does not resolve to a directory.
+    #[error("{}", git::text::common_dir(file, dir))]
+    GitCommonDir { file: PathBuf, dir: PathBuf },
     /// A symlink inside a write root lies on the way to a path bwrap protects at its target only
     /// ([`SandboxPolicy::symlink_free`]: the program's own directories, the home's profiles and
     /// secrets); a command could replace the link.
@@ -157,7 +160,10 @@ impl SandboxError {
     fn retry_scan(&self) -> bool {
         matches!(
             self,
-            Self::ScanDirectory(_) | Self::GitPathFile(_) | Self::GitSymlink(_)
+            Self::ScanDirectory(_)
+                | Self::GitPathFile(_)
+                | Self::GitSymlink(_)
+                | Self::GitCommonDir { .. }
         )
     }
 
@@ -178,6 +184,7 @@ impl SandboxError {
             Self::ProtectedPathGone(path) => model_text::sandbox_protected_path_gone(path),
             Self::GitSymlink(path) => model_text::sandbox_git_symlink(path),
             Self::GitPathFile(path) => model_text::sandbox_git_path_file(path),
+            Self::GitCommonDir { file, dir } => model_text::sandbox_git_common_dir(file, dir),
             Self::ProtectedSymlink(path) => model_text::sandbox_protected_symlink(path),
             Self::PrivateTmp { dir, problem } => model_text::sandbox_private_tmp(dir, problem),
             Self::RootWriteRoot => model_text::SANDBOX_ROOT_WRITE_ROOT.to_owned(),

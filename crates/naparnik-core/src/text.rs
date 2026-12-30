@@ -489,12 +489,12 @@ pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     )
 }
 
-/// The refusal when too many Git directories need individual rules
+/// The refusal when too many directories with a file named `HEAD` need individual rules
 /// ([`crate::sandbox::SandboxError::TooManyHeadDirs`]).
 pub(crate) fn sandbox_too_many_head_dirs(limit: usize) -> String {
     format!(
-        "песочнице нужны отдельные правила больше чем для {limit} каталогов Git \
-         или папок с файлом HEAD. Запустите naparnik в каталоге поменьше"
+        "в проекте больше {limit} каталогов с файлом HEAD, для которых песочнице нужны отдельные \
+         правила. Запустите naparnik в каталоге поменьше"
     )
 }
 

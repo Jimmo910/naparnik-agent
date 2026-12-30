@@ -1678,15 +1678,22 @@ fn the_next_command_reads_a_repaired_git_path_file() {
     assert_eq!(scan(), Err(error.clone()));
     assert_eq!(wrap(), Err(error));
     fs::rename(&file, s.base.join("saved")).unwrap();
+    fs::write(&file, "../shared\n").unwrap();
+    let error = SandboxError::GitCommonDir {
+        file,
+        dir: s.project.join(".git/../shared"),
+    };
+    assert_eq!(scan(), Err(error.clone()));
+    assert_eq!(wrap(), Err(error));
     let shared = s.project.join("shared");
     fs::create_dir(&shared).unwrap();
-    fs::write(&file, "../shared\n").unwrap();
     assert!(scan().unwrap().git.contains(&shared));
     assert!(wrap().is_ok());
 }
 
 /// A worktree outside the write roots, its main repository in the temp directory: the common git
-/// directory is read-only. A `commondir` that cannot be read refuses no command.
+/// directory is read-only. An unreadable optional entry is skipped. A path read from
+/// `commondir` must name an existing directory.
 #[cfg(unix)]
 #[test]
 fn the_common_git_directory_of_a_worktree_outside_the_write_roots_is_read_only() {
@@ -1720,7 +1727,10 @@ fn the_common_git_directory_of_a_worktree_outside_the_write_roots_is_read_only()
     fs::write(&commondir, "../../shared\n").unwrap();
     assert_eq!(
         scan(),
-        Err(SandboxError::ScanDirectory(own.join("../../shared")))
+        Err(SandboxError::GitCommonDir {
+            file: commondir.clone(),
+            dir: own.join("../../shared"),
+        })
     );
     let shared = common.join("shared");
     fs::create_dir(&shared).unwrap();

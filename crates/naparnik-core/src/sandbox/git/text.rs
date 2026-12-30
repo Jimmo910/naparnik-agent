@@ -2,6 +2,15 @@
 
 use std::path::Path;
 
+/// The common directory named in a worktree's `commondir` is unavailable.
+pub(in crate::sandbox) fn common_dir(file: &Path, dir: &Path) -> String {
+    format!(
+        "не удалось открыть общий каталог Git {}. Проверьте путь в файле {} и права доступа к каталогу",
+        dir.display(),
+        file.display()
+    )
+}
+
 /// The refusal when a `.git` under the write roots is a symlink
 /// ([`crate::sandbox::SandboxError::GitSymlink`]).
 pub(in crate::sandbox) fn symlink(path: &Path) -> String {
