@@ -2,11 +2,13 @@
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
 use naparnik_api::{Budget, BudgetLimit};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::config::Dirs;
 use crate::session::create_private_dir;
@@ -54,50 +56,99 @@ fn rfc3339(at: &str) -> bool {
         && at.parse::<Timestamp>().is_ok()
 }
 
-/// Shared by the session's client and all its clones, including agents.
+/// All clients writing the same budget file during one run, including agents.
+#[derive(Debug, Default)]
+pub struct BudgetWrites {
+    issued: AtomicU64,
+    saved: Mutex<u64>,
+    pending: watch::Sender<usize>,
+}
+
+impl BudgetWrites {
+    /// Wait before runtime shutdown, which can cancel queued blocking tasks.
+    pub async fn wait(&self) {
+        let mut pending = self.pending.subscribe();
+        let _ = pending.wait_for(|count| *count == 0).await;
+    }
+}
+
+struct Pending {
+    writes: Arc<BudgetWrites>,
+    order: u64,
+    path: PathBuf,
+    line: Arc<[u8]>,
+}
+
+impl Pending {
+    fn save(self) {
+        // Only the workers wait for disk I/O. They can start in any order.
+        if let Ok(mut saved) = self.writes.saved.lock()
+            && *saved < self.order
+            && replace(&self.path, &self.line).is_ok()
+        {
+            *saved = self.order;
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.writes.pending.send_modify(|count| *count -= 1);
+    }
+}
+
+/// The output path and account label of one client.
 pub struct BudgetFile {
     path: PathBuf,
     account: String,
-    last: Arc<Mutex<Option<Timestamp>>>,
+    writes: Arc<BudgetWrites>,
 }
 
 impl BudgetFile {
     pub fn new(dirs: &Dirs, account: &str) -> Self {
+        Self::with_writes(dirs, account, Arc::default())
+    }
+
+    pub fn with_writes(dirs: &Dirs, account: &str, writes: Arc<BudgetWrites>) -> Self {
         Self {
             path: dirs.budget_file(),
             account: account.to_owned(),
-            last: Arc::default(),
+            writes,
         }
     }
 
-    /// Returns the complete JSON line. Disk work runs off the request path, within the
-    /// runtime's existing grace period on exit. A failed write leaves the old file alone.
+    /// Returns the complete JSON line. A failed write leaves the old file alone.
     pub fn record(&self, budget: &Budget) -> serde_json::Result<Arc<[u8]>> {
-        let now = Timestamp::now();
+        let write = self.prepare(budget, Timestamp::now)?;
+        let line = Arc::clone(&write.line);
+        tokio::task::spawn_blocking(move || write.save());
+        Ok(line)
+    }
+
+    fn prepare(
+        &self,
+        budget: &Budget,
+        clock: impl FnOnce() -> Timestamp,
+    ) -> serde_json::Result<Pending> {
+        // Wall time can repeat or move backwards. Order readings before serialization.
+        let order = self.writes.issued.fetch_add(1, Ordering::Relaxed) + 1;
         let mut bytes = serde_json::to_vec(&Reading {
             version: 1,
             account: &self.account,
-            fetched_at: now.to_string(),
+            fetched_at: clock().to_string(),
             limits: Limits {
                 sliding_5h: budget.limits.sliding_5h.as_ref().map(limit),
                 weekly: budget.limits.weekly.as_ref().map(limit),
             },
         })?;
         bytes.push(b'\n');
-        let line: Arc<[u8]> = bytes.into();
-        let contents = Arc::clone(&line);
-        let last = Arc::clone(&self.last);
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            // Workers can start out of order. Only workers wait on this lock.
-            if let Ok(mut previous) = last.lock()
-                && previous.is_none_or(|time| time <= now)
-                && replace(&path, &contents).is_ok()
-            {
-                *previous = Some(now);
-            }
-        });
-        Ok(line)
+        self.writes.pending.send_modify(|count| *count += 1);
+        Ok(Pending {
+            writes: Arc::clone(&self.writes),
+            order,
+            path: self.path.clone(),
+            line: bytes.into(),
+        })
     }
 }
 
@@ -108,6 +159,47 @@ fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     // directory's permissions, just as for journals. Drop cleans up after any error.
     let mut staged = tempfile::NamedTempFile::new_in(dir)?;
     staged.write_all(contents)?;
-    staged.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        staged.persist(path).map(drop).map_err(|e| e.error)
+    }
+    #[cfg(windows)]
+    {
+        persist(staged, path, || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        })
+    }
 }
+
+/// A reader can briefly prevent replacement on Windows. Keep the same staged file
+/// for each attempt and never remove the destination.
+#[cfg(windows)]
+fn persist(
+    mut staged: tempfile::NamedTempFile,
+    path: &Path,
+    mut pause: impl FnMut(),
+) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let busy = |error: &io::Error| {
+        matches!(
+            error.raw_os_error(),
+            Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)
+        )
+    };
+    for _ in 0..5 {
+        match staged.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if busy(&e.error) => {
+                staged = e.file;
+                pause();
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+    staged.persist(path).map(drop).map_err(|e| e.error)
+}
+
+#[cfg(test)]
+mod tests;

@@ -65,6 +65,10 @@ pub struct Cli {
     #[arg(skip)]
     pub renewals: naparnik_mcp::Renewals,
 
+    // Shared by every client that publishes readings to the data directory.
+    #[arg(skip)]
+    pub(crate) budget_writes: Arc<naparnik_core::budget_file::BudgetWrites>,
+
     // Present while this run holds its copy (`--worktree`), shared with each session.
     #[arg(skip)]
     pub(crate) copy_roots: Option<crate::copy::Roots>,
