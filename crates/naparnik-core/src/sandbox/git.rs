@@ -186,27 +186,24 @@ pub(super) fn profile_dirs(
     probe: Option<DirectoryProbe>,
     policy: Option<&SandboxPolicy>,
 ) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut heads = std::collections::BTreeSet::new();
     let mut found = std::collections::BTreeSet::new();
-    let mut keep = |dir: PathBuf| {
-        found.insert(dir);
-        if found.len() > limits.max_found {
-            return Err(SandboxError::TooManyHeadDirs {
-                limit: limits.max_found,
-            });
-        }
-        Ok(())
-    };
     walk(roots, limits, probe, |dir, entry, kind, git| {
         let name = entry.file_name();
         if !kind.is_dir() && name.eq_ignore_ascii_case(HEAD) {
-            keep(dir.to_path_buf())?;
+            heads.insert(dir.to_path_buf());
+            if heads.len() > limits.max_found {
+                return Err(SandboxError::TooManyHeadDirs {
+                    limit: limits.max_found,
+                });
+            }
         }
         if let Some(policy) = policy
             && (git || name.eq_ignore_ascii_case(GIT_DIR))
         {
             for path in git_paths(&entry.path())? {
                 if needs_rules(policy, &path) {
-                    keep(path)?;
+                    found.insert(path);
                 }
             }
         }
@@ -216,17 +213,40 @@ pub(super) fn profile_dirs(
         let linked = linked_dirs(&policy.linked_git)?;
         for path in parent_entries(policy)?.into_iter().chain(linked) {
             if needs_rules(policy, &path) {
-                keep(path)?;
+                found.insert(path);
             }
         }
     }
-    Ok(found.into_iter().collect())
+    heads.extend(found);
+    Ok(heads.into_iter().collect())
 }
 
 fn needs_rules(policy: &SandboxPolicy, path: &Path) -> bool {
-    !path.ends_with(GIT_DIR)
-        && policy.write_roots.iter().any(|root| path.starts_with(root))
+    policy.write_roots.iter().any(|root| path.starts_with(root))
+        && !covered_by_git_name(path)
         && path.is_dir()
+}
+
+/// Match the same whole path components as Seatbelt's case-insensitive Git rules.
+fn covered_by_git_name(path: &Path) -> bool {
+    let mut parts = path.iter();
+    while let Some(name) = parts.next() {
+        if !name.eq_ignore_ascii_case(GIT_DIR) {
+            continue;
+        }
+        if parts.as_path().as_os_str().is_empty() {
+            return true;
+        }
+        if GIT_WRITE_DENY.iter().any(|entry| {
+            let mut rest = parts.clone();
+            entry
+                .split('/')
+                .all(|part| rest.next().is_some_and(|s| s.eq_ignore_ascii_case(part)))
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Git entries above the roots in shared temporary storage. Check only the direct

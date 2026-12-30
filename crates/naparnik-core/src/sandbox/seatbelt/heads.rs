@@ -131,6 +131,47 @@ pub fn rules(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::sandbox::seatbelt::{profile_arguments, profile_with};
+
+    #[test]
+    fn submodules_and_inner_worktrees_share_the_name_rules() {
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let policy = SandboxPolicy {
+            project_root: root.clone(),
+            git_roots: vec![root.clone()],
+            write_roots: vec![root.clone()],
+            ..SandboxPolicy::default()
+        };
+        let size = || {
+            let dirs = HeadDirs::default().get(&policy).unwrap();
+            let profile = profile_with(&policy, &dirs).unwrap();
+            let rules = profile.text.matches("(deny ").count();
+            let args = profile_arguments("sandbox-exec", profile, &[]);
+            let bytes = args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+            (dirs.len(), rules, args.len(), bytes)
+        };
+        let baseline = size();
+        assert_eq!(baseline.0, 0);
+        let checkout = |name: &str, dir: &str| {
+            let tree = root.join(name);
+            fs::create_dir(&tree).unwrap();
+            fs::create_dir_all(root.join(".git").join(dir)).unwrap();
+            fs::write(tree.join(".git"), format!("gitdir: ../.git/{dir}\n")).unwrap();
+        };
+        for i in 0..1_500 {
+            checkout(&format!("sub{i}"), &format!("modules/sub{i}"));
+        }
+        checkout("copy", "worktrees/topic");
+        fs::write(root.join(".git/worktrees/topic/commondir"), "../..\n").unwrap();
+        assert_eq!(size(), baseline);
+
+        checkout("other", "store");
+        let dirs = HeadDirs::default().get(&policy).unwrap();
+        assert_eq!(dirs, [root.join(".git/store")]);
+    }
 
     #[test]
     fn a_common_directory_in_the_write_roots_gets_git_rules() {
@@ -161,6 +202,14 @@ mod tests {
         cache.invalidate();
         let dirs = cache.get(&policy).unwrap();
         assert!(dirs.contains(&shared));
+        let limits = ScanLimits {
+            max_found: 0,
+            ..ScanLimits::default()
+        };
+        assert_eq!(
+            git::profile_dirs(&policy.git_roots, limits, None, Some(&policy)).unwrap(),
+            dirs
+        );
         let mut params = Vec::new();
         rules(&policy, &dirs, &mut params).unwrap();
         let closed = |key: &str, path: &Path| {
