@@ -5,7 +5,7 @@ use naparnik_core::protocol::{ApprovalKind, Risk};
 use ratatui::text::{Line, Span};
 
 use super::{ApprovalPrompt, diff};
-use crate::app::lines::{truncate, wrap};
+use crate::app::lines::{truncate, wrap, wrap_all};
 use crate::text;
 use crate::theme::Theme;
 
@@ -91,6 +91,10 @@ impl ApprovalPrompt {
         if self.preview_kind == PreviewKind::AgentTask {
             return self.task_page(width, room, theme);
         }
+        // A command laid out at another width is not the lines that were read: read it again.
+        if self.scrolls() {
+            self.scroll.rewrap(width);
+        }
         let reason = self.reason_lines(width, theme);
         let mut head = self.scroll.within(
             self.scrolls(),
@@ -161,6 +165,25 @@ impl ApprovalPrompt {
             && let Some(keys) = tail.last_mut()
         {
             *keys = Line::from(Span::styled(text::TASK_APPROVAL_HINT, theme.warning()));
+        }
+    }
+
+    /// A key that would approve came before the end of the command was in sight: the line of keys
+    /// gives way to the hint to scroll and keeps its rows, so a hint never shows more of the
+    /// command than the keys did.
+    pub(super) fn approve_hint(&self, tail: &mut [Line<'static>], width: u16, theme: Theme) {
+        let rows = wrap_all(vec![Line::from(self.keys())], width).len();
+        let start = tail.len().saturating_sub(rows);
+        let hint = wrap_all(
+            vec![Line::from(Span::styled(
+                text::scroll_hint(width, false),
+                theme.warning(),
+            ))],
+            width,
+        );
+        let mut hint = hint.into_iter();
+        for slot in &mut tail[start..] {
+            *slot = hint.next().unwrap_or_default();
         }
     }
 }

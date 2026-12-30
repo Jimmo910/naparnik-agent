@@ -216,7 +216,7 @@ pub(crate) fn task_scroll(first: usize, last: usize, total: usize) -> String {
 /// Where the window of a command that does not fit is: "строки 1-10 из 40; PgDn/PgUp - ...".
 pub(crate) fn approval_scroll(first: usize, last: usize, total: usize) -> String {
     format!(
-        "строки {first}-{last} из {total}; PgDn/PgUp - прокрутка, ответ - когда вся команда \
+        "строки {first}-{last} из {total}; PgDn/PgUp - прокрутка, \"Да\" - когда вся команда \
          просмотрена"
     )
 }
@@ -256,7 +256,7 @@ pub(crate) fn scroll_hint(width: u16, agent_task: bool) -> &'static str {
         (false, _) => "PgDn до конца",
     }
 }
-/// Only an agent task can be declined before the last page.
+/// Only an agent task or a command without the sandbox can be declined before the last page.
 pub(crate) fn scroll_refused(width: u16, agent_task: bool) -> String {
     format!("{TEXT_REFUSED} · {}", scroll_hint(width, agent_task))
 }

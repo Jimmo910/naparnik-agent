@@ -149,17 +149,21 @@ impl ApprovalPrompt {
 
     /// A clipped dialog can only edit or close an open field, never answer. A key of a burst is
     /// text that no field takes: it is refused as a paste is, with the hint to scroll. A key that
-    /// would approve only gets the hint to scroll the command to its end.
+    /// would approve only gets the hint to scroll the command to its end. Only the question of a
+    /// command that runs without the sandbox scrolls, so only it says anything about the hint.
     pub(in crate::app) fn clipped_key(&mut self, key: KeyEvent, burst: bool) {
         self.pending = None;
         self.comment_pace.hint = Hint::Typing;
-        if burst {
-            self.refuse_text();
-        } else if self.comment.is_none() {
-            self.approve_refused.set(self.scrolls());
+        if self.scrolls() {
+            if burst {
+                self.refuse_text();
+            } else if self.approving_key(key) {
+                self.approve_refused.set(true);
+            }
         }
         match key.code {
-            KeyCode::Esc => self.comment = None,
+            // A separate Esc closes the field; the Esc of a paste must not throw the draft away.
+            KeyCode::Esc if !burst => self.comment = None,
             KeyCode::Backspace => {
                 if let Some(field) = &mut self.comment {
                     field.pop();
@@ -172,11 +176,38 @@ impl ApprovalPrompt {
     /// The key would refuse the question (a decision that allows nothing): an unread command may
     /// be refused, never approved, so such a key is taken while its end is not on screen.
     pub(in crate::app) fn refusal_key(&self, key: KeyEvent) -> bool {
-        if self.comment.is_some() {
+        if !self.scrolls() || self.comment.is_some() {
             return false;
         }
         let mut probe = self.clone();
         matches!(probe.key(key), Outcome::Decided(Decision::Deny { .. }))
+    }
+
+    /// The key would approve the question, or open the comment field: while the end of the command
+    /// is not on screen it gets the hint to scroll and approves nothing.
+    fn approving_key(&self, key: KeyEvent) -> bool {
+        if self.comment.is_some() {
+            return false;
+        }
+        if crate::input::answer_key(key).code == KeyCode::Tab {
+            return true;
+        }
+        let mut probe = self.clone();
+        matches!(
+            probe.key(key),
+            Outcome::Decided(decision) if !matches!(decision, Decision::Deny { .. })
+        )
+    }
+
+    /// A refusal of a command whose end is still to be scrolled to stands while the dialog is in
+    /// sight: only an approval waits for the whole command.
+    pub(in crate::app) fn refusal_stands(&self) -> bool {
+        self.scrolls()
+            && self.in_sight.get()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|(decision, ..)| matches!(decision, Decision::Deny { comment: None }))
     }
 
     /// A key of a burst (a paste typed by the terminal): it answers nothing; in the comment field

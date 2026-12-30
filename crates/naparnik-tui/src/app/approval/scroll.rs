@@ -21,6 +21,8 @@ pub(crate) struct Scroll {
     pub(super) window: Cell<(usize, usize, usize)>,
     /// Every line before this one has been drawn (the window grows it only from where it was).
     pub(super) seen: Cell<usize>,
+    /// The width the question was last laid out at.
+    pub(super) width: Cell<u16>,
 }
 
 impl Scroll {
@@ -123,6 +125,16 @@ impl Scroll {
         let (first, end, _) = self.window.get();
         if first <= self.seen.get() {
             self.seen.set(self.seen.get().max(end));
+        }
+    }
+
+    /// The question is laid out at another width: its lines are not the ones that were read, so
+    /// the reading starts again from the first line.
+    pub(super) fn rewrap(&self, width: u16) {
+        if self.width.get() != width {
+            self.width.set(width);
+            self.first.set(0);
+            self.seen.set(0);
         }
     }
 }

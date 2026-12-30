@@ -536,36 +536,205 @@ fn a_refusal_before_the_end_of_a_command_is_taken() {
     }
 }
 
-/// A clipped question with an open comment field only closes it on Esc: the field answers nothing
-/// and takes no text while the end of the command is out of sight.
+/// The marker under a command that does not fit: the first and the last line of its window.
+fn marker(shown: &str) -> String {
+    shown
+        .lines()
+        .find(|line| line.contains("строки "))
+        .expect("no scroll marker")
+        .to_owned()
+}
+
+/// A hint never shows more of the command than the line of keys did: it keeps the rows of the
+/// keys. A command laid out at another width is not the lines that were read, so its end is out
+/// of sight again.
 #[test]
-fn esc_in_a_clipped_question_only_closes_the_comment() {
-    let mut app = command(80, "echo first\necho last".into());
+fn a_hint_never_shows_more_of_a_command_than_the_keys_do() {
+    // 159 characters at 30 columns: the two-row legend leaves two rows of the command in sight.
+    let mut app = command(30, "x".repeat(159));
+    app.handle(AppInput::Resize(30, 22));
+    let first = screen(&app);
+    let before = marker(&first);
     let mut at = Instant::now();
-    let shown = screen(&app);
-    assert!(shown.contains("echo last"), "{shown}");
     app.handle(AppInput::Tick(at));
     at += ANSWER_DELAY + BURST_GAP;
+    let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(yes, at)).is_empty());
+    let hinted = screen(&app);
+    assert!(hinted.contains("PgDn до конца"), "{hinted}");
+    assert_eq!(marker(&hinted), before, "the hint changed what is in sight");
+    // The command is rewrapped wider: three rows, only the first of them in sight.
+    app.handle(AppInput::Resize(80, 18));
+    let wider = screen(&app);
+    assert!(wider.contains("строки 1-1 из 3"), "{wider}");
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    assert!(app.approval.is_some());
+}
+
+/// Reading a command to its end at one width counts only at that width: at another the lines are
+/// not the ones that were read.
+#[test]
+fn a_command_is_read_only_at_the_width_it_was_read() {
+    let mut app = command(30, "x".repeat(159));
+    app.handle(AppInput::Resize(30, 22));
+    let mut at = Instant::now();
+    for _ in 0..6 {
+        if app.approval.as_ref().unwrap().on_screen.get() {
+            break;
+        }
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    }
+    assert!(app.approval.as_ref().unwrap().on_screen.get());
+    app.handle(AppInput::Resize(40, 22));
+    screen(&app);
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    assert!(app.approval.is_some());
+}
+
+/// A refusal before the end of the command waits for the same delay as with the whole command in
+/// sight.
+#[test]
+fn a_refusal_before_the_end_of_a_command_waits_for_the_delay() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+    let at = Instant::now();
+    screen(&app);
+    app.handle(AppInput::Tick(at));
+    let early = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(early, at + BURST_GAP)).is_empty());
+    assert!(app.approval.as_ref().unwrap().pending.is_none());
+    let late = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(
+        app.handle(AppInput::Key(late, at + ANSWER_DELAY))
+            .is_empty()
+    );
+    assert!(app.approval.as_ref().unwrap().pending.is_some());
+    assert_eq!(
+        app.handle(AppInput::Tick(at + ANSWER_DELAY * 2)),
+        [answer(Decision::Deny { comment: None })]
+    );
+}
+
+/// A paste that begins with a refusal key refuses nothing: the keys that follow cancel it.
+#[test]
+fn a_burst_that_starts_with_a_refusal_key_decides_nothing() {
+    for code in [KeyCode::Char('n'), KeyCode::Esc] {
+        let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+        let mut at = Instant::now();
+        screen(&app);
+        app.handle(AppInput::Tick(at));
+        at += ANSWER_DELAY + BURST_GAP;
+        let first = KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(app.handle(AppInput::Key(first, at)).is_empty());
+        assert!(
+            app.approval.as_ref().unwrap().pending.is_some(),
+            "{code:?} was not taken"
+        );
+        for letter in ['x', 'y'] {
+            at += Duration::from_millis(1);
+            let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE);
+            assert!(app.handle(AppInput::Key(key, at)).is_empty());
+        }
+        assert!(app.approval.as_ref().unwrap().pending.is_none());
+        assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+        assert!(app.approval.is_some(), "{code:?} refused the command");
+    }
+}
+
+/// Tab, a digit and a letter of another layout approve nothing before the end of the command is in
+/// sight: each says to scroll the command to its end.
+#[test]
+fn approving_keys_before_the_end_of_a_command_show_the_hint() {
+    let codes = [KeyCode::Tab, KeyCode::Char('1'), KeyCode::Char('н')];
+    for code in codes {
+        let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+        let mut at = Instant::now();
+        assert!(!screen(&app).contains("TAIL"));
+        assert!(press(&mut app, &mut at, code).is_empty(), "{code:?}");
+        let shown = screen(&app);
+        assert!(
+            shown.contains("сначала долистайте команду до конца (PgDn)"),
+            "{code:?}: {shown}"
+        );
+        assert!(app.approval.as_ref().unwrap().comment.is_none(), "{code:?}");
+        assert!(app.approval.as_ref().unwrap().pending.is_none(), "{code:?}");
+        assert!(app.approval.is_some(), "{code:?}");
+    }
+    // Enter on a choice highlighted before the command was laid out narrower.
+    let mut app = command(80, "x".repeat(159));
+    let mut at = Instant::now();
+    assert!(press(&mut app, &mut at, KeyCode::Down).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().selected, Some(0));
+    app.handle(AppInput::Resize(30, 22));
+    screen(&app);
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    assert!(press(&mut app, &mut at, KeyCode::Enter).is_empty());
+    assert!(screen(&app).contains("PgDn до конца"));
+    assert!(app.approval.is_some());
+}
+
+/// The hint goes away once the end of the command is in sight, and the keys answer again.
+#[test]
+fn the_hint_to_scroll_goes_away_with_the_end_in_sight() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+    let mut at = Instant::now();
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    assert!(screen(&app).contains("сначала долистайте команду до конца (PgDn)"));
+    for _ in 0..40 {
+        if screen(&app).contains("TAIL") {
+            break;
+        }
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    }
+    let shown = screen(&app);
+    assert!(shown.contains("TAIL"), "{shown}");
+    assert!(!shown.contains("долистайте"), "{shown}");
+    assert!(shown.contains("Esc - нет"), "{shown}");
+    assert_eq!(
+        press(&mut app, &mut at, KeyCode::Char('y')),
+        [answer(Decision::Allow)]
+    );
+}
+
+/// A clipped question with an open comment field only closes it on a separate Esc: the field
+/// takes no text and answers nothing while the end of the command is out of sight, and the Esc of
+/// a paste keeps the draft.
+#[test]
+fn esc_in_a_clipped_question_only_closes_the_comment() {
+    let mut app = command(30, "x".repeat(159));
+    app.handle(AppInput::Resize(30, 22));
+    let mut at = Instant::now();
+    screen(&app);
+    app.handle(AppInput::Tick(at));
+    at += ANSWER_DELAY + BURST_GAP;
+    for _ in 0..6 {
+        if app.approval.as_ref().unwrap().on_screen.get() {
+            break;
+        }
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    }
     // The whole command is in sight: Tab opens the comment field.
+    assert!(app.approval.as_ref().unwrap().on_screen.get());
+    at += ANSWER_DELAY;
     let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
     assert!(app.handle(AppInput::Key(tab, at)).is_empty());
     assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
-    // The question is clipped now (as after a resize): a burst types nothing into the field.
-    app.approval.as_ref().unwrap().on_screen.set(false);
-    let up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
-    assert!(app.handle(AppInput::Key(up, at + ANSWER_DELAY)).is_empty());
+    // The command is laid out at another width, so its end is out of sight again.
+    app.handle(AppInput::Resize(40, 22));
+    screen(&app);
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    // A burst types nothing into the field and its Esc keeps the draft.
     let typed = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
-    let burst = at + ANSWER_DELAY + Duration::from_millis(1);
+    let burst = at + Duration::from_millis(1);
     assert!(app.handle(AppInput::Key(typed, burst)).is_empty());
     assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
-    // Esc closes the field and refuses nothing (the key after a burst is a burst itself).
-    let up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
-    assert!(
-        app.handle(AppInput::Key(up, burst + ANSWER_DELAY))
-            .is_empty()
-    );
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-    let late = burst + ANSWER_DELAY * 2;
+    let inside = burst + Duration::from_millis(1);
+    assert!(app.handle(AppInput::Key(esc, inside)).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+    // A separate Esc closes the field and refuses nothing.
+    let late = inside + ANSWER_DELAY;
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.handle(AppInput::Key(esc, late)).is_empty());
     assert!(app.approval.as_ref().unwrap().comment.is_none());
     assert!(app.approval.as_ref().unwrap().pending.is_none());

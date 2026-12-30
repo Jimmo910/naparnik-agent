@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use naparnik_core::protocol::{Decision, Event, Op};
+use naparnik_core::protocol::{Event, Op};
 
 use super::trust::Answer;
 use super::{
@@ -180,13 +180,9 @@ impl App {
         let Some(approval) = &mut self.approval else {
             return;
         };
-        // A hidden dialog cancels an answer that would approve it; a refusal stands, for the end
-        // of a command may still be to scroll to.
-        let refuses = approval
-            .pending
-            .as_ref()
-            .is_some_and(|(decision, ..)| matches!(decision, Decision::Deny { .. }));
-        let cancel = burst || (!approval.on_screen.get() && !refuses);
+        // A hidden dialog cancels an answer that would approve it; a refusal of a command whose
+        // end is still to be scrolled to stands while its dialog is in sight.
+        let cancel = burst || (!approval.on_screen.get() && !approval.refusal_stands());
         if let Some((decision, ..)) =
             take_answer(&mut approval.pending, now, cancel, |(_, code, at)| {
                 (*code, *at)

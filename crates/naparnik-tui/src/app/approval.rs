@@ -262,12 +262,17 @@ impl ApprovalPrompt {
         } else {
             whole && (self.asked.is_some() || self.scroll.complete())
         };
-        // What is in sight may be refused, so the dialog counts as seen while the frame shows it.
-        // An answer waits for the whole question, so its delay counts anew once it can be taken.
-        if !whole || (active && !self.on_screen.get()) {
+        // A command in sight may be refused before its end is read, so its dialog counts as seen
+        // while the frame shows it; an answer waits for the whole command, so its delay counts
+        // anew once it can be taken. Any other dialog keeps the clock of an answer alone.
+        if self.scrolls() {
+            if !whole || (active && !self.on_screen.get()) {
+                self.shown_at.set(None);
+            }
+        } else if !active {
             self.shown_at.set(None);
         }
-        self.in_sight.set(whole);
+        self.in_sight.set(whole && self.scrolls());
         self.on_screen.set(active);
         if active {
             self.approve_refused.set(false);
@@ -432,12 +437,6 @@ impl ApprovalPrompt {
                     theme.dim(),
                 )));
             }
-            None if self.approve_refused.get() && !self.scroll.last_line_in_sight() => {
-                // A key that would approve came before the end of the command was in sight: the
-                // line of keys gives way to the hint to scroll, as on an agent's task.
-                let hint = text::scroll_hint(width, false);
-                lines.push(Line::from(Span::styled(hint, theme.warning())));
-            }
             None => {
                 lines.push(Line::from(Span::styled(self.keys(), theme.dim())));
             }
@@ -446,6 +445,12 @@ impl ApprovalPrompt {
         let mut head = self.head(width, rows.saturating_sub(tail.len()), theme);
         if self.preview_kind == PreviewKind::AgentTask {
             self.task_hint(&mut tail, theme);
+        } else if self.approve_refused.get()
+            && !self.text_refused
+            && self.comment.is_none()
+            && !self.scroll.last_line_in_sight()
+        {
+            self.approve_hint(&mut tail, width, theme);
         }
         head.extend(tail);
         head
