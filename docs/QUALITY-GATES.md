@@ -93,6 +93,7 @@ git-guard и его тесты, тесты `scripts/sonar.sh`, сверка сп
 | j | `[changes]` | файлы `changes/` (описания для выпуска, раздел 8): имя `<раздел>-<короткое-имя>.md` с известным разделом, файл не пуст, каждая непустая строка - пункт списка или его продолжение, кавычки только прямые | нет |
 | - | `[unsafe]` | флаг `noUnsafe`: нет `unsafe` в рабочем коде (а `unsafe_code = "forbid"` в Cargo.toml держит и тесты: selfcheck проверяет `[lints] workspace = true`); флаг `unsafeFfi` вместо него - ровно у одного крейта, и над каждым блоком `unsafe` нужен комментарий `SAFETY:` (clippy на Linux код для Windows не видит) | нет |
 | - | `[noexec]` | флаг `noexec`: нет `Command::new`, `process::Command`, `CommandWrap` | убрать флаг |
+| - | `[line-output]` | В `commands/repl` и его подмодулях, `mcp.rs`, `ancestry.rs` и `session/shutdown.rs` сообщения идут через редактор. Проверка ищет макросы печати, `write!`, `writeln!` и вызовы методов записи прямо на `stdout()` и `stderr()`. Сами потоки нужны для проверки терминала и передачи редактору. | нет |
 | - | `[pure-ui]` | флаг `pure-ui:<каталог>`: в файлах каталога (у TUI это `src/app/`) нет `std::`/`tokio::` `fs`, `io`, `env`, `process`, `net`, `thread`, нет `tokio::`, чтения часов, печати; из crossterm - только типы `crossterm::event::...`; время приходит значением (`Instant` параметром) | нет: ввод-вывод уходит в хост |
 | - | `[allow]` | строка `scripts/allowlist.txt` разобрана; у счётных записей есть причина | - |
 

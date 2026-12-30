@@ -11,7 +11,7 @@ use crate::text;
 impl Repl {
     /// `/name args` of a `.workmate` command or skill.
     pub(super) async fn workmate(&mut self, call: &Invocation) -> anyhow::Result<()> {
-        if let Some(text) = self.workmate_message(call).await {
+        if let Some(text) = self.workmate_message(call).await? {
             self.send(Op::UserInput { text })?;
             self.wait(|e| {
                 matches!(
@@ -27,27 +27,36 @@ impl Repl {
     /// The message of `call`; its first line and the warnings are printed. An error (a missing
     /// skill variable, a server that does not answer) is printed and nothing is sent: `None`, as
     /// after Ctrl+C.
-    pub(super) async fn workmate_message(&mut self, call: &Invocation) -> Option<String> {
+    pub(super) async fn workmate_message(
+        &mut self,
+        call: &Invocation,
+    ) -> std::io::Result<Option<String>> {
         let tools = &self.session.handle.skill_tools;
         let message = crate::workmate::message(&self.session.workmate, tools, call);
         let message = tokio::select! {
             message = message => message,
             () = self.term.interrupts.next() => {
-                eprintln!("{}", text::INTERRUPTED);
-                return None;
+                self.term.lines.notice(text::INTERRUPTED)?;
+                return Ok(None);
             }
         };
         match message {
             Ok(message) => {
                 for warning in &message.warnings {
-                    eprintln!("{} {}", text::WORKMATE_WARNING, sanitize(warning));
+                    self.term.lines.notice(&format!(
+                        "{} {}",
+                        text::WORKMATE_WARNING,
+                        sanitize(warning)
+                    ))?;
                 }
-                println!("  {}", sanitize(&message.first_line));
-                Some(message.text)
+                self.term
+                    .lines
+                    .say(&format!("  {}", sanitize(&message.first_line)))?;
+                Ok(Some(message.text))
             }
             Err(e) => {
-                eprintln!("{}: {e}", text::ERROR);
-                None
+                self.term.lines.error(e)?;
+                Ok(None)
             }
         }
     }

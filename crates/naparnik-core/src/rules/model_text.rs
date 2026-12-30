@@ -60,6 +60,15 @@ pub(super) fn extent(path: &Path, remaining: usize) -> String {
     )
 }
 
+pub(super) fn linked(path: &Path, first: &Path) -> String {
+    format!(
+        "{PREAMBLE_INSTRUCTION_HEADER} {}\n[This file now shares the instructions of {}. \
+         Apply those instructions here in place of the previous ones.]",
+        path.display(),
+        first.display()
+    )
+}
+
 pub(super) fn already_read(path: &Path) -> String {
     format!(
         "[File unchanged. See the instructions already supplied for {}.]",

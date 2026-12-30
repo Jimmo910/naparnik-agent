@@ -479,6 +479,39 @@ async fn an_interrupted_edit_counts_a_changed_file_and_keeps_the_conflict() {
 }
 
 #[tokio::test]
+async fn an_interrupted_write_compares_the_file_without_a_backup() {
+    for (command, changed) in [("patch", 1), ("wait", 0)] {
+        let mut s = Session::with_fake(None, "write_file");
+        s.script.expect_create("conv-1");
+        let path = s.file("a.txt");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(naparnik_core::rewind::MAX_FILE_BYTES + 1)
+            .unwrap();
+        let calls = [("write_file", json!({"command": command}))];
+        batch(&mut s, &calls, ToolStatus::Rejected).await;
+        let offer = s.offer("batch");
+        assert_eq!(offer.point.changed, changed, "{command}");
+        assert_eq!(offer.plan.not_covered, [path]);
+        assert!(offer.plan.changes.is_empty() && offer.plan.conflicts.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_write_after_the_interrupt_snapshot_requires_consent() {
+    let mut s = Session::with_fake(None, "edit_file");
+    s.script.expect_create("conv-1");
+    std::fs::write(s.file("a.txt"), "original").unwrap();
+    let calls = [("edit_file", json!({"command": "wait"}))];
+    batch(&mut s, &calls, ToolStatus::Rejected).await;
+    std::fs::write(s.file("a.txt"), "later").unwrap();
+    let offer = s.offer("batch");
+    assert!(offer.plan.changes.is_empty());
+    assert_eq!(offer.plan.conflicts.len(), 1);
+    assert!(offer.asks(Choice::Files));
+}
+
+#[tokio::test]
 async fn rewind_tracks_the_files_written_by_an_interrupted_patch() {
     let mut s = Session::new();
     s.script.expect_create("conv-1");

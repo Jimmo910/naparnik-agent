@@ -210,13 +210,13 @@ fn questions_wrap_words_preserve_paragraphs_and_repeat_the_model_bar() {
 #[test]
 fn typing_during_a_turn_does_not_erase_the_response() {
     let mut d = Dialogue::default();
-    for c in ['a', 'b'] {
-        d.during_turn(KeyCode::Char(c));
-        assert_eq!(d.echo, [c as u8]);
-    }
+    d.during_turn(KeyCode::Char('a'));
+    assert_eq!(d.echo, b"\r\x1b[Ja");
+    d.during_turn(KeyCode::Char('b'));
+    assert_eq!(d.echo, b"b");
     d.during_turn(KeyCode::Char('界'));
     d.during_turn(KeyCode::Backspace);
-    assert_eq!(d.echo, b"\r\n\r\x1b[Jab");
+    assert_eq!(d.echo, b"\x08 \x08\x08 \x08");
     d.during_turn(KeyCode::Backspace);
     assert_eq!(d.echo, b"\x08 \x08");
     d.during_turn(KeyCode::Left);
@@ -225,40 +225,171 @@ fn typing_during_a_turn_does_not_erase_the_response() {
         d.during_turn(key);
         assert!(!d.echo.contains(&b'\n'));
     }
-    // A reply chunk has taken over this row. The next edit must leave it intact.
-    d.editor.screen.reset();
     d.during_turn(KeyCode::Backspace);
-    assert!(d.echo.starts_with(b"\r\n"));
+    assert_eq!(d.echo, b"\r\x1b[Ja\r");
     assert_eq!(d.editor.text.text(), "a");
 }
 
 #[test]
-fn a_reply_resumes_below_the_visible_draft_once() {
-    for (size, expected) in [
-        ((20, 5), "\r\n"),
-        ((4, 5), "\x1b[2B\r\n"),
-        ((4, 2), "\x1b[1B\r\n"),
-    ] {
+fn a_reply_resumes_above_the_visible_draft_and_keeps_the_cursor() {
+    for size in [(20, 5), (4, 5), (4, 2)] {
         let mut d = Dialogue::default();
         d.editor.screen.resize(size);
         for c in "hello world".chars() {
             d.during_turn(KeyCode::Char(c));
         }
         d.during_turn(KeyCode::Home);
-        let mut prompt = Prompt::default();
-        prompt.record(&d.editor.screen);
+        let redraw = match size {
+            (20, _) => "hello world\r",
+            (4, 2) => "hell\r\no wo\r\x1b[1A",
+            _ => "hell\r\no wo\r\nrld\r\x1b[2A",
+        };
+        let mut prompt = prompt::State::with_editor(d.editor);
         let mut bytes = Vec::new();
         assert_eq!(prompt.write_output(&mut bytes, b"ok").unwrap(), 2);
-        assert_eq!(prompt.write_output(&mut bytes, b".").unwrap(), 1);
-        assert_eq!(bytes, format!("{expected}ok.").as_bytes());
-        assert_eq!(d.editor.text.cursor(), 0);
-        assert_eq!(d.editor.text.text(), "hello world");
-        d.editor.screen.reset();
+        assert!(bytes.is_empty());
+        assert_eq!(prompt.write_output(&mut bytes, b".\n").unwrap(), 2);
+        assert!(bytes.starts_with(b"\r\x1b[Jok.\n"));
+        assert!(bytes.ends_with(redraw.as_bytes()));
+        assert_eq!(prompt.field.text.cursor(), 0);
+        assert_eq!(prompt.field.text.text(), "hello world");
+        let mut d = Dialogue {
+            editor: prompt.field,
+            ..Dialogue::default()
+        };
         d.during_turn(KeyCode::End);
-        prompt.record(&d.editor.screen);
-        assert_eq!(prompt.write_output(&mut bytes, b"!").unwrap(), 1);
-        assert_eq!(bytes, format!("{expected}ok.!").as_bytes());
+        prompt.field = d.editor;
+        bytes.clear();
+        assert_eq!(prompt.write_output(&mut bytes, b"!\n").unwrap(), 2);
+        assert!(bytes.ends_with(&d.echo));
     }
+}
+
+#[test]
+fn interrupt_leaves_a_wrapped_draft_before_the_notice() {
+    let mut d = Dialogue::default();
+    d.editor.screen.resize((6, 5));
+    for c in "hello world".chars() {
+        d.during_turn(KeyCode::Char(c));
+    }
+    d.during_turn(KeyCode::Home);
+    let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(matches!(d.press(key, ""), Some(Input::Interrupt)));
+    let mut prompt = prompt::State::with_editor(d.editor);
+    prompt.write_output(&mut d.echo, b"stopped\n").unwrap();
+    assert_eq!(d.echo, b"\r\x1b[Jstopped\n");
+}
+
+#[test]
+fn deleting_on_an_empty_line_drops_escape_and_paste_without_an_echo() {
+    for key in [
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    ] {
+        let mut d = Dialogue::default();
+        d.paste("");
+        d.key(KeyCode::Esc);
+        d.press(key, "");
+        assert!(d.echo.is_empty());
+        assert!(d.editor.eof('d'));
+        let line = d.submit();
+        assert!(line.text.is_empty() && !line.pasted);
+    }
+}
+
+#[test]
+fn a_question_has_its_own_empty_editor_and_restores_the_entire_draft() {
+    for label in ["Permission? ", "Pick\nNumber? ", "Attach? "] {
+        let mut draft = Dialogue::default();
+        draft.paste("界😀e\u{301}");
+        draft.key(KeyCode::Left);
+        let mut state = prompt::State::with_editor(draft.editor);
+        let mut out = Vec::new();
+        state.show(&mut out, label, true).unwrap();
+        assert!(out.ends_with(label.as_bytes()));
+        assert!(state.field.text.is_empty());
+        let mut answer = Dialogue {
+            editor: state.field,
+            ..Dialogue::default()
+        };
+        answer.key(KeyCode::Char('y'));
+        let line = answer.submit();
+        assert_eq!(line.text, "y");
+        assert!(!line.pasted);
+        state.field = answer.editor;
+        state.dismiss(&mut out).unwrap();
+        assert!(out.ends_with("界😀e\u{301}\r\x1b[4C".as_bytes()));
+        assert_eq!(state.field.text.cursor(), "界😀".len());
+        assert!(state.field.marked);
+        state.show(&mut out, "> ", false).unwrap();
+        assert!(out.ends_with("> 界😀e\u{301}\r\x1b[6C".as_bytes()));
+    }
+}
+
+#[test]
+fn keys_read_while_the_question_is_being_printed_still_belong_to_the_draft() {
+    let mut state = prompt::State::default();
+    let read = Instant::now();
+    let mut out = Vec::new();
+    state.show(&mut out, "Pick? ", true).unwrap();
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    let pass = PassContext {
+        text_at: Some(read),
+        ..PassContext::default()
+    };
+    state
+        .handle(AppInput::Key(key, read), pass, read, &mut out)
+        .unwrap();
+    state.render(&mut out).unwrap();
+    assert_eq!(out, b"Pick? ");
+    assert!(state.field.text.is_empty());
+    state.dismiss(&mut out).unwrap();
+    assert_eq!(state.field.text.text(), "y");
+    assert!(out.ends_with(b"\r\x1b[Jy"));
+}
+
+#[test]
+fn clearing_the_draft_immediately_reveals_the_current_response_row() {
+    for key in [
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    ] {
+        let mut d = Dialogue::default();
+        d.editor.screen.resize((6, 6));
+        d.editor.screen.output(&mut d.echo, b"abcdefg").unwrap();
+        d.during_turn(KeyCode::Char('x'));
+        d.editor.screen.output(&mut d.echo, b"h").unwrap();
+        d.press(key, "");
+        assert!(d.echo.ends_with(b"gh"), "{:?}", d.echo);
+        assert!(!d.echo.contains(&b'a'));
+        d.echo.clear();
+        d.editor.screen.output(&mut d.echo, b"i\n").unwrap();
+        assert_eq!(d.echo, b"i\n");
+    }
+}
+
+#[test]
+fn only_the_unfinished_row_waits_when_the_draft_appears() {
+    let mut state = prompt::State::default();
+    state.field.screen.resize((6, 5));
+    let mut out = Vec::new();
+    state.write_output(&mut out, b"abcdefg").unwrap();
+    assert_eq!(out, b"abcdefg");
+    let mut draft = Dialogue {
+        editor: state.field,
+        ..Dialogue::default()
+    };
+    draft.during_turn(KeyCode::Char('x'));
+    assert_eq!(draft.echo, b"\r\x1b[Jx");
+    state.field = draft.editor;
+    out.clear();
+    state.write_output(&mut out, b"h\nlast").unwrap();
+    assert_eq!(out, b"\r\x1b[Jgh\n\r\x1b[Jx");
+    out.clear();
+    state.write_output(&mut out, b"\n").unwrap();
+    assert_eq!(out, b"\r\x1b[Jlast\n\r\x1b[Jx");
 }
 
 #[test]

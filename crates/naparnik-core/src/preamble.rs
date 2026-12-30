@@ -9,7 +9,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,7 +22,10 @@ use crate::text;
 use crate::tool::request_names;
 use crate::workmate::{self, Level, Locations, SourceGuard};
 
+mod files;
 mod layout;
+
+pub(crate) use files::{InstructionPaths, push_file};
 
 const TEMPLATE: &str = include_str!("preamble.txt");
 
@@ -40,8 +42,6 @@ pub const AGENTS_FILE: &str = "AGENTS.md";
 pub const LEGACY_RULES_FILE: &str = "NAPARNIK.md";
 /// Cap on the total text of all instruction files, in characters.
 pub const INSTRUCTIONS_MAX_CHARS: usize = 32_000;
-/// Bytes read from one instruction file at most (a guard against huge files).
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 pub const OPEN_TAG: &str = "<naparnik_env>";
 pub const CLOSE_TAG: &str = "</naparnik_env>";
@@ -114,12 +114,18 @@ pub struct InstructionFiles {
 
 /// [`find_instruction_files`] with the warnings.
 pub fn collect_instruction_files(sources: &InstructionSources<'_>) -> InstructionFiles {
+    collect_with_paths(sources, &mut InstructionPaths::default())
+}
+
+pub(crate) fn collect_with_paths(
+    sources: &InstructionSources<'_>,
+    seen: &mut InstructionPaths,
+) -> InstructionFiles {
     let guard = SourceGuard::new(sources.project_root, sources.protected);
     let mut found = InstructionFiles::default();
-    let mut seen = HashSet::new();
     let mut push = |path: Option<PathBuf>, kind: InstructionKind| {
         if let Some(path) = path {
-            push_file(&mut found, &mut seen, &guard, path, kind);
+            push_file(&mut found, seen, &guard, path, kind);
         }
     };
     let rules = |level: Level| {
@@ -189,48 +195,6 @@ fn relative_below(root: &Path, path: &Path) -> Option<Vec<PathBuf>> {
         }
     }
     Some(parts)
-}
-
-pub(crate) fn push_file(
-    found: &mut InstructionFiles,
-    seen: &mut HashSet<PathBuf>,
-    guard: &SourceGuard,
-    path: PathBuf,
-    kind: InstructionKind,
-) {
-    if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-        return;
-    }
-    let project = matches!(
-        kind,
-        InstructionKind::Agents | InstructionKind::Workmate(Level::Project)
-    );
-    if let Some(refused) = guard.refusal(&path, project) {
-        found.warnings.push(refused);
-        return;
-    }
-    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    if seen.contains(&key) {
-        return;
-    }
-    let Some(text) = read_text(&path).filter(|text| !text.is_empty()) else {
-        found.skipped.push(crate::rules::text::no_text(&path));
-        return;
-    };
-    seen.insert(key);
-    found.files.push(InstructionFile { path, text, kind });
-}
-
-fn read_text(path: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_FILE_BYTES)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    Some(text.trim_end().to_owned())
 }
 
 /// Facts about the machine and the session that go into the preamble.

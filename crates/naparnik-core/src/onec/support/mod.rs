@@ -33,6 +33,7 @@ use crate::config::SupportMode;
 use crate::model_text;
 use owners::{Owner, is_of_new, state_of};
 use parse::{Rule, Support};
+pub(crate) use places::object_link;
 use places::{EXT, configuration_file, full_name, in_metadata, is_named, own_dir, relative};
 pub use places::{METADATA_DIRS, class_of};
 
@@ -145,7 +146,7 @@ pub(crate) struct Checked {
 pub struct SupportLock {
     mode: SupportMode,
     memory: Mutex<Memory>,
-    probed_roots: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
+    probed_roots: Mutex<HashMap<PathBuf, inputs::Roots>>,
 }
 
 #[derive(Debug, Default)]

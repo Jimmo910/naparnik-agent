@@ -9,17 +9,18 @@ use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use naparnik_core::config::{EnvSource as _, SystemEnv};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::events::{Reader, Record};
+use super::events::{Pass, Reader, Record};
 use crate::app::{ANSWER_DELAY, AppInput, PassContext};
 use crate::input::{Editor as Field, History};
 use crate::text;
 pub use crate::text::REPL_PROMPT;
 
+mod prompt;
 mod screen;
-pub use screen::{Prompt, question};
+pub use prompt::Prompt;
+pub use screen::question;
 #[cfg(test)]
 mod tests;
 
@@ -115,8 +116,8 @@ impl Editor {
         }
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
+                self.screen.erase(out)?;
                 self.clear();
-                self.screen.reset();
                 self.dirty = false;
                 return Ok(Some(Input::Interrupt));
             }
@@ -133,11 +134,9 @@ impl Editor {
                 self.text.delete_space_word_back();
                 self.after_delete(at);
             }
-            KeyCode::Char('u' | 'U') if ctrl => {
-                let redraw = self.dirty || !self.text.is_empty();
-                self.clear();
-                self.dirty = redraw;
-            }
+            KeyCode::Char('u' | 'U') if ctrl => self.clear_visible(),
+            KeyCode::Backspace | KeyCode::Delete if self.text.is_empty() => self.clear_visible(),
+            KeyCode::Char('w' | 'W') if ctrl && self.text.is_empty() => self.clear_visible(),
             KeyCode::Backspace if self.text.cursor() > 0 => {
                 let erased = prompt.is_empty()
                     && !self.dirty
@@ -145,7 +144,7 @@ impl Editor {
                     && self.screen.erase_last(out, self.text.text())?;
                 self.text.delete_back();
                 self.after_delete(at);
-                self.dirty = !erased;
+                self.dirty = !erased || self.text.is_empty();
             }
             KeyCode::Esc if self.text.is_empty() => self.escape = true,
             KeyCode::Tab => self.insert('\t', at, prompt, out)?,
@@ -211,6 +210,12 @@ impl Editor {
             dirty: true,
             ..Self::default()
         };
+    }
+
+    fn clear_visible(&mut self) {
+        let redraw = self.dirty || !self.text.is_empty();
+        self.clear();
+        self.dirty = redraw;
     }
 
     /// Coalesce the keys of a single read into one redraw.
@@ -358,32 +363,44 @@ fn echo() -> Box<dyn Write + Send> {
     }
 }
 
+/// Keep the same read alive across the timeout. It may already hold part
+/// of a pass, including an Enter waiting for the rest of a pasted line.
+async fn next_pass(
+    reader: &mut Reader,
+    prompts: &Prompt,
+    terminal: &mut impl Write,
+) -> io::Result<Option<Pass>> {
+    let mut read = std::pin::pin!(reader.next_line_pass());
+    let deadline = prompts.lock()?.hint_deadline();
+    if let Some(due) = deadline {
+        tokio::select! {
+            biased;
+            pass = &mut read => return Ok(pass),
+            () = tokio::time::sleep_until(due.into()) => prompts.lock()?.hint_if_due(super::now(), terminal)?,
+        }
+    }
+    Ok(read.await)
+}
+
 pub async fn read(
     lines: &UnboundedSender<io::Result<Submission>>,
     interrupts: &UnboundedSender<()>,
-    mut prompts: tokio::sync::watch::Receiver<Prompt>,
+    prompts: &Prompt,
     suspend: fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = Reader::new();
-    let mut field = Editor::default();
-    field.screen.dumb = SystemEnv.var("TERM").as_deref() == Some("dumb");
-    field.screen.refresh_size();
-    let mut out = echo();
-    while let Some(mut pass) = reader.next_line_pass().await {
-        let prompt = prompts.borrow_and_update();
-        if prompt.has_changed() {
-            field.screen.reset();
-            field.dirty |= !prompt.text.is_empty() && !field.text.is_empty();
-        }
+    let mut terminal = echo();
+    while let Some(mut pass) = next_pass(&mut reader, prompts, &mut terminal).await? {
+        let mut state = prompts.lock()?;
         while let Some(input) = pass.next_input(&mut None)? {
-            match field.handle(input, pass.context, &prompt.text, &mut out)? {
+            match state.handle(input, pass.context, pass.at, &mut terminal)? {
                 Some(Input::End) => return Ok(()),
                 Some(Input::Interrupt) => _ = interrupts.send(()),
                 Some(Input::Suspend) => {
-                    out.flush()?;
+                    terminal.flush()?;
                     suspend()?;
-                    field.screen.refresh_size();
-                    field.dirty = true;
+                    state.field.screen.refresh_size();
+                    state.field.dirty = true;
                 }
                 Some(Input::Submit(line)) => {
                     if lines.send(Ok(line)).is_err() {
@@ -393,11 +410,10 @@ pub async fn read(
                 None => {}
             }
         }
-        field.render(&prompt.text, &mut out)?;
-        out.flush()?;
-        prompt.record(&field.screen);
-        if field.hint == Some(pass.at) {
-            field.hint = Some(super::now());
+        state.render(&mut terminal)?;
+        terminal.flush()?;
+        if state.field.hint == Some(pass.at) {
+            state.field.hint = Some(super::now());
         }
     }
     Ok(())

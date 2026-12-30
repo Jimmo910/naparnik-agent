@@ -63,12 +63,15 @@ pub trait ProbeFs {
 #[derive(Debug, Clone)]
 pub struct RealFs {
     root: PathBuf,
+    /// A subsequent probe can complete a partial directory listing.
+    pub(super) incomplete: bool,
 }
 
 impl RealFs {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            incomplete: false,
         }
     }
 }
@@ -76,9 +79,16 @@ impl RealFs {
 impl ProbeFs for RealFs {
     fn read_dir(&mut self, dir: &Path, max: usize) -> io::Result<Vec<ProbeEntry>> {
         let mut entries = Vec::new();
-        for entry in fs::read_dir(self.root.join(dir))?.take(max) {
-            let Ok(entry) = entry else { continue };
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let listing = fs::read_dir(self.root.join(dir)).inspect_err(|_| self.incomplete = true)?;
+        for entry in listing.take(max) {
+            let Ok(entry) = entry else {
+                self.incomplete = true;
+                continue;
+            };
+            let is_dir = entry
+                .file_type()
+                .inspect_err(|_| self.incomplete = true)
+                .is_ok_and(|t| t.is_dir());
             entries.push(ProbeEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir,

@@ -114,12 +114,23 @@ async fn doctor(cli: &Cli) -> anyhow::Result<u8> {
 async fn mcp(cli: &Cli, command: &McpCommand) -> anyhow::Result<u8> {
     let ctx = Context::load(cli)?;
     match command {
-        McpCommand::List => until_interrupted(async move { crate::mcp::list(&ctx).await }).await,
+        McpCommand::List => until_interrupted(async move { list_servers(&ctx).await }).await,
         McpCommand::Login { server, no_browser } => {
             crate::mcp::run_login(&ctx, server, !no_browser).await
         }
         McpCommand::Logout { server } => Ok(crate::mcp::run_logout(&ctx, server).await),
     }
+}
+
+/// Standalone `naparnik mcp list` runs without a line editor.
+async fn list_servers(ctx: &Context) -> anyhow::Result<u8> {
+    let manager = crate::mcp::spawn(ctx).await?;
+    for warning in manager.warnings() {
+        eprintln!("{}: {warning}", crate::text::WARNING);
+    }
+    print!("{}", crate::mcp::whole_text(&manager).await);
+    manager.shutdown().await;
+    Ok(crate::errors::EXIT_OK)
 }
 
 /// Runs a command that starts the MCP servers only to show them. Ctrl+C ends it the way of the others,

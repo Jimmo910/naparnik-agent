@@ -23,6 +23,8 @@ pub mod ancestry;
 #[cfg(windows)]
 mod console;
 #[cfg(windows)]
+pub mod console_keys;
+#[cfg(windows)]
 mod files;
 #[cfg(windows)]
 mod keyboard;

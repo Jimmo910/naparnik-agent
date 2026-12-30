@@ -3,11 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Delivered, Extent, Rules, Sent, model_text, real_paths};
+use super::{Delivered, Extent, Rules, Sent, model_text};
 use crate::permissions::{components_under, resolve_path};
 use crate::preamble::{
     AGENTS_FILE, INSTRUCTIONS_MAX_CHARS, InstructionFile, InstructionFiles, InstructionKind,
-    dirs_from_root, push_file, render_instructions,
+    InstructionPaths, dirs_from_root, push_file, render_instructions,
 };
 use crate::workmate::{self, Level};
 
@@ -41,15 +41,19 @@ impl Rules {
             .base
             .iter()
             .chain(&sent.below)
-            .filter(|file| !file.unconfirmed && file.extent != Extent::Gone);
-        let mut seen = real_paths(known.clone().map(|file| &file.path));
-        let used: usize = known.map(|file| file.chars).sum();
+            .filter(|file| !file.unconfirmed && file.active());
+        let mut paths_seen = InstructionPaths::default();
+        let mut used = 0;
+        for file in known {
+            paths_seen.remember(&file.path);
+            used += file.chars;
+        }
         let mut found = InstructionFiles::default();
         for dir in paths.iter().flat_map(|path| self.dirs_of(path)) {
             let agents = dir.join(AGENTS_FILE);
             push_file(
                 &mut found,
-                &mut seen,
+                &mut paths_seen,
                 &guard,
                 agents,
                 InstructionKind::Agents,
@@ -57,7 +61,7 @@ impl Rules {
             if self.place.workmate.is_some() {
                 let rules = dir.join(workmate::DIR).join(workmate::RULES_FILE);
                 let kind = InstructionKind::Workmate(Level::Project);
-                push_file(&mut found, &mut seen, &guard, rules, kind);
+                push_file(&mut found, &mut paths_seen, &guard, rules, kind);
             }
         }
         let warnings = sent.news(found.warnings);
@@ -126,10 +130,7 @@ impl Sent {
         instructions: &mut String,
         read: Option<&Path>,
     ) {
-        // A retry through another link takes the place of the unconfirmed delivery.
-        let previous = self.below.iter_mut().find(|old| {
-            old.path == file.path || (old.unconfirmed && same_file(&old.path, &file.path))
-        });
+        let previous = self.below.iter_mut().find(|old| old.path == file.path);
         let Some(previous) = previous else {
             self.below.push(file);
             return;
