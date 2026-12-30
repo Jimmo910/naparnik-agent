@@ -724,14 +724,18 @@ fn resolve_git(policy: &SandboxPolicy, entries: &[PathBuf], mounts: &mut BwrapMo
     if policy.git_roots.is_empty() {
         return;
     }
+    let writable = |path: &Path| mounts.write_roots.iter().any(|root| path.starts_with(root));
     for entry in entries {
-        if mounts
-            .write_roots
-            .iter()
-            .any(|root| entry.starts_with(root))
-        {
-            push_unique(&mut mounts.read_only, entry.clone());
+        if !writable(entry) {
+            continue;
         }
+        // A submodule's directory belongs to the enclosing repository.
+        for parent in entry.ancestors().skip(1).take_while(|dir| writable(dir)) {
+            if parent.ends_with(super::git::GIT_DIR) {
+                push_unique(&mut mounts.read_only, parent.to_path_buf());
+            }
+        }
+        push_unique(&mut mounts.read_only, entry.clone());
     }
 }
 

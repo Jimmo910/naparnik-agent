@@ -39,6 +39,7 @@ pub fn bwrap_args(
     // After the read-write binds: no bind can cover the fresh ones.
     args.extend(["--dev", "/dev", "--proc", "/proc"].map(str::to_owned));
     for path in &mounts.read_only {
+        super::private_tmp::check_read_only(mounts, path)?;
         let path = path_arg(path)?;
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
