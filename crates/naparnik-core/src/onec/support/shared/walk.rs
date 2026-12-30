@@ -25,7 +25,6 @@ impl SupportLock {
         &self,
         root: &Path,
         canonical: &impl Fn(&Path) -> io::Result<PathBuf>,
-        final_names: bool,
     ) -> Result<Index, PathBuf> {
         let mut index = Index::default();
         let mut pending = vec![(root.to_owned(), Level::Dump)];
@@ -46,7 +45,7 @@ impl SupportLock {
             for entry in entries {
                 let entry = entry.map_err(|_| dir.clone())?;
                 index
-                    .record(&entry, level, &mut pending, canonical, final_names)
+                    .record(&entry, level, &mut pending, canonical)
                     .map_err(|_| dir.clone())?;
             }
         }
@@ -66,6 +65,7 @@ impl Level {
         let name = path.file_name();
         match self {
             Self::Collection => Some(Self::Object),
+            Self::Dump if is_named(name, "Configuration") => Some(Self::Object),
             Self::Dump if METADATA_DIRS.iter().any(|dir| is_named(name, dir)) => {
                 Some(Self::Collection)
             }
@@ -76,7 +76,7 @@ impl Level {
 }
 
 fn configuration_entry(path: &Path) -> bool {
-    [EXT, "Configuration", CONFIGURATION_XML]
+    [EXT, CONFIGURATION_XML]
         .iter()
         .any(|name| is_named(path.file_name(), name))
 }
@@ -88,7 +88,6 @@ impl Index {
         level: Level,
         pending: &mut Vec<(PathBuf, Level)>,
         canonical: &impl Fn(&Path) -> io::Result<PathBuf>,
-        final_names: bool,
     ) -> io::Result<()> {
         let path = entry.path();
         let child = level.child(&path);
@@ -96,7 +95,7 @@ impl Index {
             return Ok(());
         }
         if linked(entry)? {
-            let target = destination(&path, canonical, final_names)?;
+            let target = destination(&path, canonical)?;
             if let Some(child) = child
                 && directory(&target)?
             {
@@ -114,16 +113,15 @@ impl Index {
     }
 }
 
-/// Retain the destination even when the file will be created by the edit.
+/// Follow the link itself for a future file or a readable target without a final name.
 fn destination(
     path: &Path,
     canonical: &impl Fn(&Path) -> io::Result<PathBuf>,
-    final_names: bool,
 ) -> io::Result<PathBuf> {
     match canonical(path) {
         Err(error)
-            if (!final_names && path.metadata().is_ok())
-                || matches!(error.kind(), ErrorKind::NotFound | ErrorKind::Unsupported) =>
+            if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::Unsupported)
+                || path.metadata().is_ok() =>
         {
             path.parent()
                 .and_then(|dir| future_source(path, dir))

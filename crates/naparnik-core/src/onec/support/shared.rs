@@ -15,9 +15,11 @@ const MAX_NAMES: usize = 50_000;
 /// File types stored in Configurator dumps and EDT sources, including templates and resources.
 fn dump_file(file: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "bsl", "xml", "mdo", "form", "bin", "distr", "cmi", "dcs", "dcsc", "dcss", "mxl", "mxlx",
-        "grs", "grsx", "geo", "html", "htm", "txt", "css", "js", "json", "xsd", "wsdl", "png",
-        "bmp", "gif", "jpg", "jpeg", "svg", "ico", "zip", "rights", "xsl", "xslt", "rtf",
+        "addin", "aindex", "axdt", "bin", "bmp", "bsl", "cai", "cmi", "css", "dcs", "dcsat",
+        "dcsc", "dcss", "dcssca", "distr", "form", "geo", "geos", "gif", "grs", "grsx", "hpwa",
+        "htm", "html", "htmldoc", "ico", "jpeg", "jpg", "js", "json", "mdo", "mxl", "mxlx",
+        "oform", "png", "pnrs", "rights", "rtf", "scc", "schedule", "scheme", "style", "svg",
+        "txt", "wsdl", "xdto", "xml", "xsd", "xsl", "xslt", "zip",
     ];
     EXTENSIONS.iter().any(|ext| is_named(file.extension(), ext))
 }
@@ -59,27 +61,25 @@ impl SupportLock {
             }
             let suffix = input.strip_prefix(dir).map_err(|_| dir.to_owned())?;
             let key = root.join(suffix);
-            let inside = files
-                .iter()
-                .any(|p| p.starts_with(root) || p.starts_with(dir));
+            let in_dump = |path: &Path| path.starts_with(root) || path.starts_with(dir);
+            let inside = files.iter().any(|p| in_dump(p));
             if !search_all && !inside && !self.reached(&key, root, files) {
                 continue;
             }
             if *self.support(&key) == Support::Absent {
                 continue;
             }
+            if let Some(failed) = unlisted.iter().find(|p| inside || in_dump(p)) {
+                return Err(failed.clone());
+            }
             roots.insert(root.to_owned());
             let cache = {
                 let mut memory = self.memory();
                 Arc::clone(memory.data.maps.entry(key).or_default())
             };
-            let mut index = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if index.is_none() {
-                *index = Some(self.directory_map(root, &canonical, real.is_ok())?);
-            }
-            if let Some(index) = &*index {
-                index.collect(root, files, unlisted, &mut found)?;
-            }
+            cache.collect(root, files, unlisted, &mut found, || {
+                self.directory_map(root, &canonical)
+            })?;
         }
         Ok(found)
     }
@@ -109,29 +109,41 @@ fn in_linked_collection(root: &Path, file: &Path) -> bool {
     })
 }
 
-impl Index {
-    fn covers(&self, path: &Path) -> bool {
-        path.ancestors().any(|p| self.links.contains_key(p))
-    }
-
+impl Cache {
     fn collect(
         &self,
         root: &Path,
         files: &[PathBuf],
         unlisted: &[PathBuf],
         found: &mut BTreeSet<PathBuf>,
+        build: impl FnOnce() -> Result<Index, PathBuf>,
     ) -> Result<(), PathBuf> {
+        let mut stored = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A link to an unlisted directory may have appeared since the last walk.
+        if !unlisted.is_empty() {
+            *stored = None;
+        }
+        let index = match &*stored {
+            Some(index) => index,
+            None => stored.insert(build()?),
+        };
         for dir in unlisted {
-            if dir.starts_with(root) || self.covers(dir) || in_linked_collection(root, dir) {
+            if index.covers(dir) || in_linked_collection(root, dir) {
                 return Err(dir.clone());
             }
         }
         for file in files {
             let mut names = BTreeSet::new();
-            self.expand(file, &mut Vec::new(), &mut names)?;
+            index.expand(file, &mut Vec::new(), &mut names)?;
             found.extend(names.into_iter().filter(|p| p.starts_with(root)));
         }
         Ok(())
+    }
+}
+
+impl Index {
+    fn covers(&self, path: &Path) -> bool {
+        path.ancestors().any(|p| self.links.contains_key(p))
     }
 
     /// Replace each real prefix by its names, then look for names of its parent.

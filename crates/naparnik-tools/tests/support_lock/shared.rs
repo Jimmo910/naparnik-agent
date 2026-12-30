@@ -49,6 +49,25 @@ async fn a_first_edit_of_the_description_uses_its_name_in_the_dump() {
 }
 
 #[cfg(unix)]
+const FORMS: [(&str, &str); 2] = [
+    ("F1", "00000000-0000-4000-8000-000000000004"),
+    ("F2", "00000000-0000-4000-8000-000000000005"),
+];
+
+#[cfg(unix)]
+fn with_form_rules() -> (tempfile::TempDir, PathBuf) {
+    let (tmp, root) = nested();
+    let rules = [
+        (1, CONFIGURATION),
+        (1, EDITABLE),
+        (1, FORMS[0].1),
+        (0, FORMS[1].1),
+    ];
+    fs::write(root.join("cf").join(SUPPORT_FILE), support(&[&rules])).unwrap();
+    (tmp, root)
+}
+
+#[cfg(unix)]
 fn shared_forms(root: &Path, link_catalog: bool) {
     use std::os::unix::fs::symlink;
 
@@ -64,9 +83,7 @@ fn shared_forms(root: &Path, link_catalog: bool) {
     fs::create_dir_all(&forms).unwrap();
     let object = root.join("object");
     fs::create_dir_all(object.join("Ext/Form")).unwrap();
-    let first = "00000000-0000-4000-8000-000000000004";
-    let second = "00000000-0000-4000-8000-000000000005";
-    for (name, id) in [("F1", first), ("F2", second)] {
+    for (name, id) in FORMS {
         let text = format!(
             "<MetaDataObject><Form uuid=\"{id}\"><Properties><Name>{name}</Name></Properties>\
              </Form></MetaDataObject>"
@@ -74,8 +91,6 @@ fn shared_forms(root: &Path, link_catalog: bool) {
         fs::write(forms.join(format!("{name}.xml")), text).unwrap();
         symlink(&object, forms.join(name)).unwrap();
     }
-    let rules = [(1, CONFIGURATION), (1, EDITABLE), (1, first), (0, second)];
-    fs::write(root.join("cf").join(SUPPORT_FILE), support(&[&rules])).unwrap();
 }
 
 #[cfg(unix)]
@@ -88,7 +103,7 @@ async fn the_real_forms_directory_must_be_readable_for_both_links() {
         (true, "Module.bsl"),
         (true, "note.md"),
     ] {
-        let (_tmp, root) = nested();
+        let (_tmp, root) = with_form_rules();
         shared_forms(&root, link_catalog);
         let forms = root.join("shared/Forms");
         fs::set_permissions(&forms, PermissionsExt::from_mode(0o311)).unwrap();
@@ -101,6 +116,35 @@ async fn the_real_forms_directory_must_be_readable_for_both_links() {
             assert!(results[0].1.contains("shared/Forms"), "{results:?}");
             assert!(!root.join("object/Ext/Form").join(name).exists());
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_forms_link_requires_a_readable_directory_after_the_first_edit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = with_form_rules();
+    let setup = exec();
+    let first = "cf/Catalogs/Склады/Ext/Module.bsl";
+    let (_, results) = write(&root, &setup, &[first], &Decision::Allow).await;
+    assert_eq!(results[0].0, ToolStatus::Ok, "{results:?}");
+
+    shared_forms(&root, false);
+    let forms = root.join("shared/Forms");
+    fs::set_permissions(&forms, PermissionsExt::from_mode(0o311)).unwrap();
+    let restricted = forms.read_dir().is_err();
+    let inside = "cf/Catalogs/Склады/Forms/F1/Ext/Form/Module.bsl";
+    let outside = "shared/Forms/F1/Ext/Form/Module.bsl";
+    let (_, direct) = write(&root, &setup, &[inside], &Decision::Allow).await;
+    let (_, shared) = write(&root, &setup, &[outside], &Decision::Allow).await;
+    fs::set_permissions(&forms, PermissionsExt::from_mode(0o700)).unwrap();
+    if restricted {
+        for results in [direct, shared] {
+            assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+            assert!(results[0].1.contains("shared/Forms"), "{results:?}");
+        }
+        assert!(!root.join("object/Ext/Form/Module.bsl").exists());
     }
 }
 
