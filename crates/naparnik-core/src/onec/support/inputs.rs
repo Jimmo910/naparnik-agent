@@ -96,7 +96,7 @@ impl SupportLock {
         roots: &[PathBuf],
         added: &[PathBuf],
         unlisted: &[PathBuf],
-    ) -> Result<Vec<PathBuf>, PathBuf> {
+    ) -> Result<BTreeSet<PathBuf>, PathBuf> {
         let mut dirs = BTreeSet::new();
         let discover = |dir: &Path, retry| probe_roots(dir, &mut RealFs::new(dir), retry);
         self.include_roots(project, &mut dirs, discover);
@@ -131,7 +131,7 @@ impl SupportLock {
                 .filter(|path| !targets.contains(path.as_path()))
                 .filter(|path| source(path).is_some_and(matches)),
         );
-        Ok(related.into_iter().collect())
+        Ok(related)
     }
 
     /// Metadata queries use a support file within its own dump, also for a cached answer.

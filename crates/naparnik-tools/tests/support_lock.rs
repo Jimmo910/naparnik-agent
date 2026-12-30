@@ -1108,11 +1108,13 @@ async fn the_real_file_of_a_linked_description_belongs_to_its_catalog() {
     let original = fs::read(&real).unwrap();
     let setup = Setup::new(PermissionMode::FullAuto);
     let deny = Decision::Deny { comment: None };
-    let (questions, results) = write(&root, &setup, &["description.xml"], &deny).await;
-    assert_eq!(questions.len(), 1, "{questions:?}");
-    assert!(questions[0].0.contains("Catalogs/Товары"), "{questions:?}");
-    assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
-    assert_eq!(fs::read(real).unwrap(), original);
+    for path in ["description.xml", "Catalogs/Товары.xml"] {
+        let (questions, results) = write(&root, &setup, &[path], &deny).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].0.contains("Catalogs/Товары"), "{questions:?}");
+        assert_eq!(results[0].0, ToolStatus::Rejected, "{results:?}");
+        assert_eq!(fs::read(&real).unwrap(), original);
+    }
 }
 
 #[cfg(unix)]

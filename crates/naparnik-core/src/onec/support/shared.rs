@@ -200,11 +200,7 @@ impl Index {
         for file in files {
             let mut names = BTreeSet::new();
             self.expand(file, &mut Vec::new(), &mut names)?;
-            found.extend(
-                names
-                    .into_iter()
-                    .filter(|p| p.starts_with(root) && !files.contains(p)),
-            );
+            found.extend(names.into_iter().filter(|p| p.starts_with(root)));
         }
         Ok(())
     }

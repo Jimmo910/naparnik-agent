@@ -226,7 +226,9 @@ impl SupportLock {
             return Ok(out);
         }
         let inputs = self.linked_inputs(project, files, roots, added, unlisted)?;
-        for file in files.iter().chain(&inputs) {
+        // When two paths identify the same object, show its name in the dump.
+        let remaining = files.iter().filter(|file| !inputs.contains(*file));
+        for file in inputs.iter().chain(remaining) {
             let object = support_input(file, project)
                 .inspect(|_| self.remember_input(file))
                 .or_else(|| self.guarded_object(file, files, project, &mut out.warnings));
