@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{ANSWER_DELAY, dialog_lines};
+use crate::app::{ANSWER_DELAY, ANSWER_GAP, dialog_lines};
 use crate::host::{FileReply, FileRequest, HostReply, HostRequest};
 use naparnik_core::protocol::{ApprovalKind, Event};
 use naparnik_core::slash::files;
@@ -158,6 +158,188 @@ fn a_short_paste_shows_the_refusal_below_the_open_permission_question() {
         assert!(ui.handle(AppInput::Tick(at + ANSWER_DELAY * 3)).is_empty());
         assert!(ui.approval.is_some());
     }
+}
+
+#[test]
+fn refused_text_with_a_slash_prompts_for_escape_before_a_choice() {
+    for end in [KeyCode::Esc, KeyCode::Enter] {
+        let shown = Instant::now();
+        let mut ui = permission_question(shown);
+        let mut at = shown + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(at, keys("src/main.rs"))).is_empty());
+        for code in [KeyCode::Char('y'), KeyCode::Tab] {
+            assert!(screen(&ui).contains("нажмите Esc, затем ответьте"));
+            at += ANSWER_DELAY * 2;
+            assert!(apply(&mut ui, pass(at, [key(code)])).is_empty());
+            assert!(ui.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+            assert!(ui.approval.as_ref().unwrap().comment.is_none());
+            for width in [40, 60, 80] {
+                let hint = dialog_lines(&ui, width, 24).last().unwrap().to_string();
+                assert!(
+                    hint.contains("текст не принят") && hint.contains("Esc"),
+                    "{hint}"
+                );
+                assert!(!hint.contains("y/n") && !hint.contains("Tab"), "{hint}");
+            }
+        }
+        at += ANSWER_DELAY * 2;
+        assert!(apply(&mut ui, pass(at, [key(end)])).is_empty());
+        assert!(screen(&ui).contains("Tab — пояснение"));
+        assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("\t"))).is_empty());
+        assert_eq!(ui.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+        assert!(!screen(&ui).contains("текст не принят"));
+    }
+}
+
+#[test]
+fn the_permission_hint_stays_until_a_separate_choice() {
+    use naparnik_core::protocol::Decision;
+
+    for choice in [
+        KeyCode::Tab,
+        KeyCode::Down,
+        KeyCode::Char('n'),
+        KeyCode::Char('y'),
+    ] {
+        let shown = Instant::now();
+        let mut ui = permission_question(shown);
+        let at = shown + ANSWER_DELAY;
+        let hint = "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз";
+        assert!(!screen(&ui).contains(hint));
+        assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
+        assert!(screen(&ui).contains(hint));
+        let first = at + ANSWER_DELAY * 5;
+        assert!(apply(&mut ui, pass(first, [key(choice)])).is_empty());
+        for gap in [ANSWER_GAP, Duration::from_millis(100), ANSWER_DELAY] {
+            assert!(ui.handle(AppInput::Tick(first + gap)).is_empty());
+            assert!(ui.approval.as_ref().unwrap().comment.is_none());
+            assert!(screen(&ui).contains(hint));
+        }
+        let next = first + ANSWER_DELAY * 2;
+        assert!(apply(&mut ui, pass(next, [key(choice)])).is_empty());
+        let fx = ui.handle(AppInput::Tick(next + ANSWER_DELAY));
+        assert!(!screen(&ui).contains(hint));
+        if let KeyCode::Char(c) = choice {
+            let decision = if c == 'y' {
+                Decision::Allow
+            } else {
+                Decision::Deny { comment: None }
+            };
+            assert_eq!(
+                fx,
+                [AppEffect::SendOp(Op::Approval {
+                    request_id: 42,
+                    decision,
+                })]
+            );
+        } else {
+            assert!(fx.is_empty());
+            let prompt = ui.approval.as_ref().unwrap();
+            let comment = (choice == KeyCode::Tab).then_some("");
+            assert_eq!(prompt.comment.as_deref(), comment);
+            assert_eq!(prompt.selected, (choice == KeyCode::Down).then_some(0));
+        }
+    }
+}
+
+#[test]
+fn the_one_line_paste_hint_names_only_available_keys() {
+    for kind in [
+        ApprovalKind::Tool,
+        ApprovalKind::Unsandboxed,
+        ApprovalKind::ServerTool,
+        ApprovalKind::ContinueTurn,
+        ApprovalKind::RestoreDirs,
+        ApprovalKind::ServerToolLimit,
+    ] {
+        let shown = Instant::now();
+        let mut ui = permission_question(shown);
+        ui.approval.as_mut().unwrap().kind = kind;
+        let at = shown + ANSWER_DELAY;
+        assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
+        let comment = kind != ApprovalKind::ServerToolLimit;
+        for width in [40, 60, 79, 80, 100] {
+            let lines = dialog_lines(&ui, width, 24);
+            let hint = lines.last().unwrap();
+            assert!(hint.width() <= usize::from(width));
+            let hint = hint.to_string();
+            assert!(hint.contains("текст не принят"), "{hint}");
+            assert!(hint.contains("y/n"), "{hint}");
+            assert_eq!(hint.contains("Tab"), comment);
+            if width >= 60 {
+                assert_eq!(hint.contains("Tab — пояснение"), comment);
+                assert!(
+                    hint.ends_with("Не вышло? Повторите")
+                        || hint.ends_with("Не сработало? Нажмите ещё раз"),
+                    "{hint}"
+                );
+            } else {
+                assert!(hint.contains("повторите y/n"), "{hint}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tabs_with_pasted_text_keep_the_permission_question_open() {
+    let shown = Instant::now();
+    let at = shown + ANSWER_DELAY;
+    let later = at + ANSWER_DELAY * 2;
+    let tab = key(KeyCode::Tab);
+    let paste = TermEvent::Paste("draft\tmore".into());
+    for batch in [
+        pass(at + Duration::from_millis(1), keys("\t")),
+        pass(at + Duration::from_millis(100), keys("\t")),
+        pass(later, keys("y\t")),
+        pass(later, keys("\ttext")),
+        pass(later, [tab.clone(), paste.clone()]),
+        pass(later, [paste, tab]),
+    ] {
+        let mut ui = permission_question(shown);
+        assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
+        assert!(apply(&mut ui, batch).is_empty());
+        assert!(ui.handle(AppInput::Tick(later + ANSWER_DELAY)).is_empty());
+        assert!(ui.approval.as_ref().unwrap().comment.is_none());
+        assert!(screen(&ui).contains(crate::text::TEXT_REFUSED));
+    }
+}
+
+#[test]
+fn the_hint_stays_with_text_across_separate_reads() {
+    let shown = Instant::now();
+    let at = shown + ANSWER_DELAY;
+    let tab = at + ANSWER_DELAY * 2;
+    let next = tab + Duration::from_millis(150);
+    for batch in [
+        pass(next, keys("y\n")),
+        pass(next, [TermEvent::Paste("draft".into())]),
+    ] {
+        let mut ui = permission_question(shown);
+        assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
+        assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
+        for gap in [ANSWER_GAP, Duration::from_millis(100)] {
+            assert!(ui.handle(AppInput::Tick(tab + gap)).is_empty());
+        }
+        assert!(apply(&mut ui, batch).is_empty());
+        assert!(ui.handle(AppInput::Tick(next + ANSWER_DELAY)).is_empty());
+        assert!(ui.approval.as_ref().unwrap().comment.is_none());
+        assert!(screen(&ui).contains("Tab — пояснение"));
+    }
+}
+
+#[test]
+fn a_marked_paste_shows_the_hint_until_the_comment_opens() {
+    let shown = Instant::now();
+    let mut ui = permission_question(shown);
+    let at = shown + ANSWER_DELAY;
+    let paste = TermEvent::Paste("y\ttext".into());
+    assert!(apply(&mut ui, pass(at, [paste])).is_empty());
+    assert!(ui.approval.as_ref().unwrap().comment.is_none());
+    assert!(screen(&ui).contains("Tab — пояснение. Не сработало? Нажмите ещё раз"));
+    let tab = at + ANSWER_DELAY;
+    assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
+    assert_eq!(ui.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+    assert!(!screen(&ui).contains("текст не принят"));
 }
 
 #[test]

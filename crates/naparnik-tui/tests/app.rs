@@ -1570,7 +1570,8 @@ fn a_burst_with_y_and_enter_neither_answers_nor_submits() {
 /// letter of the text (`о` is on the key of `j`) moves the highlight; the usual answers work.
 #[test]
 fn enter_after_text_that_was_not_taken_answers_nothing() {
-    const REFUSED: &str = "Открыт вопрос, текст не принят: сначала ответьте";
+    const REFUSED: &str =
+        "текст не принят · y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз";
     let allow = approval_op(14, r#"{"type":"allow"}"#);
     let codes: Vec<KeyCode> = "обнови проект".chars().map(KeyCode::Char).collect();
     for pasted in [false, true] {

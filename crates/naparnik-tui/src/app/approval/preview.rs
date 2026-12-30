@@ -143,7 +143,7 @@ impl ApprovalPrompt {
 
     /// The frame being prepared counts towards the hint, but only a drawn frame
     /// counts towards approval.
-    fn show_task_hint(&self) -> bool {
+    pub(super) fn show_task_hint(&self) -> bool {
         let (first, end, total) = self.scroll.window.get();
         let last_page = first <= self.scroll.seen.get() && end == total;
         end > 0 && !last_page && !self.scroll.complete() && self.comment.is_none()

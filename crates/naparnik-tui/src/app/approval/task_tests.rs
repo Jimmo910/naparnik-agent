@@ -10,7 +10,7 @@ fn open(width: u16, task: &str, agent: Option<AgentQuestion>) -> App {
     open_with_tools(width, task, agent, &["run_agent"])
 }
 
-fn open_with_tools(width: u16, task: &str, agent: Option<AgentQuestion>, tools: &[&str]) -> App {
+fn started_turn(width: u16) -> App {
     let mut app = App::new(AppOptions {
         width,
         height: 24,
@@ -20,6 +20,11 @@ fn open_with_tools(width: u16, task: &str, agent: Option<AgentQuestion>, tools: 
     });
     app.set_adaptive_screen(true);
     app.handle(AppInput::Engine(Event::TurnStarted));
+    app
+}
+
+fn open_with_tools(width: u16, task: &str, agent: Option<AgentQuestion>, tools: &[&str]) -> App {
+    let mut app = started_turn(width);
     for &name in tools {
         app.handle(AppInput::Engine(Event::ToolCallStarted {
             call_id: "c1".into(),
@@ -40,6 +45,20 @@ fn open_with_tools(width: u16, task: &str, agent: Option<AgentQuestion>, tools: 
         reads_outside: Vec::new(),
         always: None,
     }));
+    app
+}
+
+fn command(width: u16, summary: String) -> App {
+    let mut app = started_turn(width);
+    app.approval = Some(ApprovalPrompt::new(
+        7,
+        ApprovalKind::Unsandboxed,
+        summary,
+        Some(Risk::Execute),
+        None,
+        None,
+        Some("run_command"),
+    ));
     app
 }
 
@@ -74,6 +93,107 @@ fn answer(decision: Decision) -> AppEffect {
 }
 
 const START: Option<AgentQuestion> = Some(AgentQuestion::Start { sandboxed: true });
+
+fn scroll_after_paste(app: &mut App, hint: &str, ignored: &[KeyCode]) {
+    assert!(!screen(app).contains("TAIL"));
+    assert!(app.handle(AppInput::Paste("draft".into())).is_empty());
+    let mut at = Instant::now();
+    let mut shown = screen(app);
+    for &code in ignored {
+        assert!(shown.lines().any(|line| line == hint), "{shown}");
+        assert!(press(app, &mut at, code).is_empty());
+        assert!(app.approval.as_ref().unwrap().comment.is_none());
+        shown = screen(app);
+    }
+    for _ in 0..40 {
+        if shown.contains("TAIL") {
+            break;
+        }
+        assert!(shown.lines().any(|line| line == hint), "{shown}");
+        at += ANSWER_DELAY;
+        let down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        assert!(app.handle(AppInput::Key(down, at)).is_empty());
+        shown = screen(app);
+    }
+    assert!(shown.contains("TAIL"), "{shown}");
+    assert!(
+        shown.lines().any(|line| line.contains("текст не принят")
+            && line.contains("y/n")
+            && line.contains("Tab")),
+        "{shown}"
+    );
+    assert_eq!(
+        press(app, &mut at, KeyCode::Char('y')),
+        [answer(Decision::Allow)]
+    );
+}
+
+#[test]
+fn a_refused_paste_prompts_to_scroll_before_answering_a_long_command() {
+    let ignored = [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Tab];
+    for width in [39, 40, 59, 60, 79, 80] {
+        let mut app = command(width, format!("{}echo TAIL", "echo step\n".repeat(30)));
+        let hint = match width {
+            39 => "текст не принят · PgDn до конца",
+            40 | 59 => "текст не принят · сначала листайте: PgDn",
+            _ => "текст не принят · сначала долистайте команду до конца (PgDn)",
+        };
+        scroll_after_paste(&mut app, hint, &ignored);
+    }
+}
+
+#[test]
+fn a_refused_paste_offers_only_refusal_until_the_task_has_been_read() {
+    for width in [39, 40, 59, 60, 79, 80] {
+        let task = format!("{}TAIL", "step\n".repeat(30));
+        let mut app = open(width, &task, START);
+        let hint = "текст не принят · повторите n или Tab";
+        scroll_after_paste(&mut app, hint, &[KeyCode::Char('y')]);
+
+        let mut low = open(width, &task, START);
+        low.handle(AppInput::Paste("draft".into()));
+        let prompt = low.approval.as_ref().unwrap();
+        let lines = prompt.window(width, Theme::default(), 6);
+        assert!(lines[0].to_string().contains("Увеличьте высоту окна"));
+        assert_eq!(lines.last().unwrap().to_string(), hint);
+    }
+}
+
+#[test]
+fn the_refusal_keys_in_the_paste_hint_work_on_the_first_task_page() {
+    for code in [KeyCode::Char('n'), KeyCode::Tab] {
+        let mut app = open(40, &"step\n".repeat(30), START);
+        app.handle(AppInput::Paste("draft".into()));
+        let shown = screen(&app);
+        assert!(shown.contains(text::TASK_SCROLL_HINT), "{shown}");
+        assert!(shown.contains("повторите n или Tab"), "{shown}");
+        let fx = press(&mut app, &mut Instant::now(), code);
+        if code == KeyCode::Tab {
+            assert!(fx.is_empty());
+            assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+        } else {
+            assert_eq!(fx, [answer(Decision::Deny { comment: None })]);
+        }
+    }
+}
+
+#[test]
+fn a_low_window_replaces_only_the_key_legend_with_the_paste_hint() {
+    let mut app = command(60, "echo first\necho last".into());
+    app.handle(AppInput::Resize(60, 18));
+    let first = screen(&app);
+    let (body, _) = first.split_once("↑↓ и Enter").unwrap();
+    assert!(body.contains("echo last") && body.contains("Нет, с пояснением (Tab)"));
+    assert!(app.handle(AppInput::Paste("draft".into())).is_empty());
+    let shown = screen(&app);
+    let (before_hint, _) = shown
+        .split_once("текст не принят · y/n, Tab — пояснение")
+        .unwrap();
+    assert_eq!(before_hint, body);
+    assert!(!shown.contains("↑↓ и Enter"), "{shown}");
+    let yes = press(&mut app, &mut Instant::now(), KeyCode::Char('y'));
+    assert_eq!(yes, [answer(Decision::Allow)]);
+}
 
 #[test]
 fn an_ask_rule_question_uses_the_latest_call_with_its_id() {

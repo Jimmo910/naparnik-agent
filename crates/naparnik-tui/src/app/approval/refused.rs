@@ -227,7 +227,17 @@ impl ApprovalPrompt {
             out = self.dialog(width, theme, rows);
             out.pop();
         }
-        let notice = Line::from(Span::styled(text::TEXT_REFUSED, theme.warning()));
+        let hint = if self.asked.is_some() {
+            text::ANSWER_FIRST.to_owned()
+        } else if self.slash_input {
+            text::slash_refused(width)
+        } else if self.show_task_hint() || self.scroll.window.get().1 == 0 {
+            text::scroll_refused(width, self.preview_kind == super::PreviewKind::AgentTask)
+        } else {
+            let comment = self.choices().contains(&super::Choice::DenyWithComment);
+            text::approval_refused(width, comment)
+        };
+        let notice = Line::from(Span::styled(hint, theme.warning()));
         out.push(truncate(notice, width));
         out
     }

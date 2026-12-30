@@ -254,6 +254,50 @@ fn check_approved(server: &MockServer) {
 }
 
 #[test]
+#[ignore = "CI only, needs python3 with pyte"]
+fn the_permission_hint_guides_the_user_to_the_comment() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    server.expect_request(
+        Expectation::post(&p("/conversations")).respond(MockResponse::json(
+            200,
+            &json!({"uuid": CONV, "create_time": "2026-12-17T15:43:28.664486+00:00"}),
+        )),
+    );
+    let call = ("c1", "run_command", r#"{"command": "echo smoke-ok"}"#);
+    let question = SseBuilder::new()
+        .user_echo("u1", None)
+        .assistant_start("a1", "u1")
+        .assistant_final("a1", "u1", "", &[call], "tool_calls", None);
+    let done = "Команда отменена.";
+    let reply = SseBuilder::new()
+        .tool_message("t1", "a1", "c1", "run_command", "rejected", Some("n"))
+        .assistant_start("a2", "t1")
+        .text("a2", done)
+        .assistant_final("a2", "t1", done, &[], "stop", None);
+    let messages = p(&format!("/conversations/{CONV}/messages"));
+    server.expect_request(
+        Expectation::post(&messages)
+            .json_body_contains(json!({"role": "user"}))
+            .respond(MockResponse::sse(question.into_bytes())),
+    );
+    server.expect_request(
+        Expectation::post(&messages)
+            .json_body_contains(json!({
+                "role": "tool",
+                "content": [{"tool_call_id": "c1", "status": "rejected", "content": "n"}]
+            }))
+            .respond(MockResponse::sse(reply.into_bytes())),
+    );
+    expect_status_budget(&server, 1);
+    sb.drive(&server, "comment-tab");
+    server.verify();
+}
+
+#[test]
 #[ignore = "needs python3 with pyte (NAPARNIK_PTY_PYTHON); run by scripts/pty-smoke.sh"]
 fn adaptive_mode_needs_no_cursor_reply_and_restores_the_terminal() {
     let sb = Sandbox::new();
