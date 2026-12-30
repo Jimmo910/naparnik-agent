@@ -489,13 +489,12 @@ pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     )
 }
 
-/// The refusal when the project holds too many directories with a file named `HEAD`
+/// The refusal when too many directories with a file named `HEAD` need individual rules
 /// ([`crate::sandbox::SandboxError::TooManyHeadDirs`]).
 pub(crate) fn sandbox_too_many_head_dirs(limit: usize) -> String {
     format!(
-        "в проекте слишком много каталогов с файлом HEAD вне .git (тестовых репозиториев) для \
-         песочницы (больше {limit}); запустите naparnik в каталоге поменьше или выключите \
-         песочницу настройкой [sandbox] mode = \"off\" в пользовательских настройках"
+        "в проекте больше {limit} каталогов с файлом HEAD, для которых песочнице нужны отдельные \
+         правила. Запустите naparnik в каталоге поменьше"
     )
 }
 
@@ -610,6 +609,14 @@ pub(crate) fn sandbox_private_tmp(
                      выключите песочницу";
     let why = match problem {
         TmpProblem::NoDataDir => "у сессии нет каталога данных программы".to_owned(),
+        TmpProblem::Overlap(path) => {
+            return format!(
+                "песочница не может одновременно выделить сессии временный каталог {} \
+                 и открыть {} только для чтения. Проверьте пути в настройках [sandbox] и Git",
+                dir.display(),
+                path.display()
+            );
+        }
         TmpProblem::ReadOnly => format!("файловая система только для чтения; {other_dir}"),
         TmpProblem::NoExec => format!(
             "файловая система смонтирована с noexec (из /tmp команд не запускались бы \

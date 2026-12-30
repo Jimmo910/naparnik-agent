@@ -60,10 +60,16 @@ pub fn rename_guards(mounts: &BwrapMounts) -> Vec<PathBuf> {
         .chain(&mounts.hidden_files)
         .chain(&mounts.hidden_dirs);
     for path in protected {
+        // A host path inside a private mount starts at the first explicit root there.
+        let private = mounts
+            .private_tmp
+            .iter()
+            .find(|(_, dest)| path.starts_with(dest));
         let Some(root) = mounts
             .write_roots
             .iter()
             .filter(|root| path.starts_with(root) && path != *root)
+            .filter(|root| private.is_none_or(|(_, dest)| root.starts_with(dest)))
             .min_by_key(|root| root.components().count())
         else {
             continue;

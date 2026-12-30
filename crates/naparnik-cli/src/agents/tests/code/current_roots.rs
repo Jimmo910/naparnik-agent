@@ -1,8 +1,81 @@
 #![cfg(test)]
 
 use super::*;
+use naparnik_core::sandbox::{
+    Availability, ProbeRunner, SandboxBackend, SandboxError, SandboxPolicy,
+};
+use naparnik_tools::command::SystemProbeRunner;
 use naparnik_tools::git_settings::SettingsError;
 use std::fs;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
+
+#[derive(Debug)]
+struct Grants {
+    started: mpsc::Sender<()>,
+    finish: Mutex<mpsc::Receiver<()>>,
+}
+
+impl SandboxBackend for Grants {
+    fn name(&self) -> &'static str {
+        "grants"
+    }
+
+    fn probe(&self, _: &dyn ProbeRunner) -> Availability {
+        Availability::Available
+    }
+
+    fn wrap(&self, _: &SandboxPolicy, argv: &[String]) -> Result<Vec<String>, SandboxError> {
+        Ok(argv.to_vec())
+    }
+
+    fn policy_changed(&self, _: &SandboxPolicy) -> Result<(), SandboxError> {
+        self.started.send(()).unwrap();
+        self.finish
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn finishing_a_copy_waits_for_the_directory_grant() {
+    let tmp = repository();
+    let (root, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+    let shared = tempfile::tempdir().unwrap();
+    let file = include(&root, shared.path());
+    let (started, wait) = mpsc::channel();
+    let (done, finish) = mpsc::channel();
+    let backend = Grants {
+        started,
+        finish: Mutex::new(finish),
+    };
+    let sandbox = Arc::new(CommandSandbox::new(
+        SandboxMode::Auto,
+        SandboxPolicy::default(),
+        Arc::new(backend),
+        &SystemProbeRunner,
+    ));
+    let store = store::Store::new(&data, SESSION, &root, &root, Arc::clone(&sandbox));
+    let copy = store.copy().await.unwrap();
+    let dir = shared.path().to_owned();
+    let grant = tokio::task::spawn_blocking(move || sandbox.add_root(&dir, None));
+    wait.recv_timeout(Duration::from_secs(20)).unwrap();
+    let mut check = std::pin::pin!(store.finish(&copy));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut check)
+            .await
+            .is_err()
+    );
+    done.send(()).unwrap();
+    grant.await.unwrap().unwrap();
+    assert!(matches!(
+        check.await,
+        Err(Error::Settings(SettingsError::Include(path))) if path == file
+    ));
+}
 
 fn include(project: &Path, dir: &Path) -> String {
     let file = dir.join("shared.cfg");
@@ -111,7 +184,7 @@ async fn a_saved_directory_stays_apart_from_those_open_now() {
     let closed = store::closed_of(&agents_dir(tmp.path()), &[]).unwrap();
     assert_eq!(closed.earlier, [before, now.clone()]);
     assert_eq!(closed.writable, [std::env::temp_dir()]);
-    assert_eq!(second.closed().writable, [now]);
+    assert_eq!(second.closed().await.unwrap().writable, [now]);
 }
 
 /// Breaks the saved list of the session with the directory `dir`; its path.

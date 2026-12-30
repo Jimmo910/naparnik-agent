@@ -327,11 +327,11 @@ pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     )
 }
 
-/// The refusal when the project holds too many directories with a file named `HEAD`.
+/// The refusal when too many directories with a file named `HEAD` need individual rules.
 pub(crate) fn sandbox_too_many_head_dirs(limit: usize) -> String {
     format!(
-        "the project has more than {limit} directories holding a file named HEAD outside .git \
-         (test repositories), too many for the sandbox's rules. Tell the user"
+        "more than {limit} directories with a HEAD file need individual \
+         sandbox rules. Tell the user to open a smaller project"
     )
 }
 
@@ -348,8 +348,7 @@ pub(crate) fn sandbox_protected_path_gone(path: &std::path::Path) -> String {
 /// The refusal when a `.git` under the write roots is a symlink.
 pub(crate) fn sandbox_git_symlink(path: &std::path::Path) -> String {
     format!(
-        "{} is a symlink: the sandbox can protect the repository it points to but not the link \
-         itself, so no sandboxed command runs while it is there. The user can replace the link \
+        "{} is a symlink. Ask the user to replace the link \
          with a .git file holding one line \"gitdir: <repository directory>\"",
         path.display()
     )
@@ -362,6 +361,16 @@ pub(crate) fn sandbox_git_path_file(path: &std::path::Path) -> String {
          does not know which git directory to protect and no sandboxed command runs while it is \
          there. The user can replace it with a regular file holding one line, as git writes it",
         path.display()
+    )
+}
+
+/// The common directory named in a worktree's `commondir` is unavailable.
+pub(crate) fn sandbox_git_common_dir(file: &std::path::Path, dir: &std::path::Path) -> String {
+    format!(
+        "cannot open the common Git directory {}. Ask the user to check the path in {} \
+         and the directory permissions",
+        dir.display(),
+        file.display()
     )
 }
 
@@ -384,6 +393,14 @@ pub(crate) fn sandbox_private_tmp(
     use crate::sandbox::bwrap::TmpProblem;
     let why = match problem {
         TmpProblem::NoDataDir => "the session has no data directory".to_owned(),
+        TmpProblem::Overlap(path) => {
+            return format!(
+                "the private temporary directory {} conflicts with the read-only mount {}. \
+                 Ask the user to check the sandbox and Git paths",
+                dir.display(),
+                path.display()
+            );
+        }
         TmpProblem::ReadOnly => "its file system is read-only".to_owned(),
         TmpProblem::NoExec => "its file system is mounted noexec".to_owned(),
         TmpProblem::Replaced => "it is no longer the directory the session made".to_owned(),
