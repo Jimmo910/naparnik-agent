@@ -180,10 +180,17 @@ fn only_edits_in_the_dump_build_its_directory_map() {
 fn the_directory_limit_reports_where_the_search_stopped() {
     let (_tmp, root) = place_with(&[(1, CATALOG)]);
     let lock = SupportLock::default();
+    assert_eq!(lock.directory_limit(), 300_000);
     lock.memory().directory_limit = Some(1);
     let files = [root.join(CATALOG_MODULE)];
     let err = lock.check_in(&root, &files, &[], &[], &[]).unwrap_err();
     assert_eq!(err.parent(), Some(root.as_path()));
+    let (model, user) = text::ownership_unknown(&err, &root);
+    for message in [model, user] {
+        assert!(message.contains("[onec]"), "{message}");
+        assert!(message.contains("support = \"off\""), "{message}");
+        assert!(message.contains("config.toml"), "{message}");
+    }
     assert_eq!(lock.memory().directory_reads, 1);
     lock.memory().directory_limit = None;
     assert!(lock.check_in(&root, &files, &[], &[], &[]).is_ok());

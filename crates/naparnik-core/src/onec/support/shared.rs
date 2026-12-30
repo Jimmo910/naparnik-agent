@@ -1,15 +1,26 @@
 //! Logical names of edited files in collections that share directories.
 
+mod walk;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::DirEntry;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::places::{METADATA_DIRS, is_named, is_part_collection};
+use super::places::{METADATA_DIRS, is_named};
 use super::{LINK_STEPS, Support, SupportLock, occupied};
 
-const MAX_DIRS: usize = 50_000;
+const MAX_NAMES: usize = 50_000;
+
+/// File types stored in Configurator dumps and EDT sources, including templates and resources.
+fn dump_file(file: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "bsl", "xml", "mdo", "form", "bin", "distr", "cmi", "dcs", "dcsc", "dcss", "mxl", "mxlx",
+        "grs", "grsx", "geo", "html", "htm", "txt", "css", "js", "json", "xsd", "wsdl", "png",
+        "bmp", "gif", "jpg", "jpeg", "svg", "ico", "zip", "rights", "xsl", "xslt", "rtf",
+    ];
+    EXTENSIONS.iter().any(|ext| is_named(file.extension(), ext))
+}
 
 /// Shared by the agents that use this version of the support file.
 #[derive(Debug, Default)]
@@ -28,34 +39,43 @@ impl SupportLock {
         inputs: &BTreeSet<PathBuf>,
         files: &[PathBuf],
         unlisted: &[PathBuf],
+        canonical: impl Fn(&Path) -> io::Result<PathBuf>,
     ) -> Result<BTreeSet<PathBuf>, PathBuf> {
         let mut roots = HashSet::new();
         let mut found = BTreeSet::new();
+        let search_all = !unlisted.is_empty() || files.iter().any(|file| dump_file(file));
         for input in inputs {
-            let Some(root) = input.parent().and_then(Path::parent) else {
+            let Some(dir) = input.parent().and_then(Path::parent) else {
                 continue;
             };
-            if roots.contains(root) || !occupied(input) {
+            if !occupied(input) {
                 continue;
             }
-            let inside = files.iter().any(|path| path.starts_with(root));
-            let failed = unlisted
+            // Resolve the root only. The name of the support file selects its format.
+            let real = canonical(dir);
+            let root = real.as_deref().unwrap_or(dir);
+            if roots.contains(root) {
+                continue;
+            }
+            let suffix = input.strip_prefix(dir).map_err(|_| dir.to_owned())?;
+            let key = root.join(suffix);
+            let inside = files
                 .iter()
-                .find(|dir| dir.starts_with(root) || in_linked_collection(root, dir));
-            if failed.is_none() && !inside && !self.reached(input, root, files) {
+                .any(|p| p.starts_with(root) || p.starts_with(dir));
+            if !search_all && !inside && !self.reached(&key, root, files) {
                 continue;
             }
-            if *self.support(input) == Support::Absent {
+            if *self.support(&key) == Support::Absent {
                 continue;
             }
-            if let Some(dir) = failed {
-                return Err(dir.clone());
-            }
-            roots.insert(root);
-            let cache = self.shared_cache(input).unwrap_or_default();
+            roots.insert(root.to_owned());
+            let cache = {
+                let mut memory = self.memory();
+                Arc::clone(memory.data.maps.entry(key).or_default())
+            };
             let mut index = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
             if index.is_none() {
-                *index = Some(self.directory_map(root)?);
+                *index = Some(self.directory_map(root, &canonical, real.is_ok())?);
             }
             if let Some(index) = &*index {
                 index.collect(root, files, unlisted, &mut found)?;
@@ -64,59 +84,18 @@ impl SupportLock {
         Ok(found)
     }
 
-    fn shared_cache(&self, input: &Path) -> Option<Arc<Cache>> {
-        let memory = self.memory();
-        memory
-            .files
-            .get(input)
-            .map(|entry| Arc::clone(&entry.shared))
-    }
-
-    /// Check a real path against the destinations we know before starting a walk.
+    /// For other file types use known destinations or a direct collection link.
     fn reached(&self, input: &Path, root: &Path, files: &[PathBuf]) -> bool {
-        if let Some(cache) = self.shared_cache(input) {
-            let index = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(index) = &*index {
-                return files.iter().any(|file| index.covers(file));
-            }
+        let cache = self.memory().data.maps.get(input).cloned();
+        if let Some(cache) = cache
+            && let Ok(index) = cache.0.try_lock()
+            && let Some(index) = &*index
+        {
+            return files.iter().any(|file| index.covers(file));
         }
         files.iter().any(|file| {
             file.ancestors().any(super::object_link) && in_linked_collection(root, file)
         })
-    }
-
-    fn directory_map(&self, root: &Path) -> Result<Index, PathBuf> {
-        let mut index = Index::default();
-        let start = root.canonicalize().map_err(|_| root.to_owned())?;
-        if start != root {
-            index.links.insert(start.clone(), vec![root.to_owned()]);
-        }
-        let mut pending = vec![(start, Level::Dump)];
-        let mut visited = HashSet::new();
-        #[cfg(test)]
-        let limit = self.memory().directory_limit.unwrap_or(MAX_DIRS);
-        #[cfg(not(test))]
-        let limit = MAX_DIRS;
-        while let Some((dir, level)) = pending.pop() {
-            if !visited.insert(dir.clone()) {
-                continue;
-            }
-            if visited.len() > limit {
-                return Err(dir);
-            }
-            #[cfg(test)]
-            {
-                self.memory().directory_reads += 1;
-            }
-            let entries = dir.read_dir().map_err(|_| dir.clone())?;
-            for entry in entries {
-                let entry = entry.map_err(|_| dir.clone())?;
-                index
-                    .record(&entry, level, &mut pending)
-                    .map_err(|_| dir.clone())?;
-            }
-        }
-        Ok(index)
     }
 }
 
@@ -130,59 +109,9 @@ fn in_linked_collection(root: &Path, file: &Path) -> bool {
     })
 }
 
-#[derive(Clone, Copy)]
-enum Level {
-    Dump,
-    Collection,
-    Object,
-}
-
-impl Level {
-    fn child(self, path: &Path) -> Option<Self> {
-        let name = path.file_name();
-        match self {
-            Self::Collection => Some(Self::Object),
-            Self::Dump if METADATA_DIRS.iter().any(|dir| is_named(name, dir)) => {
-                Some(Self::Collection)
-            }
-            Self::Object if is_part_collection(name) => Some(Self::Collection),
-            _ => None,
-        }
-    }
-}
-
 impl Index {
     fn covers(&self, path: &Path) -> bool {
         path.ancestors().any(|p| self.links.contains_key(p))
-    }
-
-    fn record(
-        &mut self,
-        entry: &DirEntry,
-        level: Level,
-        pending: &mut Vec<(PathBuf, Level)>,
-    ) -> io::Result<()> {
-        let path = entry.path();
-        let child = level.child(&path);
-        if child.is_none() && matches!(level, Level::Dump) {
-            return Ok(());
-        }
-        if linked(entry)? {
-            let target = path.canonicalize()?;
-            if let Some(child) = child
-                && target.metadata()?.is_dir()
-            {
-                pending.push((target.clone(), child));
-            }
-            if target != path {
-                self.links.entry(target).or_default().push(path);
-            }
-        } else if let Some(child) = child
-            && entry.file_type()?.is_dir()
-        {
-            pending.push((path, child));
-        }
-        Ok(())
     }
 
     fn collect(
@@ -193,7 +122,7 @@ impl Index {
         found: &mut BTreeSet<PathBuf>,
     ) -> Result<(), PathBuf> {
         for dir in unlisted {
-            if self.covers(dir) {
+            if dir.starts_with(root) || self.covers(dir) || in_linked_collection(root, dir) {
                 return Err(dir.clone());
             }
         }
@@ -231,7 +160,7 @@ impl Index {
                     name.push(rest);
                 }
                 if names.insert(name.clone()) {
-                    if names.len() > MAX_DIRS {
+                    if names.len() > MAX_NAMES {
                         return Err(target.to_owned());
                     }
                     self.expand(&name, branch, names)?;
@@ -241,17 +170,4 @@ impl Index {
         }
         Ok(())
     }
-}
-
-#[cfg(windows)]
-fn linked(entry: &DirEntry) -> io::Result<bool> {
-    use std::os::windows::fs::MetadataExt as _;
-
-    const REPARSE_POINT: u32 = 0x400;
-    Ok(entry.metadata()?.file_attributes() & REPARSE_POINT != 0)
-}
-
-#[cfg(not(windows))]
-fn linked(entry: &DirEntry) -> io::Result<bool> {
-    Ok(entry.file_type()?.is_symlink())
 }

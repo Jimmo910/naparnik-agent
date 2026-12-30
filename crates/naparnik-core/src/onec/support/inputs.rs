@@ -124,7 +124,7 @@ impl SupportLock {
             targets.contains(target.as_path())
                 || (!missing.is_empty() && !target.exists() && missing.contains(&folded(&target)))
         };
-        let mut related = self.shared_objects(&inputs, files, unlisted)?;
+        let mut related = self.shared_objects(&inputs, files, unlisted, Path::canonicalize)?;
         related.extend(
             inputs
                 .into_iter()
@@ -192,7 +192,7 @@ fn source(path: &Path) -> Option<PathBuf> {
 }
 
 /// Follow both directory and file links when the final name is still to be created.
-fn future_source(path: &Path, dir: &Path) -> Option<PathBuf> {
+pub(super) fn future_source(path: &Path, dir: &Path) -> Option<PathBuf> {
     let mut path = path.to_owned();
     for _ in 0..super::LINK_STEPS {
         let link = path

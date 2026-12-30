@@ -191,10 +191,7 @@ impl State {
                 .iter()
                 .map(|file| edit_target(file, &cwd, &mut other, &support));
             let Some(mut paths) = targets.collect::<Option<Vec<_>>>() else {
-                return Err(other
-                    .unlisted
-                    .last()
-                    .map_or_else(unknown_path, |dir| ownership_unknown(dir, &root)));
+                return Err(unknown_path());
             };
             paths.extend(other.paths);
             let checked = support

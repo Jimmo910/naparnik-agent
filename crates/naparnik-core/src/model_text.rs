@@ -506,7 +506,11 @@ pub(crate) const DENIED_BY_RULE: &str = "denied by the rule";
 pub(crate) const EDIT_PATH_UNKNOWN: &str =
     "The edit path could not be verified. Use the full directory names.";
 pub(crate) fn ownership_unknown(dir: &str) -> String {
-    format!("Edit refused. Could not finish checking 1C objects in directory {dir}.")
+    format!(
+        "Edit refused. Could not finish checking 1C objects in directory {dir}. Ask the user \
+         how to proceed. The user can disable the entire check with support = \"off\" in the \
+         [onec] section of their config.toml."
+    )
 }
 pub(crate) const PLAN_READ_ONLY: &str = "plan mode allows only reading";
 pub(crate) const PLAN_MCP_NOT_ALLOWED: &str = "in plan mode MCP tools run only with an explicit \

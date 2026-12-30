@@ -308,6 +308,23 @@ fn the_distr_is_read_before_the_bin() {
 }
 
 #[test]
+fn a_configuration_directory_has_a_rule_at_its_real_path() {
+    let (tmp, root) = place();
+    project(&root, Some(&support(DISTRIBUTIVE, &[&[]])));
+    let dir = tmp.path().join("src").join("Configuration");
+    let shared = tmp.path().join("shared");
+    fs::rename(&dir, &shared).unwrap();
+    naparnik_testkit::link_dir(&shared, &dir).unwrap();
+    for file in [
+        "shared/ManagedApplicationModule.bsl",
+        "shared/Configuration.mdo",
+    ] {
+        let lock = SupportLock::default();
+        assert_eq!(locked(&lock, &root, file), ["src/Configuration"]);
+    }
+}
+
+#[test]
 fn a_closed_project_is_locked_with_its_new_objects() {
     let (_tmp, root) = place();
     project(&root, Some(&support(DISTRIBUTIVE, &[&[]])));

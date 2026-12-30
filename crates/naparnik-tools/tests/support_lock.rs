@@ -2,6 +2,8 @@
 //! Edits of objects on vendor support through the engine, with the real file tools.
 
 mod common;
+#[path = "support_lock/shared.rs"]
+mod shared;
 
 use std::fs;
 use std::path::{Path, PathBuf};

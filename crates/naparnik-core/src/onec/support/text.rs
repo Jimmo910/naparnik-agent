@@ -11,7 +11,11 @@ pub(crate) fn ownership_unknown(dir: &Path, project: &Path) -> (String, String) 
         Err(_) => label(&shown_root(dir), usize::MAX),
     };
     let model = crate::model_text::ownership_unknown(&dir);
-    let user = format!("Правка отклонена. Не удалось проверить объекты 1С в каталоге {dir}.");
+    let user = format!(
+        "Правка отклонена. Не удалось проверить объекты 1С в каталоге {dir}. \
+         Чтобы отключить проверку поддержки для всех объектов, укажите support = \"off\" \
+         в разделе [onec] пользовательского файла config.toml."
+    );
     (model, user)
 }
 

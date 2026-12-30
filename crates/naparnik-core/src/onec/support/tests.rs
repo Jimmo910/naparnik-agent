@@ -8,6 +8,8 @@ mod edt;
 mod lost;
 #[cfg(test)]
 mod parts;
+#[cfg(test)]
+mod shared_paths;
 
 const CONFIGURATION: u32 = 1;
 const CATALOG: u32 = 2;

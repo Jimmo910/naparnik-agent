@@ -12,6 +12,7 @@
 //! description that is there but cannot be read, or contradicts itself, does not switch the guard
 //! off.
 
+mod cache;
 mod distr;
 mod edt;
 mod inputs;
@@ -27,7 +28,6 @@ use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
 
 use super::{DumpFormat, OnecRoot, RootKind, display_path, label};
 use crate::config::SupportMode;
@@ -158,20 +158,11 @@ struct Memory {
     directory_limit: Option<usize>,
     /// The names stay with the session when the contents are read again.
     inputs: BTreeSet<PathBuf>,
-    /// By the support file.
-    files: HashMap<PathBuf, Cached>,
+    data: cache::Data,
     /// The objects the user let change.
     agreed: HashSet<ObjectKey>,
     warned: bool,
     warned_of_two: bool,
-}
-
-#[derive(Debug)]
-struct Cached {
-    source: PathBuf,
-    stamp: (u64, Option<SystemTime>),
-    support: Arc<Support>,
-    shared: Arc<shared::Cache>,
 }
 
 #[derive(Clone, Copy)]
@@ -274,24 +265,6 @@ impl SupportLock {
         self.memory().agreed.extend(keys);
     }
 
-    /// A background patch finished. Keep the known paths and read their contents anew.
-    pub fn refresh_after_patch(&self) {
-        self.memory().files.clear();
-    }
-
-    /// `files` (resolved paths) have just been written. A support file among them is read again even
-    /// if it has kept its size and time.
-    pub(crate) fn written(&self, files: &[PathBuf]) {
-        let mut memory = self.memory();
-        if files.iter().any(|file| input_parts(file).is_some()) {
-            memory.files.clear();
-        } else {
-            memory
-                .files
-                .retain(|_, entry| !files.contains(&entry.source));
-        }
-    }
-
     /// What is wrong with the support files of `dumps`, each problem once in a session.
     fn warn_once(&self, dumps: &[(Dump<'_>, Arc<Support>)], project: &Path) -> Vec<String> {
         let file = |dump: &Dump<'_>| shown_support_file(dump, project);
@@ -375,39 +348,6 @@ impl SupportLock {
         }
         found.retain(|(_, support)| **support != Support::Absent);
         found
-    }
-
-    fn support(&self, path: &Path) -> Arc<Support> {
-        self.remember_input(path);
-        let resolved = path.canonicalize();
-        self.support_at(path, resolved.as_deref().unwrap_or(path))
-    }
-
-    /// The name in the dump selects the format. Cache by source, size and modification time.
-    fn support_at(&self, path: &Path, source: &Path) -> Arc<Support> {
-        let stamp = match fs::metadata(source) {
-            Ok(meta) if meta.is_file() => (meta.len(), meta.modified().ok()),
-            Err(e) if e.kind() == ErrorKind::NotFound && !occupied(path) => {
-                return Arc::new(Support::Absent);
-            }
-            _ => return Arc::new(Support::Unknown),
-        };
-        let mut memory = self.memory();
-        if let Some(known) = memory.files.get(path)
-            && known.source == source
-            && known.stamp == stamp
-        {
-            return Arc::clone(&known.support);
-        }
-        let support = Arc::new(read(source, path.ends_with(edt::DISTR)));
-        let entry = Cached {
-            source: source.to_owned(),
-            stamp,
-            support: Arc::clone(&support),
-            shared: Arc::default(),
-        };
-        memory.files.insert(path.to_owned(), entry);
-        support
     }
 }
 
