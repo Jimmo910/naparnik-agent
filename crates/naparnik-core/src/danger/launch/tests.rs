@@ -922,6 +922,8 @@ const WINDOWS_REDIRECTS: &[&str] = &[
     r#"start >> "log"'naparnik.exe' acp"#,
     "naparnik > -log:exec doctor",
     "naparnik >> -log:acp --help",
+    "naparnik> --no-tui --version",
+    "naparnik >--no-tui --version",
     r#"cmd /c naparnik 2>&1"exec"'--' --help"#,
     r#"cargo run --bin naparnik -- 2>&1"exec"'--' --help"#,
     r#"pwsh -Command naparnik 2>&1"exec"'--' --help"#,
@@ -1146,7 +1148,7 @@ fn redirected_queries_check_the_complete_target() {
 }
 
 #[test]
-fn information_lines_with_inserted_characters_follow_the_literal_rule() {
+fn information_lines_with_inserted_characters_follow_the_approval_rules() {
     let mut insertions = vec!['&'];
     for c in '\0'..=char::MAX {
         if c.is_alphanumeric() || " \t-._/\\:~=,\"'|&".contains(c) {
@@ -1177,9 +1179,10 @@ fn information_lines_with_inserted_characters_follow_the_literal_rule() {
                     decision(&changed, Data);
                     continue;
                 }
+                let output = cfg!(windows) && WINDOWS_REDIRECTS.contains(&changed.as_str());
                 assert_eq!(
                     naparnik_launch(&changed),
-                    literal::naparnik_launch(&changed),
+                    literal::naparnik_launch(&changed) || output,
                     "{changed:?} at {at}"
                 );
             }
