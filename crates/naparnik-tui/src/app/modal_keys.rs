@@ -244,6 +244,8 @@ impl App {
         }
         if let Outcome::Decided(decision) = approval.key(key) {
             approval.pending = Some((decision, key.code, at));
+            // The answer belongs to the dialog in sight now, whatever was drawn before.
+            approval.hidden.set(false);
         }
     }
 

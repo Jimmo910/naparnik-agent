@@ -805,13 +805,15 @@ fn a_hidden_frame_cancels_a_queued_refusal() {
     let no = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
     assert!(app.handle(AppInput::Key(no, at)).is_empty());
     assert!(app.approval.as_ref().unwrap().pending.is_some());
-    // The dialog does not fit: the frame hides it, and the queued refusal goes with it.
+    // The dialog does not fit: the frame hides it, and the refusal is no longer in sight.
     app.handle(AppInput::Resize(80, 4));
     screen(&app);
-    assert!(app.approval.as_ref().unwrap().pending.is_none());
+    assert!(app.approval.as_ref().unwrap().hidden.get());
+    // The dialog fits again, yet the queued refusal goes with the frame that hid it.
     app.handle(AppInput::Resize(80, 24));
     screen(&app);
     assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY * 2)).is_empty());
+    assert!(app.approval.as_ref().unwrap().pending.is_none());
     assert!(app.approval.is_some());
 }
 

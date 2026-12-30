@@ -127,6 +127,9 @@ pub struct ApprovalPrompt {
     /// When the dialog was first seen on screen: the time of the first key or tick after a frame
     /// that showed it (reset when a frame cannot show it).
     pub(crate) shown_at: Cell<Option<Instant>>,
+    /// A frame without the whole dialog was drawn since an answer was queued: that answer was
+    /// meant for a dialog in sight (`refusal_stands`).
+    pub(crate) hidden: Cell<bool>,
     /// The decision, its key and the time it was read.
     pub pending: Option<(Decision, KeyCode, Instant)>,
     /// The scrolled window of the question ([`ApprovalPrompt::scroll_key`]).
@@ -187,6 +190,7 @@ impl ApprovalPrompt {
             on_screen: Cell::new(false),
             in_sight: Cell::new(false),
             shown_at: Cell::new(None),
+            hidden: Cell::new(false),
             pending: None,
             scroll: Scroll::default(),
         }
@@ -266,10 +270,10 @@ impl ApprovalPrompt {
         // while the frame shows it; an answer waits for the whole command, so its delay counts
         // anew once it can be taken. Any other dialog keeps the clock of an answer alone.
         if self.scrolls() {
-            // A frame without the dialog takes a queued answer with it: what was refused while
-            // the dialog was in sight must not go through after it was hidden and shown again.
+            // A frame without the dialog marks a queued answer: what was refused while the dialog
+            // was in sight must not go through after it was hidden and shown again.
             if !whole {
-                self.pending = None;
+                self.hidden.set(true);
             }
             if !whole || (active && !self.on_screen.get()) {
                 self.shown_at.set(None);

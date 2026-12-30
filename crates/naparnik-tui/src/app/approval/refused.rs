@@ -204,10 +204,12 @@ impl ApprovalPrompt {
     }
 
     /// A refusal of a command whose end is still to be scrolled to stands while the dialog is in
-    /// sight: only an approval waits for the whole command.
+    /// sight: only an approval waits for the whole command. A frame that hid the dialog after the
+    /// refusal was read cancels it: the refusal was meant for a dialog in sight.
     pub(in crate::app) fn refusal_stands(&self) -> bool {
         self.scrolls()
             && self.in_sight.get()
+            && !self.hidden.get()
             && self
                 .pending
                 .as_ref()
