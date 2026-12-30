@@ -68,7 +68,7 @@ impl ProjectScan {
             git::git_entries_with(&policy.git_roots, limits, policy.directory_probe)?
         };
         let parents = git::parent_entries(policy)?;
-        let linked = git::linked_dirs(&policy.linked_git);
+        let linked = git::linked_dirs(&policy.linked_git)?;
         for dir in parents.into_iter().chain(linked) {
             if !git.contains(&dir) {
                 git.push(dir);

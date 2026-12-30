@@ -1687,6 +1687,18 @@ fn the_common_git_directory_of_a_worktree_outside_the_write_roots_is_read_only()
     assert!(mounts.contains(&common), "{mounts:?}");
     assert!(!mounts.contains(&lib.join(".git")), "{mounts:?}");
 
+    let cache = SecretsCache::default();
+    let scan = || cache.scan(&policy, ScanLimits::default());
+    fs::write(&commondir, "../../shared\n").unwrap();
+    assert_eq!(
+        scan(),
+        Err(SandboxError::ScanDirectory(own.join("../../shared")))
+    );
+    let shared = common.join("shared");
+    fs::create_dir(&shared).unwrap();
+    let checked = scan().unwrap().git;
+    assert!(checked.contains(&own) && checked.contains(&shared));
+
     fs::rename(&commondir, own.join("moved")).unwrap();
     fs::create_dir(&commondir).unwrap();
     assert_eq!(read_only(&policy), plain);

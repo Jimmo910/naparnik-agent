@@ -356,10 +356,10 @@ pub(super) fn gitfile_dir(path: &Path) -> Result<Option<PathBuf>, &'static str> 
     Ok(named.and_then(|named| existing_dir(&path.parent()?.join(named))))
 }
 
-/// The existing common directory the file `commondir` of the git directory `git` names, relative
+/// The path the file `commondir` of the git directory `git` names, relative
 /// to `git` unless absolute. `Ok(None)`: there is no file, or it names no other directory. An
 /// error: the file cannot be read as [`read_small_bytes`] reads, or its path is not one here.
-pub(super) fn common_dir(git: &Path) -> Result<Option<PathBuf>, &'static str> {
+pub(super) fn common_path(git: &Path) -> Result<Option<PathBuf>, &'static str> {
     let Some(content) = read_small_bytes(&git.join(COMMON_DIR))? else {
         return Ok(None);
     };
@@ -368,7 +368,7 @@ pub(super) fn common_dir(git: &Path) -> Result<Option<PathBuf>, &'static str> {
         return Ok(None);
     }
     let named = path_from_bytes(named.to_vec()).ok_or("not UTF-8")?;
-    Ok(existing_dir(&git.join(named)))
+    Ok(Some(git.join(named)))
 }
 
 /// `path`, canonical, when it is a directory.
