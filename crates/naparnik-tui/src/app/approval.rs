@@ -35,9 +35,10 @@
 //! The question about a run without the sandbox never hides a line of its command: when the
 //! command does not fit, the dialog shows a window of it with a line "строки a-b из N" and
 //! PgDn/PgUp scroll it ([`ApprovalPrompt::scroll_key`]); the dialog counts as on
-//! screen, and takes an answer, only once every line of the command has been drawn. The reason
-//! under the question is one paragraph of at most 300 characters (the engine caps the model's
-//! reason, [`naparnik_core::display::paragraph`]).
+//! screen, and takes an answer, only once every line of the command has been drawn. Until then
+//! only a refusal is taken, and a key that would approve says to scroll the command to its end
+//! (`clipped_key` in `refused.rs`). The reason under the question is one paragraph of at most
+//! 300 characters (the engine caps the model's reason, [`naparnik_core::display::paragraph`]).
 //!
 //! An edit's question carries the engine's preview of the change (the unified diff); the dialog
 //! shows up to [`MAX_DIFF_LINES`](super::MAX_DIFF_LINES) lines between the question and the choices.
@@ -50,10 +51,12 @@ mod asked;
 mod diff;
 mod preview;
 mod refused;
+mod scroll;
 #[cfg(test)]
 mod task_tests;
 
 pub use diff::approval_diff;
+pub(crate) use scroll::Scroll;
 
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -113,8 +116,14 @@ pub struct ApprovalPrompt {
     slash_input: bool,
     /// Text was pasted or typed in a burst and not taken ([`refused`]).
     text_refused: bool,
+    /// A key that would approve came while the end of a command was not on screen: the line of
+    /// keys says to scroll the command to its end ([`refused`]).
+    approve_refused: Cell<bool>,
     /// The dialog can take input after the last frame (set by [`draw`](super::draw)).
     pub(crate) on_screen: Cell<bool>,
+    /// The last frame showed the dialog whole, though the end of a command may still be to
+    /// scroll to: what is in sight may be refused.
+    pub(crate) in_sight: Cell<bool>,
     /// When the dialog was first seen on screen: the time of the first key or tick after a frame
     /// that showed it (reset when a frame cannot show it).
     pub(crate) shown_at: Cell<Option<Instant>>,
@@ -122,115 +131,6 @@ pub struct ApprovalPrompt {
     pub pending: Option<(Decision, KeyCode, Instant)>,
     /// The scrolled window of the question ([`ApprovalPrompt::scroll_key`]).
     pub(crate) scroll: Scroll,
-}
-
-/// The window of the question's lines and how far it has been seen (set while drawing).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Scroll {
-    /// The first line of the window.
-    first: Cell<usize>,
-    /// The window of the last [`ApprovalPrompt::lines`]: first line, end (exclusive), total.
-    window: Cell<(usize, usize, usize)>,
-    /// Every line before this one has been drawn (the window grows it only from where it was).
-    seen: Cell<usize>,
-}
-
-impl Scroll {
-    /// PgDn and PgUp move by the height of the question window less one line.
-    pub(super) fn key(&self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::PageDown => self.step(true, usize::MAX),
-            KeyCode::PageUp => self.step(false, usize::MAX),
-            _ => return false,
-        }
-        true
-    }
-
-    /// A notch of the wheel; `false`: the whole question is in sight, nothing to scroll.
-    pub(super) fn wheel(&self, down: bool) -> bool {
-        let (first, end, total) = self.window.get();
-        if end - first >= total {
-            return false;
-        }
-        self.step(down, super::WHEEL_ROWS);
-        true
-    }
-
-    /// Moves by `rows`, at most by the window less one line: no line is ever skipped.
-    fn step(&self, down: bool, rows: usize) {
-        let (first, end, total) = self.window.get();
-        let step = end.saturating_sub(first).saturating_sub(1).max(1).min(rows);
-        self.first.set(match down {
-            true if end < total => first + step,
-            true => first,
-            false => first.saturating_sub(step),
-        });
-    }
-
-    /// Unsandboxed runs require scrolling through the question.
-    /// Other questions show the first and last lines around a cut ([`middle_cut`]).
-    pub(super) fn within(
-        &self,
-        require_all: bool,
-        question: Vec<Line<'static>>,
-        room: usize,
-        theme: Theme,
-    ) -> Vec<Line<'static>> {
-        if require_all {
-            return self.scrolled(&question, room, theme, text::approval_scroll);
-        }
-        self.window.set((0, question.len(), question.len()));
-        middle_cut(question, room, theme)
-    }
-
-    /// `lines` in at most `room` rows: a window of them and `marker` (its first and last line, the
-    /// total) when they do not fit.
-    pub(super) fn scrolled(
-        &self,
-        lines: &[Line<'static>],
-        room: usize,
-        theme: Theme,
-        marker: fn(usize, usize, usize) -> String,
-    ) -> Vec<Line<'static>> {
-        let total = lines.len();
-        let range = self.page(total, room);
-        let mut out = lines[range.clone()].to_vec();
-        if total <= room {
-            return out;
-        }
-        out.push(Line::from(Span::styled(
-            marker(range.start + 1, range.end, total),
-            theme.dim(),
-        )));
-        out
-    }
-
-    /// Keep one row for the position marker when there are several pages.
-    fn page(&self, total: usize, room: usize) -> std::ops::Range<usize> {
-        if total <= room {
-            self.window.set((0, total, total));
-            return 0..total;
-        }
-        let height = room.saturating_sub(1).max(1);
-        let first = self.first.get().min(total - height);
-        self.first.set(first);
-        self.window.set((first, first + height, total));
-        first..first + height
-    }
-
-    /// Every line of the question has been drawn.
-    pub(super) fn complete(&self) -> bool {
-        let (_, _, total) = self.window.get();
-        self.seen.get() >= total
-    }
-
-    /// The window just drawn counts as seen when it starts within what was seen already.
-    pub(super) fn drawn(&self) {
-        let (first, end, _) = self.window.get();
-        if first <= self.seen.get() {
-            self.seen.set(self.seen.get().max(end));
-        }
-    }
 }
 
 /// What a key did in the dialog.
@@ -283,7 +183,9 @@ impl ApprovalPrompt {
             comment_pace: refused::CommentPace::default(),
             slash_input: false,
             text_refused: false,
+            approve_refused: Cell::new(false),
             on_screen: Cell::new(false),
+            in_sight: Cell::new(false),
             shown_at: Cell::new(None),
             pending: None,
             scroll: Scroll::default(),
@@ -360,9 +262,15 @@ impl ApprovalPrompt {
         } else {
             whole && (self.asked.is_some() || self.scroll.complete())
         };
-        self.on_screen.set(active);
-        if !active {
+        // What is in sight may be refused, so the dialog counts as seen while the frame shows it.
+        // An answer waits for the whole question, so its delay counts anew once it can be taken.
+        if !whole || (active && !self.on_screen.get()) {
             self.shown_at.set(None);
+        }
+        self.in_sight.set(whole);
+        self.on_screen.set(active);
+        if active {
+            self.approve_refused.set(false);
         }
     }
 
@@ -524,6 +432,12 @@ impl ApprovalPrompt {
                     theme.dim(),
                 )));
             }
+            None if self.approve_refused.get() && !self.scroll.last_line_in_sight() => {
+                // A key that would approve came before the end of the command was in sight: the
+                // line of keys gives way to the hint to scroll, as on an agent's task.
+                let hint = text::scroll_hint(width, false);
+                lines.push(Line::from(Span::styled(hint, theme.warning())));
+            }
             None => {
                 lines.push(Line::from(Span::styled(self.keys(), theme.dim())));
             }
@@ -608,27 +522,6 @@ fn capitalize(line: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
-}
-
-/// `lines` in at most `room` lines (but never fewer than two): the first ones, "… ещё N строк",
-/// the last ones.
-fn middle_cut(lines: Vec<Line<'static>>, room: usize, theme: Theme) -> Vec<Line<'static>> {
-    if lines.len() <= room {
-        return lines;
-    }
-    let keep = room.max(2) - 1;
-    let first = keep.div_ceil(2);
-    let last = keep - first;
-    let hidden = lines.len() - first - last;
-    let mut out = Vec::with_capacity(keep + 1);
-    let mut rest = lines.into_iter();
-    out.extend(rest.by_ref().take(first));
-    out.push(Line::from(Span::styled(
-        text::more_lines(hidden),
-        theme.dim(),
-    )));
-    out.extend(rest.skip(hidden));
-    out
 }
 
 #[cfg(test)]

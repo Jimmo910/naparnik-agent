@@ -2,16 +2,21 @@
 //! Otherwise the Enter the user presses to send it must not answer. A letter of such text
 //! may have moved the highlight (`j` is also `о`), so the highlight goes, and only the arrows
 //! bring it back.
+//!
+//! While the end of a command is not on screen nothing is approved: text and approving keys get
+//! the hint to scroll ([`ApprovalPrompt::clipped_key`]), and only a refusal is taken
+//! ([`ApprovalPrompt::refusal_key`]).
 
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
+use naparnik_core::protocol::Decision;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::ApprovalPrompt;
+use super::{ApprovalPrompt, Outcome};
 use crate::app::field::line_break;
 use crate::app::lines::truncate;
 use crate::input::{Pace, clean};
@@ -142,11 +147,18 @@ impl ApprovalPrompt {
         false
     }
 
-    /// A clipped dialog can only edit or close an open field, never answer.
-    pub(in crate::app) fn clipped_key(&mut self, key: KeyCode) {
+    /// A clipped dialog can only edit or close an open field, never answer. A key of a burst is
+    /// text that no field takes: it is refused as a paste is, with the hint to scroll. A key that
+    /// would approve only gets the hint to scroll the command to its end.
+    pub(in crate::app) fn clipped_key(&mut self, key: KeyEvent, burst: bool) {
         self.pending = None;
         self.comment_pace.hint = Hint::Typing;
-        match key {
+        if burst {
+            self.refuse_text();
+        } else if self.comment.is_none() {
+            self.approve_refused.set(self.scrolls());
+        }
+        match key.code {
             KeyCode::Esc => self.comment = None,
             KeyCode::Backspace => {
                 if let Some(field) = &mut self.comment {
@@ -155,6 +167,16 @@ impl ApprovalPrompt {
             }
             _ => {}
         }
+    }
+
+    /// The key would refuse the question (a decision that allows nothing): an unread command may
+    /// be refused, never approved, so such a key is taken while its end is not on screen.
+    pub(in crate::app) fn refusal_key(&self, key: KeyEvent) -> bool {
+        if self.comment.is_some() {
+            return false;
+        }
+        let mut probe = self.clone();
+        matches!(probe.key(key), Outcome::Decided(Decision::Deny { .. }))
     }
 
     /// A key of a burst (a paste typed by the terminal): it answers nothing; in the comment field

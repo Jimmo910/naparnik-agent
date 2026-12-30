@@ -389,7 +389,7 @@ impl App {
                 self.tick_startup(now);
                 self.tick_field(now, &mut fx);
                 if let Some(approval) = &self.approval
-                    && approval.on_screen.get()
+                    && (approval.on_screen.get() || approval.in_sight.get())
                     && approval.shown_at.get().is_none()
                 {
                     approval.shown_at.set(Some(now));

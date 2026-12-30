@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use naparnik_core::protocol::{Event, Op};
+use naparnik_core::protocol::{Decision, Event, Op};
 
 use super::trust::Answer;
 use super::{
@@ -180,7 +180,13 @@ impl App {
         let Some(approval) = &mut self.approval else {
             return;
         };
-        let cancel = burst || !approval.on_screen.get();
+        // A hidden dialog cancels an answer that would approve it; a refusal stands, for the end
+        // of a command may still be to scroll to.
+        let refuses = approval
+            .pending
+            .as_ref()
+            .is_some_and(|(decision, ..)| matches!(decision, Decision::Deny { .. }));
+        let cancel = burst || (!approval.on_screen.get() && !refuses);
         if let Some((decision, ..)) =
             take_answer(&mut approval.pending, now, cancel, |(_, code, at)| {
                 (*code, *at)
@@ -214,12 +220,18 @@ impl App {
         if approval.blocks_slash(key) || approval.scroll_key(key) {
             return;
         }
-        if !approval.on_screen.get() {
-            approval.clipped_key(key.code);
+        // The end of a command is not on screen yet: a refusal is taken as with the whole
+        // question in sight; text, a key that would approve and anything else only get the hint
+        // to scroll ([`ApprovalPrompt::clipped_key`]).
+        let clipped = !approval.on_screen.get();
+        if clipped && (burst || approval.comment.is_some() || !approval.refusal_key(key)) {
+            approval.clipped_key(key, burst);
             return;
         }
         let shown = approval.shown_at.get().unwrap_or(at);
-        approval.shown_at.set(Some(shown));
+        if !clipped {
+            approval.shown_at.set(Some(shown));
+        }
         if at.saturating_duration_since(shown) < ANSWER_DELAY
             && (!burst || approval.comment.is_some())
         {

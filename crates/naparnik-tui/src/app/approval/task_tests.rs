@@ -2,6 +2,7 @@ use crossterm::event::{MouseEvent, MouseEventKind};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::protocol::{Event, Op, ToolKind};
 use ratatui::{Terminal, backend::TestBackend};
+use std::time::Duration;
 
 use super::*;
 use crate::app::{ANSWER_DELAY, App, AppEffect, AppInput, AppOptions, BURST_GAP, draw};
@@ -130,7 +131,9 @@ fn scroll_after_paste(app: &mut App, hint: &str, ignored: &[KeyCode]) {
 
 #[test]
 fn a_refused_paste_prompts_to_scroll_before_answering_a_long_command() {
-    let ignored = [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Tab];
+    // `n` refuses a command before its end is on screen (see
+    // `a_refusal_before_the_end_of_a_command_is_taken`), so it is not among the ignored keys.
+    let ignored = [KeyCode::Char('y'), KeyCode::Tab];
     for width in [39, 40, 59, 60, 79, 80] {
         let mut app = command(width, format!("{}echo TAIL", "echo step\n".repeat(30)));
         let hint = match width {
@@ -456,4 +459,116 @@ fn a_short_task_is_between_the_title_and_the_choices() {
         press(&mut app, &mut Instant::now(), KeyCode::Char('y')),
         [allowed]
     );
+}
+
+/// A paste that the terminal types as keys (no paste marks) is refused with the hint of a marked
+/// paste while the end of the command is not on screen, and decides nothing.
+#[test]
+fn a_burst_before_the_end_of_a_command_shows_the_paste_hint_and_decides_nothing() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+    let first = screen(&app);
+    assert!(!first.contains("TAIL"), "{first}");
+    let mut at = Instant::now();
+    app.handle(AppInput::Tick(at));
+    at += ANSWER_DELAY + BURST_GAP;
+    // The first key is read on its own, the rest follow at once, as a paste does.
+    let keys = [
+        KeyCode::PageUp,
+        KeyCode::Char('n'),
+        KeyCode::Esc,
+        KeyCode::Enter,
+        KeyCode::Char('y'),
+    ];
+    let mut effects = Vec::new();
+    for code in keys {
+        at += Duration::from_millis(1);
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        effects.extend(app.handle(AppInput::Key(key, at)));
+        assert!(app.approval.is_some(), "{code:?} closed the question");
+    }
+    assert!(effects.is_empty(), "{effects:?}");
+    let prompt = app.approval.as_ref().unwrap();
+    assert!(prompt.text_refused, "the burst was not refused");
+    assert!(prompt.pending.is_none());
+    let shown = screen(&app);
+    assert!(
+        shown.contains("текст не принят · сначала долистайте команду до конца (PgDn)"),
+        "{shown}"
+    );
+    // Nothing is decided after the quiet gap either.
+    assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+    assert!(app.approval.is_some());
+}
+
+/// An approving key approves nothing while the end of the command is not on screen: it only says
+/// to scroll the command to its end.
+#[test]
+fn an_approving_key_before_the_end_of_a_command_shows_the_hint() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+    let mut at = Instant::now();
+    let first = screen(&app);
+    assert!(!first.contains("TAIL"), "{first}");
+    assert!(!first.contains("долистайте"), "{first}");
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    let shown = screen(&app);
+    assert!(
+        shown.contains("сначала долистайте команду до конца (PgDn)"),
+        "{shown}"
+    );
+    assert!(app.approval.as_ref().unwrap().pending.is_none());
+    // Nothing is approved after the quiet gap either.
+    assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY)).is_empty());
+    assert!(app.approval.is_some());
+}
+
+/// A refusal needs no reading of the end of the command: Esc and n are taken from the first page,
+/// after the same delay as with the whole command in sight.
+#[test]
+fn a_refusal_before_the_end_of_a_command_is_taken() {
+    for code in [KeyCode::Char('n'), KeyCode::Esc] {
+        let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+        let mut at = Instant::now();
+        let shown = screen(&app);
+        assert!(!shown.contains("TAIL"), "{shown}");
+        let denied = answer(Decision::Deny { comment: None });
+        assert_eq!(press(&mut app, &mut at, code), [denied]);
+        assert!(app.approval.is_none());
+    }
+}
+
+/// A clipped question with an open comment field only closes it on Esc: the field answers nothing
+/// and takes no text while the end of the command is out of sight.
+#[test]
+fn esc_in_a_clipped_question_only_closes_the_comment() {
+    let mut app = command(80, "echo first\necho last".into());
+    let mut at = Instant::now();
+    let shown = screen(&app);
+    assert!(shown.contains("echo last"), "{shown}");
+    app.handle(AppInput::Tick(at));
+    at += ANSWER_DELAY + BURST_GAP;
+    // The whole command is in sight: Tab opens the comment field.
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(tab, at)).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+    // The question is clipped now (as after a resize): a burst types nothing into the field.
+    app.approval.as_ref().unwrap().on_screen.set(false);
+    let up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(up, at + ANSWER_DELAY)).is_empty());
+    let typed = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    let burst = at + ANSWER_DELAY + Duration::from_millis(1);
+    assert!(app.handle(AppInput::Key(typed, burst)).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+    // Esc closes the field and refuses nothing (the key after a burst is a burst itself).
+    let up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+    assert!(
+        app.handle(AppInput::Key(up, burst + ANSWER_DELAY))
+            .is_empty()
+    );
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let late = burst + ANSWER_DELAY * 2;
+    assert!(app.handle(AppInput::Key(esc, late)).is_empty());
+    assert!(app.approval.as_ref().unwrap().comment.is_none());
+    assert!(app.approval.as_ref().unwrap().pending.is_none());
+    assert!(app.handle(AppInput::Tick(late + ANSWER_DELAY)).is_empty());
+    assert!(app.approval.is_some());
 }

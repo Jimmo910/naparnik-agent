@@ -71,6 +71,12 @@ impl ApprovalPrompt {
         self.preview_kind != PreviewKind::AgentTask || self.scroll.complete()
     }
 
+    /// Only a run without the sandbox shows its command line by line, so only there the question
+    /// is read to its end before an answer.
+    pub(super) fn scrolls(&self) -> bool {
+        self.kind == ApprovalKind::Unsandboxed
+    }
+
     /// Refusal is available even on a short screen. A queued approval needs a complete page.
     pub(super) fn task_input(&self, whole: bool) -> bool {
         if !whole || self.scroll.window.get().1 == 0 {
@@ -87,7 +93,7 @@ impl ApprovalPrompt {
         }
         let reason = self.reason_lines(width, theme);
         let mut head = self.scroll.within(
-            self.kind == ApprovalKind::Unsandboxed,
+            self.scrolls(),
             self.title(width, theme),
             room.saturating_sub(reason.len()),
             theme,
