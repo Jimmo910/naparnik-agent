@@ -69,6 +69,9 @@ pub struct TuiLayer {
 impl SettingsLayer {
     /// The sections a project file never sets: it is stripped of them before.
     pub(super) fn apply_user_only(&self, settings: &mut Settings) {
+        if let Some(v) = &self.account {
+            settings.account.clone_from(v);
+        }
         if let Some(v) = self.sessions.as_ref().and_then(|s| s.keep_days) {
             settings.sessions.keep_days = v;
         }

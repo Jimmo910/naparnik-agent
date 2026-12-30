@@ -194,7 +194,10 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(about = text::CMD_BUDGET)]
-    Budget,
+    Budget {
+        #[arg(long, help = text::ARG_BUDGET_JSON)]
+        json: bool,
+    },
     #[command(about = text::CMD_LOGIN)]
     Login,
     #[command(about = text::CMD_LOGOUT)]

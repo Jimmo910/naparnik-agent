@@ -7,6 +7,7 @@ pub(crate) const READ_FAILED: &str = "не удалось прочитать ф�
 pub(crate) const PARSE_FAILED: &str = "ошибка в файле настроек";
 pub(crate) const BAD_ENV: &str = "неверное значение переменной среды";
 pub(crate) const BAD_MODE: &str = "нужно одно из: plan, ask, auto-edit, full-auto";
+pub(crate) const BAD_ACCOUNT: &str = "для account нужна строка длиной от 1 до 32 символов. Допустимы буквы, цифры, дефис, подчёркивание и точка";
 pub(crate) const NOT_A_SWITCH: &str = "нужно 1 или 0 (true/false, yes/no, on/off)";
 pub(crate) const NOT_A_NUMBER: &str = "нужно целое неотрицательное число";
 pub(crate) const BAD_RATIO: &str = "нужна доля больше 0 и не больше 1, например 0.8";

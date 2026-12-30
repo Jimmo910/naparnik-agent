@@ -38,6 +38,9 @@ pub struct SessionMeta {
     pub project_root: PathBuf,
     pub base_url: String,
     pub program_version: String,
+    /// The label at creation. Version 1 journals may predate this setting.
+    #[serde(default = "crate::config::default_account")]
+    pub account: String,
 }
 
 impl SessionMeta {
@@ -56,6 +59,7 @@ impl SessionMeta {
             project_root,
             base_url,
             program_version: crate::VERSION.to_owned(),
+            account: crate::config::default_account(),
         }
     }
 }
