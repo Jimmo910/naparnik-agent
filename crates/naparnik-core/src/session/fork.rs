@@ -27,12 +27,23 @@ pub fn fork_journal_with_report(
     data_dir: &Path,
     source: &Path,
 ) -> io::Result<(PathBuf, Option<usize>)> {
+    fork_journal_for_account(data_dir, source, None)
+}
+
+/// A fork starts a new journal with the current account, even on resuming an older journal.
+/// Without a current account, preserve the label from the original header.
+pub fn fork_journal_for_account(
+    data_dir: &Path,
+    source: &Path,
+    account: Option<String>,
+) -> io::Result<(PathBuf, Option<usize>)> {
     let from = read_journal(source).map_err(io::Error::other)?.meta;
     let bytes = fs::read(source)?;
     // After the header, up to the last line that was written whole.
     let start = bytes.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
     let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let meta = SessionMeta::new(from.cwd, from.project_root, from.base_url);
+    let mut meta = SessionMeta::new(from.cwd, from.project_root, from.base_url);
+    meta.account = account.unwrap_or(from.account);
     let writer = JournalWriter::create(data_dir, &meta)?;
     let path = writer.path().map(Path::to_path_buf);
     writer.into_inner().write_all(&bytes[start..end])?;

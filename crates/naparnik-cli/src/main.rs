@@ -88,6 +88,7 @@ fn main() -> ExitCode {
     }
     cli.proxy = std::sync::Arc::new(proxy::choose(&cli));
     let renewals = cli.renewals.clone();
+    let budget_writes = cli.budget_writes.clone();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -124,6 +125,10 @@ fn main() -> ExitCode {
         }
         Err(payload) => std::panic::resume_unwind(payload),
     };
+    // Keep the runtime alive for queued budget writes, even after an immediate /quit.
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, budget_writes.wait()).await;
+    });
     // Dropping the runtime would wait for every blocking task (a retention read of a slow
     // disk); the run has already waited for retention up to its cap.
     runtime.shutdown_timeout(SHUTDOWN_GRACE);

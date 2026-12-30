@@ -16,7 +16,7 @@ use naparnik_core::protocol::{Event, Op};
 use naparnik_core::rewind::Mark;
 use naparnik_core::sandbox;
 use naparnik_core::session::{
-    Journal, JournalSink, SessionState, StoppedAt, conversation_in_use, fork_journal_with_report,
+    Journal, JournalSink, SessionState, StoppedAt, conversation_in_use, fork_journal_for_account,
     last_answer, last_code_block, markdown, read_journal,
 };
 use naparnik_core::slash::CopyWhat;
@@ -76,6 +76,7 @@ pub(crate) fn track(
 /// The host lives as long as the session. A path alone cannot tell it whether writes stopped.
 pub(crate) struct Current {
     pub(crate) path: Option<PathBuf>,
+    account: String,
     failed: Arc<AtomicBool>,
 }
 
@@ -83,6 +84,7 @@ impl Session {
     pub(crate) fn journal(&self) -> Current {
         Current {
             path: self.journal_path.clone(),
+            account: self.account.clone(),
             failed: Arc::clone(&self.journal_failed),
         }
     }
@@ -206,8 +208,9 @@ pub(crate) async fn fork(data_dir: &Path, journal: &Current) -> Result<Forked, S
     }
     let data_dir = data_dir.to_path_buf();
     let from = source.path;
+    let account = journal.account.clone();
     let (path, failures) = blocking(move || {
-        fork_journal_with_report(&data_dir, &from)
+        fork_journal_for_account(&data_dir, &from, Some(account))
             .map_err(|e| format!("{}: {e}", text::FORK_FAILED))
     })
     .await?;
@@ -354,6 +357,7 @@ mod tests {
     fn current(path: &Path) -> Current {
         Current {
             path: Some(path.to_path_buf()),
+            account: "fork-account".to_owned(),
             failed: Default::default(),
         }
     }
@@ -444,6 +448,8 @@ mod tests {
         std::fs::write(&backups, "occupied").unwrap();
         let branch = fork(dir.path(), &current(&path)).await.unwrap();
         assert!(branch.note.ends_with(text::FORK_BACKUPS_UNAVAILABLE));
+        let forked = read_journal(&branch.path).unwrap();
+        assert_eq!(forked.meta.account, "fork-account");
         assert_eq!(std::fs::read(backups).unwrap(), b"occupied");
         assert!(branch.path.is_file());
     }

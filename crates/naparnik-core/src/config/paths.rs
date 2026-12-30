@@ -105,6 +105,12 @@ impl Dirs {
         self.config.join(CONFIG_FILE)
     }
 
+    /// The file and the path guard must agree even with a relative data directory and `--cwd`.
+    pub fn budget_file(&self) -> PathBuf {
+        let path = self.data.join("budget.json");
+        std::path::absolute(&path).unwrap_or(path)
+    }
+
     /// `<config>/naparnik/api_key` (written by `naparnik login`).
     pub fn default_key_file(&self) -> PathBuf {
         self.config.join(KEY_FILE)
