@@ -327,11 +327,11 @@ pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     )
 }
 
-/// The refusal when the project holds too many directories with a file named `HEAD`.
+/// The refusal when too many Git directories need individual rules.
 pub(crate) fn sandbox_too_many_head_dirs(limit: usize) -> String {
     format!(
-        "the project has more than {limit} directories holding a file named HEAD outside .git \
-         (test repositories), too many for the sandbox's rules. Tell the user"
+        "more than {limit} directories with HEAD or separate Git directories need individual \
+         sandbox rules. Tell the user to open a smaller project"
     )
 }
 
@@ -348,8 +348,7 @@ pub(crate) fn sandbox_protected_path_gone(path: &std::path::Path) -> String {
 /// The refusal when a `.git` under the write roots is a symlink.
 pub(crate) fn sandbox_git_symlink(path: &std::path::Path) -> String {
     format!(
-        "{} is a symlink: the sandbox can protect the repository it points to but not the link \
-         itself, so no sandboxed command runs while it is there. The user can replace the link \
+        "{} is a symlink. Ask the user to replace the link \
          with a .git file holding one line \"gitdir: <repository directory>\"",
         path.display()
     )

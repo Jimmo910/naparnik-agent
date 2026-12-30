@@ -94,8 +94,7 @@ pub enum SandboxError {
     /// what the user can do).
     #[error("{}", text::sandbox_too_many_entries(*limit))]
     TooManyEntries { limit: usize },
-    /// More directories holding a file named `HEAD` outside `.git` than allowed (Seatbelt: each
-    /// gets rules of its own).
+    /// More Git directories than Seatbelt can give individual rules to.
     #[error("{}", text::sandbox_too_many_head_dirs(*limit))]
     TooManyHeadDirs { limit: usize },
     /// The backend would need more mounts than it allows (bwrap: [`bwrap::MAX_MOUNTS`]).

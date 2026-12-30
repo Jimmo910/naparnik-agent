@@ -11,7 +11,8 @@
 //! - it and every directory above it up to its write root cannot be renamed or removed (a
 //!   `literal` rule on a directory: its contents stay writable).
 //!
-//! The walk covers [`SandboxPolicy::git_roots`].
+//! The walk covers [`SandboxPolicy::git_roots`]. Separate Git directories in
+//! write roots get the same rules, including a worktree's common directory.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -35,7 +36,7 @@ pub struct HeadDirs {
 }
 
 impl HeadDirs {
-    /// The directories with a `HEAD` under the git roots of `policy` (none without git roots).
+    /// The directories with a `HEAD` and the separate Git directories of `policy`.
     pub fn get(&self, policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
         if policy.git_roots.is_empty() {
             return Ok(Vec::new());
@@ -45,10 +46,11 @@ impl HeadDirs {
             *uses_left -= 1;
             return result.clone();
         }
-        let result = git::head_dirs_with(
+        let result = git::profile_dirs(
             &policy.git_roots,
             ScanLimits::default(),
             policy.directory_probe,
+            Some(policy),
         );
         *state = match &result {
             Err(SandboxError::ScanDirectory(_)) => None,
@@ -129,6 +131,46 @@ pub fn rules(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_common_directory_in_the_write_roots_gets_git_rules() {
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let project = base.join("project");
+        let temp = base.join("tmp");
+        let shared = temp.join("shared");
+        let own = shared.join("worktrees/topic");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            project.join(".git"),
+            "gitdir: ../tmp/shared/worktrees/topic\n",
+        )
+        .unwrap();
+        let mut policy = SandboxPolicy {
+            git_roots: vec![project.clone()],
+            write_roots: vec![project],
+            ..SandboxPolicy::default()
+        };
+        let cache = HeadDirs::default();
+        assert!(cache.get(&policy).unwrap().is_empty());
+        policy.write_roots.push(temp);
+        cache.invalidate();
+        let dirs = cache.get(&policy).unwrap();
+        assert!(dirs.contains(&shared));
+        let mut params = Vec::new();
+        rules(&policy, &dirs, &mut params).unwrap();
+        let closed = |key: &str, path: &Path| {
+            params
+                .iter()
+                .any(|(k, v)| k.starts_with(key) && Path::new(v) == path)
+        };
+        assert!(closed(PARAM_HEAD_DENY, &shared.join("config")));
+        assert!(closed(PARAM_HEAD_KEEP, &shared));
+    }
 
     /// The rules of two fixtures: their git entries denied (with `info` on the way), each
     /// fixture and the directories above it up to the write root kept, once each.

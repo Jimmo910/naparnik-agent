@@ -43,7 +43,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::listing::DirectoryProbe;
-use super::{SandboxError, ScanLimits, git_config};
+use super::{SandboxError, SandboxPolicy, ScanLimits, git_config};
 
 pub(super) mod text;
 
@@ -175,29 +175,63 @@ pub(super) fn head_dirs_with(
     limits: ScanLimits,
     probe: Option<DirectoryProbe>,
 ) -> Result<Vec<PathBuf>, SandboxError> {
-    let mut found = Vec::new();
-    walk(roots, limits, probe, |dir, entry, kind, _| {
+    profile_dirs(roots, limits, probe, None)
+}
+
+/// The same walk supplies Seatbelt with explicit rules for Git directories
+/// named by the checkouts, including separate common directories.
+pub(super) fn profile_dirs(
+    roots: &[PathBuf],
+    limits: ScanLimits,
+    probe: Option<DirectoryProbe>,
+    policy: Option<&SandboxPolicy>,
+) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut keep = |dir: PathBuf| {
+        found.insert(dir);
+        if found.len() > limits.max_found {
+            return Err(SandboxError::TooManyHeadDirs {
+                limit: limits.max_found,
+            });
+        }
+        Ok(())
+    };
+    walk(roots, limits, probe, |dir, entry, kind, git| {
         let name = entry.file_name();
-        if !kind.is_dir()
-            && name.to_string_lossy().eq_ignore_ascii_case(HEAD)
-            && !found.iter().any(|path| path == dir)
+        if !kind.is_dir() && name.eq_ignore_ascii_case(HEAD) {
+            keep(dir.to_path_buf())?;
+        }
+        if let Some(policy) = policy
+            && (git || name.eq_ignore_ascii_case(GIT_DIR))
         {
-            if found.len() == limits.max_found {
-                return Err(SandboxError::TooManyHeadDirs {
-                    limit: limits.max_found,
-                });
+            for path in git_paths(&entry.path())? {
+                if needs_rules(policy, &path) {
+                    keep(path)?;
+                }
             }
-            found.push(dir.to_path_buf());
         }
         Ok(())
     })?;
-    found.sort();
-    Ok(found)
+    if let Some(policy) = policy {
+        let linked = linked_dirs(&policy.linked_git)?;
+        for path in parent_entries(policy)?.into_iter().chain(linked) {
+            if needs_rules(policy, &path) {
+                keep(path)?;
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+fn needs_rules(policy: &SandboxPolicy, path: &Path) -> bool {
+    !path.ends_with(GIT_DIR)
+        && policy.write_roots.iter().any(|root| path.starts_with(root))
+        && path.is_dir()
 }
 
 /// Git entries above the roots in shared temporary storage. Check only the direct
 /// path to each root, leaving the roots themselves to the walk.
-pub(super) fn parent_entries(policy: &super::SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+pub(super) fn parent_entries(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
     let temp = &policy.temp_dir;
     let private = super::bwrap::PRIVATE_DIRS
         .iter()
