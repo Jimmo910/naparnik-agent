@@ -7,6 +7,69 @@ use std::sync::Arc;
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn private_temp_and_read_only_git_mounts_must_be_compatible() {
+    let args = |path: &str| {
+        let mut mounts = BwrapMounts {
+            write_roots: vec![PathBuf::from("/var"), PathBuf::from("/var/tmp/project")],
+            read_only: vec![PathBuf::from(path)],
+            ..BwrapMounts::default()
+        };
+        super::super::private_tmp::apply(&mut mounts, Path::new("/s"));
+        bwrap_args(Path::new("/usr/bin/bwrap"), &mounts, &strings(&["true"]))
+    };
+    for path in ["/var", "/var/tmp"] {
+        assert!(matches!(args(path), Err(SandboxError::PrivateTmp { .. })));
+    }
+    let private = args("/var/tmp/store").unwrap();
+    assert!(!private.iter().any(|arg| arg == "/var/tmp/store"));
+    let git = "/var/tmp/project/.git";
+    let ok = args(git).unwrap();
+    assert!(ok.windows(3).any(|a| a == ["--ro-bind", git, git]));
+    assert!(
+        ok.windows(3)
+            .any(|a| a == ["--bind", "/s/var-tmp", "/var/tmp"])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_mounts_keep_the_masks_and_guards_of_explicit_projects() {
+    let project = PathBuf::from("/var/tmp/parent/project");
+    let mut mounts = BwrapMounts {
+        write_roots: vec![PathBuf::from("/var"), project.clone()],
+        read_only: vec![PathBuf::from("/var/tmp/other/.git"), project.join(".git")],
+        hidden_files: vec![
+            PathBuf::from("/var/tmp/parent/.env"),
+            project.join("a/.env"),
+        ],
+        hidden_dirs: vec![PathBuf::from("/var/tmp/other/.ssh"), project.join("b/.ssh")],
+        ..BwrapMounts::default()
+    };
+    super::super::private_tmp::apply(&mut mounts, Path::new("/s"));
+    assert_eq!(mounts.read_only, [project.join(".git")]);
+    assert_eq!(mounts.hidden_files, [project.join("a/.env")]);
+    assert_eq!(mounts.hidden_dirs, [project.join("b/.ssh")]);
+    assert_eq!(
+        rename_guards(&mounts),
+        [project.join("a"), project.join("b")]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hidden_directory_stays_hidden_around_a_nested_write_root() {
+    let hidden = PathBuf::from("/var/tmp/parent");
+    let mut mounts = BwrapMounts {
+        write_roots: vec![PathBuf::from("/var"), hidden.join("project")],
+        hidden_dirs: vec![hidden.clone()],
+        ..BwrapMounts::default()
+    };
+    super::super::private_tmp::apply(&mut mounts, Path::new("/s"));
+    assert_eq!(mounts.hidden_dirs, [hidden]);
+}
+
 /// A write root that is `/tmp` is replaced by the session's directory; one below it is bound on
 /// top; a mount below `/tmp` that no write root holds is dropped; the binds go parents first.
 #[cfg(target_os = "linux")]

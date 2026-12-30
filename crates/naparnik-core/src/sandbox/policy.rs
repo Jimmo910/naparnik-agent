@@ -491,17 +491,14 @@ impl SandboxPolicy {
         }
         for path in inputs.protected_files {
             push_unique(&mut read_deny, protected_path(path));
+            if let Some(entry) = crate::permissions::protected::link_entry(path) {
+                push_unique(&mut read_deny, entry);
+            }
         }
         let key_companions = crate::config::key_file_paths(&inputs.dirs.default_key_file())
             .ok()
             .filter(|(_, staging)| inputs.protected_files.contains(staging))
-            .map(|(target, _)| {
-                let key = protected_path(&target);
-                vec![
-                    key.with_added_extension("naparnik-new"),
-                    key.with_added_extension("naparnik-lock"),
-                ]
-            })
+            .map(|(target, _)| Vec::from(crate::config::key::companions(&protected_path(&target))))
             .unwrap_or_default();
         let delete_deny = vec![canonical(&inputs.dirs.config), canonical(&inputs.dirs.data)];
         let mut write_roots = vec![project_root.clone()];

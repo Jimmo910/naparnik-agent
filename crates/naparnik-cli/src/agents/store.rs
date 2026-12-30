@@ -121,19 +121,23 @@ impl Store {
 
     /// Where no git for the copies is taken from ([`worktree`]): the directories commands may write
     /// now, and the original. With the data of the program, for the files that settings include.
-    pub(super) fn closed(&self) -> Closed {
-        Closed {
-            writable: self.sandbox.policy().write_roots.clone(),
+    pub(super) async fn closed(&self) -> worktree::Result<Closed> {
+        let sandbox = Arc::clone(&self.sandbox);
+        let policy = tokio::task::spawn_blocking(move || sandbox.settled_policy())
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Closed {
+            writable: policy.write_roots.clone(),
             earlier: Vec::new(),
             original: Some(self.original.clone()),
             data: data_of(&self.dir),
-        }
+        })
     }
 
     /// [`Self::closed`] with the saved list. The caller holds [`Self::lock`]: the agents of the
     /// session share the file.
-    fn closed_with_saved(&self) -> worktree::Result<Closed> {
-        let mut closed = self.closed();
+    async fn closed_with_saved(&self) -> worktree::Result<Closed> {
+        let mut closed = self.closed().await?;
         closed.earlier = saved_roots(&self.dir)?;
         Ok(closed)
     }
@@ -141,7 +145,7 @@ impl Store {
     /// [`Self::closed_with_saved`]; the directories that commands may write now are saved too.
     async fn remember_roots(&self) -> worktree::Result<Closed> {
         let _guard = self.lock.lock().await;
-        let closed = self.closed_with_saved()?;
+        let closed = self.closed_with_saved().await?;
         save_roots(&self.dir, &closed)?;
         Ok(closed)
     }
@@ -150,7 +154,7 @@ impl Store {
     pub(super) async fn obstacle(&self) -> Option<worktree::Error> {
         let closed = {
             let _guard = self.lock.lock().await;
-            self.closed_with_saved()
+            self.closed_with_saved().await
         };
         let checked = match closed {
             Ok(closed) => worktree::check(&self.project, &self.dir, &closed).await,
