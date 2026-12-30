@@ -25,7 +25,7 @@ pub(crate) struct Scroll {
 
 impl Scroll {
     /// PgDn and PgUp move by the height of the question window less one line.
-    pub(super) fn key(&self, key: KeyEvent) -> bool {
+    pub(in crate::app) fn key(&self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::PageDown => self.step(true, usize::MAX),
             KeyCode::PageUp => self.step(false, usize::MAX),
@@ -35,7 +35,7 @@ impl Scroll {
     }
 
     /// A notch of the wheel; `false`: the whole question is in sight, nothing to scroll.
-    pub(super) fn wheel(&self, down: bool) -> bool {
+    pub(in crate::app) fn wheel(&self, down: bool) -> bool {
         let (first, end, total) = self.window.get();
         if end - first >= total {
             return false;
@@ -73,7 +73,7 @@ impl Scroll {
 
     /// `lines` in at most `room` rows: a window of them and `marker` (its first and last line, the
     /// total) when they do not fit.
-    pub(super) fn scrolled(
+    pub(in crate::app) fn scrolled(
         &self,
         lines: &[Line<'static>],
         room: usize,
