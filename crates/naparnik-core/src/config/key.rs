@@ -163,38 +163,65 @@ fn permission_warning(_path: &Path) -> Option<String> {
     None
 }
 
-/// The file login replaces and the staging file beside it. Protect both even when a
-/// dotfiles link points outside the settings directory and its target is still missing.
+const STAGING: &str = "naparnik-new";
+const UNLOCKED_STAGING: &str = "naparnik-tmp";
+const LOCK: &str = "naparnik-lock";
+
+pub(crate) fn companions(target: &Path) -> [PathBuf; 3] {
+    [STAGING, UNLOCKED_STAGING, LOCK].map(|suffix| target.with_added_extension(suffix))
+}
+
+/// The file login replaces and the staging file used while holding the lock.
 pub fn key_file_paths(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => resolve_key_link(path)?,
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => path.to_path_buf(),
-    };
+    let target = key_target(path, |_| {})?;
     target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let staged = target.with_added_extension("naparnik-new");
+    let staged = target.with_added_extension(STAGING);
     Ok((target, staged))
 }
 
-fn resolve_key_link(path: &Path) -> io::Result<PathBuf> {
-    match std::fs::canonicalize(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        result => return result,
-    }
-    // Follow each relative link from its own directory. Bound the walk even if a
-    // link changes while we are resolving the missing target.
+/// Follow each relative link from its own directory, including on the first login.
+fn key_target(path: &Path, mut visit: impl FnMut(&Path)) -> io::Result<PathBuf> {
     let mut target = path.to_path_buf();
-    for _ in 0..40 {
-        let next = match std::fs::read_link(&target) {
+    for _ in 0..=40 {
+        visit(&target);
+        match target.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => target = target.with_file_name(target.read_link()?),
+            Ok(_) if target != path => return path.canonicalize(),
+            Ok(_) => return Ok(target),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target),
-            result => result?,
-        };
-        target = target
-            .parent()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .join(next);
+            Err(e) => return Err(e),
+        }
     }
     Err(io::ErrorKind::InvalidInput.into())
+}
+
+impl Dirs {
+    /// Every name of the saved key and the optional configured key, plus the files
+    /// used by login and logout beside the saved key.
+    pub fn protected_key_files(&self, configured: Option<&Path>) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let key = self.default_key_file();
+        if let Some(target) = collect_key_paths(&key, &mut files)
+            && target.file_name().is_some()
+        {
+            files.extend(companions(&target));
+        }
+        if let Some(file) = configured {
+            let _ = collect_key_paths(file, &mut files);
+        }
+        files
+    }
+}
+
+fn collect_key_paths(path: &Path, files: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let mut include = |name: &Path| {
+        if !files.iter().any(|file| file == name) {
+            files.push(name.to_owned());
+        }
+    };
+    let target = key_target(path, &mut include).ok()?;
+    include(&target);
+    Some(target)
 }
 
 /// Only contention requires waiting. Some directories and filesystems offer no lock.
@@ -202,7 +229,7 @@ fn key_lock(
     target: &Path,
     attempt: impl Fn(&File) -> Result<(), TryLockError>,
 ) -> io::Result<Option<File>> {
-    let companion = target.with_added_extension("naparnik-lock");
+    let companion = target.with_added_extension(LOCK);
     let Ok(file) = super::persist::open_companion(target, &companion) else {
         return Ok(None);
     };
@@ -237,18 +264,11 @@ fn save_key(
     attempt: impl Fn(&File) -> Result<(), TryLockError>,
 ) -> io::Result<()> {
     let (target, staging) = key_file_paths(path)?;
-    let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let lock = key_lock(&target, attempt)?;
     if lock.is_none() {
         warn();
     }
-    // Unlink any leftover, then create exclusively so a link there is never followed.
-    let name = staging.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    remove_if_present(&staging)?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(name)
-        .rand_bytes(0)
-        .tempfile_in(dir)?;
+    let mut staged = start_staging(&target, &staging, lock.is_some())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -260,6 +280,24 @@ fn save_key(
     staged.as_file().sync_all()?;
     staged.persist(target).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Create each staging file exclusively. Only its creator removes the unlocked file.
+fn start_staging(
+    target: &Path,
+    staging: &Path,
+    locked: bool,
+) -> io::Result<tempfile::NamedTempFile> {
+    let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let pending = target.with_added_extension(UNLOCKED_STAGING);
+    clean_staging(staging, locked)?;
+    clean_staging(&pending, false)?;
+    let path = if locked { staging } else { &pending };
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    tempfile::Builder::new()
+        .prefix(name)
+        .rand_bytes(0)
+        .tempfile_in(dir)
 }
 
 /// Removes the saved key file (`naparnik logout`). `Ok(false)` if there was none.
@@ -305,7 +343,11 @@ pub fn remove_key_files(path: &Path) -> io::Result<KeyRemoval> {
             let source = text::SOURCE_DEFAULT_FILE;
             io::Error::new(e.kind(), format!("{source} {}: {e}", path.display()))
         })
-        .and_then(|(_, staging)| clean_staging(&staging, lock.is_some()));
+        .and_then(|(target, staging)| {
+            let removed = clean_staging(&staging, lock.is_some())?;
+            clean_staging(&target.with_added_extension(UNLOCKED_STAGING), false)?;
+            Ok(removed)
+        });
     Ok(KeyRemoval {
         removed: remove_if_present(path)?,
         link_target,
@@ -629,6 +671,52 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_login_reserves_staging_for_one_writer() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        save(&path, "fake-saved");
+        let second = ApiKey::parse("fake-second").unwrap();
+        for suffix in ["naparnik-new", "naparnik-tmp"] {
+            let staged = path.with_added_extension(suffix);
+            save(&staged, "fake-first");
+            let error = save_key(
+                &path,
+                &second,
+                || {},
+                |_| Err(TryLockError::Error(io::ErrorKind::Unsupported.into())),
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(&staged.display().to_string()));
+            assert!(!message.contains("fake-second") && !message.contains("fake-first"));
+            assert!(std::fs::read_to_string(&path).unwrap() == "fake-saved");
+            assert!(std::fs::read_to_string(&staged).unwrap() == "fake-first");
+            std::fs::remove_file(staged).unwrap();
+        }
+    }
+
+    #[test]
+    fn login_and_logout_leave_the_unlocked_writer_its_file() {
+        let f = fixture();
+        let path = f.dirs.default_key_file();
+        save(&path, "fake-saved");
+        let (_, staged) = key_file_paths(&path).unwrap();
+        let pending = start_staging(&path, &staged, false).unwrap();
+        assert_eq!(pending.path(), path.with_added_extension("naparnik-tmp"));
+        let name = pending.path().display().to_string();
+        let second = ApiKey::parse("fake-second").unwrap();
+        let login = write_key_file(&path, &second).unwrap_err();
+        assert!(login.to_string().contains(&name));
+        assert!(std::fs::read_to_string(&path).unwrap() == "fake-saved");
+        let logout = remove_key_files(&path).unwrap();
+        assert!(logout.removed);
+        assert!(logout.staged.unwrap_err().to_string().contains(&name));
+        assert!(pending.path().is_file());
+        drop(pending);
+        write_key_file(&path, &second).unwrap();
+    }
+
+    #[test]
     fn concurrent_logins_each_publish_a_complete_key() {
         let f = fixture();
         let path = f.dirs.default_key_file();
@@ -691,6 +779,21 @@ mod tests {
         write_key_file(&path, &ApiKey::parse(KEY).unwrap()).unwrap();
         assert!(path.is_symlink());
         assert!(std::fs::read_to_string(target).unwrap() == format!("{KEY}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_key_links_end_at_the_file_named_by_the_last_link() {
+        let f = fixture();
+        let configured = f.root.join("configured");
+        let link = f.root.join("second");
+        let target = f.root.join("personal");
+        std::os::unix::fs::symlink("second", &configured).unwrap();
+        std::os::unix::fs::symlink("personal", &link).unwrap();
+        let files = f.dirs.protected_key_files(Some(&configured));
+        assert!(files.contains(&configured) && files.contains(&link));
+        assert!(files.contains(&target));
+        assert!(!files.contains(&target.with_added_extension("naparnik-new")));
     }
 
     #[cfg(unix)]
