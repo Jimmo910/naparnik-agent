@@ -528,14 +528,47 @@ fn an_unidentified_disk_message_names_the_path_and_the_check() {
     let file = SettingsError::UnknownDisk(PathBuf::from("store/config"));
     let message = text::no_worktree(&Error::Settings(file));
     for part in [
-        "определить тип диска",
-        "настройки git",
+        "локальный ли это диск",
+        "настройки git на диске проекта или его оригинала",
+        "Если диск локальный",
         "/proc/self/mountinfo",
         "store/config",
     ] {
         assert!(message.contains(part), "{message}");
     }
     assert!(!message.contains("сетев"), "{message}");
+}
+
+#[test]
+fn the_include_message_names_the_setting_and_the_disk_to_use() {
+    let error = SettingsError::UnknownIncludeDisk {
+        file: "../../shared.cfg".to_owned(),
+        path: PathBuf::from("storage/pool"),
+    };
+    let message = text::no_worktree(&Error::Settings(error));
+    for part in [
+        "include",
+        "../../shared.cfg",
+        "storage/pool",
+        "на диске проекта или его оригинала",
+        "вне проекта",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("сетев"), "{message}");
+}
+
+#[test]
+fn disk_messages_keep_the_file_name_at_the_end_of_a_long_path() {
+    let path = format!("{}shared.cfg", "store/".repeat(40));
+    for error in [
+        SettingsError::Network(PathBuf::from(&path)),
+        SettingsError::UnknownDisk(PathBuf::from(&path)),
+        SettingsError::Include(path),
+    ] {
+        let message = text::no_worktree(&Error::Settings(error));
+        assert!(message.contains("shared.cfg"), "{message}");
+    }
 }
 
 #[test]
@@ -570,6 +603,11 @@ fn a_place_of_the_settings_is_refused_for_copies_and_patches_only() {
         SettingsError::Shared(place.clone()),
         SettingsError::Temporary(place.clone()),
         SettingsError::NoWorktreeFile(place.clone()),
+        SettingsError::UnknownDisk(place.clone()),
+        SettingsError::UnknownIncludeDisk {
+            file: "store/shared".to_owned(),
+            path: place.clone(),
+        },
         SettingsError::Network(place),
         unread,
     ] {

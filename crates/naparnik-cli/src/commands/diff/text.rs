@@ -1,6 +1,19 @@
 //! What `/diff` says (Russian).
 
+use std::path::Path;
+
+use naparnik_core::display::sanitize;
 use naparnik_tools::git_include::{MAX_DEPTH, MAX_INCLUDES, MAX_PATH_BYTES};
+
+use crate::copy::text::settings_path;
+
+/// How much of a name or a setting a message shows, in characters.
+const SHOWN_NAME: usize = 200;
+
+pub fn naming(message: &str, name: &str) -> String {
+    let name: String = name.chars().take(SHOWN_NAME).collect();
+    format!("{message} {}", sanitize(&name))
+}
 
 pub const REPL_DIFF_CLEAN: &str = "Изменений нет.";
 pub const REPL_DIFF_GIT_IN_PROJECT: &str =
@@ -35,18 +48,38 @@ pub const REPL_DIFF_NO_WORKTREE_FILE: &str = "/diff не запускает git 
      репозитория включено extensions.worktreeConfig, а файла, который git тогда читает, нет, и проверить \
      его настройки нельзя. Создайте пустой файл с этим именем. Файл:";
 /// Followed by the directory or file.
-pub const REPL_DIFF_NETWORK_SETTINGS: &str = "/diff не запускает git без песочницы. Настройки репозитория \
+const REPL_DIFF_NETWORK_SETTINGS: &str = "/diff не запускает git без песочницы. Настройки репозитория \
      должны лежать на локальном диске или на том же сетевом диске, что и проект. Включите песочницу. \
      Если доверяете репозиторию, можете посмотреть изменения в терминале командой git diff. Путь:";
-/// Followed by the path being checked.
-pub const REPL_DIFF_UNKNOWN_DISK: &str = "/diff не запускает git без песочницы. При проверке настроек \
-     git не удалось определить тип диска. Включите песочницу или, если доверяете репозиторию, \
-     посмотрите изменения командой git diff в терминале. Путь:";
+
+pub fn network_settings(path: &Path) -> String {
+    let path = settings_path(&path.to_string_lossy());
+    format!("{REPL_DIFF_NETWORK_SETTINGS} {path}")
+}
+
+/// Name the include as written in the settings, even when checking a directory on its path.
+pub fn unknown_disk(path: &Path, include: Option<&str>) -> String {
+    let file = include
+        .map(|name| format!("Подключён файл {} (include). ", settings_path(name)))
+        .unwrap_or_default();
+    let path = settings_path(&path.to_string_lossy());
+    format!(
+        "/diff не запускает git без песочницы. {file}При проверке настроек git не удалось \
+         определить, локальный ли это диск. Включите песочницу или, если доверяете репозиторию, \
+         посмотрите изменения командой git diff в терминале. Путь: {path}"
+    )
+}
+
 /// Followed by the file.
 pub const REPL_DIFF_INCLUDE: &str = "/diff не запускает git без песочницы. Настройки репозитория \
      подключают другой файл (include), и он может измениться уже после проверки. Если файл на сетевом \
      диске, на том же диске должен лежать проект. Включите песочницу \
      или, если вы доверяете репозиторию, посмотрите изменения командой git diff в терминале. Файл:";
+
+pub fn include(file: &str) -> String {
+    format!("{REPL_DIFF_INCLUDE} {}", settings_path(file))
+}
+
 /// The count, depth or path length of includes exceeds its limit.
 pub fn many_includes() -> String {
     format!(

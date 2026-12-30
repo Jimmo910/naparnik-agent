@@ -283,7 +283,12 @@ impl Includes {
             Ok(Found::File(real)) => real,
             Ok(Found::Nothing) => return Ok(()),
             Err(Refusal::Path) => return Err(include.refused()),
-            Err(Refusal::UnknownDisk(path)) => return Err(SettingsError::UnknownDisk(path)),
+            Err(Refusal::UnknownDisk(path)) => {
+                return Err(SettingsError::UnknownIncludeDisk {
+                    file: include.file.clone(),
+                    path,
+                });
+            }
         };
         check_names(real.clone())?;
         let path = base.join(path);

@@ -51,6 +51,11 @@ fn fuse_subtypes_distinguish_local_disks_from_unknown_storage() {
     }
     let expected = Err(SettingsError::UnknownDisk(PathBuf::from("/store/config")));
     for kind in [
+        "fuse",
+        "fuse.ext3",
+        "fuse.ext4",
+        "fuse.apfs-fuse",
+        "fuse.cryfs.extra",
         "fuse.bindfs",
         "fuse.mergerfs",
         "fuse.unionfs",
@@ -83,9 +88,36 @@ fn a_path_under_autofs_uses_the_resolved_mount_or_the_device() {
     );
     assert!(!table.near(trigger, &[], |_| None, |_| None));
     assert!(table.near(file, &project, |_| None, |_| Some(7)));
-    assert!(table.near(trigger, &[], |_| Some(2), |_| None));
+    assert!(
+        table
+            .check_with(trigger, &[], true, |_| Some(2), |_| None)
+            .is_ok()
+    );
+    assert!(!table.near(trigger, &[], |_| Some(2), |_| None));
     assert!(table.near(file, &[], |_| Some(3), |_| None));
     assert!(!table.near(file, &[], |_| Some(8), |_| None));
+}
+
+#[test]
+fn absolute_paths_start_on_the_process_root_in_either_record_order() {
+    let local = "1 0 8:1 / / rw - ext4 disk rw\n";
+    let remote = "1 1 0:1 / / rw - nfs server.invalid:/root rw\n";
+    let home = "2 1 0:2 / /home rw - nfs4 server.invalid:/home rw\n";
+    let over = "3 1 8:1 / / rw - ext4 disk rw\n";
+    for (root, local_etc) in [(local, true), (remote, false)] {
+        for input in [[root, home, over].concat(), [over, home, root].concat()] {
+            let table = Table::read(input.as_bytes());
+            let project = [PathBuf::from("/work")];
+            let file = Path::new("/home/user/config");
+            assert!(!table.near(file, &project, |_| None, |_| None));
+            assert_eq!(table.at(file), Some(2));
+            let etc = Path::new("/etc/config");
+            let other = [PathBuf::from("/home/user/project")];
+            assert_eq!(table.near(etc, &other, |_| None, |_| None), local_etc);
+            assert_eq!(table.at(etc), Some(1));
+            assert!(table.near(etc, &other, |_| Some(3), |_| None));
+        }
+    }
 }
 
 #[test]
@@ -271,7 +303,10 @@ mod layouts {
         let listing = b"local\0file:.git/config\0include.path\n../../shared\0";
         assert_eq!(
             Includes::find(listing, repository, mounts()).map(drop),
-            Err(SettingsError::UnknownDisk(base))
+            Err(SettingsError::UnknownIncludeDisk {
+                file: "../../shared".to_owned(),
+                path: base,
+            })
         );
     }
 
@@ -318,6 +353,29 @@ mod layouts {
             ]);
             assert_eq!(check(other), Err(SettingsError::Network(path.to_owned())));
         }
+    }
+
+    #[test]
+    fn an_include_can_cross_autofs_to_a_local_volume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let project = base.join("project");
+        let auto = base.join("auto");
+        let local = auto.join("local");
+        let file = local.join("settings");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::write(&file, "").unwrap();
+        let snapshot = mounts(&[
+            (Path::new("/"), "ext4", 1),
+            (&auto, "autofs", 2),
+            (&local, "ext4", 3),
+        ]);
+        let outside = Outside::new(&project, &[], std::slice::from_ref(&project))
+            .unwrap()
+            .with_mounts(snapshot);
+        assert_eq!(outside.find(&project, &file), Some(Found::File(file)));
+        assert_eq!(outside.find(&project, &auto.join("missing")), None);
     }
 
     #[test]

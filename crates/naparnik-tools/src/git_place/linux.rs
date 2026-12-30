@@ -89,14 +89,15 @@ impl Table {
         })
     }
 
-    /// Follow the visible tree from the root, including mounts stacked at the same point.
+    /// An absolute path starts on the process root. Each subsequent component crosses
+    /// the visible stack of mounts at that point.
     fn at(&self, path: &Path) -> Option<u64> {
         let points: Vec<_> = path
             .ancestors()
-            .filter_map(|p| self.points.get(p.as_os_str().as_encoded_bytes()))
+            .filter_map(|p| self.points.get_key_value(p.as_os_str().as_encoded_bytes()))
             .collect();
         let mut visible = None;
-        for layers in points.into_iter().rev() {
+        for (point, layers) in points.into_iter().rev() {
             let mut parent = visible.or_else(|| {
                 layers
                     .keys()
@@ -105,6 +106,9 @@ impl Table {
             })?;
             while let Some(&id) = layers.get(&parent) {
                 visible = Some(id);
+                if point.as_slice() == b"/" {
+                    break;
+                }
                 parent = id;
             }
         }
@@ -120,13 +124,12 @@ impl Table {
         id: impl Fn(&Path) -> Option<u64>,
         device: impl Fn(&Path) -> Option<u64>,
     ) -> Result<(), SettingsError> {
-        let kernel = id(path);
-        let here = kernel.or_else(|| self.at(path));
+        let here = id(path).or_else(|| self.at(path));
         let kind = here
             .and_then(|id| self.kinds.get(&id))
             .copied()
             .unwrap_or(Kind::Unknown);
-        if kind == Kind::Local || (kind == Kind::Autofs && (kernel.is_some() || through)) {
+        if kind == Kind::Local || (kind == Kind::Autofs && through) {
             return Ok(());
         }
         // The autofs trigger can lead to several file systems. Compare the resolved devices.
