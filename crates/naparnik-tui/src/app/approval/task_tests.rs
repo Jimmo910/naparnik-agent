@@ -660,19 +660,17 @@ fn approving_keys_before_the_end_of_a_command_show_the_hint() {
         assert!(app.approval.as_ref().unwrap().pending.is_none(), "{code:?}");
         assert!(app.approval.is_some(), "{code:?}");
     }
-    // Enter on a choice highlighted before the command was laid out narrower.
+    // Enter on a choice highlighted before the command got clipped. A highlight cannot be made
+    // while the command is unread: the arrows are inert there.
     let mut app = command(80, "x".repeat(159));
-    let mut at = Instant::now();
-    // The whole command is in sight at this width: Down highlights the first choice.
-    let wide = screen(&app);
-    assert!(!wide.contains("строки "), "{wide}");
-    assert!(press(&mut app, &mut at, KeyCode::Down).is_empty());
-    assert_eq!(app.approval.as_ref().unwrap().selected, Some(0));
     app.handle(AppInput::Resize(30, 22));
     screen(&app);
     assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    app.approval.as_mut().unwrap().selected = Some(0);
+    let mut at = Instant::now();
     assert!(press(&mut app, &mut at, KeyCode::Enter).is_empty());
     assert!(screen(&app).contains("PgDn до конца"));
+    assert_eq!(app.approval.as_ref().unwrap().selected, Some(0));
     assert!(app.approval.is_some());
 }
 
@@ -743,4 +741,115 @@ fn esc_in_a_clipped_question_only_closes_the_comment() {
     assert!(app.approval.as_ref().unwrap().pending.is_none());
     assert!(app.handle(AppInput::Tick(late + ANSWER_DELAY)).is_empty());
     assert!(app.approval.is_some());
+}
+
+/// The whole command in sight: scroll to its end with PageDown until the dialog takes an answer.
+fn read_to_the_end(app: &mut App, at: &mut Instant) {
+    for _ in 0..6 {
+        if app.approval.as_ref().unwrap().on_screen.get() {
+            return;
+        }
+        assert!(press(app, at, KeyCode::PageDown).is_empty());
+    }
+    assert!(app.approval.as_ref().unwrap().on_screen.get());
+}
+
+/// A choice made for the old lines of a command is not confirmed after the width changed: it goes
+/// with the reading, and the question starts again with nothing selected.
+#[test]
+fn a_choice_of_the_old_width_is_not_confirmed_after_a_resize() {
+    let mut app = command(30, "x".repeat(159));
+    app.handle(AppInput::Resize(30, 22));
+    let mut at = Instant::now();
+    read_to_the_end(&mut app, &mut at);
+    assert!(press(&mut app, &mut at, KeyCode::Down).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().selected, Some(0));
+    app.handle(AppInput::Resize(40, 22));
+    screen(&app);
+    assert_eq!(app.approval.as_ref().unwrap().selected, None);
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    // The highlight does not come back by itself, and the old choice is not confirmed.
+    assert!(press(&mut app, &mut at, KeyCode::Down).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().selected, None);
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(press(&mut app, &mut at, KeyCode::Enter).is_empty());
+    assert!(app.approval.is_some());
+}
+
+/// The notice of a refused paste keeps the rows of the keys: a paste never hides a line of the
+/// command.
+#[test]
+fn a_paste_notice_never_hides_a_line_of_the_command() {
+    let mut app = command(30, "x".repeat(159));
+    app.handle(AppInput::Resize(30, 22));
+    let before = marker(&screen(&app));
+    assert!(app.handle(AppInput::Paste("draft".into())).is_empty());
+    let shown = screen(&app);
+    assert!(shown.contains("текст не принят"), "{shown}");
+    assert_eq!(
+        marker(&shown),
+        before,
+        "the notice changed what is in sight"
+    );
+}
+
+/// A frame that does not show the dialog takes a queued refusal with it: the refusal was meant
+/// for a dialog in sight.
+#[test]
+fn a_hidden_frame_cancels_a_queued_refusal() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(30)));
+    let mut at = Instant::now();
+    screen(&app);
+    app.handle(AppInput::Tick(at));
+    at += ANSWER_DELAY + BURST_GAP;
+    let no = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(no, at)).is_empty());
+    assert!(app.approval.as_ref().unwrap().pending.is_some());
+    // The dialog does not fit: the frame hides it, and the queued refusal goes with it.
+    app.handle(AppInput::Resize(80, 4));
+    screen(&app);
+    assert!(app.approval.as_ref().unwrap().pending.is_none());
+    app.handle(AppInput::Resize(80, 24));
+    screen(&app);
+    assert!(app.handle(AppInput::Tick(at + ANSWER_DELAY * 2)).is_empty());
+    assert!(app.approval.is_some());
+}
+
+/// A Backspace of a paste does not delete the draft of a comment; a separate one does.
+#[test]
+fn a_burst_backspace_keeps_the_comment_draft() {
+    let mut app = command(30, "x".repeat(159));
+    app.handle(AppInput::Resize(30, 22));
+    let mut at = Instant::now();
+    screen(&app);
+    app.handle(AppInput::Tick(at));
+    at += ANSWER_DELAY + BURST_GAP;
+    read_to_the_end(&mut app, &mut at);
+    at += ANSWER_DELAY;
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.handle(AppInput::Key(tab, at)).is_empty());
+    for letter in ['a', 'b'] {
+        at += ANSWER_DELAY;
+        let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE);
+        assert!(app.handle(AppInput::Key(key, at)).is_empty());
+    }
+    assert_eq!(
+        app.approval.as_ref().unwrap().comment.as_deref(),
+        Some("ab")
+    );
+    // The command is laid out at another width, so its end is out of sight again.
+    app.handle(AppInput::Resize(40, 22));
+    screen(&app);
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    let back = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    let inside = at + Duration::from_millis(1);
+    assert!(app.handle(AppInput::Key(back, inside)).is_empty());
+    assert_eq!(
+        app.approval.as_ref().unwrap().comment.as_deref(),
+        Some("ab")
+    );
+    let back = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    let late = inside + ANSWER_DELAY;
+    assert!(app.handle(AppInput::Key(back, late)).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some("a"));
 }

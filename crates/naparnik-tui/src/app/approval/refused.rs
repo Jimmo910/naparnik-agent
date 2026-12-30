@@ -161,10 +161,14 @@ impl ApprovalPrompt {
                 self.approve_refused.set(true);
             }
         }
+        // Only a command without the sandbox guards the draft from a paste; every other dialog
+        // keeps the keys it had.
+        let paste = self.scrolls() && burst;
         match key.code {
             // A separate Esc closes the field; the Esc of a paste must not throw the draft away.
-            KeyCode::Esc if !burst => self.comment = None,
-            KeyCode::Backspace => {
+            KeyCode::Esc if !paste => self.comment = None,
+            // A Backspace of a paste is not a deliberate deletion either.
+            KeyCode::Backspace if !paste => {
                 if let Some(field) = &mut self.comment {
                     field.pop();
                 }
@@ -269,17 +273,25 @@ impl ApprovalPrompt {
 
     /// The dialog's lines ([`Self::dialog`]) and under them that the text was not taken. Without
     /// room for one more line it stands in place of the keys: a dialog that does not fit takes no
-    /// answer.
+    /// answer. A command keeps the rows of its dialog either way, so the notice never hides a
+    /// line of it.
     pub(crate) fn window(&self, width: u16, theme: Theme, rows: usize) -> Vec<Line<'static>> {
         if !self.text_refused || self.comment.is_some() {
             return self.dialog(width, theme, rows);
         }
-        let room = rows.saturating_sub(1);
-        let mut out = self.dialog(width, theme, room);
-        if out.len() > room {
-            out = self.dialog(width, theme, rows);
+        let mut out = if self.scrolls() {
+            let mut out = self.dialog(width, theme, rows);
             out.pop();
-        }
+            out
+        } else {
+            let room = rows.saturating_sub(1);
+            let mut out = self.dialog(width, theme, room);
+            if out.len() > room {
+                out = self.dialog(width, theme, rows);
+                out.pop();
+            }
+            out
+        };
         let hint = if self.asked.is_some() {
             text::ANSWER_FIRST.to_owned()
         } else if self.slash_input {

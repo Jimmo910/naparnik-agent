@@ -266,6 +266,11 @@ impl ApprovalPrompt {
         // while the frame shows it; an answer waits for the whole command, so its delay counts
         // anew once it can be taken. Any other dialog keeps the clock of an answer alone.
         if self.scrolls() {
+            // A frame without the dialog takes a queued answer with it: what was refused while
+            // the dialog was in sight must not go through after it was hidden and shown again.
+            if !whole {
+                self.pending = None;
+            }
             if !whole || (active && !self.on_screen.get()) {
                 self.shown_at.set(None);
             }
@@ -432,10 +437,26 @@ impl ApprovalPrompt {
                     width,
                     theme,
                 ));
-                lines.push(Line::from(Span::styled(
-                    self.comment_pace.hint(comment, text::APPROVAL_COMMENT_KEYS),
-                    theme.dim(),
-                )));
+                let hint = self.comment_pace.hint(comment, text::APPROVAL_COMMENT_KEYS);
+                lines.push(Line::from(Span::styled(hint, theme.dim())));
+                // The hint depends on the draft: a command keeps the same rows either way, so
+                // typing never changes how much of it is in sight.
+                if self.scrolls() {
+                    let rows = |text: &'static str| wrap_all(vec![Line::from(text)], width).len();
+                    let reserved = [
+                        text::APPROVAL_COMMENT_KEYS,
+                        text::COMMENT_WAIT,
+                        text::COMMENT_RETRY,
+                    ]
+                    .iter()
+                    .copied()
+                    .map(rows)
+                    .max()
+                    .unwrap_or(1);
+                    for _ in rows(hint)..reserved {
+                        lines.push(Line::default());
+                    }
+                }
             }
             None => {
                 lines.push(Line::from(Span::styled(self.keys(), theme.dim())));

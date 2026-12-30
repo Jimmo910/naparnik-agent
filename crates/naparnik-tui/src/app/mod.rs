@@ -379,6 +379,9 @@ impl App {
                 self.height = height.max(1);
                 self.input.set_width(self.width);
                 self.clear_selection();
+                if let Some(approval) = &mut self.approval {
+                    approval.laid_out(self.width);
+                }
                 if let Some(stream) = &mut self.stream {
                     stream.set_width(self.width);
                 }

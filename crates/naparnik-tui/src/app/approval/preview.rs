@@ -87,6 +87,18 @@ impl ApprovalPrompt {
         !approving || self.can_approve()
     }
 
+    /// The question is laid out at another width: what was read, and what was chosen for the old
+    /// lines, no longer applies.
+    pub(in crate::app) fn laid_out(&mut self, width: u16) {
+        if !self.scrolls() {
+            return;
+        }
+        if self.scroll.width.get() != width {
+            self.selected = None;
+        }
+        self.scroll.rewrap(width);
+    }
+
     pub(super) fn head(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {
         if self.preview_kind == PreviewKind::AgentTask {
             return self.task_page(width, room, theme);
