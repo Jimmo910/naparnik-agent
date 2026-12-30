@@ -31,7 +31,7 @@ use crate::text;
 
 mod launch;
 mod literal;
-use launch::Redirect;
+use launch::Redirect::{self, Write};
 pub use launch::naparnik_launch;
 
 /// Nesting levels of substitutions, subshells and re-parsed scripts (`sh -c`, `eval`) that are
@@ -266,6 +266,8 @@ struct Command {
 struct Script {
     pipelines: Vec<Vec<Command>>,
     depth: usize,
+    /// A PowerShell output token includes a program name in its arguments.
+    redirect_launch: bool,
 }
 
 fn parse(line: &str, depth: usize) -> Parsed<Script> {
@@ -306,8 +308,8 @@ impl Parser<'_> {
             return Err(Uncertain);
         }
         let mut script = Script {
-            pipelines: Vec::new(),
             depth,
+            ..Script::default()
         };
         let mut pipeline: Vec<Command> = Vec::new();
         let mut command = Command::default();
@@ -347,7 +349,7 @@ impl Parser<'_> {
                     if self.peek() == Some('>') {
                         self.pos += 1;
                     }
-                    self.redirect_target(&mut command, depth, Redirect::Write)?;
+                    script.redirect_launch |= self.redirect(&mut command, depth, Write)?;
                 }
                 '&' => {
                     self.pos += if self.peek_at(1) == Some('&') { 2 } else { 1 };
@@ -408,7 +410,7 @@ impl Parser<'_> {
                             self.pos += 1;
                         }
                     }
-                    self.redirect_target(&mut command, depth, kind)?;
+                    script.redirect_launch |= self.redirect(&mut command, depth, kind)?;
                 }
                 _ => {
                     let word = self.word(depth)?;
@@ -421,8 +423,8 @@ impl Parser<'_> {
         Ok(script)
     }
 
-    /// The file of a redirection: not a word of the command, but its substitutions run.
-    fn redirect_target(&mut self, cmd: &mut Command, depth: usize, kind: Redirect) -> Parsed<()> {
+    /// Record the target and report a program name in an adjacent argument.
+    fn redirect(&mut self, cmd: &mut Command, depth: usize, kind: Redirect) -> Parsed<bool> {
         while matches!(self.peek(), Some(' ' | '\t')) {
             self.pos += 1;
         }
@@ -430,8 +432,7 @@ impl Parser<'_> {
             return Err(Uncertain);
         }
         let merge = self.chars[..self.pos].ends_with(&['>', '&']);
-        launch::record_redirect(cmd, kind, merge, self.word(depth)?);
-        Ok(())
+        Ok(launch::record_redirect(cmd, kind, merge, self.word(depth)?))
     }
 
     fn word(&mut self, depth: usize) -> Parsed<Word> {

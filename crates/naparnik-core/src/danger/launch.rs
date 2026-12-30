@@ -32,16 +32,22 @@ impl Redirect {
     }
 }
 
-pub(super) fn record_redirect(cmd: &mut Command, kind: Redirect, merge: bool, target: Word) {
-    if cfg!(windows)
+pub(super) fn record_redirect(
+    cmd: &mut Command,
+    kind: Redirect,
+    merge: bool,
+    target: Word,
+) -> bool {
+    let argument = cfg!(windows)
         && kind == Redirect::Write
-        && native::redirect_argument(merge, &target.source)
-        && let Some(previous) = cmd.words.last_mut()
-    {
+        && native::redirect_argument(merge, &target.source);
+    if argument && let Some(previous) = cmd.words.last_mut() {
         previous.redirect_argument = true;
     }
+    let launch = argument && (in_arguments(&target.source) || in_arguments(&target.text));
     cmd.nested.extend(target.subs);
     cmd.redirects.push((kind, target.text));
+    launch
 }
 
 /// The literal check and the command parser make independent decisions.
@@ -59,14 +65,22 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
     if depth > MAX_DEPTH {
         return written;
     }
+    inspect(line, depth, bindings, written)
+        || (cfg!(windows)
+            && bindings.additional_checks()
+            && native::separator_command(line, depth, bindings))
+}
+
+fn inspect(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) -> bool {
     match parse(line, depth) {
         Ok(script) => {
             (written && !data::only(line, &script))
                 || native::windows_command(line, &script)
-                || (cfg!(windows)
-                    && bindings.additional_checks()
-                    && native::separator_command(line))
                 || launches(&script, bindings)
+                || (cfg!(windows)
+                    && depth == 0
+                    && bindings.check_powershell()
+                    && scan(&script, &mut bindings.for_shell(true)))
         }
         Err(_) => {
             if line.contains("<<")
@@ -90,8 +104,11 @@ fn scan<'a>(script: &'a Script, bindings: &mut Bindings<'a>) -> bool {
 }
 
 fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut bool) -> bool {
+    if script.redirect_launch && bindings.additional_checks() {
+        return true;
+    }
     let mut inputs = inputs::Inputs::default();
-    for pipeline in &script.pipelines {
+    for (index, pipeline) in script.pipelines.iter().enumerate() {
         inputs.piped = false;
         for command in pipeline {
             for nested in &command.nested {
@@ -117,6 +134,8 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
             {
                 return true;
             }
+            let next = script.pipelines.get(index + 1).and_then(|p| p.first());
+            bindings.bind_function(&command.words, next);
             let words = bindings.bind(&command.words);
             if invokes(words, script.depth, bindings)
                 || inputs.consumed(command, words, bindings, script.depth)
@@ -157,6 +176,12 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         } else {
             bindings.resolve(&exe.raw)
         };
+        if depth < MAX_DEPTH
+            && let Some(body) = bindings.function(raw)
+            && blocks::first_statement(body, depth, bindings)
+        {
+            return true;
+        }
         if raw != exe.raw && (raw.contains(char::is_whitespace) || raw.contains([';', '&', '|'])) {
             let expanded = format!("{raw} {}", spelling(args));
             if check(&expanded, depth + 1, bindings) {
@@ -214,7 +239,7 @@ fn shell(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
         return false;
     };
     let index = values.iter().position(|s| *s == line).unwrap_or(0);
-    let mut inner = bindings.clone();
+    let mut inner = bindings.for_shell(false);
     inner.positional(after(args, index + 1));
     check(inner.resolve(line), depth + 1, &inner)
 }

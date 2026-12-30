@@ -7,13 +7,18 @@ pub(super) fn script(name: &str, words: &[Word], depth: usize, bindings: &Bindin
         [command] => command.raw.clone(),
         _ => super::spelling(words),
     };
-    let line = bindings.resolve(&line);
-    let line = if name == "cmd" {
-        cmd_program(line)
-    } else {
-        line
-    };
-    check(line, depth + 1, bindings)
+    let resolved = bindings.resolve(&line);
+    if name == "cmd" {
+        return check(cmd_program(resolved), depth + 1, &bindings.for_shell(false));
+    }
+    if check(resolved, depth + 1, bindings) {
+        return true;
+    }
+    if !bindings.check_powershell() {
+        return false;
+    }
+    let powershell = bindings.for_shell(true);
+    check(powershell.resolve(&line), depth + 1, &powershell)
 }
 
 fn cmd_program(line: &str) -> &str {
@@ -50,7 +55,8 @@ pub(super) fn redirect_argument(merge: bool, source: &str) -> bool {
         Some('\'' | '‘' | '’' | '‚' | '‛') => "'‘’‚‛",
         Some('"' | '“' | '”' | '„') => "\"“”„",
         _ => {
-            return source.ends_with('\\')
+            return source.starts_with('-')
+                || source.ends_with('\\')
                 || !source
                     .chars()
                     .all(|c| c.is_alphanumeric() || "-._/\\:~$".contains(c));
@@ -59,8 +65,11 @@ pub(super) fn redirect_argument(merge: bool, source: &str) -> bool {
     !chars.any(|c| quotes.contains(c)) || !chars.as_str().is_empty()
 }
 
-/// A path may end in a backslash just before a PowerShell separator.
-pub(super) fn separator_command(line: &str) -> bool {
+/// Keep the whole script together so each command sees earlier bindings.
+/// A space before each separator preserves its role in the shell parser.
+pub(super) fn separator_command(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
+    let mut separated = String::new();
+    let mut start = 0;
     let mut quote = None;
     let mut backslash = false;
     for (at, c) in line.char_indices() {
@@ -77,10 +86,18 @@ pub(super) fn separator_command(line: &str) -> bool {
             {
                 return true;
             }
+            separated.push_str(&line[start..at - 1]);
+            separated.push(' ');
+            start = at;
         }
         backslash = c == '\\';
     }
-    false
+    if start == 0 {
+        return false;
+    }
+    separated.push_str(&line[start..]);
+    let written = depth == 0 && super::literal::naparnik_launch(&separated);
+    super::inspect(&separated, depth, bindings, written)
 }
 
 /// PowerShell can end a quoted word at a backslash followed by a quote,

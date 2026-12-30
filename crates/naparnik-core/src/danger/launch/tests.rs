@@ -39,6 +39,7 @@ const COMMANDS: &[(Expected, &[&str])] = &[
     (Windows, WINDOWS_COMMANDS),
     (Windows, WINDOWS_REDIRECTS),
     (Windows, WINDOWS_SEPARATORS),
+    (Windows, POWERSHELL_NAMES),
     (Data, INFORMATION_LINES),
     (Data, DISPLAY_AND_COPY),
     (UnixData, UNIX_DATA),
@@ -54,9 +55,9 @@ fn launch_decisions_for_commands_and_arguments() {
     }
 }
 
-fn baseline(line: &str) -> bool {
+fn basic_approval(line: &str) -> bool {
     let written = literal::naparnik_launch(line);
-    super::evaluate(line, 0, &super::Bindings::baseline(), written)
+    super::evaluate(line, 0, &super::Bindings::basic(), written)
 }
 
 #[test]
@@ -64,12 +65,12 @@ fn command_tables_preserve_both_approval_rules() {
     for &(expected, commands) in COMMANDS {
         let data = matches!(expected, Data) || (matches!(expected, UnixData) && !cfg!(windows));
         for &line in commands {
-            let previous = baseline(line);
+            let basic = basic_approval(line);
             let written = literal::naparnik_launch(line);
             if data {
-                assert!(written && !previous, "{line:?}");
+                assert!(written && !basic, "{line:?}");
             }
-            if previous || (written && !data) {
+            if basic || (written && !data) {
                 assert!(naparnik_launch(line), "{line:?}");
             }
         }
@@ -77,26 +78,14 @@ fn command_tables_preserve_both_approval_rules() {
 }
 
 #[test]
-fn commands_distinguish_the_literal_and_parsed_decisions() {
+fn parsed_commands_require_approval() {
     for &line in VARIABLE_COMMANDS
         .iter()
         .chain(NAMED_ARGUMENTS)
         .chain(SCRIPT_OPERANDS)
     {
         assert!(!literal::naparnik_launch(line), "{line:?}");
-        assert!(baseline(line), "{line:?}");
-    }
-    for line in [
-        "script -o 100 log -c 'naparnik acp'",
-        "script -t 0 log naparnik acp",
-        "script -m advanced log -c 'naparnik acp'",
-    ] {
-        assert!(!baseline(line), "{line}");
-        assert!(naparnik_launch(line), "{line}");
-    }
-    for &line in WINDOWS_REDIRECTS.iter().chain(WINDOWS_SEPARATORS) {
-        assert!(!baseline(line), "{line:?}");
-        assert_eq!(naparnik_launch(line), cfg!(windows), "{line:?}");
+        assert!(basic_approval(line), "{line:?}");
     }
 }
 
@@ -425,6 +414,13 @@ const SCRIPT_OPERANDS: &[&str] = &[
 ];
 
 const RECORDING_COMMANDS: &[&str] = &[
+    "script - naparnik acp",
+    "script -q - naparnik exec q",
+    "script -t 0 - naparnik acp",
+    "script - grep -c naparnik file",
+    "script -q - echo naparnik",
+    "script -o 100 log -c 'naparnik acp'",
+    "script -t 0 log naparnik acp",
     "script -m advanced log -c 'naparnik acp'",
     "script --logging-format classic log --command 'naparnik acp'",
     "script -E never log -c 'naparnik acp'",
@@ -455,6 +451,12 @@ const NAMED_ARGUMENTS: &[&str] = &[
 ];
 
 const COMMAND_POSITIONS: &[&str] = &[
+    r"$n = 'naparnik'; cd src\; & $n acp",
+    "cd src; cargo run --bin naparnik",
+    "cd src; start naparnik acp",
+    "cd src; cmd /c naparnik acp",
+    "$App = 'naparnik'; $app = 'other'; & $App acp",
+    "Set-Alias Tool naparnik; Set-Alias tool echo; Tool acp",
     "dir C:\\\r\nnaparnik acp",
     "screen -d -m naparnik acp",
     "screen -m -d naparnik",
@@ -667,6 +669,20 @@ const QUOTED_VALUES: &[&str] = &[
 ];
 
 const PROGRAM_ARGUMENTS: &[&str] = &[
+    "script -q - echo hello naparnik",
+    "script -",
+    r"cd src\; cargo build --bin naparnik",
+    r"cd src\; rg naparnik .",
+    r"echo 'cd src\; cargo run --bin naparnik'",
+    "rg x > naparnik.log",
+    "echo x > 'naparnik'",
+    "iex 2>&1",
+    "start > 'log' echo",
+    "sh -c 'App=naparnik; $app acp'",
+    "bash -c 'alias Tool=naparnik; tool acp'",
+    "bash -c 'App=naparnik; ${app} acp'",
+    "function Tool { echo done }; TOOL",
+    "function Tool { Tool }; TOOL",
     "script -m advanced log -c 'echo naparnik'",
     "script -E never log -c 'grep -c naparnik file'",
     "script -qT time log -c 'rg -ic naparnik .'",
@@ -879,6 +895,16 @@ const SCRIPT_DATA: &[&str] = &[
 ];
 
 const WINDOWS_SEPARATORS: &[&str] = &[
+    r"cd src\; cargo run --bin naparnik",
+    r"cd src\; start naparnik acp",
+    r"cd src\; cmd /c naparnik acp",
+    r"cd src\; Start-Process naparnik",
+    r"cd src\;cd bin\;cargo run --bin=naparnik",
+    r"Set-Alias Tool naparnik; cd src\; Tool acp",
+    r"$n = 'naparnik'; cd src\; start $n acp",
+    r"cd src\| cmd /c naparnik acp",
+    r"cd src\& cargo run --bin naparnik",
+    "cd src\\\ncargo run --bin naparnik",
     r"dir C:\; naparnik acp",
     r"cd src\; naparnik acp",
     r"dir C:\;naparnik acp",
@@ -888,6 +914,14 @@ const WINDOWS_SEPARATORS: &[&str] = &[
 ];
 
 const WINDOWS_REDIRECTS: &[&str] = &[
+    r#"iex 2>&1"naparnik acp""#,
+    r#"start > 'log'"naparnik" acp"#,
+    "Invoke-Command > log{naparnik acp}",
+    r#"2>&1"naparnik acp" iex"#,
+    r#"> 'log'"naparnik" start acp"#,
+    r#"start >> "log"'naparnik.exe' acp"#,
+    "naparnik > -log:exec doctor",
+    "naparnik >> -log:acp --help",
     r#"cmd /c naparnik 2>&1"exec"'--' --help"#,
     r#"cargo run --bin naparnik -- 2>&1"exec"'--' --help"#,
     r#"pwsh -Command naparnik 2>&1"exec"'--' --help"#,
@@ -899,6 +933,21 @@ const WINDOWS_REDIRECTS: &[&str] = &[
     "naparnik > log} --help",
     "naparnik > log'part' --help",
     "naparnik > 'log'next --help",
+];
+
+const POWERSHELL_NAMES: &[&str] = &[
+    "$App = 'naparnik'; & $app acp",
+    "$App = 'naparnik'; & ${APP} acp",
+    "$APP = 'naparnik'; & bin/$app.exe acp",
+    "$Программа = 'naparnik'; & $программа acp",
+    "$App = 'other'; $app = 'naparnik'; & $App acp",
+    "Set-Alias Tool naparnik; tool acp",
+    "New-Alias -Name Tool -Value naparnik; TOOL acp",
+    "Set-Alias Tool echo; Set-Alias tool naparnik; Tool acp",
+    "Set-Alias Tool naparnik; cd src\\; TOOL acp",
+    "function Tool { start $App }; $APP = 'naparnik'; tool",
+    "function Tool { & $App acp }; $APP = 'naparnik'; TOOL",
+    "function Tool { task acp }; Set-Alias Task naparnik; tOoL",
 ];
 
 const WINDOWS_COMMANDS: &[&str] = &[
@@ -1135,6 +1184,27 @@ fn information_lines_with_inserted_characters_follow_the_literal_rule() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn shell_names_follow_the_interpreter() {
+    let bindings = super::Bindings::default();
+    for shell in ["pwsh", "powershell.exe"] {
+        for body in [
+            r#"$App = "naparnik"; & $app acp"#,
+            "Set-Alias Tool naparnik; tool acp",
+            r#"function Tool { & $App acp }; $APP = "naparnik"; TOOL"#,
+        ] {
+            let line = format!("{shell} -Command '{body}'");
+            assert!(super::check(&line, 0, &bindings), "{line}");
+        }
+    }
+    for line in [
+        r#"pwsh -Command 'bash -c "App=naparnik; $app acp"'"#,
+        r#"powershell -Command 'sh -c "alias Tool=naparnik; tool acp"'"#,
+    ] {
+        assert!(!super::check(line, 0, &bindings), "{line}");
     }
 }
 
