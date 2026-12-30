@@ -21,7 +21,7 @@ pub mod attachment_consent;
 mod checks;
 mod editor;
 mod hooks;
-mod key;
+pub(crate) mod key;
 mod limits;
 mod mcp;
 mod mode;
