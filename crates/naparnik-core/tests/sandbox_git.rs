@@ -179,6 +179,28 @@ impl Fixture {
 }
 
 #[test]
+fn common_git_settings_of_a_worktree_are_read_only() {
+    let Some(f) = fixture("common_git_settings", false) else {
+        return;
+    };
+    git(&f.project, &["init", "-q", "--bare", "../tmp/shared"]);
+    let own = f.base.join("tmp/shared/worktrees/topic");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        f.project.join(".git"),
+        "gitdir: ../tmp/shared/worktrees/topic\n",
+    )
+    .unwrap();
+    let (ok, out) = f.sh("echo control > ../tmp/ordinary");
+    assert!(ok, "{out}");
+    let before = f.config("../tmp/shared/config");
+    let (ok, out) = f.sh("echo test >> ../tmp/shared/config");
+    assert!(!ok, "{out}");
+    assert_eq!(f.config("../tmp/shared/config"), before);
+}
+
+#[test]
 fn commondir_cannot_be_written() {
     let Some(f) = fixture("commondir_cannot_be_written", true) else {
         return;

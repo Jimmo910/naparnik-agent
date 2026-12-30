@@ -273,6 +273,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_fallback_does_not_publish_another_measurement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start();
+        let ctx = Context::fixture(tmp.path(), &server.url(), "fake-key").unwrap();
+        let body = json!({"limits":{"weekly":{"used_percent":17.2}}});
+        let get = || Expectation::get("/public/v1/budget");
+        server.expect_request(get().respond(MockResponse::json(200, &body)));
+        server.expect_request(get().respond(MockResponse::empty(400)));
+        let backend = LastBudget::new(Arc::new(ctx.client().unwrap()));
+        let first = backend.budget().await.unwrap();
+        let file = ctx.dirs.budget_file();
+        let saved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(saved) = std::fs::read(&file) {
+                    break saved;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reading: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reading["limits"]["weekly"]["used_percent"], 17.2);
+        assert_eq!(backend.budget().await.unwrap(), first);
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+        server.verify();
+    }
+
+    #[tokio::test]
     async fn the_second_agent_asks_before_starting_when_its_budget_request_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let server = MockServer::start();

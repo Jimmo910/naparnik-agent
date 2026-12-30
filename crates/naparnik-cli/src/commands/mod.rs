@@ -186,7 +186,7 @@ async fn run_command(
             };
             dialogue(session.clone(), cli, start, termination).await
         }
-        Some(Command::Budget) => budget::run(&Context::load(&cli)?).await,
+        Some(Command::Budget { json }) => budget::run(&Context::load(&cli)?, *json).await,
         Some(Command::Login) => login::login(&Context::load(&cli)?).await,
         Some(Command::Logout) => {
             let env = ProgramEnv {

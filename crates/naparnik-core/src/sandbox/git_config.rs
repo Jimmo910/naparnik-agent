@@ -345,21 +345,21 @@ pub fn git_dir_of(location: &Path) -> Option<PathBuf> {
     if meta.file_type().is_symlink() {
         return fs::canonicalize(location).ok().filter(|t| t.is_dir());
     }
-    gitfile_dir(location).ok().flatten()
+    gitfile_dir(location, location).ok().flatten()
 }
 
-/// The existing directory a `.git` file names. `Ok(None)`: there is no file, or it names none. An
-/// error: the file cannot be read as [`read_small_bytes`] reads.
-pub(super) fn gitfile_dir(path: &Path) -> Result<Option<PathBuf>, &'static str> {
-    let content = read_small_bytes(path)?;
+/// The directory named in `source`, relative to the `.git` entry at `path`.
+/// `Ok(None)` means the file or the directory is absent.
+pub(super) fn gitfile_dir(path: &Path, source: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let content = read_small_bytes(source)?;
     let named = content.and_then(|content| gitfile_target(&content));
     Ok(named.and_then(|named| existing_dir(&path.parent()?.join(named))))
 }
 
-/// The existing common directory the file `commondir` of the git directory `git` names, relative
+/// The path the file `commondir` of the git directory `git` names, relative
 /// to `git` unless absolute. `Ok(None)`: there is no file, or it names no other directory. An
 /// error: the file cannot be read as [`read_small_bytes`] reads, or its path is not one here.
-pub(super) fn common_dir(git: &Path) -> Result<Option<PathBuf>, &'static str> {
+pub(super) fn common_path(git: &Path) -> Result<Option<PathBuf>, &'static str> {
     let Some(content) = read_small_bytes(&git.join(COMMON_DIR))? else {
         return Ok(None);
     };
@@ -368,7 +368,7 @@ pub(super) fn common_dir(git: &Path) -> Result<Option<PathBuf>, &'static str> {
         return Ok(None);
     }
     let named = path_from_bytes(named.to_vec()).ok_or("not UTF-8")?;
-    Ok(existing_dir(&git.join(named)))
+    Ok(Some(git.join(named)))
 }
 
 /// `path`, canonical, when it is a directory.

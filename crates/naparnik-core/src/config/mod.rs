@@ -17,6 +17,7 @@
 //! off but not on, `compact.auto_threshold` may only be raised (compact later, i.e. less often),
 //! `budget.warn_percent` and `budget.stop_percent` may only be lowered (warn and stop earlier).
 
+mod account;
 pub mod attachment_consent;
 mod checks;
 mod editor;
@@ -46,6 +47,7 @@ use serde::Deserialize;
 use crate::text;
 
 pub use crate::text::KEY_HELP;
+pub(crate) use account::default_account;
 pub use checks::{
     CHECK_DIR_PLACEHOLDER, CHECK_PATH_PLACEHOLDER, Check, CheckOrigin, DEFAULT_CHECK_MAX_OUTPUT,
     DEFAULT_CHECK_TIMEOUT_SEC,
@@ -119,6 +121,8 @@ pub enum ConfigError {
 /// Effective settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    /// Non-secret label for diagnostics, budget readings and journal headers.
+    pub account: String,
     pub base_url: String,
     /// A file with the key, checked after `NAPARNIK_API_KEY`.
     pub api_key_file: Option<PathBuf>,
@@ -170,15 +174,6 @@ pub struct CompactSettings {
     pub auto_threshold: Ratio,
 }
 
-impl Default for CompactSettings {
-    fn default() -> Self {
-        Self {
-            auto: true,
-            auto_threshold: Ratio(DEFAULT_COMPACT_THRESHOLD),
-        }
-    }
-}
-
 /// Permission rules: `tool` or `tool(glob)`; parsed by the permissions module.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermissionRules {
@@ -191,6 +186,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             base_url: naparnik_api::DEFAULT_BASE_URL.to_owned(),
+            account: default_account(),
             api_key_file: None,
             ui_language: "ru".to_owned(),
             reply_language: ReplyLanguage::default(),
@@ -227,6 +223,8 @@ impl Default for Settings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsLayer {
+    #[serde(default, deserialize_with = "account::read")]
+    pub account: Option<String>,
     pub base_url: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub ui_language: Option<String>,
@@ -1276,6 +1274,47 @@ mod tests {
         assert!(loaded.settings.permissions.allow.is_empty());
         assert!(loaded.settings.trusted_projects.is_empty());
         assert_eq!(loaded.warnings.len(), 2, "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn account_counts_characters_and_reports_invalid_values_without_echoing_them() {
+        assert_eq!(Settings::default().account, "naparnik");
+        for label in ["a".to_owned(), "тест_2.A-9".into(), "я".repeat(32)] {
+            let mut settings = Settings::default();
+            SettingsLayer::parse(&format!("account = '{label}'"))
+                .unwrap()
+                .apply_to(&mut settings);
+            assert_eq!(settings.account, label);
+        }
+        for value in ["''", "'a b'", "'/'", "'a@b'", "'🙂'", "42", "'a:b'"] {
+            let (_, message) = SettingsLayer::parse(&format!("account = {value}")).unwrap_err();
+            assert!(
+                message.contains("account") && message.contains("32"),
+                "{message}"
+            );
+        }
+        let long = "я".repeat(33);
+        let (_, message) = SettingsLayer::parse(&format!("account = '{long}'")).unwrap_err();
+        assert!(message.contains("account") && !message.contains(&long));
+    }
+
+    #[test]
+    fn even_a_trusted_project_cannot_change_the_account() {
+        let f = fixture();
+        write(&f.dirs.user_config_file(), "account = 'local'\n");
+        write(&project_config_file(&f.project), "account = 'other'\n");
+        for trust_project in [false, true] {
+            let loaded = load(LoadOptions {
+                dirs: &f.dirs,
+                cwd: &f.project,
+                env: &HashMap::new(),
+                args: &SettingsLayer::default(),
+                trust_project,
+            })
+            .unwrap();
+            assert_eq!(loaded.settings.account, "local");
+            assert!(loaded.warnings.iter().any(|w| w.contains("account")));
+        }
     }
 
     #[test]

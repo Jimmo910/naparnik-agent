@@ -94,8 +94,7 @@ pub enum SandboxError {
     /// what the user can do).
     #[error("{}", text::sandbox_too_many_entries(*limit))]
     TooManyEntries { limit: usize },
-    /// More directories holding a file named `HEAD` outside `.git` than allowed (Seatbelt: each
-    /// gets rules of its own).
+    /// Too many directories with a file named `HEAD` for individual Seatbelt rules.
     #[error("{}", text::sandbox_too_many_head_dirs(*limit))]
     TooManyHeadDirs { limit: usize },
     /// The backend would need more mounts than it allows (bwrap: [`bwrap::MAX_MOUNTS`]).
@@ -113,6 +112,9 @@ pub enum SandboxError {
     /// which directory git takes from it is not known, so it cannot be protected.
     #[error("{}", git::text::path_file(.0))]
     GitPathFile(PathBuf),
+    /// The path read from `commondir` does not resolve to a directory.
+    #[error("{}", git::text::common_dir(file, dir))]
+    GitCommonDir { file: PathBuf, dir: PathBuf },
     /// A symlink inside a write root lies on the way to a path bwrap protects at its target only
     /// ([`SandboxPolicy::symlink_free`]: the program's own directories, the home's profiles and
     /// secrets); a command could replace the link.
@@ -154,6 +156,17 @@ pub enum SandboxError {
 }
 
 impl SandboxError {
+    /// Check the path again on the next command, including after an external edit.
+    fn retry_scan(&self) -> bool {
+        matches!(
+            self,
+            Self::ScanDirectory(_)
+                | Self::GitPathFile(_)
+                | Self::GitSymlink(_)
+                | Self::GitCommonDir { .. }
+        )
+    }
+
     /// The reason in a tool result (English; the [`fmt::Display`] form is the Russian one for
     /// the screen). The free-form Russian details of `Unavailable` and `Other` stay on the
     /// screen and in `naparnik doctor`.
@@ -171,6 +184,7 @@ impl SandboxError {
             Self::ProtectedPathGone(path) => model_text::sandbox_protected_path_gone(path),
             Self::GitSymlink(path) => model_text::sandbox_git_symlink(path),
             Self::GitPathFile(path) => model_text::sandbox_git_path_file(path),
+            Self::GitCommonDir { file, dir } => model_text::sandbox_git_common_dir(file, dir),
             Self::ProtectedSymlink(path) => model_text::sandbox_protected_symlink(path),
             Self::PrivateTmp { dir, problem } => model_text::sandbox_private_tmp(dir, problem),
             Self::RootWriteRoot => model_text::SANDBOX_ROOT_WRITE_ROOT.to_owned(),
@@ -553,6 +567,12 @@ impl CommandSandbox {
         self.changes.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A snapshot for commands and Git checks. Waits for any directory grant in progress.
+    pub fn settled_policy(&self) -> Arc<SandboxPolicy> {
+        let _settled = self.settled();
+        self.policy()
+    }
+
     /// Commands may write to `dir` too, under the rules of the project
     /// ([`SandboxPolicy::add_root`]). Takes as long as the backend needs, on Windows maybe minutes.
     /// `Err`: the backend cannot do it, and the policy stays as it was.
@@ -651,10 +671,7 @@ impl CommandSandbox {
     /// `argv` under the sandbox. The session may have ended while the backend worked for an
     /// interrupted command: what it has made since then goes too.
     fn wrapped(&self, argv: &[String]) -> Prepared {
-        let settled = self.settled();
-        let policy = self.policy();
-        // Not held while the backend works: on Windows a change would wait for that, maybe for minutes.
-        drop(settled);
+        let policy = self.settled_policy();
         let wrapped = self.backend.wrap(&policy, argv);
         if self.closed.load(Ordering::SeqCst) {
             self.backend.close();

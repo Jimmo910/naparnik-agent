@@ -1,12 +1,15 @@
 //! User-facing strings of this crate (Russian). Kept in one place so they can be localised later.
 //! Texts sent to the model are in `model_text.rs` (English).
 
+pub(crate) use crate::server_tools::text::*;
+
 pub(crate) const NO_HOME: &str =
     "не удалось определить каталог настроек пользователя; задайте NAPARNIK_CONFIG_DIR";
 pub(crate) const READ_FAILED: &str = "не удалось прочитать файл";
 pub(crate) const PARSE_FAILED: &str = "ошибка в файле настроек";
 pub(crate) const BAD_ENV: &str = "неверное значение переменной среды";
 pub(crate) const BAD_MODE: &str = "нужно одно из: plan, ask, auto-edit, full-auto";
+pub(crate) const BAD_ACCOUNT: &str = "для account нужна строка длиной от 1 до 32 символов. Допустимы буквы, цифры, дефис, подчёркивание и точка";
 pub(crate) const NOT_A_SWITCH: &str = "нужно 1 или 0 (true/false, yes/no, on/off)";
 pub(crate) const NOT_A_NUMBER: &str = "нужно целое неотрицательное число";
 pub(crate) const BAD_RATIO: &str = "нужна доля больше 0 и не больше 1, например 0.8";
@@ -125,71 +128,6 @@ pub(crate) const COMPACT_INTERRUPTED: &str = "сжатие диалога пре
 /// Why the round limit asks to continue.
 pub(crate) fn round_limit(max: u32) -> String {
     format!("достигнут предел раундов за ход ({max})")
-}
-
-/// Why a server tool from the auto-accept list is asked about: the in-a-row limit.
-pub(crate) fn server_limit(max: u32) -> String {
-    format!(
-        "серверные инструменты вызваны без вопроса {max} раз подряд - это предел. \
-         Продолжить (счёт начнётся заново) или остановить ход?"
-    )
-}
-pub(crate) const SERVER_LIMIT_STOP: &str = "Ход остановлен: достигнут предел серверных инструментов \
-     подряд без подтверждения, пользователь не разрешил продолжать";
-
-// Server tools (`server_tools.rs`): display names and result summaries.
-pub(crate) const SERVER_SYNTAX_CHECK: &str = "Проверка синтаксиса 1С";
-pub(crate) const SERVER_ITS_SEARCH: &str = "Поиск по ИТС";
-pub(crate) const SERVER_ITS_FETCH: &str = "Документ ИТС";
-pub(crate) const SERVER_WEB_FETCH: &str = "Загрузка веб-страницы";
-pub(crate) const SERVER_RENAME_CHAT: &str = "Переименование диалога";
-/// The text of a `RenameChat` result before the title (server format).
-pub(crate) const SERVER_RENAMED_PREFIX: &str = "Диалог переименован";
-/// The start of a snippet header in an ITS search result (server format).
-pub(crate) const ITS_SNIPPET_HEADER: &str = "# Сниппет";
-/// Before the document name in an ITS result (server format).
-pub(crate) const ITS_DOCUMENT_PLACE: &str = "Расположение документа '";
-
-/// "N строк" with the Russian plural.
-pub(crate) fn server_code_lines(n: usize) -> String {
-    let word = match (n % 10, n % 100) {
-        (_, 11..=14) => "строк",
-        (1, _) => "строка",
-        (2..=4, _) => "строки",
-        _ => "строк",
-    };
-    format!("{n} {word}")
-}
-
-/// A syntax check without errors; `others`: warnings and hints.
-pub(crate) fn server_no_errors(others: usize) -> String {
-    if others == 0 {
-        "ошибок нет".to_owned()
-    } else {
-        format!("ошибок нет, предупреждений: {others}")
-    }
-}
-
-/// A syntax check with errors: their count and the first one (`line` 1-based).
-pub(crate) fn server_errors(count: usize, line: Option<u64>, message: &str) -> String {
-    match line {
-        Some(line) => format!("ошибок: {count}, первая: строка {line}: {message}"),
-        None => format!("ошибок: {count}, первая: {message}"),
-    }
-}
-
-/// An ITS search: the number of results and the first titles.
-pub(crate) fn server_found(count: u64, titles: &[String]) -> String {
-    if titles.is_empty() {
-        format!("найдено: {count}")
-    } else {
-        format!("найдено: {count} - {}", titles.join("; "))
-    }
-}
-
-/// A fetched web page: its size and first line.
-pub(crate) fn server_page(chars: usize, first: &str) -> String {
-    format!("{chars} симв.: {first}")
 }
 
 /// The middle of a long tool result as the screen shows it (the model gets
@@ -489,13 +427,12 @@ pub(crate) fn sandbox_too_many_mounts(limit: usize) -> String {
     )
 }
 
-/// The refusal when the project holds too many directories with a file named `HEAD`
+/// The refusal when too many directories with a file named `HEAD` need individual rules
 /// ([`crate::sandbox::SandboxError::TooManyHeadDirs`]).
 pub(crate) fn sandbox_too_many_head_dirs(limit: usize) -> String {
     format!(
-        "в проекте слишком много каталогов с файлом HEAD вне .git (тестовых репозиториев) для \
-         песочницы (больше {limit}); запустите naparnik в каталоге поменьше или выключите \
-         песочницу настройкой [sandbox] mode = \"off\" в пользовательских настройках"
+        "в проекте больше {limit} каталогов с файлом HEAD, для которых песочнице нужны отдельные \
+         правила. Запустите naparnik в каталоге поменьше"
     )
 }
 
@@ -610,6 +547,14 @@ pub(crate) fn sandbox_private_tmp(
                      выключите песочницу";
     let why = match problem {
         TmpProblem::NoDataDir => "у сессии нет каталога данных программы".to_owned(),
+        TmpProblem::Overlap(path) => {
+            return format!(
+                "песочница не может одновременно выделить сессии временный каталог {} \
+                 и открыть {} только для чтения. Проверьте пути в настройках [sandbox] и Git",
+                dir.display(),
+                path.display()
+            );
+        }
         TmpProblem::ReadOnly => format!("файловая система только для чтения; {other_dir}"),
         TmpProblem::NoExec => format!(
             "файловая система смонтирована с noexec (из /tmp команд не запускались бы \

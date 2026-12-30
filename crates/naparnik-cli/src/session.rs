@@ -86,6 +86,7 @@ pub struct Session {
     /// Names of the client tools offered to the model from the start.
     pub tools: Vec<String>,
     pub session_id: String,
+    pub account: String,
     /// The file opened at startup. It may no longer be up to date.
     pub journal_path: Option<PathBuf>,
     /// Set as soon as the engine's journal write fails.
@@ -320,11 +321,12 @@ async fn open_journal(ctx: &Context, source: Source, on_worker: bool) -> anyhow:
             ..Opened::default()
         }),
         Source::New { journal: true } => {
-            let meta = SessionMeta::new(
+            let mut meta = SessionMeta::new(
                 ctx.cwd.clone(),
                 ctx.config.project_root.clone(),
                 ctx.config.settings.base_url.clone(),
             );
+            meta.account.clone_from(&ctx.config.settings.account);
             let data = ctx.dirs.data.clone();
             journal_io(on_worker, move || new_journal(&data, &meta)).await
         }
@@ -549,6 +551,7 @@ pub async fn start(
         uploads: Arc::new(tokio::sync::Mutex::new(uploads)),
         tools,
         session_id: opened.session_id,
+        account: settings.account.clone(),
         journal_path: opened.path,
         journal_failed: opened.failed,
         mode,

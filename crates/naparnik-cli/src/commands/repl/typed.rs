@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use naparnik_core::config::PermissionMode;
 use naparnik_core::display::sanitize;
 use naparnik_core::permissions::mode_label;
-use naparnik_core::protocol::{Event, Op};
+use naparnik_core::protocol::{Decision, Event, Op};
 use naparnik_core::queue::{MessageQueue, Queued, join};
 use naparnik_core::slash::{AgentsCommand, Command, Input};
 use naparnik_tui::terminal::line::{self, Submission};
@@ -91,6 +91,7 @@ pub(super) struct Lines {
     /// Only a live terminal reader needs a prompt for redisplaying the draft.
     prompt: Option<line::Prompt>,
     pasted: bool,
+    pasted_draft: bool,
     failed: Option<io::Error>,
     /// Stdin is a terminal: lines typed before a question appeared do not answer it. Piped input
     /// is a script whose lines are meant in order, so it is kept.
@@ -128,6 +129,7 @@ impl Lines {
             rx,
             prompt: None,
             pasted: false,
+            pasted_draft: false,
             failed: None,
             drop_typeahead,
         }
@@ -184,12 +186,13 @@ impl Lines {
             .map_or(Ok(false), line::Prompt::dismiss)
     }
 
-    fn show_prompt(&self, prompt: &str, question: bool) -> io::Result<()> {
+    fn show_prompt(&mut self, prompt: &str, question: bool) -> io::Result<()> {
         use std::io::IsTerminal as _;
 
         let prompt = line::question(prompt, self.drop_typeahead && io::stdout().is_terminal());
         if let Some(current) = &self.prompt {
-            return current.show(&prompt, question);
+            self.pasted_draft = current.show(&prompt, question)?;
+            return Ok(());
         }
         let mut stdout = self.output(io::stdout());
         stdout.write_all(prompt.as_bytes())?;
@@ -360,6 +363,24 @@ impl Terminal {
             Reply::EndOfPaste => Some(text::ANSWER_AFTER_TEXT),
             Reply::Answer(()) | Reply::Message | Reply::Again => None,
         }
+    }
+
+    pub(super) fn guard_approval(&mut self, decision: &Decision) {
+        if decision.allows() || matches!(decision, Decision::ApprovePlan { .. }) {
+            self.paste_open |= self.lines.pasted_draft;
+        }
+    }
+
+    pub(super) fn approval_reply(
+        &mut self,
+        line: &str,
+        decision: Option<Decision>,
+        after: Duration,
+    ) -> Reply<Decision> {
+        if let Some(answer) = &decision {
+            self.guard_approval(answer);
+        }
+        self.reply(line, decision, after)
     }
 
     /// [`reply`] at a terminal; a line of piped input either answers or does not.
@@ -560,8 +581,6 @@ fn first_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use naparnik_core::protocol::Decision;
-
     use super::*;
 
     #[test]
@@ -1137,6 +1156,87 @@ mod tests {
         }
         drop(tx);
         assert!(matches!(term.read_approval_comment().await?, Read::Line(s) if s == comment));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pasted_draft_requests_a_repeat() {
+        let mut term = terminal(true);
+        let plan = |mode| Decision::ApprovePlan { mode };
+        for (key, decision) in [
+            ("y", Decision::Allow),
+            ("a", Decision::AllowAlways),
+            ("1", plan(PermissionMode::Ask)),
+            ("2", plan(PermissionMode::AutoEdit)),
+        ] {
+            term.lines.pasted_draft = true;
+            let answer = term.approval_reply(key, Some(decision), ANSWER_DELAY);
+            assert_eq!(answer, Reply::EndOfPaste);
+        }
+        term.lines.pasted_draft = false;
+        assert_eq!(
+            term.approval_reply("2", Some(plan(PermissionMode::AutoEdit)), ANSWER_DELAY),
+            Reply::Answer(plan(PermissionMode::AutoEdit))
+        );
+        let deny = || Some(Decision::Deny { comment: None });
+        term.lines.pasted_draft = true;
+        let choice = || Decision::Answer { text: "x".into() };
+        assert_eq!(
+            term.approval_reply("1", Some(choice()), ANSWER_DELAY),
+            Reply::Answer(choice())
+        );
+        assert_eq!(
+            term.approval_reply("n", deny(), ANSWER_DELAY),
+            Reply::Answer(Decision::Deny { comment: None })
+        );
+        term.paste_open = true;
+        assert_eq!(
+            term.approval_reply("n", deny(), ANSWER_DELAY),
+            Reply::EndOfPaste
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plan_waits_for_the_repeated_choice_before_changing_mode() -> anyhow::Result<()> {
+        use futures_util::FutureExt as _;
+        use naparnik_core::user_question::UserQuestion;
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        repl.mode = PermissionMode::Plan;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        repl.term.lines = Lines::new(rx, true);
+        repl.term.lines.pasted_draft = true;
+        let event = Event::Question {
+            request_id: 7,
+            call_id: None,
+            question: UserQuestion::Plan { plan: "x".into() },
+        };
+        let mut answer = Box::pin(repl.answer_request(&event));
+        assert!(answer.as_mut().now_or_never().is_none());
+        tokio::time::sleep(ANSWER_DELAY + Duration::from_millis(100)).await;
+        tx.send(Ok("2".into()))?;
+        drop(tx);
+        assert_eq!(answer.await?, Some(Op::Interrupt));
+        assert_eq!(repl.mode, PermissionMode::Plan);
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeat_after_a_comment_explains_when_to_answer() -> io::Result<()> {
+        let mut term = terminal(true);
+        let (tx, lines) = tokio::sync::mpsc::unbounded_channel();
+        term.lines = Lines::new(lines, true);
+        term.paste_open = true;
+        tx.send(Ok("comment".into())).unwrap();
+        assert!(matches!(term.read_approval_comment().await?, Read::Line(s) if s == "comment"));
+        let after = Duration::from_secs(2);
+        let notice = term.refusal("y", after).unwrap();
+        assert!(notice.contains("около двух секунд"));
+        assert_eq!(term.refusal("y", after), None);
         Ok(())
     }
 

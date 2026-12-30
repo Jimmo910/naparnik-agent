@@ -27,8 +27,8 @@
 //!
 //! [`apply`] puts the two binds into the mounts: a write root that IS `/tmp` or `/var/tmp` (the
 //! system temp directory without `TMPDIR`) is replaced by them; write roots below them (a project
-//! in `/tmp/x`) are bound from the host on top, as before; other mounts below them that no write
-//! root holds are dropped (they would only leave empty mount points in the session's directory).
+//! in `/tmp/x`) are bound from the host on top. Only restrictions for those roots and their
+//! parents apply inside a private mount.
 //! A `TMPDIR` elsewhere stays a write root of the host's.
 //!
 //! [`SandboxPolicy::read_deny`]: crate::sandbox::SandboxPolicy::read_deny
@@ -67,6 +67,8 @@ pub enum TmpProblem {
     /// The directory or one in it is not (any more) the real directory the session made: a
     /// symlink, a file, another directory.
     Replaced,
+    /// The private mount and this read-only bind require the same part of the tree.
+    Overlap(PathBuf),
     /// Making it failed (the OS error).
     Io(String),
 }
@@ -292,6 +294,24 @@ pub fn seen_at() -> Option<PathBuf> {
     identity(dest).map(|_| dest.to_path_buf())
 }
 
+/// Host data below a private mount belongs to an explicit write root below it.
+/// Keep each private mount in place when applying the final read-only binds.
+pub(super) fn check_read_only(mounts: &BwrapMounts, path: &Path) -> Result<(), SandboxError> {
+    for (_, dest) in &mounts.private_tmp {
+        let explicit =
+            |root: &PathBuf| root != dest && root.starts_with(dest) && path.starts_with(root);
+        if dest.starts_with(path)
+            || (path.starts_with(dest) && !mounts.write_roots.iter().any(explicit))
+        {
+            return Err(SandboxError::PrivateTmp {
+                dir: dest.clone(),
+                problem: TmpProblem::Overlap(path.to_path_buf()),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `mounts` with the private `/tmp` and `/var/tmp` of the session's directory `session` (each
 /// only where the host has a real directory, not a symlink): see the module documentation.
 pub fn apply(mounts: &mut BwrapMounts, session: &Path) {
@@ -301,9 +321,17 @@ pub fn apply(mounts: &mut BwrapMounts, session: &Path) {
             continue;
         }
         mounts.write_roots.retain(|root| root != dest);
-        let roots = mounts.write_roots.clone();
+        let roots = &mounts.write_roots;
+        let outer = roots.iter().any(|root| dest.starts_with(root));
         let held = |path: &PathBuf| {
-            !path.starts_with(dest) || roots.iter().any(|root| path.starts_with(root))
+            if !path.starts_with(dest) {
+                return true;
+            }
+            // Keep restrictions on a nested host root and on the way to it.
+            roots
+                .iter()
+                .any(|root| root.starts_with(dest) && path.starts_with(root))
+                || (outer && (path == dest || roots.iter().any(|root| root.starts_with(path))))
         };
         mounts.read_only.retain(held);
         mounts.hidden_files.retain(held);

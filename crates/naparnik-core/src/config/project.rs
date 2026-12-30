@@ -13,6 +13,7 @@ pub(super) fn take_user_only(layer: &mut SettingsLayer, current: &Settings) -> V
     [
         ("base_url", layer.base_url.take().is_some()),
         ("api_key_file", layer.api_key_file.take().is_some()),
+        ("account", layer.account.take().is_some()),
         ("trusted_projects", layer.trusted_projects.take().is_some()),
         ("workmate", layer.workmate.take().is_some()),
         (

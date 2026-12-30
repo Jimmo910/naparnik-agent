@@ -65,6 +65,10 @@ pub struct Cli {
     #[arg(skip)]
     pub renewals: naparnik_mcp::Renewals,
 
+    // Shared by every client that publishes readings to the data directory.
+    #[arg(skip)]
+    pub(crate) budget_writes: Arc<naparnik_core::budget_file::BudgetWrites>,
+
     // Present while this run holds its copy (`--worktree`), shared with each session.
     #[arg(skip)]
     pub(crate) copy_roots: Option<crate::copy::Roots>,
@@ -194,7 +198,10 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(about = text::CMD_BUDGET)]
-    Budget,
+    Budget {
+        #[arg(long, help = text::ARG_BUDGET_JSON)]
+        json: bool,
+    },
     #[command(about = text::CMD_LOGIN)]
     Login,
     #[command(about = text::CMD_LOGOUT)]
@@ -371,6 +378,21 @@ fn parse_copy_name(s: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn leading_information_flags_end_argument_processing() {
+        use clap::error::ErrorKind;
+
+        for command in Cli::definition().get_subcommands() {
+            let args = ["naparnik", "--help", command.get_name()];
+            assert_eq!(Cli::read(args).unwrap_err().kind(), ErrorKind::DisplayHelp);
+        }
+        let args = ["naparnik", "--version", "--json"];
+        assert_eq!(
+            Cli::read(args).unwrap_err().kind(),
+            ErrorKind::DisplayVersion
+        );
+    }
 
     #[test]
     fn worktree_has_an_optional_name_in_every_command_with_a_session() {

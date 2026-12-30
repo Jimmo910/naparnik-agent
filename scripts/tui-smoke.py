@@ -7,7 +7,8 @@ mock server and passes a JSON file:
     {"binary": path, "cwd": dir, "env": {..}, "scenario": "turn" | "comment-tab" | "no-cursor-reply" | "no-key" |
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
      "line-lf" | "line-edit" | "line-missing" | "line-interrupt" | "line-stream" | "line-draft" |
-     "line-permission" | "line-typing" | "line-burst" | "line-correct" | "line-help" | "line-rewind" | "field"}
+     "line-permission" | "line-typing" | "line-burst" | "line-correct" | "line-escape" |
+     "line-help" | "line-rewind" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -41,6 +42,7 @@ Scenarios:
 - line-interrupt: Ctrl+Z without job control, Ctrl+D and Ctrl+C during a turn.
 - line-stream, line-draft, line-permission: keep the draft visible below output and restore it after a question.
 - line-typing, line-burst, line-correct: keep editing a draft while a question opens, then answer independently.
+- line-escape: read the wait time and cancel the permission question with Esc.
 - line-help, line-rewind: keep reports and a wrapped draft on separate rows.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
@@ -1004,7 +1006,7 @@ def line_continuation(cfg):
         if cfg["scenario"] == "line-correct":
             prefix, tail = "не надо, ", "да"
             tui.type(prefix + "нет")
-        elif cfg["scenario"] == "line-typing":
+        elif cfg["scenario"] in ("line-typing", "line-escape"):
             prefix, tail = "всег", "да"
             tui.type(prefix)
         else:
@@ -1026,6 +1028,15 @@ def line_continuation(cfg):
         if cfg["scenario"] != "line-correct":
             tui.enter(0.8)
         tui.wait_for("Текст остался в черновике. Поле ответа пусто", 5)
+        tui.wait_for("около двух секунд", 5)
+        if cfg["scenario"] == "line-escape":
+            tui.keys(b"\x1b")
+            tui.wait_for("Прервано", 10)
+            check(tui.wait_until(lambda: tui.text().rstrip().endswith("> " + prefix + tail), 5),
+                  "expected the draft immediately after Esc")
+            tui.keys(b"\x15\x04")
+            check(tui.wait_exit(10) == 0, "expected a normal exit")
+            return {"screen": tui.text()}
         if cfg["scenario"] == "line-typing":
             tui.pump(0.22)
             tui.type("да")
@@ -1036,7 +1047,7 @@ def line_continuation(cfg):
         tui.pump(DRAFT_GAP)
         tui.keys(b"y")
         tui.enter(SUBMIT_GAP)
-        tui.wait_for("Перед ответом пришла другая строка", 5)
+        tui.wait_for("Наберите ответ ещё раз", 5)
         check(tui.wait_until(lambda: tui.text().rstrip().endswith("[n] нет:"), 5),
               "expected a repeated question")
         tui.pump(DRAFT_GAP)
@@ -1121,7 +1132,7 @@ def rewind_files(tui, cwd):
         with open(path, "wb") as f:
             f.write(b"updated")
     # Confirm a fresh choice after the queued command.
-    for expected in ["Перед ответом пришла другая строка", "Что вернуть к месту"]:
+    for expected in ["Наберите ответ ещё раз", "Что вернуть к месту"]:
         tui.pump(DRAFT_GAP)
         tui.keys(b"1")
         tui.enter(SUBMIT_GAP)
@@ -1156,6 +1167,12 @@ def line_draft(cfg):
             tui.pump(DRAFT_GAP)
             check("draft" not in tui.text(), "draft visible in permission question")
             check(tui.text().rstrip().endswith("[n] нет:"), "nonempty permission field")
+            tui.keys(b"y")
+            tui.enter(SUBMIT_GAP)
+            tui.wait_for("Наберите ответ ещё раз", 5)
+            check(tui.wait_until(lambda: tui.text().rstrip().endswith("[n] нет:"), 5),
+                  "expected a fresh answer field")
+            tui.pump(DRAFT_GAP)
             tui.keys(b"y")
             tui.enter(SUBMIT_GAP)
             tui.wait_for("smoke-ok готов.", 20)
@@ -1325,7 +1342,7 @@ def main():
                  "line-interrupt": line_interrupt,
                  "line-stream": line_draft, "line-draft": line_draft, "line-permission": line_draft,
                  "line-typing": line_continuation, "line-burst": line_continuation,
-                 "line-correct": line_continuation,
+                 "line-correct": line_continuation, "line-escape": line_continuation,
                  "line-help": line_command, "line-rewind": line_command,
                  "field": field}
     try:

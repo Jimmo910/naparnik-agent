@@ -156,6 +156,7 @@ fn write_inventory_journal(
         project_root: home.join("private-project-root"),
         base_url: "https://example.invalid/private-server-marker".to_owned(),
         program_version: "0.0.0".to_owned(),
+        account: "demo".to_owned(),
     };
     let mut journal = JournalWriter::create(&data, &meta)?;
     for _ in 0..turns {
