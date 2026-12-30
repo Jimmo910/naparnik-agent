@@ -77,7 +77,7 @@ pub(super) fn separator_command(line: &str, depth: usize, bindings: &Bindings<'_
             quote = None;
         } else if quote.is_none() && matches!(c, '\'' | '"') {
             quote = Some(c);
-        } else if quote.is_none() && backslash && matches!(c, ';' | '|' | '&' | '(' | '\r' | '\n') {
+        } else if quote.is_none() && backslash && separator(c) {
             let tail = line[at + 1..].trim_start_matches([' ', '\t', '&', '\r', '\n']);
             if tail
                 .split([';', '|', '&', '\r', '\n', '(', ')'])
@@ -98,6 +98,55 @@ pub(super) fn separator_command(line: &str, depth: usize, bindings: &Bindings<'_
     separated.push_str(&line[start..]);
     let written = depth == 0 && super::literal::naparnik_launch(&separated);
     super::inspect(&separated, depth, bindings, written)
+}
+
+fn separator(c: char) -> bool {
+    matches!(c, ';' | '|' | '&' | '(' | '\r' | '\n')
+}
+
+/// A double-quoted path can end in a backslash. Inside a PowerShell
+/// subexpression the enclosing string resumes at the matching parenthesis.
+fn quoted_line(line: &str) -> Option<String> {
+    if !line.contains('"') || !line.contains('\\') {
+        return None;
+    }
+    let mut text = String::with_capacity(line.len());
+    let mut quote = None;
+    let mut enclosing = Vec::new();
+    let mut quoted_change = false;
+    for c in line.chars() {
+        let closing = quote == Some('"') && c == '"';
+        let operator = quote.is_none() && separator(c);
+        if text.ends_with('\\') && (closing || operator) {
+            text.pop();
+            if operator {
+                text.push(' ');
+            }
+            quoted_change |= closing || !enclosing.is_empty();
+        }
+        match (quote, c) {
+            (Some('"'), '(') if text.ends_with('$') => enclosing.push(quote.take()),
+            (None, '(') => enclosing.push(None),
+            (None, ')') => quote = enclosing.pop().flatten(),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(active), _) if active == c => quote = None,
+            _ => {}
+        }
+        text.push(c);
+    }
+    quoted_change.then_some(text)
+}
+
+/// Only use a complete parse of this additional reading.
+pub(super) fn quoted_command(line: &str, depth: usize, bindings: &Bindings<'_>) -> bool {
+    let Some(text) = quoted_line(line) else {
+        return false;
+    };
+    let Ok(script) = super::parse(&text, depth) else {
+        return false;
+    };
+    let written = depth == 0 && super::literal::naparnik_launch(&text);
+    super::parsed(&text, &script, bindings, written)
 }
 
 /// PowerShell can end a quoted word at a backslash followed by a quote,

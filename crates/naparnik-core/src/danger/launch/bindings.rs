@@ -1,6 +1,6 @@
 //! Literal command names in the current script and its children.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Command, MAX_DEPTH, Word, after, is_assignment};
 
@@ -99,11 +99,18 @@ impl<'a> Bindings<'a> {
         }
     }
 
-    pub(super) fn function(&self, name: &str) -> Option<&'a [Word]> {
+    /// The same body sees the same bindings and depth throughout a wrapper chain.
+    pub(super) fn function_once(
+        &self,
+        name: &str,
+        checked: &mut HashSet<String>,
+    ) -> Option<&'a [Word]> {
         if !self.powershell || self.functions.is_empty() {
             return None;
         }
-        self.functions.get(&name.to_uppercase()).copied()
+        let key = name.to_uppercase();
+        let &body = self.functions.get(&key)?;
+        checked.insert(key).then_some(body)
     }
 
     /// Record declarations in order. PowerShell also allows a command

@@ -386,6 +386,17 @@ mod tests {
             (r"dir C:\; naparnik acp", cfg!(windows)),
             (r"cd src\; cargo run --bin naparnik", cfg!(windows)),
             (r"cd src\; cargo build --bin naparnik", false),
+            (r#"cd "src\"; start naparnik acp; cd "..\""#, cfg!(windows)),
+            (r#"echo "$(cd src\; start naparnik acp)""#, cfg!(windows)),
+            (r#"git commit -m "say \"naparnik\"""#, false),
+            (
+                "$App = 'naparnik.cmd'; if (Test-Path x) { & $app acp }",
+                cfg!(windows),
+            ),
+            (
+                "Set-Alias Tool naparnik.cmd; if (Test-Path x) { tool acp }",
+                cfg!(windows),
+            ),
             (r#"iex 2>&1"naparnik acp""#, cfg!(windows)),
             ("$App = 'naparnik'; & $app acp", cfg!(windows)),
             ("Set-Alias Tool naparnik; tool acp", cfg!(windows)),

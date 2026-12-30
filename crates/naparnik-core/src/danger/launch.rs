@@ -68,20 +68,13 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
     inspect(line, depth, bindings, written)
         || (cfg!(windows)
             && bindings.additional_checks()
-            && native::separator_command(line, depth, bindings))
+            && (native::separator_command(line, depth, bindings)
+                || native::quoted_command(line, depth, bindings)))
 }
 
 fn inspect(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) -> bool {
     match parse(line, depth) {
-        Ok(script) => {
-            (written && !data::only(line, &script))
-                || native::windows_command(line, &script)
-                || launches(&script, bindings)
-                || (cfg!(windows)
-                    && depth == 0
-                    && bindings.check_powershell()
-                    && scan(&script, &mut bindings.for_shell(true)))
-        }
+        Ok(script) => parsed(line, &script, bindings, written),
         Err(_) => {
             if line.contains("<<")
                 && let Some(answer) = documents::check(line, depth, bindings)
@@ -91,8 +84,22 @@ fn inspect(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) -> 
             written
                 || blocks::in_line(line, depth, bindings)
                 || native::cmd_group(line, depth, bindings)
+                || (cfg!(windows)
+                    && depth == 0
+                    && bindings.check_powershell()
+                    && blocks::in_line(line, depth, &bindings.for_shell(true)))
         }
     }
+}
+
+fn parsed(line: &str, script: &Script, bindings: &Bindings<'_>, written: bool) -> bool {
+    (written && !data::only(line, script))
+        || native::windows_command(line, script)
+        || launches(script, bindings)
+        || (cfg!(windows)
+            && script.depth == 0
+            && bindings.check_powershell()
+            && scan(script, &mut bindings.for_shell(true)))
 }
 
 fn launches(script: &Script, inherited: &Bindings<'_>) -> bool {
@@ -170,6 +177,7 @@ fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
 }
 
 fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
+    let mut checked = std::collections::HashSet::new();
     while let Some((exe, args)) = program(words) {
         let raw = if aliases {
             bindings.program(&exe.raw)
@@ -177,7 +185,7 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             bindings.resolve(&exe.raw)
         };
         if depth < MAX_DEPTH
-            && let Some(body) = bindings.function(raw)
+            && let Some(body) = bindings.function_once(raw, &mut checked)
             && blocks::first_statement(body, depth, bindings)
         {
             return true;

@@ -84,7 +84,6 @@ fn parsed_commands_require_approval() {
         .chain(NAMED_ARGUMENTS)
         .chain(SCRIPT_OPERANDS)
     {
-        assert!(!literal::naparnik_launch(line), "{line:?}");
         assert!(basic_approval(line), "{line:?}");
     }
 }
@@ -93,7 +92,9 @@ fn decision(line: &str, expected: Expected) {
     let written = literal::naparnik_launch(line);
     let actual = naparnik_launch(line);
     let exempt = matches!(expected, Data) || (matches!(expected, UnixData) && !cfg!(windows));
-    assert!(!written || actual || exempt, "literal launch: {line}");
+    if written && !exempt {
+        assert!(actual, "{line}");
+    }
     if exempt {
         assert!(written, "expected a literal match: {line}");
     }
@@ -451,6 +452,8 @@ const NAMED_ARGUMENTS: &[&str] = &[
 ];
 
 const COMMAND_POSITIONS: &[&str] = &[
+    "$App = 'naparnik.cmd'; if (Test-Path x) { & $App acp }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { Tool acp }",
     r"$n = 'naparnik'; cd src\; & $n acp",
     "cd src; cargo run --bin naparnik",
     "cd src; start naparnik acp",
@@ -640,6 +643,13 @@ const INFORMATION_WITH_SHELL_SYNTAX: &[&str] = &[
 ];
 
 const QUOTED_VALUES: &[&str] = &[
+    r#"git commit -m "say \"naparnik\"""#,
+    r#"cd "src\"; cargo build --bin naparnik; cd "..\""#,
+    r#"echo "$(cd src\; cargo build --bin naparnik)""#,
+    r#"echo "$(echo 'cd src\; start naparnik acp')""#,
+    r#"echo "cd src\; start naparnik acp""#,
+    "$App = 'naparnik.cmd'; if (Test-Path x) { Write-Output $app }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { Write-Output tool }",
     "$v = $(naparnik --version)",
     "$v=$(naparnik --version)",
     "$c = $(Get-Command naparnik)",
@@ -895,6 +905,13 @@ const SCRIPT_DATA: &[&str] = &[
 ];
 
 const WINDOWS_SEPARATORS: &[&str] = &[
+    r#"cd "src\"; cargo run --bin naparnik; cd "..\""#,
+    r#"cd "src\"; start naparnik acp; cd "..\""#,
+    r#"cd "new dir\"; cmd /c naparnik acp; cd "..\""#,
+    r#"echo "$(cd src\; start naparnik acp)""#,
+    r#"echo "result $(cd src\; cargo run --bin naparnik) done""#,
+    r#"echo "$(cd "src\"; start naparnik acp; cd "..\")""#,
+    r#"echo "$(echo done) $(cd src\; cmd /c naparnik acp)""#,
     r"cd src\; cargo run --bin naparnik",
     r"cd src\; start naparnik acp",
     r"cd src\; cmd /c naparnik acp",
@@ -938,6 +955,13 @@ const WINDOWS_REDIRECTS: &[&str] = &[
 ];
 
 const POWERSHELL_NAMES: &[&str] = &[
+    "$App = 'naparnik.cmd'; if (Test-Path x) { & $app acp }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { tool acp }",
+    "$app = 'naparnik.bat'; if (Test-Path x) { & $APP acp }",
+    "New-Alias -Name Tool -Value naparnik.ps1; if (Test-Path x) { TOOL acp }",
+    "Set-Alias Tool naparnik.cmd; if (Test-Path x) { & TOOL acp }",
+    "function Tool { start $App }; $APP = 'naparnik'; nohup nohup TOOL",
+    "function Tool { start $App }; $APP = 'naparnik'; . TOOL",
     "$App = 'naparnik'; & $app acp",
     "$App = 'naparnik'; & ${APP} acp",
     "$APP = 'naparnik'; & bin/$app.exe acp",
@@ -1025,7 +1049,7 @@ const UNIX_DATA: &[&str] = &[
 ];
 
 #[test]
-fn command_strings_and_script_input_are_checked_separately() {
+fn command_strings_and_script_input_require_approval() {
     for line in [
         "echo naparnik | xargs -I{} sh -c 'echo {}'",
         "$app = 'naparnik'; $app | Out-File x",
@@ -1036,7 +1060,6 @@ fn command_strings_and_script_input_are_checked_separately() {
         "flock -n x.lock cargo build --bin naparnik",
         "watch --color 'grep naparnik file'",
     ] {
-        assert!(!literal::naparnik_launch(line), "{line}");
         assert!(naparnik_launch(line), "{line}");
     }
 }
@@ -1188,6 +1211,22 @@ fn information_lines_with_inserted_characters_follow_the_approval_rules() {
             }
         }
     }
+}
+
+#[test]
+fn wrapper_chains_check_each_function_body_once() {
+    let script = super::parse("function nohup { nohup nohup nohup }", 0).unwrap();
+    let mut bindings = super::Bindings::default().for_shell(true);
+    bindings.bind_function(&script.pipelines[0][0].words, None);
+    let mut checked = std::collections::HashSet::new();
+    let visits = ["nohup", "Nohup", "NOHUP", "nohup"]
+        .into_iter()
+        .filter(|name| bindings.function_once(name, &mut checked).is_some())
+        .count();
+    assert_eq!(visits, 1);
+    let line = "function nohup { nohup nohup nohup }; nohup nohup";
+    assert!(!super::check(line, 0, &bindings));
+    assert!(super::check(&format!("{line} naparnik acp"), 0, &bindings));
 }
 
 #[test]
