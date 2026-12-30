@@ -218,6 +218,8 @@ mod tests {
             "  ```json  \n{\"a\": 1}\n  ```  ",
             "\n\n  ```json\n{\"a\": 1}\n```\n\n",
             "```json\r\n{\"a\": 1}\r\n```\r\n",
+            // An untagged block with whitespace around it.
+            " \n\n```\n{\"a\": 1}\n```\n\t \n",
         ] {
             assert_eq!(line(answer), Some("{\"a\":1}".to_owned()), "{answer}");
         }
@@ -237,22 +239,71 @@ mod tests {
         );
     }
 
+    /// A fence that is not the whole answer is not taken off: the block keeps its lines.
     #[test]
-    fn a_fence_that_is_not_the_whole_answer_stays() {
+    fn a_fence_that_is_not_the_whole_answer_is_not_taken_off() {
         for answer in [
-            // Text beside the fence.
+            // Text beside an untagged or a `text` block.
             "Итог:\n```text\n{\"a\": 1}\n```",
             "```text\n{\"a\": 1}\n```\nВсё.",
             "```text\n{\"a\": 1}\n``` ```",
-            // Two blocks.
-            "```text\n{\"a\": 1}\n```\n```text\n{\"a\": 1}\n```",
+            "Итог:\n```\n{\"a\": 1}\n```",
+            "```\n{\"a\": 1}\n```\nВсё.",
+            // Two untagged blocks.
             "```\n{\"a\": 1}\n```\n```\n{\"a\": 1}\n```",
-            // No closing line.
-            "```text\n{\"a\": 1}",
+            "```text\n{\"a\": 1}\n```\n```text\n{\"a\": 1}\n```",
+            // An unclosed untagged block.
             "```\n{\"a\": 1}",
+            "```text\n{\"a\": 1}",
         ] {
             assert_eq!(line(answer), None, "{answer}");
         }
+    }
+
+    /// The rule that predates the fence: one `json` block counts even beside other text, and a
+    /// block that reaches the end of the text counts too.
+    #[test]
+    fn a_json_block_in_other_text_is_still_the_answer() {
+        // Text around the one `json` block.
+        for answer in [
+            "Итог:\n```json\n{\"a\": 1}\n```\nВсё.",
+            "```json\n{\"a\": 1}\n```\nВсё.",
+        ] {
+            assert_eq!(line(answer), Some("{\"a\":1}".to_owned()), "{answer}");
+        }
+        // Two blocks, one of them `json`: that one is the answer.
+        for answer in [
+            "```text\n{\"b\": 2}\n```\n```json\n{\"a\": 1}\n```",
+            "```json\n{\"a\": 1}\n```\n```text\n{\"b\": 2}\n```",
+            "```\n{\"b\": 2}\n```\n```json\n{\"a\": 1}\n```",
+        ] {
+            assert_eq!(line(answer), Some("{\"a\":1}".to_owned()), "{answer}");
+        }
+        // An unclosed `json` block runs to the end of the text.
+        for answer in ["```json\n{\"a\": 1}", "Итог:\n```json\n{\"a\": 1}"] {
+            assert_eq!(line(answer), Some("{\"a\":1}".to_owned()), "{answer}");
+        }
+    }
+
+    #[test]
+    fn the_boundaries_of_the_one_fence() {
+        // Four backticks do not open or close this fence.
+        for answer in [
+            "````\n{\"a\": 1}\n````",
+            "```\n{\"a\": 1}\n````",
+            "```json\n{\"a\": 1}\n````",
+        ] {
+            assert_eq!(line(answer), None, "{answer}");
+        }
+        // An empty block holds no JSON value.
+        for answer in ["```\n```", "```json\n```", "```\n\n```"] {
+            assert_eq!(line(answer), None, "{answer}");
+        }
+        // Backticks inside a string value are a part of the value.
+        let answer = "```json\n{\"a\": \"```\"}\n```";
+        let (value, line) = read(answer).unwrap();
+        assert_eq!(line, "{\"a\":\"```\"}");
+        assert_eq!(value, json!({"a": "```"}));
     }
 
     #[test]
