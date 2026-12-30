@@ -663,6 +663,9 @@ fn approving_keys_before_the_end_of_a_command_show_the_hint() {
     // Enter on a choice highlighted before the command was laid out narrower.
     let mut app = command(80, "x".repeat(159));
     let mut at = Instant::now();
+    // The whole command is in sight at this width: Down highlights the first choice.
+    let wide = screen(&app);
+    assert!(!wide.contains("строки "), "{wide}");
     assert!(press(&mut app, &mut at, KeyCode::Down).is_empty());
     assert_eq!(app.approval.as_ref().unwrap().selected, Some(0));
     app.handle(AppInput::Resize(30, 22));
