@@ -6,7 +6,7 @@ fn an_interrupt_stops_a_pending_copy_before_any_mark() {
     use crate::engine::{Engine, EngineConfig, Op, PermissionPolicy, ToolRegistry};
     use crate::session::JournalWriter;
     use futures_util::FutureExt as _;
-    use naparnik_testkit::ScriptedBackend;
+    use naparnik_api::{ApiKey, ClientBuilder};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
@@ -27,7 +27,12 @@ fn an_interrupt_stops_a_pending_copy_before_any_mark() {
             Vec::new(),
         )
         .unwrap();
-        let backend = ScriptedBackend::new().shared();
+        // This test takes the state before the engine starts its message loop.
+        let client = ClientBuilder::new(ApiKey::parse("test-only").unwrap())
+            .base_url("https://example.invalid")
+            .build()
+            .unwrap();
+        let backend = Arc::new(client);
         let mut captured = None;
         let engine = Engine::spawn_with(backend, ToolRegistry::new(), policy, config, |state| {
             captured = Some(state);
