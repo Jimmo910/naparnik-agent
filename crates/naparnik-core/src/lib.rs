@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod background;
+pub mod budget_file;
 pub mod config;
 pub mod context_report;
 pub mod copies;

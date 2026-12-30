@@ -1,5 +1,6 @@
 //! `naparnik budget`.
 
+use std::io::Write as _;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
@@ -11,10 +12,17 @@ use crate::context::Context;
 use crate::errors::EXIT_OK;
 use crate::text;
 
-pub async fn run(ctx: &Context) -> anyhow::Result<u8> {
-    let client = ctx.client()?;
-    let budget = client.budget().await?;
-    print!("{}", render(&budget));
+pub async fn run(ctx: &Context, json: bool) -> anyhow::Result<u8> {
+    if json {
+        let client = ctx.budget_probe(ctx.key()?.key)?;
+        let measured = client.measured_budget().await?;
+        let line = ctx.budget_file().record(&measured)?;
+        std::io::stdout().lock().write_all(&line)?;
+    } else {
+        let client = ctx.client()?;
+        let budget = client.budget().await?;
+        print!("{}", render(&budget));
+    }
     Ok(EXIT_OK)
 }
 

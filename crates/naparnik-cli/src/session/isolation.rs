@@ -10,9 +10,9 @@ use naparnik_core::sandbox::{self, CommandSandbox, PolicyInputs, SandboxPolicy};
 use super::permission_policy;
 use crate::context::Context;
 
-/// Protect user settings and the paths of both keys.
+/// Protect user settings, the budget reading and the paths of both keys.
 pub(crate) fn protected_files(ctx: &Context) -> Vec<PathBuf> {
-    let mut protected = vec![ctx.dirs.config.clone()];
+    let mut protected = vec![ctx.dirs.config.clone(), ctx.dirs.budget_file()];
     #[cfg(target_os = "macos")]
     protected.extend(naparnik_tools::command::Activity::directory());
     let configured = ctx.config.settings.api_key_file.as_deref();
@@ -147,6 +147,31 @@ mod tests {
     use naparnik_core::protocol::Risk;
     use naparnik_core::refusal::DenyReason;
     use naparnik_core::tool::PathAccess;
+
+    #[test]
+    fn the_budget_file_is_private_to_the_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::fixture(tmp.path(), "https://example.invalid", "fake").unwrap();
+        let root = ctx.config.project_root.canonicalize().unwrap();
+        ctx.dirs.data = root.join("data");
+        std::fs::create_dir(&ctx.dirs.data).unwrap();
+        let file = ctx.dirs.data.join("budget.json");
+        let protected = protected_files(&ctx);
+        assert!(protected.contains(&file));
+        let sandbox = sandbox_policy(&ctx.dirs, &ctx.config.settings.sandbox, &protected, &root);
+        assert!(sandbox.read_deny.iter().any(|dir| file.starts_with(dir)));
+        let policy =
+            permission_policy(&ctx, PermissionMode::FullAuto, Confirmations::SkipAll).unwrap();
+        for access in [PathAccess::Read(file.clone()), PathAccess::Write(file)] {
+            let decision = policy.decide("file", Risk::Edit, "budget", &[access], &root);
+            assert!(matches!(
+                decision,
+                PolicyDecision::Deny {
+                    reason: DenyReason::SecretFile(_)
+                }
+            ));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

@@ -65,6 +65,10 @@ pub struct Cli {
     #[arg(skip)]
     pub renewals: naparnik_mcp::Renewals,
 
+    // Shared by every client that publishes readings to the data directory.
+    #[arg(skip)]
+    pub(crate) budget_writes: Arc<naparnik_core::budget_file::BudgetWrites>,
+
     // Present while this run holds its copy (`--worktree`), shared with each session.
     #[arg(skip)]
     pub(crate) copy_roots: Option<crate::copy::Roots>,
@@ -194,7 +198,10 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(about = text::CMD_BUDGET)]
-    Budget,
+    Budget {
+        #[arg(long, help = text::ARG_BUDGET_JSON)]
+        json: bool,
+    },
     #[command(about = text::CMD_LOGIN)]
     Login,
     #[command(about = text::CMD_LOGOUT)]

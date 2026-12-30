@@ -4,8 +4,18 @@
 use serde::Deserialize;
 
 use super::{
-    CompactSettings, DEFAULT_BUDGET_STOP_PERCENT, DEFAULT_BUDGET_WARN_PERCENT, Percent, Ratio,
+    CompactSettings, DEFAULT_BUDGET_STOP_PERCENT, DEFAULT_BUDGET_WARN_PERCENT,
+    DEFAULT_COMPACT_THRESHOLD, Percent, Ratio,
 };
+
+impl Default for CompactSettings {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            auto_threshold: Ratio(DEFAULT_COMPACT_THRESHOLD),
+        }
+    }
+}
 
 /// Default of `loop.max_loops`.
 pub const DEFAULT_MAX_LOOPS: usize = 5;

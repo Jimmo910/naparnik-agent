@@ -93,6 +93,7 @@ fn print_settings(ctx: &Context, offline: bool) {
     let settings = &ctx.config.settings;
     // The same line as `naparnik --version`.
     println!("{}", crate::version::line());
+    println!("{}: {}", text::ACCOUNT, settings.account);
     println!("{}: {}", text::DOCTOR_CONFIG_DIR, ctx.dirs.config.display());
     println!(
         "{}: {}",

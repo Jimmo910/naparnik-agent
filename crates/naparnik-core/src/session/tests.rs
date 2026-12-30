@@ -30,6 +30,7 @@ fn meta(id: &str, root: &str) -> SessionMeta {
         project_root: PathBuf::from(root),
         base_url: "https://code.1c.ai".to_owned(),
         program_version: "0.1.0".to_owned(),
+        account: "demo".to_owned(),
     }
 }
 
@@ -136,7 +137,7 @@ fn header_op_event_and_state_lines_have_the_exact_shape() {
         lines(&path),
         vec![
             format!(
-                r#"{{"type":"session_meta","version":1,"session_id":"{ID_A}","created_at":"2026-12-18T10:20:30.000Z","cwd":{cwd},"project_root":"/p","base_url":"https://code.1c.ai","program_version":"0.1.0"}}"#
+                r#"{{"type":"session_meta","version":1,"session_id":"{ID_A}","created_at":"2026-12-18T10:20:30.000Z","cwd":{cwd},"project_root":"/p","base_url":"https://code.1c.ai","program_version":"0.1.0","account":"demo"}}"#
             ),
             r#"{"ts":"2026-12-18T10:20:30.045Z","op":{"type":"user_input","text":"Привет"}}"#
                 .to_owned(),
@@ -147,6 +148,20 @@ fn header_op_event_and_state_lines_have_the_exact_shape() {
                 .to_owned(),
         ]
     );
+}
+
+#[test]
+fn version_one_headers_with_and_without_an_account_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("session.jsonl");
+    let mut header = serde_json::to_value(meta(ID_A, "/p")).unwrap();
+    header["type"] = "session_meta".into();
+    header["future_field"] = true.into();
+    fs::write(&path, format!("{header}\n")).unwrap();
+    assert_eq!(read_journal(&path).unwrap().meta.account, "demo");
+    header.as_object_mut().unwrap().remove("account");
+    fs::write(&path, format!("{header}\n")).unwrap();
+    assert_eq!(read_journal(&path).unwrap().meta.account, "naparnik");
 }
 
 #[test]
