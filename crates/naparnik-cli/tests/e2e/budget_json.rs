@@ -157,16 +157,20 @@ fn diagnostics_and_the_journal_share_the_label_of_the_current_reading() {
         "{}",
         doctor.stdout
     );
-    assert_eq!(saved(&sb)["account"], "demo-2");
+    let previous = saved(&sb);
+    assert_eq!(previous["account"], "demo-2");
+    assert_eq!(previous["limits"]["weekly"]["used_percent"], 3.0);
     let body = json!({"limits":{"weekly":{"used_percent":5.0}}});
     server.expect_request(Expectation::get(&p("/budget")).respond(MockResponse::json(200, &body)));
     let status = run_with_stdin(cmd(), &["--no-tui"], "n\n/status\n/quit\n");
+    assert_eq!(status.code, Some(0), "{}", status.stderr);
+    server.verify();
     assert!(status.stdout.contains("demo-2"), "{}", status.stdout);
+    assert!(status.stdout.contains("за неделю 5 %"), "{}", status.stdout);
     assert_eq!(saved(&sb)["limits"]["weekly"]["used_percent"], 5.0);
     let log = fs::read_to_string(&journals(&sb)[0]).unwrap();
     let header: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     assert_eq!(header["type"], "session_meta");
     assert_eq!(header["version"], 1);
     assert_eq!(header["account"], "demo-2");
-    server.verify();
 }

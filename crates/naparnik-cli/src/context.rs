@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use naparnik_api::{ApiKey, BuildError, Client, ClientBuilder, RetryPolicy};
-use naparnik_core::budget_file::BudgetFile;
+use naparnik_core::budget_file::{BudgetFile, BudgetWrites};
 use naparnik_core::config::{
     self, Dirs, FoundKey, LoadOptions, LoadedConfig, SettingsLayer, SystemEnv, WorkmateLayer,
 };
@@ -34,6 +34,7 @@ pub struct Context {
     pub(crate) proxy: Arc<ProxyChoice>,
     /// [`Cli::renewals`].
     pub(crate) renewals: naparnik_mcp::Renewals,
+    budget_writes: Arc<BudgetWrites>,
     /// The key from the pipe of the restart (`keypipe.rs`).
     piped_key: PipedKey,
     /// For a session in a copy of `--worktree`.
@@ -67,6 +68,7 @@ impl Context {
             add_dirs: Vec::new(),
             proxy: Arc::default(),
             renewals: naparnik_mcp::Renewals::default(),
+            budget_writes: Arc::default(),
             piped_key: PipedKey::fixture(key),
             _copy: None,
             copy_roots: None,
@@ -116,6 +118,7 @@ impl Context {
             add_dirs,
             proxy: Arc::clone(&cli.proxy),
             renewals: cli.renewals.clone(),
+            budget_writes: Arc::clone(&cli.budget_writes),
             piped_key: cli.piped_key.clone(),
             #[cfg(test)]
             key_reads: Default::default(),
@@ -213,7 +216,11 @@ impl Context {
     }
 
     pub fn budget_file(&self) -> BudgetFile {
-        BudgetFile::new(&self.dirs, &self.config.settings.account)
+        BudgetFile::with_writes(
+            &self.dirs,
+            &self.config.settings.account,
+            Arc::clone(&self.budget_writes),
+        )
     }
 
     pub fn observe(&self, client: Client) -> Client {
