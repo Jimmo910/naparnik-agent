@@ -369,13 +369,23 @@ mod tests {
     #[test]
     fn approvals_for_session_names_queries_and_script_commands() {
         check_approvals(&[
-            ("screen -d naparnik", false),
+            ("screen -d naparnik", true),
             ("screen -d -m naparnik acp", true),
-            ("naparnik --help exec", false),
-            ("naparnik --version --json", false),
+            ("naparnik --help exec", true),
+            ("naparnik --version --json", true),
+            ("$name = 'naparnik'; $b = $name; & $B acp", true),
+            (
+                "$name = 'naparnik'; Where-Object { $name -eq $_.Name }",
+                true,
+            ),
             ("naparnik exec --help 2>&1 | head", true),
             ("naparnik 2>&1 --help", false),
             (r#"naparnik 2>&1"exec"'--' --help"#, cfg!(windows)),
+            (r#"cmd /c naparnik 2>&1"exec"'--' --help"#, cfg!(windows)),
+            ("naparnik > log{exec}'--' --help", cfg!(windows)),
+            (r"dir C:\; naparnik acp", cfg!(windows)),
+            ("script -qT time log -c 'naparnik acp'", true),
+            ("script -o100 -- strace naparnik acp", true),
             ("script -o 100 log -c 'naparnik exec q'", true),
             ("script -t 0 log naparnik exec q", true),
             ("script -t 0 log grep -c naparnik file", false),

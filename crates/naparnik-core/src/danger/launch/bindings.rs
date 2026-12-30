@@ -13,9 +13,29 @@ fn expression(value: &str) -> bool {
 pub(super) struct Bindings<'a> {
     variables: HashMap<&'a str, &'a str>,
     aliases: HashMap<&'a str, &'a str>,
+    #[cfg(test)]
+    baseline: bool,
 }
 
 impl<'a> Bindings<'a> {
+    /// Use the combined literal and parser rules of c63f6fc throughout a test,
+    /// including nested commands which inherit these bindings.
+    #[cfg(test)]
+    pub(super) fn baseline() -> Self {
+        Self {
+            baseline: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn additional_checks(&self) -> bool {
+        #[cfg(test)]
+        if self.baseline {
+            return false;
+        }
+        true
+    }
+
     /// Record declarations in order. PowerShell also allows a command
     /// on the right-hand side of an assignment.
     pub(super) fn bind(&mut self, words: &'a [Word]) -> &'a [Word] {

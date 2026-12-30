@@ -48,9 +48,6 @@ pub(super) fn record_redirect(cmd: &mut Command, kind: Redirect, merge: bool, ta
 /// Only an entire data-only form can cancel a literal match.
 pub fn naparnik_launch(line: &str) -> bool {
     let written = literal::naparnik_launch(line);
-    if !written && data::leading_information(line) {
-        return false;
-    }
     evaluate(line, 0, &Bindings::default(), written)
 }
 
@@ -66,6 +63,9 @@ fn evaluate(line: &str, depth: usize, bindings: &Bindings<'_>, written: bool) ->
         Ok(script) => {
             (written && !data::only(line, &script))
                 || native::windows_command(line, &script)
+                || (cfg!(windows)
+                    && bindings.additional_checks()
+                    && native::separator_command(line))
                 || launches(&script, bindings)
         }
         Err(_) => {
@@ -111,14 +111,13 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
             {
                 return true;
             }
-            let words = bindings.bind(&command.words);
-            if script.depth == 0
-                && pipeline.len() == 1
-                && command.redirects.is_empty()
-                && native::value_assignment(&command.words)
+            if bindings.additional_checks()
+                && command.words.iter().any(|w| w.redirect_argument)
+                && launch_args(&command.words, bindings)
             {
-                continue;
+                return true;
             }
+            let words = bindings.bind(&command.words);
             if invokes(words, script.depth, bindings)
                 || inputs.consumed(command, words, bindings, script.depth)
             {
@@ -167,11 +166,11 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         let name = normalize(raw);
         let text = normalize(&exe.text);
         if direct(exe, raw, &name, &text, bindings) {
-            return exe.redirect_argument || needs_approval(args);
+            return program_approval(exe, args, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
             if is_naparnik(&normalize(value)) {
-                return exe.redirect_argument || needs_approval(args);
+                return program_approval(exe, args, bindings);
             }
             let expanded = format!("{value} {}", spelling(args));
             return check(&expanded, depth + 1, bindings);
@@ -274,6 +273,10 @@ fn is_naparnik(name: &str) -> bool {
         name,
         "naparnik" | "naparnik.cmd" | "naparnik.bat" | "naparnik.ps1"
     )
+}
+
+fn program_approval(exe: &Word, args: &[Word], bindings: &Bindings<'_>) -> bool {
+    (exe.redirect_argument && bindings.additional_checks()) || needs_approval(args)
 }
 
 fn needs_approval(args: &[Word]) -> bool {

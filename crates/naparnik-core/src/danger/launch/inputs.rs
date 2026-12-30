@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use super::super::{Command, is_interpreter};
 use super::{
-    Bindings, Redirect, SHELLS, Word, check, in_arguments, is_naparnik, joined, needs_approval,
-    normalize, parse, program, wrappers,
+    Bindings, Redirect, SHELLS, Word, check, in_arguments, is_naparnik, joined, normalize, parse,
+    program, program_approval, wrappers,
 };
 
 #[derive(Default)]
@@ -35,8 +35,7 @@ impl<'a> Inputs<'a> {
         let path = bindings.program(&exe.raw);
         let name = normalize(path);
         if self.files.contains(local(path))
-            || (self.programs.contains(local(path))
-                && (exe.redirect_argument || needs_approval(args)))
+            || (self.programs.contains(local(path)) && program_approval(exe, args, bindings))
             || (input && name == "ssh" && remote_stdin(args, depth, bindings))
             || (input && xargs && (path == "{}" || SHELLS.contains(&name.as_str())))
         {

@@ -39,85 +39,54 @@ pub(super) fn cmd_group(line: &str, depth: usize, bindings: &Bindings<'_>) -> bo
             .is_some_and(|group| check(cmd_program(group), depth + 1, bindings))
 }
 
-/// A stream merge ends at 1. A quoted file name ends at its closing
-/// quote. Adjacent text starts another argument in PowerShell.
+/// PowerShell keeps a stream number, a plain path or one quoted name
+/// together as the redirection target.
 pub(super) fn redirect_argument(merge: bool, source: &str) -> bool {
     if merge {
-        return source.starts_with('1') && source.len() > 1;
+        return source != "1";
     }
     let mut chars = source.chars();
     let quotes = match chars.next() {
         Some('\'' | '‘' | '’' | '‚' | '‛') => "'‘’‚‛",
         Some('"' | '“' | '”' | '„') => "\"“”„",
-        _ => return source.contains([' ', '\t']),
+        _ => {
+            return source.ends_with('\\')
+                || !source
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-._/\\:~$".contains(c));
+        }
     };
-    chars.any(|c| quotes.contains(c)) && !chars.as_str().is_empty()
+    !chars.any(|c| quotes.contains(c)) || !chars.as_str().is_empty()
 }
 
-fn identifier(word: &Word, prefix: &str) -> bool {
-    word.source.strip_prefix(prefix).is_some_and(|name| {
-        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-    })
-}
-
-/// A variable used as a value in a PowerShell assignment.
-/// Bindings and substitutions have already been processed.
-pub(super) fn value_assignment(words: &[Word]) -> bool {
-    let [target, equals, value, tail @ ..] = words else {
-        return false;
-    };
-    identifier(target, "$")
-        && equals.source == "="
-        && identifier(value, "$")
-        && literal_suffix(tail)
-}
-
-pub(super) fn property_comparison(words: &[Word]) -> bool {
-    let [filter, open, value, op, property, close] = words else {
-        return false;
-    };
-    filter.source.eq_ignore_ascii_case("Where-Object")
-        && open.source == "{"
-        && identifier(value, "$")
-        && op.source.eq_ignore_ascii_case("-eq")
-        && identifier(property, "$_.")
-        && close.source == "}"
-}
-
-fn literal_suffix(tail: &[Word]) -> bool {
-    let [op, word] = tail else {
-        return tail.is_empty();
-    };
-    op.source == "+"
-        && word
-            .source
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .is_some_and(|s| {
-                s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-            })
-}
-
-/// A single-quoted message is literal, including any double quotes.
-fn literal_text(line: &str) -> bool {
-    let Some((prefix, text)) = line.trim_end().split_once('\'') else {
-        return false;
-    };
-    matches!(
-        prefix.trim_end_matches([' ', '\t']),
-        "echo" | "git commit -m"
-    ) && prefix.ends_with([' ', '\t'])
-        && text
-            .strip_suffix('\'')
-            .is_some_and(|s| !s.contains(['\'', '‘', '’', '‚', '‛']))
+/// A path may end in a backslash just before a PowerShell separator.
+pub(super) fn separator_command(line: &str) -> bool {
+    let mut quote = None;
+    let mut backslash = false;
+    for (at, c) in line.char_indices() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() && backslash && matches!(c, ';' | '|' | '&' | '(' | '\r' | '\n') {
+            let tail = line[at + 1..].trim_start_matches([' ', '\t', '&', '\r', '\n']);
+            if tail
+                .split([';', '|', '&', '\r', '\n', '(', ')'])
+                .next()
+                .is_some_and(program_head)
+            {
+                return true;
+            }
+        }
+        backslash = c == '\\';
+    }
+    false
 }
 
 /// PowerShell can end a quoted word at a backslash followed by a quote,
 /// or at a typographic quote. Examine the command head at that boundary.
 pub(super) fn windows_command(line: &str, script: &Script) -> bool {
     cfg!(windows)
-        && !literal_text(line)
         && (line.split("\\\n").skip(1).any(program_head)
             || script
                 .pipelines

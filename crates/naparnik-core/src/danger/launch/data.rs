@@ -43,20 +43,6 @@ fn command_path(path: &[&str]) -> bool {
     )
 }
 
-/// A leading long flag selects the top-level help or version display.
-/// Match the entire input as plain words, including the program name.
-pub(super) fn leading_information(line: &str) -> bool {
-    let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
-    if words.next() != Some("naparnik") {
-        return false;
-    }
-    match (words.next(), words.next(), words.next()) {
-        (Some("--help"), Some(name), None) => command_path(&[name]),
-        (Some("--version"), Some("--json"), None) => true,
-        _ => false,
-    }
-}
-
 /// Only the path may have one pair of surrounding quotes.
 fn plain_program(exe: &Word) -> bool {
     let source = exe.source.as_str();
