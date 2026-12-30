@@ -508,10 +508,7 @@ impl PathGuard {
     /// against it when relative. Both are canonicalised as far as they exist.
     pub fn new(project_root: &Path, protected_files: &[PathBuf]) -> Self {
         let root = resolve_path(project_root, project_root);
-        let protected: Vec<PathBuf> = protected_files
-            .iter()
-            .map(|file| resolve_path(file, &root))
-            .collect();
+        let protected = protected::places(protected_files, &root);
         // A copy for `--worktree` lies in the program's own directory.
         let around = |place: &PathBuf| {
             components_under(&root, place).is_some()
