@@ -32,7 +32,8 @@ impl Prompt {
         self.lock()?.write_output(out, buf)
     }
 
-    pub fn show(&self, label: &str, question: bool) -> io::Result<()> {
+    /// Reports a newly set-aside draft from a paste or a burst of keys.
+    pub fn show(&self, label: &str, question: bool) -> io::Result<bool> {
         let mut state = self.lock()?;
         let mut out = io::stdout();
         if out.is_terminal() {
@@ -68,6 +69,8 @@ enum Edits {
     Draft,
     /// The pause has passed since the last text of the draft.
     Answer,
+    /// Esc has interrupted the question. Keep typing with the draft until dismissal.
+    Cancelled,
 }
 
 struct Saved {
@@ -157,12 +160,15 @@ impl Saved {
         }
         self.restart(at);
         self.after_text = true;
-        self.hint_due |= enter && !self.draft.text.is_empty();
+        self.hint_due |= enter && (at > self.shown || !self.draft.text.is_empty());
         self.pending = !enter;
         true
     }
 
     fn edit(&mut self, mut input: AppInput, pass: PassContext) -> io::Result<()> {
+        if self.edits == Edits::Cancelled && command_key(&input) {
+            return Ok(());
+        }
         if let AppInput::Key(key, _) = &mut input
             && key.kind == KeyEventKind::Repeat
         {
@@ -170,12 +176,28 @@ impl Saved {
         }
         let before = self.draft.text.text().len();
         self.draft.handle(input, pass, "", &mut io::sink())?;
+        if self.edits == Edits::Cancelled {
+            return Ok(());
+        }
         // New text starts another run, and its corrections belong to the draft.
         if self.draft.text.text().len() > before {
             self.edits = Edits::Draft;
         }
         self.hint_due = !self.draft.text.is_empty();
         Ok(())
+    }
+
+    fn cancel(&mut self, input: &AppInput, at: Instant) -> bool {
+        if at > self.shown
+            && !self.draft.text.is_empty()
+            && matches!(input, AppInput::Key(k, _) if k.code == KeyCode::Esc && k.kind == KeyEventKind::Press)
+        {
+            self.edits = Edits::Cancelled;
+            self.hint_due = false;
+            self.after_text = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -205,6 +227,13 @@ impl State {
             self.last_key = action.is_none().then_some(at);
             return Ok(action);
         };
+        if saved.edits == Edits::Cancelled {
+            saved.edit(input, pass)?;
+            return Ok(None);
+        }
+        if saved.cancel(&input, at) {
+            return self.field.interrupt(out);
+        }
         if at >= saved.ready {
             saved.edits = Edits::Answer;
         }
@@ -230,6 +259,11 @@ impl State {
         if matches!(action, Some(Input::End)) && !saved.draft.text.is_empty() {
             return Ok(None);
         }
+        // With an idle, empty draft the reader can restore the editor as soon
+        // as it submits the answer. The consumer may wake up a few keys later.
+        if matches!(action, Some(Input::Submit(_))) && !saved.guarding_draft() {
+            self.dismiss(out)?;
+        }
         Ok(action)
     }
 
@@ -249,7 +283,12 @@ impl State {
         if let Some(saved) = &mut self.saved
             && std::mem::take(&mut saved.hint_due)
         {
-            self.write_output(out, text::DRAFT_CONTINUED.as_bytes())?;
+            let notice = if saved.draft.text.is_empty() {
+                text::ANSWER_EMPTY
+            } else {
+                text::DRAFT_CONTINUED
+            };
+            self.write_output(out, notice.as_bytes())?;
         }
         Ok(())
     }
@@ -271,8 +310,14 @@ impl State {
         out: &mut impl Write,
         label: &str,
         question: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         self.field.screen.erase(out)?;
+        // Take the key timestamp once. Showing the same question again
+        // keeps the draft's paste metadata for editing and submission.
+        let pasted = question
+            && self.last_key.is_some()
+            && !self.field.text.is_empty()
+            && (self.field.marked || self.field.text.pace.came_fast());
         let draft = question.then(|| {
             let mut saved = std::mem::take(&mut self.field);
             std::mem::swap(&mut self.field.screen, &mut saved.screen);
@@ -283,7 +328,7 @@ impl State {
         self.field.screen.prompt(label);
         self.redraw(out)?;
         self.saved = draft.map(|draft| Saved::new(draft, self.last_key.take()));
-        Ok(())
+        Ok(pasted)
     }
 
     pub(super) fn dismiss(&mut self, out: &mut impl Write) -> io::Result<bool> {

@@ -304,7 +304,7 @@ impl Repl {
             };
             let decision = typed_decision(&line, kind, always, agent);
             let after = now().saturating_duration_since(asked);
-            match self.term.reply(&line, decision, after) {
+            match self.term.approval_reply(&line, decision, after) {
                 Reply::Answer(decision) => break decision,
                 Reply::Message => self.typed_in_turn(&line)?,
                 Reply::TooSoon => self.term.lines.notice(text::ANSWER_TOO_SOON)?,
