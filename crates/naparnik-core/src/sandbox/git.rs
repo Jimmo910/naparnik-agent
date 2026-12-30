@@ -195,6 +195,33 @@ pub(super) fn head_dirs_with(
     Ok(found)
 }
 
+/// Git entries above the roots in shared temporary storage. Check only the direct
+/// path to each root, leaving the roots themselves to the walk.
+pub(super) fn parent_entries(policy: &super::SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+    let temp = &policy.temp_dir;
+    let private = super::bwrap::PRIVATE_DIRS
+        .iter()
+        .any(|(_, p)| temp == Path::new(p));
+    if private || !policy.write_roots.contains(temp) {
+        return Ok(Vec::new());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    for root in &policy.git_roots {
+        for dir in root.ancestors().skip(1) {
+            if !dir.starts_with(temp) || !seen.insert(dir) {
+                break;
+            }
+            let path = dir.join(GIT_DIR);
+            if path.is_symlink() {
+                return Err(SandboxError::GitSymlink(path));
+            }
+            found.extend(git_paths(&path)?);
+        }
+    }
+    Ok(found)
+}
+
 /// What the `.git` entries `links` ([`super::SandboxPolicy::linked_git`]) stand for, as
 /// [`git_entries`] gives it for the entries it finds. An entry that is missing or cannot be read
 /// gives nothing.

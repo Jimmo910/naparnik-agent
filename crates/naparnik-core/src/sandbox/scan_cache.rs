@@ -42,7 +42,7 @@ pub struct ProjectScan {
     /// [`SandboxPolicy::project_secrets`].
     pub secrets: Vec<PathBuf>,
     /// [`git::git_entries`] of [`SandboxPolicy::git_roots`] (empty when there are none), then
-    /// [`git::linked_dirs`] of [`SandboxPolicy::linked_git`].
+    /// [`git::parent_entries`] and [`git::linked_dirs`] of [`SandboxPolicy::linked_git`].
     pub git: Vec<PathBuf>,
     /// Socket files under the scanned write roots. The next walk picks up new or moved
     /// sockets. Until then the socket filter closes them
@@ -67,7 +67,9 @@ impl ProjectScan {
         } else {
             git::git_entries_with(&policy.git_roots, limits, policy.directory_probe)?
         };
-        for dir in git::linked_dirs(&policy.linked_git) {
+        let parents = git::parent_entries(policy)?;
+        let linked = git::linked_dirs(&policy.linked_git);
+        for dir in parents.into_iter().chain(linked) {
             if !git.contains(&dir) {
                 git.push(dir);
             }

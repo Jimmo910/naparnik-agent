@@ -1625,6 +1625,38 @@ fn a_directory_outside_the_write_roots_is_not_searched_for_repositories() {
     assert!(private.write_deny.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn the_session_and_agent_check_git_above_an_added_subdirectory() {
+    let s = sample();
+    let temp = s.base.join("tmp");
+    let sub = temp.join("main/a/src");
+    let entry = temp.join("main/.git");
+    let store = temp.join("store");
+    let other = temp.join("other/.git");
+    for dir in [&sub, &store, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(&entry, "gitdir: ../store\n").unwrap();
+    let plain = policy_of(&s, &SandboxSettings::default());
+    let mut session = plain.clone();
+    session.add_root(&sub, None);
+    let mut agent = plain.clone();
+    agent.restrict_added(&sub);
+    assert_eq!(agent.write_roots, plain.write_roots);
+    let scan = |p: &SandboxPolicy| bwrap::resolve_mounts(p, ScanLimits::default(), &[]);
+    assert!(!scan(&plain).unwrap().read_only.contains(&entry));
+    for policy in [&session, &agent] {
+        let mounts = scan(policy).unwrap();
+        assert!(mounts.read_only.contains(&entry));
+        assert!(mounts.read_only.contains(&store));
+        assert!(!mounts.read_only.contains(&other));
+    }
+    fs::rename(&entry, temp.join("saved")).unwrap();
+    std::os::unix::fs::symlink(&store, &entry).unwrap();
+    assert_eq!(scan(&session), Err(SandboxError::GitSymlink(entry)));
+}
+
 /// A worktree outside the write roots, its main repository in the temp directory: the common git
 /// directory is read-only. A `commondir` that cannot be read refuses no command.
 #[cfg(unix)]
