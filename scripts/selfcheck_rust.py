@@ -20,6 +20,7 @@ Tags (scripts/selfcheck.sh letters):
   [unsafe]  layers.txt flag noUnsafe: no `unsafe` in production code of the crate; flag unsafeFfi: a "SAFETY:" comment
             right above the statement of every `unsafe` block (clippy checks it only on the system the code is for)
   [noexec]  layers.txt flag noexec: no Command::new / process::Command / CommandWrap in production code
+  [line-output] line dialogue: send output through the editor
   [pure-ui] layers.txt flag pure-ui:<dir>: files under <crate>/<dir> do no I/O, read no clock or environment, start no
             processes, threads or async runtime; crossterm only for its event types
   [allow]   a malformed or stale entry of scripts/allowlist.txt
@@ -431,12 +432,39 @@ def without_safety_comment(rel):
 # The streams themselves are also needed for is_terminal() and as inputs to
 # the editor's writer. Match direct writes, including calls split over lines.
 STD_STREAM = r"(?:(?:std\s*::\s*)?io\s*::\s*)?std(?:out|err)\s*\(\s*\)"
+WRITE_MACRO = r"\bwrite(?:ln)?\s*!\s*[(\[{]\s*(?:&\s*(?:mut\s+)?)?"
+STREAM_LOCK = r"(?:\.\s*lock\s*\(\s*\)\s*)?"
+WRITE_METHOD = r"\s*" + STREAM_LOCK + r"\.\s*write(?:_all|_fmt)?\s*\("
 DIRECT_OUTPUT = re.compile(
     r"\be?print(?:ln)?\s*!|"
-    r"\bwrite(?:ln)?\s*!\s*[(\[{]\s*(?:&\s*(?:mut\s+)?)?(?:::\s*)?" + STD_STREAM +
-    r"|\b" + STD_STREAM + r"\s*(?:\.\s*lock\s*\(\s*\)\s*)?\.\s*write(?:_all|_fmt)?\s*\("
+    + WRITE_MACRO + r"(?:::\s*)?" + STD_STREAM + r"|\b" + STD_STREAM + WRITE_METHOD
+)
+STREAM_VALUE = re.compile(r"(?:&\s*(?:mut\s+)?)?(?:::\s*)?" + STD_STREAM + r"\s*" + STREAM_LOCK + ";")
+LOCAL_OUTPUT = re.compile(
+    r"[{}]|\blet\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^;={}]+)?=\s*"
+    r"|(?=" + WRITE_MACRO + r"(?P<macro>\w+)\s*" + STREAM_LOCK + r"[,\])}])"
+    r"|(?<!\.)\b(?P<method>\w+)" + WRITE_METHOD
 )
 LINE_OUTPUT = {"src/commands/repl.rs", "src/mcp.rs", "src/ancestry.rs", "src/session/shutdown.rs"}
+
+
+def line_output(code):
+    """Track simple let bindings in their block, including shadowing by the editor's writer."""
+    yield from DIRECT_OUTPUT.finditer(code)
+    scopes = [set()]
+    for hit in LOCAL_OUTPUT.finditer(code):
+        if hit[0] == "{":
+            scopes.append(scopes[-1].copy())
+        elif hit[0] == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+        elif name := hit["name"]:
+            if STREAM_VALUE.match(code, hit.end()):
+                scopes[-1].add(name)
+            else:
+                scopes[-1].discard(name)
+        elif (hit["macro"] or hit["method"]) in scopes[-1]:
+            yield hit
 
 
 def check_flags(crate, flags, srcs, out):
@@ -451,7 +479,7 @@ def check_flags(crate, flags, srcs, out):
                 out.append(f"[noexec] {s.rel}:{no}: starts a process in crate \"{crate}\" (flag noexec): {line.strip()}")
         in_crate = s.rel.split("/", 2)[2]  # crates/<dir>/src/... -> src/...
         if "program" in flags and (in_crate in LINE_OUTPUT or in_crate.startswith("src/commands/repl/")):
-            for hit in DIRECT_OUTPUT.finditer(s.code):
+            for hit in line_output(s.code):
                 no = s.code.count("\n", 0, hit.start()) + 1
                 out.append(f"[line-output] {s.rel}:{no}: use the line dialogue writer")
         for d in pure_dirs:

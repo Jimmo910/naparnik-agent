@@ -327,9 +327,9 @@ pub const ASKED_PROMPT: &str = "Номер ответа: ";
 /// An answer that came with the question: it was typed before the question could be read.
 pub const ANSWER_TOO_SOON: &str = "Ответ введён раньше, чем появился вопрос. Ответьте ещё раз.";
 pub const ANSWER_MANUALLY: &str = "Наберите ответ вручную.";
-/// An answer right after a line that was none.
+/// The next answer needs a separate line after a pause.
 pub const ANSWER_AFTER_TEXT: &str =
-    "Перед ответом пришла другая строка, он мог быть концом вставки. Ответьте ещё раз.";
+    "Подождите около двух секунд. Наберите ответ ещё раз и нажмите Enter.";
 /// Lines typed while a turn runs.
 pub const QUEUED: &str = "в очереди:";
 pub const QUEUE_SENT: &str = "передано модели:";
