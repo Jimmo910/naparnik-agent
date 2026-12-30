@@ -129,9 +129,11 @@ fn the_shared_form_directory_uses_the_form_rule() {
     let form = "Catalogs/Товары/Forms/Форма";
     let module = "shared/Ext/Form/Module.bsl";
     let shared = tmp.path().join("shared");
-    fs::rename(root.join(form), &shared).unwrap();
+    let mut link = tmp.path().to_owned();
+    link.extend(form.split('/'));
+    fs::rename(&link, &shared).unwrap();
     assert!(locked(&lock, &root, module).is_empty());
-    naparnik_testkit::link_dir(&shared, &tmp.path().join(form)).unwrap();
+    naparnik_testkit::link_dir(&shared, &link).unwrap();
     assert_eq!(locked(&lock, &root, module), [form]);
 }
 
