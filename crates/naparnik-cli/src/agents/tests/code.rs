@@ -1289,7 +1289,7 @@ async fn a_sweep_reaches_the_original_when_the_copy_of_the_session_is_gone() {
     let copy = store.copy().await.unwrap();
     store.release(&copy).await.unwrap();
     // For the sweep too, no git is taken from the original.
-    let mut closed = store.closed();
+    let mut closed = store.closed().await.unwrap();
     assert_eq!(closed.original.as_ref(), Some(&root));
     closed.writable.push(std::env::temp_dir());
     let kept = store::closed_of(&data.join("agents").join(SESSION), &[]).unwrap();
@@ -1320,7 +1320,7 @@ async fn an_included_file_in_the_data_of_the_program_is_refused() {
         git(&root, &["config", "include.path", file]);
         let expected = SettingsError::Include(file.to_owned());
         let kept = store::closed_of(&dir, &[]).unwrap();
-        let (closed, never) = (store.closed(), Default::default());
+        let (closed, never) = (store.closed().await.unwrap(), Default::default());
         let copied = store.copy().await.map(|_| ());
         let applied = worktree::apply(&root, &root, b"", &closed, &never).await;
         let removed = worktree::remove_stale(&root, &dir, LEFT, &kept, &never).await;

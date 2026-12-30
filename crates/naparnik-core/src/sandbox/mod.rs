@@ -552,6 +552,12 @@ impl CommandSandbox {
         self.changes.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A snapshot for commands and Git checks. Waits for any directory grant in progress.
+    pub fn settled_policy(&self) -> Arc<SandboxPolicy> {
+        let _settled = self.settled();
+        self.policy()
+    }
+
     /// Commands may write to `dir` too, under the rules of the project
     /// ([`SandboxPolicy::add_root`]). Takes as long as the backend needs, on Windows maybe minutes.
     /// `Err`: the backend cannot do it, and the policy stays as it was.
@@ -650,10 +656,7 @@ impl CommandSandbox {
     /// `argv` under the sandbox. The session may have ended while the backend worked for an
     /// interrupted command: what it has made since then goes too.
     fn wrapped(&self, argv: &[String]) -> Prepared {
-        let settled = self.settled();
-        let policy = self.policy();
-        // Not held while the backend works: on Windows a change would wait for that, maybe for minutes.
-        drop(settled);
+        let policy = self.settled_policy();
         let wrapped = self.backend.wrap(&policy, argv);
         if self.closed.load(Ordering::SeqCst) {
             self.backend.close();
