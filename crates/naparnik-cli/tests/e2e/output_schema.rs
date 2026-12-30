@@ -64,6 +64,23 @@ fn an_answer_that_fits_is_alone_on_stdout() {
 }
 
 #[test]
+fn one_fence_around_the_answer_is_taken_off_without_a_repair() {
+    let sb = Sandbox::new();
+    let server = MockServer::start();
+    put_schema(&sb, SCHEMA);
+    // The whole answer is one code fence: no tag at all, which no repair can mend.
+    expect_turns(&server, &["```\n{\"verdict\": \"ok\"}\n```\n"]);
+    let r = exec_with_schema(&sb, &server, &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.stdout, "{\"verdict\":\"ok\"}\n");
+    assert!(!r.stderr.contains("повторный запрос"), "{}", r.stderr);
+    server.verify();
+    // One request to the model: taking the fence off costs no repair.
+    let sent = sent(&server);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[test]
 fn a_wrong_answer_is_repaired_by_the_next_turn() {
     let sb = Sandbox::new();
     let server = MockServer::start();
