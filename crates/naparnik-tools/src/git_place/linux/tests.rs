@@ -394,6 +394,54 @@ mod layouts {
     }
 
     #[test]
+    fn git_directory_links_follow_the_project_mount_layout() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let store = base.join("srv/repo.git");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("config"), "").unwrap();
+        let from_root = store.strip_prefix("/").unwrap();
+        let up = "../".repeat(home.components().count() - 1);
+        let via_root = Path::new(&up).join(from_root);
+        symlink(&via_root, home.join("directory")).unwrap();
+        let relative = Path::new("..").join(via_root);
+        for (name, target, reaches_root) in [
+            ("relative", relative.as_path(), true),
+            ("chain", Path::new("../directory"), true),
+            ("near", Path::new("../../srv/repo.git"), false),
+            ("absolute", store.as_path(), false),
+        ] {
+            let top = home.join(name);
+            let own = top.join(".git");
+            fs::create_dir(&top).unwrap();
+            symlink(target, &own).unwrap();
+            let check = |extra: &str| {
+                let input = format!(
+                    "1 0 8:1 / / rw - ext4 disk rw\n\
+                     2 1 8:2 / {} rw - ext4 disk rw\n{extra}",
+                    home.display()
+                );
+                let mut table = Table::read(input.as_bytes());
+                table.devices.extend([(1, 1), (2, 2), (3, 3)]);
+                let projects = std::slice::from_ref(&top);
+                check_with_mounts(&top, &own, &own, &[], projects, Mounts { table }).map(drop)
+            };
+            assert_eq!(check(""), Ok(()), "{name}");
+            let over = "3 1 0:3 / / rw - nfs server.invalid:/other rw\n";
+            let expected = if reaches_root {
+                Err(SettingsError::UnknownDisk(own.clone()))
+            } else {
+                Ok(())
+            };
+            assert_eq!(check(over), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn an_include_that_climbs_to_a_covered_root_is_identified_by_name() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();

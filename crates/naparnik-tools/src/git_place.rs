@@ -120,7 +120,12 @@ fn check_with_mounts(
     mounts: Mounts,
 ) -> Result<Mounts, SettingsError> {
     let real = |path: &Path| path.canonicalize().map_err(|_| elsewhere(path));
-    let (top, git_dir, common_dir) = (real(top)?, real(git_dir)?, real(common_dir)?);
+    let root = real(top)?;
+    #[cfg(target_os = "linux")]
+    if mounts.table.covered_root() && git_dir == top.join(GIT) && git_dir.is_symlink() {
+        outside::check_git_link(&root, git_dir)?;
+    }
+    let (top, git_dir, common_dir) = (root, real(git_dir)?, real(common_dir)?);
     let open = Open {
         top: top.clone(),
         writable: present(writable),

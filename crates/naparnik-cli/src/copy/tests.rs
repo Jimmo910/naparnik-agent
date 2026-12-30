@@ -554,7 +554,7 @@ fn the_include_message_names_the_setting_and_the_disk_to_use() {
         "storage/pool",
         "на диске проекта или его оригинала",
         "вне проекта",
-        "абсолютный путь",
+        "абсолютный путь к файлу без \"..\"",
     ] {
         assert!(message.contains(part), "{message}");
     }

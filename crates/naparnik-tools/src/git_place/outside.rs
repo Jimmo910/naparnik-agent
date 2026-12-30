@@ -184,6 +184,34 @@ impl Outside {
     }
 }
 
+/// Follow a Git directory link from the canonical project directory under a covered root.
+#[cfg(target_os = "linux")]
+pub(super) fn check_git_link(top: &Path, link: &Path) -> Result<(), SettingsError> {
+    let unknown = || SettingsError::UnknownDisk(link.to_owned());
+    let mut way = Way {
+        at: top.to_owned(),
+        rest: Vec::new(),
+        links: 0,
+    };
+    way.follow(link).ok_or_else(unknown)?;
+    while let Some(step) = way.rest.pop() {
+        let Step::Into(name) = step else {
+            way.up().ok_or_else(unknown)?;
+            if way.at == Path::new("/") {
+                return Err(unknown());
+            }
+            continue;
+        };
+        let next = way.at.join(name);
+        if next.symlink_metadata().map_err(|_| unknown())?.is_symlink() {
+            way.follow(&next).ok_or_else(unknown)?;
+        } else {
+            way.at = next;
+        }
+    }
+    Ok(())
+}
+
 /// One step on the way to a file.
 enum Step {
     /// `..`
