@@ -187,6 +187,78 @@ fn answer_keys_and_unmarked_text_only_show_a_scroll_hint() {
 }
 
 #[test]
+fn an_unmarked_path_offers_escape_before_scrolling() {
+    let mut app = unread_command();
+    let mut at = Instant::now();
+    let first = screen(&app);
+    let (body, _) = first.split_once("↑↓ и Enter").unwrap();
+    for c in "src/main.rs".chars() {
+        dropped_key(&mut app, at, KeyCode::Char(c));
+    }
+    let blocked = screen(&app);
+    let hint = blocked.strip_prefix(body).unwrap().lines().next().unwrap();
+    assert!(hint.contains("Esc") && !hint.contains("PgDn"), "{blocked}");
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).starts_with(&format!("{body}{hint}\n")));
+    assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
+    let scroll = screen(&app);
+    let hint = scroll.strip_prefix(body).unwrap().lines().next().unwrap();
+    assert!(hint.contains("PgDn") && !hint.contains("Esc"), "{scroll}");
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).contains("TAIL"));
+}
+
+#[test]
+fn the_last_page_keeps_the_legend_even_if_earlier_rows_were_skipped() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(7)));
+    let mut at = Instant::now();
+    app.handle(AppInput::Resize(80, 4));
+    screen(&app);
+    for _ in 0..2 {
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    }
+    app.handle(AppInput::Resize(80, 24));
+    assert!(!screen(&app).contains("TAIL"));
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).contains("TAIL"));
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    dropped_key(&mut app, at, KeyCode::Char('y'));
+    let last = screen(&app);
+    assert!(last.contains("↑↓ и Enter") && !last.contains("долистайте"));
+}
+
+#[test]
+fn a_key_before_the_first_frame_of_a_short_command_leaves_the_legend() {
+    let mut app = command(80, "echo short".into());
+    dropped_key(&mut app, Instant::now(), KeyCode::Char('y'));
+    let first = screen(&app);
+    assert!(first.contains("↑↓ и Enter") && !first.contains("долистайте"));
+}
+
+#[test]
+fn a_clipped_comment_keeps_its_text_and_replaces_only_the_key_line() {
+    let mut app = command(80, "x".repeat(159));
+    let mut at = Instant::now();
+    screen(&app);
+    assert!(press(&mut app, &mut at, KeyCode::Tab).is_empty());
+    assert!(press(&mut app, &mut at, KeyCode::Char('a')).is_empty());
+    app.handle(AppInput::Resize(40, 22));
+    let before = screen(&app);
+    let (body, _) = before.split_once("Enter - отказать").unwrap();
+    assert!(body.contains("Пояснение: a▏"));
+    assert!(press(&mut app, &mut at, KeyCode::Char('b')).is_empty());
+    let after = screen(&app);
+    assert!(after.starts_with(&format!("{body}сначала листайте: PgDn\n")));
+    assert!(!after.contains("Enter - отказать"));
+    assert!(press(&mut app, &mut at, KeyCode::Backspace).is_empty());
+    assert!(screen(&app).contains("Пояснение: ▏"));
+    assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
+    let prompt = app.approval.as_ref().unwrap();
+    assert!(prompt.comment.is_none());
+    assert!(prompt.pending.is_none());
+}
+
+#[test]
 fn the_last_page_restores_the_legend_and_the_usual_answer_delay() {
     let mut app = unread_command();
     let mut at = Instant::now();

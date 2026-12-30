@@ -182,17 +182,15 @@ impl ApprovalPrompt {
         let Some(hint) = self.scroll.unread_hint.get() else {
             return;
         };
-        let (first, end, total) = self.scroll.window.get();
-        if (self.text_refused && self.comment.is_none())
-            || self.scroll.complete()
-            || (first <= self.scroll.seen.get() && end == total)
-        {
+        let (_, end, total) = self.scroll.window.get();
+        if (self.text_refused && self.comment.is_none()) || self.scroll.complete() || end == total {
             return;
         }
         let Some(start) = lines.iter().rposition(|line| line.alignment != CONTINUES) else {
             return;
         };
         let message = match hint {
+            _ if self.slash_input => text::slash_refused(width),
             UnreadHint::Key => text::scroll_command(width).to_owned(),
             UnreadHint::Burst => text::scroll_refused(width, false),
         };
