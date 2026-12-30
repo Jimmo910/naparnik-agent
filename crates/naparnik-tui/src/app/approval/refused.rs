@@ -231,6 +231,8 @@ impl ApprovalPrompt {
             text::ANSWER_FIRST.to_owned()
         } else if self.slash_input {
             text::slash_refused(width)
+        } else if self.show_task_hint() || self.scroll.window.get().1 == 0 {
+            text::scroll_refused(width, self.preview_kind == super::PreviewKind::AgentTask)
         } else {
             let comment = self.choices().contains(&super::Choice::DenyWithComment);
             text::approval_refused(width, comment)
