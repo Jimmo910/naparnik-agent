@@ -530,8 +530,10 @@ fn an_unidentified_disk_message_names_the_path_and_the_check() {
     for part in [
         "локальный ли это диск",
         "настройки git на диске проекта или его оригинала",
+        "git worktree repair",
         "Если диск локальный",
         "/proc/self/mountinfo",
+        "диск FUSE, по точному имени типа",
         "store/config",
     ] {
         assert!(message.contains(part), "{message}");
@@ -552,6 +554,7 @@ fn the_include_message_names_the_setting_and_the_disk_to_use() {
         "storage/pool",
         "на диске проекта или его оригинала",
         "вне проекта",
+        "абсолютный путь",
     ] {
         assert!(message.contains(part), "{message}");
     }

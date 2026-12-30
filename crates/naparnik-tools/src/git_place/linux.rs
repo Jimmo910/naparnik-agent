@@ -21,6 +21,8 @@ enum Kind {
 #[derive(Debug, Default)]
 pub(super) struct Table {
     kinds: HashMap<u64, Kind>,
+    /// The process root can lie on a mount that is absent from the snapshot.
+    root: Option<u64>,
     /// At each mount point, the mount reached from each parent ID.
     points: HashMap<Vec<u8>, HashMap<u64, u64>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -56,6 +58,7 @@ impl Table {
                 .unwrap_or(Kind::Unknown);
             table.insert(id, parent, unescape_bytes(point), kind)?;
         }
+        table.root = table.process_root();
         Some(table)
     }
 
@@ -89,30 +92,50 @@ impl Table {
         })
     }
 
-    /// An absolute path starts on the process root. Each subsequent component crosses
-    /// the visible stack of mounts at that point.
+    /// If the parent of the mount at / also has a child elsewhere, the process
+    /// root lies on that unlisted parent. All missing parents must agree.
+    fn process_root(&self) -> Option<u64> {
+        let mut missing = self
+            .points
+            .values()
+            .flat_map(|layers| layers.keys())
+            .filter(|id| !self.kinds.contains_key(*id))
+            .copied();
+        let parent = missing.next()?;
+        let mut root = self
+            .points
+            .get(b"/".as_slice())
+            .and_then(|m| m.get(&parent));
+        for other in missing {
+            if other != parent {
+                return None;
+            }
+            root = None;
+        }
+        Some(root.copied().unwrap_or(parent))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn covered_root(&self) -> bool {
+        self.points
+            .get(b"/".as_slice())
+            .is_some_and(|layers| self.root.is_none_or(|root| layers.contains_key(&root)))
+    }
+
+    /// Absolute paths start on the process root. Follow stacks below it only.
     fn at(&self, path: &Path) -> Option<u64> {
+        let mut visible = self.root?;
         let points: Vec<_> = path
             .ancestors()
-            .filter_map(|p| self.points.get_key_value(p.as_os_str().as_encoded_bytes()))
+            .take_while(|p| p.parent().is_some())
+            .filter_map(|p| self.points.get(p.as_os_str().as_encoded_bytes()))
             .collect();
-        let mut visible = None;
-        for (point, layers) in points.into_iter().rev() {
-            let mut parent = visible.or_else(|| {
-                layers
-                    .keys()
-                    .find(|id| !self.kinds.contains_key(*id))
-                    .copied()
-            })?;
-            while let Some(&id) = layers.get(&parent) {
-                visible = Some(id);
-                if point.as_slice() == b"/" {
-                    break;
-                }
-                parent = id;
+        for layers in points.into_iter().rev() {
+            while let Some(&id) = layers.get(&visible) {
+                visible = id;
             }
         }
-        visible
+        self.kinds.contains_key(&visible).then_some(visible)
     }
 
     /// Prefer the kernel's mount ID. Several mounts of one file system can share a device number.

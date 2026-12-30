@@ -121,6 +121,43 @@ fn absolute_paths_start_on_the_process_root_in_either_record_order() {
 }
 
 #[test]
+fn mounts_below_an_unlisted_process_root_use_its_id_in_either_order() {
+    let home = "4 1 0:2 / /home rw - nfs4 server.invalid:/home rw\n";
+    let local = "5 1 8:1 /jail / rw - ext4 disk rw\n";
+    let remote = "5 1 0:3 / / rw - nfs4 server.invalid:/other rw\n";
+    let project = [PathBuf::from("/work")];
+    let file = Path::new("/home/user/config");
+    let etc = Path::new("/etc/config");
+    for over in [local, remote] {
+        for input in [[home, over].concat(), [over, home].concat()] {
+            let table = Table::read(input.as_bytes());
+            let check = |path| table.check_with(path, &project, false, |_| None, |_| None);
+            #[cfg(target_os = "linux")]
+            assert!(table.covered_root());
+            assert_eq!(table.at(file), Some(4));
+            assert_eq!(check(file), Err(SettingsError::Network(file.to_owned())));
+            assert_eq!(table.at(etc), None);
+            assert_eq!(check(etc), Err(SettingsError::UnknownDisk(etc.to_owned())));
+            assert!(table.near(etc, &project, |_| None, |_| Some(7)));
+        }
+    }
+}
+
+#[test]
+fn path_lookup_requires_a_unique_root_candidate() {
+    let one = "3 1 8:1 / / rw - ext4 disk rw\n";
+    let two = "4 2 0:2 / / rw - nfs4 server.invalid:/home rw\n";
+    for input in [[one, two].concat(), [two, one].concat()] {
+        let table = Table::read(input.as_bytes());
+        let file = Path::new("/etc/config");
+        assert_eq!(table.at(file), None);
+        assert!(!table.near(file, &[], |_| None, |_| None));
+        assert!(table.near(file, &[], |_| Some(3), |_| None));
+        assert!(!table.near(file, &[], |_| Some(4), |_| None));
+    }
+}
+
+#[test]
 fn the_visible_parent_selects_the_mount_tree_in_either_record_order() {
     let layers = [
         "1 1 8:1 / / rw - ext4 disk rw\n",
@@ -317,6 +354,7 @@ mod layouts {
             let parent = table.at(point).unwrap_or_default();
             let point = point.as_os_str().as_encoded_bytes().to_vec();
             table.insert(id, parent, point, classify(kind)).unwrap();
+            table.root = table.process_root();
             table.devices.insert(id, device);
         }
         Mounts { table }
@@ -353,6 +391,50 @@ mod layouts {
             ]);
             assert_eq!(check(other), Err(SettingsError::Network(path.to_owned())));
         }
+    }
+
+    #[test]
+    fn an_include_that_climbs_to_a_covered_root_is_identified_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let top = base.join("project");
+        let git = top.join(".git");
+        let file = base.join("shared");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("config"), "").unwrap();
+        fs::write(&file, "").unwrap();
+        let up = "../".repeat(git.components().count() - 1);
+        let relative = format!("{up}{}", file.strip_prefix("/").unwrap().display());
+        let check = |name: &str, extra: &str| {
+            let input = format!(
+                "1 0 8:1 / / rw - ext4 disk rw\n\
+                 2 1 8:2 / /home rw - ext4 disk rw\n{extra}"
+            );
+            let mut table = Table::read(input.as_bytes());
+            table.devices.extend([(1, 1), (2, 2), (3, 3)]);
+            let repository = Repository {
+                top: &top,
+                common_dir: &git,
+                git_dir: &git,
+                closed: &Closed::default(),
+                projects: std::slice::from_ref(&top),
+                is_copied: false,
+            };
+            let listing = format!("local\0file:.git/config\0include.path\n{name}\0");
+            Includes::find(listing.as_bytes(), repository, Mounts { table })
+                .map(|found| found.is_some_and(|it| it.question().is_some()))
+        };
+        let over = "3 1 0:3 / / rw - nfs server.invalid:/other rw\n";
+        assert_eq!(check(&relative, ""), Ok(true));
+        assert_eq!(check("../../shared", over), Ok(true));
+        assert_eq!(check(file.to_str().unwrap(), over), Ok(true));
+        assert_eq!(
+            check(&relative, over),
+            Err(SettingsError::UnknownIncludeDisk {
+                file: relative,
+                path: PathBuf::from("/"),
+            })
+        );
     }
 
     #[test]

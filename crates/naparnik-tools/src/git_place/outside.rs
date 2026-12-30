@@ -83,11 +83,11 @@ impl Outside {
     /// Keep an inconclusive disk check distinct when reporting an include.
     pub(crate) fn locate(&self, base: &Path, file: &Path) -> Result<Found, Refusal> {
         let mut way = Way::new(base, file).ok_or(Refusal::Path)?;
-        self.leave_project(&mut way).ok_or(Refusal::Path)?;
+        self.leave_project(&mut way)?;
         while let Some(step) = way.rest.pop() {
             let dir = self.directory(&way.at)?;
             let Step::Into(name) = step else {
-                way.up().ok_or(Refusal::Path)?;
+                self.up(&mut way)?;
                 continue;
             };
             let next = way.next(&name).ok_or(Refusal::Path)?;
@@ -117,17 +117,28 @@ impl Outside {
 
     /// Takes the first steps of `way` when they lead up from settings that lie in the work tree or in
     /// a project, till the way is out of it: these are the directories the settings are in themselves.
-    fn leave_project(&self, way: &mut Way) -> Option<()> {
+    fn leave_project(&self, way: &mut Way) -> Result<(), Refusal> {
         let own = self.projects.iter().chain([&self.open.top]);
         let own = own.filter(|dir| way.at.starts_with(dir));
         let Some(own) = own.max_by_key(|dir| dir.components().count()) else {
-            return Some(());
+            return Ok(());
         };
         while way.at.starts_with(own) && matches!(way.rest.last(), Some(Step::Up)) {
             way.rest.pop();
-            way.up()?;
+            self.up(way)?;
         }
-        Some(())
+        Ok(())
+    }
+
+    /// A parent step can cross a mount over / even though an absolute path starts below it.
+    fn up(&self, way: &mut Way) -> Result<(), Refusal> {
+        way.up().ok_or(Refusal::Path)?;
+        #[cfg(target_os = "linux")]
+        if way.at == Path::new("/") && self.mounts.as_ref().is_some_and(|m| m.table.covered_root())
+        {
+            return Err(Refusal::UnknownDisk(way.at.clone()));
+        }
+        Ok(())
     }
 
     /// A path may pass through a directory leading to a project.
