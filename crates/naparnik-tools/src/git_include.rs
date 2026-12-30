@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
-use crate::git_place::outside::{Found, Outside};
+use crate::git_place::outside::{Found, Outside, Refusal};
 use crate::git_place::{Mounts, check_names};
 use crate::git_settings::{Entry, SettingsError, entries};
 use crate::worktree::Closed;
@@ -279,9 +279,16 @@ impl Includes {
             return Err(SettingsError::ManyIncludes);
         }
         let base = include.from.parent().unwrap_or(&include.from);
-        let found = self.outside.find(base, &path);
-        let Found::File(real) = found.ok_or_else(|| include.refused())? else {
-            return Ok(());
+        let real = match self.outside.locate(base, &path) {
+            Ok(Found::File(real)) => real,
+            Ok(Found::Nothing) => return Ok(()),
+            Err(Refusal::Path) => return Err(include.refused()),
+            Err(Refusal::UnknownDisk(path)) => {
+                return Err(SettingsError::UnknownIncludeDisk {
+                    file: include.file.clone(),
+                    path,
+                });
+            }
         };
         check_names(real.clone())?;
         let path = base.join(path);

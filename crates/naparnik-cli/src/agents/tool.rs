@@ -149,7 +149,12 @@ pub(super) fn no_copy(error: &worktree::Error) -> ToolOutput {
         // Whole: a long directory must not cost the command after it, nor a long advice the file.
         worktree::Error::Untrusted(_)
         | worktree::Error::Roots { .. }
-        | worktree::Error::Settings(SettingsError::Include(_)) => sanitize(&screen).into_owned(),
+        | worktree::Error::Settings(
+            SettingsError::Include(_)
+            | SettingsError::Network(_)
+            | SettingsError::UnknownDisk(_)
+            | SettingsError::UnknownIncludeDisk { .. },
+        ) => sanitize(&screen).into_owned(),
         _ => paragraph(&sanitize(&screen), FAILURE_CHARS),
     };
     ToolOutput::error(model_text::no_copy(error)).with_display(shown)

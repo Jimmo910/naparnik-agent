@@ -47,6 +47,45 @@ impl Place {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_include_can_reach_an_uncovered_root_while_leaving_the_project() {
+    use crate::git_place::linux::Table;
+
+    let over = "3 1 0:3 / / rw - nfs server.invalid:/other rw\n";
+    for extra in ["", over] {
+        let input = format!(
+            "1 0 8:1 / / rw - ext4 disk rw\n\
+             2 1 8:2 / /home rw - ext4 disk rw\n{extra}"
+        );
+        let place = Place::new();
+        let mut outside = place.outside.with_mounts(Mounts {
+            table: Table::read(input.as_bytes()),
+        });
+        for top in ["/home/project", "/home"] {
+            outside.open.top = PathBuf::from(top);
+            let mut way = Way {
+                at: PathBuf::from("/home/project/.git"),
+                rest: steps(Path::new("../../../etc/shared")).unwrap().1,
+                links: 0,
+            };
+            let result = outside.leave_project(&mut way).and_then(|()| {
+                if matches!(way.rest.last(), Some(Step::Up)) {
+                    way.rest.pop();
+                    outside.up(&mut way)?;
+                }
+                Ok(())
+            });
+            assert_eq!(way.at, Path::new("/"));
+            if extra.is_empty() {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(Refusal::UnknownDisk(path)) if path == way.at));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_file_outside_is_found_whether_it_is_there_or_not() {
     let place = Place::new();

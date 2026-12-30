@@ -42,8 +42,13 @@ impl Mounts {
     }
 
     #[cfg(target_os = "linux")]
-    fn near(&self, path: &Path, projects: &[PathBuf]) -> bool {
-        self.table.allows(path, projects)
+    fn check_disk(
+        &self,
+        path: &Path,
+        projects: &[PathBuf],
+        through: bool,
+    ) -> Result<(), SettingsError> {
+        self.table.check(path, projects, through)
     }
 
     #[cfg(target_os = "macos")]
@@ -67,6 +72,16 @@ impl Mounts {
     }
 
     fn check(&self, path: &Path, projects: &[PathBuf]) -> Result<(), SettingsError> {
+        self.check_disk(path, projects, false)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn check_disk(
+        &self,
+        path: &Path,
+        projects: &[PathBuf],
+        _through: bool,
+    ) -> Result<(), SettingsError> {
         if self.near(path, projects) {
             Ok(())
         } else {
@@ -105,7 +120,12 @@ fn check_with_mounts(
     mounts: Mounts,
 ) -> Result<Mounts, SettingsError> {
     let real = |path: &Path| path.canonicalize().map_err(|_| elsewhere(path));
-    let (top, git_dir, common_dir) = (real(top)?, real(git_dir)?, real(common_dir)?);
+    let root = real(top)?;
+    #[cfg(target_os = "linux")]
+    if mounts.table.covered_root() && git_dir == top.join(GIT) && git_dir.is_symlink() {
+        outside::check_git_link(&root, git_dir)?;
+    }
+    let (top, git_dir, common_dir) = (root, real(git_dir)?, real(common_dir)?);
     let open = Open {
         top: top.clone(),
         writable: present(writable),
