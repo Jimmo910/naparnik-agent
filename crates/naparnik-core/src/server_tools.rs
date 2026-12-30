@@ -9,11 +9,10 @@
 
 pub(crate) mod decision;
 mod resource;
+pub(crate) mod text;
 pub(crate) use resource::{resource_tool, resource_uuid};
 
 use serde_json::Value;
-
-use crate::text;
 
 /// Syntax check of 1C code.
 pub const SYNTAX_CHECK: &str = "mcp__syntax-checker__validate";

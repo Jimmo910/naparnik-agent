@@ -78,7 +78,7 @@ const SETTINGS: [Setting; 7] = [
 const SHARES: RangeInclusive<f64> = 0.5..=1.0;
 
 /// Shown with no value and never written.
-const FILE_ONLY: [&str; 19] = [
+const FILE_ONLY: [&str; 20] = [
     "mode",
     "permissions",
     "sandbox",
@@ -89,6 +89,7 @@ const FILE_ONLY: [&str; 19] = [
     "server_tools",
     "base_url",
     "api_key_file",
+    "account",
     "budget",
     "loop",
     "onec",

@@ -6,6 +6,7 @@ use naparnik_core::display::AsWritten;
 pub const ABOUT: &str = "Naparnik Agent - агент в терминале";
 pub const ARG_BASE_URL: &str = "Адрес сервера API (также NAPARNIK_BASE_URL)";
 pub const CMD_BUDGET: &str = "Показать лимиты ключа";
+pub const ARG_BUDGET_JSON: &str = "Вывести лимиты и метку аккаунта одним объектом JSON";
 pub const CMD_LOGIN: &str = "Сохранить ключ API (читается из stdin или вводится с маской)";
 pub const CMD_LOGOUT: &str = "Удалить сохранённый ключ API";
 pub const CMD_DOCTOR: &str = "Проверить настройки, ключ и доступность сервера";
@@ -92,6 +93,7 @@ pub const CONFLICT_HINT: &str = "Генерация в этом диалоге �
 pub const NETWORK_HINT: &str = "Проверьте подключение к сети и адрес сервера";
 
 pub const BUDGET_TITLE: &str = "Лимиты ключа:";
+pub const ACCOUNT: &str = "Аккаунт";
 pub const BUDGET_5H: &str = "за 5 часов";
 pub const BUDGET_WEEK: &str = "за неделю";
 pub const BUDGET_RESETS: &str = "сброс";

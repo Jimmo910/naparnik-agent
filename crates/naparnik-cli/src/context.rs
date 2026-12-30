@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::bail;
-use naparnik_api::{Client, ClientBuilder};
+use naparnik_api::{ApiKey, BuildError, Client, ClientBuilder, RetryPolicy};
+use naparnik_core::budget_file::{BudgetFile, BudgetWrites};
 use naparnik_core::config::{
     self, Dirs, FoundKey, LoadOptions, LoadedConfig, SettingsLayer, SystemEnv, WorkmateLayer,
 };
@@ -33,6 +34,7 @@ pub struct Context {
     pub(crate) proxy: Arc<ProxyChoice>,
     /// [`Cli::renewals`].
     pub(crate) renewals: naparnik_mcp::Renewals,
+    budget_writes: Arc<BudgetWrites>,
     /// The key from the pipe of the restart (`keypipe.rs`).
     piped_key: PipedKey,
     /// For a session in a copy of `--worktree`.
@@ -66,6 +68,7 @@ impl Context {
             add_dirs: Vec::new(),
             proxy: Arc::default(),
             renewals: naparnik_mcp::Renewals::default(),
+            budget_writes: Arc::default(),
             piped_key: PipedKey::fixture(key),
             _copy: None,
             copy_roots: None,
@@ -115,6 +118,7 @@ impl Context {
             add_dirs,
             proxy: Arc::clone(&cli.proxy),
             renewals: cli.renewals.clone(),
+            budget_writes: Arc::clone(&cli.budget_writes),
             piped_key: cli.piped_key.clone(),
             #[cfg(test)]
             key_reads: Default::default(),
@@ -190,9 +194,40 @@ impl Context {
 
     pub fn client_with(&self, found: FoundKey) -> anyhow::Result<Client> {
         let builder = ClientBuilder::new(found.key).base_url(self.config.settings.base_url.clone());
-        proxy::through(builder, &self.proxy)
-            .build()
-            .map_err(anyhow::Error::from)
+        Ok(self.observe(proxy::through(builder, &self.proxy).build()?))
+    }
+
+    /// One request for `login` and `budget --json`, including the response body.
+    pub fn budget_probe(&self, key: ApiKey) -> Result<Client, BuildError> {
+        use std::time::Duration;
+
+        let once = RetryPolicy {
+            network_retries: 0,
+            server_error_retries: 0,
+            rate_limit_attempts: 1,
+            ..RetryPolicy::default()
+        };
+        let builder = ClientBuilder::new(key)
+            .base_url(&self.config.settings.base_url)
+            .connect_timeout(Duration::from_secs(5))
+            .request_timeout(Duration::from_secs(10))
+            .retry_policy(once);
+        proxy::through(builder, &self.proxy).build()
+    }
+
+    pub fn budget_file(&self) -> BudgetFile {
+        BudgetFile::with_writes(
+            &self.dirs,
+            &self.config.settings.account,
+            Arc::clone(&self.budget_writes),
+        )
+    }
+
+    pub fn observe(&self, client: Client) -> Client {
+        let file = self.budget_file();
+        client.on_budget(move |budget| {
+            let _ = file.record(budget);
+        })
     }
 }
 
