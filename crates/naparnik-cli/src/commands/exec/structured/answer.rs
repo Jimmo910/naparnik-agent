@@ -239,9 +239,10 @@ mod tests {
         );
     }
 
-    /// A fence that is not the whole answer is not taken off: the block keeps its lines.
+    /// An untagged or `text` fence that is not the whole answer is not taken off, and such a text
+    /// holds no `json` block, so it is not an answer.
     #[test]
-    fn a_fence_that_is_not_the_whole_answer_is_not_taken_off() {
+    fn an_untagged_or_text_fence_that_is_not_the_whole_answer_is_not_taken_off() {
         for answer in [
             // Text beside an untagged or a `text` block.
             "Итог:\n```text\n{\"a\": 1}\n```",
@@ -290,6 +291,8 @@ mod tests {
         // Four backticks do not open or close this fence.
         for answer in [
             "````\n{\"a\": 1}\n````",
+            // An opener of four backticks with a closer of three: the opening line alone decides.
+            "````\n{\"a\": 1}\n```",
             "```\n{\"a\": 1}\n````",
             "```json\n{\"a\": 1}\n````",
         ] {
@@ -297,7 +300,7 @@ mod tests {
         }
         // An empty block holds no JSON value.
         for answer in ["```\n```", "```json\n```", "```\n\n```"] {
-            assert_eq!(line(answer), None, "{answer}");
+            assert_eq!(read(answer), Err(Reason::NotJson), "{answer}");
         }
         // Backticks inside a string value are a part of the value.
         let answer = "```json\n{\"a\": \"```\"}\n```";
