@@ -447,6 +447,12 @@ fn a_permission_prompt_borrows_no_text_from_the_draft() {
 
 #[test]
 #[ignore = "CI only, needs python3 with pyte"]
+fn refused_pastes_extend_the_existing_draft_at_the_cursor() {
+    line_permission("line-pastes");
+}
+
+#[test]
+#[ignore = "CI only, needs python3 with pyte"]
 fn a_draft_continues_across_the_prompt_and_returns_with_its_last_letters() {
     line_permission("line-typing");
     line_permission("line-burst");

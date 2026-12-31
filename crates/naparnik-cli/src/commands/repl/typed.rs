@@ -186,6 +186,16 @@ impl Lines {
             .map_or(Ok(false), line::Prompt::dismiss)
     }
 
+    fn refuse_paste(&self, line: &str) -> io::Result<()> {
+        if let Some(editor) = &self.prompt {
+            editor.dismiss_refused(line)?;
+            if !line.is_empty() {
+                return self.notice(text::PASTE_SAVED);
+            }
+        }
+        self.notice(text::ANSWER_MANUALLY)
+    }
+
     fn show_prompt(&mut self, prompt: &str, question: bool) -> io::Result<()> {
         use std::io::IsTerminal as _;
 
@@ -288,6 +298,16 @@ impl Terminal {
         due: Option<Instant>,
         question: bool,
     ) -> io::Result<Read> {
+        let read = self.read_prompt(prompt, due, question).await?;
+        self.finish_read(read)
+    }
+
+    async fn read_prompt(
+        &mut self,
+        prompt: &str,
+        due: Option<Instant>,
+        question: bool,
+    ) -> io::Result<Read> {
         self.lines.show_prompt(prompt, question)?;
         // Catch submissions between the earlier drain and opening the editor.
         if question && self.lines.prompt.is_some() {
@@ -299,18 +319,25 @@ impl Terminal {
             () = self.interrupts.next() => Read::Interrupted,
             () = super::loops::sleep_until(due) => Read::Due,
         };
+        Ok(read)
+    }
+
+    fn finish_read(&mut self, read: Read) -> io::Result<Read> {
         self.paste_open |= self.lines.dismiss_prompt()?;
         Ok(read)
     }
 
     pub(super) async fn read_line(&mut self, prompt: &str) -> io::Result<Read> {
         loop {
-            let read = self.read_until(prompt, None, true).await?;
-            if !self.lines.pasted || !matches!(read, Read::Line(_)) {
-                return Ok(read);
+            let read = self.read_prompt(prompt, None, true).await?;
+            if self.lines.pasted
+                && let Read::Line(line) = &read
+            {
+                self.paste_open = false;
+                self.lines.refuse_paste(line)?;
+                continue;
             }
-            self.paste_open = false;
-            self.lines.notice(text::ANSWER_MANUALLY)?;
+            return self.finish_read(read);
         }
     }
 
@@ -1237,6 +1264,95 @@ mod tests {
         let notice = term.refusal("y", after).unwrap();
         assert!(notice.contains("около двух секунд"));
         assert_eq!(term.refusal("y", after), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_pastes_return_to_the_draft_after_a_permission_answer() -> anyhow::Result<()> {
+        use naparnik_core::protocol::ApprovalKind;
+
+        let event = Event::ApprovalRequested {
+            request_id: 7,
+            call_id: Some("c1".into()),
+            kind: ApprovalKind::Tool,
+            summary: "edit example".into(),
+            risk: None,
+            reason: None,
+            preview: None,
+            agent: None,
+            reads_outside: Vec::new(),
+            always: None,
+        };
+        for lines in [&["one two"][..], &["y"], &["one\ntwo ", "y"]] {
+            refused_at(&event, lines, "y", Decision::Allow).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pasted_plan_choice_returns_after_a_different_choice() -> anyhow::Result<()> {
+        use naparnik_core::user_question::UserQuestion;
+
+        let event = Event::Question {
+            request_id: 7,
+            call_id: None,
+            question: UserQuestion::Plan { plan: "x".into() },
+        };
+        let decision = Decision::ApprovePlan {
+            mode: PermissionMode::Ask,
+        };
+        refused_at(&event, &["2"], "1", decision).await
+    }
+
+    async fn refused_at(
+        event: &Event,
+        pastes: &[&str],
+        key: &str,
+        decision: Decision,
+    ) -> anyhow::Result<()> {
+        use futures_util::FutureExt as _;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let tmp = tempfile::tempdir()?;
+        let mut repl = dialogue(&tmp.path().canonicalize()?).await?;
+        if matches!(event, Event::Question { .. }) {
+            repl.mode = PermissionMode::Plan;
+        }
+        let (tx, rx) = unbounded_channel();
+        let prompt = line::Prompt::default();
+        repl.term.lines = Lines::new(rx, true);
+        repl.term.lines.prompt = Some(prompt.clone());
+        let queue = repl.session.handle.queue.clone();
+        let (ops, sent) = unbounded_channel();
+        let engine = std::mem::replace(&mut repl.session.handle.ops, ops);
+        let mut answer = Box::pin(repl.answer_request(event));
+        assert!(answer.as_mut().now_or_never().is_none());
+        // A pasted choice would otherwise be old enough to allow the call.
+        tokio::time::sleep(ANSWER_DELAY + Duration::from_millis(100)).await;
+        for text in pastes {
+            tx.send(Ok(Submission {
+                text: (*text).to_owned(),
+                pasted: true,
+            }))?;
+            assert!(answer.as_mut().now_or_never().is_none());
+            assert!(sent.is_empty() && queue.snapshot().is_empty());
+        }
+        tx.send(Ok(key.into()))?;
+        drop(tx);
+        let expected = Op::Approval {
+            request_id: 7,
+            decision,
+        };
+        assert_eq!(answer.await?, Some(expected));
+        assert!(sent.is_empty() && queue.snapshot().is_empty());
+        // A completed output line redraws the actual editor below it.
+        let mut out = Vec::new();
+        prompt.write_output(&mut out, b"done\n")?;
+        assert!(out.ends_with(pastes.concat().replace('\n', "\r\n").as_bytes()));
+        repl.session.handle.ops = engine;
+        repl.session.close().await;
+        repl.retention.finish().await;
+        repl.watch.finish().await;
         Ok(())
     }
 
