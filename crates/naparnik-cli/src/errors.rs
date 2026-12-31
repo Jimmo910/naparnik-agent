@@ -224,6 +224,75 @@ mod tests {
         );
     }
 
+    fn check_429_hint(error_type: &str, advice: &str) {
+        let body = format!(r#"{{"error":"x","error_type":"{error_type}"}}"#);
+        let error = ApiError::from_http_body(429, body.as_bytes());
+        let shown = describe_api_error(&error);
+        assert!(shown.contains("HTTP 429"), "{shown}");
+        assert!(shown.ends_with(advice), "{shown}");
+        assert!(!shown.contains("подождите"), "{shown}");
+    }
+
+    #[test]
+    fn a_429_with_an_invalid_key_keeps_login_advice() {
+        check_429_hint("invalid_token", common::LOGIN_HINT);
+    }
+
+    #[test]
+    fn a_429_with_an_exhausted_budget_keeps_budget_advice() {
+        check_429_hint("budget_exceeded", common::BUDGET_EXCEEDED_HINT);
+    }
+
+    #[test]
+    fn a_429_without_an_active_tariff_keeps_tariff_advice() {
+        check_429_hint("no_active_tariff", common::NO_TARIFF_HINT);
+    }
+
+    #[test]
+    fn a_429_with_denied_access_keeps_access_advice() {
+        check_429_hint("access_denied", common::ACCESS_DENIED_HINT);
+    }
+
+    #[test]
+    fn a_file_budget_error_keeps_the_wait_only_in_the_record() {
+        let message = "Повторите загрузку файла \"form.pdf\" через 3 с.";
+        let error = ApiError::AttachmentMessage {
+            kind: ErrorKind::BudgetExceeded,
+            message: message.into(),
+            rate_limit: Some(RateLimit {
+                wait: Some(Duration::from_secs(3)),
+                filename: Some("form.pdf".into()),
+            }),
+        };
+        let event = Event::Error {
+            kind: error.kind(),
+            message: error.to_string(),
+            rate_limit: error.rate_limit(),
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"type": "error", "kind": "budget_exceeded", "message": message})
+        );
+        assert_eq!(
+            describe_api_error(&error),
+            format!("Файл \"form.pdf\". {}", common::BUDGET_EXCEEDED_HINT)
+        );
+    }
+
+    #[test]
+    fn a_file_error_and_its_hint_have_one_period_between_them() {
+        let message = "Не удалось отправить \"form.pdf\". Попробуйте снова.";
+        let error = ApiError::AttachmentMessage {
+            kind: ErrorKind::Server,
+            message: message.into(),
+            rate_limit: None,
+        };
+        assert_eq!(
+            describe_api_error(&error),
+            format!("{message} {}", common::SERVER_ERROR_HINT)
+        );
+    }
+
     /// Replaying a journal cannot restore a wait from the live response.
     #[test]
     fn an_event_of_a_rate_limit_names_no_number() {
