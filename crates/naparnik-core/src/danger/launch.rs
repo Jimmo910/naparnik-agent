@@ -14,6 +14,7 @@ mod native;
 mod wrappers;
 
 use bindings::Bindings;
+use wrappers::Launcher;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Redirect {
@@ -160,7 +161,7 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
     false
 }
 
-/// Also check a call immediately after a plain shell `set` without options.
+/// Also resolve positional parameters assigned by `set`.
 fn positional_call(
     words: &[Word],
     next: Option<&Command>,
@@ -198,22 +199,40 @@ fn command_options(args: &[Word]) -> bool {
 
 fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
     blocks::in_words(words, depth, bindings)
-        || assigned_launch(words, bindings)
+        || assigned_launch(words, depth, bindings)
         || (bindings.has_aliases() && invocation(words, depth, bindings, true))
         || invocation(words, depth, bindings, false)
 }
 
-/// PowerShell allows a space on just the left of the assignment operator.
-fn assigned_launch(words: &[Word], bindings: &Bindings<'_>) -> bool {
+/// Check the command on the right of a PowerShell assignment.
+fn assigned_launch(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
     let [variable, program, args @ ..] = words else {
         return false;
     };
-    variable.source.starts_with('$')
-        && program
-            .source
-            .strip_prefix('=')
-            .is_some_and(|name| !name.starts_with(['\'', '"']) && is_naparnik(&normalize(name)))
-        && program_approval(program, args, bindings)
+    if !variable.source.starts_with('$') {
+        return false;
+    }
+    let Some(value) = program.source.strip_prefix('=') else {
+        return false;
+    };
+    if value.starts_with(['\'', '"']) {
+        return false;
+    }
+    assignment_value(value, program, args, depth, bindings)
+}
+
+fn assignment_value(
+    value: &str,
+    program: &Word,
+    args: &[Word],
+    depth: usize,
+    bindings: &Bindings<'_>,
+) -> bool {
+    if is_naparnik(&normalize(value)) {
+        return program_approval(program, args, bindings);
+    }
+    let expanded = format!("{value} {}", spelling(args));
+    check(&expanded, depth + 1, bindings)
 }
 
 fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
@@ -242,11 +261,7 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             return program_approval(exe, args, bindings);
         }
         if let Some((_, value)) = exe.raw.strip_prefix('$').and_then(|s| s.split_once('=')) {
-            if is_naparnik(&normalize(value)) {
-                return program_approval(exe, args, bindings);
-            }
-            let expanded = format!("{value} {}", spelling(args));
-            return check(&expanded, depth + 1, bindings);
+            return assignment_value(value, exe, args, depth, bindings);
         }
         if raw.starts_with('{') && raw.contains(',') && in_arguments(raw) {
             return true;
@@ -271,8 +286,9 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             "find" => return find_commands(args, depth, bindings),
             _ if SHELLS.contains(&name.as_str()) => return shell(args, depth, bindings),
             _ => match wrappers::launcher(name, args) {
-                Some(rest) => rest,
-                _ => {
+                Launcher::Program(rest) => rest,
+                Launcher::Uncertain(rest) => return launch_args(rest, bindings),
+                Launcher::Other => {
                     return wrappers::script(name, args, depth, bindings)
                         .unwrap_or_else(|| wrappers::argument_launch(name, args, bindings));
                 }

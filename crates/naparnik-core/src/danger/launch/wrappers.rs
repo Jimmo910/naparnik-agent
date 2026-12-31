@@ -1,5 +1,6 @@
 //! Locate command operands and inline scripts.
 
+mod options;
 mod recording;
 
 use super::{
@@ -104,31 +105,19 @@ pub(super) fn environment(args: &[Word]) -> Result<&[Word], String> {
 
 /// Only skip options whose arity is known, including short clusters.
 fn operands<'a>(
-    mut args: &'a [Word],
+    args: &'a [Word],
     switches: &str,
     values: &str,
     long: &[&str],
 ) -> Option<&'a [Word]> {
-    while let Some((option, rest)) = args.split_first() {
-        let flag = option.text.as_str();
-        if flag == "--" {
-            return Some(rest);
-        }
-        let Some(short) = flag.strip_prefix('-') else {
-            break;
-        };
-        let separate = if short.starts_with('-') {
-            let key = flag.split('=').next()?;
-            if !long.contains(&key) {
-                return None;
-            }
-            key == flag
-        } else {
-            separate_value(short, switches, values)?
-        };
-        args = rest.get(usize::from(separate)..)?;
+    options::Options {
+        switches,
+        values,
+        long_switches: &[],
+        long_values: long,
     }
-    Some(args)
+    .operands(args)
+    .ok()
 }
 
 fn separate_value(short: &str, switches: &str, values: &str) -> Option<bool> {
@@ -144,15 +133,31 @@ fn separate_value(short: &str, switches: &str, values: &str) -> Option<bool> {
     Some(false)
 }
 
-/// Locate the program operand without changing which process receives stdin.
-pub(super) fn launcher<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
-    match name {
-        "strace" | "unshare" | "winpty" => operands(args, "", "", &[]),
-        "chroot" => operands(args, "", "", &[])?.get(1..),
-        "runuser" if matches!(args.first()?.text.as_str(), "-u" | "--user") => {
-            operands(args, "", "u", &["--user"])
-        }
-        _ => command(name, args),
+pub(super) enum Launcher<'a> {
+    Program(&'a [Word]),
+    Uncertain(&'a [Word]),
+    Other,
+}
+
+fn user_option(word: &Word) -> bool {
+    let flag = word.text.as_str();
+    flag == "--user" || flag.starts_with("--user=") || flag.starts_with("-u")
+}
+
+/// Locate the program operand for the launch check.
+pub(super) fn launcher<'a>(name: &str, args: &'a [Word]) -> Launcher<'a> {
+    let options = match name {
+        "strace" => options::STRACE,
+        "unshare" => options::UNSHARE,
+        "winpty" => options::WINPTY,
+        "chroot" => options::CHROOT,
+        "runuser" if args.first().is_some_and(user_option) => options::RUNUSER,
+        _ => return command(name, args).map_or(Launcher::Other, Launcher::Program),
+    };
+    match options.operands(args) {
+        Ok(rest) if name == "chroot" => Launcher::Program(after(rest, 1)),
+        Ok(rest) => Launcher::Program(rest),
+        Err(rest) => Launcher::Uncertain(rest),
     }
 }
 
