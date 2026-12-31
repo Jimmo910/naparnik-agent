@@ -151,6 +151,14 @@ const DOCUMENTS: &[&str] = &[
 ];
 
 const LAUNCHERS: &[&str] = &[
+    "strace naparnik",
+    "unshare naparnik",
+    "chroot dir naparnik",
+    "runuser -u demo naparnik",
+    "winpty naparnik",
+    "runuser --user demo -- strace -- bin/naparnik exec q",
+    "N=naparnik; unshare -- $N acp",
+    "cp naparnik strace; ./strace acp",
     "sudo -Eu demo naparnik exec q",
     "sudo -nu demo naparnik exec q",
     "sudo -Hu demo naparnik exec q",
@@ -208,6 +216,14 @@ const LAUNCHERS: &[&str] = &[
 ];
 
 const SCOPES: &[&str] = &[
+    "env N=naparnik sh -c '$N acp'",
+    "env -i CMD='naparnik exec q' bash -c '$CMD'",
+    "N=naparnik; env N=echo sh -c \"$N acp\"",
+    "$r =naparnik acp",
+    "$result =bin/naparnik.exe exec q",
+    "set naparnik acp; \"$@\"",
+    "set bin/naparnik; \"$1\" acp",
+    "set -- naparnik; set echo; \"$1\" acp",
     "N=naparnik; sh -c \"$N exec q\"",
     "N=naparnik; eval \"$N exec q\"",
     "N=naparnik; (cd x && $N acp)",
@@ -263,6 +279,7 @@ const SCRIPTS: &[&str] = &[
     "tmux new -ds job 'naparnik exec q'",
     "cargo run --bin=naparnik",
     "cargo run --package=naparnik-cli",
+    "cargo run -pnaparnik-cli -- exec q",
     "cargo r --bin naparnik",
     "cargo +nightly run -p naparnik-cli",
     "cargo -q run --bin naparnik",
@@ -749,6 +766,11 @@ const PROGRAM_ARGUMENTS: &[&str] = &[
 ];
 
 const ARGUMENTS: &[&str] = &[
+    "strace grep naparnik file",
+    "unshare ls naparnik",
+    "chroot naparnik ls",
+    "runuser -u naparnik -- echo ok",
+    "winpty echo naparnik",
     "cd ~/naparnik && cargo build",
     "grep -rn naparnik .",
     "ls -la ~/naparnik",
@@ -785,6 +807,11 @@ const ARGUMENTS: &[&str] = &[
 ];
 
 const VALUES: &[&str] = &[
+    "env N=naparnik sh -c 'echo $N'",
+    "env N=naparnik echo ok; $N acp",
+    "$r ='naparnik'",
+    "set naparnik; echo \"$1\"",
+    "cargo run -- -pnaparnik-cli",
     "N=echo; (N=naparnik); $N text",
     "$app = 'naparnik'; Write-Output $app",
     "$app = 'naparnik'; echo $app",
@@ -1116,15 +1143,9 @@ fn command_strings_and_script_input_require_approval() {
 }
 
 const OTHER_FORMS: &[&str] = &[
-    "set naparnik acp; \"$@\"",
     "systemd-run --user ls ~/naparnik",
-    "strace naparnik",
-    "unshare naparnik",
-    "chroot dir naparnik",
-    "runuser -u demo naparnik",
     "busybox naparnik",
     "awk 'BEGIN{system(\"naparnik\")}'",
-    "winpty naparnik",
 ];
 
 #[test]
