@@ -37,7 +37,15 @@ mod submodules;
 pub(super) mod support;
 
 const PARENT: &str = "PARENT-INPUT";
+/// How long a test waits for the engine.
 const WAIT: Duration = Duration::from_secs(20);
+/// How long a code-agent test waits for the engine. Its work is real Git: making a copy, saving a
+/// patch and removing the copy are a dozen processes, and every test of the process takes the one
+/// `worktree::REGISTRATIONS` lock, so a test waits while another test's Git runs. One Git call of
+/// the program may take up to 120 s of its own (`naparnik_tools::worktree::git`), and a silence
+/// between two events of a code agent covers several of them, so [`WAIT`] is not enough for it on a
+/// loaded Windows runner.
+const GIT_WAIT: Duration = Duration::from_secs(120);
 
 #[test]
 fn a_copy_refusal_shows_the_included_file_and_the_checked_path() {
@@ -471,9 +479,15 @@ impl Session {
     }
 
     async fn until(&mut self, pred: impl Fn(&Event) -> bool) -> Vec<Event> {
+        self.until_within(WAIT, pred).await
+    }
+
+    /// [`until`](Self::until) with a wait of its own: a code agent's work is real Git, so its tests
+    /// wait up to [`GIT_WAIT`].
+    async fn until_within(&mut self, wait: Duration, pred: impl Fn(&Event) -> bool) -> Vec<Event> {
         let mut events = Vec::new();
         loop {
-            let next = tokio::time::timeout(WAIT, self.engine.events.recv()).await;
+            let next = tokio::time::timeout(wait, self.engine.events.recv()).await;
             let event = next
                 .unwrap_or_else(|_| panic!("no event in time after {events:?}"))
                 .expect("the engine stopped");
@@ -486,13 +500,7 @@ impl Session {
     }
 
     async fn turn(&mut self) -> Vec<Event> {
-        self.until(|e| {
-            matches!(
-                e,
-                Event::TurnCompleted { .. } | Event::TurnInterrupted | Event::Error { .. }
-            )
-        })
-        .await
+        self.until(turn_ended).await
     }
 
     /// The next question, answered with `decision`.
@@ -553,6 +561,14 @@ struct Asked {
 
 fn no() -> Decision {
     Decision::Deny { comment: None }
+}
+
+/// Whether `event` ends a turn.
+fn turn_ended(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::TurnCompleted { .. } | Event::TurnInterrupted | Event::Error { .. }
+    )
 }
 
 fn questions(events: &[Event]) -> usize {

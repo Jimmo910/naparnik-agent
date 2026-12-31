@@ -52,7 +52,7 @@ async fn finish_during_the_budget_request_keeps_the_answer_and_the_full_patch() 
         .await
         .unwrap();
     session.op(Op::FinishAgents);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
     let progress = progress_of(&events, "c1");
     assert!(progress.iter().any(|line| line == text::FINISHING));
@@ -86,7 +86,7 @@ async fn a_blank_answer_leaves_a_partial_patch_only_after_an_early_finish() {
                 .unwrap();
             session.op(Op::FinishAgents);
         }
-        let events = session.turn().await;
+        let events = session.turn_git().await;
         let result = result(&session);
         let text = text_of(&result);
         assert_eq!(result.status, ToolStatus::Ok);
@@ -386,7 +386,7 @@ async fn an_interrupted_apply_reports_success_and_replaces_the_record() {
     let before = fs::read(&original).unwrap();
     drop(hold);
     session
-        .until(|e| {
+        .until_git(|e| {
             matches!(e, Event::Notice { message }
                 if message.contains("патч agent-1 применён") && message.contains("src/a.rs, new"))
         })

@@ -32,9 +32,13 @@ pub fn new_session_id() -> String {
 
 /// A new session id for `time`.
 pub fn new_session_id_at(time: SystemTime) -> String {
+    id_at(time, random_u64())
+}
+
+/// The id of a session started at `time`: six random characters, five bits of `bits` each.
+fn id_at(time: SystemTime, mut bits: u64) -> String {
     let mut id = format_compact(time);
     id.push('-');
-    let mut bits = random_u64();
     for _ in 0..SUFFIX_LEN {
         // `bits & 31` < 32 = ALPHABET.len().
         id.push(char::from(
@@ -48,6 +52,10 @@ pub fn new_session_id_at(time: SystemTime) -> String {
 /// 64 unpredictable-enough bits: a randomly keyed std hasher over the clock, the process id and
 /// a per-process counter (ids of one second only need not to collide, not to be secret).
 fn random_u64() -> u64 {
+    #[cfg(test)]
+    if let Some(source) = SOURCE.with(std::cell::Cell::get) {
+        return source();
+    }
     let mut hasher = RandomState::new().build_hasher();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -56,6 +64,14 @@ fn random_u64() -> u64 {
     hasher.write_u32(std::process::id());
     hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
     hasher.finish()
+}
+
+// The bits a test gives instead of the hasher of `random_u64`: six characters are thirty bits, and
+// a thousand draws from them collide once in a few thousand runs, which would say nothing about the
+// program.
+#[cfg(test)]
+thread_local! {
+    static SOURCE: std::cell::Cell<Option<fn() -> u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `id` has the form of a session id (so it can be used as a file name safely).
@@ -115,14 +131,47 @@ mod tests {
         assert!(is_session_id(&new_session_id()));
     }
 
+    #[must_use]
+    struct SourceGuard(Option<fn() -> u64>);
+
+    impl Drop for SourceGuard {
+        fn drop(&mut self) {
+            SOURCE.set(self.0);
+        }
+    }
+
+    /// Makes [`random_u64`] use `source` on this thread until the guard is dropped.
+    fn take_bits_from(source: fn() -> u64) -> SourceGuard {
+        SourceGuard(SOURCE.replace(Some(source)))
+    }
+
+    /// The bits of [`ids_are_unique_and_sort_by_time`]: a counter, so that every draw differs.
+    fn counting() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     #[test]
     fn ids_are_unique_and_sort_by_time() {
         let t = UNIX_EPOCH + Duration::from_secs(1_797_589_230);
+        // Six characters are the low thirty bits of the random value, so a thousand draws of a
+        // hash from them collide once in a few thousand runs. The bits are a counter here, and
+        // they come the way the program gets them, through `new_session_id_at`.
+        let source = take_bits_from(counting);
         let ids: HashSet<String> = (0..1000).map(|_| new_session_id_at(t)).collect();
         assert_eq!(ids.len(), 1000);
         let earlier = new_session_id_at(t - Duration::from_secs(1));
         let later = new_session_id_at(t + Duration::from_secs(1));
         assert!(ids.iter().all(|id| earlier < *id && *id < later));
+        drop(source);
+        assert!(SOURCE.get().is_none());
+
+        // Zero and the 30 single-bit inputs (bits 0 through 29) give distinct ids.
+        // Bit 30 alone gives the same id as zero.
+        let mut bits: HashSet<String> = (0..30_u32).map(|bit| id_at(t, 1_u64 << bit)).collect();
+        bits.insert(id_at(t, 0));
+        assert_eq!(bits.len(), 31);
+        assert_eq!(id_at(t, 0), id_at(t, 1 << 30));
     }
 
     #[test]

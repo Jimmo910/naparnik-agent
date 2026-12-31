@@ -104,7 +104,7 @@ async fn a_copy_without_a_sandbox_goes_at_once() {
         ..Options::default()
     };
     let mut session = Session::start_in(repository(), fake, &options);
-    session.turn().await;
+    session.turn_git().await;
     let result = result(&session);
     assert_eq!(result.status, ToolStatus::Error);
     assert!(text_of(&result).contains("panicked"), "{result:?}");
@@ -120,7 +120,7 @@ async fn failure_to_mark_a_saved_copy_keeps_it_and_explains_why() {
     let (mut session, gate, copy) = paused_after_write().await;
     std::fs::create_dir(copy.with_extension("ready")).unwrap();
     gate.add_permits(1);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let project = session.root().display().to_string();
     let path = copy.display().to_string();
     assert!(
@@ -146,7 +146,7 @@ async fn a_stopped_agent_reports_the_project_when_the_patch_fails() {
     git(&session.root(), &["config", "filter.mark.clean", "cat"]);
     session.op(Op::Interrupt);
     let events = session
-        .until(|event| {
+        .until_git(|event| {
             matches!(event,
                 Event::Warning { message } if message.contains("патч не сохранён")
             )
@@ -168,7 +168,7 @@ async fn a_missing_project_is_reported_to_the_user_and_model() {
     let project = session.root();
     std::fs::rename(&project, session.tmp.path().join("moved")).unwrap();
     gate.add_permits(1);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let result = result(&session);
     let model = text_of(&result);
     let path = project.display().to_string();

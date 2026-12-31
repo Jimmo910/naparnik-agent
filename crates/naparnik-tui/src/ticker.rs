@@ -100,16 +100,31 @@ mod tests {
         });
     }
 
+    /// A reader that was away gets one tick: the latest of those that waited for it.
     #[tokio::test]
     async fn a_late_reader_gets_the_latest_tick_once() {
-        let mut ticker = Ticker::start(Duration::from_millis(5), Instant::now).unwrap();
-        let first = ticker.next().await.unwrap();
-        std::thread::sleep(Duration::from_millis(60));
-        let late = ticker.next().await.unwrap();
-        assert!(late.duration_since(first) >= Duration::from_millis(40));
-        // The ticks that waited were taken at once: the next one is a fresh one.
-        let next = ticker.next().await.unwrap();
-        assert!(next > late);
-        assert!(ticker.rx.is_empty() || ticker.rx.len() <= 1);
+        // The ticks come from here, not from a thread: a test that waits for a thread to send them
+        // waits for the scheduler as well, and the thread that sends them in the program is
+        // checked by `ticks_go_on_while_a_task_blocks_the_runtime_worker`.
+        let (tx, rx) = unbounded_channel();
+        let mut ticker = Ticker { rx };
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        // The ticks that came while the loop was busy wait for it.
+        for millis in [0, 5, 10, 15, 20] {
+            tx.send(at(millis)).unwrap();
+        }
+        // One tick, and it is the latest of them, not the first that waited.
+        assert_eq!(ticker.next().await, Some(at(20)));
+        assert!(
+            ticker.rx.is_empty(),
+            "the ticks that waited are still there"
+        );
+        // A tick that comes later is delivered once, and nothing waits behind it.
+        tx.send(at(25)).unwrap();
+        assert_eq!(ticker.next().await, Some(at(25)));
+        assert!(ticker.rx.is_empty());
+        let again = tokio::time::timeout(Duration::from_millis(50), ticker.next()).await;
+        assert!(again.is_err(), "the tick came twice");
     }
 }
