@@ -887,4 +887,24 @@ mod tests {
             Duration::from_secs(30)
         );
     }
+
+    /// `Retry-After` in seconds is read as it is; a missing header, a negative, a fractional, a
+    /// date and an overflowing value are not a number of seconds this client can use.
+    #[test]
+    fn retry_after_reads_only_whole_seconds() {
+        let read = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+            retry_after(&headers)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), None);
+        assert_eq!(read("300"), Some(Duration::from_secs(300)));
+        assert_eq!(read(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(read("0"), Some(Duration::ZERO));
+        assert_eq!(read("-5"), None);
+        assert_eq!(read("abc"), None);
+        assert_eq!(read("1.5"), None);
+        assert_eq!(read("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(read("18446744073709551616"), None);
+    }
 }

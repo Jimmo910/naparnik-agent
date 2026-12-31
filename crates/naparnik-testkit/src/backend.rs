@@ -361,24 +361,26 @@ impl ScriptedBackend {
             None => format!("unexpected call {described}: no more calls were expected"),
         };
         state.failures.push(failure.clone());
-        Err(ApiError::Http {
-            status: 500,
-            error_type: Some("scripted_mismatch".to_owned()),
-            message: failure,
-        })
+        Err(scripted_mismatch(failure))
     }
 
     fn mismatch(expected: &Expected, kind: Kind) -> ApiError {
         // `take` only returns an expectation of the call's kind.
-        ApiError::Http {
-            status: 500,
-            error_type: Some("scripted_mismatch".to_owned()),
-            message: format!(
-                "internal: {} expectation for a {} call",
-                expected.kind().name(),
-                kind.name()
-            ),
-        }
+        scripted_mismatch(format!(
+            "internal: {} expectation for a {} call",
+            expected.kind().name(),
+            kind.name()
+        ))
+    }
+}
+
+/// The failure of a script that does not match the call.
+fn scripted_mismatch(message: String) -> ApiError {
+    ApiError::Http {
+        status: 500,
+        error_type: Some("scripted_mismatch".to_owned()),
+        message,
+        retry_after: None,
     }
 }
 
@@ -709,6 +711,7 @@ mod tests {
             status: 409,
             error_type: Some("conflict".into()),
             message: "busy".into(),
+            retry_after: None,
         };
         backend
             .expect_create_err(ApiError::Network {

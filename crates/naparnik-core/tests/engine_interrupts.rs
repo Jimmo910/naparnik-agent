@@ -313,6 +313,7 @@ fn busy(status: u16) -> ApiError {
         status,
         error_type: None,
         message: "busy".into(),
+        retry_after: None,
     }
 }
 
@@ -380,6 +381,7 @@ async fn account_refusals_keep_the_edit_without_suggesting_a_new_conversation() 
             status,
             error_type: kind.map(str::to_owned),
             message: "refused".into(),
+            retry_after: None,
         });
         h.input("дальше");
         let events = h.turn().await;
@@ -483,6 +485,7 @@ async fn validation_after_a_deadline_distinguishes_finished_and_interrupted_call
             status: 422,
             error_type: Some("validation".into()),
             message: "invalid result".into(),
+            retry_after: None,
         })
         .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
     h.input("дальше");
@@ -513,11 +516,13 @@ async fn a_closing_rejected_after_a_timeout_does_not_block_new_input() {
             status: 409,
             error_type: Some("conflict".into()),
             message: "busy".into(),
+            retry_after: None,
         })
         .expect_send_err(ApiError::Http {
             status: 400,
             error_type: None,
             message: "already closed".into(),
+            retry_after: None,
         })
         .expect_send(SseBuilder::answer("u2", "a2", "Ок."));
     let mut h = interrupt_command(script, RETRY_WARNING).await;
@@ -544,6 +549,7 @@ async fn a_stalled_retry_before_new_input_still_has_a_deadline() {
         status: 409,
         error_type: Some("conflict".into()),
         message: "busy".into(),
+        retry_after: None,
     };
     script
         .expect_send_err(conflict.clone())

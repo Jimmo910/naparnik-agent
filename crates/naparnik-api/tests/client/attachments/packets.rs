@@ -270,6 +270,6 @@ fn incomplete_validation_json_does_not_fall_back_to_raw_text() {
 fn detail_can_also_be_a_string_without_an_error_code() {
     let err = ApiError::from_http_body(405, br#"{"detail":"cannot remove"}"#);
     assert!(
-        matches!(err, ApiError::Http { status: 405, error_type: None, message } if message == "cannot remove")
+        matches!(err, ApiError::Http { status: 405, error_type: None, message, .. } if message == "cannot remove")
     );
 }

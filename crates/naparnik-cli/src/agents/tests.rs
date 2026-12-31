@@ -71,6 +71,8 @@ enum Reply {
     HangAfter(Vec<StreamEvent>),
     Hang,
     Fail,
+    /// Fail the stream with a 429 that asks for a long wait (`Retry-After: 300`).
+    RateLimited,
 }
 
 fn say(text: &str) -> Reply {
@@ -163,6 +165,17 @@ fn http(status: u16) -> ApiError {
         status,
         error_type: None,
         message: "scripted failure".into(),
+        retry_after: None,
+    }
+}
+
+/// A rate-limited answer that asks for a long wait: the wait is data, the message is the server's.
+fn limited() -> ApiError {
+    ApiError::Http {
+        status: 429,
+        error_type: Some("rate_limit_exceeded".into()),
+        message: "Too many requests".into(),
+        retry_after: Some(Duration::from_secs(300)),
     }
 }
 
@@ -272,6 +285,7 @@ impl Backend for Fake {
                 }
                 Reply::Hang | Reply::HangAfter(_) => std::future::pending().await,
                 Reply::Fail => return Err(http(500)),
+                Reply::RateLimited => return Err(limited()),
             };
             drop(open);
             Ok(event)
@@ -896,6 +910,22 @@ async fn an_interrupt_during_slow_creation_warns_about_the_agent_conversation() 
     let events = session.until(warned).await;
     assert!(events.contains(&Event::TurnInterrupted), "{events:?}");
     session.cleaned_up(&[]).await;
+}
+
+#[tokio::test]
+async fn a_rate_limited_agent_gives_the_model_the_server_words_only() {
+    let mut session = Session::start(one_agent(vec![Reply::RateLimited]), &Options::default());
+    let events = session.turn().await;
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Error { .. })),
+        "{events:?}"
+    );
+    let failed = result(&session);
+    assert_eq!(failed.status, ToolStatus::Error);
+    let text = text_of(&failed);
+    assert!(text.contains("Too many requests"), "{text}");
+    assert!(!text.contains("запросы реже"), "{text}");
+    assert!(!text.contains("5 минут"), "{text}");
 }
 
 #[tokio::test]

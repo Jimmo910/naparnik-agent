@@ -15,7 +15,7 @@ mod error;
 mod key;
 mod packet;
 mod sse;
-pub mod text;
+mod text;
 mod types;
 
 pub use assembler::{

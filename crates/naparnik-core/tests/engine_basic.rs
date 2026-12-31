@@ -419,6 +419,7 @@ async fn conflict_409_is_retried_once_after_two_seconds() {
             status: 409,
             error_type: Some("conflict".into()),
             message: "генерация уже идёт".into(),
+            retry_after: None,
         })
         .expect_send(SseBuilder::answer("u1", "a1", "Ок."))
         .always_budget(Ok(budget()));
@@ -452,6 +453,7 @@ async fn conflict_409_twice_is_an_error() {
         status: 409,
         error_type: Some("conflict".into()),
         message: "генерация уже идёт".into(),
+        retry_after: None,
     };
     let script = ScriptedBackend::new();
     script

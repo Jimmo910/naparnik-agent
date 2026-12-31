@@ -1,7 +1,11 @@
 //! User-facing strings of the `naparnik` binary (Russian). Kept in one place so they can be
 //! localised later.
 
+mod rate_limit;
+
 use naparnik_core::display::AsWritten;
+
+pub(crate) use rate_limit::plural;
 
 pub const ABOUT: &str = "Naparnik Agent - агент в терминале";
 pub const ARG_BASE_URL: &str = "Адрес сервера API (также NAPARNIK_BASE_URL)";

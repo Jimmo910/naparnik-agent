@@ -147,7 +147,7 @@ impl State {
             Ok(file) => Ok(file),
             Err(error) => {
                 let reason = if error.error.status() == Some(429) {
-                    text::rate_limit(name, error.retry_after.unwrap_or(POLL).as_secs())
+                    text::rate_limit(name, error.error.retry_after())
                 } else {
                     text::refused(name, &error.error)
                 };

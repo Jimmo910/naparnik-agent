@@ -819,6 +819,7 @@ async fn unauthorized_is_not_retried() {
             status: 401,
             error_type: Some("invalid_token".into()),
             message: "Invalid token".into()
+            retry_after: None,
         }
     );
     assert_eq!(err.kind(), ErrorKind::Unauthorized);
@@ -865,6 +866,7 @@ async fn plain_text_http_error_has_a_redacted_summary() {
             status: 502,
             error_type: None,
             message: format!("{prefix}*** t…"),
+            retry_after: None,
         }
     );
     assert!(sleeps.lock().unwrap().is_empty());
@@ -943,10 +945,11 @@ async fn rate_limit_gives_up_after_three_attempts_and_honours_retry_after() {
     let server = MockServer::start();
     let limited =
         || MockResponse::api_error(429, "rate_limit_exceeded", json!("Too many requests"));
-    for _ in 0..3 {
+    // The last answer asks for a longer wait than the pauses of the first two.
+    for wait in ["5", "5", "300"] {
         server.expect_request(
             Expectation::post(&path(&format!("/conversations/{C}/messages")))
-                .respond(limited().header("Retry-After", "5")),
+                .respond(limited().header("Retry-After", wait)),
         );
     }
     let (client, sleeps) = client(&server);
@@ -956,6 +959,13 @@ async fn rate_limit_gives_up_after_three_attempts_and_honours_retry_after() {
         .err()
         .unwrap();
     assert_eq!(err.kind(), ErrorKind::RateLimited);
+    // The wait of the last answer is data for the caller's own text, never part of the message:
+    // events, journals and `exec --json` carry the message as it is.
+    assert_eq!(err.retry_after(), Some(Duration::from_secs(300)));
+    assert_eq!(
+        err.to_string(),
+        "ошибка сервера (HTTP 429, rate_limit_exceeded): Too many requests"
+    );
     assert_eq!(
         *sleeps.lock().unwrap(),
         [Duration::from_secs(5), Duration::from_secs(5)]

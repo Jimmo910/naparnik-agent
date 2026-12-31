@@ -21,6 +21,7 @@ fn gone() -> ApiError {
         status: 404,
         error_type: Some("resource_not_found".into()),
         message: "Conversation not found".into(),
+        retry_after: None,
     }
 }
 

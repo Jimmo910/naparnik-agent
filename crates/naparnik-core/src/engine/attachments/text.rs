@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use naparnik_api::{ApiError, AttachmentErrorCode};
 
 use crate::protocol::AttachmentMeta;
@@ -58,8 +60,16 @@ pub(super) fn inaccessible(name: &str) -> String {
     )
 }
 
-pub(super) fn rate_limit(name: &str, seconds: u64) -> String {
-    format!("Слишком много загрузок. Повторите загрузку файла \"{name}\" через {seconds} с.")
+/// The server refused the file as too frequent. `wait` is its `Retry-After` when that is a wait a
+/// person can be told about ([`ApiError::retry_after`]); otherwise the text names no number.
+pub(super) fn rate_limit(name: &str, wait: Option<Duration>) -> String {
+    match wait {
+        Some(wait) => format!(
+            "Слишком много загрузок. Повторите загрузку файла \"{name}\" через {} с.",
+            wait.as_secs()
+        ),
+        None => format!("Слишком много загрузок. Повторите загрузку файла \"{name}\" позже."),
+    }
 }
 
 pub(super) fn refused(name: &str, error: &ApiError) -> String {
@@ -73,7 +83,7 @@ pub(super) fn refused(name: &str, error: &ApiError) -> String {
         (Some(AttachmentErrorCode::ProcessingFailed), _) => failed(name),
         (Some(AttachmentErrorCode::TooManyAttachments), _) => COUNT.to_owned(),
         (_, Some(403 | 404)) => inaccessible(name),
-        (_, Some(429)) => format!("Слишком много загрузок. Попробуйте загрузить \"{name}\" позже."),
+        (_, Some(429)) => rate_limit(name, error.retry_after()),
         _ => format!("Не удалось отправить \"{name}\". Попробуйте снова."),
     }
 }

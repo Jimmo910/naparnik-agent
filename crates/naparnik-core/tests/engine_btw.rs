@@ -117,6 +117,7 @@ async fn a_failed_or_interrupted_question_changes_nothing() {
             status: 500,
             error_type: None,
             message: "сбой".into(),
+            retry_after: None,
         })
         .expect_send(ScriptedStream::sse(begun()).cut_after(2))
         .expect_send(ScriptedStream::sse(begun()).hang())

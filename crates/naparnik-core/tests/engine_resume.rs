@@ -246,6 +246,7 @@ async fn a_deleted_conversation_is_a_typed_resume_failure_and_a_new_one_starts()
             status: 404,
             error_type: Some("resource_not_found".into()),
             message: "Conversation not found".into(),
+            retry_after: None,
         }))
         .expect_create("conv-1")
         .expect_send(SseBuilder::answer("u1", "a1", "Привет."))
@@ -290,6 +291,7 @@ async fn refused_resume(path: &Path) -> Harness {
         status: 403,
         error_type: Some("access_denied".into()),
         message: "Unavailable".into(),
+        retry_after: None,
     }));
     let journal = read_journal(path).unwrap();
     let mut config = resumed_config(ResumeState::from_journal(&journal).unwrap());
@@ -410,6 +412,7 @@ async fn restored_calls_survive_a_conflict_and_close_on_validation_failure() {
         status: 409,
         error_type: Some("conflict".into()),
         message: "busy".into(),
+        retry_after: None,
     };
     script
         .expect_get_conversation(Ok(()))
@@ -419,6 +422,7 @@ async fn restored_calls_survive_a_conflict_and_close_on_validation_failure() {
             status: 422,
             error_type: Some("validation".into()),
             message: "tool_call_id: no such pending call".into(),
+            retry_after: None,
         })
         .expect_send(answer_under("a7", "u8", "a8"))
         .always_budget(Ok(budget()));
@@ -488,11 +492,13 @@ async fn a_4xx_to_closing_calls_of_this_process_does_not_block_the_question() {
             status: 422,
             error_type: Some("validation".into()),
             message: "bad".into(),
+            retry_after: None,
         })
         .expect_send_err(ApiError::Http {
             status: 422,
             error_type: Some("validation".into()),
             message: "bad".into(),
+            retry_after: None,
         })
         .expect_send(answer_under("a8", "u9", "a9"))
         .always_budget(Ok(budget()));

@@ -34,6 +34,7 @@ fn server_error() -> ApiError {
         status: 500,
         error_type: Some("internal".into()),
         message: "сбой сервера".into(),
+        retry_after: None,
     }
 }
 
@@ -128,6 +129,7 @@ async fn refused_results_are_named_in_the_question_until_it_gets_through() {
             status: 400,
             error_type: None,
             message: "invalid result".into(),
+            retry_after: None,
         })
         .expect_send_err(server_error())
         .expect_send(answer_under("u2", "a1", "a2"))

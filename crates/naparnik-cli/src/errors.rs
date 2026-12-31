@@ -1,11 +1,15 @@
 //! Exit codes and turning errors into messages for the user.
 
-use naparnik_api::{ApiError, ErrorKind, text as api_text};
+use std::time::Duration;
+
+use naparnik_api::{ApiError, ErrorKind};
 use naparnik_core::config::SystemEnv;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
 
-use crate::{proxy, text};
+mod text;
+
+use crate::{proxy, text as common};
 
 /// The turn finished.
 pub const EXIT_OK: u8 = 0;
@@ -40,14 +44,20 @@ pub fn render(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-/// An API error with what to do about it.
+/// An API error with what to do about it. The wait the server asked for (HTTP 429) is part of the
+/// advice here: only this call has the error's own data, the event paths carry the text alone.
 pub fn describe_api_error(e: &ApiError) -> String {
-    display_message(&describe_error(e.kind(), &e.to_string()))
+    display_message(&describe(e.kind(), &e.to_string(), e.retry_after(), None))
 }
 
 pub fn describe_api_error_at(e: &ApiError, server: &str) -> String {
     let hint = proxy::advice(&SystemEnv, Some(server));
-    display_message(&describe_with_hint(e.kind(), &e.to_string(), Some(&hint)))
+    display_message(&describe(
+        e.kind(),
+        &e.to_string(),
+        e.retry_after(),
+        Some(&hint),
+    ))
 }
 
 /// An error of `kind` with the text `e` and what to do about it (also for the engine's
@@ -57,22 +67,28 @@ pub fn describe_error(kind: ErrorKind, e: &str) -> String {
 }
 
 pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> String {
+    describe(kind, e, None, hint)
+}
+
+/// The advice of `kind` for the text `e`; `wait` is the server's `Retry-After` when the caller has
+/// it (see [`ApiError::retry_after`]), otherwise the advice names no number.
+fn describe(kind: ErrorKind, e: &str, wait: Option<Duration>, hint: Option<&str>) -> String {
     match kind {
-        ErrorKind::Unauthorized => format!("{} ({e}). {}", text::KEY_REJECTED, text::LOGIN_HINT),
-        ErrorKind::BudgetExceeded => format!("{e}. {}", text::BUDGET_EXCEEDED_HINT),
-        ErrorKind::NoActiveTariff => format!("{} ({e}). {}", text::NO_TARIFF, text::NO_TARIFF_HINT),
-        ErrorKind::AccessDenied => format!("{e}. {}", text::ACCESS_DENIED_HINT),
-        // An HTTP 429 already names the wait the server asked for (see
-        // `naparnik_api::text::rate_limited`); an error of another origin gets the advice
-        // without a number.
-        ErrorKind::RateLimited if e.contains(api_text::RATE_LIMITED) => e.to_owned(),
-        ErrorKind::RateLimited => format!("{e}. {}", api_text::rate_limited(None)),
-        ErrorKind::Server => format!("{e}. {}", text::SERVER_ERROR_HINT),
-        ErrorKind::NotFound => format!("{} ({e})", text::NOT_FOUND_HINT),
-        ErrorKind::Conflict => format!("{} ({e})", text::CONFLICT_HINT),
+        ErrorKind::Unauthorized => {
+            format!("{} ({e}). {}", common::KEY_REJECTED, common::LOGIN_HINT)
+        }
+        ErrorKind::BudgetExceeded => format!("{e}. {}", common::BUDGET_EXCEEDED_HINT),
+        ErrorKind::NoActiveTariff => {
+            format!("{} ({e}). {}", common::NO_TARIFF, common::NO_TARIFF_HINT)
+        }
+        ErrorKind::AccessDenied => format!("{e}. {}", common::ACCESS_DENIED_HINT),
+        ErrorKind::RateLimited => format!("{e}. {}", text::rate_limited(wait)),
+        ErrorKind::Server => format!("{e}. {}", common::SERVER_ERROR_HINT),
+        ErrorKind::NotFound => format!("{} ({e})", common::NOT_FOUND_HINT),
+        ErrorKind::Conflict => format!("{} ({e})", common::CONFLICT_HINT),
         ErrorKind::Network | ErrorKind::Timeout => {
             let proxy = hint.map_or_else(|| proxy::advice(&SystemEnv, None), str::to_owned);
-            format!("{e}. {}. {proxy}", text::NETWORK_HINT)
+            format!("{e}. {}. {proxy}", common::NETWORK_HINT)
         }
         _ => e.to_owned(),
     }
@@ -177,25 +193,42 @@ mod tests {
         );
         let slow = shown(429, br#"{"error":"x","error_type":"rate_limit_exceeded"}"#);
         assert!(slow.contains("HTTP 429"), "{slow}");
-        assert!(slow.contains(&api_text::rate_limited(None)), "{slow}");
+        assert!(slow.contains(&text::rate_limited(None)), "{slow}");
         let server = shown(502, b"Bad Gateway");
         assert!(server.contains("HTTP 502"), "{server}");
-        assert!(server.contains(text::SERVER_ERROR_HINT), "{server}");
+        assert!(server.contains(common::SERVER_ERROR_HINT), "{server}");
     }
 
-    /// The wait the server asked for (`Retry-After`, 300 s in a live answer) is shown in words,
-    /// and the advice appears once: it comes with the error text, not as a second hint.
+    /// The wait the server asked for (`Retry-After`, 300 s in a live answer) is data on the error:
+    /// the advice names it, and the error's own text stays the server's words.
     #[test]
-    fn the_wait_the_server_asked_for_is_shown_once() {
-        let advice = api_text::rate_limited(Some(Duration::from_secs(300)));
+    fn the_wait_the_server_asked_for_is_named_in_the_advice() {
         let e = ApiError::Http {
             status: 429,
             error_type: Some("rate_limit_exceeded".into()),
-            message: format!("Too many requests. {advice}"),
+            message: "Too many requests".into(),
+            retry_after: Some(Duration::from_secs(300)),
         };
         let shown = describe_api_error(&e);
         assert!(shown.contains("подождите 5 минут и повторите"), "{shown}");
-        assert_eq!(shown.matches(api_text::RATE_LIMITED).count(), 1, "{shown}");
+        assert_eq!(shown.matches("запросы реже").count(), 1, "{shown}");
+        assert_eq!(
+            e.to_string(),
+            "ошибка сервера (HTTP 429, rate_limit_exceeded): Too many requests"
+        );
+    }
+
+    /// The event paths carry the text alone (the wait is not in the protocol), so an event of a
+    /// rate-limited error names no number.
+    #[test]
+    fn an_event_of_a_rate_limit_names_no_number() {
+        let shown = describe_error(ErrorKind::RateLimited, "429 rate_limit_exceeded");
+        assert_eq!(
+            shown,
+            format!("429 rate_limit_exceeded. {}", text::rate_limited(None))
+        );
+        assert!(!shown.contains("минут"), "{shown}");
+        assert!(!shown.contains("секунд"), "{shown}");
     }
 
     #[test]
@@ -203,17 +236,17 @@ mod tests {
         let e = ApiError::from_http_body(403, br#"{"error":"x","error_type":"access_denied"}"#);
         let shown = describe_api_error(&e);
         assert!(shown.contains("HTTP 403"), "{shown}");
-        assert!(shown.contains(text::ACCESS_DENIED_HINT), "{shown}");
+        assert!(shown.contains(common::ACCESS_DENIED_HINT), "{shown}");
     }
 
     #[test]
     fn budget_and_network_hints() {
         let e = ApiError::from_http_body(402, br#"{"error":"x","error_type":"budget_exceeded"}"#);
         assert!(describe_api_error(&e).contains("naparnik budget"));
-        assert!(!describe_api_error(&e).contains(text::NO_TARIFF_HINT));
+        assert!(!describe_api_error(&e).contains(common::NO_TARIFF_HINT));
         let e = ApiError::Network {
             message: "refused".into(),
         };
-        assert!(describe_api_error(&e).contains(text::NETWORK_HINT));
+        assert!(describe_api_error(&e).contains(common::NETWORK_HINT));
     }
 }
