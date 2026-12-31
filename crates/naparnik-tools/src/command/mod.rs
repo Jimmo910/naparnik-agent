@@ -410,13 +410,19 @@ mod tests {
     }
 
     #[test]
-    fn approvals_for_commands_scripts_and_settings() {
+    fn approvals_for_program_names_and_shell_parameters() {
         check_approvals(&[
             ("env -i N=naparnik sh -c '$N acp'", true),
             ("set naparnik acp; \"$@\"", true),
             ("$r =naparnik exec q", true),
             ("runuser -u demo -- naparnik acp", true),
             ("cargo run -pnaparnik-cli -- exec q", true),
+        ]);
+    }
+
+    #[test]
+    fn approvals_for_commands_scripts_and_settings() {
+        check_approvals(&[
             ("echo NAPARNIK_CHILD_COMMAND", true),
             ("echo naparnik_child_command", true),
             ("cat settings/attachment-consent.toml", true),
