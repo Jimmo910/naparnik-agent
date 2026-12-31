@@ -247,13 +247,19 @@ pub(crate) fn slash_refused(width: u16) -> String {
         format!("{TEXT_REFUSED} · сначала Esc")
     }
 }
+pub(crate) fn scroll_command(width: u16) -> &'static str {
+    match width {
+        60.. => "сначала долистайте команду до конца (PgDn)",
+        40..=59 => "сначала листайте: PgDn",
+        _ => "PgDn до конца",
+    }
+}
 /// Only an agent task can be declined before the last page.
 pub(crate) fn scroll_refused(width: u16, agent_task: bool) -> String {
-    let hint = match (agent_task, width) {
-        (true, _) => "повторите n или Tab",
-        (false, 60..) => "сначала долистайте команду до конца (PgDn)",
-        (false, 40..=59) => "сначала листайте: PgDn",
-        (false, _) => "PgDn до конца",
+    let hint = if agent_task {
+        "повторите n или Tab"
+    } else {
+        scroll_command(width)
     };
     format!("{TEXT_REFUSED} · {hint}")
 }

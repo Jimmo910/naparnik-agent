@@ -215,7 +215,7 @@ impl App {
             return;
         }
         if !approval.on_screen.get() {
-            approval.clipped_key(key.code);
+            approval.clipped_key(key.code, burst);
             return;
         }
         let shown = approval.shown_at.get().unwrap_or(at);

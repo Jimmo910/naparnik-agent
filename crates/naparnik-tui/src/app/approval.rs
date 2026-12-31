@@ -133,6 +133,8 @@ pub(crate) struct Scroll {
     window: Cell<(usize, usize, usize)>,
     /// Every line before this one has been drawn (the window grows it only from where it was).
     seen: Cell<usize>,
+    /// Replaces the command's key legend only when painting the finished layout.
+    unread_hint: Cell<Option<refused::UnreadHint>>,
 }
 
 impl Scroll {
@@ -158,6 +160,7 @@ impl Scroll {
 
     /// Moves by `rows`, at most by the window less one line: no line is ever skipped.
     fn step(&self, down: bool, rows: usize) {
+        self.unread_hint.set(None);
         let (first, end, total) = self.window.get();
         let step = end.saturating_sub(first).saturating_sub(1).max(1).min(rows);
         self.first.set(match down {
@@ -361,7 +364,9 @@ impl ApprovalPrompt {
             whole && (self.asked.is_some() || self.scroll.complete())
         };
         self.on_screen.set(active);
-        if !active {
+        if active {
+            self.scroll.unread_hint.set(None);
+        } else {
             self.shown_at.set(None);
         }
     }
