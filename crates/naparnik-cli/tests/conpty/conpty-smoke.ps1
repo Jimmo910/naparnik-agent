@@ -323,11 +323,17 @@ function Confirm-PathOffer($inputPath, $quoted) {
     Start-Sleep -Milliseconds 100
     $pty.Send([string][char]13)
     [void](Await-Screen 'attachment question' { param($s) (Row-Of $s $settings.offer) -ge 0 })
+    $pty.Send("y`r")
+    [void](Await-Screen 'paste refused in the open attachment question' {
+        param($s)
+        (Row-Of $s $settings.offer) -ge 0 -and (Row-Of $s $settings.refused) -ge 0
+    })
     Send-Key 27 1 27 1 0
     Send-Key 27 1 27 0 0
     [void](Await-Screen 'original path after Escape' {
         param($s)
-        (Row-Of $s $settings.offer) -eq -1 -and ($s.Rows -join '').Contains($quoted)
+        $rows = $s.Rows -join ''
+        (Row-Of $s $settings.offer) -eq -1 -and $rows.Contains($quoted) -and !$rows.Contains($quoted + 'y')
     })
     Type-Keys ([string][char]21)
     [void](Await-Screen 'cleared path' { param($s) $s.CursorX -eq 2 -and (Row-Of $s 'my scan.pdf') -eq -1 })
