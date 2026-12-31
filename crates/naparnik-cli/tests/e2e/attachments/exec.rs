@@ -373,6 +373,50 @@ fn status_reports_the_saved_choice_separately_from_upload_availability() {
 }
 
 #[test]
+fn read_only_settings_allow_status_but_prevent_an_upload_with_saved_consent() {
+    let (sb, server) = setup();
+    grant(&sb, &server);
+    // Replacement needs a writable directory on Unix and a writable file too on Windows.
+    let target = if cfg!(windows) {
+        sb.config_dir().join("attachment-consent.toml")
+    } else {
+        sb.config_dir()
+    };
+    let original = target.metadata().unwrap().permissions();
+    let mut restricted = original.clone();
+    restricted.set_readonly(true);
+    std::fs::set_permissions(&target, restricted).unwrap();
+    // A privileged Unix process can still create files in a read-only directory.
+    let blocked = cfg!(windows) || tempfile::NamedTempFile::new_in(&target).is_err();
+    let command = || sb.command(Some(&server.url()), true);
+    let status = run(command(), &["attachments", "status"]);
+    let upload = blocked.then(|| run(command(), &["exec", "--attach", "form.pdf", "Сравни"]));
+    std::fs::set_permissions(target, original).unwrap();
+
+    assert_eq!(status.code, Some(0), "{}", status.stderr);
+    assert!(
+        status.stdout.contains("Согласие сохранено"),
+        "{}",
+        status.stdout
+    );
+    assert_eq!(
+        status.stderr.contains("Загрузка сейчас невозможна"),
+        blocked,
+        "{}",
+        status.stderr
+    );
+    if let Some(upload) = upload {
+        assert_eq!(upload.code, Some(1), "{}", upload.stderr);
+        assert!(
+            upload.stderr.contains("attachment-consent.toml"),
+            "{}",
+            upload.stderr
+        );
+    }
+    assert!(server.received().is_empty());
+}
+
+#[test]
 fn consent_cannot_come_from_a_pipe_and_forget_and_status_use_the_current_server() {
     let (sb, server) = setup();
     let other = MockServer::start();
