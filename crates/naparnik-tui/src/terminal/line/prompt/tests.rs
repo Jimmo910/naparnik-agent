@@ -210,6 +210,107 @@ fn key(state: &mut State, event: KeyEvent, at: Instant) {
     );
 }
 
+fn refused_question(draft: &str, paste: &str) -> (Prompt, Instant) {
+    let (mut state, shown) = question(draft);
+    let mut out = Vec::new();
+    let at = shown + DRAFT_QUIET;
+    let input = AppInput::Paste(paste.into());
+    let pass = PassContext {
+        text_at: Some(at),
+        ..PassContext::default()
+    };
+    assert!(state.handle(input, pass, at, &mut out).unwrap().is_none());
+    let sent = press(&mut state, KeyCode::Enter, at + ANSWER_DELAY, &mut out);
+    let Some(Input::Submit(line)) = sent else {
+        panic!("expected a pasted line");
+    };
+    assert!(line.pasted);
+    assert_eq!(line.text, paste);
+    let prompt = Prompt(Arc::new(Mutex::new(state)));
+    prompt.dismiss_refused(&line.text).unwrap();
+    let mut state = prompt.lock().unwrap();
+    state.show(&mut out, "Pick? ", true).unwrap();
+    assert!(state.field.text.is_empty());
+    let shown = state.saved.as_ref().unwrap().shown;
+    drop(state);
+    (prompt, shown)
+}
+
+fn answer_yes(prompt: &Prompt, at: Instant) -> Instant {
+    let mut state = prompt.lock().unwrap();
+    let mut out = Vec::new();
+    assert!(press(&mut state, KeyCode::Char('y'), at, &mut out).is_none());
+    let enter = at + ANSWER_DELAY;
+    let sent = press(&mut state, KeyCode::Enter, enter, &mut out);
+    assert!(matches!(sent, Some(Input::Submit(s)) if s.text == "y" && !s.pasted));
+    enter
+}
+
+fn check_restored_paste(draft: &str, paste: &str, delay: Duration) {
+    let (prompt, shown) = refused_question(draft, paste);
+    let enter = answer_yes(&prompt, shown + delay);
+    assert!(!prompt.dismiss().unwrap());
+    let mut state = prompt.lock().unwrap();
+    let mut out = Vec::new();
+    let stray = enter + Duration::from_millis(10);
+    let expected = format!("{draft}{paste}");
+    assert!(press(&mut state, KeyCode::Enter, stray, &mut out).is_none());
+    assert!(String::from_utf8_lossy(&out).contains(text::PASTE_RETRY));
+    assert_eq!(state.field.text.text(), expected);
+    assert!(state.field.marked);
+    let sent = press(&mut state, KeyCode::Enter, stray + ANSWER_DELAY, &mut out);
+    assert!(matches!(sent, Some(Input::Submit(s)) if s.text == expected && s.pasted));
+}
+
+#[test]
+fn a_refused_command_needs_confirmation_in_an_empty_draft() {
+    check_restored_paste("", "!cmd", ANSWER_DELAY);
+    check_restored_paste("", "/quit", ANSWER_DELAY);
+}
+
+#[test]
+fn a_refused_message_needs_confirmation_in_an_existing_draft() {
+    check_restored_paste("x", " more", DRAFT_QUIET);
+}
+
+#[test]
+fn escape_interrupts_when_only_refused_text_is_waiting() {
+    let (prompt, shown) = refused_question("", "kept");
+    let at = shown + Duration::from_millis(100);
+    let action = press(
+        &mut prompt.lock().unwrap(),
+        KeyCode::Esc,
+        at,
+        &mut Vec::new(),
+    );
+    assert!(matches!(action, Some(Input::Interrupt)));
+    prompt.dismiss().unwrap();
+    assert_eq!(prompt.lock().unwrap().field.text.text(), "kept");
+}
+
+#[test]
+fn ctrl_d_keeps_input_open_when_only_refused_text_is_waiting() {
+    let (prompt, shown) = refused_question("", "kept");
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    key(&mut prompt.lock().unwrap(), ctrl_d, shown + ANSWER_DELAY);
+    prompt.dismiss().unwrap();
+    assert_eq!(prompt.lock().unwrap().field.text.text(), "kept");
+}
+
+#[test]
+fn late_keys_and_refused_text_both_survive_consumer_dismissal() {
+    let (prompt, shown) = refused_question("", "kept");
+    let enter = answer_yes(&prompt, shown + ANSWER_DELAY);
+    {
+        let mut state = prompt.lock().unwrap();
+        assert!(state.saved.is_none());
+        let at = enter + Duration::from_millis(10);
+        assert!(press(&mut state, KeyCode::Char('x'), at, &mut Vec::new()).is_none());
+    }
+    prompt.dismiss().unwrap();
+    assert_eq!(prompt.lock().unwrap().field.text.text(), "xkept");
+}
+
 fn finish_draft(mut state: State, at: Instant, tail: &str, expected: &str) {
     let mut out = Vec::new();
     let mut when = at;

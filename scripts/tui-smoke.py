@@ -1264,10 +1264,19 @@ def line_queue(cfg):
         tui.type("и коротко ответь\r")
         tui.wait_for("в очереди: и коротко ответь", 5)
         paste_with_y(tui)
+        start = len(tui.raw)
         tui.type("y\r")
+        check(tui.wait_until(lambda: b"pasted line" in tui.raw[start:], 5),
+              "expected the refused line after the answer")
+        start = len(tui.raw)
+        tui.enter()
+        check(tui.wait_until(lambda: "Проверьте текст".encode() in tui.raw[start:], 5),
+              "a second Enter after y must only show a fresh hint")
         tui.wait_for("передано модели: и коротко ответь", 20)
         tui.wait_for("Учтено.", 20)
         tui.pump(1.0)
+        check("в очереди: pasted line".encode() not in tui.raw[start:],
+              "the extra Enter queued the refused line")
         clear_restored(tui, "pasted line\ny")
         tui.type("/quit\r")
         code = tui.wait_exit(10)
