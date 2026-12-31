@@ -4,7 +4,7 @@ use naparnik_core::display::sanitize;
 use naparnik_core::protocol::{ApprovalKind, Risk};
 use ratatui::text::{Line, Span};
 
-use super::{ApprovalPrompt, diff};
+use super::{ApprovalPrompt, Scroll, diff};
 use crate::app::lines::{truncate, wrap};
 use crate::text;
 use crate::theme::Theme;
@@ -52,6 +52,17 @@ impl PreviewKind {
             Self::AgentTask
         } else {
             Self::Other
+        }
+    }
+}
+
+impl Scroll {
+    /// A resize can change the command layout before the next frame is drawn.
+    pub(super) fn limit_command_scroll(&self, first: usize) -> usize {
+        if self.command_width.get() == 0 {
+            first
+        } else {
+            first.min(self.seen.get())
         }
     }
 }
