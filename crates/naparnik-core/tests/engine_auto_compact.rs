@@ -922,6 +922,13 @@ async fn after_a_compaction_ten_percent_of_max_context_allows_the_next_one() {
 }
 
 #[tokio::test]
+async fn the_first_usage_after_compaction_can_already_release_the_hold() {
+    // The first report includes the new turn. Growth is still measured from 850.
+    turns_with_usage(&[850, 949, 100], &[false, true, false], 0.80).await;
+    turns_with_usage(&[850, 950, 100], &[false, true, true], 0.80).await;
+}
+
+#[tokio::test]
 async fn at_the_default_threshold_a_compaction_that_did_not_shrink_is_released_by_growth() {
     // Threshold 0.80: 0.85 -> compaction, 0.85 after it -> held, 0.94 still held,
     // 0.95 (0.85 + 0.10) releases -> compacts again.
