@@ -26,7 +26,7 @@ async fn the_reports_name_the_by_products_that_are_not_in_the_patch() {
     let parent = vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")];
     let fake = one_coder(agent, parent);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     for report in [0, 1] {
         let result = session.fake.results(PARENT, report).remove(0);
         assert_eq!(result.status, ToolStatus::Ok, "{result:?}");
@@ -51,7 +51,7 @@ async fn an_agent_that_left_only_by_products_has_no_patch_and_names_them() {
     let agent = vec![calls(by_products()), say("Проверил.")];
     let fake = one_coder(agent, vec![say("Итог.")]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     let result = result(&session);
     let text = text_of(&result);
     assert!(text.contains("there is no patch\n"), "{text}");
@@ -69,6 +69,6 @@ async fn the_user_learns_about_the_by_products_of_an_interrupted_agent() {
     }
     session.op(Op::Interrupt);
     let told = |e: &Event| matches!(e, Event::Notice { message } if message.ends_with(FOR_SCREEN));
-    session.until(told).await;
+    session.until_git(told).await;
     session.no_copies().await;
 }
