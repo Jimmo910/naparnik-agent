@@ -86,6 +86,8 @@ fn check(request: Request, header: Option<&str>, json: bool, raw: &str) {
     args.push("Сравни");
     expect_budget(&server);
     limited(&server, request, header);
+    // A final 429 also asks for the key's reset time, even with --json.
+    expect_budget(&server);
     let result = run(sb.command(Some(&server.url()), true), &args);
     assert_eq!(result.code, Some(1), "{}", result.stderr);
     server.verify();
