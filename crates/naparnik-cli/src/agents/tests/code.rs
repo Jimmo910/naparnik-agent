@@ -138,13 +138,14 @@ impl Session {
     }
 
     /// The end of a code agent's turn: its copy, patch and removal are real Git, so the wait is
-    /// [`GIT_WAIT`], not the [`WAIT`] of the tests of the fake server.
-    async fn turn_git(&mut self) -> Vec<Event> {
+    /// [`GIT_WAIT`], not the [`WAIT`] of the tests of the fake server. Visible to the tests of the
+    /// other modules, which also run code agents and patches.
+    pub(super) async fn turn_git(&mut self) -> Vec<Event> {
         self.until_within(GIT_WAIT, turn_ended).await
     }
 
     /// [`until`](Session::until) for the events of a code agent, which come after its Git work.
-    async fn until_git(&mut self, pred: impl Fn(&Event) -> bool) -> Vec<Event> {
+    pub(super) async fn until_git(&mut self, pred: impl Fn(&Event) -> bool) -> Vec<Event> {
         self.until_within(GIT_WAIT, pred).await
     }
 
@@ -954,7 +955,8 @@ async fn a_code_agent_without_commits_is_refused_without_a_question() {
         }
         let fake = one_coder(vec![], vec![say("Итог.")]);
         let mut session = Session::start_in(tmp, fake, &asking());
-        let events = session.turn_git().await;
+        // No copy is made: the short check of the repository refuses the start.
+        let events = session.turn().await;
         assert_eq!(questions(&events), 0, "{events:?}");
         let result = result(&session);
         assert_eq!(result.status, ToolStatus::Error);

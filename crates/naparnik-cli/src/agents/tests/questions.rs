@@ -566,8 +566,9 @@ async fn asked_of_two(tmp: tempfile::TempDir, role: Start, commands: [&str; 2]) 
     session.asked(Decision::Allow).await;
     let mut asked = 1;
     loop {
+        // A code agent's copies are real Git, so this wait covers it.
         let events = session
-            .until(|e| {
+            .until_git(|e| {
                 matches!(
                     e,
                     Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }

@@ -157,7 +157,7 @@ async fn a_write_outside_is_asked_about_in_spite_of_the_consent() {
     let mut session = Session::start_in(tmp, fake, &consented());
     let asked = session.asked(no()).await;
     assert_eq!((asked.risk, asked.agent), (Some(Risk::Edit), OTHER));
-    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(questions(&session.turn_git().await), 0);
     assert!(!path.exists());
 }
 
@@ -180,7 +180,7 @@ async fn always_to_a_write_outside_holds_for_every_agent() {
     let mut session = Session::start_in(tmp, fake, &consented());
     let asked = session.asked(Decision::AllowAlways).await;
     assert_eq!(asked.agent, OTHER);
-    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(questions(&session.turn_git().await), 0);
     assert_eq!(status(&session, "task-1", 0), ToolStatus::Ok);
 }
 

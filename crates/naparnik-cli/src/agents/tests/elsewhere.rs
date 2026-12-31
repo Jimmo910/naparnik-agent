@@ -84,7 +84,7 @@ async fn a_write_error_leaves_the_project_in_doubt_and_the_patch_unmarked() {
     );
     saved_files(tmp.path(), &root, &["src/a.rs", "ro/new"], &patch);
     let mut session = Session::start_in(tmp, apply_only(), &Options::default());
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     allow(0o755);
     assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), b"one\npatched\n");
     assert!(!dir.join("new").exists());
@@ -121,7 +121,7 @@ async fn an_unverified_patch_is_reported_as_an_error_and_marked_applied() {
                  @@ -0,0 +1 @@\n+patched\n";
     saved_files(top, top, &["proj/src/a.rs", "proj"], patch);
     let mut session = Session::start_in(tmp, apply_only(), &Options::default());
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     assert_eq!(std::fs::read(session.root()).unwrap(), b"patched\n");
     let answer = result(&session);
     assert_eq!(answer.status, ToolStatus::Error, "{answer:?}");
@@ -164,7 +164,7 @@ async fn a_patch_from_another_project_is_asked_about_and_keeps_to_the_rules_here
             let asked = session.asked(Decision::Allow).await;
             let from = naparnik_core::permissions::shown_root(&top);
             assert!(asked.reason.contains(&from), "{}", asked.reason);
-            assert_eq!(questions(&session.turn().await), 0);
+            assert_eq!(questions(&session.turn_git().await), 0);
             let result = result(&session);
             let text = std::fs::read_to_string(session.root().join("src/a.rs")).unwrap();
             if denied {
@@ -215,7 +215,7 @@ async fn a_patch_is_refused_when_git_has_another_top() {
     let other = other.canonicalize().unwrap();
     saved(tmp.path(), &root, "src/a.rs", EDIT);
     let mut session = Session::start_in(tmp, apply_only(), &Options::default());
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let result = result(&session);
     assert_eq!(result.status, ToolStatus::Error, "{result:?}");
     let model = text_of(&result);
@@ -241,7 +241,7 @@ async fn a_patch_of_the_present_copy_is_applied_without_a_question() {
     git(&first, &[&args[..], &[root.to_str().unwrap()]].concat());
     saved(tmp.path(), &root.canonicalize().unwrap(), "src/a.rs", EDIT);
     let mut session = Session::start_in(tmp, apply_only(), &Options::default());
-    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(questions(&session.turn_git().await), 0);
     let result = result(&session);
     assert_eq!(result.status, ToolStatus::Ok, "{result:?}");
 }

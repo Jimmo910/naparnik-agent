@@ -77,7 +77,7 @@ async fn an_agent_asks_about_a_locked_object_and_its_patch_does_not_ask_again() 
     let why = "объект на поддержке поставщика и на замке: Catalogs/Goods.";
     assert!(asked.reason.contains(why), "{}", asked.reason);
     assert_eq!(asked.risk, Some(Risk::Edit));
-    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(questions(&session.turn_git().await), 0);
     for (module, text) in [(MODULE, "x\n"), (EDITABLE_MODULE, "y\n")] {
         let written = std::fs::read_to_string(session.root().join(module)).unwrap();
         assert_eq!(written, text);
@@ -111,7 +111,7 @@ async fn a_patch_made_by_the_same_message_is_asked_about() {
         let why = "объект на поддержке поставщика и на замке: Catalogs/Goods.";
         assert!(asked.reason.contains(why), "{}", asked.reason);
         assert!(asked.preview.is_some_and(|diff| diff.contains("+x")));
-        assert_eq!(questions(&session.turn().await), 0);
+        assert_eq!(questions(&session.turn_git().await), 0);
         assert_eq!(session.fake.results(PARENT, 0)[1].status, expected);
         assert_eq!(root.join(MODULE).exists(), allowed);
     }
