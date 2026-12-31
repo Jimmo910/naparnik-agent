@@ -127,6 +127,8 @@ pub struct ApprovalPrompt {
 /// The window of the question's lines and how far it has been seen (set while drawing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Scroll {
+    /// The width at which the command's rows were counted.
+    command_width: Cell<u16>,
     /// The first line of the window.
     first: Cell<usize>,
     /// The window of the last [`ApprovalPrompt::lines`]: first line, end (exclusive), total.

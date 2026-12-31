@@ -391,6 +391,8 @@ fn narrowing_restarts_even_a_fully_read_command() {
         }
         assert!(app.approval.as_ref().unwrap().on_screen.get());
         app.handle(AppInput::Resize(width, 18));
+        crate::terminal::live_rows(&app, 18);
+        assert!(!app.approval.as_ref().unwrap().on_screen.get());
         assert!(screen(&app).contains("строки 1-1"));
         assert_eq!(app.approval.as_ref().unwrap().scroll.seen.get(), 1);
         assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
