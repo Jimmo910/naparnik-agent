@@ -317,6 +317,15 @@ fn a_scroll_hint_replaces_only_the_wrapped_legend() {
     }
 }
 
+fn wheel_down() -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 3,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
 #[test]
 fn the_wheel_clears_the_hint_even_before_the_last_page() {
     let mut app = command(80, "echo step\n".repeat(30));
@@ -324,13 +333,7 @@ fn the_wheel_clears_the_hint_even_before_the_last_page() {
     let at = Instant::now();
     dropped_key(&mut app, at, KeyCode::Tab);
     assert!(screen(&app).contains("долистайте"));
-    let down = MouseEvent {
-        kind: MouseEventKind::ScrollDown,
-        column: 3,
-        row: 3,
-        modifiers: KeyModifiers::NONE,
-    };
-    app.handle(AppInput::Mouse(down, at));
+    app.handle(AppInput::Mouse(wheel_down(), at));
     let next = screen(&app);
     assert!(next.contains("↑↓ и Enter") && !next.contains("долистайте"));
     assert!(!app.approval.as_ref().unwrap().on_screen.get());
@@ -380,6 +383,50 @@ fn widening_restarts_the_command_at_the_first_page() {
 }
 
 #[test]
+fn scrolling_during_resize_keeps_the_first_command_page() {
+    let down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+    let now = Instant::now();
+    for input in [AppInput::Key(down, now), AppInput::Mouse(wheel_down(), now)] {
+        let mut app = command(40, format!("{}TAIL", "x".repeat(155)));
+        screen(&app);
+        app.handle(AppInput::Resize(80, 18));
+        crate::terminal::live_rows(&app, 18);
+        assert!(app.handle(input).is_empty());
+        assert!(screen(&app).contains("строки 1-1 из 3"));
+
+        let mut at = now;
+        for _ in 0..2 {
+            assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+        }
+        assert!(screen(&app).contains("TAIL"));
+        assert_eq!(
+            press(&mut app, &mut at, KeyCode::Char('y')),
+            [answer(Decision::Allow)]
+        );
+    }
+}
+
+#[test]
+fn resizing_during_slash_input_restarts_the_command() {
+    let mut app = command(80, "x".repeat(159));
+    let mut at = Instant::now();
+    app.handle(AppInput::Resize(80, 18));
+    screen(&app);
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).contains("строки 2-2 из 3"));
+    dropped_key(&mut app, at, KeyCode::Char('/'));
+    app.handle(AppInput::Resize(79, 18));
+    crate::terminal::live_rows(&app, 18);
+    assert!(app.approval.as_ref().unwrap().slash_input);
+    assert!(screen(&app).contains("строки 1-1 из 3"));
+    assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
+    let prompt = app.approval.as_ref().unwrap();
+    assert!(!prompt.slash_input);
+    assert_eq!(prompt.scroll.seen.get(), 1);
+    assert!(screen(&app).contains("строки 1-1 из 3"));
+}
+
+#[test]
 fn narrowing_restarts_even_a_fully_read_command() {
     for width in [40, 79] {
         let mut app = command(80, "x".repeat(159));
@@ -390,8 +437,10 @@ fn narrowing_restarts_even_a_fully_read_command() {
             assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
         }
         assert!(app.approval.as_ref().unwrap().on_screen.get());
+        at += ANSWER_DELAY;
         app.handle(AppInput::Resize(width, 18));
         crate::terminal::live_rows(&app, 18);
+        dropped_key(&mut app, at, KeyCode::Char('y'));
         assert!(!app.approval.as_ref().unwrap().on_screen.get());
         assert!(screen(&app).contains("строки 1-1"));
         assert_eq!(app.approval.as_ref().unwrap().scroll.seen.get(), 1);
@@ -709,14 +758,8 @@ fn an_ask_rule_task_scrolls_with_the_wheel_at_forty_columns() {
         "{first}"
     );
     assert!(press(&mut app, &mut at, KeyCode::Char('1')).is_empty());
-    let down = MouseEvent {
-        kind: MouseEventKind::ScrollDown,
-        column: 3,
-        row: 3,
-        modifiers: KeyModifiers::NONE,
-    };
     for _ in 0..10 {
-        app.handle(AppInput::Mouse(down, at));
+        app.handle(AppInput::Mouse(wheel_down(), at));
         if screen(&app).contains("TAIL") {
             break;
         }
