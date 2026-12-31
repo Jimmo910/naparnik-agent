@@ -46,7 +46,18 @@ impl Prompt {
 
     /// Whether the consumer should treat the line as following other text.
     pub fn dismiss(&self) -> io::Result<bool> {
-        self.lock()?.dismiss(&mut echo())
+        let mut state = self.lock()?;
+        state.include_refused();
+        state.dismiss(&mut echo())
+    }
+
+    /// Keep refused input beside the draft. Filling an idle draft before
+    /// showing the question again would change the answer delay.
+    pub fn dismiss_refused(&self, text: &str) -> io::Result<()> {
+        let mut state = self.lock()?;
+        state.refused.push_str(text);
+        state.dismiss(&mut echo())?;
+        Ok(())
     }
 }
 
@@ -55,6 +66,7 @@ pub(super) struct State {
     pub(super) field: Editor,
     label: String,
     saved: Option<Saved>,
+    refused: String,
     last_key: Option<Instant>,
 }
 
@@ -107,6 +119,14 @@ fn control(input: &AppInput) -> Option<char> {
 fn command_key(input: &AppInput) -> bool {
     matches!(input, AppInput::Key(k, _) if !matches!(k.code, KeyCode::Char(_) | KeyCode::Tab))
         || control(input).is_some()
+}
+
+impl Editor {
+    fn include_refused(&mut self, refused: &mut String) {
+        if !refused.is_empty() {
+            self.paste(&std::mem::take(refused), None);
+        }
+    }
 }
 
 impl Saved {
@@ -202,6 +222,15 @@ impl Saved {
 }
 
 impl State {
+    // The reader may already have dismissed an idle question.
+    fn include_refused(&mut self) {
+        let draft = match &mut self.saved {
+            Some(saved) => &mut saved.draft,
+            None => &mut self.field,
+        };
+        draft.include_refused(&mut self.refused);
+    }
+
     #[cfg(test)]
     pub(super) fn with_editor(field: Editor) -> Self {
         Self {
@@ -231,6 +260,9 @@ impl State {
             saved.edit(input, pass)?;
             return Ok(None);
         }
+        if matches!(&input, AppInput::Key(k, _) if k.code == KeyCode::Esc) {
+            saved.draft.include_refused(&mut self.refused);
+        }
         if saved.cancel(&input, at) {
             return self.field.interrupt(out);
         }
@@ -242,6 +274,7 @@ impl State {
             && saved.continues(&input, pass, at)
         {
             if saved.pending {
+                saved.draft.include_refused(&mut self.refused);
                 saved.edit(input, pass)?;
             } else if at > saved.shown {
                 // The same key may have just printed the notice of the timer.
@@ -256,7 +289,9 @@ impl State {
         if self.field.text.is_empty() && saved.guarding_draft() {
             saved.restart(at);
         }
-        if matches!(action, Some(Input::End)) && !saved.draft.text.is_empty() {
+        if matches!(action, Some(Input::End))
+            && !(saved.draft.text.is_empty() && self.refused.is_empty())
+        {
             return Ok(None);
         }
         // With an idle, empty draft the reader can restore the editor as soon

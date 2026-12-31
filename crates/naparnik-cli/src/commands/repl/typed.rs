@@ -186,6 +186,16 @@ impl Lines {
             .map_or(Ok(false), line::Prompt::dismiss)
     }
 
+    fn refuse_paste(&self, line: &str) -> io::Result<()> {
+        if let Some(editor) = &self.prompt {
+            editor.dismiss_refused(line)?;
+            if !line.is_empty() {
+                return self.notice(text::PASTE_SAVED);
+            }
+        }
+        self.notice(text::ANSWER_MANUALLY)
+    }
+
     fn show_prompt(&mut self, prompt: &str, question: bool) -> io::Result<()> {
         use std::io::IsTerminal as _;
 
@@ -288,6 +298,16 @@ impl Terminal {
         due: Option<Instant>,
         question: bool,
     ) -> io::Result<Read> {
+        let read = self.read_prompt(prompt, due, question).await?;
+        self.finish_read(read)
+    }
+
+    async fn read_prompt(
+        &mut self,
+        prompt: &str,
+        due: Option<Instant>,
+        question: bool,
+    ) -> io::Result<Read> {
         self.lines.show_prompt(prompt, question)?;
         // Catch submissions between the earlier drain and opening the editor.
         if question && self.lines.prompt.is_some() {
@@ -299,18 +319,25 @@ impl Terminal {
             () = self.interrupts.next() => Read::Interrupted,
             () = super::loops::sleep_until(due) => Read::Due,
         };
+        Ok(read)
+    }
+
+    fn finish_read(&mut self, read: Read) -> io::Result<Read> {
         self.paste_open |= self.lines.dismiss_prompt()?;
         Ok(read)
     }
 
     pub(super) async fn read_line(&mut self, prompt: &str) -> io::Result<Read> {
         loop {
-            let read = self.read_until(prompt, None, true).await?;
-            if !self.lines.pasted || !matches!(read, Read::Line(_)) {
-                return Ok(read);
+            let read = self.read_prompt(prompt, None, true).await?;
+            if self.lines.pasted
+                && let Read::Line(line) = &read
+            {
+                self.paste_open = false;
+                self.lines.refuse_paste(line)?;
+                continue;
             }
-            self.paste_open = false;
-            self.lines.notice(text::ANSWER_MANUALLY)?;
+            return self.finish_read(read);
         }
     }
 

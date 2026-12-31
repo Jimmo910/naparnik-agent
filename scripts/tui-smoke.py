@@ -1175,11 +1175,21 @@ def refused_pastes(tui):
               "expected an empty answer field")
         check("в очереди:" not in tui.text() and "smoke-ok готов." not in tui.text(),
               "a paste was queued or approved the command")
+    # The original draft still needs the full quiet interval. An early y
+    # continues it, and the next possible approval must be repeated.
+    tui.pump(0.8)
+    tui.keys(b"y")
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Текст остался в черновике. Поле ответа пусто", 5)
+    tui.pump(DRAFT_GAP)
+    tui.keys(b"y")
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("Наберите ответ ещё раз", 5)
     tui.pump(DRAFT_GAP)
     tui.keys(b"y")
     tui.enter(SUBMIT_GAP)
     tui.wait_for("smoke-ok готов.", 20)
-    return "> draft one\ntwo y!"
+    return "> draft one\ntwo yy!"
 
 
 def line_draft(cfg):

@@ -327,6 +327,7 @@ pub const ASKED_PROMPT: &str = "Номер ответа: ";
 /// An answer that came with the question: it was typed before the question could be read.
 pub const ANSWER_TOO_SOON: &str = "Ответ введён раньше, чем появился вопрос. Ответьте ещё раз.";
 pub const ANSWER_MANUALLY: &str = "Наберите ответ вручную.";
+pub const PASTE_SAVED: &str = "Текст сохранён в черновике. Наберите ответ вручную.";
 /// The next answer needs a separate line after a pause.
 pub const ANSWER_AFTER_TEXT: &str =
     "Подождите около двух секунд. Наберите ответ ещё раз и нажмите Enter.";

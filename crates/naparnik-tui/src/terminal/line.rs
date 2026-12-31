@@ -81,12 +81,7 @@ impl Editor {
     ) -> io::Result<Option<Input>> {
         let (key, at) = match input {
             AppInput::Paste(value) => {
-                self.marked = true;
-                self.hint = None;
-                self.breaks = 0;
-                self.text.pace.after_paste(pass.text_at);
-                self.text.insert(&value);
-                self.changed();
+                self.paste(&value, pass.text_at);
                 return Ok(None);
             }
             AppInput::Resize(width, height) => {
@@ -147,6 +142,15 @@ impl Editor {
             code => self.navigate(code, prompt),
         }
         Ok(None)
+    }
+
+    fn paste(&mut self, value: &str, at: Option<Instant>) {
+        self.marked = true;
+        self.hint = None;
+        self.breaks = 0;
+        self.text.pace.after_paste(at);
+        self.text.insert(value);
+        self.changed();
     }
 
     fn interrupt(&mut self, out: &mut impl Write) -> io::Result<Option<Input>> {
