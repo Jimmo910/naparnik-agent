@@ -106,6 +106,49 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn batch_and_forwarded_arguments_read_trailing_backslashes_differently() {
+        use std::os::windows::process::CommandExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        // The comment keeps the forwarded arguments out of the PowerShell script.
+        let script = "@echo off\r\necho(%~1\r\n\
+            powershell.exe -NoProfile -NonInteractive -Command \
+            \"[Environment]::GetCommandLineArgs()[-2,-1] #\" %*\r\n";
+        for file in ["show.cmd", "show.bat"] {
+            std::fs::write(dir.path().join(file), script).unwrap();
+            let args = [r"folder name\", "next"];
+            let start = started(Path::new(file), &args.map(str::to_owned), &root).unwrap();
+            let run = |line: &str| {
+                let output = std::process::Command::new(&start.program)
+                    .current_dir(dir.path())
+                    .raw_arg(line.strip_prefix("cmd.exe ").unwrap())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            // %~1 sees both backslashes. The program invoked with %* sees the original two args.
+            let actual = run(&start.line);
+            assert_eq!(
+                actual.lines().collect::<Vec<_>>(),
+                [r"folder name\\", r"folder name\", "next"]
+            );
+
+            // A single backslash fixes %~1 but escapes the quote for the second program.
+            let single = run(&start.line.replace(r"folder name\\", r"folder name\"));
+            assert_eq!(single.lines().next(), Some(args[0]));
+            assert_ne!(single.lines().skip(1).collect::<Vec<_>>(), args);
+
+            // Moving the backslash outside the quotes leaves a quote in the batch parameter.
+            let split = run(&start.line.replace(r#"folder name\\""#, r#"folder name"\"#));
+            assert_ne!(split.lines().next(), Some(args[0]), "{split:?}");
+            assert_eq!(split.lines().skip(1).collect::<Vec<_>>(), args);
+        }
+    }
+
     #[test]
     fn the_long_path_prefix_is_dropped_when_it_can_be() {
         let plain = |path: &str| user_path(Path::new(path)).to_string_lossy().into_owned();
