@@ -355,6 +355,74 @@ fn widening_after_a_dropped_key_keeps_the_command_unread() {
 }
 
 #[test]
+fn widening_restarts_the_command_at_the_first_page() {
+    let mut app = command(30, format!("{}TAIL", "x".repeat(155)));
+    let mut at = Instant::now();
+    app.handle(AppInput::Resize(30, 22));
+    assert!(screen(&app).contains("строки 1-2"));
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).contains("строки 2-3"));
+
+    app.handle(AppInput::Resize(80, 18));
+    let first = screen(&app);
+    assert!(!first.contains("TAIL"));
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    assert!(first.contains("строки 1-1 из 3"));
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).contains("строки 2-2 из 3"));
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(screen(&app).contains("TAIL"));
+    assert_eq!(
+        press(&mut app, &mut at, KeyCode::Char('y')),
+        [answer(Decision::Allow)]
+    );
+}
+
+#[test]
+fn narrowing_restarts_even_a_fully_read_command() {
+    for width in [40, 79] {
+        let mut app = command(80, "x".repeat(159));
+        let mut at = Instant::now();
+        app.handle(AppInput::Resize(80, 18));
+        assert!(screen(&app).contains("строки 1-1 из 3"));
+        for _ in 0..2 {
+            assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+        }
+        assert!(app.approval.as_ref().unwrap().on_screen.get());
+        app.handle(AppInput::Resize(width, 18));
+        crate::terminal::live_rows(&app, 18);
+        assert!(!app.approval.as_ref().unwrap().on_screen.get());
+        assert!(screen(&app).contains("строки 1-1"));
+        assert_eq!(app.approval.as_ref().unwrap().scroll.seen.get(), 1);
+        assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    }
+}
+
+#[test]
+fn a_height_change_keeps_the_page_and_a_wider_frame_can_show_the_whole_command() {
+    let mut app = command(30, "x".repeat(159));
+    let mut at = Instant::now();
+    app.handle(AppInput::Resize(30, 22));
+    screen(&app);
+    assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    app.handle(AppInput::Resize(30, 24));
+    assert!(screen(&app).contains("строки 2-4"));
+    app.handle(AppInput::Resize(80, 4));
+    screen(&app);
+    assert!(!app.approval.as_ref().unwrap().on_screen.get());
+    app.handle(AppInput::Resize(80, 18));
+    assert!(screen(&app).contains("строки 1-1 из 3"));
+    assert!(press(&mut app, &mut at, KeyCode::Char('y')).is_empty());
+    app.handle(AppInput::Resize(100, 24));
+    assert!(!screen(&app).contains("строки "));
+    assert_eq!(
+        press(&mut app, &mut at, KeyCode::Char('y')),
+        [answer(Decision::Allow)]
+    );
+}
+
+#[test]
 fn a_clipped_burst_leaves_both_navigation_keys_effective() {
     // On main PgDn consumes the burst tail. Then j selects Yes and Down selects No.
     let mut app = unread_command();
@@ -668,6 +736,9 @@ fn a_wider_window_counts_the_rewrapped_task_from_the_start() {
     assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
     app.handle(AppInput::Resize(80, 24));
     assert!(!screen(&app).contains("TAIL"));
+    let scroll = &app.approval.as_ref().unwrap().scroll;
+    assert_eq!(scroll.window.get().0, 0);
+    assert_eq!(scroll.seen.get(), scroll.window.get().1);
     assert!(press(&mut app, &mut at, KeyCode::Down).is_empty());
     assert!(press(&mut app, &mut at, KeyCode::Enter).is_empty());
     assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());

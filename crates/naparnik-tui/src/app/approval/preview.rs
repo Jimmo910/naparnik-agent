@@ -81,13 +81,26 @@ impl ApprovalPrompt {
         !approving || self.can_approve()
     }
 
+    fn set_command_width(&self, width: u16) {
+        if self.scroll.command_width.replace(width) != width {
+            self.scroll.first.set(0);
+            self.scroll.seen.set(0);
+            // A resize and a key can arrive together, before the next frame.
+            self.on_screen.set(false);
+        }
+    }
+
     pub(super) fn head(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {
         if self.preview_kind == PreviewKind::AgentTask {
             return self.task_page(width, room, theme);
         }
+        let command = self.kind == ApprovalKind::Unsandboxed;
+        if command {
+            self.set_command_width(width);
+        }
         let reason = self.reason_lines(width, theme);
         let mut head = self.scroll.within(
-            self.kind == ApprovalKind::Unsandboxed,
+            command,
             self.title(width, theme),
             room.saturating_sub(reason.len()),
             theme,
