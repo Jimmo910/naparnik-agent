@@ -9,11 +9,21 @@ use tempfile::NamedTempFile;
 
 use super::{Existing, ReadRecord};
 
-/// Keep a stable name across renames. Only the open handle owns the lock.
-pub(super) fn lock(data: &Path, target: &Path) -> Result<File, TryLockError> {
+pub(super) struct EditLock(File);
+
+impl Drop for EditLock {
+    fn drop(&mut self) {
+        // Closing alone can leave a child started by another thread holding
+        // the lock between fork and exec.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Keep a stable name across renames.
+pub(super) fn lock(data: &Path, target: &Path) -> Result<EditLock, TryLockError> {
     let file = open_lock(data, target).map_err(TryLockError::Error)?;
     file.try_lock()?;
-    Ok(file)
+    Ok(EditLock(file))
 }
 
 fn open_lock(data: &Path, target: &Path) -> io::Result<File> {
@@ -37,7 +47,7 @@ fn open_lock(data: &Path, target: &Path) -> io::Result<File> {
 pub(super) fn persist(
     tmp: NamedTempFile,
     old: &Existing,
-    lock: Result<File, TryLockError>,
+    lock: Result<EditLock, TryLockError>,
 ) -> io::Result<bool> {
     // A busy lock means another writer. If locking is unavailable, the full
     // comparison still applies, even on file systems without advisory locks.
@@ -83,4 +93,21 @@ fn same_file(file: &File, path: &Path) -> io::Result<bool> {
 #[cfg(windows)]
 fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     naparnik_winsandbox::same_file(file, &File::open(path)?)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_inherited_descriptor_does_not_delay_the_next_edit() {
+    let data = tempfile::tempdir().unwrap();
+    let target = data.path().join("f.txt");
+    let acquire = || lock(data.path(), &target);
+    let held = acquire().unwrap();
+    // Keep the same open file description alive as a child between fork and exec.
+    let inherited = held.0.try_clone().unwrap();
+    assert!(matches!(acquire(), Err(TryLockError::WouldBlock)));
+    drop(held);
+    let next = acquire().unwrap();
+    drop(inherited);
+    assert!(matches!(acquire(), Err(TryLockError::WouldBlock)));
+    drop(next);
 }
