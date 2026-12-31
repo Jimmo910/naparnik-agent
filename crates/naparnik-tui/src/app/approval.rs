@@ -166,7 +166,7 @@ impl Scroll {
         let (first, end, total) = self.window.get();
         let step = end.saturating_sub(first).saturating_sub(1).max(1).min(rows);
         self.first.set(match down {
-            true if end < total => first + step,
+            true if end < total => self.limit_command_scroll(first + step),
             true => first,
             false => first.saturating_sub(step),
         });

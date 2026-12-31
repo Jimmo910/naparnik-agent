@@ -209,7 +209,7 @@ fn an_unmarked_path_offers_escape_before_scrolling() {
 }
 
 #[test]
-fn the_last_page_keeps_the_legend_even_if_earlier_rows_were_skipped() {
+fn a_clipped_command_stays_on_the_first_page() {
     let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(7)));
     let mut at = Instant::now();
     app.handle(AppInput::Resize(80, 4));
@@ -219,7 +219,19 @@ fn the_last_page_keeps_the_legend_even_if_earlier_rows_were_skipped() {
     }
     app.handle(AppInput::Resize(80, 24));
     assert!(!screen(&app).contains("TAIL"));
+    assert_eq!(app.approval.as_ref().unwrap().scroll.window.get().0, 0);
     assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+    assert!(app.approval.as_ref().unwrap().scroll.window.get().0 > 0);
+}
+
+#[test]
+fn the_last_page_keeps_the_legend_even_if_earlier_rows_were_skipped() {
+    let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(7)));
+    let at = Instant::now();
+    crate::terminal::live_rows(&app, 24);
+    let scroll = &app.approval.as_ref().unwrap().scroll;
+    let (_, _, total) = scroll.window.get();
+    scroll.first.set(total - 1);
     assert!(screen(&app).contains("TAIL"));
     assert!(!app.approval.as_ref().unwrap().on_screen.get());
     dropped_key(&mut app, at, KeyCode::Char('y'));
