@@ -177,7 +177,7 @@ mod tests {
         );
         let slow = shown(429, br#"{"error":"x","error_type":"rate_limit_exceeded"}"#);
         assert!(slow.contains("HTTP 429"), "{slow}");
-        assert!(slow.contains(api_text::rate_limited(None)), "{slow}");
+        assert!(slow.contains(&api_text::rate_limited(None)), "{slow}");
         let server = shown(502, b"Bad Gateway");
         assert!(server.contains("HTTP 502"), "{server}");
         assert!(server.contains(text::SERVER_ERROR_HINT), "{server}");
