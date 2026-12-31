@@ -916,8 +916,14 @@ async fn an_interrupt_during_slow_creation_warns_about_the_agent_conversation() 
 async fn a_rate_limited_agent_gives_the_model_the_server_words_only() {
     let mut session = Session::start(one_agent(vec![Reply::RateLimited]), &Options::default());
     let events = session.turn().await;
+    // The sub-agent's failure comes back as its tool result, not as an engine error event, and no
+    // event carries the advice either.
     assert!(
-        events.iter().any(|e| matches!(e, Event::Error { .. })),
+        matches!(events.last(), Some(Event::TurnCompleted { .. })),
+        "{events:?}"
+    );
+    assert!(
+        !format!("{events:?}").contains("запросы реже"),
         "{events:?}"
     );
     let failed = result(&session);
