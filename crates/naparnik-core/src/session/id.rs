@@ -66,9 +66,9 @@ fn random_u64() -> u64 {
     hasher.finish()
 }
 
-/// The bits a test gives instead of the hasher of [`random_u64`]: six characters are thirty bits,
-/// and a thousand draws from them collide once in a few thousand runs, which would say nothing
-/// about the program.
+// The bits a test gives instead of the hasher of `random_u64`: six characters are thirty bits, and
+// a thousand draws from them collide once in a few thousand runs, which would say nothing about the
+// program.
 #[cfg(test)]
 thread_local! {
     static SOURCE: std::cell::Cell<Option<fn() -> u64>> = const { std::cell::Cell::new(None) };
