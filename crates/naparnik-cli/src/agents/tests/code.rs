@@ -484,7 +484,7 @@ async fn plan_mode_and_deny_rules_refuse_the_patch() {
     session.op(Op::UserInput {
         text: format!("{PARENT}: применяй"),
     });
-    session.turn_git().await;
+    session.turn().await;
     let sent = session.fake.sent(PARENT);
     let OutgoingContent::ToolResults(results) = &sent.last().unwrap().content else {
         panic!("{sent:?}")

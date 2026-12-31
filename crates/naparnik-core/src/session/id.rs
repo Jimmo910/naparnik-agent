@@ -74,12 +74,6 @@ thread_local! {
     static SOURCE: std::cell::Cell<Option<fn() -> u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Makes [`random_u64`] take its bits from `source` in this thread.
-#[cfg(test)]
-fn take_bits_from(source: fn() -> u64) {
-    SOURCE.with(|cell| cell.set(Some(source)));
-}
-
 /// Whether `id` has the form of a session id (so it can be used as a file name safely).
 pub fn is_session_id(id: &str) -> bool {
     let b = id.as_bytes();
@@ -137,6 +131,20 @@ mod tests {
         assert!(is_session_id(&new_session_id()));
     }
 
+    #[must_use]
+    struct SourceGuard(Option<fn() -> u64>);
+
+    impl Drop for SourceGuard {
+        fn drop(&mut self) {
+            SOURCE.set(self.0);
+        }
+    }
+
+    /// Makes [`random_u64`] use `source` on this thread until the guard is dropped.
+    fn take_bits_from(source: fn() -> u64) -> SourceGuard {
+        SourceGuard(SOURCE.replace(Some(source)))
+    }
+
     /// The bits of [`ids_are_unique_and_sort_by_time`]: a counter, so that every draw differs.
     fn counting() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -149,16 +157,20 @@ mod tests {
         // Six characters are the low thirty bits of the random value, so a thousand draws of a
         // hash from them collide once in a few thousand runs. The bits are a counter here, and
         // they come the way the program gets them, through `new_session_id_at`.
-        take_bits_from(counting);
+        let source = take_bits_from(counting);
         let ids: HashSet<String> = (0..1000).map(|_| new_session_id_at(t)).collect();
         assert_eq!(ids.len(), 1000);
         let earlier = new_session_id_at(t - Duration::from_secs(1));
         let later = new_session_id_at(t + Duration::from_secs(1));
         assert!(ids.iter().all(|id| earlier < *id && *id < later));
-        // Every one of the thirty bits is in the id, and the bits above them are not: that is all
-        // an id of one second promises, and two ids of one second differ only in those thirty bits.
-        let bits: HashSet<String> = (0..30_u32).map(|bit| id_at(t, 1_u64 << bit)).collect();
-        assert_eq!(bits.len(), 30);
+        drop(source);
+        assert!(SOURCE.get().is_none());
+
+        // Zero and the 30 single-bit inputs (bits 0 through 29) give distinct ids.
+        // Bit 30 alone gives the same id as zero.
+        let mut bits: HashSet<String> = (0..30_u32).map(|bit| id_at(t, 1_u64 << bit)).collect();
+        bits.insert(id_at(t, 0));
+        assert_eq!(bits.len(), 31);
         assert_eq!(id_at(t, 0), id_at(t, 1 << 30));
     }
 

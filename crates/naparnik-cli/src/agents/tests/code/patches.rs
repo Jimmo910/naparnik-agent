@@ -115,7 +115,7 @@ async fn applying(
     let mut fake = Fake::new(vec![(PARENT, replies)]);
     fake.stalled_close = stalled_close;
     let mut session = Session::start_in(tmp, fake, &Options::default());
-    session.turn_git().await;
+    session.turn().await;
     let patches = Arc::clone(&session.agents.1);
     let hold = Arc::clone(&patches.pause).lock_owned().await;
     session.op(Op::UserInput {
@@ -130,7 +130,7 @@ async fn applying(
 async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
     let (mut session, hold) = applying(None).await;
     session.op(Op::Interrupt);
-    let events = session.turn_git().await;
+    let events = session.turn().await;
     assert_eq!(events.last(), Some(&Event::TurnInterrupted));
     let mut before_rejection = events
         .iter()
@@ -329,7 +329,7 @@ async fn shutdown_does_not_overtake_a_partial_patch_warning() {
         Fake::new(vec![(PARENT, vec![say("Готов.")])]),
         &Options::default(),
     );
-    session.turn_git().await;
+    session.turn().await;
     let message = text::partly_applied("src/a.rs");
     session
         .engine
@@ -424,7 +424,7 @@ async fn a_damaged_patch_is_neither_written_nor_marked_as_applied() {
         let before = snapshot(&tmp.path().join("proj"));
         let fake = Fake::new(vec![(PARENT, vec![apply_turn(), say("Итог.")])]);
         let mut session = Session::start_in(tmp, fake, &Options::default());
-        let events = session.turn_git().await;
+        let events = session.turn().await;
         let answer = result(&session);
         assert_eq!(answer.status, ToolStatus::Error, "{answer:?}");
         assert!(text_of(&answer).contains("damaged"), "{answer:?}");
