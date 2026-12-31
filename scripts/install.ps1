@@ -358,7 +358,24 @@ function Move-InstallDirectory([string]$From, [string]$To) {
     [IO.Directory]::Move($From, $To)
 }
 
-# Only a successful move gives us ownership of a newly created directory.
+# CreateDirectoryW fails if another process created the target after our initial check.
+function New-DirectInstallDirectory {
+    try {
+        if (-not ('Naparnik.InstallDirectory' -as [type])) {
+            Add-Type -Namespace Naparnik -Name InstallDirectory -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+public static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
+'@
+        }
+        if ([Naparnik.InstallDirectory]::CreateDirectoryW($dir, [IntPtr]::Zero)) { return $true }
+    } catch {
+        # PowerShell may forbid Add-Type. Keep the normal .NET fallback below.
+    }
+    # This also creates missing parents, but cannot tell who created the target.
+    [IO.Directory]::CreateDirectory($dir) | Out-Null
+    return $false
+}
+
 function New-InstallDirectory {
     if ([IO.Directory]::Exists($dir)) { return $false }
     $pending = Join-Path ([IO.Path]::GetDirectoryName($dir)) "naparnik.$([guid]::NewGuid().ToString('N')).tmp"
@@ -368,8 +385,7 @@ function New-InstallDirectory {
         return $true
     } catch {
         Remove-EmptyDirectory $pending
-        [IO.Directory]::CreateDirectory($dir) | Out-Null
-        return $false
+        return (New-DirectInstallDirectory)
     }
 }
 
