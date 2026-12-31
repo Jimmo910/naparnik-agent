@@ -8,7 +8,7 @@ mock server and passes a JSON file:
      "phrases" | "scroll" | "scroll-sigterm" | "mouse-off" | "line-queue" | "line-trust" |
      "line-lf" | "line-edit" | "line-missing" | "line-interrupt" | "line-stream" | "line-draft" |
      "line-permission" | "line-typing" | "line-burst" | "line-correct" | "line-escape" |
-     "line-help" | "line-rewind" | "field"}
+     "line-pastes" | "line-help" | "line-rewind" | "field"}
 `scripts/pty-smoke.sh` runs it on Linux and macOS (see there for the venv with pyte).
 
 Scenarios:
@@ -43,6 +43,7 @@ Scenarios:
 - line-stream, line-draft, line-permission: keep the draft visible below output and restore it after a question.
 - line-typing, line-burst, line-correct: keep editing a draft while a question opens, then answer independently.
 - line-escape: read the wait time and cancel the permission question with Esc.
+- line-pastes: insert two refused pastes at the cursor of an existing draft.
 - line-help, line-rewind: keep reports and a wrapped draft on separate rows.
 - mouse-off: with `mouse = false` in the settings the mouse reporting is never switched on.
 - field: a `!` command runs and shows its output; Ctrl+G runs a real editor that leaves the
@@ -776,6 +777,12 @@ def paste_with_y(tui):
     tui.pump(0.8)
 
 
+def clear_restored(tui, draft):
+    check(tui.wait_until(lambda: tui.text().rstrip().endswith("> " + draft), 5),
+          f"missing draft {draft!r} after the question")
+    tui.keys(b"\x15")
+
+
 def line_file_offer(tui, cwd):
     path = os.path.join(cwd, "test image.png")
     with open(path, "wb") as f:
@@ -793,6 +800,7 @@ def line_file_offer(tui, cwd):
           "expected a request to type the code")
     tui.enter(SUBMIT_GAP)
     tui.wait_for("Вложений нет", 5)
+    clear_restored(tui, match.group(1))
 
 
 def line_trust(cfg):
@@ -803,6 +811,7 @@ def line_trust(cfg):
         paste_with_y(tui)
         tui.type("n\r")
         tui.wait_for("/help", 20)
+        clear_restored(tui, "pasted line\ny")
         line_file_offer(tui, cfg["cwd"])
         tui.keys(b"/quit")
         tui.pump(0.6)
@@ -847,6 +856,7 @@ def line_lf(cfg):
         tui.pump(0.8)
         tui.type("n\n")
         tui.wait_for("/help", 20)
+        clear_restored(tui, "y")
         sendline("Пример", "Строка принята.")
         tui.wait_for("Строка принята.", 20)
         tui.pump(1.0)
@@ -1150,6 +1160,28 @@ def rewind_files(tui, cwd):
     tui.enter(DRAFT_GAP)
 
 
+def refused_pastes(tui):
+    tui.wait_for("Строка 2 ответа.", 20)
+    tui.keys(b"draft!\x1b[D")
+    tui.wait_for("[n] нет:", 20)
+    for text in [b" one\r\ntwo ", b"y"]:
+        tui.pump(DRAFT_GAP)
+        start = len(tui.raw)
+        tui.keys(b"\x1b[200~" + text + b"\x1b[201~")
+        tui.enter(SUBMIT_GAP)
+        check(tui.wait_until(lambda: "Наберите ответ вручную".encode() in tui.raw[start:], 5),
+              "expected refusal of the paste")
+        check(tui.wait_until(lambda: tui.text().rstrip().endswith("[n] нет:"), 5),
+              "expected an empty answer field")
+        check("в очереди:" not in tui.text() and "smoke-ok готов." not in tui.text(),
+              "a paste was queued or approved the command")
+    tui.pump(DRAFT_GAP)
+    tui.keys(b"y")
+    tui.enter(SUBMIT_GAP)
+    tui.wait_for("smoke-ok готов.", 20)
+    return "> draft one\ntwo y!"
+
+
 def line_draft(cfg):
     check(os.environ.get("GITHUB_ACTIONS") == "true", "CI only")
     cfg["args"] = ["--no-tui", "--trust-project"]
@@ -1159,7 +1191,9 @@ def line_draft(cfg):
         check(tui.wait_until(lambda: tui.text().rstrip().endswith(">"), 20), "expected prompt")
         tui.keys(b"\x1b[200~" + "Тест".encode() + b"\x1b[201~")
         tui.enter(SUBMIT_GAP)
-        if cfg["scenario"] == "line-permission":
+        if cfg["scenario"] == "line-pastes":
+            expected = refused_pastes(tui)
+        elif cfg["scenario"] == "line-permission":
             tui.wait_for("Строка 2 ответа.", 20)
             draft *= 23
             tui.keys(draft.encode() + b"\x1b[H")
@@ -1224,6 +1258,7 @@ def line_queue(cfg):
         tui.wait_for("передано модели: и коротко ответь", 20)
         tui.wait_for("Учтено.", 20)
         tui.pump(1.0)
+        clear_restored(tui, "pasted line\ny")
         tui.type("/quit\r")
         code = tui.wait_exit(10)
         check(code == 0, f"exit code {code}, expected 0")
@@ -1343,7 +1378,7 @@ def main():
                  "line-stream": line_draft, "line-draft": line_draft, "line-permission": line_draft,
                  "line-typing": line_continuation, "line-burst": line_continuation,
                  "line-correct": line_continuation, "line-escape": line_continuation,
-                 "line-help": line_command, "line-rewind": line_command,
+                 "line-pastes": line_draft, "line-help": line_command, "line-rewind": line_command,
                  "field": field}
     try:
         result = scenarios[cfg["scenario"]](cfg)
