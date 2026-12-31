@@ -109,7 +109,10 @@ impl Child {
         if self.stage == Stage::Silent {
             // The finish request can win the select with the first answer already queued.
             self.track_queued();
-            return Some(if self.answered {
+            // The user can decline the key budget before the first message.
+            return Some(if self.limit {
+                Status::Limit
+            } else if self.answered {
                 Status::Done
             } else {
                 Status::Early

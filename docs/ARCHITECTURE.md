@@ -435,6 +435,8 @@ trait Tool: Send + Sync {
 - Отказ продолжать при `ContinueTurn` или `ServerToolLimit` даёт агенту статус `Limit`.
   После отказа команда `/finish` сохраняет статус `Limit` и не отправляет `Op::Conclude`.
   Так же обрабатывается `TurnCompleted` с `stopped_by_user`, кроме заключительного ответа.
+  До первого ответа агента (`Stage::Silent`) `Child::finish_early` учитывает отказ при проверке
+  расхода ключа, даже если событие `TurnInterrupted` ещё не пришло.
 - `FinishAgent` и `Op::FinishAgents` (`ToolContext::finish_asked`) снимают открытый вопрос и прерывают ход агента.
   Ответ готов, если последний `AssistantMessage` содержит непустой текст без учёта пробелов,
   в нём нет вызовов инструментов и пометки `perhaps_cut`.
