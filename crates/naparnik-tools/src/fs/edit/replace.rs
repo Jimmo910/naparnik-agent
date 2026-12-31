@@ -84,3 +84,20 @@ fn same_file(file: &File, path: &Path) -> io::Result<bool> {
 fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     naparnik_winsandbox::same_file(file, &File::open(path)?)
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_inherited_descriptor_does_not_delay_the_next_edit() {
+    let data = tempfile::tempdir().unwrap();
+    let target = data.path().join("f.txt");
+    let acquire = || lock(data.path(), &target);
+    let held = acquire().unwrap();
+    // Keep the same open file description alive as a child between fork and exec.
+    let inherited = held.try_clone().unwrap();
+    assert!(matches!(acquire(), Err(TryLockError::WouldBlock)));
+    drop(held);
+    let next = acquire().unwrap();
+    drop(inherited);
+    assert!(matches!(acquire(), Err(TryLockError::WouldBlock)));
+    drop(next);
+}
