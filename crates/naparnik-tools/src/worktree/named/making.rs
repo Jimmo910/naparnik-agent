@@ -411,16 +411,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_ignored_file_after_the_cleanup_check_survives() {
+        check_late_file("src dir/late.skip", Cleanup::Restart).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_cleanup_restores_the_git_pointer_for_a_late_root_file() {
+        check_late_file("late.skip", Cleanup::Interrupted(CLEANUP_CHECK)).await;
+    }
+
+    async fn check_late_file(path: &str, cleanup: Cleanup) {
         let repo = Repo::new();
         let copy = repo.named(&repo.root).await;
         copy.write_mark(&copy.head).await.unwrap();
         let cancel = CancellationToken::new();
-        let (_lock, git, files) = copy.check_removal(Cleanup::Restart, &cancel).await.unwrap();
-        let late = copy.root.join("src dir/late.skip");
+        let registration = copy.root.join(".git");
+        let pointer = fs::read(&registration).unwrap();
+        let (_lock, git, files) = copy.check_removal(cleanup, &cancel).await.unwrap();
+        let late = copy.root.join(path);
         fs::write(&late, "mine").unwrap();
         let result = copy.remove_checked(&git, files.unwrap()).await;
         assert!(matches!(result, Err(Error::Unfinished(_))));
         assert_eq!(fs::read(late).unwrap(), b"mine");
-        assert!(copy.root.join(".git").is_file() && copy.mark.is_file());
+        assert!(registration.is_file() && copy.mark.is_file());
+        assert_eq!(fs::read(registration).unwrap(), pointer);
     }
 }
