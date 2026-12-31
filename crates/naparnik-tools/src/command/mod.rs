@@ -415,7 +415,13 @@ mod tests {
             ("env -i N=naparnik sh -c '$N acp'", true),
             ("set naparnik acp; \"$@\"", true),
             ("$r =naparnik exec q", true),
+            ("$p =Start-Process naparnik -PassThru", true),
+            ("$r =echo naparnik", false),
             ("runuser -u demo -- naparnik acp", true),
+            ("runuser --user=demo naparnik", true),
+            ("runuser --user=naparnik -- echo ok", false),
+            ("strace -f -o log naparnik acp", true),
+            ("strace -f -o naparnik ls", false),
             ("cargo run -pnaparnik-cli -- exec q", true),
         ]);
     }
