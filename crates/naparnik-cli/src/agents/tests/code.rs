@@ -137,6 +137,17 @@ impl Session {
         self.tmp.path().join("proj")
     }
 
+    /// The end of a code agent's turn: its copy, patch and removal are real Git, so the wait is
+    /// [`GIT_WAIT`], not the [`WAIT`] of the tests of the fake server.
+    async fn turn_git(&mut self) -> Vec<Event> {
+        self.until_within(GIT_WAIT, turn_ended).await
+    }
+
+    /// [`until`](Session::until) for the events of a code agent, which come after its Git work.
+    async fn until_git(&mut self, pred: impl Fn(&Event) -> bool) -> Vec<Event> {
+        self.until_within(GIT_WAIT, pred).await
+    }
+
     fn file(&self, path: &str) -> String {
         std::fs::read_to_string(self.root().join(path)).unwrap()
     }
@@ -153,9 +164,9 @@ impl Session {
     /// No copy is left, on disk or in the repository.
     pub(super) async fn no_copies(&self) {
         // Not `Agents::wait_agents`: it gives up after `SETTLE_TIMEOUT` and says nothing, and what
-        // is waited for here is real Git removing a copy, which a loaded Windows runner does
-        // slowly. The wait is the test's own, so its expiry is reported as such.
-        let permits = tokio::time::timeout(WAIT, self.agents.0.acquire_many(MAX_AGENTS))
+        // is waited for here is real Git removing a copy. The wait is the test's own, so its
+        // expiry is reported as such.
+        let permits = tokio::time::timeout(GIT_WAIT, self.agents.0.acquire_many(MAX_AGENTS))
             .await
             .expect("the agents did not settle")
             .expect("the session is closed");
@@ -198,7 +209,7 @@ async fn a_code_agent_returns_a_patch_that_is_applied_once() {
     let tmp = repository();
     let before = snapshot(&tmp.path().join("proj"));
     let mut session = Session::start_in(tmp, one_coder(agent, parent), &Options::default());
-    let events = session.turn().await;
+    let events = session.turn_git().await;
 
     let result = result(&session);
     let text = text_of(&result);
@@ -222,7 +233,7 @@ async fn a_code_agent_returns_a_patch_that_is_applied_once() {
     session.op(Op::UserInput {
         text: format!("{PARENT}: применяй"),
     });
-    session.turn().await;
+    session.turn_git().await;
     assert_eq!(session.file("src/b.rs"), "one\ndirty\nагент\n");
     assert_eq!(session.file("src/new.rs"), "new\n");
     assert_eq!(session.file("notes.txt"), "mine\n");
@@ -238,7 +249,7 @@ async fn agents_on_different_files_run_together_and_both_apply() {
         ("task-2", rewrite("src/b.rs", "second\n")),
     ]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     for result in session.fake.results(PARENT, 0) {
         let text = text_of(&result);
         assert!(text.contains("The tests were NOT run"), "{text}");
@@ -283,7 +294,7 @@ async fn a_second_patch_of_the_same_file_is_a_conflict_and_changes_nothing() {
         ),
     ]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     let second = session.fake.results(PARENT, 1).remove(0);
     let warning = "WARNING: the unapplied patch of agent-1 changes the same files";
     assert!(text_of(&second).contains(warning), "{second:?}");
@@ -306,7 +317,7 @@ async fn a_second_patch_of_the_same_file_is_a_conflict_and_changes_nothing() {
 async fn an_agent_that_changed_nothing_has_no_patch() {
     let fake = one_coder(vec![say("Нечего менять.")], vec![say("Итог.")]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     let result = result(&session);
     let text = text_of(&result);
     assert!(
@@ -322,7 +333,7 @@ async fn a_failed_agent_reports_the_unsaved_patch_advice_only_in_the_result() {
     let work = calls(vec![command("g1", "git init -q inner")]);
     let fake = one_coder(vec![work, Reply::Fail], vec![say("Итог.")]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let failed = result(&session);
     assert_eq!(failed.status, ToolStatus::Error);
     let model = text_of(&failed);
@@ -363,7 +374,7 @@ async fn a_failed_or_interrupted_agent_leaves_a_partial_patch_and_no_copy() {
     let work = || calls(vec![write("w1", "src/new.rs", "half\n")]);
     let fake = one_coder(vec![work(), Reply::Fail], vec![say("Итог.")]);
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     let failed = result(&session);
     assert_eq!(failed.status, ToolStatus::Error);
     let text = text_of(&failed);
@@ -377,14 +388,14 @@ async fn a_failed_or_interrupted_agent_leaves_a_partial_patch_and_no_copy() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     session.op(Op::Interrupt);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     assert_eq!(events.last(), Some(&Event::TurnInterrupted));
     // The turn is over, and the user still learns about the saved work.
     let partial = |e: &Event| {
         matches!(e, Event::Notice { message }
             if message.contains("частичный патч agent-1") && message.contains("src/new.rs"))
     };
-    session.until(partial).await;
+    session.until_git(partial).await;
     session.no_copies().await;
     assert!(
         agents_dir(session.tmp.path())
@@ -428,7 +439,7 @@ async fn the_modes_of_the_session_hold_for_the_agent_and_for_the_patch() {
                 assert!(diff.contains("+++ b/src/new.rs"), "{diff}");
             }
         }
-        assert_eq!(questions(&session.turn().await), 0, "{mode}");
+        assert_eq!(questions(&session.turn_git().await), 0, "{mode}");
         assert_eq!(session.file("src/new.rs"), "new\n", "{mode}");
     }
 }
@@ -455,7 +466,7 @@ async fn plan_mode_and_deny_rules_refuse_the_patch() {
     };
     let fake = one_coder(agent(), parent(calls(vec![apply("p0", "agent-1")])));
     let mut session = Session::start_in(repository(), fake, &options);
-    session.turn().await;
+    session.turn_git().await;
     let written = session.fake.results("task-1", 0);
     assert_eq!(written[0].status, ToolStatus::Rejected);
     assert_eq!(written[1].status, ToolStatus::Ok);
@@ -466,14 +477,14 @@ async fn plan_mode_and_deny_rules_refuse_the_patch() {
 
     let fake = one_coder(agent(), parent(say("Готов.")));
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     session.op(Op::SetMode {
         mode: PermissionMode::Plan,
     });
     session.op(Op::UserInput {
         text: format!("{PARENT}: применяй"),
     });
-    session.turn().await;
+    session.turn_git().await;
     let sent = session.fake.sent(PARENT);
     let OutgoingContent::ToolResults(results) = &sent.last().unwrap().content else {
         panic!("{sent:?}")
@@ -502,7 +513,7 @@ async fn the_original_project_and_secrets_are_closed() {
     let asked = session.asked(no()).await;
     assert!(asked.summary.ends_with("outside.txt"), "{}", asked.summary);
     assert!(asked.reason.contains("write_file"), "{}", asked.reason);
-    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(questions(&session.turn_git().await), 0);
     for refused in session.fake.results("task-1", 0) {
         assert_eq!(refused.status, ToolStatus::Rejected, "{refused:?}");
     }
@@ -540,7 +551,7 @@ async fn a_copy_in_the_settings_directory_is_open_to_its_agent_only() {
         vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")],
     );
     let mut session = Session::start_in(tmp, fake, &options);
-    assert_eq!(questions(&session.turn().await), 0);
+    assert_eq!(questions(&session.turn_git().await), 0);
     let read = session.fake.results("task-1", 0).remove(0);
     assert_eq!(read.status, ToolStatus::Ok, "{read:?}");
     let results = session.fake.results("task-1", 1);
@@ -711,7 +722,7 @@ async fn commands_cannot_reach_the_original_project() {
     };
     let before = snapshot(&tmp.path().join("proj"));
     let mut session = Session::start_in(tmp, one_coder(agent, vec![say("Итог.")]), &options);
-    session.turn().await;
+    session.turn_git().await;
     let output = session.fake.results("task-1", 0).remove(0);
     let output = text_of(&output);
     assert!(output.starts_with("exit code: 0"), "{output}");
@@ -943,7 +954,7 @@ async fn a_code_agent_without_commits_is_refused_without_a_question() {
         }
         let fake = one_coder(vec![], vec![say("Итог.")]);
         let mut session = Session::start_in(tmp, fake, &asking());
-        let events = session.turn().await;
+        let events = session.turn_git().await;
         assert_eq!(questions(&events), 0, "{events:?}");
         let result = result(&session);
         assert_eq!(result.status, ToolStatus::Error);
@@ -1034,7 +1045,7 @@ async fn a_possible_move_is_reported_with_the_patch_and_after_apply() {
     std::fs::remove_file(copy.join("src/b.rs")).unwrap();
     std::fs::write(&file, "one\ndirty\nextra\n").unwrap();
     gate.add_permits(1);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let pair = "src/b.rs -> build/b.js";
     for report in [0, 1] {
         let result = session.fake.results(PARENT, report).remove(0);
@@ -1077,7 +1088,7 @@ async fn a_stopped_agent_lists_patch_files_before_the_ignored_files() {
     std::fs::rename(copy.join("src/b.rs"), copy.join("generated")).unwrap();
     session.op(Op::Interrupt);
     let notice = |event: &Event| matches!(event, Event::Notice { message } if message.contains("частичный патч agent-1"));
-    let events = session.until(notice).await;
+    let events = session.until_git(notice).await;
     let Some(Event::Notice { message }) = events.last() else {
         panic!("missing notice");
     };
@@ -1107,7 +1118,7 @@ async fn an_incomplete_move_check_keeps_both_the_patch_and_the_copy() {
         std::fs::write(build.join(i.to_string()), "generated\n").unwrap();
     }
     gate.add_permits(1);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let made = result(&session);
     let model = text_of(&made);
     assert!(
@@ -1148,7 +1159,7 @@ async fn a_filter_added_during_work_keeps_the_only_copy_even_without_a_journal()
     let project = session.root().display().to_string();
     git(&session.root(), &["config", "filter.mark.clean", "cat"]);
     gate.add_permits(1);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     let result = result(&session);
     let model = text_of(&result);
     let path = copy.display().to_string();

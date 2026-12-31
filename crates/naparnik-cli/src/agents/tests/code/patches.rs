@@ -52,7 +52,7 @@ async fn finish_during_the_budget_request_keeps_the_answer_and_the_full_patch() 
         .await
         .unwrap();
     session.op(Op::FinishAgents);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     assert!(matches!(events.last(), Some(Event::TurnCompleted { .. })));
     let progress = progress_of(&events, "c1");
     assert!(progress.iter().any(|line| line == text::FINISHING));
@@ -86,7 +86,7 @@ async fn a_blank_answer_leaves_a_partial_patch_only_after_an_early_finish() {
                 .unwrap();
             session.op(Op::FinishAgents);
         }
-        let events = session.turn().await;
+        let events = session.turn_git().await;
         let result = result(&session);
         let text = text_of(&result);
         assert_eq!(result.status, ToolStatus::Ok);
@@ -115,7 +115,7 @@ async fn applying(
     let mut fake = Fake::new(vec![(PARENT, replies)]);
     fake.stalled_close = stalled_close;
     let mut session = Session::start_in(tmp, fake, &Options::default());
-    session.turn().await;
+    session.turn_git().await;
     let patches = Arc::clone(&session.agents.1);
     let hold = Arc::clone(&patches.pause).lock_owned().await;
     session.op(Op::UserInput {
@@ -130,7 +130,7 @@ async fn applying(
 async fn interrupted() -> (Session, tokio::sync::OwnedMutexGuard<()>) {
     let (mut session, hold) = applying(None).await;
     session.op(Op::Interrupt);
-    let events = session.turn().await;
+    let events = session.turn_git().await;
     assert_eq!(events.last(), Some(&Event::TurnInterrupted));
     let mut before_rejection = events
         .iter()
@@ -329,7 +329,7 @@ async fn shutdown_does_not_overtake_a_partial_patch_warning() {
         Fake::new(vec![(PARENT, vec![say("Готов.")])]),
         &Options::default(),
     );
-    session.turn().await;
+    session.turn_git().await;
     let message = text::partly_applied("src/a.rs");
     session
         .engine
@@ -386,7 +386,7 @@ async fn an_interrupted_apply_reports_success_and_replaces_the_record() {
     let before = fs::read(&original).unwrap();
     drop(hold);
     session
-        .until(|e| {
+        .until_git(|e| {
             matches!(e, Event::Notice { message }
                 if message.contains("патч agent-1 применён") && message.contains("src/a.rs, new"))
         })
@@ -424,7 +424,7 @@ async fn a_damaged_patch_is_neither_written_nor_marked_as_applied() {
         let before = snapshot(&tmp.path().join("proj"));
         let fake = Fake::new(vec![(PARENT, vec![apply_turn(), say("Итог.")])]);
         let mut session = Session::start_in(tmp, fake, &Options::default());
-        let events = session.turn().await;
+        let events = session.turn_git().await;
         let answer = result(&session);
         assert_eq!(answer.status, ToolStatus::Error, "{answer:?}");
         assert!(text_of(&answer).contains("damaged"), "{answer:?}");

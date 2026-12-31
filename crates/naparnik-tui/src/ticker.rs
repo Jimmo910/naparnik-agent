@@ -66,25 +66,6 @@ mod tests {
         rx
     }
 
-    /// The ticks a late reader must find waiting: eight periods after the first one.
-    const MISSED: usize = 9;
-    /// The longest wait for them: a slow machine only makes it longer.
-    const PATIENCE: Duration = Duration::from_secs(10);
-
-    /// Waits until `count` ticks wait in the channel. The ticks themselves are the event: a sleep
-    /// also waits for the thread that sends them, and a loaded machine may not run that thread
-    /// during it at all, which leaves nothing waiting for the reader.
-    fn waiting(ticker: &Ticker, count: usize) {
-        let deadline = Instant::now() + PATIENCE;
-        while ticker.rx.len() < count {
-            assert!(
-                Instant::now() < deadline,
-                "the ticker did not send {count} ticks"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// A ticker must deliver fresh ticks even with the runtime's only worker blocked.
     #[test]
     fn ticks_go_on_while_a_task_blocks_the_runtime_worker() {
@@ -119,22 +100,31 @@ mod tests {
         });
     }
 
+    /// A reader that was away gets one tick: the latest of those that waited for it.
     #[tokio::test]
     async fn a_late_reader_gets_the_latest_tick_once() {
-        let period = Duration::from_millis(5);
-        let mut ticker = Ticker::start(period, Instant::now).unwrap();
-        let first = ticker.next().await.unwrap();
-        // The reader is away while these ticks come; they wait for it.
-        waiting(&ticker, MISSED);
-        let late = ticker.next().await.unwrap();
-        // The latest of the ticks that waited, not the first of them: the ticks are a period apart.
-        assert!(late.duration_since(first) >= period * (MISSED as u32 - 1));
-        // The ticks that waited were taken at once: no tick older than the one taken is left, so
-        // the next one is a fresh one.
-        while let Ok(left) = ticker.rx.try_recv() {
-            assert!(left > late, "a tick that waited is still in the queue");
+        // The ticks come from here, not from a thread: a test that waits for a thread to send them
+        // waits for the scheduler as well, and the thread that sends them in the program is
+        // checked by `ticks_go_on_while_a_task_blocks_the_runtime_worker`.
+        let (tx, rx) = unbounded_channel();
+        let mut ticker = Ticker { rx };
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        // The ticks that came while the loop was busy wait for it.
+        for millis in [0, 5, 10, 15, 20] {
+            tx.send(at(millis)).unwrap();
         }
-        let next = ticker.next().await.unwrap();
-        assert!(next > late);
+        // One tick, and it is the latest of them, not the first that waited.
+        assert_eq!(ticker.next().await, Some(at(20)));
+        assert!(
+            ticker.rx.is_empty(),
+            "the ticks that waited are still there"
+        );
+        // A tick that comes later is delivered once, and nothing waits behind it.
+        tx.send(at(25)).unwrap();
+        assert_eq!(ticker.next().await, Some(at(25)));
+        assert!(ticker.rx.is_empty());
+        let again = tokio::time::timeout(Duration::from_millis(50), ticker.next()).await;
+        assert!(again.is_err(), "the tick came twice");
     }
 }
