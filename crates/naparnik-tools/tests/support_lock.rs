@@ -759,6 +759,17 @@ async fn assert_support_question(root: &Path, target: &str, name: &str) {
 }
 
 #[tokio::test]
+async fn a_question_names_the_support_file_once_before_the_dump_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("sources")).unwrap();
+    naparnik_testkit::link_dir(&tmp.path().join("sources"), &tmp.path().join("alias")).unwrap();
+    let target = format!("alias/new/{SUPPORT_FILE}");
+    assert_support_question(&root, &target, SUPPORT_FILE).await;
+    assert!(!root.join("sources/new").exists());
+}
+
+#[tokio::test]
 async fn a_new_support_source_is_named_by_its_place_in_the_dump() {
     let (tmp, root) = dump();
     fs::rename(root.join("Ext"), root.join("saved")).unwrap();
