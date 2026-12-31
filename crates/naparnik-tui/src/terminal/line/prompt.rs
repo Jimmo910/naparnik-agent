@@ -125,6 +125,7 @@ impl Editor {
     fn include_refused(&mut self, refused: &mut String) {
         if !refused.is_empty() {
             self.paste(&std::mem::take(refused), None);
+            self.text.pace.require_confirmation();
         }
     }
 }
