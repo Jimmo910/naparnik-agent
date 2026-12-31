@@ -1084,6 +1084,34 @@ async fn a_possible_move_is_reported_with_the_patch_and_after_apply() {
 }
 
 #[tokio::test]
+async fn an_unmatched_rewrite_survives_apply_and_session_cleanup() {
+    let replies = vec![calls(vec![apply("p1", "agent-1")]), say("Итог.")];
+    let (mut session, gate, copy) = paused_with_replies(replies).await;
+    let dir = agents_dir(session.tmp.path());
+    std::fs::write(copy.join(".gitignore"), "*.skip\n").unwrap();
+    let draft = copy.join("draft.skip");
+    std::fs::rename(copy.join("src/b.rs"), &draft).unwrap();
+    let rewritten = "A completely different and much longer file.\n";
+    std::fs::write(&draft, rewritten).unwrap();
+    gate.add_permits(1);
+
+    let events = session.turn_git().await;
+    let shown = format!("{events:?}");
+    assert!(shown.contains("не удалось проверить переносы"), "{shown}");
+    assert!(
+        shown.contains("draft.skip") && shown.contains("сохранил копию"),
+        "{shown}"
+    );
+    assert!(!session.root().join("src/b.rs").exists());
+    assert!(!session.root().join("draft.skip").exists());
+    assert!(copy.with_extension("unsaved").is_file());
+    session.op(Op::Shutdown);
+    session.engine.task.await.unwrap();
+    sweep_once(&dir, true).await;
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), rewritten);
+}
+
+#[tokio::test]
 async fn a_stopped_agent_lists_patch_files_before_the_ignored_files() {
     let (mut session, _gate, copy) = paused_after_write().await;
     std::fs::write(copy.join(".gitignore"), "generated\n").unwrap();
