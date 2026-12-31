@@ -68,25 +68,31 @@ pub fn describe_with_hint(
     rate_limit: Option<&RateLimit>,
     hint: Option<&str>,
 ) -> String {
-    if let Some(limit) = rate_limit {
-        return text::limited_error(e, limit);
-    }
-    match kind {
-        ErrorKind::Unauthorized => {
+    // The recorded file message may already tell the user to wait, even for a key error.
+    let file = rate_limit
+        .and_then(|limit| limit.filename.as_deref())
+        .map(text::file_label);
+    let e = file.as_deref().unwrap_or(e);
+    let detail = e.trim_end_matches('.');
+    match (kind, rate_limit) {
+        (ErrorKind::Unauthorized, _) => {
             format!("{} ({e}). {}", common::KEY_REJECTED, common::LOGIN_HINT)
         }
-        ErrorKind::BudgetExceeded => format!("{e}. {}", common::BUDGET_EXCEEDED_HINT),
-        ErrorKind::NoActiveTariff => {
+        (ErrorKind::BudgetExceeded, _) => format!("{detail}. {}", common::BUDGET_EXCEEDED_HINT),
+        (ErrorKind::NoActiveTariff, _) => {
             format!("{} ({e}). {}", common::NO_TARIFF, common::NO_TARIFF_HINT)
         }
-        ErrorKind::AccessDenied => format!("{e}. {}", common::ACCESS_DENIED_HINT),
-        ErrorKind::RateLimited => format!("{e}. {}", text::rate_limited(None)),
-        ErrorKind::Server => format!("{e}. {}", common::SERVER_ERROR_HINT),
-        ErrorKind::NotFound => format!("{} ({e})", common::NOT_FOUND_HINT),
-        ErrorKind::Conflict => format!("{} ({e})", common::CONFLICT_HINT),
-        ErrorKind::Network | ErrorKind::Timeout => {
+        (ErrorKind::AccessDenied, _) => format!("{detail}. {}", common::ACCESS_DENIED_HINT),
+        (ErrorKind::RateLimited, _) | (_, Some(_)) => {
+            let wait = rate_limit.and_then(|limit| limit.wait);
+            format!("{detail}. {}", text::rate_limited(wait))
+        }
+        (ErrorKind::Server, _) => format!("{detail}. {}", common::SERVER_ERROR_HINT),
+        (ErrorKind::NotFound, _) => format!("{} ({e})", common::NOT_FOUND_HINT),
+        (ErrorKind::Conflict, _) => format!("{} ({e})", common::CONFLICT_HINT),
+        (ErrorKind::Network | ErrorKind::Timeout, _) => {
             let proxy = hint.map_or_else(|| proxy::advice(&SystemEnv, None), str::to_owned);
-            format!("{e}. {}. {proxy}", common::NETWORK_HINT)
+            format!("{detail}. {}. {proxy}", common::NETWORK_HINT)
         }
         _ => e.to_owned(),
     }

@@ -1023,7 +1023,7 @@ async fn paused_with_replies(replies: Vec<Reply>) -> (Session, Arc<Semaphore>, P
     ];
     let fake = one_coder(agent, replies);
     let session = Session::start_in(repository(), fake, &Options::default());
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(GIT_WAIT, async {
         while session.fake.sent("task-1").len() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
