@@ -303,6 +303,42 @@ async fn declining_the_server_tool_limit_stops_the_agent_at_the_limit() {
 }
 
 #[tokio::test]
+async fn finish_after_declining_the_budget_keeps_the_limit_before_the_first_message() {
+    let mut fake = one_agent(vec![]);
+    fake.used_percent = 99.9;
+    let mut session = Session::start(fake, &Options::default());
+    assert_eq!(session.asked(no()).await.kind, ApprovalKind::ContinueTurn);
+    session.op(Op::FinishAgents);
+    let events = session.turn().await;
+    assert!(session.fake.sent("task-1").is_empty());
+    assert_eq!(session.fake.server().created, 1);
+    let result = result(&session);
+    assert!(text_of(&result).contains("Status: limit: "), "{result:?}");
+    assert_eq!(result.status, ToolStatus::Error);
+    let progress = progress_of(&events, "c1");
+    assert!(progress.last().unwrap().starts_with(text::LIMIT));
+    session.cleaned_up(&[]).await;
+}
+
+#[tokio::test]
+async fn finish_after_declining_the_round_limit_sends_no_concluding_request() {
+    let options = Options {
+        max_rounds: Some(1),
+        ..Options::default()
+    };
+    let fake = one_agent(vec![read("r1", "src/a.rs"), read("r2", "src/a.rs")]);
+    let mut session = Session::start(fake, &options);
+    assert_eq!(session.asked(no()).await.kind, ApprovalKind::ContinueTurn);
+    session.op(Op::FinishAgents);
+    session.turn().await;
+    assert_eq!(session.fake.sent("task-1").len(), 2);
+    let result = result(&session);
+    assert!(text_of(&result).contains("Status: limit: "), "{result:?}");
+    assert_eq!(result.status, ToolStatus::Error);
+    session.cleaned_up(&["conv-2"]).await;
+}
+
+#[tokio::test]
 async fn finish_after_declining_a_limit_sends_no_concluding_request() {
     for wait_for_budget in [false, true] {
         finish_after_refusal(wait_for_budget).await;
