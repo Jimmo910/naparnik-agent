@@ -1035,9 +1035,23 @@ function Move-InstallDirectory($From, $To) {
     $script:temporary = $From
     throw [UnauthorizedAccessException]::new()
 }
-if (New-InstallDirectory) { throw 'ownership' }
+& {
+    function Add-Type { throw 'unavailable' }
+    if (New-InstallDirectory) { throw 'unverified ownership' }
+}
 if (-not [IO.Directory]::Exists($dir)) { throw 'fallback' }
 if ([IO.Directory]::Exists($script:temporary)) { throw 'cleanup' }
+[IO.Directory]::Delete($dir)
+if (-not (New-InstallDirectory)) { throw 'direct creation was not reported' }
+if (-not [IO.Directory]::Exists($dir)) { throw 'missing directory' }
+[IO.Directory]::Delete($dir)
+function Move-InstallDirectory($From, $To) {
+    # Another process created the target after the initial existence check.
+    [IO.Directory]::CreateDirectory($To) | Out-Null
+    [IO.Directory]::Move($From, $To)
+}
+if (New-InstallDirectory) { throw 'claimed an existing directory' }
+if (-not [IO.Directory]::Exists($dir)) { throw 'lost an existing directory' }
 'ready'
 ";
     let script = script_path();
