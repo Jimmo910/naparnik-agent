@@ -5,7 +5,7 @@ use super::{Word, separate_value};
 pub(super) struct Options<'a> {
     pub switches: &'a str,
     pub values: &'a str,
-    pub long_switches: &'a [&'a str],
+    pub long_switches: &'a str,
     pub long_values: &'a [&'a str],
 }
 
@@ -29,7 +29,8 @@ impl Options<'_> {
     fn takes_next(&self, flag: &str) -> Option<bool> {
         let key = flag.split('=').next()?;
         // Optional long values are attached with '='.
-        if self.long_switches.contains(&key) {
+        let mut switches = self.long_switches.split_ascii_whitespace();
+        if switches.any(|s| s == key) {
             return Some(false);
         }
         if flag.starts_with("--") {
@@ -42,7 +43,7 @@ impl Options<'_> {
 pub(super) const RUNUSER: Options<'static> = Options {
     switches: "mpPT",
     values: "ugGw",
-    long_switches: &["--preserve-environment", "--pty", "--no-pty"],
+    long_switches: "--preserve-environment --pty --no-pty",
     long_values: &[
         "--user",
         "--group",
@@ -54,51 +55,25 @@ pub(super) const RUNUSER: Options<'static> = Options {
 pub(super) const CHROOT: Options<'static> = Options {
     switches: "n",
     values: "ugG",
-    long_switches: &["--skip-chdir", "--help", "--version"],
+    long_switches: "--skip-chdir --help --version",
     long_values: &["--userspec", "--groups"],
 };
 
 pub(super) const WINPTY: Options<'static> = Options {
     switches: "h",
     values: "",
-    long_switches: &[
-        "--mouse",
-        "--showkey",
-        "--version",
-        "--help",
-        "-Xallow-non-tty",
-        "-Xconerr",
-        "-Xplain",
-    ],
+    long_switches: "--mouse --showkey --version --help
+        -Xallow-non-tty -Xconerr -Xplain",
     long_values: &[],
 };
 
 pub(super) const UNSHARE: Options<'static> = Options {
     switches: "cfhimnpCruUTV",
     values: "RwSGl",
-    long_switches: &[
-        "--ipc",
-        "--mount",
-        "--net",
-        "--pid",
-        "--uts",
-        "--user",
-        "--cgroup",
-        "--time",
-        "--fork",
-        "--forward-signals",
-        "--keep-caps",
-        "--kill-child",
-        "--mount-proc",
-        "--mount-binfmt",
-        "--map-auto",
-        "--map-subids",
-        "--map-root-user",
-        "--map-current-user",
-        "--clear-env",
-        "--help",
-        "--version",
-    ],
+    long_switches: "--ipc --mount --net --pid --uts --user --cgroup --time
+        --fork --forward-signals --keep-caps --kill-child --mount-proc
+        --mount-binfmt --map-auto --map-subids --map-root-user
+        --map-current-user --clear-env --help --version",
     long_values: &[
         "--map-user",
         "--map-users",
@@ -121,46 +96,15 @@ pub(super) const UNSHARE: Options<'static> = Options {
 pub(super) const STRACE: Options<'static> = Options {
     switches: "AcCdDfFhiknNqrtTvVwxyYzZ",
     values: "abeEIoOpPsSuUX",
-    long_switches: &[
-        "--output-append-mode",
-        "--summary-only",
-        "--summary",
-        "--debug",
-        "--daemonize",
-        "--daemonised",
-        "--daemonized",
-        "--follow-forks",
-        "--output-separately",
-        "--help",
-        "--instruction-pointer",
-        "--kill-on-exit",
-        "--stack-trace",
-        "--stack-traces",
-        "--syscall-number",
-        "--arg-names",
-        "--relative-timestamps",
-        "--absolute-timestamps",
-        "--timestamps",
-        "--syscall-times",
-        "--no-abbrev",
-        "--version",
-        "--summary-wall-clock",
-        "--strings-in-hex",
-        "--pidns-translation",
-        "--successful-only",
-        "--failed-only",
-        "--failing-only",
-        "--seccomp-bpf",
-        "--tips",
-        "--always-show-pid",
-        "--hyperlink",
-        "--namespace",
-        "--quiet",
-        "--silent",
-        "--silence",
-        "--decode-fds",
-        "--secontext",
-    ],
+    long_switches: "--output-append-mode --summary-only --summary --debug
+        --daemonize --daemonised --daemonized --follow-forks
+        --output-separately --help --instruction-pointer --kill-on-exit
+        --stack-trace --stack-traces --syscall-number --arg-names
+        --relative-timestamps --absolute-timestamps --timestamps
+        --syscall-times --no-abbrev --version --summary-wall-clock
+        --strings-in-hex --pidns-translation --successful-only --failed-only
+        --failing-only --seccomp-bpf --tips --always-show-pid --hyperlink
+        --namespace --quiet --silent --silence --decode-fds --secontext",
     long_values: &[
         "--columns",
         "--detach-on",

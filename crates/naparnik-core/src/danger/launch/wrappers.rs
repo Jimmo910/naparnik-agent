@@ -113,7 +113,7 @@ fn operands<'a>(
     options::Options {
         switches,
         values,
-        long_switches: &[],
+        long_switches: "",
         long_values: long,
     }
     .operands(args)
