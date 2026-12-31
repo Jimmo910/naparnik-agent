@@ -61,11 +61,8 @@ pub fn describe_api_error_at(e: &ApiError, server: &str) -> String {
 }
 
 /// An error of `kind` with the text `e` and what to do about it (also for the engine's
-/// `Event::Error`, which carries the kind and the text).
-pub fn describe_error(kind: ErrorKind, e: &str) -> String {
-    describe_with_hint(kind, e, None)
-}
-
+/// `Event::Error`, which carries the kind and the text). `hint` is the caller's own advice for a
+/// network error; without it the proxy advice comes from the environment.
 pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> String {
     describe(kind, e, None, hint)
 }
@@ -166,10 +163,10 @@ mod tests {
 
     #[test]
     fn engine_errors_get_the_same_hints() {
-        let shown = describe_error(ErrorKind::Unauthorized, "401 invalid_token");
+        let shown = describe_with_hint(ErrorKind::Unauthorized, "401 invalid_token", None);
         assert!(shown.contains("naparnik login"), "{shown}");
         assert!(shown.contains("401 invalid_token"), "{shown}");
-        assert_eq!(describe_error(ErrorKind::Other, "boom"), "boom");
+        assert_eq!(describe_with_hint(ErrorKind::Other, "boom", None), "boom");
     }
 
     /// The first errors a new user can meet say what to do next: where the key comes from (401),
@@ -222,7 +219,7 @@ mod tests {
     /// rate-limited error names no number.
     #[test]
     fn an_event_of_a_rate_limit_names_no_number() {
-        let shown = describe_error(ErrorKind::RateLimited, "429 rate_limit_exceeded");
+        let shown = describe_with_hint(ErrorKind::RateLimited, "429 rate_limit_exceeded", None);
         assert_eq!(
             shown,
             format!("429 rate_limit_exceeded. {}", text::rate_limited(None))

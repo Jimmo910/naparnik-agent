@@ -1231,7 +1231,7 @@ bwrap защищает существующие пути. Настройки з�
 **Ключ**: `NAPARNIK_API_KEY` -> файл из `api_key_file` в настройках -> `<config>/naparnik/api_key`
 (права 0600 на Unix, пишет `naparnik login`) -> хранилище ключей ОС (позже). Ключ не попадает в журнал,
 события, сообщения об ошибках и `Debug`.
-При HTTP 402 `errors::describe_error` различает `no_active_tariff` (проверить тариф сервиса
+При HTTP 402 `errors::describe_with_hint` различает `no_active_tariff` (проверить тариф сервиса
 1С:Напарник) и `budget_exceeded` (проверить лимиты).
 `login` и `logout` используют общий файл блокировки с суффиксом `.naparnik-lock` рядом с ключом.
 Файл остаётся на диске между запусками. Если другой процесс держит блокировку,
@@ -1288,7 +1288,7 @@ macOS и `/proc/<pid>/environ` на Linux): `main` после разбора а�
 от родителя дочерний процесс получит).
 
 **Ошибки сервиса.** Что делать при ошибке, решает по её виду (`ErrorKind`) одна функция -
-`naparnik-cli::errors::describe_error`. Построчный диалог, `exec` и ACP зовут её при показе
+`naparnik-cli::errors::describe_with_hint`. Построчный диалог, `exec` и ACP зовут её при показе
 `Event::Error`; TUI о CLI не знает, поэтому получает её через `App::set_event_wording`: каждое событие
 движка (и `/btw`, и после `/resume`) проходит `errors::with_advice`, и совет оказывается в тексте.
 При HTTP 429 срок ожидания из `Retry-After` - данные ошибки (`ApiError::retry_after`), а не её

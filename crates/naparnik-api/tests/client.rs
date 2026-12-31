@@ -818,7 +818,7 @@ async fn unauthorized_is_not_retried() {
         ApiError::Http {
             status: 401,
             error_type: Some("invalid_token".into()),
-            message: "Invalid token".into()
+            message: "Invalid token".into(),
             retry_after: None,
         }
     );

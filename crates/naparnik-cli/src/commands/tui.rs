@@ -516,7 +516,7 @@ async fn ask_trust(ctx: &mut Context) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::errors::{describe_error, every_kind};
+    use crate::errors::{describe_with_hint, every_kind};
     use naparnik_api::ErrorKind;
     use naparnik_core::config::PermissionMode;
     use naparnik_core::protocol::{Event, Op};
@@ -852,12 +852,12 @@ mod tests {
         }
     }
 
-    /// Every advice `describe_error` gives is on the TUI's screen, for every kind of error.
+    /// Every advice `describe_with_hint` gives is on the TUI's screen, for every kind of error.
     #[test]
     fn the_screen_says_what_to_do_about_every_kind_of_error() {
         for kind in every_kind() {
             let shown = shown_error(kind);
-            let expected = describe_error(kind, "detail");
+            let expected = describe_with_hint(kind, "detail", None);
             assert!(shown.contains(&expected), "{kind:?}: {shown}");
         }
         let unauthorized = shown_error(ErrorKind::Unauthorized);
