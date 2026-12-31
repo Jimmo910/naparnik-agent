@@ -152,8 +152,14 @@ impl Session {
 
     /// No copy is left, on disk or in the repository.
     pub(super) async fn no_copies(&self) {
-        let settled = tokio::time::timeout(WAIT, self.agents.wait_agents()).await;
-        settled.expect("the agents did not settle");
+        // Not `Agents::wait_agents`: it gives up after `SETTLE_TIMEOUT` and says nothing, and what
+        // is waited for here is real Git removing a copy, which a loaded Windows runner does
+        // slowly. The wait is the test's own, so its expiry is reported as such.
+        let permits = tokio::time::timeout(WAIT, self.agents.0.acquire_many(MAX_AGENTS))
+            .await
+            .expect("the agents did not settle")
+            .expect("the session is closed");
+        drop(permits);
         assert_eq!(self.agents.0.available_permits(), MAX_AGENTS as usize);
         assert_eq!(copies(self.tmp.path()), 0);
         let list = git(&self.root(), &["worktree", "list", "--porcelain"]);

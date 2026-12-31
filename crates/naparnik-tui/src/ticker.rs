@@ -66,6 +66,25 @@ mod tests {
         rx
     }
 
+    /// The ticks a late reader must find waiting: eight periods after the first one.
+    const MISSED: usize = 9;
+    /// The longest wait for them: a slow machine only makes it longer.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Waits until `count` ticks wait in the channel. The ticks themselves are the event: a sleep
+    /// also waits for the thread that sends them, and a loaded machine may not run that thread
+    /// during it at all, which leaves nothing waiting for the reader.
+    fn waiting(ticker: &Ticker, count: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while ticker.rx.len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "the ticker did not send {count} ticks"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A ticker must deliver fresh ticks even with the runtime's only worker blocked.
     #[test]
     fn ticks_go_on_while_a_task_blocks_the_runtime_worker() {
@@ -102,14 +121,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_late_reader_gets_the_latest_tick_once() {
-        let mut ticker = Ticker::start(Duration::from_millis(5), Instant::now).unwrap();
+        let period = Duration::from_millis(5);
+        let mut ticker = Ticker::start(period, Instant::now).unwrap();
         let first = ticker.next().await.unwrap();
-        std::thread::sleep(Duration::from_millis(60));
+        // The reader is away while these ticks come; they wait for it.
+        waiting(&ticker, MISSED);
         let late = ticker.next().await.unwrap();
-        assert!(late.duration_since(first) >= Duration::from_millis(40));
-        // The ticks that waited were taken at once: the next one is a fresh one.
+        // The latest of the ticks that waited, not the first of them: the ticks are a period apart.
+        assert!(late.duration_since(first) >= period * (MISSED as u32 - 1));
+        // The ticks that waited were taken at once: no tick older than the one taken is left, so
+        // the next one is a fresh one.
+        while let Ok(left) = ticker.rx.try_recv() {
+            assert!(left > late, "a tick that waited is still in the queue");
+        }
         let next = ticker.next().await.unwrap();
         assert!(next > late);
-        assert!(ticker.rx.is_empty() || ticker.rx.len() <= 1);
     }
 }

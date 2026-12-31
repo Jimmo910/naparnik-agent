@@ -37,7 +37,12 @@ mod submodules;
 pub(super) mod support;
 
 const PARENT: &str = "PARENT-INPUT";
-const WAIT: Duration = Duration::from_secs(20);
+/// How long a test waits for the engine. The code-agent tests wait for real Git, not for the fake
+/// server: making a copy, saving a patch and removing the copy are a dozen processes, and a loaded
+/// Windows runner starts each of them slowly. The wait is longer than the program itself gives one
+/// Git call (`naparnik_tools::worktree`, 120 s), so a Git call that slow is reported by the program
+/// with its own message instead of by a wait of the test.
+const WAIT: Duration = Duration::from_secs(120);
 
 #[test]
 fn a_copy_refusal_shows_the_included_file_and_the_checked_path() {

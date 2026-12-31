@@ -32,9 +32,13 @@ pub fn new_session_id() -> String {
 
 /// A new session id for `time`.
 pub fn new_session_id_at(time: SystemTime) -> String {
+    id_at(time, random_u64())
+}
+
+/// The id of a session started at `time`: six random characters, five bits of `bits` each.
+fn id_at(time: SystemTime, mut bits: u64) -> String {
     let mut id = format_compact(time);
     id.push('-');
-    let mut bits = random_u64();
     for _ in 0..SUFFIX_LEN {
         // `bits & 31` < 32 = ALPHABET.len().
         id.push(char::from(
@@ -118,8 +122,15 @@ mod tests {
     #[test]
     fn ids_are_unique_and_sort_by_time() {
         let t = UNIX_EPOCH + Duration::from_secs(1_797_589_230);
-        let ids: HashSet<String> = (0..1000).map(|_| new_session_id_at(t)).collect();
+        // Six characters are 30 bits: a thousand draws from them collide once in a few thousand
+        // runs, which would say nothing about the program. So the bits come from an odd multiple
+        // of the number of the id (a permutation of the 30-bit values), and `random_u64` is
+        // checked to give a thousand different ones of its own.
+        let bits = |n: u64| n.wrapping_mul(0x9e37_79b1) & 0x3fff_ffff;
+        let ids: HashSet<String> = (0..1000_u64).map(|n| id_at(t, bits(n))).collect();
         assert_eq!(ids.len(), 1000);
+        let random: HashSet<u64> = (0..1000).map(|_| random_u64()).collect();
+        assert_eq!(random.len(), 1000);
         let earlier = new_session_id_at(t - Duration::from_secs(1));
         let later = new_session_id_at(t + Duration::from_secs(1));
         assert!(ids.iter().all(|id| earlier < *id && *id < later));
