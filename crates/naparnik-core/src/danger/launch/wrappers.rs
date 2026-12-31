@@ -144,6 +144,18 @@ fn separate_value(short: &str, switches: &str, values: &str) -> Option<bool> {
     Some(false)
 }
 
+/// Locate the program operand without changing which process receives stdin.
+pub(super) fn launcher<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
+    match name {
+        "strace" | "unshare" | "winpty" => operands(args, "", "", &[]),
+        "chroot" => operands(args, "", "", &[])?.get(1..),
+        "runuser" if matches!(args.first()?.text.as_str(), "-u" | "--user") => {
+            operands(args, "", "u", &["--user"])
+        }
+        _ => command(name, args),
+    }
+}
+
 pub(super) fn command<'a>(name: &str, args: &'a [Word]) -> Option<&'a [Word]> {
     match name {
         "ionice" => operands(args, "t", "cn", &["--class", "--classdata"]),
@@ -442,7 +454,7 @@ fn cargo_run(args: &[Word]) -> Option<bool> {
     }) || options.iter().any(|w| {
         matches!(
             w.text.as_str(),
-            "--bin=naparnik" | "--package=naparnik-cli" | "-p=naparnik-cli"
+            "--bin=naparnik" | "--package=naparnik-cli" | "-p=naparnik-cli" | "-pnaparnik-cli"
         )
     });
     target.then(|| needs_approval(after(rest, end + 1)))

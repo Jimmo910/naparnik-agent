@@ -117,6 +117,12 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
     let mut inputs = inputs::Inputs::default();
     for (index, pipeline) in script.pipelines.iter().enumerate() {
         inputs.piped = false;
+        let next = script.pipelines.get(index + 1).and_then(|p| p.first());
+        if let [command] = pipeline.as_slice()
+            && positional_call(&command.words, next, script.depth, bindings)
+        {
+            return true;
+        }
         for command in pipeline {
             for nested in &command.nested {
                 let mut piped = false;
@@ -141,7 +147,6 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
             {
                 return true;
             }
-            let next = script.pipelines.get(index + 1).and_then(|p| p.first());
             bindings.bind_function(&command.words, next);
             let words = bindings.bind(&command.words);
             if invokes(words, script.depth, bindings)
@@ -153,6 +158,27 @@ fn scan_output<'a>(script: &'a Script, bindings: &mut Bindings<'a>, output: &mut
         *output |= inputs.piped;
     }
     false
+}
+
+/// Also check a call immediately after a plain shell `set` without options.
+fn positional_call(
+    words: &[Word],
+    next: Option<&Command>,
+    depth: usize,
+    bindings: &Bindings<'_>,
+) -> bool {
+    let ([set, first, ..], Some(next)) = (words, next) else {
+        return false;
+    };
+    if set.source != "set"
+        || first.raw.starts_with(['-', '+'])
+        || !next.words.iter().any(|word| word.raw.contains('$'))
+    {
+        return false;
+    }
+    let mut local = bindings.clone();
+    local.positional(words);
+    invokes(&next.words, depth, &local)
 }
 
 fn direct(exe: &Word, raw: &str, name: &str, text: &str, bindings: &Bindings<'_>) -> bool {
@@ -172,8 +198,22 @@ fn command_options(args: &[Word]) -> bool {
 
 fn invokes(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
     blocks::in_words(words, depth, bindings)
+        || assigned_launch(words, bindings)
         || (bindings.has_aliases() && invocation(words, depth, bindings, true))
         || invocation(words, depth, bindings, false)
+}
+
+/// PowerShell allows a space on just the left of the assignment operator.
+fn assigned_launch(words: &[Word], bindings: &Bindings<'_>) -> bool {
+    let [variable, program, args @ ..] = words else {
+        return false;
+    };
+    variable.source.starts_with('$')
+        && program
+            .source
+            .strip_prefix('=')
+            .is_some_and(|name| !name.starts_with(['\'', '"']) && is_naparnik(&normalize(name)))
+        && program_approval(program, args, bindings)
 }
 
 fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases: bool) -> bool {
@@ -220,6 +260,7 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             "env" if wrappers::windows_env(args) => return true,
             "." if cfg!(windows) => args,
             "env" => match wrappers::environment(args) {
+                Ok(rest) if environment_shell(rest, depth, bindings) => return true,
                 Ok(rest) => rest,
                 Err(line) => return check(&line, depth + 1, bindings),
             },
@@ -229,7 +270,7 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
             },
             "find" => return find_commands(args, depth, bindings),
             _ if SHELLS.contains(&name.as_str()) => return shell(args, depth, bindings),
-            _ => match wrappers::command(name, args) {
+            _ => match wrappers::launcher(name, args) {
                 Some(rest) => rest,
                 _ => {
                     return wrappers::script(name, args, depth, bindings)
@@ -239,6 +280,22 @@ fn invocation(mut words: &[Word], depth: usize, bindings: &Bindings<'_>, aliases
         };
     }
     false
+}
+
+/// Check the child shell with its own environment as well as the outer one.
+fn environment_shell(words: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
+    if !words.first().is_some_and(|w| is_assignment(&w.text)) {
+        return false;
+    }
+    let Some((exe, args)) = program(words) else {
+        return false;
+    };
+    if !SHELLS.contains(&normalize(&exe.raw).as_str()) {
+        return false;
+    }
+    let mut local = bindings.clone();
+    local.bind(words);
+    shell(args, depth, &local)
 }
 
 fn shell(args: &[Word], depth: usize, bindings: &Bindings<'_>) -> bool {
