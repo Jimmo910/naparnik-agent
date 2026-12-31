@@ -100,6 +100,33 @@ async fn the_conversation_and_its_journal_do_not_know_the_question() {
     assert_eq!(resumed.leaf_uuid.as_deref(), Some("a2"));
 }
 
+#[tokio::test]
+async fn the_side_question_keeps_the_wait_for_live_display() {
+    let wait = Some(std::time::Duration::from_secs(300));
+    let script = ScriptedBackend::new();
+    script
+        .expect_create("conv-1")
+        .expect_send(SseBuilder::answer("u1", "a1", "Первый."))
+        .expect_send_err(ApiError::Http {
+            status: 429,
+            error_type: None,
+            message: "slow".into(),
+            retry_after: wait,
+        })
+        .always_budget(Ok(budget()));
+    let (log, data) = (Log::default(), tempfile::tempdir().unwrap());
+    let mut h = start(script, &log, data.path()).await;
+    h.input("раз");
+    h.turn().await;
+    btw(&h);
+    let events = h.turn().await;
+    assert!(
+        matches!(events.last(), Some(Event::Error { rate_limit: Some(limit), .. })
+        if limit.wait == wait)
+    );
+    h.finish().await;
+}
+
 /// Neither a refused request, nor a broken stream, nor an interrupt moves the conversation.
 #[tokio::test]
 async fn a_failed_or_interrupted_question_changes_nothing() {
@@ -117,6 +144,7 @@ async fn a_failed_or_interrupted_question_changes_nothing() {
             status: 500,
             error_type: None,
             message: "сбой".into(),
+            retry_after: None,
         })
         .expect_send(ScriptedStream::sse(begun()).cut_after(2))
         .expect_send(ScriptedStream::sse(begun()).hang())

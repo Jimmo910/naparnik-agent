@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "rate_limit.rs"]
+mod rate_limit;
+
 const SCAN: &str = "00000000-0000-4000-8000-000000000061";
 const SHEET: &str = "00000000-0000-4000-8000-000000000062";
 const INPUT: &[&str] = &[

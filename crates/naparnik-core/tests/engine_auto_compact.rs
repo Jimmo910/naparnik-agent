@@ -168,6 +168,7 @@ async fn a_refused_compaction_between_turns_stops_before_sending_the_question() 
             status: 403,
             error_type: Some("access_denied".into()),
             message: "refused".into(),
+            retry_after: None,
         }))
         .expect_send(answer(Some("a1"), "u2", "a2", &[], 10))
         .always_budget(Ok(budget()));
@@ -321,6 +322,7 @@ async fn an_explicit_compaction_refusal_stops_before_the_next_tool() {
                 status,
                 error_type: Some(code.into()),
                 message: "refused".into(),
+                retry_after: None,
             }));
         let log = Log::default();
         let tools = registry(vec![FakeTool::new("read_file", Risk::ReadOnly, &log)]);
@@ -429,6 +431,7 @@ fn too_large() -> ApiError {
         status: 413,
         error_type: None,
         message: "too large".into(),
+        retry_after: None,
     }
 }
 
@@ -536,6 +539,7 @@ async fn replacing_a_lost_conversation_requires_a_new_read() {
             status: 404,
             error_type: Some("resource_not_found".into()),
             message: "Conversation not found".into(),
+            retry_after: None,
         })
         .expect_create("conv-2");
     require_new_read(h, None).await;
@@ -596,6 +600,7 @@ async fn an_unknown_compaction_outcome_requires_a_new_read() {
             status: 502,
             error_type: None,
             message: "bad gateway".into(),
+            retry_after: None,
         },
         ApiError::Decode {
             message: "missing result.status".into(),
@@ -622,6 +627,7 @@ async fn a_refused_compaction_keeps_the_read_record() {
             status: 409,
             error_type: None,
             message: "busy".into(),
+            retry_after: None,
         }));
     h.input("читай");
     h.turn().await;
@@ -844,6 +850,7 @@ async fn a_failed_auto_compaction_runs_once_and_warns_once() {
             status: 500,
             error_type: Some("internal".into()),
             message: "boom".into(),
+            retry_after: None,
         }),
         "boom",
     )

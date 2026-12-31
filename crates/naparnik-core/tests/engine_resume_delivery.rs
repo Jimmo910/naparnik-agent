@@ -22,6 +22,7 @@ fn refused(status: u16) -> ApiError {
         status,
         error_type: None,
         message: "refused".into(),
+        retry_after: None,
     }
 }
 

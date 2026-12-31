@@ -133,6 +133,17 @@ impl<O: Write, E: Write> Renderer<O, E> {
         self.err.flush()
     }
 
+    fn show_error(
+        &mut self,
+        kind: naparnik_api::ErrorKind,
+        message: &str,
+        limit: Option<&naparnik_api::RateLimit>,
+    ) -> io::Result<()> {
+        self.streamed.clear();
+        let detail = describe_with_hint(kind, message, limit, self.network_hint.as_deref());
+        self.note(&format!("{}: {detail}", text::ERROR))
+    }
+
     #[expect(clippy::too_many_lines)] // gates: existing offender
     pub fn event(&mut self, event: &Event) -> io::Result<()> {
         match event {
@@ -222,14 +233,11 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 self.note(&format!("{}: {message}", text::WARNING))?;
             }
             Event::Notice { message } => self.note(message)?,
-            Event::Error { kind, message } => {
-                self.streamed.clear();
-                self.note(&format!(
-                    "{}: {}",
-                    text::ERROR,
-                    describe_with_hint(*kind, message, self.network_hint.as_deref())
-                ))?;
-            }
+            Event::Error {
+                kind,
+                message,
+                rate_limit,
+            } => self.show_error(*kind, message, rate_limit.as_ref())?,
             Event::Status {
                 context_percent,
                 sliding_5h_percent,
@@ -979,6 +987,7 @@ mod tests {
             Event::Error {
                 kind: naparnik_api::ErrorKind::Unauthorized,
                 message: "401".into(),
+                rate_limit: None,
             },
         ]);
         assert_eq!(out, "Начал\n");

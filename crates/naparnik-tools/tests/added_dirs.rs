@@ -273,6 +273,7 @@ async fn a_later_refusal_preserves_updates_to_earlier_directory_rules() {
                 status: 413,
                 error_type: None,
                 message: "too large".into(),
+                retry_after: None,
             });
         }
         script.expect_send(SseBuilder::answer("u3", "a3", "Done"));
@@ -314,6 +315,7 @@ async fn the_next_read_supplies_the_rules_after_an_unconfirmed_batch() {
                     status: 413,
                     error_type: None,
                     message: "too large".into(),
+                    retry_after: None,
                 });
             }
         }

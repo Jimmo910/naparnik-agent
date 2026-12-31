@@ -911,6 +911,7 @@ mod tests {
         let cut = [
             Event::TurnInterrupted,
             Event::Error {
+                rate_limit: None,
                 kind: naparnik_api::ErrorKind::Other,
                 message: "сбой".into(),
             },

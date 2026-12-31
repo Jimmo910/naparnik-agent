@@ -136,7 +136,7 @@ impl Client {
             let (status, delay, bytes) = response.map_err(|e| self.response_error(&e))?;
             retry_after = delay;
             if !status.is_success() {
-                return Err(self.http_error(status.as_u16(), &bytes));
+                return Err(self.http_error(status.as_u16(), &bytes, delay));
             }
             self.parse(&bytes)
         };

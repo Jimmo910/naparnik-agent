@@ -678,10 +678,7 @@ impl State {
     }
 
     fn emit_error(&self, error: &ApiError) {
-        self.emit(Event::Error {
-            kind: error.kind(),
-            message: error.to_string(),
-        });
+        self.emit(Event::api_error(error));
     }
 
     /// An op that arrived while a turn runs. `true`: stop the turn.
@@ -762,6 +759,7 @@ impl State {
                 self.emit(Event::Error {
                     kind: ErrorKind::BudgetExceeded,
                     message,
+                    rate_limit: None,
                 });
                 return;
             }

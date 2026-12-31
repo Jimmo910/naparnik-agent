@@ -23,7 +23,7 @@ fn width() -> u16 {
 
 impl Repl {
     pub(super) async fn show_reset_time(&mut self, event: &Event) -> std::io::Result<()> {
-        if let Event::Error { kind, message } = event
+        if let Event::Error { kind, message, .. } = event
             && budget::wants_reset_time(*kind, message)
         {
             tokio::select! {

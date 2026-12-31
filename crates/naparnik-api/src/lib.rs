@@ -33,8 +33,8 @@ pub use client::{
 };
 pub use diagnostics::Diagnostics;
 pub use error::{
-    ApiError, AttachmentErrorCode, AttachmentFailure, BuildError, ErrorKind, TimeoutKind,
-    render_error_value,
+    ApiError, AttachmentErrorCode, AttachmentFailure, BuildError, ErrorKind, RateLimit,
+    TimeoutKind, render_error_value,
 };
 pub use key::{ApiKey, KeyError};
 pub use packet::{

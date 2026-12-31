@@ -495,6 +495,7 @@ async fn a_message_behind_the_results_of_a_cut_send_is_a_warning() {
             status: 400,
             error_type: None,
             message: "already closed".into(),
+            retry_after: None,
         })
         .expect_send(answer(Some("t1"), moved("a1", "t1"), "u2", "a2"))
         .expect_saved(vec![saved_result("t1", "a1", "c1")]);
@@ -766,6 +767,7 @@ async fn a_resume_after_a_stop_of_the_results_still_warns() {
         status: 409,
         error_type: Some("conflict".into()),
         message: "занято".into(),
+        retry_after: None,
     };
     let (result, assistant) = (id("t1"), id("a1"));
     let closed =

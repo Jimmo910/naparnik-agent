@@ -470,7 +470,7 @@ impl Client {
                 (self.sleep)(self.rate_limit_delay(attempt, retry_after)).await;
                 continue;
             }
-            return Err(self.http_error(status, &bytes));
+            return Err(self.http_error(status, &bytes, retry_after));
         };
         Ok(event_stream(
             response.bytes_stream(),
@@ -487,8 +487,8 @@ impl Client {
         }
     }
 
-    fn http_error(&self, status: u16, body: &[u8]) -> ApiError {
-        ApiError::http_body(status, body, Some(&self.key))
+    fn http_error(&self, status: u16, body: &[u8], retry_after: Option<Duration>) -> ApiError {
+        ApiError::http_body(status, body, Some(&self.key), retry_after)
     }
 
     fn response_error(&self, error: &ReadError) -> ApiError {
@@ -605,7 +605,7 @@ impl Client {
                 (self.sleep)(self.retry.base_delay).await;
                 continue;
             }
-            return Err(self.http_error(status, &bytes));
+            return Err(self.http_error(status, &bytes, retry_after));
         }
     }
 
@@ -886,5 +886,25 @@ mod tests {
             client.rate_limit_delay(1, Some(Duration::from_secs(900))),
             Duration::from_secs(30)
         );
+    }
+
+    /// `Retry-After` in seconds is read as it is; a missing header, a negative, a fractional, a
+    /// date and an overflowing value are not a number of seconds this client can use.
+    #[test]
+    fn retry_after_reads_only_whole_seconds() {
+        let read = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+            retry_after(&headers)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), None);
+        assert_eq!(read("300"), Some(Duration::from_secs(300)));
+        assert_eq!(read(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(read("0"), Some(Duration::ZERO));
+        assert_eq!(read("-5"), None);
+        assert_eq!(read("abc"), None);
+        assert_eq!(read("1.5"), None);
+        assert_eq!(read("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(read("18446744073709551616"), None);
     }
 }

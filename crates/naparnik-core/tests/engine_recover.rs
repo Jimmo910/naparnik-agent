@@ -282,6 +282,7 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
         status: 500,
         error_type: Some("internal".into()),
         message: "сбой сервера".into(),
+        retry_after: None,
     };
     let cases = [
         (0, Ok(Vec::new()), None),
@@ -319,7 +320,7 @@ async fn without_a_saved_answer_the_turn_ends_with_the_error_of_the_stream() {
         assert!(
             matches!(
                 events.last(),
-                Some(Event::Error { kind: ErrorKind::Network, message })
+                Some(Event::Error { kind: ErrorKind::Network, message, .. })
                     if message.contains("connection cut")
             ),
             "{events:?}"
@@ -647,6 +648,7 @@ fn gone() -> ApiError {
         status: 404,
         error_type: Some("resource_not_found".into()),
         message: "Conversation not found".into(),
+        retry_after: None,
     }
 }
 

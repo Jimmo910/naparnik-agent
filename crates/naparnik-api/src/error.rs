@@ -1,6 +1,7 @@
 //! API errors: HTTP errors before a stream, errors inside a stream, transport failures.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -38,6 +39,9 @@ pub enum ApiError {
         status: u16,
         error_type: Option<String>,
         message: String,
+        /// The server's `Retry-After` as parsed, if it sent one: data for the caller's own text,
+        /// never part of [`ApiError`]'s own message.
+        retry_after: Option<Duration>,
     },
     /// An error packet inside a stream that had already started with HTTP 200.
     #[error("{}{}: {message}", text::STREAM_ERROR, type_suffix(.error_type))]
@@ -65,7 +69,11 @@ pub enum ApiError {
     },
     /// Safe explanation of an attachment failure, without the response body.
     #[error("{message}")]
-    AttachmentMessage { kind: ErrorKind, message: String },
+    AttachmentMessage {
+        kind: ErrorKind,
+        message: String,
+        rate_limit: Option<RateLimit>,
+    },
     #[error("{}", text::CANCELLED)]
     Cancelled,
     #[error("{}", text::INVALID_FILENAME)]
@@ -74,6 +82,13 @@ pub enum ApiError {
     FileTooLarge,
     #[error("{}", text::FILE_SIZE_MISMATCH)]
     FileSizeMismatch,
+}
+
+/// Live details for the caller. A refusal can name a file even without a usable wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimit {
+    pub wait: Option<Duration>,
+    pub filename: Option<String>,
 }
 
 /// The structured part of the two object-valued attachment errors.
@@ -200,6 +215,9 @@ impl ErrorKind {
     }
 }
 
+/// The longest wait a person is told about: a longer `Retry-After` is not a wait the server meant.
+const LONGEST_WAIT: Duration = Duration::from_secs(86_400);
+
 impl ApiError {
     /// The class of the error, from `error_type` first and the HTTP status second.
     pub fn kind(&self) -> ErrorKind {
@@ -246,6 +264,29 @@ impl ApiError {
         }
     }
 
+    /// The wait the server asked for, when it can be told to a person: above zero and no longer
+    /// than a day. `None` when it sent no `Retry-After` or an unreadable one. The error's own text
+    /// never names it: the caller decides whether and how to say it.
+    pub fn retry_after(&self) -> Option<Duration> {
+        let wait = match self {
+            Self::Http { retry_after, .. } => *retry_after,
+            Self::Attachment { source, .. } => source.retry_after(),
+            _ => None,
+        }?;
+        (!wait.is_zero() && wait <= LONGEST_WAIT).then_some(wait)
+    }
+
+    /// Preserve the status-based advice even when the body names another kind of error.
+    pub fn rate_limit(&self) -> Option<RateLimit> {
+        if let Self::AttachmentMessage { rate_limit, .. } = self {
+            return rate_limit.clone();
+        }
+        (self.status() == Some(429) || self.kind() == ErrorKind::RateLimited).then(|| RateLimit {
+            wait: self.retry_after(),
+            filename: None,
+        })
+    }
+
     pub fn attachment_code(&self) -> Option<AttachmentErrorCode> {
         if matches!(self, Self::FileTooLarge) {
             return Some(AttachmentErrorCode::FileTooLarge);
@@ -278,10 +319,15 @@ impl ApiError {
     /// Builds an [`ApiError::Http`] from a status and an error body
     /// `{"error": string | object | list, "error_type": "..."}`. Never echo a raw 422 body.
     pub fn from_http_body(status: u16, body: &[u8]) -> Self {
-        Self::http_body(status, body, None)
+        Self::http_body(status, body, None, None)
     }
 
-    pub(crate) fn http_body(status: u16, body: &[u8], key: Option<&ApiKey>) -> Self {
+    pub(crate) fn http_body(
+        status: u16,
+        body: &[u8],
+        key: Option<&ApiKey>,
+        retry_after: Option<Duration>,
+    ) -> Self {
         let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
         let detail = parsed.get("error").or_else(|| parsed.get("detail"));
         let code = parsed.get("error_type").and_then(Value::as_str);
@@ -291,6 +337,7 @@ impl ApiError {
                 status,
                 error_type: code.map(str::to_owned),
                 message: render_detail(value.unwrap_or(&Value::Null), status == 422),
+                retry_after,
             }
             .with_attachment(value);
             return match key {
@@ -313,6 +360,7 @@ impl ApiError {
             } else {
                 truncate_chars(raw, 300)
             },
+            retry_after,
         }
     }
 
@@ -507,7 +555,8 @@ mod tests {
             ApiError::Http {
                 status: 401,
                 error_type: Some("no_token".into()),
-                message: "No token provided".into()
+                message: "No token provided".into(),
+                retry_after: None
             }
         );
         assert_eq!(e.error_type(), Some("no_token"));
@@ -567,5 +616,42 @@ mod tests {
             panic!("not http")
         };
         assert_eq!(message, text::NO_DETAILS);
+    }
+
+    /// The wait is data for the caller's own text: it never changes the error's message, which
+    /// goes into events, journals and `exec --json`.
+    #[test]
+    fn the_wait_is_data_and_not_part_of_the_message() {
+        let limited = |wait: Option<Duration>| ApiError::Http {
+            status: 429,
+            error_type: Some("rate_limit_exceeded".into()),
+            message: "Too many requests".into(),
+            retry_after: wait,
+        };
+        let e = limited(Some(Duration::from_secs(300)));
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(300)));
+        assert_eq!(
+            e.to_string(),
+            "ошибка сервера (HTTP 429, rate_limit_exceeded): Too many requests"
+        );
+        assert_eq!(limited(None).retry_after(), None);
+        // Zero and a wait longer than a day are not a wait a person can be told about.
+        assert_eq!(limited(Some(Duration::ZERO)).retry_after(), None);
+        assert_eq!(
+            limited(Some(Duration::from_secs(86_400))).retry_after(),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            limited(Some(Duration::from_secs(86_401))).retry_after(),
+            None
+        );
+        let file = ApiError::Attachment {
+            details: AttachmentFailure {
+                attachment_uuid: "00000000-0000-4000-8000-000000000001".into(),
+                status: AttachmentStatus::Ready,
+            },
+            source: Box::new(limited(Some(Duration::from_secs(7)))),
+        };
+        assert_eq!(file.retry_after(), Some(Duration::from_secs(7)));
     }
 }

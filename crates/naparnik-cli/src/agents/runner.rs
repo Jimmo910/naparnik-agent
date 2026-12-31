@@ -471,7 +471,7 @@ impl Child {
                 stopped_by_user, ..
             } => return self.completed(stopped_by_user),
             Event::TurnInterrupted => return self.interrupted(),
-            Event::Error { kind, message } => {
+            Event::Error { kind, message, .. } => {
                 return Some(if kind == ErrorKind::BudgetExceeded {
                     Status::Limit
                 } else {

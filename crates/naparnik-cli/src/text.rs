@@ -1,7 +1,11 @@
 //! User-facing strings of the `naparnik` binary (Russian). Kept in one place so they can be
 //! localised later.
 
+mod rate_limit;
+
 use naparnik_core::display::AsWritten;
+
+pub(crate) use rate_limit::plural;
 
 pub const ABOUT: &str = "Naparnik Agent - агент в терминале";
 pub const ARG_BASE_URL: &str = "Адрес сервера API (также NAPARNIK_BASE_URL)";
@@ -85,8 +89,6 @@ pub const NO_TARIFF: &str = "У ключа нет активной опции";
 pub const NO_TARIFF_HINT: &str = "Проверьте тариф сервиса 1С:Напарник на code.1c.ai/tokens.";
 pub const ACCESS_DENIED_HINT: &str = "Доступ запрещён: проверьте ключ и тариф (code.1c.ai/tokens). \
      Если диалог начат с другим ключом, начните новый";
-pub const RATE_LIMITED_HINT: &str =
-    "Сервер просит отправлять запросы реже; подождите минуту и повторите";
 pub const SERVER_ERROR_HINT: &str = "Ошибка на стороне сервера Напарника; повторите позже";
 pub const NOT_FOUND_HINT: &str = "Диалог не найден на сервере (возможно, удалён)";
 pub const CONFLICT_HINT: &str = "Генерация в этом диалоге уже идёт; подождите и повторите";

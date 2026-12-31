@@ -5,7 +5,7 @@ use std::time::Duration;
 use naparnik_api::{Attachment, AttachmentStatus, Client, ErrorKind};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Snapshot, State, Stop, failure, text, valid_uuid};
+use super::{Snapshot, State, Stop, failure, refusal, text, valid_uuid};
 use crate::engine::ToolQuestion;
 use crate::protocol::{ApprovalKind, Event};
 
@@ -147,11 +147,12 @@ impl State {
             Ok(file) => Ok(file),
             Err(error) => {
                 let reason = if error.error.status() == Some(429) {
+                    // The stored message uses raw seconds, including the historic fallback.
                     text::rate_limit(name, error.retry_after.unwrap_or(POLL).as_secs())
                 } else {
                     text::refused(name, &error.error)
                 };
-                Err(failure(error.error.kind(), reason))
+                Err(refusal(&error.error, Some(name), reason))
             }
         }
     }
@@ -181,7 +182,7 @@ impl State {
             match self.race(poll).await? {
                 Ok(Some(result)) if result.uuid == file.uuid => return Ok(result),
                 Ok(Some(_)) => return Err(failure(ErrorKind::Decode, text::inaccessible(name))),
-                Err(error) => return Err(failure(error.kind(), text::refused(name, &error))),
+                Err(error) => return Err(refusal(&error, Some(name), text::refused(name, &error))),
                 Ok(None) => self.ask_to_wait(name).await?,
             }
         }

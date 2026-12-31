@@ -1,11 +1,13 @@
 //! Exit codes and turning errors into messages for the user.
 
-use naparnik_api::{ApiError, ErrorKind};
+use naparnik_api::{ApiError, ErrorKind, RateLimit};
 use naparnik_core::config::SystemEnv;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
 
-use crate::{proxy, text};
+mod text;
+
+use crate::{proxy, text as common};
 
 /// The turn finished.
 pub const EXIT_OK: u8 = 0;
@@ -40,35 +42,51 @@ pub fn render(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-/// An API error with what to do about it.
+/// An API error with the same advice as its live event.
 pub fn describe_api_error(e: &ApiError) -> String {
-    display_message(&describe_error(e.kind(), &e.to_string()))
+    describe_api(e, None)
 }
 
 pub fn describe_api_error_at(e: &ApiError, server: &str) -> String {
     let hint = proxy::advice(&SystemEnv, Some(server));
-    display_message(&describe_with_hint(e.kind(), &e.to_string(), Some(&hint)))
+    describe_api(e, Some(&hint))
 }
 
-/// An error of `kind` with the text `e` and what to do about it (also for the engine's
-/// `Event::Error`, which carries the kind and the text).
-pub fn describe_error(kind: ErrorKind, e: &str) -> String {
-    describe_with_hint(kind, e, None)
+fn describe_api(e: &ApiError, hint: Option<&str>) -> String {
+    display_message(&describe_with_hint(
+        e.kind(),
+        &e.to_string(),
+        e.rate_limit().as_ref(),
+        hint,
+    ))
 }
 
-pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> String {
+/// The caller can supply the live rate limit and its own advice for a network error.
+pub fn describe_with_hint(
+    kind: ErrorKind,
+    e: &str,
+    rate_limit: Option<&RateLimit>,
+    hint: Option<&str>,
+) -> String {
+    if let Some(limit) = rate_limit {
+        return text::limited_error(e, limit);
+    }
     match kind {
-        ErrorKind::Unauthorized => format!("{} ({e}). {}", text::KEY_REJECTED, text::LOGIN_HINT),
-        ErrorKind::BudgetExceeded => format!("{e}. {}", text::BUDGET_EXCEEDED_HINT),
-        ErrorKind::NoActiveTariff => format!("{} ({e}). {}", text::NO_TARIFF, text::NO_TARIFF_HINT),
-        ErrorKind::AccessDenied => format!("{e}. {}", text::ACCESS_DENIED_HINT),
-        ErrorKind::RateLimited => format!("{e}. {}", text::RATE_LIMITED_HINT),
-        ErrorKind::Server => format!("{e}. {}", text::SERVER_ERROR_HINT),
-        ErrorKind::NotFound => format!("{} ({e})", text::NOT_FOUND_HINT),
-        ErrorKind::Conflict => format!("{} ({e})", text::CONFLICT_HINT),
+        ErrorKind::Unauthorized => {
+            format!("{} ({e}). {}", common::KEY_REJECTED, common::LOGIN_HINT)
+        }
+        ErrorKind::BudgetExceeded => format!("{e}. {}", common::BUDGET_EXCEEDED_HINT),
+        ErrorKind::NoActiveTariff => {
+            format!("{} ({e}). {}", common::NO_TARIFF, common::NO_TARIFF_HINT)
+        }
+        ErrorKind::AccessDenied => format!("{e}. {}", common::ACCESS_DENIED_HINT),
+        ErrorKind::RateLimited => format!("{e}. {}", text::rate_limited(None)),
+        ErrorKind::Server => format!("{e}. {}", common::SERVER_ERROR_HINT),
+        ErrorKind::NotFound => format!("{} ({e})", common::NOT_FOUND_HINT),
+        ErrorKind::Conflict => format!("{} ({e})", common::CONFLICT_HINT),
         ErrorKind::Network | ErrorKind::Timeout => {
             let proxy = hint.map_or_else(|| proxy::advice(&SystemEnv, None), str::to_owned);
-            format!("{e}. {}. {proxy}", text::NETWORK_HINT)
+            format!("{e}. {}. {proxy}", common::NETWORK_HINT)
         }
         _ => e.to_owned(),
     }
@@ -78,9 +96,14 @@ pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> Strin
 /// dialogue, `exec` and ACP call [`describe_with_hint`] themselves.
 pub fn with_advice(event: Event, hint: Option<&str>) -> Event {
     match event {
-        Event::Error { kind, message } => Event::Error {
+        Event::Error {
             kind,
-            message: describe_with_hint(kind, &message, hint),
+            message,
+            rate_limit,
+        } => Event::Error {
+            kind,
+            message: describe_with_hint(kind, &message, rate_limit.as_ref(), hint),
+            rate_limit,
         },
         other => other,
     }
@@ -115,6 +138,7 @@ pub(crate) fn every_kind() -> impl Iterator<Item = ErrorKind> {
 mod tests {
     use super::*;
     use anyhow::Context as _;
+    use std::time::Duration;
 
     #[test]
     fn unauthorized_mentions_login() {
@@ -145,10 +169,13 @@ mod tests {
 
     #[test]
     fn engine_errors_get_the_same_hints() {
-        let shown = describe_error(ErrorKind::Unauthorized, "401 invalid_token");
+        let shown = describe_with_hint(ErrorKind::Unauthorized, "401 invalid_token", None, None);
         assert!(shown.contains("naparnik login"), "{shown}");
         assert!(shown.contains("401 invalid_token"), "{shown}");
-        assert_eq!(describe_error(ErrorKind::Other, "boom"), "boom");
+        assert_eq!(
+            describe_with_hint(ErrorKind::Other, "boom", None, None),
+            "boom"
+        );
     }
 
     /// The first errors a new user can meet say what to do next: where the key comes from (401),
@@ -172,10 +199,46 @@ mod tests {
         );
         let slow = shown(429, br#"{"error":"x","error_type":"rate_limit_exceeded"}"#);
         assert!(slow.contains("HTTP 429"), "{slow}");
-        assert!(slow.contains(text::RATE_LIMITED_HINT), "{slow}");
+        assert!(slow.contains(&text::rate_limited(None)), "{slow}");
         let server = shown(502, b"Bad Gateway");
         assert!(server.contains("HTTP 502"), "{server}");
-        assert!(server.contains(text::SERVER_ERROR_HINT), "{server}");
+        assert!(server.contains(common::SERVER_ERROR_HINT), "{server}");
+    }
+
+    /// The wait the server asked for (`Retry-After`, 300 s in a live answer) is data on the error:
+    /// the advice names it, and the error's own text stays the server's words.
+    #[test]
+    fn the_wait_the_server_asked_for_is_named_in_the_advice() {
+        let e = ApiError::Http {
+            status: 429,
+            error_type: Some("rate_limit_exceeded".into()),
+            message: "Too many requests".into(),
+            retry_after: Some(Duration::from_secs(300)),
+        };
+        let shown = describe_api_error(&e);
+        assert!(shown.contains("подождите 5 минут и повторите"), "{shown}");
+        assert_eq!(shown.matches("запросы реже").count(), 1, "{shown}");
+        assert_eq!(
+            e.to_string(),
+            "ошибка сервера (HTTP 429, rate_limit_exceeded): Too many requests"
+        );
+    }
+
+    /// Replaying a journal cannot restore a wait from the live response.
+    #[test]
+    fn an_event_of_a_rate_limit_names_no_number() {
+        let shown = describe_with_hint(
+            ErrorKind::RateLimited,
+            "429 rate_limit_exceeded",
+            None,
+            None,
+        );
+        assert_eq!(
+            shown,
+            format!("429 rate_limit_exceeded. {}", text::rate_limited(None))
+        );
+        assert!(!shown.contains("минут"), "{shown}");
+        assert!(!shown.contains("секунд"), "{shown}");
     }
 
     #[test]
@@ -183,17 +246,17 @@ mod tests {
         let e = ApiError::from_http_body(403, br#"{"error":"x","error_type":"access_denied"}"#);
         let shown = describe_api_error(&e);
         assert!(shown.contains("HTTP 403"), "{shown}");
-        assert!(shown.contains(text::ACCESS_DENIED_HINT), "{shown}");
+        assert!(shown.contains(common::ACCESS_DENIED_HINT), "{shown}");
     }
 
     #[test]
     fn budget_and_network_hints() {
         let e = ApiError::from_http_body(402, br#"{"error":"x","error_type":"budget_exceeded"}"#);
         assert!(describe_api_error(&e).contains("naparnik budget"));
-        assert!(!describe_api_error(&e).contains(text::NO_TARIFF_HINT));
+        assert!(!describe_api_error(&e).contains(common::NO_TARIFF_HINT));
         let e = ApiError::Network {
             message: "refused".into(),
         };
-        assert!(describe_api_error(&e).contains(text::NETWORK_HINT));
+        assert!(describe_api_error(&e).contains(common::NETWORK_HINT));
     }
 }
