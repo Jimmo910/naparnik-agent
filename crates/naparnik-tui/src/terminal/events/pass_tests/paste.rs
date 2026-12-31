@@ -104,13 +104,33 @@ fn a_joined_enter_explains_the_line_break_and_waits_for_a_separate_press() {
         let draft = format!("{line}\n");
         assert!(apply(&mut ui, pass(at, keys(&draft))).is_empty());
         assert_eq!(ui.input.text(), draft);
-        assert!(screen(&ui).contains("Проверьте текст и нажмите Enter"));
+        let status = screen(&ui);
+        assert!(status.contains("Проверьте текст и нажмите Enter"));
+        assert!(status.contains("Повторите по подсказке"));
         let later = at + ANSWER_DELAY * 2;
         let hint = apply(&mut ui, pass(later, keys("\n")));
         assert!(format!("{hint:?}").contains("полсекунды"));
         assert!(!screen(&ui).contains("Проверьте текст и нажмите Enter"));
         assert_eq!(ui.input.text(), draft);
         assert!(ui.input.history().is_empty());
+    }
+}
+
+#[test]
+fn a_fast_final_pair_explains_why_the_command_stays_in_the_field() {
+    for (prefix, pair) in [("/n", "ew"), ("/m", "cp"), ("!", "ls")] {
+        let mut ui = app();
+        let mut at = Instant::now();
+        let gap = Duration::from_millis(100);
+        for event in keys(prefix) {
+            assert!(apply(&mut ui, pass(at, [event])).is_empty());
+            at += gap;
+        }
+        assert!(apply(&mut ui, pass(at, keys(pair))).is_empty());
+        let hint = apply(&mut ui, pass(at + gap, keys("\n")));
+        assert!(matches!(&hint[..], [AppEffect::InsertHistory(_)]));
+        assert!(format!("{hint:?}").contains("Похоже на вставку"));
+        assert_eq!(ui.input.text(), format!("{prefix}{pair}"));
     }
 }
 
