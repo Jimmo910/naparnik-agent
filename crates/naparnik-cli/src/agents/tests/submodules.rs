@@ -63,7 +63,7 @@ async fn a_patch_without_the_changes_of_a_submodule_says_so() {
         let tmp = with_submodule();
         let before = submodule(&tmp.path().join("proj"));
         let mut session = Session::start_in(tmp, one_coder(agent, parent), &Options::default());
-        session.turn().await;
+        session.turn_git().await;
         for report in [0, 1] {
             let result = session.fake.results(PARENT, report).remove(0);
             assert_eq!(result.status, ToolStatus::Ok, "{case}: {result:?}");
@@ -85,7 +85,7 @@ async fn an_agent_that_changed_only_a_submodule_has_no_patch_and_a_warning() {
         let agent = vec![calls(vec![change]), say("Сделал.")];
         let fake = one_coder(agent, vec![say("Итог.")]);
         let mut session = Session::start_in(with_submodule(), fake, &Options::default());
-        let events = session.turn().await;
+        let events = session.turn_git().await;
         let result = result(&session);
         let text = text_of(&result);
         assert!(text.contains("There is no patch"), "{case}: {text}");
@@ -115,6 +115,6 @@ async fn the_user_learns_about_the_submodule_of_an_interrupted_agent() {
         matches!(e, Event::Warning { message }
             if message.contains("изменения подмодулей") && message.ends_with(": sub, sub/f.txt"))
     };
-    session.until(warned).await;
+    session.until_git(warned).await;
     session.no_copies().await;
 }

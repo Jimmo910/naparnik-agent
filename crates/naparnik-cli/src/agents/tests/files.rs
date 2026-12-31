@@ -103,7 +103,8 @@ async fn reading_a_cut_output_goes_with_the_commands() {
         let first = start("a", &json!({}));
         let fake = fake(first, vec![say("Готово.")]);
         let mut session = Session::start_in(tmp, fake, &options);
-        session.turn().await;
+        // The header may make the agent a code agent, whose copy is real Git.
+        session.turn_git().await;
         let sent = &session.fake.sent("task-1")[0];
         let tools: Vec<&str> = sent.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tools, expected, "{header}");
