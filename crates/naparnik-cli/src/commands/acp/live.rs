@@ -1,5 +1,6 @@
 //! One session of the client: an engine, its turn and the question that waits for an answer.
 
+mod failure;
 mod slash;
 #[cfg(test)]
 mod tests;
@@ -300,7 +301,7 @@ impl Live {
                 }
                 event = self.session.handle.events.recv(), if self.asked.is_none() => match event {
                     Some(event) => self.event(event),
-                    None => return self.failed(ErrorKind::Other, crate::text::ENGINE_GONE),
+                    None => return self.failed(ErrorKind::Other, crate::text::ENGINE_GONE, None),
                 },
             }
         }
@@ -466,7 +467,11 @@ impl Live {
             }),
             // Without a cancel of the client: the user left the plan or stopped at the limits.
             Event::TurnInterrupted => self.end("end_turn"),
-            Event::Error { kind, message } => self.failed(kind, &message),
+            Event::Error {
+                kind,
+                message,
+                rate_limit,
+            } => self.failed(kind, &message, rate_limit.as_ref()),
             Event::Warning { message } | Event::ResumeFailed { message, .. } => {
                 self.note(format!("{}: {message}", crate::text::WARNING));
                 if compacted {
@@ -550,24 +555,6 @@ impl Live {
     fn unknown_result(&mut self, mut update: Value) {
         update["content"] = json!([view::block(text::CALL_UNKNOWN)]);
         self.update(&update);
-    }
-
-    fn failed(&mut self, kind: ErrorKind, message: &str) {
-        self.close_calls();
-        let message = errors::describe_with_hint(kind, message, Some(&self.ctx.network_hint()));
-        let message = sanitize(&message).into_owned();
-        match self.turn.take_if(|turn| !turn.cancelled) {
-            Some(turn) => {
-                let code = if kind == ErrorKind::Unauthorized {
-                    AUTH_REQUIRED
-                } else {
-                    INTERNAL_ERROR
-                };
-                self.peer.fail(&turn.request, &Failure::new(code, message));
-            }
-            None if self.turn.is_some() => self.end("cancelled"),
-            None => self.note(message),
-        }
     }
 
     /// A call can be visible before it runs. The engine reports calls it never ran before

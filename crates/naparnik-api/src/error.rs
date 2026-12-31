@@ -69,7 +69,11 @@ pub enum ApiError {
     },
     /// Safe explanation of an attachment failure, without the response body.
     #[error("{message}")]
-    AttachmentMessage { kind: ErrorKind, message: String },
+    AttachmentMessage {
+        kind: ErrorKind,
+        message: String,
+        rate_limit: Option<RateLimit>,
+    },
     #[error("{}", text::CANCELLED)]
     Cancelled,
     #[error("{}", text::INVALID_FILENAME)]
@@ -78,6 +82,13 @@ pub enum ApiError {
     FileTooLarge,
     #[error("{}", text::FILE_SIZE_MISMATCH)]
     FileSizeMismatch,
+}
+
+/// Live details for the caller. A refusal can name a file even without a usable wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimit {
+    pub wait: Option<Duration>,
+    pub filename: Option<String>,
 }
 
 /// The structured part of the two object-valued attachment errors.
@@ -263,6 +274,17 @@ impl ApiError {
             _ => None,
         }?;
         (!wait.is_zero() && wait <= LONGEST_WAIT).then_some(wait)
+    }
+
+    /// Preserve the status-based advice even when the body names another kind of error.
+    pub fn rate_limit(&self) -> Option<RateLimit> {
+        if let Self::AttachmentMessage { rate_limit, .. } = self {
+            return rate_limit.clone();
+        }
+        (self.status() == Some(429) || self.kind() == ErrorKind::RateLimited).then(|| RateLimit {
+            wait: self.retry_after(),
+            filename: None,
+        })
     }
 
     pub fn attachment_code(&self) -> Option<AttachmentErrorCode> {

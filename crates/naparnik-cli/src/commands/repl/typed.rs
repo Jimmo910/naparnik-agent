@@ -929,6 +929,7 @@ mod tests {
             stopped_by_user: false,
         };
         let failed = Event::Error {
+            rate_limit: None,
             kind: naparnik_api::ErrorKind::Network,
             message: "нет связи".into(),
         };
@@ -985,6 +986,7 @@ mod tests {
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
         repl.session.handle.events = rx;
         events.send(Event::Error {
+            rate_limit: None,
             kind: naparnik_api::ErrorKind::BudgetExceeded,
             message: "budget".into(),
         })?;

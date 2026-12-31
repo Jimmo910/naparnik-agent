@@ -1,8 +1,6 @@
 //! Exit codes and turning errors into messages for the user.
 
-use std::time::Duration;
-
-use naparnik_api::{ApiError, ErrorKind};
+use naparnik_api::{ApiError, ErrorKind, RateLimit};
 use naparnik_core::config::SystemEnv;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
@@ -44,32 +42,35 @@ pub fn render(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-/// An API error with what to do about it. The wait the server asked for (HTTP 429) is part of the
-/// advice here: only this call has the error's own data, the event paths carry the text alone.
+/// An API error with the same advice as its live event.
 pub fn describe_api_error(e: &ApiError) -> String {
-    display_message(&describe(e.kind(), &e.to_string(), e.retry_after(), None))
+    describe_api(e, None)
 }
 
 pub fn describe_api_error_at(e: &ApiError, server: &str) -> String {
     let hint = proxy::advice(&SystemEnv, Some(server));
-    display_message(&describe(
+    describe_api(e, Some(&hint))
+}
+
+fn describe_api(e: &ApiError, hint: Option<&str>) -> String {
+    display_message(&describe_with_hint(
         e.kind(),
         &e.to_string(),
-        e.retry_after(),
-        Some(&hint),
+        e.rate_limit().as_ref(),
+        hint,
     ))
 }
 
-/// An error of `kind` with the text `e` and what to do about it (also for the engine's
-/// `Event::Error`, which carries the kind and the text). `hint` is the caller's own advice for a
-/// network error; without it the proxy advice comes from the environment.
-pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> String {
-    describe(kind, e, None, hint)
-}
-
-/// The advice of `kind` for the text `e`; `wait` is the server's `Retry-After` when the caller has
-/// it (see [`ApiError::retry_after`]), otherwise the advice names no number.
-fn describe(kind: ErrorKind, e: &str, wait: Option<Duration>, hint: Option<&str>) -> String {
+/// The caller can supply the live rate limit and its own advice for a network error.
+pub fn describe_with_hint(
+    kind: ErrorKind,
+    e: &str,
+    rate_limit: Option<&RateLimit>,
+    hint: Option<&str>,
+) -> String {
+    if let Some(limit) = rate_limit {
+        return text::limited_error(e, limit);
+    }
     match kind {
         ErrorKind::Unauthorized => {
             format!("{} ({e}). {}", common::KEY_REJECTED, common::LOGIN_HINT)
@@ -79,7 +80,7 @@ fn describe(kind: ErrorKind, e: &str, wait: Option<Duration>, hint: Option<&str>
             format!("{} ({e}). {}", common::NO_TARIFF, common::NO_TARIFF_HINT)
         }
         ErrorKind::AccessDenied => format!("{e}. {}", common::ACCESS_DENIED_HINT),
-        ErrorKind::RateLimited => format!("{e}. {}", text::rate_limited(wait)),
+        ErrorKind::RateLimited => format!("{e}. {}", text::rate_limited(None)),
         ErrorKind::Server => format!("{e}. {}", common::SERVER_ERROR_HINT),
         ErrorKind::NotFound => format!("{} ({e})", common::NOT_FOUND_HINT),
         ErrorKind::Conflict => format!("{} ({e})", common::CONFLICT_HINT),
@@ -95,9 +96,14 @@ fn describe(kind: ErrorKind, e: &str, wait: Option<Duration>, hint: Option<&str>
 /// dialogue, `exec` and ACP call [`describe_with_hint`] themselves.
 pub fn with_advice(event: Event, hint: Option<&str>) -> Event {
     match event {
-        Event::Error { kind, message } => Event::Error {
+        Event::Error {
             kind,
-            message: describe_with_hint(kind, &message, hint),
+            message,
+            rate_limit,
+        } => Event::Error {
+            kind,
+            message: describe_with_hint(kind, &message, rate_limit.as_ref(), hint),
+            rate_limit,
         },
         other => other,
     }
@@ -163,10 +169,13 @@ mod tests {
 
     #[test]
     fn engine_errors_get_the_same_hints() {
-        let shown = describe_with_hint(ErrorKind::Unauthorized, "401 invalid_token", None);
+        let shown = describe_with_hint(ErrorKind::Unauthorized, "401 invalid_token", None, None);
         assert!(shown.contains("naparnik login"), "{shown}");
         assert!(shown.contains("401 invalid_token"), "{shown}");
-        assert_eq!(describe_with_hint(ErrorKind::Other, "boom", None), "boom");
+        assert_eq!(
+            describe_with_hint(ErrorKind::Other, "boom", None, None),
+            "boom"
+        );
     }
 
     /// The first errors a new user can meet say what to do next: where the key comes from (401),
@@ -215,11 +224,15 @@ mod tests {
         );
     }
 
-    /// The event paths carry the text alone (the wait is not in the protocol), so an event of a
-    /// rate-limited error names no number.
+    /// Replaying a journal cannot restore a wait from the live response.
     #[test]
     fn an_event_of_a_rate_limit_names_no_number() {
-        let shown = describe_with_hint(ErrorKind::RateLimited, "429 rate_limit_exceeded", None);
+        let shown = describe_with_hint(
+            ErrorKind::RateLimited,
+            "429 rate_limit_exceeded",
+            None,
+            None,
+        );
         assert_eq!(
             shown,
             format!("429 rate_limit_exceeded. {}", text::rate_limited(None))

@@ -270,6 +270,7 @@ impl Written {
 
     fn network_error(&mut self) {
         self.event(&Event::Error {
+            rate_limit: None,
             kind: naparnik_api::ErrorKind::Network,
             message: "сбой".into(),
         });

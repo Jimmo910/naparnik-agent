@@ -224,7 +224,7 @@ impl Turns {
                 });
             }
             Event::TurnInterrupted => return Some(Outcome::Interrupted),
-            Event::Error { kind, message } => {
+            Event::Error { kind, message, .. } => {
                 self.reset_time_wanted = budget::wants_reset_time(*kind, message);
                 return Some(if *kind == naparnik_api::ErrorKind::BudgetExceeded {
                     Outcome::Budget

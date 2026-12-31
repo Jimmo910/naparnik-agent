@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use naparnik_api::ErrorKind;
+use naparnik_api::{ApiError, ErrorKind, RateLimit};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AgentConsent, PermissionMode};
@@ -416,6 +416,9 @@ pub enum Event {
     Error {
         kind: ErrorKind,
         message: String,
+        /// Only for live display. JSON and journals retain the original message alone.
+        #[serde(skip)]
+        rate_limit: Option<RateLimit>,
     },
     /// Right after `SessionStarted`: the conversation of a resumed session cannot be continued
     /// (`kind: not_found` - deleted on the server; `access_denied` - not this key's). Also before
@@ -429,6 +432,14 @@ pub enum Event {
 }
 
 impl Event {
+    pub(crate) fn api_error(error: &ApiError) -> Self {
+        Self::Error {
+            kind: error.kind(),
+            message: error.to_string(),
+            rate_limit: error.rate_limit(),
+        }
+    }
+
     pub fn user(text: String) -> Self {
         Self::UserMessage {
             text,
@@ -829,6 +840,7 @@ mod tests {
             Event::Error {
                 kind: ErrorKind::Unauthorized,
                 message: "m".into(),
+                rate_limit: None,
             },
             r#"{"type":"error","kind":"unauthorized","message":"m"}"#,
         );

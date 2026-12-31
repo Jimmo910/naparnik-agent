@@ -7,7 +7,7 @@ use naparnik_api::{
     StreamEvent,
 };
 
-use super::{State, Stop, failure, text};
+use super::{State, Stop, failure, refusal, text};
 use crate::engine::{diagnostics::send_with_retry, gone, recover::Sent};
 use crate::server_tools;
 
@@ -180,13 +180,17 @@ impl State {
             .attachment()
             .and_then(|a| self.submitted_file(&a.attachment_uuid))
         else {
-            return failure(error.kind(), text::refused_message(error));
+            return refusal(error, None, text::refused_message(error));
         };
         if error.attachment_code() == Some(AttachmentErrorCode::ProcessingFailed) {
             file.status = AttachmentStatus::Failed;
             self.update_upload(&file);
         }
-        failure(error.kind(), text::refused(&file.filename, error))
+        refusal(
+            error,
+            Some(&file.filename),
+            text::refused(&file.filename, error),
+        )
     }
 
     async fn check_files(&mut self, sent: &Sent) -> Result<(), Stop> {
@@ -198,14 +202,14 @@ impl State {
             let check = self.race(client.get_attachment(&reference.uuid)).await?;
             if !matches!(&check, Ok(meta) if meta.uuid == file.uuid && meta.status == AttachmentStatus::Ready)
             {
-                let kind = check
-                    .as_ref()
-                    .err()
-                    .map_or(ErrorKind::NotFound, ApiError::kind);
-                if check.as_ref().is_err_and(|e| e.status() == Some(404)) {
-                    self.files.forget(&file.uuid);
+                let message = text::inaccessible(&file.filename);
+                if let Err(error) = check {
+                    if error.status() == Some(404) {
+                        self.files.forget(&file.uuid);
+                    }
+                    return Err(refusal(&error, Some(&file.filename), message));
                 }
-                return Err(failure(kind, text::inaccessible(&file.filename)));
+                return Err(failure(ErrorKind::NotFound, message));
             }
         }
         Ok(())

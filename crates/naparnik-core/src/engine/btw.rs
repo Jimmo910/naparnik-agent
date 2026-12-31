@@ -27,10 +27,7 @@ impl State {
                 stopped_by_user: false,
             },
             Err(Stop::Interrupted | Stop::Declined(_)) => Event::TurnInterrupted,
-            Err(Stop::Api(e)) => Event::Error {
-                kind: e.kind(),
-                message: e.to_string(),
-            },
+            Err(Stop::Api(e)) => Event::api_error(&e),
         };
         self.show(end);
     }

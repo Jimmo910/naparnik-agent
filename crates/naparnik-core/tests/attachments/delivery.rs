@@ -389,6 +389,43 @@ async fn upload_rate_limit_names_the_wait_without_sleeping_or_repeating() {
 }
 
 #[tokio::test]
+async fn a_rate_limit_during_an_access_recheck_keeps_the_file_and_the_wait() {
+    let server = MockServer::start();
+    upload(&server, "ready");
+    create(&server);
+    send(&server, MockResponse::empty(403));
+    for wait in ["3", "3", "300"] {
+        check(
+            &server,
+            MockResponse::empty(429).header("Retry-After", wait),
+        );
+    }
+    let mut engine = start(&server, common::config());
+    engine.submit_attachments(draft(ASK, &[NAME])).unwrap();
+    let events = turn(&mut engine).await;
+    let Some(Event::Error {
+        message,
+        rate_limit: Some(limit),
+        ..
+    }) = events.last()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        message,
+        "Не удалось получить файл \"stored.pdf\" на сервисе. Проверьте доступ или загрузите файл снова."
+    );
+    assert_eq!(limit.filename.as_deref(), Some("stored.pdf"));
+    assert_eq!(limit.wait, Some(Duration::from_secs(300)));
+    assert!(
+        engine.take_attachment_draft().unwrap().files[0]
+            .uploaded()
+            .is_some()
+    );
+    server.verify();
+}
+
+#[tokio::test]
 async fn a_conversation_refusal_is_not_a_file_error_when_files_are_accessible() {
     let server = MockServer::start();
     upload(&server, "ready");

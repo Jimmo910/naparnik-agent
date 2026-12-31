@@ -280,6 +280,29 @@ async fn a_prompt_error_uses_the_session_proxy_exception() {
 }
 
 #[tokio::test]
+async fn a_rate_limit_changes_only_the_prompt_error_message() {
+    let place = Place::new();
+    let server = MockServer::start();
+    let retry = MockResponse::empty(429).header("Retry-After", "0");
+    expect_message(&server, retry.clone());
+    server.expect_request(Expectation::post(&messages_path()).respond(retry));
+    let last = MockResponse::text(429, "slow").header("Retry-After", "300");
+    server.expect_request(Expectation::post(&messages_path()).respond(last));
+    connect(&place, place.load(&server.url()), async |mut client| {
+        let session = client.started().await;
+        client.prompt(3, &session);
+        let message = "ошибка сервера (HTTP 429): slow. Сервер просит отправлять запросы реже; \
+                       подождите 5 минут и повторите";
+        assert_eq!(
+            client.reply().await,
+            json!({"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":message}})
+        );
+    })
+    .await;
+    server.verify();
+}
+
+#[tokio::test]
 async fn a_prompt_streams_thoughts_and_text() {
     let place = Place::new();
     let server = MockServer::start();

@@ -338,7 +338,24 @@ impl State {
 }
 
 fn failure(kind: ErrorKind, message: String) -> Stop {
-    Stop::Api(ApiError::AttachmentMessage { kind, message })
+    Stop::Api(ApiError::AttachmentMessage {
+        kind,
+        message,
+        rate_limit: None,
+    })
+}
+
+/// Keep the safe, recorded explanation separate from the live retry advice.
+fn refusal(error: &ApiError, name: Option<&str>, message: String) -> Stop {
+    let mut rate_limit = error.rate_limit();
+    if let Some(limit) = &mut rate_limit {
+        limit.filename = name.map(str::to_owned);
+    }
+    Stop::Api(ApiError::AttachmentMessage {
+        kind: error.kind(),
+        message,
+        rate_limit,
+    })
 }
 
 fn valid_uuid(id: &str) -> bool {

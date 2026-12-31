@@ -801,9 +801,29 @@ mod tests {
     fn show_error_in(app: &mut App, kind: ErrorKind) -> String {
         app.handle(AppInput::Resize(1000, 40));
         let message = "detail".to_owned();
-        app.handle(AppInput::Engine(Event::Error { kind, message }));
+        app.handle(AppInput::Engine(Event::Error {
+            kind,
+            message,
+            rate_limit: None,
+        }));
         let lines: Vec<String> = app.transcript().map(ToString::to_string).collect();
         lines.join("\n")
+    }
+
+    #[test]
+    fn the_session_screen_uses_the_wait_on_a_live_event() {
+        let mut app = session_app(TuiOptions::from_env(PermissionMode::Ask, true));
+        app.handle(AppInput::Resize(1000, 40));
+        app.handle(AppInput::Engine(Event::Error {
+            kind: ErrorKind::RateLimited,
+            message: "slow".to_owned(),
+            rate_limit: Some(naparnik_api::RateLimit {
+                wait: Some(std::time::Duration::from_secs(300)),
+                filename: None,
+            }),
+        }));
+        let lines: Vec<String> = app.transcript().map(ToString::to_string).collect();
+        assert!(lines.join("\n").contains("подождите 5 минут и повторите"));
     }
 
     #[test]
@@ -843,6 +863,7 @@ mod tests {
                 crate::render::Renderer::new(Vec::new(), &mut stderr).with_network_hint(hint);
             renderer
                 .event(&Event::Error {
+                    rate_limit: None,
                     kind: ErrorKind::Network,
                     message: "detail".to_owned(),
                 })
@@ -857,7 +878,7 @@ mod tests {
     fn the_screen_says_what_to_do_about_every_kind_of_error() {
         for kind in every_kind() {
             let shown = shown_error(kind);
-            let expected = describe_with_hint(kind, "detail", None);
+            let expected = describe_with_hint(kind, "detail", None, None);
             assert!(shown.contains(&expected), "{kind:?}: {shown}");
         }
         let unauthorized = shown_error(ErrorKind::Unauthorized);

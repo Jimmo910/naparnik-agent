@@ -259,6 +259,7 @@ async fn without_an_interface_the_stop_is_a_budget_error_with_the_reset_time() {
     assert_eq!(
         events.last(),
         Some(&Event::Error {
+            rate_limit: None,
             kind: ErrorKind::BudgetExceeded,
             message: format!(
                 "лимит почти исчерпан: лимит за 5 часов израсходован на 98 % (сброс {RESET_LOCAL}); \

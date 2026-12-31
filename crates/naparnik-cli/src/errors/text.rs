@@ -4,6 +4,15 @@ use std::time::Duration;
 
 use crate::text::plural;
 
+/// File errors already contain retry instructions in the journal. Replace them as a whole.
+pub(super) fn limited_error(detail: &str, limit: &naparnik_api::RateLimit) -> String {
+    let advice = rate_limited(limit.wait);
+    match &limit.filename {
+        Some(name) => format!("Файл \"{name}\". {advice}"),
+        None => format!("{}. {advice}", detail.trim_end_matches('.')),
+    }
+}
+
 /// The advice for a request the server refused as too frequent (HTTP 429). `wait` is the server's
 /// `Retry-After` when it is known and usable (`ApiError::retry_after`): seconds under a minute,
 /// whole minutes rounded up otherwise. Without it the advice names no number.
@@ -29,6 +38,10 @@ fn the_rate_limit_advice_names_the_wait_in_words() {
     assert_eq!(
         wait(1),
         "Сервер просит отправлять запросы реже; подождите 1 секунду и повторите"
+    );
+    assert_eq!(
+        wait(2),
+        "Сервер просит отправлять запросы реже; подождите 2 секунды и повторите"
     );
     assert_eq!(
         wait(59),

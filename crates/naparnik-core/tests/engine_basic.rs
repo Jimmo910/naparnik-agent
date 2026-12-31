@@ -346,7 +346,7 @@ async fn error_mid_stream_ends_the_turn_and_the_next_input_works() {
     h.input("раз");
     let events = h.turn().await;
     match events.last() {
-        Some(Event::Error { kind, message }) => {
+        Some(Event::Error { kind, message, .. }) => {
             assert_eq!(*kind, ErrorKind::Server);
             assert!(message.contains("модель недоступна"), "{message}");
         }
@@ -730,7 +730,7 @@ async fn a_stream_closed_without_an_answer_is_a_network_error() {
         assert!(
             matches!(
                 events.last(),
-                Some(Event::Error { kind: ErrorKind::Network, message })
+                Some(Event::Error { kind: ErrorKind::Network, message, .. })
                     if message.contains("ответ модели не пришёл")
             ),
             "{events:?}"
