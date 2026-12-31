@@ -470,7 +470,7 @@ impl Client {
                 (self.sleep)(self.rate_limit_delay(attempt, retry_after)).await;
                 continue;
             }
-            return Err(self.http_error(status, &bytes));
+            return Err(self.http_error(status, &bytes, retry_after));
         };
         Ok(event_stream(
             response.bytes_stream(),
@@ -487,8 +487,8 @@ impl Client {
         }
     }
 
-    fn http_error(&self, status: u16, body: &[u8]) -> ApiError {
-        ApiError::http_body(status, body, Some(&self.key))
+    fn http_error(&self, status: u16, body: &[u8], retry_after: Option<Duration>) -> ApiError {
+        ApiError::http_body(status, body, Some(&self.key), retry_after)
     }
 
     fn response_error(&self, error: &ReadError) -> ApiError {
@@ -605,7 +605,7 @@ impl Client {
                 (self.sleep)(self.retry.base_delay).await;
                 continue;
             }
-            return Err(self.http_error(status, &bytes));
+            return Err(self.http_error(status, &bytes, retry_after));
         }
     }
 

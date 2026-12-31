@@ -1291,6 +1291,9 @@ macOS и `/proc/<pid>/environ` на Linux): `main` после разбора а�
 `naparnik-cli::errors::describe_error`. Построчный диалог, `exec` и ACP зовут её при показе
 `Event::Error`; TUI о CLI не знает, поэтому получает её через `App::set_event_wording`: каждое событие
 движка (и `/btw`, и после `/resume`) проходит `errors::with_advice`, и совет оказывается в тексте.
+При HTTP 429 срок ожидания из `Retry-After` назван словами в тексте самой ошибки
+(`naparnik_api::text::rate_limited`): так он доходит до всех интерфейсов, а `describe_error` не
+повторяет совет второй раз.
 Для вывода сообщений сервиса в терминал CLI использует `display::sanitize`.
 При ошибке сети `naparnik-cli::proxy::advice` и `doctor` выбирают переменную по протоколу сервера
 (`HTTP_PROXY` или `HTTPS_PROXY`, затем `ALL_PROXY`) и проверяют исключения `NO_PROXY` через

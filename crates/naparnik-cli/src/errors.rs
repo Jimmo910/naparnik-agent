@@ -1,6 +1,6 @@
 //! Exit codes and turning errors into messages for the user.
 
-use naparnik_api::{ApiError, ErrorKind};
+use naparnik_api::{ApiError, ErrorKind, text as api_text};
 use naparnik_core::config::SystemEnv;
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::Event;
@@ -62,7 +62,11 @@ pub fn describe_with_hint(kind: ErrorKind, e: &str, hint: Option<&str>) -> Strin
         ErrorKind::BudgetExceeded => format!("{e}. {}", text::BUDGET_EXCEEDED_HINT),
         ErrorKind::NoActiveTariff => format!("{} ({e}). {}", text::NO_TARIFF, text::NO_TARIFF_HINT),
         ErrorKind::AccessDenied => format!("{e}. {}", text::ACCESS_DENIED_HINT),
-        ErrorKind::RateLimited => format!("{e}. {}", text::RATE_LIMITED_HINT),
+        // An HTTP 429 already names the wait the server asked for (see
+        // `naparnik_api::text::rate_limited`); an error of another origin gets the advice
+        // without a number.
+        ErrorKind::RateLimited if e.contains(api_text::RATE_LIMITED) => e.to_owned(),
+        ErrorKind::RateLimited => format!("{e}. {}", api_text::rate_limited(None)),
         ErrorKind::Server => format!("{e}. {}", text::SERVER_ERROR_HINT),
         ErrorKind::NotFound => format!("{} ({e})", text::NOT_FOUND_HINT),
         ErrorKind::Conflict => format!("{} ({e})", text::CONFLICT_HINT),
@@ -115,6 +119,7 @@ pub(crate) fn every_kind() -> impl Iterator<Item = ErrorKind> {
 mod tests {
     use super::*;
     use anyhow::Context as _;
+    use std::time::Duration;
 
     #[test]
     fn unauthorized_mentions_login() {
@@ -172,10 +177,25 @@ mod tests {
         );
         let slow = shown(429, br#"{"error":"x","error_type":"rate_limit_exceeded"}"#);
         assert!(slow.contains("HTTP 429"), "{slow}");
-        assert!(slow.contains(text::RATE_LIMITED_HINT), "{slow}");
+        assert!(slow.contains(api_text::rate_limited(None)), "{slow}");
         let server = shown(502, b"Bad Gateway");
         assert!(server.contains("HTTP 502"), "{server}");
         assert!(server.contains(text::SERVER_ERROR_HINT), "{server}");
+    }
+
+    /// The wait the server asked for (`Retry-After`, 300 s in a live answer) is shown in words,
+    /// and the advice appears once: it comes with the error text, not as a second hint.
+    #[test]
+    fn the_wait_the_server_asked_for_is_shown_once() {
+        let advice = api_text::rate_limited(Some(Duration::from_secs(300)));
+        let e = ApiError::Http {
+            status: 429,
+            error_type: Some("rate_limit_exceeded".into()),
+            message: format!("Too many requests. {advice}"),
+        };
+        let shown = describe_api_error(&e);
+        assert!(shown.contains("подождите 5 минут и повторите"), "{shown}");
+        assert_eq!(shown.matches(api_text::RATE_LIMITED).count(), 1, "{shown}");
     }
 
     #[test]

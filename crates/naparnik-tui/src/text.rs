@@ -3,7 +3,8 @@
 use naparnik_core::config::ThemeName;
 
 pub const REPL_PROMPT: &str = "> ";
-pub(crate) const DRAFT_CONTINUED: &str = "Текст остался в черновике. Поле ответа пусто. Ответьте, когда пройдёт около двух секунд после последней клавиши.\r\n";
+pub(crate) const DRAFT_CONTINUED: &str = "Текст остался в черновике. Поле ответа пусто.\r\n\
+     Ответьте, когда пройдёт около двух секунд после последней клавиши.\r\n";
 pub(crate) const ANSWER_EMPTY: &str =
     "Поле ответа пусто. Подождите около двух секунд и повторите ввод.\r\n";
 
@@ -406,5 +407,16 @@ mod tests {
         assert_eq!(more_lines(12), "… ещё 12 строк");
         assert_eq!(more_lines(21), "… ещё 21 строка");
         assert_eq!(more_lines(25), "… ещё 25 строк");
+    }
+
+    /// The line dialogue prints a hint as it is, and the terminal breaks a long row mid-word:
+    /// every row of the draft hint fits a narrow window.
+    #[test]
+    fn the_draft_hint_fits_a_narrow_terminal() {
+        let hint = DRAFT_CONTINUED.trim_end();
+        assert!(hint.contains("\r\n"), "{hint}");
+        for row in hint.split("\r\n") {
+            assert!(row.chars().count() < 80, "{row}");
+        }
     }
 }

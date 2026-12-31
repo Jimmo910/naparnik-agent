@@ -1,6 +1,7 @@
 //! API errors: HTTP errors before a stream, errors inside a stream, transport failures.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -278,10 +279,15 @@ impl ApiError {
     /// Builds an [`ApiError::Http`] from a status and an error body
     /// `{"error": string | object | list, "error_type": "..."}`. Never echo a raw 422 body.
     pub fn from_http_body(status: u16, body: &[u8]) -> Self {
-        Self::http_body(status, body, None)
+        Self::http_body(status, body, None, None)
     }
 
-    pub(crate) fn http_body(status: u16, body: &[u8], key: Option<&ApiKey>) -> Self {
+    pub(crate) fn http_body(
+        status: u16,
+        body: &[u8],
+        key: Option<&ApiKey>,
+        retry_after: Option<Duration>,
+    ) -> Self {
         let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
         let detail = parsed.get("error").or_else(|| parsed.get("detail"));
         let code = parsed.get("error_type").and_then(Value::as_str);
@@ -292,7 +298,8 @@ impl ApiError {
                 error_type: code.map(str::to_owned),
                 message: render_detail(value.unwrap_or(&Value::Null), status == 422),
             }
-            .with_attachment(value);
+            .with_attachment(value)
+            .with_wait(retry_after);
             return match key {
                 Some(key) => error.redact(key),
                 None => error,
@@ -314,6 +321,25 @@ impl ApiError {
                 truncate_chars(raw, 300)
             },
         }
+        .with_wait(retry_after)
+    }
+
+    /// HTTP 429: what to do, with the wait the server asked for (`Retry-After`). The text of an
+    /// error goes to every interface as it is, so the advice is part of it.
+    fn with_wait(mut self, retry_after: Option<Duration>) -> Self {
+        if let Self::Http {
+            status: 429,
+            message,
+            ..
+        } = &mut self
+        {
+            if !message.ends_with(&['.', '!', '?', '…'][..]) {
+                message.push('.');
+            }
+            message.push(' ');
+            message.push_str(&text::rate_limited(retry_after));
+        }
+        self
     }
 
     pub(crate) fn redact(mut self, key: &ApiKey) -> Self {
