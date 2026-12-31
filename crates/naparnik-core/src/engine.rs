@@ -34,10 +34,10 @@
 //! (with the last plan, if any) and the read tracker is emptied. A compaction (of any outcome)
 //! holds auto-compaction back (both checks, between turns and in a turn) until a usage report
 //! since it showed the context below the threshold of the check, or at least
-//! [`COMPACT_REGROWTH`] of `max_context` added on top of the size after the compaction (or
-//! [`Op::NewConversation`]): a compaction that did not shrink the context is not repeated every
-//! round. Quota and access refusals stop the turn. `compact_limited` and other recoverable
-//! failures warn once per conversation.
+//! [`COMPACT_REGROWTH`] of `max_context` was added, or [`Op::NewConversation`] reset the state.
+//! The first report measures growth from the size before compaction. Later reports measure
+//! growth from that first report. Quota and access refusals stop the turn. `compact_limited`
+//! and other recoverable failures warn once per conversation.
 //!
 //! Budget ([`EngineConfig::budget`]): the engine's own checks warn once per limit and session when
 //! the limit's use reaches `warn_percent`. When the last known use of a limit is at or above
@@ -121,9 +121,8 @@ pub const BUDGET_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_ROUNDS_PER_TURN: u32 = 50;
 /// `output_preview` of [`Event::ToolCallFinished`] keeps at most this many characters.
 pub const PREVIEW_CHARS: usize = 2000;
-/// After a compaction, auto-compaction comes back once this share of `max_context` was added on
-/// top of the size after the compaction (see the module docs). Small enough to be reachable
-/// from any threshold up to 0.90.
+/// After a compaction, auto-compaction comes back once this share of `max_context` was added
+/// (see the module docs). Small enough to be reachable from any threshold up to 0.90.
 pub const COMPACT_REGROWTH: f64 = 0.10;
 
 /// Saves an "allow always" rule in the user configuration for this project.
