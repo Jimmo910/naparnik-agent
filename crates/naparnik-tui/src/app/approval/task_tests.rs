@@ -209,6 +209,51 @@ fn an_unmarked_path_offers_escape_before_scrolling() {
 }
 
 #[test]
+fn a_long_command_suggests_a_taller_window_until_scrolling_fits() {
+    for (height, reason) in [(13, None), (15, Some("нужна сеть"))] {
+        let mut app = command(80, "echo first\necho next\necho last".into());
+        app.approval.as_mut().unwrap().reason = reason.map(str::to_owned);
+        app.handle(AppInput::Resize(80, height));
+        let low = screen(&app);
+        assert!(low.contains("Увеличьте высоту окна"), "{low}");
+        assert!(!low.contains("PgDn"), "{low}");
+
+        app.handle(AppInput::Resize(80, height + 1));
+        let first = screen(&app);
+        assert!(first.contains("echo first"), "{first}");
+        assert!(first.contains("PgDn"), "{first}");
+        assert!(!first.contains("Увеличьте высоту окна"), "{first}");
+        let mut at = Instant::now();
+        assert!(press(&mut app, &mut at, KeyCode::PageDown).is_empty());
+        assert!(screen(&app).contains("echo next"));
+    }
+}
+
+#[test]
+fn a_low_window_keeps_the_command_height_hint_after_key_presses() {
+    for height in [1, 2, 4, 13] {
+        let mut app = command(80, "echo first\necho next\necho last".into());
+        app.handle(AppInput::Resize(80, height));
+        screen(&app);
+        let mut at = Instant::now();
+        for code in [
+            KeyCode::PageDown,
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+            KeyCode::Tab,
+            KeyCode::Esc,
+        ] {
+            assert!(press(&mut app, &mut at, code).is_empty());
+            let prompt = app.approval.as_ref().unwrap();
+            assert!(prompt.pending.is_none() && prompt.comment.is_none());
+            assert_eq!(prompt.scroll.seen.get(), 0);
+            let shown = screen(&app);
+            assert!(shown.contains("Увеличьте высоту окна"), "{code:?}: {shown}");
+        }
+    }
+}
+
+#[test]
 fn a_clipped_command_stays_on_the_first_page() {
     let mut app = command(80, format!("{}echo TAIL", "echo step\n".repeat(7)));
     let mut at = Instant::now();
