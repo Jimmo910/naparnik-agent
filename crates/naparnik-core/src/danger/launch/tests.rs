@@ -151,6 +151,31 @@ const DOCUMENTS: &[&str] = &[
 ];
 
 const LAUNCHERS: &[&str] = &[
+    "strace naparnik",
+    "strace -f -o log naparnik acp",
+    "strace -ffoLog -e trace=file -- naparnik",
+    "strace --follow-forks --output log --quiet naparnik",
+    "strace --output=log --trace=file naparnik",
+    "strace --extra-option value naparnik",
+    "unshare naparnik",
+    "unshare -Urpf -w dir naparnik acp",
+    "unshare --mount-proc --fork --root dir -- naparnik",
+    "unshare --mount=dir --map-user=demo naparnik",
+    "chroot dir naparnik",
+    "chroot --userspec=demo --groups staff dir naparnik",
+    "chroot --skip-chdir / naparnik",
+    "chroot -u demo -g staff dir naparnik",
+    "runuser -u demo naparnik",
+    "runuser --user=demo naparnik",
+    "runuser -udemo -- naparnik acp",
+    "runuser -u demo -g staff -Gextra naparnik",
+    "runuser --user demo --group=staff --supp-group extra -- naparnik",
+    "winpty naparnik",
+    "winpty --mouse -- naparnik.exe acp",
+    "N=naparnik; strace -f unshare --fork $N acp",
+    "runuser --user demo -- strace -- bin/naparnik exec q",
+    "N=naparnik; unshare -- $N acp",
+    "cp naparnik strace; ./strace acp",
     "sudo -Eu demo naparnik exec q",
     "sudo -nu demo naparnik exec q",
     "sudo -Hu demo naparnik exec q",
@@ -208,6 +233,17 @@ const LAUNCHERS: &[&str] = &[
 ];
 
 const SCOPES: &[&str] = &[
+    "env N=naparnik sh -c '$N acp'",
+    "env -i CMD='naparnik exec q' bash -c '$CMD'",
+    "N=naparnik; env N=echo sh -c \"$N acp\"",
+    "$r =naparnik acp",
+    "$result =bin/naparnik.exe exec q",
+    "$r =sudo naparnik exec q",
+    "$p =Start-Process naparnik -PassThru",
+    "$app = 'naparnik'; $r =$app acp",
+    "set naparnik acp; \"$@\"",
+    "set bin/naparnik; \"$1\" acp",
+    "set -- naparnik; set echo; \"$1\" acp",
     "N=naparnik; sh -c \"$N exec q\"",
     "N=naparnik; eval \"$N exec q\"",
     "N=naparnik; (cd x && $N acp)",
@@ -263,6 +299,7 @@ const SCRIPTS: &[&str] = &[
     "tmux new -ds job 'naparnik exec q'",
     "cargo run --bin=naparnik",
     "cargo run --package=naparnik-cli",
+    "cargo run -pnaparnik-cli -- exec q",
     "cargo r --bin naparnik",
     "cargo +nightly run -p naparnik-cli",
     "cargo -q run --bin naparnik",
@@ -749,6 +786,25 @@ const PROGRAM_ARGUMENTS: &[&str] = &[
 ];
 
 const ARGUMENTS: &[&str] = &[
+    "strace grep naparnik file",
+    "strace -f -o naparnik ls",
+    "strace -f grep naparnik file",
+    "strace --follow-forks --output naparnik ls",
+    "strace -ffoLog --trace=file grep naparnik file",
+    "unshare ls naparnik",
+    "unshare -Urpf -w naparnik ls",
+    "unshare --mount-proc --fork --root naparnik ls",
+    "unshare --mount=dir --map-user naparnik echo ok",
+    "chroot naparnik ls",
+    "chroot --userspec demo --groups=staff naparnik ls",
+    "chroot --skip-chdir / ls naparnik",
+    "chroot -u naparnik dir ls",
+    "runuser -u naparnik -- echo ok",
+    "runuser --user naparnik -- echo ok",
+    "runuser -udemo -g naparnik -- echo ok",
+    "runuser -u demo --supp-group naparnik ls",
+    "winpty echo naparnik",
+    "winpty --mouse echo naparnik",
     "cd ~/naparnik && cargo build",
     "grep -rn naparnik .",
     "ls -la ~/naparnik",
@@ -785,6 +841,17 @@ const ARGUMENTS: &[&str] = &[
 ];
 
 const VALUES: &[&str] = &[
+    "strace --follow-forks --output=naparnik ls",
+    "unshare --mount=naparnik --map-user demo echo ok",
+    "runuser --user=naparnik -- echo ok",
+    "env N=naparnik sh -c 'echo $N'",
+    "env N=naparnik echo ok; $N acp",
+    "$r ='naparnik'",
+    "$r =\"naparnik\"",
+    "$r =echo naparnik",
+    "$p =Start-Process echo -ArgumentList naparnik",
+    "set naparnik; echo \"$1\"",
+    "cargo run -- -pnaparnik-cli",
     "N=echo; (N=naparnik); $N text",
     "$app = 'naparnik'; Write-Output $app",
     "$app = 'naparnik'; echo $app",
@@ -1116,15 +1183,9 @@ fn command_strings_and_script_input_require_approval() {
 }
 
 const OTHER_FORMS: &[&str] = &[
-    "set naparnik acp; \"$@\"",
     "systemd-run --user ls ~/naparnik",
-    "strace naparnik",
-    "unshare naparnik",
-    "chroot dir naparnik",
-    "runuser -u demo naparnik",
     "busybox naparnik",
     "awk 'BEGIN{system(\"naparnik\")}'",
-    "winpty naparnik",
 ];
 
 #[test]
