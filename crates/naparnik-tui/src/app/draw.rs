@@ -69,7 +69,8 @@ pub fn dialog_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
     // Reserve the status line, the input field and its separator.
     let room = height.saturating_sub(app.input.desired_height(width).saturating_add(2));
     if let Some(approval) = &app.approval {
-        return approval.window(width, theme, approval.dialog_room(room, height));
+        let rows = approval.dialog_room(room, height);
+        return approval.window(width, theme, rows, app.paste_guard.dialog_burst);
     }
     if app.files.asking() {
         return app.files.lines(width, height, app.last_tick);

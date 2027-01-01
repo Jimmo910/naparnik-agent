@@ -242,6 +242,8 @@ pub const REPL_GREETING_HINT: &str = "/help - команды, Ctrl+D или Ctrl
 pub const REPL_HELP_TITLE: &str = "Команды:";
 pub const REPL_HELP_TAIL: &str = "Строка, оканчивающаяся на \\, продолжается на следующей. Ctrl+C прерывает ход; \
      Ctrl+D или Ctrl+C дважды - выход.\n\
+     Если есть черновик, Esc прерывает ход, когда Напарник просит разрешения или модель задаёт вопрос.\n\
+     Если черновик пуст, нажмите Ctrl+C, чтобы прервать ход.\n\
      Строка, начинающаяся с !, - ваша команда: выполняется без вопроса, вывод увидит и модель.";
 
 /// `/help` of the line dialogue: the shared command table ([`naparnik_core::slash::COMMANDS`])

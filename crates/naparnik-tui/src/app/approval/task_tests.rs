@@ -555,7 +555,7 @@ fn a_refused_paste_offers_only_refusal_until_the_task_has_been_read() {
         let mut low = open(width, &task, START);
         low.handle(AppInput::Paste("draft".into()));
         let prompt = low.approval.as_ref().unwrap();
-        let lines = prompt.window(width, Theme::default(), 6);
+        let lines = prompt.window(width, Theme::default(), 6, low.paste_guard.dialog_burst);
         assert!(lines[0].to_string().contains("Увеличьте высоту окна"));
         assert_eq!(lines.last().unwrap().to_string(), hint);
     }

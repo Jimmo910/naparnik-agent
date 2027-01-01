@@ -26,7 +26,7 @@ pub(crate) struct PassContext {
 #[derive(Debug, Default)]
 pub(super) struct PasteGuard {
     /// During a question the first isolated key can still be the end of a burst.
-    dialog_burst: bool,
+    pub(super) dialog_burst: bool,
     /// A line break following text is distinct from a repeating Enter key.
     pub(super) dialog_char: Option<char>,
     /// Text can continue through several line breaks or tabs.

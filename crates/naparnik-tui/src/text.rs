@@ -7,6 +7,7 @@ pub(crate) const DRAFT_CONTINUED: &str = "Текст остался в черн�
      Ответьте, когда пройдёт около двух секунд после последней клавиши.\r\n";
 pub(crate) const ANSWER_EMPTY: &str =
     "Поле ответа пусто. Подождите около двух секунд и повторите ввод.\r\n";
+pub(crate) const CANCEL_QUESTION: &str = "Чтобы отменить вопрос, нажмите Ctrl+C.\r\n";
 
 /// Shown before the final text of an answer when it differs from the streamed one (same wording
 /// as the line renderer).
@@ -265,13 +266,18 @@ pub(crate) fn scroll_refused(width: u16, agent_task: bool) -> String {
     format!("{TEXT_REFUSED} · {hint}")
 }
 /// The permission notice takes one row, including on a narrow screen.
-pub(crate) fn approval_refused(width: u16, comment: bool) -> String {
-    let keys = match (comment, width) {
-        (true, 80..) => "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз",
-        (true, 60..=79) => "y/n, Tab — пояснение. Не вышло? Повторите",
-        (true, _) => "повторите y/n или Tab",
-        (false, 60..) => "y/n — ответ. Не сработало? Нажмите ещё раз",
-        (false, _) => "повторите y/n",
+pub(crate) fn approval_refused(width: u16, comment: bool, dialog_burst: bool) -> String {
+    let keys = match (dialog_burst, comment, width) {
+        (true, true, 80..) => "y/n — ответ, Tab — пояснение. Первое нажатие пропускается",
+        (true, true, 60..=79) => "y/n, Tab — пояснение. Со второго нажатия",
+        (true, true, _) => "y/n, Tab со 2-го раза",
+        (true, false, 60..) => "y/n — ответ. Первое нажатие пропускается",
+        (true, false, _) => "y/n со 2-го раза",
+        (false, true, 80..) => "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз",
+        (false, true, 60..=79) => "y/n, Tab — пояснение. Не вышло? Повторите",
+        (false, true, _) => "повторите y/n или Tab",
+        (false, false, 60..) => "y/n — ответ. Не сработало? Нажмите ещё раз",
+        (false, false, _) => "повторите y/n",
     };
     format!("{TEXT_REFUSED} · {keys}")
 }

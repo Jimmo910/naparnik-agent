@@ -240,6 +240,25 @@ impl State {
         }
     }
 
+    fn hint_escape(
+        &mut self,
+        input: &AppInput,
+        at: Instant,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if let AppInput::Key(key, _) = input
+            && key.code == KeyCode::Esc
+            && key.kind == KeyEventKind::Press
+            && let Some(saved) = &self.saved
+            && at > saved.shown
+            && saved.draft.text.is_empty()
+            && self.refused.is_empty()
+        {
+            self.write_output(out, text::CANCEL_QUESTION.as_bytes())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn handle(
         &mut self,
         input: AppInput,
@@ -252,6 +271,7 @@ impl State {
         if !editor_key(&input) {
             return self.field.handle(input, pass, &self.label, out);
         }
+        self.hint_escape(&input, at, out)?;
         let Some(saved) = &mut self.saved else {
             let action = self.field.handle(input, pass, &self.label, out)?;
             self.last_key = action.is_none().then_some(at);
