@@ -35,8 +35,9 @@
 //!
 //! The question about a run without the sandbox never hides a line of its command: when the
 //! command does not fit, the dialog shows a window of it with a line "строки a-b из N" and
-//! PgDn/PgUp scroll it ([`ApprovalPrompt::scroll_key`]); the dialog counts as on
-//! screen for approval only once every line of the command has been drawn. The reason
+//! PgDn/PgUp scroll it ([`ApprovalPrompt::scroll_key`]). When the question fits, even
+//! `n` and Esc are ignored until every line of the command has been drawn. Only when the
+//! window is too short for the question can the user decline without scrolling. The reason
 //! under the question is one paragraph of at most 300 characters (the engine caps the model's
 //! reason, [`naparnik_core::display::paragraph`]).
 //!

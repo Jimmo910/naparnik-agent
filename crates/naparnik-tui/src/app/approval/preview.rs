@@ -150,7 +150,15 @@ impl ApprovalPrompt {
                 .and_then(|index| rows.get_mut(index))
                 .unwrap_or(status),
         };
-        *row = Line::from(Span::styled(text::COMMAND_TOO_LOW, theme.warning()));
+        *row = Line::from(Span::styled(self.command_height_hint(), theme.warning()));
+    }
+
+    fn command_height_hint(&self) -> &'static str {
+        if self.comment.is_none() && !self.slash_input {
+            text::TASK_TOO_LOW
+        } else {
+            text::COMMAND_TOO_LOW
+        }
     }
 
     pub(super) fn head(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {

@@ -215,7 +215,7 @@ fn a_long_command_suggests_a_taller_window_until_scrolling_fits() {
         app.approval.as_mut().unwrap().reason = reason.map(str::to_owned);
         app.handle(AppInput::Resize(80, height));
         let low = screen(&app);
-        assert!(low.contains("Увеличьте высоту окна"), "{low}");
+        assert!(low.contains(text::TASK_TOO_LOW), "{low}");
         assert!(!low.contains("PgDn"), "{low}");
 
         app.handle(AppInput::Resize(80, height + 1));
@@ -248,7 +248,7 @@ fn a_low_window_keeps_the_command_height_hint_after_key_presses() {
             assert!(prompt.pending.is_none() && prompt.comment.is_none());
             assert_eq!(prompt.scroll.seen.get(), 0);
             let shown = screen(&app);
-            assert!(shown.contains("Увеличьте высоту окна"), "{code:?}: {shown}");
+            assert!(shown.contains(text::TASK_TOO_LOW), "{code:?}: {shown}");
         }
     }
 }
@@ -278,7 +278,7 @@ fn a_short_command_keeps_the_reason_beside_the_height_hint() {
         if height == 15 {
             assert!(low.contains("проверки"), "{low}");
         }
-        assert!(low.contains("Увеличьте высоту окна"), "{low}");
+        assert!(low.contains("Увеличьте высоту окна. Esc — отказ"), "{low}");
         assert!(!low.contains("PgDn"), "{low}");
         for code in [KeyCode::Char('y'), KeyCode::Tab] {
             assert!(press(&mut app, &mut at, code).is_empty());
@@ -367,11 +367,25 @@ fn a_low_window_leaves_the_comment_and_other_commands_alone() {
     screen(&app);
     assert!(press(&mut app, &mut at, KeyCode::Tab).is_empty());
     app.handle(AppInput::Resize(80, 13));
-    screen(&app);
+    let field = screen(&app);
+    assert!(
+        field.lines().any(|line| line == text::COMMAND_TOO_LOW),
+        "{field}"
+    );
     assert!(press(&mut app, &mut at, KeyCode::Char('n')).is_empty());
     assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
     assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
     assert!(app.approval.as_ref().unwrap().comment.is_none());
+    assert!(screen(&app).contains(text::TASK_TOO_LOW));
+
+    assert!(press(&mut app, &mut at, KeyCode::Char('/')).is_empty());
+    let slash = screen(&app);
+    assert!(
+        slash.lines().any(|line| line == text::COMMAND_TOO_LOW),
+        "{slash}"
+    );
+    assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
+    assert!(screen(&app).contains(text::TASK_TOO_LOW));
 
     let mut app = low_command("echo short");
     app.approval.as_mut().unwrap().kind = ApprovalKind::Tool;
