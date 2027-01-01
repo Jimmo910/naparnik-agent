@@ -254,7 +254,7 @@ impl State {
             && saved.draft.text.is_empty()
             && self.refused.is_empty()
         {
-            self.write_output(out, text::CANCEL_QUESTION.as_bytes())?;
+            self.write_output(out, text::QUESTION_ESCAPE.as_bytes())?;
         }
         Ok(())
     }

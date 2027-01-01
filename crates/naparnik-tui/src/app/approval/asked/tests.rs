@@ -318,10 +318,27 @@ fn the_model_question_warns_only_until_the_first_separate_digit() {
     assert!(ui.press(KeyCode::Char('1')).is_empty());
     assert!(!ui.screen().contains(warning));
     assert!(ui.screen().contains(text::ANSWER_FIRST));
+    let narrow = crate::app::dialog_lines(&ui.app, 40, 24);
+    assert_eq!(
+        narrow.last().unwrap().to_string(),
+        "текст не принят · сначала ответьте"
+    );
     let answer = Decision::Answer {
         text: "SQLite".into(),
     };
     assert_eq!(ui.press(KeyCode::Char('1')), [op(answer)]);
+}
+
+#[test]
+fn slash_input_in_a_model_question_takes_priority_over_the_burst_hint() {
+    let mut ui = Ui::settled(choice(), 24);
+    for c in ['x', 'y', '/'] {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+    }
+    assert!(ui.screen().contains("нажмите Esc, затем ответьте"));
+    assert!(ui.press(KeyCode::Esc).is_empty());
+    assert!(ui.screen().contains(text::ANSWER_FIRST));
 }
 
 #[test]
