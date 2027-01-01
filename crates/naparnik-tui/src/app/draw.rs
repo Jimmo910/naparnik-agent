@@ -69,7 +69,8 @@ pub fn dialog_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
     // Reserve the status line, the input field and its separator.
     let room = height.saturating_sub(app.input.desired_height(width).saturating_add(2));
     if let Some(approval) = &app.approval {
-        return approval.window(width, theme, approval.dialog_room(room, height));
+        let rows = approval.dialog_room(room, height);
+        return approval.window(width, theme, rows, app.paste_guard.dialog_burst);
     }
     if app.files.asking() {
         return app.files.lines(width, height, app.last_tick);
@@ -255,20 +256,19 @@ fn paint(app: &App, screen: Rect, buf: &mut Buffer) -> (Areas, Parts) {
     let Regions { history, live } = regions_in(app, screen);
     let mut parts = parts(app, live);
     let areas = layout_parts(app, live, &parts);
-    let theme = app.theme;
     render_transcript(app, history, buf);
     render_tail(&parts.stream, areas.stream, buf);
     render_tail(&parts.tools, areas.tools, buf);
     render_tail(&parts.plan, areas.plan, buf);
     let mut status = status_line(app, areas.status.width);
     if let Some(approval) = &app.approval {
-        approval.paint_hints(&mut parts.approval, areas.approval, &mut status, theme);
+        approval.paint_hints(&mut parts.approval, areas.approval, &mut status, app.theme);
     }
     render_head(&parts.approval, areas.approval, buf);
     render_tail(&parts.queue, areas.queue, buf);
     if areas.separator.height > 0 {
         let below = app.transcript.below(usize::from(history.height));
-        separator(below, areas.separator.width, theme, &app.keys).render(areas.separator, buf);
+        separator(below, areas.separator.width, app.theme, &app.keys).render(areas.separator, buf);
     }
     if areas.input.height > 0 {
         (&app.input).render(areas.input, buf);

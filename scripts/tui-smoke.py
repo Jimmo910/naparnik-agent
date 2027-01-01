@@ -503,16 +503,18 @@ def comment_tab(cfg):
         tui.wait_for("Разрешить?", 20)
         tui.wait_spinner_moves(APPROVAL_TOOL_LINE, 2, 10)
         tui.pump(0.6)
-        hint = "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз"
+        hint = "y/n — ответ, Tab — пояснение"
+        skipped = "Первое нажатие пропускается"
         tui.keys(b"y\r")
         tui.wait_for(hint, 5)
-        check(any("текст не принят" in row and hint in row
+        check(any("текст не принят" in row and hint in row and skipped in row
                   for row in tui.screen.display), tui.text())
         tui.pump(2.5)
         tui.keys(b"\t")
         tui.wait_spinner_moves(APPROVAL_TOOL_LINE, 2, 10)
         tui.pump(0.6)
         check(hint in tui.text() and "Пояснение:" not in tui.text(), tui.text())
+        check(skipped not in tui.text(), tui.text())
         tui.keys(b"\t")
         tui.wait_for("Пояснение: ▏", 5)
         check(tui.wait_gone(hint, 5), "the paste hint stayed in the comment")

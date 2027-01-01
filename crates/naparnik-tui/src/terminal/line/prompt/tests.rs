@@ -277,13 +277,10 @@ fn a_refused_message_needs_confirmation_in_an_existing_draft() {
 fn escape_interrupts_when_only_refused_text_is_waiting() {
     let (prompt, shown) = refused_question("", "kept");
     let at = shown + Duration::from_millis(100);
-    let action = press(
-        &mut prompt.lock().unwrap(),
-        KeyCode::Esc,
-        at,
-        &mut Vec::new(),
-    );
+    let mut out = Vec::new();
+    let action = press(&mut prompt.lock().unwrap(), KeyCode::Esc, at, &mut out);
     assert!(matches!(action, Some(Input::Interrupt)));
+    assert!(!String::from_utf8_lossy(&out).contains("Ctrl+C"));
     prompt.dismiss().unwrap();
     assert_eq!(prompt.lock().unwrap().field.text.text(), "kept");
 }
@@ -524,6 +521,23 @@ fn eof_respects_the_saved_line() {
 }
 
 #[test]
+fn escape_without_a_draft_explains_how_to_answer_or_interrupt() {
+    let (mut state, shown) = question("");
+    let mut out = Vec::new();
+    let at = shown + ANSWER_DELAY;
+    assert!(press(&mut state, KeyCode::Esc, at, &mut out).is_none());
+    let notice = String::from_utf8(out).unwrap();
+    assert!(notice.contains("Введите ответ и нажмите Enter. Ctrl+C прервёт работу."));
+    assert_eq!(notice.matches("Ctrl+C").count(), 1);
+    assert!(notice.ends_with("Pick? "));
+    let mut out = Vec::new();
+    let answer = at + ANSWER_DELAY;
+    press(&mut state, KeyCode::Char('n'), answer, &mut out);
+    let sent = press(&mut state, KeyCode::Enter, answer + ANSWER_DELAY, &mut out);
+    assert!(matches!(sent, Some(Input::Submit(s)) if s.text == "n" && !s.pasted));
+}
+
+#[test]
 fn escape_interrupts_a_question_with_a_draft_at_once() {
     for ms in [100, 2000] {
         let (mut state, shown) = question("draft");
@@ -534,6 +548,7 @@ fn escape_interrupts_a_question_with_a_draft_at_once() {
         }
         let action = press(&mut state, KeyCode::Esc, at, &mut out);
         assert!(matches!(action, Some(Input::Interrupt)));
+        assert!(!String::from_utf8_lossy(&out).contains("Ctrl+C"));
         assert!(state.field.text.is_empty());
         assert!(press(&mut state, KeyCode::Enter, at + ANSWER_DELAY, &mut out).is_none());
         let late = at + Duration::from_secs(2);
@@ -547,6 +562,11 @@ fn escape_interrupts_a_question_with_a_draft_at_once() {
 
 #[test]
 fn escape_read_before_display_does_not_cancel_the_question() {
+    let (mut empty, shown) = question("");
+    let mut out = Vec::new();
+    assert!(press(&mut empty, KeyCode::Esc, shown, &mut out).is_none());
+    assert!(out.is_empty());
+
     let (mut state, shown) = question("draft");
     let mut out = Vec::new();
     assert!(press(&mut state, KeyCode::Esc, shown - ANSWER_DELAY, &mut out).is_none());

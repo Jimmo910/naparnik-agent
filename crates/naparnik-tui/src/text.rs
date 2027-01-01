@@ -7,6 +7,8 @@ pub(crate) const DRAFT_CONTINUED: &str = "Текст остался в черн�
      Ответьте, когда пройдёт около двух секунд после последней клавиши.\r\n";
 pub(crate) const ANSWER_EMPTY: &str =
     "Поле ответа пусто. Подождите около двух секунд и повторите ввод.\r\n";
+pub(crate) const QUESTION_ESCAPE: &str =
+    "Esc не закрывает вопрос. Введите ответ и нажмите Enter. Ctrl+C прервёт работу.\r\n";
 
 /// Shown before the final text of an answer when it differs from the streamed one (same wording
 /// as the line renderer).
@@ -242,6 +244,14 @@ pub(crate) const APPROVAL_COMMENT_KEYS: &str =
 /// Shared by the short notice and the hints under open questions.
 pub(crate) const TEXT_REFUSED: &str = "текст не принят";
 pub(crate) const ANSWER_FIRST: &str = "Открыт вопрос, текст не принят: сначала ответьте";
+pub(crate) fn asked_refused(width: u16, dialog_burst: bool) -> String {
+    match (dialog_burst, width) {
+        (true, 48..) => format!("{TEXT_REFUSED} · Первое нажатие пропускается"),
+        (true, _) => format!("{TEXT_REFUSED} · ответ со 2-го раза"),
+        (false, 48..) => ANSWER_FIRST.to_owned(),
+        (false, _) => format!("{TEXT_REFUSED} · сначала ответьте"),
+    }
+}
 pub(crate) fn slash_refused(width: u16) -> String {
     if width >= 45 {
         format!("{TEXT_REFUSED} · нажмите Esc, затем ответьте")
@@ -256,23 +266,31 @@ pub(crate) fn scroll_command(width: u16) -> &'static str {
         _ => "PgDn до конца",
     }
 }
+pub(crate) fn scroll_refused(width: u16) -> String {
+    format!("{TEXT_REFUSED} · {}", scroll_command(width))
+}
 /// Only an agent task can be declined before the last page.
-pub(crate) fn scroll_refused(width: u16, agent_task: bool) -> String {
-    let hint = if agent_task {
-        "повторите n или Tab"
+pub(crate) fn task_refused(dialog_burst: bool) -> String {
+    let hint = if dialog_burst {
+        "n, Tab со 2-го раза"
     } else {
-        scroll_command(width)
+        "повторите n или Tab"
     };
     format!("{TEXT_REFUSED} · {hint}")
 }
 /// The permission notice takes one row, including on a narrow screen.
-pub(crate) fn approval_refused(width: u16, comment: bool) -> String {
-    let keys = match (comment, width) {
-        (true, 80..) => "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз",
-        (true, 60..=79) => "y/n, Tab — пояснение. Не вышло? Повторите",
-        (true, _) => "повторите y/n или Tab",
-        (false, 60..) => "y/n — ответ. Не сработало? Нажмите ещё раз",
-        (false, _) => "повторите y/n",
+pub(crate) fn approval_refused(width: u16, comment: bool, dialog_burst: bool) -> String {
+    let keys = match (dialog_burst, comment, width) {
+        (true, true, 80..) => "y/n — ответ, Tab — пояснение. Первое нажатие пропускается",
+        (true, true, 60..=79) => "y/n, Tab — пояснение. Со второго нажатия",
+        (true, true, _) => "y/n, Tab со 2-го раза",
+        (true, false, 60..) => "y/n — ответ. Первое нажатие пропускается",
+        (true, false, _) => "y/n со 2-го раза",
+        (false, true, 80..) => "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз",
+        (false, true, 60..=79) => "y/n, Tab — пояснение. Не вышло? Повторите",
+        (false, true, _) => "повторите y/n или Tab",
+        (false, false, 60..) => "y/n — ответ. Не сработало? Нажмите ещё раз",
+        (false, false, _) => "повторите y/n",
     };
     format!("{TEXT_REFUSED} · {keys}")
 }

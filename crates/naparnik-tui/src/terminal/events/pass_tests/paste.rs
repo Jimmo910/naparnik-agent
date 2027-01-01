@@ -204,16 +204,19 @@ fn the_permission_hint_stays_until_a_separate_choice() {
         let shown = Instant::now();
         let mut ui = permission_question(shown);
         let at = shown + ANSWER_DELAY;
-        let hint = "y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз";
+        let hint = "y/n — ответ, Tab — пояснение";
+        let skipped = "Первое нажатие пропускается";
         assert!(!screen(&ui).contains(hint));
         assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
         assert!(screen(&ui).contains(hint));
+        assert!(screen(&ui).contains(skipped));
         let first = at + ANSWER_DELAY * 5;
         assert!(apply(&mut ui, pass(first, [key(choice)])).is_empty());
         for gap in [ANSWER_GAP, Duration::from_millis(100), ANSWER_DELAY] {
             assert!(ui.handle(AppInput::Tick(first + gap)).is_empty());
             assert!(ui.approval.as_ref().unwrap().comment.is_none());
             assert!(screen(&ui).contains(hint));
+            assert!(!screen(&ui).contains(skipped));
         }
         let next = first + ANSWER_DELAY * 2;
         assert!(apply(&mut ui, pass(next, [key(choice)])).is_empty());
@@ -258,25 +261,32 @@ fn the_one_line_paste_hint_names_only_available_keys() {
         let at = shown + ANSWER_DELAY;
         assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
         let comment = kind != ApprovalKind::ServerToolLimit;
-        for width in [40, 60, 79, 80, 100] {
-            let lines = dialog_lines(&ui, width, 24);
-            let hint = lines.last().unwrap();
-            assert!(hint.width() <= usize::from(width));
-            let hint = hint.to_string();
-            assert!(hint.contains("текст не принят"), "{hint}");
-            assert!(hint.contains("y/n"), "{hint}");
-            assert_eq!(hint.contains("Tab"), comment);
-            if width >= 60 {
-                assert_eq!(hint.contains("Tab — пояснение"), comment);
-                assert!(
-                    hint.ends_with("Не вышло? Повторите")
-                        || hint.ends_with("Не сработало? Нажмите ещё раз"),
-                    "{hint}"
-                );
-            } else {
-                assert!(hint.contains("повторите y/n"), "{hint}");
-            }
-        }
+        check_permission_hints(&ui, comment, true);
+        assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("n"))).is_empty());
+        check_permission_hints(&ui, comment, false);
+    }
+}
+
+fn check_permission_hints(ui: &App, comment: bool, burst: bool) {
+    for width in 40..=100 {
+        let lines = dialog_lines(ui, width, 24);
+        let hint = lines.last().unwrap();
+        assert!(hint.width() <= usize::from(width));
+        let hint = hint.to_string();
+        assert!(hint.contains("текст не принят"), "{hint}");
+        assert!(hint.contains("y/n"), "{hint}");
+        assert_eq!(hint.contains("Tab"), comment);
+        assert_eq!(hint.contains("Tab — пояснение"), comment && width >= 60);
+        let ending = match (burst, comment, width) {
+            (true, _, ..60) => "со 2-го раза",
+            (true, true, 60..80) => "Со второго нажатия",
+            (true, _, _) => "Первое нажатие пропускается",
+            (false, true, ..60) => "повторите y/n или Tab",
+            (false, false, ..60) => "повторите y/n",
+            (false, true, 60..80) => "Не вышло? Повторите",
+            (false, _, _) => "Не сработало? Нажмите ещё раз",
+        };
+        assert!(hint.ends_with(ending), "{width}: {hint}");
     }
 }
 
@@ -336,6 +346,7 @@ fn a_marked_paste_shows_the_hint_until_the_comment_opens() {
     assert!(apply(&mut ui, pass(at, [paste])).is_empty());
     assert!(ui.approval.as_ref().unwrap().comment.is_none());
     assert!(screen(&ui).contains("Tab — пояснение. Не сработало? Нажмите ещё раз"));
+    assert!(!screen(&ui).contains("Первое нажатие пропускается"));
     let tab = at + ANSWER_DELAY;
     assert!(apply(&mut ui, pass(tab, keys("\t"))).is_empty());
     assert_eq!(ui.approval.as_ref().unwrap().comment.as_deref(), Some(""));

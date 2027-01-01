@@ -1570,8 +1570,7 @@ fn a_burst_with_y_and_enter_neither_answers_nor_submits() {
 /// letter of the text (`о` is on the key of `j`) moves the highlight; the usual answers work.
 #[test]
 fn enter_after_text_that_was_not_taken_answers_nothing() {
-    const REFUSED: &str =
-        "текст не принят · y/n — ответ, Tab — пояснение. Не сработало? Нажмите ещё раз";
+    const REFUSED: &str = "текст не принят · y/n — ответ, Tab — пояснение";
     let allow = approval_op(14, r#"{"type":"allow"}"#);
     let codes: Vec<KeyCode> = "обнови проект".chars().map(KeyCode::Char).collect();
     for pasted in [false, true] {
@@ -1597,6 +1596,7 @@ fn enter_after_text_that_was_not_taken_answers_nothing() {
             assert!(tick_now(&mut app).is_empty());
             let shown = screen(&app, 80, 20);
             assert!(shown.contains(&format!("Esc - нет\n{REFUSED}")), "{shown}");
+            assert_eq!(shown.contains("Первое нажатие пропускается"), !pasted);
             assert!(answer(&mut app, KeyCode::Enter).is_empty());
             // The end of a paste that came late.
             assert!(answer(&mut app, KeyCode::Char('о')).is_empty());
