@@ -260,8 +260,9 @@ fn paint(app: &App, screen: Rect, buf: &mut Buffer) -> (Areas, Parts) {
     render_tail(&parts.stream, areas.stream, buf);
     render_tail(&parts.tools, areas.tools, buf);
     render_tail(&parts.plan, areas.plan, buf);
+    let mut status = status_line(app, areas.status.width);
     if let Some(approval) = &app.approval {
-        approval.paint_unread_hint(&mut parts.approval, areas.approval.width, theme);
+        approval.paint_hints(&mut parts.approval, areas.approval, &mut status, theme);
     }
     render_head(&parts.approval, areas.approval, buf);
     render_tail(&parts.queue, areas.queue, buf);
@@ -273,7 +274,7 @@ fn paint(app: &App, screen: Rect, buf: &mut Buffer) -> (Areas, Parts) {
         (&app.input).render(areas.input, buf);
     }
     if areas.status.height > 0 {
-        status_line(app, areas.status.width).render(areas.status, buf);
+        status.render(areas.status, buf);
     }
     (areas, parts)
 }
