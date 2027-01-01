@@ -58,6 +58,29 @@ impl PreviewKind {
 }
 
 impl Scroll {
+    /// `lines` in at most `room` rows: a window of them and `marker` (its first and last line, the
+    /// total) when they do not fit.
+    pub(in crate::app) fn scrolled(
+        &self,
+        lines: &[Line<'static>],
+        room: usize,
+        theme: Theme,
+        marker: fn(usize, usize, usize) -> String,
+    ) -> Vec<Line<'static>> {
+        let total = lines.len();
+        let range = self.page(total, room);
+        let mut out = lines[range.clone()].to_vec();
+        self.marker_row.set((total > room).then_some(out.len()));
+        if total <= room {
+            return out;
+        }
+        out.push(Line::from(Span::styled(
+            marker(range.start + 1, range.end, total),
+            theme.dim(),
+        )));
+        out
+    }
+
     /// A resize can change the command layout before the next frame is drawn.
     pub(super) fn limit_command_scroll(&self, first: usize) -> usize {
         if self.command_width.get() == 0 {
@@ -99,6 +122,7 @@ impl ApprovalPrompt {
             self.scroll.seen.set(0);
             // A resize and a key can arrive together, before the next frame.
             self.on_screen.set(false);
+            self.low_command.set(super::refused::LowCommand::Inactive);
         }
     }
 
@@ -113,15 +137,28 @@ impl ApprovalPrompt {
         self.paint_unread_hint(lines, area.width, theme);
         let visible = usize::from(area.height);
         let (_, _, total) = self.scroll.window.get();
-        if self.kind != ApprovalKind::Unsandboxed || total <= 1 || visible >= lines.len() {
+        if self.kind != ApprovalKind::Unsandboxed || visible >= lines.len() {
             return;
         }
+        // With no room left for the title, even a single row can have a marker.
         let row = match &mut lines[..visible] {
-            [] => status,
-            [only] => only,
-            [_, marker, ..] => marker,
+            [only] if total > 1 => only,
+            rows => self
+                .scroll
+                .marker_row
+                .get()
+                .and_then(|index| rows.get_mut(index))
+                .unwrap_or(status),
         };
-        *row = Line::from(Span::styled(text::COMMAND_TOO_LOW, theme.warning()));
+        *row = Line::from(Span::styled(self.command_height_hint(), theme.warning()));
+    }
+
+    fn command_height_hint(&self) -> &'static str {
+        if self.comment.is_none() && !self.slash_input {
+            text::TASK_TOO_LOW
+        } else {
+            text::COMMAND_TOO_LOW
+        }
     }
 
     pub(super) fn head(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {

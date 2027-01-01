@@ -180,7 +180,7 @@ impl App {
         let Some(approval) = &mut self.approval else {
             return;
         };
-        let cancel = burst || !approval.on_screen.get();
+        let cancel = burst || !(approval.on_screen.get() || approval.pending_refusal());
         if let Some((decision, ..)) =
             take_answer(&mut approval.pending, now, cancel, |(_, code, at)| {
                 (*code, *at)
@@ -215,7 +215,7 @@ impl App {
             return;
         }
         if !approval.on_screen.get() {
-            approval.clipped_key(key.code, burst);
+            approval.clipped_key(key, at, burst);
             return;
         }
         let shown = approval.shown_at.get().unwrap_or(at);

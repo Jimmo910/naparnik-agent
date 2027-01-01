@@ -215,7 +215,7 @@ fn a_long_command_suggests_a_taller_window_until_scrolling_fits() {
         app.approval.as_mut().unwrap().reason = reason.map(str::to_owned);
         app.handle(AppInput::Resize(80, height));
         let low = screen(&app);
-        assert!(low.contains("Увеличьте высоту окна"), "{low}");
+        assert!(low.contains(text::TASK_TOO_LOW), "{low}");
         assert!(!low.contains("PgDn"), "{low}");
 
         app.handle(AppInput::Resize(80, height + 1));
@@ -239,18 +239,158 @@ fn a_low_window_keeps_the_command_height_hint_after_key_presses() {
         for code in [
             KeyCode::PageDown,
             KeyCode::Char('y'),
-            KeyCode::Char('n'),
+            KeyCode::Char('a'),
             KeyCode::Tab,
-            KeyCode::Esc,
+            KeyCode::Enter,
         ] {
             assert!(press(&mut app, &mut at, code).is_empty());
             let prompt = app.approval.as_ref().unwrap();
             assert!(prompt.pending.is_none() && prompt.comment.is_none());
             assert_eq!(prompt.scroll.seen.get(), 0);
             let shown = screen(&app);
-            assert!(shown.contains("Увеличьте высоту окна"), "{code:?}: {shown}");
+            assert!(shown.contains(text::TASK_TOO_LOW), "{code:?}: {shown}");
         }
     }
+}
+
+fn low_command(summary: &str) -> App {
+    let mut app = command(80, summary.into());
+    app.approval.as_mut().unwrap().reason = Some("нужна сеть".into());
+    app.handle(AppInput::Resize(80, 13));
+    app
+}
+
+#[test]
+fn a_short_command_keeps_the_reason_beside_the_height_hint() {
+    let mut app = low_command("echo short");
+    let mut at = Instant::now();
+    for height in [13, 15] {
+        if height == 15 {
+            app.approval.as_mut().unwrap().reason =
+                Some(format!("нужна сеть {}для проверки", "слово ".repeat(12)));
+        }
+        app.handle(AppInput::Resize(80, height));
+        let low = screen(&app);
+        assert!(
+            low.contains("echo short") && low.contains("нужна сеть"),
+            "{low}"
+        );
+        if height == 15 {
+            assert!(low.contains("проверки"), "{low}");
+        }
+        assert!(low.contains("Увеличьте высоту окна. Esc — отказ"), "{low}");
+        assert!(!low.contains("PgDn"), "{low}");
+        for code in [KeyCode::Char('y'), KeyCode::Tab] {
+            assert!(press(&mut app, &mut at, code).is_empty());
+            let prompt = app.approval.as_ref().unwrap();
+            assert!(prompt.pending.is_none() && prompt.comment.is_none());
+            assert_eq!(prompt.scroll.seen.get(), 0);
+        }
+    }
+    app.handle(AppInput::Resize(80, 24));
+    let full = screen(&app);
+    assert!(full.contains("↑↓ и Enter") && !full.contains("Увеличьте высоту окна"));
+    dropped_key(&mut app, at, KeyCode::Char('y'));
+    assert_eq!(
+        press(&mut app, &mut at, KeyCode::Char('y')),
+        [answer(Decision::Allow)]
+    );
+}
+
+#[test]
+fn either_refusal_key_works_in_a_low_command_window() {
+    for summary in ["echo short", "echo first\necho next\necho last"] {
+        for code in [KeyCode::Char('n'), KeyCode::Char('т'), KeyCode::Esc] {
+            let mut app = low_command(summary);
+            screen(&app);
+            let fx = press(&mut app, &mut Instant::now(), code);
+            assert_eq!(fx, [answer(Decision::Deny { comment: None })], "{code:?}");
+            assert!(app.approval.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_low_window_waits_for_a_separate_refusal_key() {
+    use crate::app::{ANSWER_GAP, LETTER_GAP};
+
+    let start = Instant::now();
+    for (code, gap) in [(KeyCode::Char('n'), LETTER_GAP), (KeyCode::Esc, ANSWER_GAP)] {
+        let mut app = low_command("echo short");
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        dropped_key(&mut app, start, code);
+        screen(&app);
+        app.handle(AppInput::Tick(start));
+        dropped_key(&mut app, start + ANSWER_DELAY - BURST_GAP, code);
+        let at = start + ANSWER_DELAY * 2;
+        assert!(app.handle(AppInput::Key(key, at)).is_empty());
+        assert!(app.handle(AppInput::Tick(at + gap - BURST_GAP)).is_empty());
+        assert!(app.approval.as_ref().unwrap().pending.is_some());
+        assert!(app.handle(AppInput::Paste("draft".into())).is_empty());
+        assert!(app.handle(AppInput::Tick(at + gap)).is_empty());
+        let next = at + ANSWER_DELAY;
+        assert!(app.handle(AppInput::Key(key, next)).is_empty());
+        dropped_key(&mut app, next + BURST_GAP, KeyCode::Char('n'));
+        assert!(app.handle(AppInput::Tick(next + ANSWER_DELAY)).is_empty());
+    }
+}
+
+#[test]
+fn a_low_window_cancels_a_pending_yes_on_the_next_tick() {
+    for code in [KeyCode::Char('y'), KeyCode::Char('a')] {
+        let mut app = low_command("echo short");
+        app.approval.as_mut().unwrap().always = Some("echo".into());
+        app.handle(AppInput::Resize(80, 24));
+        screen(&app);
+        let start = Instant::now();
+        app.handle(AppInput::Tick(start));
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(
+            app.handle(AppInput::Key(key, start + ANSWER_DELAY))
+                .is_empty()
+        );
+        assert!(app.approval.as_ref().unwrap().pending.is_some());
+        app.handle(AppInput::Resize(80, 13));
+        screen(&app);
+        let mut at = start + ANSWER_DELAY * 2;
+        assert!(app.handle(AppInput::Tick(at)).is_empty());
+        assert!(press(&mut app, &mut at, code).is_empty());
+        assert!(app.approval.as_ref().unwrap().pending.is_none());
+    }
+}
+
+#[test]
+fn a_low_window_leaves_the_comment_and_other_commands_alone() {
+    let mut app = low_command("echo short");
+    let mut at = Instant::now();
+    app.handle(AppInput::Resize(80, 24));
+    screen(&app);
+    assert!(press(&mut app, &mut at, KeyCode::Tab).is_empty());
+    app.handle(AppInput::Resize(80, 13));
+    let field = screen(&app);
+    assert!(
+        field.lines().any(|line| line == text::COMMAND_TOO_LOW),
+        "{field}"
+    );
+    assert!(press(&mut app, &mut at, KeyCode::Char('n')).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+    assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
+    assert!(app.approval.as_ref().unwrap().comment.is_none());
+    assert!(screen(&app).contains(text::TASK_TOO_LOW));
+
+    assert!(press(&mut app, &mut at, KeyCode::Char('/')).is_empty());
+    let slash = screen(&app);
+    assert!(
+        slash.lines().any(|line| line == text::COMMAND_TOO_LOW),
+        "{slash}"
+    );
+    assert!(press(&mut app, &mut at, KeyCode::Esc).is_empty());
+    assert!(screen(&app).contains(text::TASK_TOO_LOW));
+
+    let mut app = low_command("echo short");
+    app.approval.as_mut().unwrap().kind = ApprovalKind::Tool;
+    assert!(!screen(&app).contains("Увеличьте высоту окна"));
+    assert!(press(&mut app, &mut at, KeyCode::Char('n')).is_empty());
 }
 
 #[test]

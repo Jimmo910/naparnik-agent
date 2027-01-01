@@ -30,12 +30,14 @@
 //! never reads as one commented-out line. A question taller than the room left for it shows its
 //! first lines, "… ещё N строк" and its last lines; the choices (one line each; "всегда"
 //! about agents or a file is never cut but wrapped) always come first. A dialog that still does not
-//! fit waits for a frame with all choices, except for declining an agent's task.
+//! fit waits for a frame with all choices, except for declining an agent's task or a
+//! command without the sandbox.
 //!
 //! The question about a run without the sandbox never hides a line of its command: when the
 //! command does not fit, the dialog shows a window of it with a line "строки a-b из N" and
-//! PgDn/PgUp scroll it ([`ApprovalPrompt::scroll_key`]); the dialog counts as on
-//! screen, and takes an answer, only once every line of the command has been drawn. The reason
+//! PgDn/PgUp scroll it ([`ApprovalPrompt::scroll_key`]). When the question fits, even
+//! `n` and Esc are ignored until every line of the command has been drawn. Only when the
+//! window is too short for the question can the user decline without scrolling. The reason
 //! under the question is one paragraph of at most 300 characters (the engine caps the model's
 //! reason, [`naparnik_core::display::paragraph`]).
 //!
@@ -113,8 +115,10 @@ pub struct ApprovalPrompt {
     slash_input: bool,
     /// Text was pasted or typed in a burst and not taken ([`refused`]).
     text_refused: bool,
-    /// The dialog can take input after the last frame (set by [`draw`](super::draw)).
+    /// The dialog can take regular input after the last frame (set by [`draw`](super::draw)).
     pub(crate) on_screen: Cell<bool>,
+    /// Refusal in a low window has its own clock, independent of `shown_at`.
+    low_command: Cell<refused::LowCommand>,
     /// When the dialog was first seen on screen: the time of the first key or tick after a frame
     /// that showed it (reset when a frame cannot show it).
     pub(crate) shown_at: Cell<Option<Instant>>,
@@ -133,6 +137,8 @@ pub(crate) struct Scroll {
     first: Cell<usize>,
     /// The window of the last [`ApprovalPrompt::lines`]: first line, end (exclusive), total.
     window: Cell<(usize, usize, usize)>,
+    /// Row of the position marker within the current page, when present.
+    marker_row: Cell<Option<usize>>,
     /// Every line before this one has been drawn (the window grows it only from where it was).
     seen: Cell<usize>,
     /// Replaces the command's key legend only when painting the finished layout.
@@ -186,28 +192,6 @@ impl Scroll {
         }
         self.window.set((0, question.len(), question.len()));
         middle_cut(question, room, theme)
-    }
-
-    /// `lines` in at most `room` rows: a window of them and `marker` (its first and last line, the
-    /// total) when they do not fit.
-    pub(super) fn scrolled(
-        &self,
-        lines: &[Line<'static>],
-        room: usize,
-        theme: Theme,
-        marker: fn(usize, usize, usize) -> String,
-    ) -> Vec<Line<'static>> {
-        let total = lines.len();
-        let range = self.page(total, room);
-        let mut out = lines[range.clone()].to_vec();
-        if total <= room {
-            return out;
-        }
-        out.push(Line::from(Span::styled(
-            marker(range.start + 1, range.end, total),
-            theme.dim(),
-        )));
-        out
     }
 
     /// Keep one row for the position marker when there are several pages.
@@ -289,6 +273,7 @@ impl ApprovalPrompt {
             slash_input: false,
             text_refused: false,
             on_screen: Cell::new(false),
+            low_command: Cell::default(),
             shown_at: Cell::new(None),
             pending: None,
             scroll: Scroll::default(),
@@ -357,6 +342,7 @@ impl ApprovalPrompt {
     /// Called by [`draw`](super::draw): whether the frame shows the whole dialog. A scrolled
     /// command counts as shown whole only once each of its lines has been drawn.
     pub(crate) fn drawn(&self, whole: bool) {
+        self.track_low_command(whole);
         if whole {
             self.scroll.drawn();
         }

@@ -7,11 +7,13 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naparnik_core::display::sanitize;
+use naparnik_core::protocol::Decision;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use super::{ApprovalKind, ApprovalPrompt};
+use crate::app::ANSWER_DELAY;
 use crate::app::field::line_break;
 use crate::app::lines::{CONTINUES, truncate, wrap};
 use crate::input::{Pace, clean};
@@ -114,7 +116,50 @@ impl CommentPace {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LowCommand {
+    #[default]
+    Inactive,
+    Drawn,
+    Since(Instant),
+}
+
 impl ApprovalPrompt {
+    pub(super) fn track_low_command(&self, whole: bool) {
+        if whole || self.kind != ApprovalKind::Unsandboxed {
+            self.low_command.set(LowCommand::Inactive);
+        } else if self.low_command.get() == LowCommand::Inactive {
+            self.low_command.set(LowCommand::Drawn);
+        }
+    }
+
+    /// Start the delay on the first tick or key after drawing the height notice.
+    pub(in crate::app) fn note_low_command(&self, at: Instant) {
+        if self.low_command.get() == LowCommand::Drawn {
+            self.low_command.set(LowCommand::Since(at));
+        }
+    }
+
+    pub(in crate::app) fn pending_refusal(&self) -> bool {
+        matches!(self.low_command.get(), LowCommand::Since(_))
+            && matches!(self.pending, Some((Decision::Deny { comment: None }, ..)))
+    }
+
+    fn refusal_key(&self, key: KeyEvent, at: Instant) -> bool {
+        let LowCommand::Since(shown) = self.low_command.get() else {
+            return false;
+        };
+        self.comment.is_none()
+            && at.saturating_duration_since(shown) >= ANSWER_DELAY
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && matches!(
+                crate::input::answer_key(key).code,
+                KeyCode::Esc | KeyCode::Char('n' | 'N')
+            )
+    }
+
     pub(in crate::app) fn continue_comment(&mut self) {
         if let Some(comment) = &mut self.comment {
             comment.push('\n');
@@ -148,8 +193,14 @@ impl ApprovalPrompt {
         false
     }
 
-    /// A clipped dialog can only edit or close an open field, never answer.
-    pub(in crate::app) fn clipped_key(&mut self, key: KeyCode, burst: bool) {
+    /// A separate refusal waits in the same queue as other answers.
+    pub(in crate::app) fn clipped_key(&mut self, key: KeyEvent, at: Instant, burst: bool) {
+        self.note_low_command(at);
+        if !burst && self.refusal_key(key, at) {
+            self.pending = Some((Decision::Deny { comment: None }, key.code, at));
+            return;
+        }
+        let key = key.code;
         self.pending = None;
         self.comment_pace.hint = Hint::Typing;
         let edits_field =
@@ -259,8 +310,7 @@ impl ApprovalPrompt {
     }
 
     /// The dialog's lines ([`Self::dialog`]) and under them that the text was not taken. Without
-    /// room for one more line it stands in place of the keys: a dialog that does not fit takes no
-    /// answer.
+    /// room for one more line it stands in place of the keys.
     pub(crate) fn window(
         &self,
         width: u16,
