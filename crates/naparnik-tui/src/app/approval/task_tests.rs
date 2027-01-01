@@ -607,6 +607,25 @@ fn a_refused_paste_offers_only_refusal_until_the_task_has_been_read() {
 }
 
 #[test]
+fn an_unread_agent_task_warns_before_skipping_tab_after_a_burst() {
+    let mut app = open(40, &"step\n".repeat(30), START);
+    screen(&app);
+    let mut at = Instant::now();
+    app.handle(AppInput::Tick(at));
+    at += ANSWER_DELAY;
+    for c in ['x', 'y'] {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(app.handle(AppInput::Key(key, at)).is_empty());
+    }
+    assert!(screen(&app).contains("текст не принят · n, Tab со 2-го раза"));
+    assert!(press(&mut app, &mut at, KeyCode::Tab).is_empty());
+    assert!(screen(&app).contains("повторите n или Tab"));
+    assert!(app.approval.as_ref().unwrap().comment.is_none());
+    assert!(press(&mut app, &mut at, KeyCode::Tab).is_empty());
+    assert_eq!(app.approval.as_ref().unwrap().comment.as_deref(), Some(""));
+}
+
+#[test]
 fn the_refusal_keys_in_the_paste_hint_work_on_the_first_task_page() {
     for code in [KeyCode::Char('n'), KeyCode::Tab] {
         let mut app = open(40, &"step\n".repeat(30), START);

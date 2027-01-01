@@ -301,6 +301,30 @@ fn a_letter_and_line_ending_leave_the_model_question_open() {
 }
 
 #[test]
+fn the_model_question_warns_only_until_the_first_separate_digit() {
+    let mut ui = Ui::settled(choice(), 24);
+    for c in ['x', 'y'] {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(ui.app.handle(AppInput::Key(key, ui.at)).is_empty());
+    }
+    let narrow = crate::app::dialog_lines(&ui.app, 40, 24);
+    assert_eq!(
+        narrow.last().unwrap().to_string(),
+        "текст не принят · ответ со 2-го раза"
+    );
+    let warning = "текст не принят · Первое нажатие пропускается";
+    assert!(ui.screen().contains(warning));
+    ui.at += ANSWER_DELAY * 5;
+    assert!(ui.press(KeyCode::Char('1')).is_empty());
+    assert!(!ui.screen().contains(warning));
+    assert!(ui.screen().contains(text::ANSWER_FIRST));
+    let answer = Decision::Answer {
+        text: "SQLite".into(),
+    };
+    assert_eq!(ui.press(KeyCode::Char('1')), [op(answer)]);
+}
+
+#[test]
 fn a_model_choice_waits_for_the_digit_to_stand_alone() {
     for gap in [40, 199] {
         let mut ui = Ui::settled(choice(), 24);

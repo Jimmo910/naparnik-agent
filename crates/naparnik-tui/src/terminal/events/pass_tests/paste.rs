@@ -261,25 +261,32 @@ fn the_one_line_paste_hint_names_only_available_keys() {
         let at = shown + ANSWER_DELAY;
         assert!(apply(&mut ui, pass(at, keys("y\n"))).is_empty());
         let comment = kind != ApprovalKind::ServerToolLimit;
-        for width in [40, 60, 79, 80, 100] {
-            let lines = dialog_lines(&ui, width, 24);
-            let hint = lines.last().unwrap();
-            assert!(hint.width() <= usize::from(width));
-            let hint = hint.to_string();
-            assert!(hint.contains("текст не принят"), "{hint}");
-            assert!(hint.contains("y/n"), "{hint}");
-            assert_eq!(hint.contains("Tab"), comment);
-            if width >= 60 {
-                assert_eq!(hint.contains("Tab — пояснение"), comment);
-                assert!(
-                    hint.ends_with("Со второго нажатия")
-                        || hint.ends_with("Первое нажатие пропускается"),
-                    "{hint}"
-                );
-            } else {
-                assert!(hint.ends_with("со 2-го раза"), "{hint}");
-            }
-        }
+        check_permission_hints(&ui, comment, true);
+        assert!(apply(&mut ui, pass(at + ANSWER_DELAY, keys("n"))).is_empty());
+        check_permission_hints(&ui, comment, false);
+    }
+}
+
+fn check_permission_hints(ui: &App, comment: bool, burst: bool) {
+    for width in 40..=100 {
+        let lines = dialog_lines(ui, width, 24);
+        let hint = lines.last().unwrap();
+        assert!(hint.width() <= usize::from(width));
+        let hint = hint.to_string();
+        assert!(hint.contains("текст не принят"), "{hint}");
+        assert!(hint.contains("y/n"), "{hint}");
+        assert_eq!(hint.contains("Tab"), comment);
+        assert_eq!(hint.contains("Tab — пояснение"), comment && width >= 60);
+        let ending = match (burst, comment, width) {
+            (true, _, ..60) => "со 2-го раза",
+            (true, true, 60..80) => "Со второго нажатия",
+            (true, _, _) => "Первое нажатие пропускается",
+            (false, true, ..60) => "повторите y/n или Tab",
+            (false, false, ..60) => "повторите y/n",
+            (false, true, 60..80) => "Не вышло? Повторите",
+            (false, _, _) => "Не сработало? Нажмите ещё раз",
+        };
+        assert!(hint.ends_with(ending), "{width}: {hint}");
     }
 }
 
