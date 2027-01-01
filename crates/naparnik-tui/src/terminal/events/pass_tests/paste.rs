@@ -105,12 +105,12 @@ fn a_joined_enter_explains_the_line_break_and_waits_for_a_separate_press() {
         assert!(apply(&mut ui, pass(at, keys(&draft))).is_empty());
         assert_eq!(ui.input.text(), draft);
         let status = screen(&ui);
-        assert!(status.contains("Проверьте текст и нажмите Enter"));
-        assert!(status.contains("Повторите по подсказке"));
+        assert!(status.contains("Перенос. Ещё два Enter с паузой."));
+        assert!(status.contains("режим: ask"));
         let later = at + ANSWER_DELAY * 2;
         let hint = apply(&mut ui, pass(later, keys("\n")));
         assert!(format!("{hint:?}").contains("полсекунды"));
-        assert!(!screen(&ui).contains("Проверьте текст и нажмите Enter"));
+        assert!(!screen(&ui).contains("Ещё два Enter с паузой"));
         assert_eq!(ui.input.text(), draft);
         assert!(ui.input.history().is_empty());
     }
