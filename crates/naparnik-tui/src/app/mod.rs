@@ -17,9 +17,8 @@
 //! Keys carry the time they were read, and the app goes by it: a key less than [`BURST_GAP`]
 //! after the previous one belongs to a burst (a paste the terminal types as keys, as on Windows),
 //! where Enter in the input field is a line break and nothing answers a dialog; the approval
-//! dialog takes answers only while a frame shows its choices and not before [`ANSWER_DELAY`]
-//! after it was first seen, so keys in flight when it opened are dropped (not given to the input
-//! field either). Answers wait for quiet after the key, as do the
+//! dialog waits [`ANSWER_DELAY`] from the first showing, so keys in flight when it opened
+//! are dropped (not given to the input field either). Answers wait for quiet after the key, as do the
 //! answers to the deletion question of `/resume`, to `/trust` and to `/rewind`.
 
 mod appearance;
@@ -388,11 +387,11 @@ impl App {
                 self.mouse_tick();
                 self.tick_startup(now);
                 self.tick_field(now, &mut fx);
-                if let Some(approval) = &self.approval
-                    && approval.on_screen.get()
-                    && approval.shown_at.get().is_none()
-                {
-                    approval.shown_at.set(Some(now));
+                if let Some(approval) = &self.approval {
+                    approval.note_low_command(now);
+                    if approval.on_screen.get() && approval.shown_at.get().is_none() {
+                        approval.shown_at.set(Some(now));
+                    }
                 }
                 if let Some(turn) = &mut self.turn
                     && turn.started.is_none()
