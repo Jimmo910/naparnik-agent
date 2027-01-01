@@ -2,6 +2,7 @@
 
 use naparnik_core::display::sanitize;
 use naparnik_core::protocol::{ApprovalKind, Risk};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::{ApprovalPrompt, Scroll, diff};
@@ -99,6 +100,28 @@ impl ApprovalPrompt {
             // A resize and a key can arrive together, before the next frame.
             self.on_screen.set(false);
         }
+    }
+
+    /// Paint hints after layout, keeping the full row count for `drawn`.
+    pub(in crate::app) fn paint_hints(
+        &self,
+        lines: &mut [Line<'static>],
+        area: Rect,
+        status: &mut Line<'static>,
+        theme: Theme,
+    ) {
+        self.paint_unread_hint(lines, area.width, theme);
+        let visible = usize::from(area.height);
+        let (_, _, total) = self.scroll.window.get();
+        if self.kind != ApprovalKind::Unsandboxed || total <= 1 || visible >= lines.len() {
+            return;
+        }
+        let row = match &mut lines[..visible] {
+            [] => status,
+            [only] => only,
+            [_, marker, ..] => marker,
+        };
+        *row = Line::from(Span::styled(text::COMMAND_TOO_LOW, theme.warning()));
     }
 
     pub(super) fn head(&self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {

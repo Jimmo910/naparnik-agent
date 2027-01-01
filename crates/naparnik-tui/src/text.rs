@@ -211,6 +211,7 @@ pub(crate) const APPROVAL_NO_COMMENT: &str = "Нет, с пояснением (T
 pub(crate) const TASK_APPROVAL_HINT: &str = "Чтобы разрешить, долистайте до конца";
 pub(crate) const TASK_SCROLL_HINT: &str = "Для \"Да\" листайте до конца · PgDn/PgUp";
 pub(crate) const TASK_TOO_LOW: &str = "Увеличьте высоту окна. Esc — отказ";
+pub(crate) const COMMAND_TOO_LOW: &str = "Увеличьте высоту окна";
 pub(crate) fn task_scroll(first: usize, last: usize, total: usize) -> String {
     format!("PgDn/PgUp — листать · {first}–{last} из {total}")
 }
