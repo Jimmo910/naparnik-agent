@@ -280,6 +280,15 @@ fn the_command_marker_warning_explains_when_to_act() {
 
 #[cfg(test)]
 #[test]
+fn repl_help_explains_escape_at_both_kinds_of_question() {
+    let help = repl_help(&naparnik_core::workmate::Catalog::default());
+    assert!(help.contains("Если есть черновик, Esc прерывает ход"));
+    assert!(help.contains("когда Напарник просит разрешения или модель задаёт вопрос"));
+    assert!(help.contains("Если черновик пуст, нажмите Ctrl+C"));
+}
+
+#[cfg(test)]
+#[test]
 fn repl_help_marks_tui_only_commands() {
     let help = repl_help(&naparnik_core::workmate::Catalog::default());
     for name in ["/find", "/mouse", "/finish"] {

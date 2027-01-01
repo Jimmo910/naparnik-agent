@@ -524,6 +524,22 @@ fn eof_respects_the_saved_line() {
 }
 
 #[test]
+fn escape_without_a_draft_explains_how_to_cancel_and_keeps_the_question_open() {
+    let (mut state, shown) = question("");
+    let mut out = Vec::new();
+    let at = shown + ANSWER_DELAY;
+    assert!(press(&mut state, KeyCode::Esc, at, &mut out).is_none());
+    let notice = String::from_utf8(out).unwrap();
+    assert_eq!(notice.matches("Ctrl+C").count(), 1);
+    assert!(notice.ends_with("Pick? "));
+    let mut out = Vec::new();
+    let answer = at + ANSWER_DELAY;
+    press(&mut state, KeyCode::Char('n'), answer, &mut out);
+    let sent = press(&mut state, KeyCode::Enter, answer + ANSWER_DELAY, &mut out);
+    assert!(matches!(sent, Some(Input::Submit(s)) if s.text == "n" && !s.pasted));
+}
+
+#[test]
 fn escape_interrupts_a_question_with_a_draft_at_once() {
     for ms in [100, 2000] {
         let (mut state, shown) = question("draft");
@@ -547,6 +563,11 @@ fn escape_interrupts_a_question_with_a_draft_at_once() {
 
 #[test]
 fn escape_read_before_display_does_not_cancel_the_question() {
+    let (mut empty, shown) = question("");
+    let mut out = Vec::new();
+    assert!(press(&mut empty, KeyCode::Esc, shown, &mut out).is_none());
+    assert!(out.is_empty());
+
     let (mut state, shown) = question("draft");
     let mut out = Vec::new();
     assert!(press(&mut state, KeyCode::Esc, shown - ANSWER_DELAY, &mut out).is_none());
