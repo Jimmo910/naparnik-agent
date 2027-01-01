@@ -231,6 +231,25 @@ fn typing_during_a_turn_does_not_erase_the_response() {
 }
 
 #[test]
+fn backspace_returns_to_the_gap_before_a_wrapped_wide_character() {
+    for height in [1, 2] {
+        let mut d = Dialogue::default();
+        d.editor.screen.resize((5, height));
+        for c in "abcd界".chars() {
+            d.during_turn(KeyCode::Char(c));
+        }
+        d.during_turn(KeyCode::Backspace);
+        assert_eq!(d.editor.text.text(), "abcd");
+        let redraw = if height == 1 {
+            "\r\x1b[Jabcd"
+        } else {
+            "\r\x1b[1A\x1b[Jabcd"
+        };
+        assert_eq!(d.echo, redraw.as_bytes());
+    }
+}
+
+#[test]
 fn a_reply_resumes_above_the_visible_draft_and_keeps_the_cursor() {
     for size in [(20, 5), (4, 5), (4, 2)] {
         let mut d = Dialogue::default();

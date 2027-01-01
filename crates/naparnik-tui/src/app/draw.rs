@@ -256,25 +256,25 @@ fn paint(app: &App, screen: Rect, buf: &mut Buffer) -> (Areas, Parts) {
     let Regions { history, live } = regions_in(app, screen);
     let mut parts = parts(app, live);
     let areas = layout_parts(app, live, &parts);
-    let theme = app.theme;
     render_transcript(app, history, buf);
     render_tail(&parts.stream, areas.stream, buf);
     render_tail(&parts.tools, areas.tools, buf);
     render_tail(&parts.plan, areas.plan, buf);
+    let mut status = status_line(app, areas.status.width);
     if let Some(approval) = &app.approval {
-        approval.paint_unread_hint(&mut parts.approval, areas.approval.width, theme);
+        approval.paint_hints(&mut parts.approval, areas.approval, &mut status, app.theme);
     }
     render_head(&parts.approval, areas.approval, buf);
     render_tail(&parts.queue, areas.queue, buf);
     if areas.separator.height > 0 {
         let below = app.transcript.below(usize::from(history.height));
-        separator(below, areas.separator.width, theme, &app.keys).render(areas.separator, buf);
+        separator(below, areas.separator.width, app.theme, &app.keys).render(areas.separator, buf);
     }
     if areas.input.height > 0 {
         (&app.input).render(areas.input, buf);
     }
     if areas.status.height > 0 {
-        status_line(app, areas.status.width).render(areas.status, buf);
+        status.render(areas.status, buf);
     }
     (areas, parts)
 }

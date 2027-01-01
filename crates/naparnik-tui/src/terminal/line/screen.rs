@@ -156,7 +156,8 @@ impl Screen {
             Some("\n") | None => return Ok(false),
             Some(g) => g.width(),
         };
-        if self.dumb || width == 0 || self.column.unwrap_or_default() < width {
+        // Emptying a row can move the cursor back into a gap before a wide glyph.
+        if self.dumb || width == 0 || self.column.unwrap_or_default() <= width {
             return Ok(false);
         }
         self.column = self.column.map(|col| col - width);
