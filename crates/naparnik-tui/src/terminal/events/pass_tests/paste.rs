@@ -105,12 +105,12 @@ fn a_joined_enter_explains_the_line_break_and_waits_for_a_separate_press() {
         assert!(apply(&mut ui, pass(at, keys(&draft))).is_empty());
         assert_eq!(ui.input.text(), draft);
         let status = screen(&ui);
-        assert!(status.contains("Перенос. Ещё два Enter с паузой."));
+        assert!(status.contains("Отправка: Enter дважды с паузой."));
         assert!(status.contains("режим: ask"));
         let later = at + ANSWER_DELAY * 2;
         let hint = apply(&mut ui, pass(later, keys("\n")));
         assert!(format!("{hint:?}").contains("полсекунды"));
-        assert!(!screen(&ui).contains("Ещё два Enter с паузой"));
+        assert!(!screen(&ui).contains("Enter дважды с паузой"));
         assert_eq!(ui.input.text(), draft);
         assert!(ui.input.history().is_empty());
     }
@@ -370,7 +370,7 @@ fn history_search_only_reports_line_breaks_inserted_into_the_draft() {
     let events = [search].into_iter().chain(keys("draft\n"));
     assert!(apply(&mut ui, pass(Instant::now(), events)).is_empty());
     assert_eq!(ui.input.text(), "draft");
-    assert!(!screen(&ui).contains("Enter добавил"));
+    assert!(!screen(&ui).contains("Enter дважды с паузой"));
 }
 
 #[test]
