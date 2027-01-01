@@ -262,6 +262,18 @@ async fn language_results_include_the_other_edt_roots_and_descriptor_errors() {
     let missing = run(&object, &ctx, json!({"name": "Language.Absent"})).await;
     assert_eq!(missing.status, ToolOutcome::Error);
     assert!(missing.text.contains(broken));
+
+    let second = "Second/src/Configuration/Configuration.mdo";
+    fs::write(dir.path().join(second), "<Configuration>").unwrap();
+    for result in [
+        run(&object, &ctx, json!({"name": "Language.Demo"})).await,
+        run(&list, &ctx, json!({"kind": "Language"})).await,
+    ] {
+        assert_eq!(result.status, ToolOutcome::Error);
+        for path in [broken, second] {
+            assert_eq!(result.text.matches(path).count(), 1, "{}", result.text);
+        }
+    }
 }
 
 #[tokio::test]

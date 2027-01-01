@@ -68,25 +68,31 @@ pub fn describe_with_hint(
     rate_limit: Option<&RateLimit>,
     hint: Option<&str>,
 ) -> String {
-    if let Some(limit) = rate_limit {
-        return text::limited_error(e, limit);
-    }
-    match kind {
-        ErrorKind::Unauthorized => {
+    // The recorded file message may already tell the user to wait, even for a key error.
+    let file = rate_limit
+        .and_then(|limit| limit.filename.as_deref())
+        .map(text::file_label);
+    let e = file.as_deref().unwrap_or(e);
+    let detail = e.trim_end_matches('.');
+    match (kind, rate_limit) {
+        (ErrorKind::Unauthorized, _) => {
             format!("{} ({e}). {}", common::KEY_REJECTED, common::LOGIN_HINT)
         }
-        ErrorKind::BudgetExceeded => format!("{e}. {}", common::BUDGET_EXCEEDED_HINT),
-        ErrorKind::NoActiveTariff => {
+        (ErrorKind::BudgetExceeded, _) => format!("{detail}. {}", common::BUDGET_EXCEEDED_HINT),
+        (ErrorKind::NoActiveTariff, _) => {
             format!("{} ({e}). {}", common::NO_TARIFF, common::NO_TARIFF_HINT)
         }
-        ErrorKind::AccessDenied => format!("{e}. {}", common::ACCESS_DENIED_HINT),
-        ErrorKind::RateLimited => format!("{e}. {}", text::rate_limited(None)),
-        ErrorKind::Server => format!("{e}. {}", common::SERVER_ERROR_HINT),
-        ErrorKind::NotFound => format!("{} ({e})", common::NOT_FOUND_HINT),
-        ErrorKind::Conflict => format!("{} ({e})", common::CONFLICT_HINT),
-        ErrorKind::Network | ErrorKind::Timeout => {
+        (ErrorKind::AccessDenied, _) => format!("{detail}. {}", common::ACCESS_DENIED_HINT),
+        (ErrorKind::RateLimited, _) | (_, Some(_)) => {
+            let wait = rate_limit.and_then(|limit| limit.wait);
+            format!("{detail}. {}", text::rate_limited(wait))
+        }
+        (ErrorKind::Server, _) => format!("{detail}. {}", common::SERVER_ERROR_HINT),
+        (ErrorKind::NotFound, _) => format!("{} ({e})", common::NOT_FOUND_HINT),
+        (ErrorKind::Conflict, _) => format!("{} ({e})", common::CONFLICT_HINT),
+        (ErrorKind::Network | ErrorKind::Timeout, _) => {
             let proxy = hint.map_or_else(|| proxy::advice(&SystemEnv, None), str::to_owned);
-            format!("{e}. {}. {proxy}", common::NETWORK_HINT)
+            format!("{detail}. {}. {proxy}", common::NETWORK_HINT)
         }
         _ => e.to_owned(),
     }
@@ -221,6 +227,75 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "ошибка сервера (HTTP 429, rate_limit_exceeded): Too many requests"
+        );
+    }
+
+    fn check_429_hint(error_type: &str, advice: &str) {
+        let body = format!(r#"{{"error":"x","error_type":"{error_type}"}}"#);
+        let error = ApiError::from_http_body(429, body.as_bytes());
+        let shown = describe_api_error(&error);
+        assert!(shown.contains("HTTP 429"), "{shown}");
+        assert!(shown.ends_with(advice), "{shown}");
+        assert!(!shown.contains("подождите"), "{shown}");
+    }
+
+    #[test]
+    fn a_429_with_an_invalid_key_keeps_login_advice() {
+        check_429_hint("invalid_token", common::LOGIN_HINT);
+    }
+
+    #[test]
+    fn a_429_with_an_exhausted_budget_keeps_budget_advice() {
+        check_429_hint("budget_exceeded", common::BUDGET_EXCEEDED_HINT);
+    }
+
+    #[test]
+    fn a_429_without_an_active_tariff_keeps_tariff_advice() {
+        check_429_hint("no_active_tariff", common::NO_TARIFF_HINT);
+    }
+
+    #[test]
+    fn a_429_with_denied_access_keeps_access_advice() {
+        check_429_hint("access_denied", common::ACCESS_DENIED_HINT);
+    }
+
+    #[test]
+    fn a_file_budget_error_keeps_the_wait_only_in_the_record() {
+        let message = "Повторите загрузку файла \"form.pdf\" через 3 с.";
+        let error = ApiError::AttachmentMessage {
+            kind: ErrorKind::BudgetExceeded,
+            message: message.into(),
+            rate_limit: Some(RateLimit {
+                wait: Some(Duration::from_secs(3)),
+                filename: Some("form.pdf".into()),
+            }),
+        };
+        let event = Event::Error {
+            kind: error.kind(),
+            message: error.to_string(),
+            rate_limit: error.rate_limit(),
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"type": "error", "kind": "budget_exceeded", "message": message})
+        );
+        assert_eq!(
+            describe_api_error(&error),
+            format!("Файл \"form.pdf\". {}", common::BUDGET_EXCEEDED_HINT)
+        );
+    }
+
+    #[test]
+    fn a_file_error_and_its_hint_have_one_period_between_them() {
+        let message = "Не удалось отправить \"form.pdf\". Попробуйте снова.";
+        let error = ApiError::AttachmentMessage {
+            kind: ErrorKind::Server,
+            message: message.into(),
+            rate_limit: None,
+        };
+        assert_eq!(
+            describe_api_error(&error),
+            format!("{message} {}", common::SERVER_ERROR_HINT)
         );
     }
 

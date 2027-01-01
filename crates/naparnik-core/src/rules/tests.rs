@@ -632,6 +632,28 @@ fn a_cut_in_a_tool_result_is_remembered_until_more_rules_fit() {
 }
 
 #[test]
+fn a_cut_prefix_can_become_the_complete_rules_for_a_later_read() {
+    let project = project();
+    let path = project.path("sub/AGENTS.md");
+    let prefix = "Первая строка";
+    let room = INSTRUCTIONS_MAX_CHARS - prefix.chars().count();
+    write(&project.path("AGENTS.md"), &"x".repeat(room));
+    write(&path, &format!("{prefix}\nmore"));
+    let rules = project.started();
+    let added = call(&rules, project.path("sub/deep/a.rs"));
+    assert!(added.contains(prefix) && added.contains("instructions cut"));
+
+    write(&path, prefix);
+    let update = rules.refresh(false).update.unwrap();
+    assert!(update.contains("now complete") && !update.contains(prefix));
+    rules.taken();
+    rules.touch("read", vec![path]);
+    let read = rules.for_call("read", Some(&format!("1\t{prefix}")));
+    assert!(read.repeated_read.is_some());
+    assert!(read.text.is_none());
+}
+
+#[test]
 fn all_rules_together_stay_within_the_limit() {
     let project = project();
     write(

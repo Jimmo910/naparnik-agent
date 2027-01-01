@@ -48,7 +48,7 @@ async fn finish_during_the_budget_request_keeps_the_answer_and_the_full_patch() 
     // The parent's input, the agent's task and the result of its write.
     fake.stall_budget_after = Some((3, Arc::clone(&started)));
     let mut session = Session::start_in(repository(), fake, &Options::default());
-    tokio::time::timeout(WAIT, started.notified())
+    tokio::time::timeout(GIT_WAIT, started.notified())
         .await
         .unwrap();
     session.op(Op::FinishAgents);
@@ -81,7 +81,7 @@ async fn a_blank_answer_leaves_a_partial_patch_only_after_an_early_finish() {
         }
         let mut session = Session::start_in(repository(), fake, &Options::default());
         if early {
-            tokio::time::timeout(WAIT, started.notified())
+            tokio::time::timeout(GIT_WAIT, started.notified())
                 .await
                 .unwrap();
             session.op(Op::FinishAgents);
@@ -263,7 +263,7 @@ async fn exit_prints_an_unread_outcome_once() {
     let (mut session, hold) = interrupted().await;
     drop(hold);
     // Git has finished while the line dialogue is still at its prompt.
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(GIT_WAIT, async {
         while session.engine.events.is_empty() {
             tokio::task::yield_now().await;
         }
@@ -368,7 +368,7 @@ async fn an_interrupted_apply_reports_the_failure_before_settling() {
             () = std::future::ready(()) => {}
         }
         drop(hold);
-        let late = tokio::time::timeout(WAIT, settled).await.unwrap();
+        let late = tokio::time::timeout(GIT_WAIT, settled).await.unwrap();
         assert!(matches!(late, Some(Event::Warning { message })
             if message.contains("конфликт") && message.contains("src/a.rs")));
     }

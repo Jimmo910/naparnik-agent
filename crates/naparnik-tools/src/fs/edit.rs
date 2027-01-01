@@ -594,6 +594,13 @@ mod tests {
         let canonical = fs::canonicalize(&path).unwrap();
         let held = replace::lock(data.path(), &canonical).unwrap();
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        // Both tools must respect the same lock even with a different spelling of the path.
+        let args =
+            edit_args(&json!({"path": "./f.txt", "old_string": "one", "new_string": "edit"}))
+                .unwrap();
+        plan_edit(&ctx, &args, true).unwrap();
+        assert_eq!(edit_file(&ctx, &args).unwrap_err().text, model_text::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"one");
         let result = apply_write(&ctx, "f.txt", "two", plan);
         drop(held);
         assert_eq!(result.unwrap_err(), model_text::STALE);
